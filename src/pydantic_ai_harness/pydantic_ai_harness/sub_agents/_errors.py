@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 
@@ -36,7 +37,7 @@ class ClassifiedError:
 def _numeric(value: object) -> float | None:
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)) and value >= 0:
+    if isinstance(value, (int, float)) and 0 <= value < math.inf:
         return float(value)
     return None
 
@@ -58,8 +59,8 @@ def extract_retry_after(exc: BaseException, *, now: float | None = None) -> floa
     """Seconds until retry or reset reported by `exc` (via `retry_after` or error body fields), or `None`."""
     if not isinstance(exc, ModelAPIError):
         return None
-    if exc.retry_after is not None and exc.retry_after >= 0:
-        return float(exc.retry_after)
+    if (seconds := _numeric(exc.retry_after)) is not None:
+        return seconds
     return _body_retry_after(exc.body, now=time.time() if now is None else now)
 
 

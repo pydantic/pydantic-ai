@@ -4968,6 +4968,11 @@ async def test_parallel_managed_children_tool_call_budgets_start_after_the_deleg
             'Retry the task',
         ),
         (
+            ModelRateLimitError('claude-code:claude-opus-5-5', 'slow down', retry_after=float('inf')),
+            'Rate limit reached on claude-code:claude-opus-5-5.',
+            'Wait before retrying',
+        ),
+        (
             ModelQuotaExceededError('', 'usage limit', body={'resets_in_seconds': -5}),
             'Usage limit reached on the model.',
             'do not retry on it',
