@@ -1500,7 +1500,8 @@ class GoogleModel(Model[Client]):
         # A step from `GoogleInteractionsModel` shares the canonical system but comes from another API. Of the rest, a
         # part `_content_model_response` sends back, and the ones it leaves out on purpose: media processing, which
         # Gemini rejects, and a part rebuilt from grounding metadata, whose ID Gemini never issued. A Gemini 3 search
-        # with a real ID on a model without tool combination is left out for want of a wire shape, so it's framed.
+        # with a real ID on a model without tool combination is left out for want of a wire shape, so it goes as a
+        # function tool call.
         # An own part of a kind with no wire shape counts too, for the mapping to raise on.
         if not super()._owns_native_tool_part(response, part) or _is_interactions_step(part):
             return False
@@ -1518,7 +1519,8 @@ class GoogleModel(Model[Client]):
     def _replays_native_tool_part(
         self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
     ) -> bool:
-        # A part of a kind with no wire shape isn't sent back: from another provider name, it goes as a frame.
+        # A part of a kind with no wire shape isn't sent back: from another provider name, it goes as a function tool
+        # call.
         return _has_wire_shape(part) and _replays_native_part(
             part,
             response,
@@ -2402,8 +2404,8 @@ def _is_interactions_step(item: NativeToolCallPart | NativeToolReturnPart) -> bo
     """Whether `item` came from `GoogleInteractionsModel`, which shares the `google` canonical system.
 
     Interactions native steps include tools and result shapes GenerateContent can't replay, such as remote MCP calls
-    or a string code execution result, so they go as frames (`Model._frame_native_tool_parts`), as GenerateContent's
-    native parts do on Interactions.
+    or a string code execution result, so they go as function tool calls (`Model._native_tool_parts_as_tool_calls`),
+    as GenerateContent's native parts do on Interactions.
     """
     return 'google_interactions_step_index' in (item.provider_details or {})
 
@@ -2418,8 +2420,9 @@ def _replays_native_part(
     """Whether native tool `item` of `m` goes back to Gemini: the one rule `_content_model_response` maps by.
 
     `GoogleModel._replays_native_tool_part` asks it too, so a part from another provider name that isn't sent back goes
-    as a frame instead (`Model._frame_native_tool_parts`). A kind with no wire shape gets through, for the mapping to
-    raise on: `GoogleModel` only lets this model's own part of such a kind reach it, and frames any other.
+    as a function tool call instead (`Model._native_tool_parts_as_tool_calls`). A kind with no wire shape gets
+    through, for the mapping to raise on: `GoogleModel` only lets this model's own part of such a kind reach it, and
+    sends any other as a function tool call.
     """
     if not accepts(m, item) or _is_interactions_step(item):
         return False

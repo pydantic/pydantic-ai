@@ -279,7 +279,8 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
     _names_every_tool_file = True
-    # Chat Completions has no item for a server-side tool, so another provider's native tool parts go as frames.
+    # Chat Completions has no item for a server-side tool, so another provider's native tool parts go as function tool
+    # calls.
     _replays_foreign_native_tool_parts = False
     # Whether this API returns native tool calls (`_process_native_tool_calls`), which it then owns.
     _returns_native_tool_parts = False
@@ -469,8 +470,8 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
 
     def _owns_native_tool_part(self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart) -> bool:
         # Chat Completions returns no native tool calls, so a part with this model's `system`, like OpenAI's, came from
-        # another of the provider's APIs, such as the Responses API: it goes as a frame. A subclass whose API returns
-        # them (`_returns_native_tool_parts`) owns its parts as usual.
+        # another of the provider's APIs, such as the Responses API: it goes as a function tool call. A subclass whose
+        # API returns them (`_returns_native_tool_parts`) owns its parts as usual.
         return self._returns_native_tool_parts and super()._owns_native_tool_part(response, part)
 
     def prepare_request(

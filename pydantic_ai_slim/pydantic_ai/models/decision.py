@@ -699,7 +699,7 @@ class DecisionModel(Model[InterfaceClient]):
         self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
     ) -> bool:
         # The state reads every native tool call and result as a tool entry, its images included, whichever provider
-        # ran it, so none goes as a frame.
+        # ran it, so none goes as a function tool call.
         return True
 
     @abstractmethod

@@ -202,7 +202,7 @@ class CohereModel(Model[AsyncClientV2]):
 
     # Cohere's chat API takes text only.
     _unsupported_file_inputs = frozenset({'image', 'document', 'audio', 'video'})
-    # Cohere has no server-side tools, so another provider's native tool parts go as frames.
+    # Cohere has no server-side tools, so another provider's native tool parts go as function tool calls.
     _replays_foreign_native_tool_parts = False
 
     unsupported_settings = frozenset(

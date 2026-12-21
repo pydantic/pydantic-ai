@@ -988,7 +988,7 @@ class GoogleInteractionsModel(Model[Client]):
         self, message: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
     ) -> list[dict[str, JsonValue]]:
         # GenerateContent history shares the canonical system but carries no Interactions step to replay: it goes as a
-        # frame (`Model._frame_native_tool_parts`).
+        # function tool call (`Model._native_tool_parts_as_tool_calls`).
         if not self._replays_native_tool_part(message, part):
             return []
         raw = JSON_OBJECT.validate_python(part.provider_details or {})

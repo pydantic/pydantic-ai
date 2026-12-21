@@ -385,7 +385,7 @@ class ModelSettings(TypedDict, total=False):
     first request with a frame or a note, with `'when_needed'` and `'always'` alike, and none with `'never'`.
 
     When [another provider's native tool calls](../message-history.md#sending-history-to-another-provider)
-    are sent as `<pyai:native_tool_call>` elements, both `'when_needed'` and `'always'` announce them before
+    are sent as function tool calls, both `'when_needed'` and `'always'` announce them before
     the first such response. Models with a native mid-conversation system role get a system message. Other
     models get a `<system>` block in a user message. `'never'` omits this announcement too.
 

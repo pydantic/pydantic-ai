@@ -931,6 +931,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     # The Messages API has no audio or video block, and its document block takes a PDF or plain text.
     _unsupported_file_inputs = frozenset({'audio', 'video'})
     _supported_media_types = {'document': frozenset({'application/pdf', 'text/plain'})}
+    # The Messages API rejects `tool_use` and `tool_result` blocks on a request without `tools`, so a request without
+    # tools declares a stub for each of another provider's native tools that its history calls, with
+    # `tool_choice: {'type': 'none'}`.
+    _declares_history_tool_stubs = True
 
     _model_name: AnthropicModelName = field(repr=False)
     _provider: Provider[AsyncAnthropicClient] = field(repr=False)
@@ -1304,6 +1308,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             model_settings,
             model_request_parameters,
         )
+        model_settings, model_request_parameters = self._with_history_tool_stubs(
+            messages, model_settings, model_request_parameters
+        )
         model_settings = cast(AnthropicModelSettings, model_settings or {})
         thread_record = ThreadRecord()
         response = await self._messages_create(
@@ -1402,6 +1409,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             request_context.model_settings,
             request_context.model_request_parameters,
         )
+        model_settings, model_request_parameters = self._with_history_tool_stubs(
+            request_context.messages, model_settings, model_request_parameters
+        )
         model_settings = cast(AnthropicModelSettings, model_settings or {})
         compaction = BetaCompactionConfigParam(type='summarize')
         if instructions and (focus := instructions.strip()):
@@ -1437,6 +1447,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             model_settings,
             model_request_parameters,
         )
+        model_settings, model_request_parameters = self._with_history_tool_stubs(
+            messages, model_settings, model_request_parameters
+        )
 
         response = await self._messages_count_tokens(
             messages, cast(AnthropicModelSettings, model_settings or {}), model_request_parameters
@@ -1456,6 +1469,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         model_settings, model_request_parameters = self.prepare_request(
             model_settings,
             model_request_parameters,
+        )
+        model_settings, model_request_parameters = self._with_history_tool_stubs(
+            messages, model_settings, model_request_parameters
         )
         model_settings = cast(AnthropicModelSettings, model_settings or {})
         thread_record = ThreadRecord()
@@ -3931,8 +3947,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         They're judged by `provider_name` alone, not by `accepts_server_state`, until a live check against two
         endpoints shows whether an endpoint rejects blocks from another: the one exception to judging server-side
         state by endpoint. The container itself is judged by endpoint in `_get_container`. A part that isn't
-        this model's own (`Model._owns_native_tool_part`) and isn't sent back goes as a frame
-        (`Model._frame_native_tool_parts`).
+        this model's own (`Model._owns_native_tool_part`) and isn't sent back goes as a function tool call
+        (`Model._native_tool_parts_as_tool_calls`).
         """
         if part.tool_name in _STATELESS_NATIVE_TOOL_KINDS:
             return self.accepts_stateless_artifacts(response, part)
