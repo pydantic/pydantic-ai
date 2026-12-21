@@ -814,7 +814,7 @@ async def test_a_file_stays_locked_until_an_abandoned_write_thread_returns(
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             async with anyio.create_task_group() as tg:
                 tg.start_soon(backend.write_bytes, str(target), b'first')
-                await anyio.to_thread.run_sync(first_entered.wait)
+                assert await anyio.to_thread.run_sync(first_entered.wait, READINESS_WAIT_TIMEOUT)
                 tg.cancel_scope.cancel()
             # The cancelled call returned while its thread is still blocked, and the file's lock entry outlives it.
             assert not release.is_set()
