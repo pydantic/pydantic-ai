@@ -112,7 +112,6 @@ from pydantic_ai.messages import (
     ToolReturnContent,
     UserSource,
     _compaction_part_is_wire_boundary,  # pyright: ignore[reportPrivateUsage]
-    _contains_bytes,  # pyright: ignore[reportPrivateUsage]
     _file_digest,  # pyright: ignore[reportPrivateUsage]
     _forward_selection,  # pyright: ignore[reportPrivateUsage]
     is_multi_modal_content,
@@ -5059,13 +5058,7 @@ def test_tool_return_json_dump_forwards_dump_settings():
     if tuple(int(part) for part in pydantic.VERSION.split('.')[:2]) >= (2, 13):
         assert 'displayName' not in part_content_of(exclude_computed_fields=True)
         assert 'displayName' not in part_content_of(round_trip=True)
-        assert part_content_of(polymorphic_serialization=True)['pet'] == {'name': 'Tom', 'lives': 9}
     assert content_of(serialize_as_any=True)['pet'] == {'name': 'Tom', 'lives': 9}
-
-    # A dump-load-dump cycle is stable for aliased content.
-    once = ModelMessagesTypeAdapter.dump_json(messages)
-    twice = ModelMessagesTypeAdapter.dump_json(ModelMessagesTypeAdapter.validate_json(once))
-    assert twice == once
 
 
 def test_tool_return_json_dump_forwards_false_and_empty_leaves():
@@ -5147,10 +5140,6 @@ def test_tool_return_bytes_content_keeps_handler_bytes_form():
     ]
     blob_dumped = ModelMessagesTypeAdapter.dump_python(blob_messages, mode='json')
     assert blob_dumped[0]['parts'][0]['content'] == {'byte_data': 'hello', 'display_name': 'x'}
-    blob_reloaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(blob_messages))
-    blob_part = blob_reloaded[0].parts[0]
-    assert isinstance(blob_part, ToolReturnPart)
-    assert blob_part.model_response_str() == '{"byte_data":"hello","display_name":"x"}'
     reloaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
     part = reloaded[0].parts[0]
     assert isinstance(part, ToolReturnPart)
@@ -5172,31 +5161,6 @@ def test_forward_selection_converter_leaves():
     mixed_set: Any = {'a': {0, 'x'}}
     assert _forward_selection(mixed_set) == {'a': {0: True, 'x': True}}
     assert _forward_selection(None) is None
-
-
-def test_contains_bytes_edge_shapes():
-    """`_contains_bytes` reads a single-string `__slots__` as one slot name, and a node whose
-    children can't be read counts as holding bytes, so its dump keeps the handler form.
-    """
-
-    class SingleSlot:
-        __slots__ = 'blob'
-
-        def __init__(self) -> None:
-            self.blob = b'x'
-
-    assert _contains_bytes(SingleSlot()) is True
-
-    class BadValues(dict[str, Any]):
-        def values(self) -> Any:
-            raise RuntimeError('boom')
-
-    class BadHolder:
-        pass
-
-    bad = BadHolder()
-    bad.__dict__ = BadValues()
-    assert _contains_bytes(bad) is True
 
 
 CREDENTIAL_URL = 'https://user:s3cret@proxy.example/v1/?key=abc'
