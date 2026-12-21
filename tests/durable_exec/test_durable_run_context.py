@@ -1066,8 +1066,6 @@ async def test_dump_json_function_args_sends_secret_behind_a_reordering_serializ
     assert revalidated['labelled'].keys == {'a': SecretBytes(b'a-secret'), 'b': SecretBytes(b'b-secret')}
 
     # The other labelled choice behaves the same way.
-    toolset = FunctionToolset[None]([labelled_reordering_serializer])
-    tool = (await toolset.get_tools(ctx))['labelled_reordering_serializer']
     validated_a = tool.args_validator.validate_python(
         {'labelled': {'kind': 'a', 'keys': {'a': b'a-secret', 'b': b'b-secret'}}}
     )
@@ -1081,7 +1079,7 @@ class LabelledReversedListA(BaseModel):
     keys: list[SecretBytes]
 
     @field_serializer('keys', mode='wrap', when_used='json')
-    def reverse(self, keys: Any, handler: SerializerFunctionWrapHandler) -> list[Any]:
+    def reverse(self, keys: list[SecretBytes], handler: SerializerFunctionWrapHandler) -> list[str]:
         return list(reversed(handler(keys)))
 
 
@@ -1090,7 +1088,7 @@ class LabelledReversedListB(BaseModel):
     keys: list[SecretBytes]
 
     @field_serializer('keys', mode='wrap', when_used='json')
-    def reverse(self, keys: Any, handler: SerializerFunctionWrapHandler) -> list[Any]:
+    def reverse(self, keys: list[SecretBytes], handler: SerializerFunctionWrapHandler) -> list[str]:
         return list(reversed(handler(keys)))
 
 
