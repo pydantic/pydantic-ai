@@ -5637,11 +5637,12 @@ I should also include a safety note — something like even knee-deep fast-movin
     )
 
 
-async def test_anthropic_model_empty_thinking_signature_not_sent(allow_model_requests: None):
-    """A thinking part with an empty signature (e.g. left behind by an interrupted stream) is left out.
-
-    The API rejects an empty signature with a 400, and the same reasoning as text gets the request refused as
-    `reasoning_extraction`; see `ModelProfile.drops_carried_thinking`.
+async def test_anthropic_model_empty_thinking_signature_sent_as_text(allow_model_requests: None):
+    """A thinking part with an empty signature (e.g. left behind by an interrupted stream)
+    must not be replayed as a `thinking` block: the API rejects empty signatures with a 400.
+    It goes back as tagged text instead, carried in a user message ahead of the turn it was
+    produced in like any other reasoning that can't ride the native channel — see
+    `ModelProfile.mimics_assistant_message_formatting`.
     """
     c = completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=5, output_tokens=10))
     mock_client = MockAnthropic.create_mock(c)
@@ -5662,6 +5663,19 @@ async def test_anthropic_model_empty_thinking_signature_not_sent(allow_model_req
     assert completion_kwargs['messages'] == snapshot(
         [
             {'role': 'user', 'content': [{'text': 'Think about crossing the street.', 'type': 'text'}]},
+            {
+                'role': 'user',
+                'content': [
+                    {
+                        'text': """\
+<assistant_thinking>
+I was interrupted mid-thought
+</assistant_thinking>\
+""",
+                        'type': 'text',
+                    }
+                ],
+            },
             {'role': 'user', 'content': [{'text': 'Continue.', 'type': 'text'}]},
         ]
     )

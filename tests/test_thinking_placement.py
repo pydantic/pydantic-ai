@@ -7,7 +7,9 @@ reasoning channel, so it falls back to text. Claude reads the assistant turns of
 how it is supposed to write, so putting that text in the assistant turn teaches it to emit `<thinking>`
 tags in the answers the user reads — measured live in
 `tests/models/anthropic/test_thinking_tag_mimicry.py`. Models carrying
-`mimics_assistant_message_formatting` therefore take it in a user turn instead.
+`mimics_assistant_message_formatting` therefore take it in a user turn instead, and Claude, which refuses another
+model's reasoning as `reasoning_extraction` ([#18793](https://github.com/pydantic/pydantic-ai/issues/18793)), gets
+only its own: `drops_carried_thinking` leaves the rest out.
 
 The outbound request body is asserted directly via each model's `_map_message`/`_map_messages`, which pins
 the placement across every history shape (tool results, mid-conversation `system` entries, cache points at
@@ -18,6 +20,7 @@ those shapes is recorded live, through `Agent.run` and the wire, in
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 from collections.abc import Awaitable, Callable
@@ -26,7 +29,9 @@ from unittest.mock import patch
 
 import pytest
 
+from pydantic_ai import Agent
 from pydantic_ai._thinking_part import render_replayed_thinking
+from pydantic_ai.exceptions import ModelAPIError
 from pydantic_ai.messages import (
     CachePoint,
     ModelMessage,
@@ -44,7 +49,8 @@ from pydantic_ai.messages import (
     UploadedFile,
     UserPromptPart,
 )
-from pydantic_ai.models import ModelRequestParameters, infer_model
+from pydantic_ai.models import Model, ModelRequestParameters, infer_model
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.native_tools import AbstractNativeTool, CodeExecutionTool
 from pydantic_ai.native_tools._tool_search import ToolSearchTool
 from pydantic_ai.profiles import ModelProfile
@@ -53,8 +59,12 @@ from ._inline_snapshot import snapshot
 from .conftest import try_import
 
 with try_import() as anthropic_imports:
+    from anthropic.types.beta import BetaTextBlock, BetaUsage
+
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.providers.anthropic import AnthropicProvider
+
+    from .models.test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as xai_imports:
     from google.protobuf.json_format import MessageToDict
@@ -67,9 +77,14 @@ with try_import() as bedrock_imports:
     from pydantic_ai.providers.bedrock import BedrockProvider
 
 with try_import() as openai_imports:
+    from openai.types.chat import ChatCompletionMessage
+
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel, OpenAIResponsesModelSettings
     from pydantic_ai.providers.litellm import LiteLLMProvider
+    from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.openrouter import OpenRouterProvider
+
+    from .models.mock_openai import MockOpenAI, completion_message as openai_completion_message
 
 _QUESTION = 'Between a 2-year and a 10-year Treasury, which has more interest-rate risk?'
 _REASONING = (
@@ -506,12 +521,17 @@ class Case:
     marks: tuple[pytest.MarkDecorator, ...] = field(default_factory=tuple)
 
 
+def _sent(model: Model, case: Case) -> list[ModelMessage]:
+    """`case.history` as `Model.prepare_messages` hands it to the mapper: without the reasoning the profile drops."""
+    return model._without_carried_thinking(case.history)  # pyright: ignore[reportPrivateUsage]
+
+
 async def _anthropic_outbound(case: Case) -> list[dict[str, object]]:
     model = AnthropicModel(
         case.model_name or 'claude-sonnet-4-5', provider=AnthropicProvider(api_key='x'), profile=case.profile
     )
     _, messages = await model._map_message(  # pyright: ignore[reportPrivateUsage]
-        case.history, ModelRequestParameters(native_tools=case.native_tools), AnthropicModelSettings()
+        _sent(model, case), ModelRequestParameters(native_tools=case.native_tools), AnthropicModelSettings()
     )
     return [dict(message) for message in messages]
 
@@ -521,7 +541,7 @@ async def _xai_outbound(case: Case) -> list[dict[str, object]]:
         case.model_name or 'grok-4-fast-reasoning', provider=XaiProvider(api_key='x'), profile=case.profile
     )
     messages = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
-        case.history, ModelRequestParameters(), continued=None, instruction_parts=None
+        _sent(model, case), ModelRequestParameters(), continued=None, instruction_parts=None
     )
     return [MessageToDict(m, preserving_proto_field_name=True) for m in messages]
 
@@ -533,7 +553,7 @@ async def _bedrock_outbound(case: Case) -> list[dict[str, object]]:
         profile=case.profile,
     )
     _, messages = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
-        case.history, ModelRequestParameters(), case.bedrock_settings
+        _sent(model, case), ModelRequestParameters(), case.bedrock_settings
     )
     # `_messages_create` runs this over the mapper's output before sending, and it is where an extra
     # cache point turns into a lost one: the cap is four and the newest win, so the block dropped is the
@@ -544,6 +564,8 @@ async def _bedrock_outbound(case: Case) -> list[dict[str, object]]:
 
 # With the flag off, the reasoning goes back in the assistant turn — the documented opt-out.
 _OPTED_OUT_PROFILE = ModelProfile(mimics_assistant_message_formatting=False)
+# Claude drops reasoning it can't verify; with the drop off it carries it, which the placement cases pin.
+_CARRIED_PROFILE = ModelProfile(drops_carried_thinking=False)
 # Only a model whose profile takes mid-conversation system prompts inline grows a `system` entry on the wire.
 _INLINE_SYSTEM_MODEL = 'claude-opus-4-8'
 
@@ -575,7 +597,7 @@ async def _openai_chat_outbound(case: Case) -> list[dict[str, object]]:
             else OpenAIChatModel('anthropic/claude-sonnet-4-5', provider=LiteLLMProvider(), profile=case.profile)
         )
     assert isinstance(model, OpenAIChatModel)
-    messages = await model._map_messages(case.history, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
+    messages = await model._map_messages(_sent(model, case), ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
     return [dict(message) for message in messages]
 
 
@@ -585,7 +607,7 @@ async def _openai_responses_outbound(case: Case) -> list[dict[str, object]]:
         case.model_name or 'anthropic/claude-sonnet-4-5', provider=OpenRouterProvider(api_key='x'), profile=case.profile
     )
     _, items = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
-        case.history, OpenAIResponsesModelSettings(), ModelRequestParameters()
+        _sent(model, case), OpenAIResponsesModelSettings(), ModelRequestParameters()
     )
     return [dict(item) for item in items]
 
@@ -594,14 +616,6 @@ _OPENAI_MARKS = (pytest.mark.skipif(not openai_imports(), reason='openai not ins
 _OPENAI_CHAT_UNSIGNED_EXPECTED = snapshot(
     [
         {'role': 'user', 'content': 'Between a 2-year and a 10-year Treasury, which has more interest-rate risk?'},
-        {
-            'role': 'user',
-            'content': """\
-<assistant_thinking>
-Interest-rate risk scales with duration, and duration rises with maturity, so the 10-year moves more per unit change in rates.
-</assistant_thinking>\
-""",
-        },
         {'role': 'assistant', 'content': 'The 10-year Treasury has more interest-rate risk.'},
     ]
 )
@@ -611,7 +625,7 @@ _OPENAI_CASES = [
             f'openai-chat-{route}-unsigned',
             _openai_chat_outbound,
             _UNSIGNED_HISTORY,
-            carrying_roles={'user'},
+            carrying_roles=set(),
             expected=_OPENAI_CHAT_UNSIGNED_EXPECTED,
             model_name=model_name,
             env=env,
@@ -629,20 +643,12 @@ _OPENAI_CASES = [
         'openai-chat-signed-foreign',
         _openai_chat_outbound,
         _SIGNED_FOREIGN_HISTORY,
-        carrying_roles={'user'},
+        carrying_roles=set(),
         expected=snapshot(
             [
                 {
                     'role': 'user',
                     'content': 'Between a 2-year and a 10-year Treasury, which has more interest-rate risk?',
-                },
-                {
-                    'role': 'user',
-                    'content': """\
-<assistant_thinking>
-Interest-rate risk scales with duration, and duration rises with maturity, so the 10-year moves more per unit change in rates.
-</assistant_thinking>\
-""",
                 },
                 {'role': 'assistant', 'content': 'The 10-year Treasury has more interest-rate risk.'},
             ]
@@ -684,6 +690,7 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
             ]
         ),
         marks=_OPENAI_MARKS,
+        profile=_CARRIED_PROFILE,
     ),
     Case(
         'openai-chat-thinking-only-response',
@@ -707,6 +714,7 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
             ]
         ),
         marks=_OPENAI_MARKS,
+        profile=_CARRIED_PROFILE,
     ),
     Case(
         'openai-chat-two-thinkings-one-empty',
@@ -735,6 +743,7 @@ Longer maturity, longer duration.
             ]
         ),
         marks=_OPENAI_MARKS,
+        profile=_CARRIED_PROFILE,
     ),
     Case(
         'openai-chat-unsigned-opted-out',
@@ -789,20 +798,12 @@ The 10-year Treasury has more interest-rate risk.\
         'openai-responses-unsigned',
         _openai_responses_outbound,
         _UNSIGNED_HISTORY,
-        carrying_roles={'user'},
+        carrying_roles=set(),
         expected=snapshot(
             [
                 {
                     'role': 'user',
                     'content': 'Between a 2-year and a 10-year Treasury, which has more interest-rate risk?',
-                },
-                {
-                    'role': 'user',
-                    'content': """\
-<assistant_thinking>
-Interest-rate risk scales with duration, and duration rises with maturity, so the 10-year moves more per unit change in rates.
-</assistant_thinking>\
-""",
                 },
                 {'role': 'assistant', 'content': 'The 10-year Treasury has more interest-rate risk.'},
             ]
@@ -834,6 +835,7 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
             ]
         ),
         marks=_OPENAI_MARKS,
+        profile=_CARRIED_PROFILE,
     ),
     Case(
         'openai-responses-thinking-only-response',
@@ -857,6 +859,7 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
             ]
         ),
         marks=_OPENAI_MARKS,
+        profile=_CARRIED_PROFILE,
     ),
     Case(
         'openai-responses-two-thinkings-one-empty',
@@ -885,6 +888,7 @@ Longer maturity, longer duration.
             ]
         ),
         marks=_OPENAI_MARKS,
+        profile=_CARRIED_PROFILE,
     ),
     Case(
         'openai-responses-unsigned-opted-out',
@@ -996,7 +1000,7 @@ CASES = [
         'anthropic-unsigned',
         _anthropic_outbound,
         _UNSIGNED_HISTORY,
-        carrying_roles={'user'},
+        carrying_roles=set(),
         expected=snapshot(
             [
                 {
@@ -1004,19 +1008,6 @@ CASES = [
                     'content': [
                         {
                             'text': 'Between a 2-year and a 10-year Treasury, which has more interest-rate risk?',
-                            'type': 'text',
-                        }
-                    ],
-                },
-                {
-                    'role': 'user',
-                    'content': [
-                        {
-                            'text': """\
-<assistant_thinking>
-Interest-rate risk scales with duration, and duration rises with maturity, so the 10-year moves more per unit change in rates.
-</assistant_thinking>\
-""",
                             'type': 'text',
                         }
                     ],
@@ -1454,7 +1445,7 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
         'anthropic-signed-foreign',
         _anthropic_outbound,
         _SIGNED_FOREIGN_HISTORY,
-        carrying_roles={'user'},
+        carrying_roles=set(),
         expected=snapshot(
             [
                 {
@@ -1462,19 +1453,6 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
                     'content': [
                         {
                             'text': 'Between a 2-year and a 10-year Treasury, which has more interest-rate risk?',
-                            'type': 'text',
-                        }
-                    ],
-                },
-                {
-                    'role': 'user',
-                    'content': [
-                        {
-                            'text': """\
-<assistant_thinking>
-Interest-rate risk scales with duration, and duration rises with maturity, so the 10-year moves more per unit change in rates.
-</assistant_thinking>\
-""",
                             'type': 'text',
                         }
                     ],
@@ -1560,6 +1538,7 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
             ]
         ),
         marks=(pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed'),),
+        profile=_CARRIED_PROFILE,
     ),
     Case(
         'anthropic-no-thinking',
@@ -1649,25 +1628,19 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
             ]
         ),
         marks=(pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed'),),
+        profile=_CARRIED_PROFILE,
     ),
     Case(
         'bedrock-unsigned',
         _bedrock_outbound,
         _UNSIGNED_HISTORY,
-        carrying_roles={'user'},
+        carrying_roles=set(),
         expected=snapshot(
             [
                 {
                     'role': 'user',
                     'content': [
-                        {'text': 'Between a 2-year and a 10-year Treasury, which has more interest-rate risk?'},
-                        {
-                            'text': """\
-<assistant_thinking>
-Interest-rate risk scales with duration, and duration rises with maturity, so the 10-year moves more per unit change in rates.
-</assistant_thinking>\
-"""
-                        },
+                        {'text': 'Between a 2-year and a 10-year Treasury, which has more interest-rate risk?'}
                     ],
                 },
                 {'role': 'assistant', 'content': [{'text': 'The 10-year Treasury has more interest-rate risk.'}]},
@@ -1679,20 +1652,13 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
         'bedrock-signed-foreign',
         _bedrock_outbound,
         _SIGNED_FOREIGN_HISTORY,
-        carrying_roles={'user'},
+        carrying_roles=set(),
         expected=snapshot(
             [
                 {
                     'role': 'user',
                     'content': [
-                        {'text': 'Between a 2-year and a 10-year Treasury, which has more interest-rate risk?'},
-                        {
-                            'text': """\
-<assistant_thinking>
-Interest-rate risk scales with duration, and duration rises with maturity, so the 10-year moves more per unit change in rates.
-</assistant_thinking>\
-"""
-                        },
+                        {'text': 'Between a 2-year and a 10-year Treasury, which has more interest-rate risk?'}
                     ],
                 },
                 {'role': 'assistant', 'content': [{'text': 'The 10-year Treasury has more interest-rate risk.'}]},
@@ -1888,6 +1854,7 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
             ]
         ),
         marks=(pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed'),),
+        profile=_CARRIED_PROFILE,
     ),
     Case(
         'anthropic-mid-conversation-system',
@@ -1932,12 +1899,13 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
             ]
         ),
         marks=(pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed'),),
+        profile=_CARRIED_PROFILE,
     ),
     Case(
         'anthropic-thinking-only-response',
         _anthropic_outbound,
         _THINKING_ONLY_HISTORY,
-        carrying_roles={'user'},
+        carrying_roles=set(),
         expected=snapshot(
             [
                 {
@@ -1948,20 +1916,7 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
                             'type': 'text',
                         }
                     ],
-                },
-                {
-                    'role': 'user',
-                    'content': [
-                        {
-                            'text': """\
-<assistant_thinking>
-Interest-rate risk scales with duration, and duration rises with maturity, so the 10-year moves more per unit change in rates.
-</assistant_thinking>\
-""",
-                            'type': 'text',
-                        }
-                    ],
-                },
+                }
             ]
         ),
         marks=(pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed'),),
@@ -2006,6 +1961,7 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
             ]
         ),
         marks=(pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed'),),
+        profile=_CARRIED_PROFILE,
     ),
     Case(
         'bedrock-tool-result-turn',
@@ -2041,6 +1997,7 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
             ]
         ),
         marks=(pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed'),),
+        profile=_CARRIED_PROFILE,
     ),
     Case(
         'anthropic-unresolved-server-tool-still-carries-in-user-turn',
@@ -2093,6 +2050,7 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
             ]
         ),
         marks=(pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed'),),
+        profile=_CARRIED_PROFILE,
     ),
     Case(
         'anthropic-cache-point-keeps-boundary',
@@ -2128,6 +2086,7 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
             ]
         ),
         marks=(pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed'),),
+        profile=_CARRIED_PROFILE,
     ),
     Case(
         'anthropic-closing-tag-in-reasoning',
@@ -2161,6 +2120,7 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
             ]
         ),
         marks=(pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed'),),
+        profile=_CARRIED_PROFILE,
     ),
     Case(
         'bedrock-unsigned-opted-out',
@@ -2236,6 +2196,7 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
             ]
         ),
         marks=(pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed'),),
+        profile=_CARRIED_PROFILE,
     ),
     Case(
         'anthropic-system-only-request',
@@ -2279,25 +2240,19 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
             ]
         ),
         marks=(pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed'),),
+        profile=_CARRIED_PROFILE,
     ),
     Case(
         'bedrock-thinking-only-response',
         _bedrock_outbound,
         _THINKING_ONLY_HISTORY,
-        carrying_roles={'user'},
+        carrying_roles=set(),
         expected=snapshot(
             [
                 {
                     'role': 'user',
                     'content': [
-                        {'text': 'Between a 2-year and a 10-year Treasury, which has more interest-rate risk?'},
-                        {
-                            'text': """\
-<assistant_thinking>
-Interest-rate risk scales with duration, and duration rises with maturity, so the 10-year moves more per unit change in rates.
-</assistant_thinking>\
-"""
-                        },
+                        {'text': 'Between a 2-year and a 10-year Treasury, which has more interest-rate risk?'}
                     ],
                 }
             ]
@@ -2431,6 +2386,7 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
             ]
         ),
         marks=(pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed'),),
+        profile=_CARRIED_PROFILE,
     ),
     *_OPENAI_CASES,
 ]
@@ -2439,9 +2395,14 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
 @pytest.mark.parametrize('case', [pytest.param(c, id=c.id, marks=c.marks) for c in CASES])
 async def test_thinking_placement(case: Case):
     """Reasoning that can't ride the native channel reaches models that imitate formatting as user content
-    wrapped in an `assistant_thinking` tag, and every other model as assistant content in its own thinking tags."""
+    wrapped in an `assistant_thinking` tag, and every other model as assistant content in its own thinking tags.
+
+    Claude gets none of it from a model it can't verify, unless its profile turns `drops_carried_thinking` off.
+    """
+    history = copy.deepcopy(case.history)
     body = await case.outbound(case)
     assert body == case.expected
+    assert case.history == history
 
     # `ROLE_USER`/`ROLE_ASSISTANT` on the xAI wire, `user`/`assistant` on the others.
     assert {
@@ -2464,3 +2425,35 @@ def test_carried_thinking_goes_in_as_written() -> None:
 thinking about </assistant_thinking
 </assistant_thinking>\
 """)
+
+
+@pytest.mark.skipif(not anthropic_imports() or not openai_imports(), reason='anthropic or openai not installed')
+async def test_fallback_to_claude_drops_openai_reasoning(allow_model_requests: None):
+    """A fallback chain switches to Claude mid-run, so the drop is the model's own, not a per-run capability's."""
+    openai_client = MockOpenAI.create_mock(
+        [
+            openai_completion_message(
+                ChatCompletionMessage.model_validate(
+                    {'role': 'assistant', 'content': _ANSWER, 'reasoning_content': _REASONING}
+                )
+            ),
+            ModelAPIError('gpt-5', 'temporary failure'),
+        ]
+    )
+    anthropic_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=1, output_tokens=1))
+    )
+    agent = Agent(
+        FallbackModel(
+            OpenAIChatModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client)),
+            AnthropicModel('claude-opus-4-8', provider=AnthropicProvider(anthropic_client=anthropic_client)),
+        )
+    )
+    first = await agent.run(_QUESTION)
+    assert ThinkingPart(_REASONING, id='reasoning_content', provider_name='openai') in first.all_messages()[1].parts
+
+    await agent.run(_FOLLOW_UP, message_history=first.all_messages())
+
+    sent = json.dumps(get_mock_chat_completion_kwargs(anthropic_client)[0]['messages'])
+    assert _REASONING not in sent
+    assert _ANSWER in sent

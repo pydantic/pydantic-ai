@@ -3260,22 +3260,25 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         return []
 
     def _without_carried_thinking(self, messages: list[ModelMessage]) -> list[ModelMessage]:
-        """`messages` without the reasoning this adapter would replay in a user turn, where the profile drops it."""
-        if not self.profile.get('drops_carried_thinking', False) or not self._carried_thinking(messages):
+        """`messages` without the reasoning [`drops_carried_thinking`][pydantic_ai.profiles.ModelProfile.drops_carried_thinking] leaves out."""
+        if not self.profile.get('drops_carried_thinking', False) or not any(
+            self._drops_thinking(m, p) for m in messages if isinstance(m, ModelResponse) for p in m.parts
+        ):
             return messages
         return [
-            replace(
-                m,
-                parts=[
-                    p
-                    for p in m.parts
-                    if not (isinstance(p, ThinkingPart) and self._carries_thinking_in_user_turn(m, p))
-                ],
-            )
+            replace(m, parts=[p for p in m.parts if not self._drops_thinking(m, p)])
             if isinstance(m, ModelResponse)
             else m
             for m in messages
         ]
+
+    def _drops_thinking(self, message: ModelResponse, part: ModelResponsePart) -> bool:
+        """Whether `part` is reasoning from a model this one can't verify, which it would replay in a user turn."""
+        return (
+            isinstance(part, ThinkingPart)
+            and self._carries_thinking_in_user_turn(message, part)
+            and not self.accepts_stateless_artifacts(message, part)
+        )
 
     def _carries_thinking_in_user_turn(self, message: ModelResponse, part: ThinkingPart) -> bool:
         """Whether this adapter replays `part` of `message` as an `<assistant_thinking>` frame in a user turn.
