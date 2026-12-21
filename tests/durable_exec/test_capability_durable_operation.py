@@ -20,12 +20,13 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from typing import TYPE_CHECKING, Annotated, Any, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 import pytest
 from inline_snapshot import snapshot
 from pydantic import SecretStr, Tag
 from pydantic_core import PydanticSerializationError
+from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, AgentStreamEvent, FinalResultEvent, ModelMessage, ModelSettings
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
