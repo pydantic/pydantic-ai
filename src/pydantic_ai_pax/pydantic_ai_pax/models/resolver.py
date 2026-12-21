@@ -57,6 +57,21 @@ def _check_built(provider: str, built: Mapping[str, str], *, plugin: bool) -> No
             raise no_api_key(provider)
 
 
+def _runs_without_plugin(provider: str) -> bool:
+    """Whether `provider:` models build without a plugin: a Pax connection or login, or a core provider."""
+    from pydantic_ai.providers import infer_provider_class
+
+    if provider in (*CONNECTIONS, *LOGINS, 'github-copilot', *hosted.ENDPOINTS):
+        return True
+    try:
+        infer_provider_class(provider)
+    except ValueError:
+        return False
+    except ImportError:  # A known provider whose extra is missing.
+        pass
+    return True
+
+
 def _check_saved(store: SettingsStore, name: str) -> None:
     """Fail as resolving `name` does when `/model settings` saved a `base_url` or `api_key` it can't run with."""
     from pydantic_ai_pax.models.chains import chain_name
@@ -176,7 +191,8 @@ def model_has_credentials(
 
     Shares `ModelResolver`'s account pooling, saved-setting lookups and refusals, without building a model.
     `keys` are the `/keys` entry names, as `saved_key_names` reads them once for a pass over many models.
-    `plugin_providers` are the model prefixes registered by loaded plugins.
+    `plugin_providers` are the prefixes `ModelResolver.plugins()` serves; a prefix core and Pax don't know counts as a
+    plugin's either way, so only a plugin shadowing a core prefix needs to be named.
     """
     from pydantic_ai_pax.models.chains import chain_name
 
@@ -212,7 +228,9 @@ def model_has_credentials(
         built['base_url'] = ''
     if built:
         try:
-            _check_built(ref.provider, built, plugin=ref.provider in plugin_providers)
+            _check_built(
+                ref.provider, built, plugin=ref.provider in plugin_providers or not _runs_without_plugin(ref.provider)
+            )
         except UserError:
             return False
     if (

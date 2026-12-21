@@ -911,8 +911,6 @@ class SessionPlugins(Generic[DepsT]):
         entry.error = None
         self._process.built_from(loaded, module)
         await self._unload_included(entry, loaded)
-        if loaded.model_providers:
-            await self._refresh_model_filter()
         if process:
             await self._process.share(name, loaded, origin=self)
 
@@ -1041,23 +1039,6 @@ class SessionPlugins(Generic[DepsT]):
         entry.error = None
         self._process.claim(name, self)
         await self._unload_included(entry, loaded)
-        if loaded.model_providers:
-            await self._refresh_model_filter()
-
-    async def _refresh_model_filter(self) -> None:
-        """Re-filter `CoderPlugin`'s delegate model menu once a plugin adds model providers."""
-        from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
-
-        for name, loaded in list(self._loaded.items()):
-            if (
-                isinstance(loaded.plugin, CoderPlugin)
-                and not self._is_shared(name)
-                and await loaded.plugin.refresh_offered_models()
-            ):
-                updated = replace(loaded, capabilities=tuple(loaded.plugin.get_capabilities()))
-                self._process.rebuilt(loaded, updated)
-                self._loaded[name] = updated
-                self._entries[name].loaded = updated
 
     async def join_shared(self, name: str, loaded: LoadedPlugin[DepsT]) -> None:
         """`attach`, printing a failure on this session's console instead of raising it."""
