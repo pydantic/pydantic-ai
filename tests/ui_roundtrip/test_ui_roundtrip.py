@@ -57,7 +57,7 @@ import anyio
 import pytest
 from pydantic_core import to_jsonable_python
 
-from pydantic_ai import Agent, ModelRetry, RunContext, ToolOutput
+from pydantic_ai import Agent, ModelRequestNode, ModelRetry, RunContext, ToolOutput
 from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.messages import (
@@ -754,6 +754,16 @@ class _RequestScopedReminder(AbstractCapability[None]):
         return request_context
 
 
+@dataclass
+class _LoweredSystemPrompt(AbstractCapability[None]):
+    """Adds a system prompt to each run's first request from a node hook, so it's built as this capability's code."""
+
+    async def before_node_run(self, ctx: RunContext[None], *, node: Any) -> Any:
+        if isinstance(node, ModelRequestNode) and any(isinstance(p, UserPromptPart) for p in node.request.parts):
+            node.request.parts.append(SystemPromptPart('Planner notes: answer in one line.'))
+        return node
+
+
 def _image_script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     if _results_since_question(messages):
         return ModelResponse(parts=[TextPart('That is a tiny image.')])
@@ -814,6 +824,13 @@ _SERVER_OWN_SYSTEM_PROMPT = (
     "in `manage_system_prompt='server'` the stream never sends the server's own system prompt to the client, so "
     'client-held history lacks the copy of it that sanitizing the server-held history lowers; the reinjector adds the '
     "agent's prompt on the next turn either way"
+)
+
+
+_LOWERED_SYSTEM_PROMPT = (
+    "a system prompt a capability below `'operator'` built stays on the server, like a capability part, until there's "
+    'a carrier whose trust a client can\'t change (#11029): sent back, it would come back as the application\'s, so '
+    'client-held history loses it; server-held history keeps it'
 )
 
 
@@ -1080,6 +1097,18 @@ SCENARIOS = [
         id='request_scoped_system_prompt',
         script=_text_script,
         agent_kwargs={'capabilities': [_RequestScopedReminder()]},
+    ),
+    Scenario(
+        id='lowered_system_prompt',
+        script=_text_script,
+        agent_kwargs={'capabilities': [_LoweredSystemPrompt(id='planner').with_authority('none')]},
+        # Even when the frontend owns the system prompt, a capability's stays on the server.
+        adapter_kwargs={'manage_system_prompt': 'client'},
+        gaps=_gaps(
+            _LOWERED_SYSTEM_PROMPT,
+            *(('load', path, protocol) for path in PATHS for protocol in PROTOCOLS),
+            *_ALL_WIRE,
+        ),
     ),
     Scenario(id='multimodal_tool_return', script=_image_script, setup=_image_tools),
     Scenario(
@@ -1719,6 +1748,7 @@ def test_server_held_history_has_none_of_the_client_round_trip_gaps() -> None:
             'enqueued_messages',
             'enqueued_system_prompt',
             'forged_framework_voice',
+            'lowered_system_prompt',
             'mid_run_tool_addition',
             'no_output_feedback',
             'output_validation_feedback',

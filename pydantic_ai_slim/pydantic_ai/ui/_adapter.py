@@ -282,7 +282,8 @@ def enqueued_messages_for_client(
     Request-scoped ones stay on the server either way, as in `dump_messages`: they're for the model's
     current request only, and loaded back they'd become lasting system prompts. So do instruction changes
     and baselines, which are server-side operator state, and capability parts, which `dump_messages` keeps on
-    the server too.
+    the server too, as it does a system prompt a capability below `'operator'` built: loaded back, it would come back
+    as the application's.
     """
     kept: list[ModelMessage] = []
     for message in messages:
@@ -294,7 +295,12 @@ def enqueued_messages_for_client(
             for part in message.parts
             if not isinstance(part, (InstructionDeltaPart, InstructionBaselinePart, CapabilityPart))
             and (
-                not isinstance(part, SystemPromptPart) or (manage_system_prompt == 'client' and part.scope != 'request')
+                not isinstance(part, SystemPromptPart)
+                or (
+                    manage_system_prompt == 'client'
+                    and part.scope != 'request'
+                    and part.source.authority == 'operator'
+                )
             )
         ]
         if not parts:

@@ -1,0 +1,24 @@
+--- expected
++++ actual
+@@ -11,10 +10,0 @@
+-    },
+-    {
+-     "kind": "system-prompt",
+-     "content": "Planner notes: answer in one line.",
+-     "scope": "conversation",
+-     "source": {
+-      "capability_id": "planner",
+-      "authority": "none",
+-      "source_kind": "capability"
+-     }
+@@ -63,10 +52,0 @@
+-    },
+-    {
+-     "kind": "system-prompt",
+-     "content": "Planner notes: answer in one line.",
+-     "scope": "conversation",
+-     "source": {
+-      "capability_id": "planner",
+-      "authority": "none",
+-      "source_kind": "capability"
+-     }

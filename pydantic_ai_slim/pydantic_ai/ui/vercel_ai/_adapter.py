@@ -809,8 +809,9 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             match part:
                 case SystemPromptPart():
                     # A request-scoped prompt is for the model's current request only; loaded back, it would
-                    # come back as a lasting system prompt.
-                    if part.scope != 'request':
+                    # come back as a lasting system prompt. One a capability below `'operator'` built stays in trusted
+                    # server-side history like a capability part: loaded back, it would come back as the application's.
+                    if part.scope != 'request' and part.source.authority == 'operator':
                         _add_segment(segments, 'system', TextUIPart(text=part.content, state='done'))
                 case UserPromptPart():
                     _add_segment(segments, 'user', *_convert_user_prompt_part(part, starts_new_prompt=seen_user_prompt))

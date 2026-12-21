@@ -734,8 +734,9 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         for part in msg.parts:
             if isinstance(part, SystemPromptPart):
                 # A request-scoped prompt is for the model's current request only; loaded back, it would
-                # come back as a lasting system prompt.
-                if part.scope != 'request':
+                # come back as a lasting system prompt. One a capability below `'operator'` built stays in trusted
+                # server-side history like a capability part: loaded back, it would come back as the application's.
+                if part.scope != 'request' and part.source.authority == 'operator':
                     _flush_user_content(context)
                     context.system_content.append(part.content)
                 continue
