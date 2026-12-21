@@ -358,8 +358,8 @@ class SettingsStore:
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
             if settings:
                 connection.execute('INSERT INTO model_settings VALUES (?, ?)', (name, setting_json(settings)))
-            for model, before in dependents.items():
-                if _model_connection_settings(connection, model, _stored_model_settings(connection, model)) != before:
+            for model, expected in dependents.items():
+                if _model_connection_settings(connection, model, _stored_model_settings(connection, model)) != expected:
                     raise ValueError(
                         f'Cannot duplicate {source!r}: dependent model {model!r} would use different connection '
                         'settings. Set explicit endpoint and API-key references for it first. Nothing was changed.'

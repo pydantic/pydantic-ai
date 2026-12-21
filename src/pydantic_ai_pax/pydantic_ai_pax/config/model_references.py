@@ -32,7 +32,7 @@ def _plugin_model_references(settings: JsonValue) -> set[str]:
 
 def model_references(values: Mapping[str, JsonValue], *, plugins: Iterable[JsonValue] = ()) -> set[str]:
     """Live model selections in preferences and known plugin settings, excluding historical identities."""
-    models = {value for key in MODEL_REFERENCES[:-1] if isinstance(value := values.get(key), str)}
+    models = {value for key in MODEL_PREFERENCES if isinstance(value := values.get(key), str)}
     chains = values.get('models.chains')
     if isinstance(chains, dict):
         for members in chains.values():

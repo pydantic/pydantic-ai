@@ -48,11 +48,15 @@ async def create_custom_model(context: CommandContext, dialogs: Dialogs, *, prov
             context.store, f'{provider}:{model_id}', model_id, validate=partial(context.validate, 'model')
         )
 
+    note = ''
     while True:
         model_id = await dialogs.text(
             title='Custom model: provider model ID',
             label='Provider model ID',
-            description=f'The exact ID sent to {provider}, without its provider prefix. It does not have to appear in the catalog.',
+            description=(
+                f'The exact ID sent to {provider}, without its provider prefix. '
+                f'It does not have to appear in the catalog.{note}'
+            ),
             check=problem,
         )
         if not model_id:
@@ -72,5 +76,6 @@ async def create_custom_model(context: CommandContext, dialogs: Dialogs, *, prov
         try:
             await to_thread.run_sync(partial(context.store.add_model, name=name, settings=settings))
         except ValueError:
+            note = f' `{name}` was saved elsewhere meanwhile; choose another ID.'
             continue
         return name

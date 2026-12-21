@@ -58,7 +58,7 @@ class CommandContext:
     Differs for a plugin's `settings_from`, and for a chain, which shows its first model's; when a chain runs,
     its overrides apply to every model, and each model gets its own family's defaults.
     """
-    _model_contexts: Callable[[], Sequence['CommandContext']] = lambda: ()
+    model_contexts: Callable[[], Sequence['CommandContext']] = lambda: ()
     """Other live contexts sharing this model store, read when duplicate checks live references."""
     edits: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     """Held by each save, so the terminal's `/set` menu, typed commands, and the web UI, each on its own thread, never lose one."""
@@ -237,10 +237,10 @@ class CommandContext:
 
         return chains(self.store, self.settings)
 
-    def _live_model_references(self) -> set[str]:
+    def live_model_references(self) -> set[str]:
         """Every model ID referenced by this session, the other live sessions, or their projects."""
         referenced: set[str] = set()
-        for context in (self, *self._model_contexts()):
+        for context in (self, *self.model_contexts()):
             referenced.update(model_references(context.project.overrides))
             referenced.update(
                 model_references(

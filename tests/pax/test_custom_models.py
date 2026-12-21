@@ -17,7 +17,7 @@ from termflow.tui.textinput import TextInputResult
 
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
-from pydantic_ai_pax.config.model_references import _plugin_model_references, model_references  # pyright: ignore[reportPrivateUsage] -- same package
+from pydantic_ai_pax.config.model_references import model_references
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.ui.menus import model_menu
@@ -85,6 +85,8 @@ async def test_custom_model_wizard_reasks_the_id_when_the_name_is_taken_at_save(
     dialogs = ScriptedDialogs([Type(text='taken'), Type(text='Work'), Type(text='free'), Type(text='Work')])
     assert await create_custom_model(context, dialogs, provider='openai') == 'openai:free'
     assert not dialogs.unused
+    retry = dialogs.asked[2]
+    assert retry.kind == 'text' and '`openai:taken` was saved elsewhere meanwhile' in retry.description
     assert context.store.model_settings('openai:free') == {'display_name': 'Work'}
     assert context.store.model_settings('openai:taken') == {}
 
@@ -329,7 +331,7 @@ def test_every_builtin_plugin_model_field_is_in_the_duplicate_reference_inventor
                         samples.append({name: {'w': {'model': sentinel}}})
     assert len(samples) >= 3
     for sample in samples:
-        assert sentinel in _plugin_model_references(sample)
+        assert sentinel in model_references({}, plugins=[sample])
 
 
 def test_add_model_with_settings_refuses_a_taken_name(tmp_path: Path) -> None:

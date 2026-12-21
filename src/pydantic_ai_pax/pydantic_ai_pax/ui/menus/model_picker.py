@@ -391,7 +391,7 @@ async def _duplicate_model(context: CommandContext, request: DuplicateModel, run
                 context.store.duplicate_model,
                 source=request.name,
                 name=name,
-                live_models=context._live_model_references(),  # pyright: ignore[reportPrivateUsage] -- same package
+                live_models=context.live_model_references(),
             )
         )
     except ValueError as exc:

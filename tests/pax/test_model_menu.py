@@ -612,7 +612,7 @@ async def test_duplicate_refuses_when_another_sessions_model_would_change_endpoi
         store=context.store,
         apply_setting=lambda key, settings: None,
     )
-    context._model_contexts = lambda: [other]  # pyright: ignore[reportPrivateUsage] -- same package
+    context.model_contexts = lambda: [other]
     # The other session's model reaches the store only through its startup sync; drop that
     # entry so the reference exists only in the other session's live settings.
     assert context.store.remove_model(name='openai@work:dest')
