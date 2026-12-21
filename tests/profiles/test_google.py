@@ -392,22 +392,30 @@ def test_gemma_thinking_support(model_name: str, supports_thinking: bool):
     assert profile.get('google_supports_strict_tool_definition') is False
 
 
-def test_google_sampling_params_ignored_on_documented_models():
-    for model_name in (
+@pytest.mark.parametrize(
+    'model_name',
+    [
         'gemini-3.5-flash',
         'gemini-3.5-flash-lite',
         'gemini-3.6-flash',
         'gemini-3.7-flash',
         'gemini-3.8-flash',
+        'gemini-4',
         'gemini-4-argon',
-    ):
-        profile = google_model_profile(model_name)
-        assert profile is not None
-        assert profile.get('google_ignores_sampling_params') is True
+        # Resource-name spellings of a documented model are the same model.
+        'models/gemini-3.8-flash',
+        'publishers/google/models/gemini-3.6-flash',
+    ],
+)
+def test_google_sampling_params_ignored_on_documented_models(model_name: str):
+    profile = google_model_profile(model_name)
+    assert profile is not None
+    assert profile.get('google_ignores_sampling_params') is True
 
 
-def test_google_sampling_params_sent_on_uncovered_models():
-    for model_name in (
+@pytest.mark.parametrize(
+    'model_name',
+    [
         'gemini-2.0-flash',
         'gemini-2.5-flash',
         'gemini-3.0-flash',
@@ -415,13 +423,25 @@ def test_google_sampling_params_sent_on_uncovered_models():
         # A non-Flash Gemini 3.6 name is outside Google's documented list.
         'gemini-3.6-pro',
         'brand-new-model-name',
-    ):
-        profile = google_model_profile(model_name)
-        assert profile is not None
-        assert profile.get('google_ignores_sampling_params', False) is False
+    ],
+)
+def test_google_sampling_params_sent_on_uncovered_models(model_name: str):
+    profile = google_model_profile(model_name)
+    assert profile is not None
+    assert profile.get('google_ignores_sampling_params', False) is False
 
 
-def test_google_interactions_declares_sampling_params_on_documented_models():
-    profile = google_interactions_model_profile('gemini-3.8-flash')
-    assert profile.get('google_ignores_sampling_params') is True
-    assert google_interactions_model_profile('gemini-2.5-flash').get('google_ignores_sampling_params', False) is False
+@pytest.mark.parametrize(
+    ('model_name', 'ignores_sampling_params'),
+    [
+        ('gemini-3.8-flash', True),
+        ('models/gemini-3.8-flash', True),
+        ('gemini-2.5-flash', False),
+    ],
+)
+def test_google_interactions_declares_sampling_params_on_documented_models(
+    model_name: str, ignores_sampling_params: bool
+):
+    assert google_interactions_model_profile(model_name).get('google_ignores_sampling_params', False) is (
+        ignores_sampling_params
+    )

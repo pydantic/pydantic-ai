@@ -408,7 +408,7 @@ _SAMPLING_PARAM_IGNORING_MODEL_PREFIXES = (
     'gemini-3.6-flash',
     'gemini-3.7-flash',
     'gemini-3.8-flash',
-    'gemini-4-',
+    'gemini-4',
 )
 """Model name prefixes whose generation config Google documents as ignoring `temperature`, `top_p` and `top_k`.
 
@@ -423,8 +423,12 @@ keeps `temperature`, `top_p` and `top_k` in the request.
 
 def _set_google_ignores_sampling_params(profile: GoogleModelProfile, model_name: str) -> None:
     """Set `google_ignores_sampling_params` on the profile when the model ignores `temperature`, `top_p`, and `top_k`."""
-    if model_name.startswith(_SAMPLING_PARAM_IGNORING_MODEL_PREFIXES):
+    if model_name.rsplit('/', 1)[-1].startswith(_SAMPLING_PARAM_IGNORING_MODEL_PREFIXES):
         profile['google_ignores_sampling_params'] = True
+
+
+_IGNORED_SAMPLING_PARAMS = frozenset({'temperature', 'top_p', 'top_k'})
+"""The sampling settings `google_ignores_sampling_params` models ignore, for both Google model classes."""
 
 
 _GOOGLE_CLOUD_SAMPLING_PARAM_SENDING_PREFIXES = ('gemini-3.5-flash',)
@@ -436,6 +440,13 @@ for Gemini 3.5 Flash only that `topK` is fixed at 64:
 documents the same models as ignoring them (see `_SAMPLING_PARAM_IGNORING_MODEL_PREFIXES`), so the route-specific
 default belongs in each model's `_instance_profile_defaults`, where a user's `profile=` still overrides it.
 """
+
+
+def _with_google_cloud_sampling_params(profile: ModelProfile, model_name: str) -> ModelProfile:
+    """`profile` for Google Cloud, where the Gemini 3.5 models keep sending the sampling parameters (see the prefixes above)."""
+    if model_name.rsplit('/', 1)[-1].startswith(_GOOGLE_CLOUD_SAMPLING_PARAM_SENDING_PREFIXES):
+        return merge_profile(profile, GoogleModelProfile(google_ignores_sampling_params=False))
+    return profile
 
 
 def _thinks_by_default(
@@ -546,7 +557,9 @@ def _with_google_cloud_media_types(profile: ModelProfile) -> ModelProfile:
 def google_cloud_model_profile(model_name: str) -> ModelProfile | None:
     """Get the model profile for a Google model served by Vertex AI."""
     profile = google_model_profile(model_name)
-    return None if profile is None else _with_google_cloud_media_types(profile)
+    if profile is None:
+        return None
+    return _with_google_cloud_media_types(_with_google_cloud_sampling_params(profile, model_name))
 
 
 def _set_gemini_file_input(profile: ModelProfile, *, is_gemma: bool, is_gemini_2_5: bool) -> None:

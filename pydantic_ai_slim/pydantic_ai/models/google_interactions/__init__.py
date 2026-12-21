@@ -60,8 +60,9 @@ from ...native_tools import (
 )
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ...profiles.google import (
-    _GOOGLE_CLOUD_SAMPLING_PARAM_SENDING_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+    _IGNORED_SAMPLING_PARAMS,  # pyright: ignore[reportPrivateUsage]
     GoogleModelProfile,
+    _with_google_cloud_sampling_params,  # pyright: ignore[reportPrivateUsage]
     google_interactions_model_profile,
 )
 from ...providers import Provider, infer_provider
@@ -205,13 +206,6 @@ class GoogleInteractionsModel(Model[Client]):
         {'top_k', 'presence_penalty', 'frequency_penalty', 'logit_bias', 'parallel_tool_calls', 'max_retries'}
     )
 
-    def _unsupported_settings(self) -> frozenset[str]:
-        """Extend the class-level ignores with the sampling params this model ignores (see the profile)."""
-        unsupported = self.unsupported_settings
-        if self.profile.get('google_ignores_sampling_params', False):
-            unsupported = unsupported | {'temperature', 'top_p', 'top_k'}
-        return unsupported
-
     def __init__(
         self,
         model_name: GoogleInteractionsModelName,
@@ -274,9 +268,15 @@ class GoogleInteractionsModel(Model[Client]):
                 profile,
                 GoogleModelProfile(google_supports_computer_use=False, supports_system_prompts_before_user_turn=False),
             )
-            if self.model_name.rsplit('/', 1)[-1].startswith(_GOOGLE_CLOUD_SAMPLING_PARAM_SENDING_PREFIXES):
-                profile = merge_profile(profile, GoogleModelProfile(google_ignores_sampling_params=False))
+            profile = _with_google_cloud_sampling_params(profile, self.model_name)
         return _google_common.with_deprecation(self.model_name, profile, google_cloud=google_cloud)
+
+    def _unsupported_settings(self) -> frozenset[str]:
+        """Extend the class-level ignores with the sampling params this model ignores (see the profile)."""
+        unsupported = self.unsupported_settings
+        if self.profile.get('google_ignores_sampling_params', False):
+            unsupported = unsupported | _IGNORED_SAMPLING_PARAMS
+        return unsupported
 
     @cached_property
     def profile(self) -> GoogleModelProfile:

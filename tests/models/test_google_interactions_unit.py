@@ -406,6 +406,48 @@ def test_sampling_params_by_route(model_name: str, google_cloud: bool, ignores_s
 
 
 @pytest.mark.parametrize(
+    ('model_name', 'google_cloud', 'sent'),
+    [
+        ('gemini-3.5-flash', True, True),
+        ('gemini-3.5-flash-lite', True, True),
+        ('gemini-3.6-flash', True, False),
+    ],
+)
+def test_sampling_params_cloud_generation_config(model_name: str, google_cloud: bool, sent: bool):
+    """The generation-config builder keeps sending on Google Cloud for the 3.5 models and omits from 3.6 on."""
+    model = GoogleInteractionsModel(model_name, provider=GoogleCloudProvider(api_key='test-key'))
+    config = model._generation_config(  # pyright: ignore[reportPrivateUsage]
+        {'temperature': 0.5, 'top_p': 0.9}, ModelRequestParameters()
+    )
+    if sent:
+        assert config.get('temperature') == 0.5
+        assert config.get('top_p') == 0.9
+    else:
+        assert 'temperature' not in config
+        assert 'top_p' not in config
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'google_cloud', 'override', 'ignores_sampling_params'),
+    [
+        ('gemini-3.8-flash', False, False, False),
+        ('gemini-2.5-flash', False, True, True),
+        ('gemini-3.5-flash', True, True, True),
+    ],
+)
+def test_sampling_params_profile_override(
+    model_name: str, google_cloud: bool, override: bool, ignores_sampling_params: bool
+):
+    """A user `profile=` wins over both the model-name declaration and the Google Cloud default."""
+    provider = GoogleCloudProvider(api_key='test-key') if google_cloud else GoogleProvider(api_key='test-key')
+    model = GoogleInteractionsModel(
+        model_name, provider=provider, profile=GoogleModelProfile(google_ignores_sampling_params=override)
+    )
+    assert model.profile.get('google_ignores_sampling_params', False) is ignores_sampling_params
+    assert ('temperature' in model._unsupported_settings()) is ignores_sampling_params  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
     ('model_name', 'profile', 'supports_native'),
     [
         ('gemini-3.8-flash', None, False),

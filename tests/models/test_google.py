@@ -160,6 +160,7 @@ with try_import() as imports_successful:
         _metadata_as_usage,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+    from pydantic_ai.profiles.google import GoogleModelProfile
     from pydantic_ai.providers.gateway import gateway_provider
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
@@ -1120,6 +1121,28 @@ def test_google_sampling_params_by_route(model_name: str, google_cloud: bool, ig
     )
     model = GoogleModel(model_name, provider=provider)
     assert model.profile.get('google_ignores_sampling_params', False) is ignores_sampling_params
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'google_cloud', 'override', 'ignores_sampling_params'),
+    [
+        # A user `profile=` wins over both the model-name declaration and the Google Cloud default.
+        ('gemini-3.8-flash', False, False, False),
+        ('gemini-2.5-flash', False, True, True),
+        ('gemini-3.5-flash', True, True, True),
+    ],
+)
+def test_google_sampling_params_profile_override(
+    model_name: str, google_cloud: bool, override: bool, ignores_sampling_params: bool
+):
+    provider: GoogleProvider | GoogleCloudProvider = (
+        GoogleCloudProvider(api_key='test-key') if google_cloud else GoogleProvider(api_key='key')
+    )
+    model = GoogleModel(
+        model_name, provider=provider, profile=GoogleModelProfile(google_ignores_sampling_params=override)
+    )
+    assert model.profile.get('google_ignores_sampling_params', False) is ignores_sampling_params
+    assert ('temperature' in model._unsupported_settings()) is ignores_sampling_params  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_google_model_safety_settings(allow_model_requests: None, google_provider: GoogleProvider):
@@ -8018,7 +8041,8 @@ async def test_google_sampling_params_omitted_on_documented_models(
     )
     await Agent(model, model_settings={'temperature': 0.5, 'top_p': 0.9, 'top_k': 40}).run('Hello')
 
-    generation_config = cast(dict[str, Any], request_capture.body(':generateContent')['generationConfig'])
+    generation_config = request_capture.body(':generateContent')['generationConfig']
+    assert isinstance(generation_config, dict)
     if sent:
         assert generation_config['temperature'] == 0.5
         assert generation_config['topP'] == 0.9
@@ -8027,6 +8051,56 @@ async def test_google_sampling_params_omitted_on_documented_models(
         assert 'temperature' not in generation_config
         assert 'topP' not in generation_config
         assert 'topK' not in generation_config
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'sent'),
+    [
+        # Google Cloud documents the parameters ignored only from Gemini 3.6 Flash on, so the
+        # config builder (the one code path every GoogleModel request shape goes through) keeps
+        # sending them for the 3.5 models there. A Vertex client carries no mock transport, so
+        # these cells pin the builder the HTTP seam cannot reach.
+        ('gemini-3.5-flash', True),
+        ('gemini-3.5-flash-lite', True),
+        ('gemini-3.6-flash', False),
+    ],
+)
+async def test_google_sampling_params_cloud_config_builder(model_name: str, sent: bool):
+    model = GoogleModel(
+        model_name,
+        provider=GoogleCloudProvider(client=Client(vertexai=True, project='p', location='global')),
+    )
+    _, config = await model._build_content_and_config(  # pyright: ignore[reportPrivateUsage]
+        [ModelRequest.user_text_prompt('Hello')],
+        {'temperature': 0.5, 'top_p': 0.9, 'top_k': 40},
+        ModelRequestParameters(),
+    )
+
+    if sent:
+        assert config.get('temperature') == 0.5
+        assert config.get('top_p') == 0.9
+        assert config.get('top_k') == 40
+    else:
+        assert config.get('temperature') is None
+        assert config.get('top_p') is None
+        assert config.get('top_k') is None
+
+
+async def test_google_sampling_params_omitted_live(
+    allow_model_requests: None, gemini_api_key: str, request_capture: RequestCapture
+):
+    """The recorded request for a documented model carries none of the ignored sampling parameters."""
+    model = GoogleModel(
+        'gemini-3.8-flash',
+        provider=GoogleProvider(api_key=gemini_api_key, http_client=request_capture.http_client(timeout=30)),
+    )
+    await Agent(model, model_settings={'temperature': 0.5, 'top_p': 0.9, 'top_k': 40}).run('Hello')
+
+    generation_config = request_capture.body(':generateContent')['generationConfig']
+    assert isinstance(generation_config, dict)
+    assert 'temperature' not in generation_config
+    assert 'topP' not in generation_config
+    assert 'topK' not in generation_config
 
 
 @pytest.mark.parametrize('stream', [False, True])

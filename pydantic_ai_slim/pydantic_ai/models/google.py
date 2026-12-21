@@ -75,9 +75,10 @@ from ..native_tools import (
 from ..output import OutputObjectDefinition
 from ..profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ..profiles.google import (
-    _GOOGLE_CLOUD_SAMPLING_PARAM_SENDING_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+    _IGNORED_SAMPLING_PARAMS,  # pyright: ignore[reportPrivateUsage]
     GoogleModelProfile,
     _with_google_cloud_media_types,  # pyright: ignore[reportPrivateUsage]
+    _with_google_cloud_sampling_params,  # pyright: ignore[reportPrivateUsage]
 )
 from ..providers import Provider, infer_provider
 from ..settings import ModelSettings, ServiceTier, ThinkingEffort, ToolChoiceScalar
@@ -768,6 +769,7 @@ class GoogleModel(Model[Client]):
         (<https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/content-generation-parameters>),
         unlike the Gemini API, which documents the 3.5 models as ignoring them too. A user who has checked a
         model on Google Cloud can turn the omission back on with `profile=`.
+
         On the Gemini API, `gemini-2.5-flash-lite` also gets `google_minimal_thinking_budget=512`, and `gemini-2.5-flash`
         gets `thinking_always_enabled`, so `thinking=False` sends the minimum `thinking_budget` that its reroute target
         accepts instead of 0.
@@ -780,9 +782,7 @@ class GoogleModel(Model[Client]):
             profile = merge_profile(
                 profile, GoogleModelProfile(google_supports_batch_api=False, google_supports_computer_use=False)
             )
-            if self._model_name.rsplit('/', 1)[-1].startswith(_GOOGLE_CLOUD_SAMPLING_PARAM_SENDING_PREFIXES):
-                profile = merge_profile(profile, GoogleModelProfile(google_ignores_sampling_params=False))
-            return _with_google_cloud_media_types(profile)
+            return _with_google_cloud_media_types(_with_google_cloud_sampling_params(profile, self._model_name))
         profile = merge_profile(
             profile, GoogleModelProfile(google_supports_batch_api=True, google_supports_penalties=False)
         )
@@ -806,7 +806,7 @@ class GoogleModel(Model[Client]):
             unsupported = unsupported | {'frequency_penalty', 'presence_penalty'}
         if not self.profile.get('google_ignores_sampling_params', False):
             return unsupported
-        return unsupported | {'temperature', 'top_p', 'top_k'}
+        return unsupported | _IGNORED_SAMPLING_PARAMS
 
     @cached_property
     def profile(self) -> GoogleModelProfile:
