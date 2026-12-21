@@ -922,6 +922,21 @@ class TestFreehandEditableTranscript:
         assert [(part['part_kind'], part['content']) for part in first_edit] == [('capability', 'SUMMARY ONE')]
         assert summary.record_id != first_edit[0]['record_id']
 
+    async def test_run_ending_on_an_output_tool_writes_the_final_turn(self, tmp_path: Path) -> None:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            [output_tool] = info.output_tools
+            return ModelResponse(parts=[ToolCallPart(output_tool.name, {'response': 42})])
+
+        agent = Agent(
+            FunctionModel(respond),
+            output_type=int,
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='transcript.json', meter=False)],
+        )
+        assert (await agent.run('answer')).output == 42
+        on_disk = ModelMessagesTypeAdapter.validate_json((tmp_path / 'transcript.json').read_bytes())
+        assert [m.kind for m in on_disk] == ['request', 'response', 'request']
+        assert isinstance(on_disk[-1].parts[0], ToolReturnPart)
+
     async def test_empty_conversation_id_uses_the_shared_default_path(self, tmp_path: Path) -> None:
         agent = Agent(
             FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
@@ -947,7 +962,7 @@ class TestFreehandEditableTranscript:
                         },
                     ]
                 ),
-                'transcript ends with unanswered tool call(s)',
+                'unanswered tool call(s) before next assistant response',
                 id='unanswered-call',
             ),
             pytest.param(True, '[]', 'transcript must contain at least one message', id='emptied'),

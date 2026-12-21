@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 import anyio.to_thread
 from pydantic import TypeAdapter, ValidationError
 
+from pydantic_ai import DeferredToolRequests
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, ValidatedToolArgs, durable_operation
 from pydantic_ai.exceptions import ModelHTTPError, RetryModelRequest
 from pydantic_ai.messages import (
@@ -69,6 +70,7 @@ from pydantic_ai_harness.freehand._instructions import (
 
 if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
+    from pydantic_ai.run import AgentRunResult
 
 __all__ = (
     'FreehandEditedTranscriptPart',
@@ -1240,15 +1242,22 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
         response: ModelResponse,
     ) -> ModelResponse:
-        """Confirm an edited transcript once accepted, record the turn anchor, and persist final responses."""
+        """Confirm an edited transcript once accepted and record the turn anchor."""
         state = self._state(ctx)
         state.edit_pending = False
-        if response.tool_calls:
-            state.turn_tool_call_ids = tuple(call.tool_call_id for call in response.tool_calls)
-        else:
-            state.turn_tool_call_ids = None
-            await self._persist_transcript(ctx, state, [*ctx.messages, response])
+        state.turn_tool_call_ids = tuple(call.tool_call_id for call in response.tool_calls) or None
         return response
+
+    async def after_run(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        result: AgentRunResult[Any],
+    ) -> AgentRunResult[Any]:
+        """Write the finished turn; a deferred-tool ending stays unwritten until its results resume the run."""
+        if not isinstance(result.output, DeferredToolRequests):
+            await self._persist_transcript(ctx, self._state(ctx), result.all_messages())
+        return result
 
     async def before_tool_execute(
         self,
