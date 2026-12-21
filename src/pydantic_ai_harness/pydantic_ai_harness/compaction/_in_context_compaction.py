@@ -5,7 +5,6 @@ from __future__ import annotations
 import html
 from collections.abc import Iterator, Sequence
 from contextlib import suppress
-from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass, replace
 from itertools import islice
 from typing import Literal
@@ -230,8 +229,8 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
     The record request counts as a request of the run, against its `request_limit` too, and on a compaction asked for
     automatically (any reason but `'manual'` or `'context_overflow'`) it's not made when it would leave no request after
     the one being compacted for. With `count_tokens_before_request`, its input tokens are counted ahead of it and
-    checked against the run's token limits, though not `cost_limit`: over one, or when counting fails, an automatic compaction leaves the
-    request to the next capability that compacts, and a `'manual'` one raises.
+    checked against the run's token limits, though not `cost_limit`: over one, or when counting fails, an automatic
+    compaction leaves the request to the next capability that compacts, and a `'manual'` one raises.
 
     ```python
     from pydantic_ai import Agent
@@ -328,8 +327,9 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
         """With `count_tokens_before_request`, whether the record request is over a token limit, counted ahead of it.
 
         The record request carries the whole history, so it's the one most likely to be over a limit. Its counted
-        input tokens are checked against the token limits, not `cost_limit`. Over one, or when counting fails, a `'manual'` compaction raises, and
-        any other leaves the request to the next capability, recorded on a `compact_messages` span.
+        input tokens are checked against the token limits, not `cost_limit`. Over one, or when counting fails, a
+        `'manual'` compaction raises, and any other leaves the request to the next capability, recorded on a
+        `compact_messages` span.
         """
         if limits is None or not limits.count_tokens_before_request:
             return False
@@ -430,7 +430,7 @@ async def _counted_over_limit(
     # The request sent afterwards warns about settings the model ignores, so counting doesn't warn again, as in core.
     with suppress_unsupported_setting_warnings():
         counted = await model.count_tokens(sent, settings, parameters)
-    usage = deepcopy(nested_usage(ctx).usage)
+    usage = nested_usage(ctx).usage
     usage.incr(counted)
     try:
         limits.check_per_request_input_tokens(counted.input_tokens)
