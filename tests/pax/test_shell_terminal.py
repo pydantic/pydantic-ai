@@ -7,8 +7,8 @@ import os
 import signal
 import struct
 import sys
-from collections.abc import Callable, Generator, Iterator
-from contextlib import AbstractContextManager, contextmanager, suppress
+from collections.abc import AsyncGenerator, Callable, Generator, Iterator
+from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 
 import anyio
@@ -16,6 +16,7 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai.messages import ModelRequestPart, ToolResultSource
+from pydantic_ai_pax.cli.bang_lines import BangLine
 from pydantic_ai_pax.cli.shell_passthrough import run_shell_command
 from pydantic_ai_pax.cli.shell_terminal import PtyRun, Terminal, TerminalText, attached_terminal, ctrl_c_as_key
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
@@ -196,6 +197,65 @@ async def test_full_screen_program_gets_the_terminal(user: int) -> None:
     assert 'Exit code 3 (' in shown
     for hidden in ('FULL', 'got:', 'oops'):
         assert hidden not in shown
+
+
+async def test_a_line_beside_the_editor_leaves_it_the_keys(terminal: tuple[int, int], tmp_path: Path) -> None:
+    """With the editor live, the terminal stays cooked for it, the row shows the output, and `line` stops the command."""
+    import termios
+
+    _, clai = terminal
+    cooked = termios.ICANON | termios.ECHO
+    line = BangLine('cmd', started=0.0)
+    console = io.StringIO()
+    task = asyncio.create_task(
+        run_shell_command(
+            "printf '\\033[31mred\\033[0m\\n'; exec sleep 30",
+            console=Console(file=console),
+            interrupts=Interrupts(),
+            cwd=tmp_path,
+            line=line,
+            released=_unexpected_release,
+        )
+    )
+    await _console_shows(console, 'red\n')
+    assert termios.tcgetattr(clai)[3] & cooked == cooked
+    assert line.activity == 'red'
+    line.cancel()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        assert _output_text(await task).startswith('Interrupted\n')
+
+
+@asynccontextmanager
+async def _unexpected_release() -> AsyncGenerator[None]:
+    raise AssertionError('the command never went full screen')  # pragma: no cover
+    yield  # pragma: no cover
+
+
+async def test_a_line_going_full_screen_gets_the_terminal_once_the_editor_leaves(user: int) -> None:
+    events: list[str] = []
+
+    @asynccontextmanager
+    async def released() -> AsyncGenerator[None]:
+        events.append('editor off')
+        yield
+        events.append('editor back')
+
+    command = "printf 'before\\n'; printf '\\033[?1049hFULL'; printf '\\033[?1049l'; exit 3"
+    console = io.StringIO()
+    screen = bytearray()
+    with _recorded_hold(events):
+        parts = await run_shell_command(
+            command,
+            console=Console(file=console),
+            interrupts=Interrupts(),
+            cwd=Path.cwd(),
+            line=BangLine(command, started=0.0),
+            released=released,
+        )
+    await _screen_shows(user, b'\x1b[?1049hFULL\x1b[?1049l', screen)
+    assert events == ['editor off', 'hold leave_screen=True', 'release', 'editor back']
+    _assert_interactive(parts, command, 'Exit code 3')
+    assert 'before\n' in console.getvalue()
 
 
 async def test_cancelling_a_full_screen_program_restores_the_terminal(

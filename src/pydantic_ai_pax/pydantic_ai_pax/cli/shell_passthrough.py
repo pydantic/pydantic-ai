@@ -10,16 +10,19 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from types import FrameType
 from typing import TYPE_CHECKING
 
+import anyio
 from rich.console import Console
 from rich.text import Text
 
 from pydantic_ai.messages import ModelRequestPart, ToolResultSource
 from pydantic_ai.workspaces import CommandResult, Workspace
+from pydantic_ai_pax.cli.bang_lines import BangLine
 from pydantic_ai_pax.cli.shell_terminal import (
     COMMAND_ENVIRONMENT,
     PtyRun,
@@ -81,8 +84,9 @@ def _uncaptured(command: str, *, exit_code: int | None, status: str) -> list[Mod
 class _ShellOutput(asyncio.SubprocessProtocol):
     """Observe shell exit independently of descendants keeping its output pipes open."""
 
-    def __init__(self, *, console: Console) -> None:
+    def __init__(self, *, console: Console, line: BangLine | None = None) -> None:
         self.console = console
+        self.line = line
         self.pty: PtyRun | None = None
         self.stdout, self.stderr = io.StringIO(), io.StringIO()
         self.exited, self.closed = asyncio.Event(), asyncio.Event()
@@ -99,7 +103,9 @@ class _ShellOutput(asyncio.SubprocessProtocol):
             captured.write(text[:remaining])
             if len(text) > remaining:
                 captured.write(_truncated())
-        if text:
+        if text and self.line is not None:
+            self.line.output(text)
+        if text and (self.line is None or self.line.echo):
             # A printed file may hold terminal controls; none reach the terminal live.
             self.console.print(
                 terminal_text(text, keep='\n\t\r'), end='', markup=False, highlight=False, soft_wrap=True
@@ -149,7 +155,13 @@ def shell_command(text: str) -> str | None:
 
 
 async def run_shell_command(
-    command: str, *, console: Console, interrupts: Interrupts, cwd: Path
+    command: str,
+    *,
+    console: Console,
+    interrupts: Interrupts,
+    cwd: Path,
+    line: BangLine | None = None,
+    released: Callable[[], AbstractAsyncContextManager[None]] | None = None,
 ) -> list[ModelRequestPart]:
     """Run locally in `cwd`, the session's directory, and return parts for the next model request.
 
@@ -158,12 +170,14 @@ async def run_shell_command(
     exit status. A leading `!` (typed as `!!command`) gives the command the terminal from the start
     (`run_in_terminal`). Ctrl+C cancels only this command, not Pax; cancellation terminates the
     shell's process tree.
+
+    With `line`, the editor stays live: keys stay with it, `line` stops the command, and a full-screen
+    program gets the terminal inside `released`.
     """
     if command.startswith('!'):
         return await run_in_terminal(command[1:].strip(), console=console, cwd=cwd)
-    console.print(Text.assemble(('$ ', theme.color(theme.ACCENT)), command))
-    console.print('Shell command and output saved for the next prompt', style=theme.color(theme.MUTED))
-    output = _ShellOutput(console=console)
+    _header(console, command, line, 'Shell command and output saved for the next prompt')
+    output = _ShellOutput(console=console, line=line)
     terminal = attached_terminal()
     pty = (
         None
@@ -171,24 +185,37 @@ async def run_shell_command(
         else PtyRun(
             terminal=terminal,
             capture=lambda data: output.pipe_data_received(1, data),
-            interrupt=interrupts.cancel,
+            interrupt=interrupts.cancel if line is None else line.cancel,
+            keys=line is None,
         )
     )
     output.pty = pty
+
+    async def execute() -> None:
+        if pty is None or line is None or released is None:
+            return await _execute(command, output=output, cwd=cwd)
+        finished = anyio.Event()
+        async with anyio.create_task_group() as group:
+            group.start_soon(_terminal_on_demand, pty, line, released, finished)
+            try:
+                await _execute(command, output=output, cwd=cwd)
+            finally:
+                finished.set()
 
     started = time.monotonic()
     error: str | None = None
     completed = True
     try:
-        completed = await interrupts.run(_execute(command, output=output, cwd=cwd))
+        completed = await (interrupts.run if line is None else line.run)(execute())
     except (OSError, ValueError) as exc:  # `ValueError`: the command text contains a NUL byte.
         error = str(exc)
     finally:
         if pty is not None:
             pty.close()
             output.pipe_connection_lost(1, None)
-    if output.needs_newline:
+    if output.needs_newline and (line is None or line.echo):
         console.print()
+    _footer(console, command, line)
     if pty is not None and pty.handed_over:
         console.print('Full-screen command: only its exit status is saved', style=theme.color(theme.MUTED))
         status = _report(console, error=error, completed=completed, exit_code=output.exit_code, started=started)
@@ -204,13 +231,18 @@ async def run_shell_command(
 
 
 async def run_workspace_command(
-    command: str, *, place: 'ShellLineWorkspace', console: Console, interrupts: Interrupts
+    command: str,
+    *,
+    place: 'ShellLineWorkspace',
+    console: Console,
+    interrupts: Interrupts,
+    line: BangLine | None = None,
 ) -> list[ModelRequestPart] | None:
     """Run in `place`, such as the conversation's sandbox, and return parts for the next model request.
 
     The workspace returns the output once the command exits, so it shows then, not as it arrives.
     Ctrl+C cancels the command, read as a key (`ctrl_c_as_key`) as for a local one. A `!!command` needs
-    this terminal, so it is refused and `None` returned.
+    this terminal, so it is refused and `None` returned. With `line`, keys stay with the editor and `line` stops it.
     """
     if command.startswith('!'):
         console.print(
@@ -219,8 +251,9 @@ async def run_workspace_command(
             markup=False,
         )
         return None
-    console.print(Text.assemble(('$ ', theme.color(theme.ACCENT)), command))
-    console.print(f'Runs in {place.name}; command and output saved for the next prompt', style=theme.color(theme.MUTED))
+    _header(console, command, line, f'Runs in {place.name}; command and output saved for the next prompt')
+    if line is not None:
+        line.activity = f'running in {place.name}'
     started = time.monotonic()
     error: str | None = None
     result: CommandResult | None = None
@@ -230,10 +263,10 @@ async def run_workspace_command(
         result = await Workspace(place.workspace).run(command, shell=True)
 
     completed = True
-    terminal = attached_terminal()
+    terminal = attached_terminal() if line is None else None
     try:
         with contextlib.nullcontext() if terminal is None else ctrl_c_as_key(terminal, interrupts.cancel):
-            completed = await interrupts.run(execute())
+            completed = await (interrupts.run if line is None else line.run)(execute())
     except Exception as exc:  # noqa: BLE001 -- a failed sandbox command must not end the shell.
         error = error_message(exc)
     stdout = stderr = ''
@@ -241,7 +274,7 @@ async def run_workspace_command(
     if result is not None:
         stdout, stderr, exit_code = _capped(result.stdout), _capped(result.stderr), result.exit_code
         for text in (stdout, stderr):
-            if text:
+            if text and (line is None or line.echo):
                 # The sandbox's output, which a file it prints may control, gets no terminal escapes; the model sees it as is.
                 console.print(
                     terminal_text(text),
@@ -250,6 +283,7 @@ async def run_workspace_command(
                     highlight=False,
                     soft_wrap=True,
                 )
+    _footer(console, command, line)
     status = _report(console, error=error, completed=completed, exit_code=exit_code, started=started)
     return _captured(
         command,
@@ -258,6 +292,43 @@ async def run_workspace_command(
         stdout=stdout,
         stderr=stderr,
     )
+
+
+def _header(console: Console, command: str, line: BangLine | None, note: str) -> None:
+    """Echo the command and where its output goes, unless `line` runs it out of the transcript."""
+    if line is None or line.echo:
+        console.print(Text.assemble(('$ ', theme.color(theme.ACCENT)), command))
+        console.print(note, style=theme.color(theme.MUTED))
+
+
+def _footer(console: Console, command: str, line: BangLine | None) -> None:
+    """Name a line that ran out of the transcript, in the background or during a turn, above how it ended."""
+    if line is not None and not line.echo:
+        console.print(Text.assemble(('$ ', theme.color(theme.ACCENT)), command))
+        console.print(
+            'Ran in the background; command and output saved for the next prompt', style=theme.color(theme.MUTED)
+        )
+
+
+async def _terminal_on_demand(
+    pty: PtyRun, line: BangLine, released: Callable[[], AbstractAsyncContextManager[None]], finished: anyio.Event
+) -> None:
+    """Give a foreground line that goes full screen the terminal, with the editor off it, until the command ends."""
+    async with anyio.create_task_group() as race:
+
+        async def stop() -> None:
+            await finished.wait()
+            race.cancel_scope.cancel()
+
+        race.start_soon(stop)
+        await pty.wants_terminal.wait()
+        race.cancel_scope.cancel()
+    if finished.is_set() or line.backgrounded:
+        return
+    async with released():
+        pty.take_terminal()
+        await finished.wait()
+        pty.close()
 
 
 def _truncated() -> str:
