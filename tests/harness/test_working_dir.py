@@ -1,4 +1,4 @@
-"""Tests for `working_dir=` on `FileSystem`, `Shell` and `Coder`, which brings a local workspace."""
+"""Tests for `working_dir=` on `FileSystem`, `Shell`, `Coder` and `Freehand`, which brings a local workspace."""
 
 from __future__ import annotations
 

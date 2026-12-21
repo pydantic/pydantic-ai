@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import sys
 from pathlib import Path
-from typing import cast
 
 import pytest
 from pydantic import ValidationError
@@ -97,9 +96,8 @@ async def test_non_default_settings_configure_freehand(tmp_path: Path) -> None:
         settings={'instructions': 'Be brief.', 'meter': False, 'default_timeout': 5},
     )
     loaded = load_plugin(FreehandPlugin[object], host)
-    (cap,) = loaded.capabilities
-    assert isinstance(cap, Freehand)
-    (shell,) = [member for member in cast(Freehand[object], cap).capabilities if isinstance(member, Shell)]
+    (cap,) = [c for c in loaded.capabilities if not callable(c) and isinstance(c, Freehand)]
+    (shell,) = [member for member in cap.capabilities if isinstance(member, Shell)]
     assert shell.default_timeout == 5
 
     observed_instructions: list[str] = []
