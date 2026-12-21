@@ -361,16 +361,28 @@ class AnthropicStreamedResponse(StreamedResponse):
                     args=delta.partial_json,
                 )
             case BetaCompactionContentBlockDelta():
-                if delta.content:  # pragma: no branch
-                    # Re-emit part with updated content; replaces the initial block start part
-                    yield self._parts_manager.handle_part(
-                        vendor_part_id=event.index,
-                        part=CompactionPart(
+                if delta.content is not None or delta.encrypted_content is not None:
+                    existing = self._parts_manager.get_part_by_vendor_id(event.index)
+                    if isinstance(existing, CompactionPart):
+                        # Preserve block-start metadata (such as `signature` in `provider_details`)
+                        # and re-derive `kind` via `CompactionPart.__post_init__`.
+                        part = replace(
+                            existing,
+                            content=delta.content if delta.content is not None else existing.content,
+                            encrypted_content=(
+                                delta.encrypted_content
+                                if delta.encrypted_content is not None
+                                else existing.encrypted_content
+                            ),
+                            kind='summary',
+                        )
+                    else:
+                        part = CompactionPart(
                             content=delta.content,
                             encrypted_content=delta.encrypted_content,
                             provider_name=self.provider_name,
-                        ),
-                    )
+                        )
+                    yield self._parts_manager.handle_part(vendor_part_id=event.index, part=part)
             case BetaCitationsDelta():
                 self._pending_citations.setdefault(event.index, []).append(delta.citation)
             case _:  # pragma: no cover

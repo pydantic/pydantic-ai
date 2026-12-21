@@ -7,8 +7,8 @@ strip), and send the returned block back on later requests to the same model and
 
 from __future__ import annotations as _annotations
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING
+from collections.abc import AsyncIterator, Callable
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
@@ -21,6 +21,7 @@ from pydantic_ai import (
     ToolCallPart,
     UnexpectedModelBehavior,
     UserError,
+    _utils,
 )
 from pydantic_ai._context_size import context_tokens
 from pydantic_ai.messages import CompactionPart, ModelMessage
@@ -33,15 +34,35 @@ from ...conftest import IsStr, RequestCapture, try_import
 from ..conftest import message_shape
 
 with try_import() as imports_successful:
+    import httpx2
     from anthropic import (
         AsyncAnthropic,
         AsyncAnthropicBedrock,
         AsyncAnthropicBedrockMantle,
         AsyncAnthropicFoundry,
         AsyncAnthropicVertex,
+        AsyncStream,
     )
+    from anthropic.lib.streaming._beta_messages import accumulate_event
+    from anthropic.types.beta import (
+        BetaCompactionBlock,
+        BetaCompactionContentBlockDelta,
+        BetaMessage,
+        BetaMessageDeltaUsage,
+        BetaRawContentBlockDeltaEvent,
+        BetaRawContentBlockStartEvent,
+        BetaRawContentBlockStopEvent,
+        BetaRawMessageDeltaEvent,
+        BetaRawMessageStartEvent,
+        BetaRawMessageStopEvent,
+        BetaRawMessageStreamEvent,
+        BetaUsage,
+    )
+    from anthropic.types.beta.beta_raw_message_delta_event import Delta as BetaMessageDelta
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
+    from pydantic_ai.models.anthropic._compaction import ON_DEMAND_COMPACTION_BETA, is_signed_compaction
+    from pydantic_ai.models.anthropic._streaming import AnthropicStreamedResponse
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
 if TYPE_CHECKING:
@@ -385,3 +406,186 @@ async def test_compact_messages_unsupported_model(allow_model_requests: None, an
 
     with pytest.raises(UserError, match="'claude-haiku-4-5' does not support on-demand compaction"):
         await model.compact_messages(_context(model, _conversation()))
+
+
+class _FakeAsyncStream:
+    def __init__(self, events: list[BetaRawMessageStreamEvent]) -> None:
+        self._events = events
+
+    def __aiter__(self) -> AsyncIterator[BetaRawMessageStreamEvent]:
+        return self._iterate()
+
+    async def _iterate(self) -> AsyncIterator[BetaRawMessageStreamEvent]:
+        for event in self._events:
+            yield event
+
+
+def _compaction_stream_events(
+    start_block: BetaCompactionBlock | None,
+    *deltas: BetaCompactionContentBlockDelta,
+) -> list[BetaRawMessageStreamEvent]:
+    events: list[BetaRawMessageStreamEvent] = [
+        BetaRawMessageStartEvent(
+            type='message_start',
+            message=BetaMessage(
+                id='msg_compaction_stream',
+                type='message',
+                role='assistant',
+                model='claude-sonnet-4-6',
+                content=[],
+                stop_reason=None,
+                stop_sequence=None,
+                usage=BetaUsage(input_tokens=1000, output_tokens=0),
+            ),
+        ),
+    ]
+    if start_block is not None:
+        events.append(
+            BetaRawContentBlockStartEvent(
+                type='content_block_start',
+                index=0,
+                content_block=start_block,
+            )
+        )
+    for delta in deltas:
+        events.append(
+            BetaRawContentBlockDeltaEvent(
+                type='content_block_delta',
+                index=0,
+                delta=delta,
+            )
+        )
+    events.extend(
+        [
+            BetaRawContentBlockStopEvent(type='content_block_stop', index=0),
+            BetaRawMessageDeltaEvent(
+                type='message_delta',
+                delta=BetaMessageDelta(stop_reason='end_turn', stop_sequence=None),
+                usage=BetaMessageDeltaUsage(output_tokens=120),
+            ),
+            BetaRawMessageStopEvent(type='message_stop'),
+        ]
+    )
+    return events
+
+
+async def _consume_compaction_stream(events: list[BetaRawMessageStreamEvent]) -> ModelResponse:
+    stream = AnthropicStreamedResponse(
+        model_request_parameters=ModelRequestParameters(),
+        _model_name='claude-sonnet-4-6',
+        _response=_utils.PeekableAsyncStream(cast(AsyncStream[BetaRawMessageStreamEvent], _FakeAsyncStream(events))),
+        _provider_name='anthropic',
+        _provider_url='https://api.anthropic.com',
+        _model_id_namespace='anthropic',
+        _enabled_server_tool_names=frozenset(),
+    )
+    async for _ in stream:
+        pass
+    return stream.get()
+
+
+def _accumulate_compaction_response(model: AnthropicModel, events: list[BetaRawMessageStreamEvent]) -> ModelResponse:
+    msg: BetaMessage | None = None
+    json_bufs: dict[int, bytes] = {}
+    for event in events:
+        msg = accumulate_event(
+            event=event,
+            current_snapshot=msg,
+            json_bufs=json_bufs,
+            request_headers=httpx2.Headers(),
+        )
+    assert msg is not None
+    return model._process_response(msg, ModelRequestParameters(), AnthropicModelSettings())  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_streaming_compaction_delta_preserves_signature_and_replay_parity():
+    """Streaming `compaction_delta` preserves block-start `signature` and matches non-streaming replay."""
+    model = AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(api_key='test-key'))
+    events = _compaction_stream_events(
+        BetaCompactionBlock(type='compaction', content=None, encrypted_content=None, signature='sig_on_demand_123'),
+        BetaCompactionContentBlockDelta(
+            type='compaction_delta', content='Compacted conversation summary.', encrypted_content=None
+        ),
+    )
+
+    streamed = await _consume_compaction_stream(events)
+    non_streamed = _accumulate_compaction_response(model, events)
+
+    part = streamed.parts[0]
+    assert isinstance(part, CompactionPart)
+    assert part == non_streamed.parts[0]
+    assert is_signed_compaction(part)
+
+    betas: set[str] = set()
+    context_management = model._add_compaction_params(  # pyright: ignore[reportPrivateUsage]
+        [streamed], betas, AnthropicModelSettings()
+    )
+    assert betas == {ON_DEMAND_COMPACTION_BETA}
+    assert context_management is None
+
+    outbound_blocks: list[Any] = []
+    model._map_compaction_part(streamed, part, outbound_blocks)  # pyright: ignore[reportPrivateUsage]
+    assert outbound_blocks == [
+        {'content': 'Compacted conversation summary.', 'type': 'compaction', 'signature': 'sig_on_demand_123'}
+    ]
+
+
+async def test_streaming_compaction_delta_encrypted_only_not_dropped():
+    """An encrypted-only `compaction_delta` (`content=None`) is preserved along with its signature."""
+    model = AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(api_key='test-key'))
+    events = _compaction_stream_events(
+        BetaCompactionBlock(type='compaction', content=None, encrypted_content=None, signature='sig_zdr_456'),
+        BetaCompactionContentBlockDelta(type='compaction_delta', content=None, encrypted_content='enc_opaque_blob_456'),
+    )
+
+    streamed = await _consume_compaction_stream(events)
+    non_streamed = _accumulate_compaction_response(model, events)
+
+    part = streamed.parts[0]
+    assert isinstance(part, CompactionPart)
+    assert part == non_streamed.parts[0]
+    assert part.content is None
+    assert part.encrypted_content == 'enc_opaque_blob_456'
+    assert part.kind == 'opaque'
+    assert part.provider_details == {'signature': 'sig_zdr_456', 'encrypted_content': 'enc_opaque_blob_456'}
+
+
+async def test_streaming_compaction_delta_preserves_start_encrypted_content_and_rederives_kind():
+    """A content-only `compaction_delta` keeps start-block `encrypted_content` + `signature` and updates `kind`."""
+    events = _compaction_stream_events(
+        BetaCompactionBlock(
+            type='compaction',
+            content=None,
+            encrypted_content='enc_from_start_789',
+            signature='sig_from_start_789',
+        ),
+        BetaCompactionContentBlockDelta(type='compaction_delta', content='Updated summary.', encrypted_content=None),
+    )
+
+    streamed = await _consume_compaction_stream(events)
+
+    part = streamed.parts[0]
+    assert isinstance(part, CompactionPart)
+    assert part.content == 'Updated summary.'
+    assert part.encrypted_content == 'enc_from_start_789'
+    assert part.kind == 'summary'
+    assert part.provider_details == {'signature': 'sig_from_start_789', 'encrypted_content': 'enc_from_start_789'}
+
+
+async def test_streaming_compaction_delta_empty_noop_and_without_start_block():
+    """An empty `compaction_delta` is a no-op, and a delta without a prior start block still creates a part."""
+    events_noop = _compaction_stream_events(
+        BetaCompactionBlock(type='compaction', content='Initial.', encrypted_content=None, signature='sig_keep'),
+        BetaCompactionContentBlockDelta(type='compaction_delta', content=None, encrypted_content=None),
+    )
+    streamed_noop = await _consume_compaction_stream(events_noop)
+    assert streamed_noop.parts == [
+        CompactionPart(content='Initial.', provider_name='anthropic', provider_details={'signature': 'sig_keep'})
+    ]
+
+    events_no_start = _compaction_stream_events(
+        None,
+        BetaCompactionContentBlockDelta(type='compaction_delta', content='Standalone.', encrypted_content=None),
+    )
+    streamed_no_start = await _consume_compaction_stream(events_no_start)
+    assert streamed_no_start.parts == [CompactionPart(content='Standalone.', provider_name='anthropic')]
