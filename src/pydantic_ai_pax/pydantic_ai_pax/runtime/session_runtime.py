@@ -38,7 +38,7 @@ from pydantic_ai._context_size import context_tokens
 from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability, HandleDeferredToolCalls
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import SkipModelRequest, UserError
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -159,6 +159,7 @@ from pydantic_ai_pax.runtime.session import (
     current_session_id,
     runs_unwrapped,
     shell_line_workspace,
+    shell_line_workspace_name,
     supplies_workspace,
     unknown_outcome_notice,
     unreachable_workspace,
@@ -482,10 +483,12 @@ def create_shell(
         conversations=conversations,
         summary=summary,
         workspace=workspace,
+        search_index=process.search_index,
     )
     session.agent_folder = agent_folder
     session.model = settings.model
     session.model_chosen = 'model' in settings.model_fields_set
+    session.model_cooldowns = process.model_cooldowns
     session.tool_retries = settings.tool_retries
     session.instructions = settings.instructions
     session.interrupt_note = settings.interrupt_note
@@ -517,6 +520,7 @@ def create_shell(
         project=project,
         settings_for=settings_for,
         workspace=lambda: Path(session.workspace),
+        cooldowns=process.model_cooldowns,
     )
     session.project_instructions = lambda: ProjectInstructions[DepsT].pending(context.project)
     session.saved_model_settings = context.live_model_overrides
@@ -1488,6 +1492,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             only_plugins=self.process.plugins.only,
             # A terminal session moves into a resumed Claude Code or Codex session's directory, and stays there.
             workspace=self.session.workspace if self.sessions.follow_imports is not None else None,
+            model=self.context.settings.model,
         )
 
     @property
@@ -1680,6 +1685,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             usage_limits=self.session.usage_limits,
             conversations=self.session.conversations,
             workspace=Path(self.session.workspace),
+            search_index=self.process.search_index,
         )
         child.model = model or self.session.model
         child.model_chosen = model is not None or self.session.model_chosen
@@ -2461,6 +2467,23 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return await self._command(text)
         return await self._prompt(text, batch=batch)
 
+    def shell_workspace_label(self) -> tuple[str, bool]:
+        """`(workspace_name, is_local)` for the composer's shell-mode hint, matching `_shell_line`'s routing."""
+        run_level = (*self.plugins, *self.loader.run_capabilities())
+        configured = (*(agent_capabilities(self.session.agent) or ()), *run_level)
+        folder = folder_pax_picked(Path(self.session.workspace), agent_folder=self.session.agent_folder)
+        if name := shell_line_workspace_name(
+            configured,
+            self.session.messages,
+            folder=folder,
+            attaches=self.session.agent_folder is None,
+            run_level=run_level,
+            linked=self.session.linked_root(folder),
+        ):
+            return name, False
+        workspace = Path(self.session.workspace)
+        return workspace.name or str(workspace), True
+
     def runs_unwrapped(self) -> bool:
         """Whether the conversation's next run works straight in this machine's folder, with no sandbox around it.
 
@@ -2796,6 +2819,16 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._finish_interrupted(completed=completed)
         return self.interrupts.exit_requested
 
+    def _clear_delivered_wakes(self) -> None:
+        """Clear a wake-up requested after this turn started but before its run took the pending input.
+
+        Called when the run starts: its capabilities have taken what was pending for its first request, so a
+        wake requested before then would start an automated turn with nothing to send. A wake requested after
+        it, even before the first response, still starts its own turn.
+        """
+        self._wake_requested = False
+        self._peer_wake_requested = False
+
     def _finish_interrupted(self, *, completed: bool) -> None:
         interrupted = not completed and not self.interrupts.exit_requested
         self._batch_after_interrupt = interrupted and bool(self._runnable_queued())
@@ -3076,6 +3109,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                             spinner=self.spinners.active,
                             steering=(steering_send, steering_receive),
                             run_ended=self._end_run,
+                            run_started=self._clear_delivered_wakes,
                             tasks=self.tasks if self.session.delegations is not None else None,
                             background_tools=self.tasks,
                         )
@@ -3275,6 +3309,12 @@ def _bind_status_usage(session: Session[DepsT, OutputT], status: Status) -> Gene
         session.on_context_window = None
 
 
+def _kept_refusal(session: Session[DepsT, OutputT], skip: SkipModelRequest) -> bool:
+    """Whether the session's history ends with `skip`'s response, as it does once a late refusal failed the turn."""
+    last = session.messages[-1] if session.messages else None
+    return isinstance(last, ModelResponse) and last.parts == skip.response.parts
+
+
 async def _run_prompt(
     session: Session[DepsT, OutputT],
     text: str | None,
@@ -3289,12 +3329,14 @@ async def _run_prompt(
     spinner: Callable[[], Spinner],
     steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
     run_ended: Callable[[], None],
+    run_started: Callable[[], None],
     images: Sequence[BinaryContent] = (),
     extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
     tasks: Tasks | None = None,
     background_tools: Tasks,
     turn_text: str | None = None,
 ) -> TurnEnd:
+    """Run one interactive prompt; `run_started` is called when its run starts, before its first request."""
     # Without the tasks' feed, a task-control run of a custom agent still shows its tasks' questions.
     renderer = _stream_renderer(
         console,
@@ -3328,6 +3370,7 @@ async def _run_prompt(
         tasks.render_sink = render_task_output
 
     session.on_stream_event = _run_events(observe, tasks)
+    session.on_run_start = run_started
     # A session the terminal does not show yet prints nowhere: no footer of its own may draw over the editor later.
     status_line = StatusLine(console, status, enabled=screen.editor is None and console.is_terminal, spinner=spinner)
 
@@ -3371,6 +3414,20 @@ async def _run_prompt(
             raise
         except Exception as exc:  # noqa: BLE001 -- interactive boundary reports plugin/provider failures.
             await renderer.finish()
+            if isinstance(exc, SkipModelRequest) and _kept_refusal(session, exc):
+                # Raised once the response streamed, as a parallel `InputGuardrail`'s late refusal is: the answer shown
+                # above is not kept, and the history ends with the refusal (`Session._with_skip_response`).
+                console.print(
+                    f'Refused: {terminal_text(exc.response.text or "no reason given")}',
+                    style=theme.color(theme.ERROR),
+                    markup=False,
+                )
+                console.print(
+                    'The streamed response above was discarded; the conversation keeps this refusal instead.',
+                    style=theme.color(theme.MUTED),
+                )
+                console.print()
+                return TurnEnd(text=turn_text if turn_text is not None else (text or ''), outcome='failed', error=exc)
             console.print(f'{type(exc).__name__}: {error_message(exc)}', style=theme.color(theme.ERROR), markup=False)
             console.print(
                 'Turn failed. Retained history may include partial progress. External tool side effects may already have occurred.',
@@ -3381,6 +3438,7 @@ async def _run_prompt(
             return TurnEnd(text=turn_text if turn_text is not None else (text or ''), outcome='failed', error=exc)
         finally:
             session.on_stream_event = None
+            session.on_run_start = None
             if tasks is not None:
                 tasks.sink = None
                 tasks.render_sink = None

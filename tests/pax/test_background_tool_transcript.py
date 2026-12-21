@@ -5,15 +5,17 @@ Not VCR tests: they drive Pax's transcript renderers and `SessionRuntime` offlin
 
 import asyncio
 import io
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator
 from pathlib import Path
 from typing import Literal
 
+import anyio
+import anyio.lowlevel
 import pytest
 from rich.console import Console
 from rich.text import Text
 
-from pydantic_ai import Agent, FunctionToolset, ModelRetry, RunContext
+from pydantic_ai import Agent, AgentStreamEvent, FunctionToolset, ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
     BinaryContent,
@@ -509,6 +511,34 @@ async def test_tasks_preview_and_handoff_public_api() -> None:
     assert ui.waiting('root') is True
     await ui.clear_tools(conversation_id='root')
     assert ui.waiting('root') is False
+    await ui.aclose_tools()
+
+
+async def test_a_turn_end_drops_completions_no_renderer_took() -> None:
+    """A completion delivered into a run whose events nothing renders is dropped once the turn ends."""
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=None, detach_tools=True)
+    assert ui.calls is not None
+    async with live_tools(('c-done', 'slow'), calls=ui.calls, background=True) as (_, release):
+        release.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while ui.calls.live(conversation_id='root'):
+                await anyio.lowlevel.checkpoint()
+    assert ui.waiting('root')
+
+    async def reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'ok'
+
+    enqueued: list[str] = []
+
+    async def collect(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        enqueued.extend([event.enqueue_id async for event in events if isinstance(event, EnqueuedMessagesEvent)])
+
+    agent = Agent(FunctionModel(stream_function=reply), capabilities=[ui.tool_reports()])
+    await agent.run('hi', conversation_id='root', event_stream_handler=collect)
+    [enqueue_id] = enqueued
+    assert not ui.waiting('root')
+    ui.clear_turn_tracking()
+    assert ui.consume_completion_info(enqueue_id) is None
     await ui.aclose_tools()
 
 

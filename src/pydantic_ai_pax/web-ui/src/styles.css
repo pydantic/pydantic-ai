@@ -1205,6 +1205,7 @@ pre {
 }
 
 .thinking-body,
+.compaction-body,
 .task-report-body {
   margin: 6px 0 4px 6px;
   padding-left: 16px;
@@ -1213,6 +1214,7 @@ pre {
   font-size: 13.5px;
 }
 
+.compaction-row,
 .task-report-row {
   display: inline-flex;
   align-items: center;
@@ -1221,6 +1223,7 @@ pre {
   font-size: 13px;
 }
 
+.compaction-label,
 .task-report-label {
   color: var(--muted);
 }
