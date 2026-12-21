@@ -36,6 +36,7 @@ from pydantic_ai import (
     AgentRunResultEvent,
     AgentStreamEvent,
     BinaryContent,
+    CachePoint,
     CancellationToken,
     CapabilityEvent,
     CapabilityInstructionSource,
@@ -64,6 +65,8 @@ from pydantic_ai import (
     PartStartEvent,
     RunContext,
     RunTimedOut,
+    StructuredContent,
+    TextContent,
     TextPart,
     TextPartDelta,
     Tool,
@@ -3824,13 +3827,16 @@ def test_cache_policy_escapes_reserved_keys_once():
         ImageUrl('https://example.com/a.png'),
         BinaryContent(data=b'\xff\xfe', media_type='image/png'),
         UploadedFile(file_id='file-abc123', provider_name='openai'),
+        TextContent('hello'),
+        StructuredContent({'count': 1}),
+        CachePoint(),
     ],
-    ids=['image_url', 'binary_content', 'uploaded_file'],
+    ids=['image_url', 'binary_content', 'uploaded_file', 'text_content', 'structured_content', 'cache_point'],
 )
-def test_cache_policy_keys_a_file_item_apart_from_a_dict_with_its_fields(
-    item: ImageUrl | BinaryContent | UploadedFile,
+def test_cache_policy_keys_a_content_item_apart_from_a_dict_with_its_fields(
+    item: ImageUrl | BinaryContent | UploadedFile | TextContent | CachePoint,
 ):
-    """A file item's key includes its type, so a dict with the same fields can't replay its task's result.
+    """A content item's key includes its type, so a dict with the same fields can't replay its task's result.
 
     That holds for a dict copied from the item's projection too. A unit test, since a recorded run can't show which
     inputs share a key.

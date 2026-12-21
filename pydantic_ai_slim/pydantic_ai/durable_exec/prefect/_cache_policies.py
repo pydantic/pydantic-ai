@@ -19,6 +19,7 @@ from pydantic_ai.messages import (
     BaseToolCallPart,
     BaseToolReturnPart,
     BinaryContent,
+    CachePoint,
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
     CapabilityPart,
@@ -28,6 +29,7 @@ from pydantic_ai.messages import (
     ModelRequestAttempt,
     ModelResponse,
     RunInstructionSource,
+    TextContent,
     ToolAvailabilityDeltaPart,
     ToolReturnPart,
     ToolsetInstructionSource,
@@ -44,9 +46,14 @@ if TYPE_CHECKING:
 _NON_SERIALIZABLE = '<non-serializable>'
 _BINARY_KEY = '__pydantic_ai_binary__'
 _TYPE_KEY = f'{_BINARY_KEY}type'
-"""Tags a file item's projection with its type. Starts with `_BINARY_KEY`, so an ordinary dict's copy of it is escaped."""
+"""Tags a content item's projection with its type.
 
-_FILE_ITEM_TYPES = (FileUrl, BinaryContent, UploadedFile)
+Starts with `_BINARY_KEY`, so an ordinary dict's copy of it is escaped.
+"""
+
+_TYPE_TAGGED_ITEMS = (FileUrl, BinaryContent, UploadedFile, TextContent, CachePoint)
+"""The content items whose projection carries `_TYPE_KEY`: file items, text items (`StructuredContent` included) and
+cache points, any of which a task input can hold beside a plain dict with the same fields."""
 
 
 class _ProjectedDict(dict[str, Any]):
@@ -434,8 +441,8 @@ def _strip_dataclass_fields(obj: 'DataclassInstance') -> dict[str, Any]:
             value = _normalized_field_value(obj, f.name, getattr(obj, f.name), is_framework=is_framework)
             result[f.name] = _strip_cache_excluded_fields(value)
     projected = _project_dict(result, lambda item: item)
-    if isinstance(obj, _FILE_ITEM_TYPES):
-        # Otherwise a dict with the same fields would share the file item's key and could replay its result.
+    if isinstance(obj, _TYPE_TAGGED_ITEMS):
+        # Otherwise a dict with the same fields would share the item's key and could replay its result.
         return _ProjectedDict({_TYPE_KEY: to_qualified_name(type(obj)), **projected})
     return projected
 
