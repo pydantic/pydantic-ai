@@ -255,6 +255,8 @@ class TaskRouter:
                 # (all of them on the first open) and then drops it, and glibc keeps that freed memory for reuse
                 # instead of returning it: hundreds of megabytes for a large task directory.
                 release_freed_memory()
+            else:
+                await self.owner.reconcile(conversation_id=view.conversation_id())
             self._users += 1
         try:
             yield self.owner
@@ -735,6 +737,10 @@ class Tasks:
     def tool_reports(self) -> BackgroundToolReports:
         """The run capability delivering finished detached Ctrl+B tool results."""
         return self._tool_reports
+
+    async def reconcile(self) -> list[DelegationTask]:
+        """Settle any saved `running` tasks of the active conversation whose owning process has exited."""
+        return await self.owner.reconcile(conversation_id=self.conversation_id())
 
     def _wake_parent(self) -> None:
         if self.wake is not None:
