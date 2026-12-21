@@ -74,7 +74,7 @@ from pydantic_ai import (
     models,
     result as result_module,
 )
-from pydantic_ai._agent_graph import GraphAgentState
+from pydantic_ai._agent_graph import GraphAgentState, SetFinalResult
 from pydantic_ai._output import TextOutputProcessor, TextOutputSchema
 from pydantic_ai._parts_manager import ModelResponsePartsManager
 from pydantic_ai._special_tokens import StreamRestorer
@@ -6554,6 +6554,31 @@ async def test_run_stream_captured_history_excludes_output_tool_return_when_cons
     assert continued.output == Out(x=1)
 
 
+async def test_run_stream_captured_history_includes_tool_return_when_completion_error_is_caught():
+    """A hook error during completion after the tools ran, caught by the consumer, still leaves the captured history paired."""
+
+    class Out(BaseModel):
+        x: int
+
+    hooks = Hooks()
+
+    @hooks.on.before_node_run
+    async def fail_final_result(ctx: RunContext[Any], *, node: Any) -> Any:
+        if isinstance(node, SetFinalResult):
+            raise RuntimeError('set-final boom')
+        return node
+
+    agent = Agent(TestModel(), output_type=Out, capabilities=[hooks])
+
+    with capture_run_messages() as captured:
+        async with agent.run_stream('hi') as result:
+            with pytest.raises(RuntimeError, match='set-final boom'):
+                await result.get_output()
+
+    assert captured == result.all_messages()
+    assert isinstance(captured[-1].parts[0], ToolReturnPart)
+
+
 async def test_run_stream_after_model_request_retry_leaves_no_tool_return_in_captured_history():
     """A `ModelRetry` rejecting the streamed response leaves the captured history as on main: the rejected response, no tool return."""
 
@@ -6709,6 +6734,59 @@ async def test_run_stream_captured_history_includes_tool_return_when_history_pro
 
     assert captured == result.all_messages()
     assert isinstance(captured[-1].parts[0], ToolReturnPart)
+
+
+async def test_run_stream_captured_history_keeps_queued_request_ahead_of_response_at_deferred_pause():
+    # The queued request stays ahead of the streamed response in the captured view; see #19242.
+    calls = {'note': 0, 'gated': 0}
+
+    async def stream_function(messages: list[ModelMessage], _: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        if any(isinstance(part, ToolReturnPart) and part.tool_name == 'gated' for m in messages for part in m.parts):
+            yield 'all done'
+            return
+        yield {0: DeltaToolCall(name='note', json_args='{}', tool_call_id='call-note')}
+        yield {1: DeltaToolCall(name='gated', json_args='{}', tool_call_id='call-gated')}
+
+    def function(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) and part.tool_name == 'gated' for m in messages for part in m.parts):
+            return ModelResponse(parts=[TextPart(content='all done')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart(tool_name='note', args={}, tool_call_id='call-note'),
+                ToolCallPart(tool_name='gated', args={}, tool_call_id='call-gated'),
+            ]
+        )
+
+    agent = Agent(
+        FunctionModel(function=function, stream_function=stream_function), output_type=[str, DeferredToolRequests]
+    )
+
+    @agent.tool
+    def note(ctx: RunContext[Any]) -> str:
+        calls['note'] += 1
+        ctx.enqueue('noted at the pause')
+        return 'noted'
+
+    @agent.tool_plain(requires_approval=True)
+    def gated() -> str:
+        calls['gated'] += 1
+        return 'done'
+
+    with capture_run_messages() as captured:
+        async with agent.run_stream('Hello') as result:
+            assert isinstance(await result.get_output(), DeferredToolRequests)
+
+    assert [type(m).__name__ for m in captured] == ['ModelRequest', 'ModelRequest', 'ModelResponse', 'ModelRequest']
+    queued = captured[1].parts[0]
+    assert isinstance(queued, UserPromptPart) and queued.content == 'noted at the pause'
+    assert isinstance(captured[-1].parts[0], ToolReturnPart)
+
+    resumed = await agent.run(
+        message_history=list(captured),
+        deferred_tool_results=DeferredToolResults(approvals={'call-gated': True}),
+    )
+    assert resumed.output == 'all done'
+    assert calls == {'note': 1, 'gated': 1}
 
 
 async def test_event_stream_handler_propagates_tool_error():
