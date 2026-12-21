@@ -18,9 +18,20 @@ from pathlib import Path
 from types import FrameType
 from typing import Annotated, Any, Literal, cast, get_args, get_origin, overload
 
+import pydantic
 import pytest
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    SerializationInfo,
+    TypeAdapter,
+    ValidationError,
+    computed_field,
+    field_serializer,
+)
+from pydantic.alias_generators import to_camel
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
+from pydantic_core.core_schema import IncExCall
 
 from pydantic_ai import (
     Agent,
@@ -102,6 +113,7 @@ from pydantic_ai.messages import (
     UserSource,
     _compaction_part_is_wire_boundary,  # pyright: ignore[reportPrivateUsage]
     _file_digest,  # pyright: ignore[reportPrivateUsage]
+    _forward_selection,  # pyright: ignore[reportPrivateUsage]
     is_multi_modal_content,
     narrow_message_parts,
     post_compaction_window,
@@ -4858,22 +4870,6 @@ def test_tool_return_aliases_survive_dump_python_json_roundtrip():
 
     Regression test for https://github.com/pydantic/pydantic-ai/issues/16346.
     """
-    import json
-
-    from pydantic import BaseModel, ConfigDict
-    from pydantic.alias_generators import to_camel
-
-    from pydantic_ai import Agent
-    from pydantic_ai.messages import (
-        ModelMessage,
-        ModelMessagesTypeAdapter,
-        ModelRequest,
-        ModelResponse,
-        TextPart,
-        ToolCallPart,
-        ToolReturnPart,
-    )
-    from pydantic_ai.models.function import AgentInfo, FunctionModel
 
     class Order(BaseModel):
         model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
@@ -4948,12 +4944,6 @@ def test_tool_return_python_dump_keeps_python_representation():
     keys and values such as `datetime` stay objects, unlike the JSON-mode dump that stores the
     alias keys the model was shown.
     """
-    from datetime import UTC, datetime
-
-    from pydantic import BaseModel, ConfigDict
-    from pydantic.alias_generators import to_camel
-
-    from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, ToolReturnPart
 
     class Order(BaseModel):
         model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
@@ -4977,10 +4967,6 @@ def test_tool_return_json_dump_honours_exclude_and_context():
     """A JSON-mode history dump that excludes a key under a tool return's content, or gives a
     context a content serializer redacts from, honours both while still storing alias keys.
     """
-    from pydantic import BaseModel, ConfigDict, SerializationInfo, field_serializer
-    from pydantic.alias_generators import to_camel
-
-    from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, ToolReturnPart
 
     class Secret(BaseModel):
         model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
@@ -5015,10 +5001,6 @@ def test_tool_return_json_dump_forwards_dump_settings():
     content: `include`, `exclude_none`, `exclude_defaults`, `exclude_unset`,
     `exclude_computed_fields`, `round_trip` and `serialize_as_any` all shape the stored content.
     """
-    from pydantic import BaseModel, ConfigDict, TypeAdapter, computed_field
-    from pydantic.alias_generators import to_camel
-
-    from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, ToolReturnPart
 
     class Pet(BaseModel):
         name: str
@@ -5072,7 +5054,6 @@ def test_tool_return_json_dump_forwards_dump_settings():
     assert 'unsetNote' not in content_of(exclude_unset=True)
     # On pydantic 2.12 a wrap serializer's info doesn't carry these flags into a nested field,
     # so the forwarded dump can't see them there; they forward from 2.13 on.
-    import pydantic
 
     if tuple(int(part) for part in pydantic.VERSION.split('.')[:2]) >= (2, 13):
         assert 'displayName' not in part_content_of(exclude_computed_fields=True)
@@ -5085,10 +5066,6 @@ def test_tool_return_json_dump_forwards_false_and_empty_leaves():
     content unchanged: `False` keeps its meaning in each, and an empty nested selection stays
     empty instead of becoming the whole subtree.
     """
-    from pydantic import BaseModel, ConfigDict, TypeAdapter
-    from pydantic.alias_generators import to_camel
-
-    from pydantic_ai.messages import ToolReturnPart
 
     class Pet(BaseModel):
         name: str
@@ -5144,17 +5121,12 @@ def test_tool_return_bytes_content_keeps_handler_bytes_form():
     """Bytes content keeps the handler's form through a JSON history dump: the adapter's base64
     spelling, reloading as that string.
     """
-    from pydantic import BaseModel, ConfigDict
-
-    from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, ToolReturnPart
 
     messages: list[ModelMessage] = [
         ModelRequest(parts=[ToolReturnPart(tool_name='t', content={'data': b'\xff'}, tool_call_id='c1')])
     ]
     dumped = ModelMessagesTypeAdapter.dump_python(messages, mode='json')
     assert dumped[0]['parts'][0]['content'] == {'data': '_w=='}
-
-    from pydantic.alias_generators import to_camel
 
     class Blob(BaseModel):
         model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
@@ -5180,9 +5152,6 @@ def test_forward_selection_converter_leaves():
     handling of them is pinned directly. It keeps `False` and empty leaves, and mixed keys
     survive a level.
     """
-    from pydantic_core.core_schema import IncExCall
-
-    from pydantic_ai.messages import _forward_selection  # pyright: ignore[reportPrivateUsage]
 
     mixed: Any = {'a': False, 0: {'x'}}
     # `dump_python` rejects a `False` leaf, so the converter drops it: same selection.
