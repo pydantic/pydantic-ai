@@ -311,7 +311,7 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
     def _nested_manager(
         self, ctx: RunContext[AgentDepsT], group: GateGroup[AgentDepsT]
     ) -> tuple[ToolManager[AgentDepsT], ToolManager[AgentDepsT]]:
-        """The run's tool manager, and one over the group's tools sharing its step's failed tools and refusals."""
+        """The run's tool manager, and one over the group's tools that shares its step's record of failed tools."""
         parent = ctx.tool_manager
         if parent is None:  # pragma: no cover -- the run sets it before any tool runs.
             raise UserError("`DefinitionGate` needs the run's tool manager, so the tools run through hooks.")
@@ -322,12 +322,9 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
             tools=group.tools,
             failed_tools=parent.failed_tools,
             succeeded_tools=parent.succeeded_tools,
-            availability_refused=parent.availability_refused,
         )
-        # A tool in the group's catalog isn't refused as withdrawn: the gate offers it this step, so leaving
-        # the native list earlier isn't a withdrawal once it is back behind the gate, as a tool moved behind
-        # another tool stays callable through it (see `_relocates_tools` in `capabilities.abstract`).
-        manager._withdrawn_tool_names = parent._withdrawn() - frozenset(group.tools)  # pyright: ignore[reportPrivateUsage]
+        # A tool in the group's catalog isn't refused as withdrawn: the gate offers it this step.
+        manager._exclude_withdrawn(group.tools)  # pyright: ignore[reportPrivateUsage]
         # A deferred-call handler gets this context, so it must resolve the real tool, not the local one that shares its name.
         manager.ctx = replace(ctx, tool_manager=manager)
         return parent, manager

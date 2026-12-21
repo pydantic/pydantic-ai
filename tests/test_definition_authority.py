@@ -1412,12 +1412,10 @@ async def test_a_tool_back_behind_the_gate_after_leaving_natively_runs() -> None
     The gate offers it this step, so leaving the native list isn't a withdrawal once it's back behind the
     gate, as a tool moved behind another tool stays callable through it. Natively the same tool runs again.
     """
-    flip_runs: list[int] = []
     requests_seen = 0
 
     def flip() -> str:
         """Flip."""
-        flip_runs.append(len(flip_runs))
         return 'flip ran'
 
     def ok_tool() -> str:
@@ -1459,16 +1457,18 @@ async def test_a_tool_back_behind_the_gate_after_leaving_natively_runs() -> None
     result = await agent.run('Hi')
 
     assert result.output == 'done'
-    assert len(flip_runs) == 2
-    assert [part.content for part in tool_returns(result.all_messages()) if part.content == 'flip ran'] == [
+    assert [part.content for part in tool_returns(result.all_messages())] == [
         'flip ran',
+        'ok',
+        'ok',
+        'ok',
         'flip ran',
     ]
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 async def test_a_tool_really_gone_behind_the_gate_is_still_refused() -> None:
-    """Clearing a catalog tool's withdrawal doesn't resurrect a tool the gate no longer offers."""
+    """Excluding the gate's catalog from withdrawn tools doesn't resurrect a tool the gate no longer offers."""
     flip_runs: list[int] = []
     requests_seen = 0
 
@@ -1483,7 +1483,7 @@ async def test_a_tool_really_gone_behind_the_gate_is_still_refused() -> None:
 
     toolset = FunctionToolset[None](id='ext')
     toolset.add_function(flip)
-    toolset.add_function(ok_tool, retries=2)
+    toolset.add_function(ok_tool)
 
     def prepare(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         # `flip` leaves after the first request and never comes back; `ok_tool` goes behind the gate.

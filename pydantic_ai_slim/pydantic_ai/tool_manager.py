@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import copy
@@ -601,7 +601,11 @@ class ToolManager(Generic[AgentDepsT]):
     )
     """The validated arguments of a call deferred inside a gate or bridge call this step, by that call's ID."""
     _withdrawn_tool_names: frozenset[str] | None = field(default=None, init=False, repr=False)
-    """The tools history records as withdrawn, worked out once for the step: see `_withdrawn`."""
+    """The tools history records as withdrawn, worked out once for the step: see `_withdrawn`.
+
+    A definition gate's nested manager holds this set less the tools its gate offers this step: see
+    `_exclude_withdrawn`.
+    """
 
     @classmethod
     @contextmanager
@@ -1127,7 +1131,9 @@ class ToolManager(Generic[AgentDepsT]):
 
         Checked whether or not the tool is still defined: the model was told it was withdrawn, so a call to it is
         refused even where a `before_model_request` hook only left it out of the request. An output tool is never
-        recorded as withdrawn, so it isn't checked.
+        recorded as withdrawn, so it isn't checked. A definition gate's nested manager excludes the tools its
+        gate offers this step from its withdrawn set, so a call through the gate to one of those tools is not
+        refused here.
         """
         if name not in self._withdrawn():
             return
@@ -1152,6 +1158,15 @@ class ToolManager(Generic[AgentDepsT]):
 
             self._withdrawn_tool_names = frozenset(removed_tool_names(self.ctx.messages))
         return self._withdrawn_tool_names
+
+    def _exclude_withdrawn(self, offered: Iterable[str]) -> None:
+        """Drop `offered` from this manager's withdrawn set, keeping every other withdrawn tool refused.
+
+        For a definition gate's nested manager: a tool in the gate's catalog is offered this step, so leaving
+        the native list earlier isn't a withdrawal once it is back behind the gate, as a tool moved behind
+        another tool stays callable through it (see `_relocates_tools` in `capabilities.abstract`).
+        """
+        self._withdrawn_tool_names = self._withdrawn() - frozenset(offered)
 
     def _unloaded_capability_ids(self) -> list[str]:
         """The deferred capabilities that aren't loaded yet. Their tools aren't listed, so an unknown name may be theirs."""
