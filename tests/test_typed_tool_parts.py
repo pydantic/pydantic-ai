@@ -2176,6 +2176,60 @@ def test_mapping_with_raising_contains_reloads_typed() -> None:
     assert part.typed_content == _FreeFormOuter(order_id=1, payload={})
 
 
+def test_mapping_with_raising_values_and_items_reloads_without_raising() -> None:
+    """A mapping whose `values()`/`items()` raise does not crash the load: name-spelled
+    content reloads through the plain path, alias-spelled content reloads untyped intact.
+    """
+
+    class HostileMap(Mapping[str, Any]):
+        def __init__(self, data: dict[str, Any]) -> None:
+            self._data = data
+
+        def __getitem__(self, key: str) -> Any:
+            return self._data[key]
+
+        def __iter__(self) -> Any:
+            return iter(self._data)
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+        def values(self) -> Any:
+            raise RuntimeError('values boom')
+
+        def items(self) -> Any:
+            raise RuntimeError('items boom')
+
+    kind = ToolKind('test', 'hostile-map-outer', content=_FreeFormOuter)
+
+    class OuterPart(ToolReturnPart[_FreeFormOuter], kind=kind):
+        pass
+
+    by_name = ToolReturnPart.narrow_type(
+        ToolReturnPart(
+            'get_outer',
+            HostileMap({'order_id': 1, 'payload': {}}),
+            tool_call_id='c1',
+            tool_kind='test.hostile-map-outer',
+        )
+    )
+    assert isinstance(by_name, OuterPart)
+    assert by_name.typed_content == _FreeFormOuter(order_id=1, payload={})
+
+    by_alias = ToolReturnPart.narrow_type(
+        ToolReturnPart(
+            'get_outer',
+            HostileMap({'orderId': 1, 'payload': {}}),
+            tool_call_id='c1',
+            tool_kind='test.hostile-map-outer',
+        )
+    )
+    # The alias probe fails open and plain validation cannot consume the aliased field, so
+    # the part stays untyped with its content intact instead of raising.
+    assert not isinstance(by_alias, OuterPart)
+    assert isinstance(by_alias.typed_content, HostileMap)
+
+
 def test_deeply_nested_json_string_content_reloads_untyped_without_raising() -> None:
     """Deeply nested JSON-string content fails validation gracefully (untyped) instead of
     raising `RecursionError` from the alias probe's `json.loads`.

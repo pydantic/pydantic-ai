@@ -1435,22 +1435,31 @@ def _forward_dict_selection(selection: dict[int | str, pydantic_core.core_schema
     # dict content a `False` include leaf means the opposite; shape-aware forwarding is
     # tracked separately.)
     if all(isinstance(key, str) for key in selection):
-        return {
-            key: forwarded
-            for key, spec in selection.items()
-            if isinstance(key, str) and (forwarded := _forward_spec(spec)) is not False
-        }
+        return _forward_dict_items(selection, _is_str_key)
     if all(_is_int_key(key) for key in selection):
-        return {
-            key: forwarded
-            for key, spec in selection.items()
-            if _is_int_key(key) and (forwarded := _forward_spec(spec)) is not False
-        }
+        return _forward_dict_items(selection, _is_int_key)
     # Mixed int/str keys, as above.
+    return _forward_dict_items(selection, lambda key: True)
+
+
+def _forward_dict_items(
+    selection: dict[int | str, pydantic_core.core_schema.IncExCall], key_predicate: Callable[[int | str], bool]
+) -> pydantic.main.IncEx:
+    # The comprehension's shape is `IncEx` by construction (filtered keys, forwarded leaves);
+    # the cast bridges the helper's widened key type, which the per-branch predicates narrow
+    # at the call sites.
     return cast(
         pydantic.main.IncEx,
-        {key: forwarded for key, spec in selection.items() if (forwarded := _forward_spec(spec)) is not False},
+        {
+            key: forwarded
+            for key, spec in selection.items()
+            if key_predicate(key) and (forwarded := _forward_spec(spec)) is not False
+        },
     )
+
+
+def _is_str_key(key: int | str) -> TypeGuard[str]:
+    return isinstance(key, str)
 
 
 def _is_int_key(key: int | str) -> TypeGuard[int]:
@@ -1622,8 +1631,9 @@ class _RecordsContentFiles:
             if _should_dump_content_by_alias(value, info):
                 # The model-facing text of a tool return is always dumped with aliases (see
                 # `_tool_return_text`); dump the stored form the same way so a history round trip
-                # reloads content whose keys match the text resumed runs send, whatever
-                # `by_alias` the caller passed for the dump as a whole. Every other dump
+                # reloads content whose keys match the text resumed runs send. An explicit
+                # `by_alias=False` keeps the handler's field-name form instead (see
+                # `_should_dump_content_by_alias`). Every other dump
                 # setting the caller gave this field is forwarded, as a plain serializer's return
                 # isn't shaped by them: without `include`/`exclude` a filtered export would dump
                 # the keys it was asked to omit, and without `context` a context-aware serializer
@@ -2636,7 +2646,13 @@ class ToolKind(Generic[ArgsT_co, ContentT_co, MetadataT_co]):
             )
         except pydantic.ValidationError:
             return None
-        if not _alias_keys_consumed(validated, parsed, self._content_alias_pairs):
+        try:
+            consumed = _alias_keys_consumed(validated, parsed, self._content_alias_pairs)
+        except Exception:
+            # As in `_validate_content`: a hostile mapping's failure reloads untyped (content
+            # preserved) instead of crashing the load.
+            return None
+        if not consumed:
             return None
         return cast(ContentT_co, validated)
 
@@ -2659,7 +2675,13 @@ class ToolKind(Generic[ArgsT_co, ContentT_co, MetadataT_co]):
                 parsed = json.loads(content)
             except (ValueError, RecursionError):
                 parsed = _UNPARSED_CONTENT
-        if self._is_alias_keyed_content(parsed):
+        try:
+            alias_keyed = self._is_alias_keyed_content(parsed)
+        except Exception:
+            # A hostile mapping (raising `values()`/`items()`/`__contains__`) must not crash
+            # the load: fall through to the plain paths, which handle or reject it themselves.
+            alias_keyed = False
+        if alias_keyed:
             return self._validate_alias_keyed_content(adapter, content, parsed)
         try:
             return adapter.validate_python(content)
@@ -2707,6 +2729,21 @@ def _alias_key_strings(alias: Any) -> tuple[str, ...]:
     return ()
 
 
+_WeakCachedT = TypeVar('_WeakCachedT')
+
+
+def _weak_cached(
+    cache: weakref.WeakKeyDictionary[Any, _WeakCachedT], key: Any, build: Callable[[Any], _WeakCachedT]
+) -> _WeakCachedT:
+    """`cache[key]`, building and storing it on first use. The per-type alias/hint caches share this."""
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    result = build(key)
+    cache[key] = result
+    return result
+
+
 _model_alias_pairs_cache: weakref.WeakKeyDictionary[type[pydantic.BaseModel], frozenset[tuple[str, str]]] = (
     weakref.WeakKeyDictionary()
 )
@@ -2730,17 +2767,16 @@ def _alias_pairs_from_sources(
 
 def _model_alias_pairs(model: type[pydantic.BaseModel]) -> frozenset[tuple[str, str]]:
     """`(serialization alias, field name)` pairs of `model`, alias not also a field name."""
-    cached = _model_alias_pairs_cache.get(model)
-    if cached is not None:
-        return cached
-    result = _alias_pairs_from_sources(
+    return _weak_cached(_model_alias_pairs_cache, model, _build_model_alias_pairs)
+
+
+def _build_model_alias_pairs(model: type[pydantic.BaseModel]) -> frozenset[tuple[str, str]]:
+    return _alias_pairs_from_sources(
         [
             (field_name, model_field.serialization_alias, model_field.validation_alias)
             for field_name, model_field in model.model_fields.items()
         ]
     )
-    _model_alias_pairs_cache[model] = result
-    return result
 
 
 def _reachable_model_classes(
@@ -2802,15 +2838,14 @@ _resolved_hints_cache: weakref.WeakKeyDictionary[type[Any], dict[str, Any]] = we
 
 def _resolved_hints(composite_type: type[Any]) -> dict[str, Any]:
     """Resolved field annotations of a dataclass, TypedDict or NamedTuple by name (raw on failure)."""
-    cached = _resolved_hints_cache.get(composite_type)
-    if cached is not None:
-        return cached
+    return _weak_cached(_resolved_hints_cache, composite_type, _build_resolved_hints)
+
+
+def _build_resolved_hints(composite_type: type[Any]) -> dict[str, Any]:
     try:
-        hints = dict(get_type_hints(composite_type, include_extras=True))
+        return dict(get_type_hints(composite_type, include_extras=True))
     except (NameError, TypeError, AttributeError):
-        hints = dict(getattr(composite_type, '__annotations__', {}))
-    _resolved_hints_cache[composite_type] = hints
-    return hints
+        return dict(getattr(composite_type, '__annotations__', {}))
 
 
 _typeddict_alias_pairs_cache: weakref.WeakKeyDictionary[type[Any], frozenset[tuple[str, str]]] = (
@@ -2820,9 +2855,10 @@ _typeddict_alias_pairs_cache: weakref.WeakKeyDictionary[type[Any], frozenset[tup
 
 def _typeddict_alias_pairs(td_type: type[Any]) -> frozenset[tuple[str, str]]:
     """`(serialization alias, field name)` pairs of a TypedDict type's own aliased fields."""
-    cached = _typeddict_alias_pairs_cache.get(td_type)
-    if cached is not None:
-        return cached
+    return _weak_cached(_typeddict_alias_pairs_cache, td_type, _build_typeddict_alias_pairs)
+
+
+def _build_typeddict_alias_pairs(td_type: type[Any]) -> frozenset[tuple[str, str]]:
     sources: list[tuple[str, Any, Any]] = []
     for field_name, annotation in _resolved_hints(td_type).items():
         serialization_alias: Any = None
@@ -2833,9 +2869,7 @@ def _typeddict_alias_pairs(td_type: type[Any]) -> frozenset[tuple[str, str]]:
                 validation_alias = meta.validation_alias
                 break
         sources.append((field_name, serialization_alias, validation_alias))
-    result = _alias_pairs_from_sources(sources)
-    _typeddict_alias_pairs_cache[td_type] = result
-    return result
+    return _alias_pairs_from_sources(sources)
 
 
 def _safe_contains(mapping: Mapping[Any, Any], key: Any) -> bool:
@@ -2850,8 +2884,25 @@ def _safe_contains(mapping: Mapping[Any, Any], key: Any) -> bool:
         return False
 
 
+def _alias_name_map(alias_pairs: frozenset[tuple[str, str]]) -> dict[str, frozenset[str]]:
+    """`alias -> field names` for `alias_pairs` (one alias can pair with several names)."""
+    by_alias: dict[str, set[str]] = {}
+    for alias, name in alias_pairs:
+        by_alias.setdefault(alias, set()).add(name)
+    return {alias: frozenset(names) for alias, names in by_alias.items()}
+
+
+def _mapping_keys(mapping: Mapping[Any, Any]) -> set[Any] | None:
+    """The mapping's keys, or `None` when iterating them raises (fail open: no alias verdict)."""
+    try:
+        return set(mapping)
+    except Exception:
+        return None
+
+
 def _tree_has_alias_keyed_node(node: Any, alias_pairs: frozenset[tuple[str, str]]) -> bool:
     """Whether some mapping in `node` carries an alias key without its field-name key."""
+    alias_map = _alias_name_map(alias_pairs)
     stack: list[Any] = [node]
     seen: dict[int, Any] = {}
     while stack:
@@ -2862,7 +2913,8 @@ def _tree_has_alias_keyed_node(node: Any, alias_pairs: frozenset[tuple[str, str]
         seen[marker] = item
         if isinstance(item, Mapping):
             mapping = cast(Mapping[Any, Any], item)
-            if any(_safe_contains(mapping, alias) and not _safe_contains(mapping, name) for alias, name in alias_pairs):
+            keys = _mapping_keys(mapping)
+            if keys is not None and any(bool(names - keys) for key in keys if (names := alias_map.get(key))):
                 return True
             stack.extend(mapping.values())
         elif isinstance(item, (list, tuple, set, frozenset)):
@@ -2880,6 +2932,12 @@ def _alias_keys_consumed(validated: Any, content: Any, alias_pairs: frozenset[tu
     defaults instead, leaving them unset here — that content must reload untyped, not
     typed-with-defaults.
     """
+    alias_map = _alias_name_map(alias_pairs) if alias_pairs else None
+    return _alias_keys_consumed_walk(validated, content, alias_map)
+
+
+def _alias_keys_consumed_walk(validated: Any, content: Any, alias_map: dict[str, frozenset[str]] | None) -> bool:
+    """The consumption walk over an already-built `alias -> names` map (see `_alias_keys_consumed`)."""
     stack: list[tuple[Any, Any]] = [(validated, content)]
     seen: dict[tuple[int, int], tuple[Any, Any]] = {}
     while stack:
@@ -2889,16 +2947,16 @@ def _alias_keys_consumed(validated: Any, content: Any, alias_pairs: frozenset[tu
             continue
         seen[marker] = (result, node)
         if isinstance(node, Mapping):
-            if not _mapping_node_consumed(result, cast(Mapping[Any, Any], node), stack, alias_pairs):
+            if not _mapping_node_consumed(result, cast(Mapping[Any, Any], node), stack, alias_map):
                 return False
         elif isinstance(node, (list, tuple, set, frozenset)):
-            if not _sequence_node_consumed(result, node, stack, alias_pairs):
+            if not _sequence_node_consumed(result, node, stack, alias_map):
                 return False
     return True
 
 
 def _sequence_node_consumed(
-    result: Any, node: Any, stack: list[tuple[Any, Any]], alias_pairs: frozenset[tuple[str, str]] | None
+    result: Any, node: Any, stack: list[tuple[Any, Any]], alias_map: dict[str, frozenset[str]] | None
 ) -> bool:
     """One sequence node of the consumption walk: positional for lists, order-free for sets."""
     if isinstance(result, (list, tuple)):
@@ -2909,11 +2967,11 @@ def _sequence_node_consumed(
         stack.extend(zip(result_seq, node_seq))
         return True
     if isinstance(result, (set, frozenset)):
-        return _set_elements_consumed(result, node, alias_pairs)
+        return _set_elements_consumed(result, node, alias_map)
     return True
 
 
-def _set_elements_consumed(result: Any, node: Any, alias_pairs: frozenset[tuple[str, str]] | None) -> bool:
+def _set_elements_consumed(result: Any, node: Any, alias_map: dict[str, frozenset[str]] | None) -> bool:
     """Whether every stored element of a set node was consumed by some validated element.
 
     Set order is not stored order, so elements pair up by consumption rather than position:
@@ -2925,7 +2983,7 @@ def _set_elements_consumed(result: Any, node: Any, alias_pairs: frozenset[tuple[
         return False
     for node_item in node_items:
         for index, result_item in enumerate(result_items):
-            if _alias_keys_consumed(result_item, node_item, alias_pairs):
+            if _alias_keys_consumed_walk(result_item, node_item, alias_map):
                 result_items.pop(index)
                 break
         else:
@@ -2937,7 +2995,7 @@ def _mapping_node_consumed(
     result: Any,
     mapping: Mapping[Any, Any],
     stack: list[tuple[Any, Any]],
-    alias_pairs: frozenset[tuple[str, str]] | None,
+    alias_map: dict[str, frozenset[str]] | None,
 ) -> bool:
     """One mapping node of the consumption walk: check a model node, then queue its children."""
     if isinstance(result, pydantic.BaseModel):
@@ -2949,7 +3007,9 @@ def _mapping_node_consumed(
             if _safe_contains(mapping, alias) or _safe_contains(mapping, name)
         ):
             return False
-        stack.extend(_model_content_children(result, mapping))
+        stack.extend(
+            _content_children(result, mapping, type(result).model_fields, dict(_model_alias_pairs(type(result))))
+        )
     elif dataclasses.is_dataclass(result) and not isinstance(result, type):
         return _dataclass_node_consumed(result, mapping, stack)
     elif isinstance(result, tuple) and hasattr(cast(Any, result), '_fields'):
@@ -2960,23 +3020,30 @@ def _mapping_node_consumed(
         # present under its field name, or validation dropped it (a serialization-only alias).
         # A free-form dict passes keys through unchanged, so an alias key still present in the
         # result was consumed as data, not dropped as a field.
-        if alias_pairs and any(
-            _safe_contains(mapping, alias)
-            and not _safe_contains(result_mapping, name)
-            and not _safe_contains(result_mapping, alias)
-            for alias, name in alias_pairs
-        ):
+        if alias_map and _mapping_alias_dropped(mapping, result_mapping, alias_map):
             return False
         stack.extend((result_mapping[key], value) for key, value in mapping.items() if key in result_mapping)
     return True
 
 
+def _mapping_alias_dropped(
+    mapping: Mapping[Any, Any], result_mapping: Mapping[Any, Any], alias_map: dict[str, frozenset[str]]
+) -> bool:
+    """Whether the mapping spells an alias whose field name the result lacks (and didn't pass through)."""
+    keys = _mapping_keys(mapping)
+    if keys is None:
+        return False
+    return any(
+        not _safe_contains(result_mapping, key) and any(not _safe_contains(result_mapping, name) for name in names)
+        for key in keys
+        if (names := alias_map.get(key))
+    )
+
+
 def _namedtuple_node_consumed(result: Any, mapping: Mapping[Any, Any], stack: list[tuple[Any, Any]]) -> None:
     """Queue a NamedTuple node's children: it validates by field name, with no aliases of its own."""
     nt_fields = cast(tuple[str, ...], getattr(result, '_fields', ()))
-    for key, value in mapping.items():
-        if isinstance(key, str) and key in nt_fields:
-            stack.append((getattr(result, key), value))
+    stack.extend(_content_children(result, mapping, nt_fields, {}))
 
 
 _dataclass_alias_pairs_cache: weakref.WeakKeyDictionary[type[Any], frozenset[tuple[str, str]]] = (
@@ -2986,9 +3053,10 @@ _dataclass_alias_pairs_cache: weakref.WeakKeyDictionary[type[Any], frozenset[tup
 
 def _dataclass_alias_pairs(dc_type: type[Any]) -> frozenset[tuple[str, str]]:
     """`(serialization alias, field name)` pairs of a dataclass type, alias not a field name."""
-    cached = _dataclass_alias_pairs_cache.get(dc_type)
-    if cached is not None:
-        return cached
+    return _weak_cached(_dataclass_alias_pairs_cache, dc_type, _build_dataclass_alias_pairs)
+
+
+def _build_dataclass_alias_pairs(dc_type: type[Any]) -> frozenset[tuple[str, str]]:
     # A pydantic dataclass keeps its FieldInfo (with aliases) in __pydantic_fields__;
     # dataclasses.fields() objects carry neither alias attribute.
     pydantic_fields = getattr(dc_type, '__pydantic_fields__', None)
@@ -3007,9 +3075,7 @@ def _dataclass_alias_pairs(dc_type: type[Any]) -> frozenset[tuple[str, str]]:
             )
             for dc_field in cast(tuple[Any, ...], dataclasses.fields(dc_type))
         ]
-    result = _alias_pairs_from_sources(sources)
-    _dataclass_alias_pairs_cache[dc_type] = result
-    return result
+    return _alias_pairs_from_sources(sources)
 
 
 _dc_field_adapters: weakref.WeakKeyDictionary[Any, pydantic.TypeAdapter[Any]] = weakref.WeakKeyDictionary()
@@ -3101,11 +3167,6 @@ def _content_children(
         if field_name is not None:
             children.append((getattr(obj, field_name, None), value))
     return children
-
-
-def _model_content_children(model: pydantic.BaseModel, mapping: Mapping[Any, Any]) -> list[tuple[Any, Any]]:
-    """The `(field value, stored content)` pairs under `model` that the consumption walk descends into."""
-    return _content_children(model, mapping, type(model).model_fields, dict(_model_alias_pairs(type(model))))
 
 
 def _validate_args(adapter: pydantic.TypeAdapter[Any], args: str | Mapping[str, Any] | None) -> Any:
