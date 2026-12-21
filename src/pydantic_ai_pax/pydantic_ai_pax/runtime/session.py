@@ -561,7 +561,11 @@ class ConversationWorkspace(AbstractCapability[DepsT]):
         return None
 
     def shell_line_workspace_name(self, messages: Sequence[ModelMessage]) -> str | None:
-        """Human-readable name of where `!` lines run for `messages`, without opening the workspace."""
+        """Human-readable name of where `!` lines run for `messages`, without opening the workspace.
+
+        Subclasses that override `shell_line_workspace` must override this with the same name so the composer's
+        shell-mode hint agrees with where the command runs.
+        """
         return None
 
     def local_wrapper(self) -> 'LocalWrapper[DepsT] | None':

@@ -263,7 +263,7 @@ class PromptBuffer:
             self.replace_range(self.cursor, len(self.text), '')
             return
         start = _word_start(self.text[: self.cursor]) if key in ('ctrl-w', 'alt-backspace') else 0
-        if key in ('ctrl-w', 'alt-backspace') and self.cursor >= floor:
+        if self.cursor >= floor:
             start = max(floor, start)
         self.replace_range(start, self.cursor, '')
 
