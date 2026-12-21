@@ -3739,10 +3739,6 @@ def test_invalid_tool_name_hint_survives_pickling():
     assert str(restored) == str(error)
 
 
-def _dotted_tool() -> str:
-    return 'ok'
-
-
 @pytest.mark.parametrize(
     ('make_model', 'body'),
     [
@@ -3789,7 +3785,7 @@ async def test_tool_name_rejection_hint(
     allow_model_requests: None, make_model: Callable[[Handler], Model], body: dict[str, Any]
 ):
     """A tool name a provider rejects gets a hint naming the tool; the error is otherwise the one main raises."""
-    agent = Agent(make_model(_json(400, body)), tools=[Tool(_dotted_tool, name='admin.tools.list')])
+    agent = Agent(make_model(_json(400, body)), tools=[Tool(lambda: 'ok', name='admin.tools.list')])
     with pytest.raises(ModelHTTPError) as exc_info:
         await agent.run('hello')
 
@@ -3813,7 +3809,7 @@ async def test_tool_name_rejection_no_hint_without_offending_tool(allow_model_re
             'param': 'tools[0].function.name',
         }
     }
-    agent = Agent(_openai(_json(400, body)), tools=[Tool(_dotted_tool, name='admin_list')])
+    agent = Agent(_openai(_json(400, body)), tools=[Tool(lambda: 'ok', name='admin_list')])
     with pytest.raises(ModelHTTPError) as exc_info:
         await agent.run('hello')
 
