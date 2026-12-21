@@ -119,24 +119,19 @@ def _credential_usable(account_name: str, *, keys: Collection[str], checked: dic
     if (cached := checked.get(account_name)) is not None:
         return cached
     from keyring.errors import KeyringError
-    from pydantic import ValidationError
 
-    from pydantic_ai_pax.config.api_keys import _SavedKeyRef  # pyright: ignore[reportPrivateUsage] -- same package
+    from pydantic_ai_pax.config.api_keys import referenced_key_name
     from pydantic_ai_pax.config.credential_store import has_credentials, load_credentials
 
     usable = False
     if has_credentials(account=account_name):
         try:
             raw = load_credentials(account=account_name)
-        except (KeyringError, UserError, OSError, UnicodeDecodeError):
-            raw = None
-        if raw is not None:
-            try:
-                key_name = _SavedKeyRef.model_validate_json(raw).token.name
-            except ValidationError:
-                usable = True
-            else:
-                usable = key_name in keys
+            if raw is not None:
+                key_name = referenced_key_name(raw)
+                usable = key_name is None or key_name in keys
+        except (KeyringError, UserError, OSError, ValueError):
+            usable = False
     checked[account_name] = usable
     return usable
 
@@ -218,20 +213,11 @@ def _pool_member_usable(
     keys: Collection[str],
     checked: dict[str, bool],
 ) -> bool:
-    """Whether a pooled `Account` can run `model_name` without hitting a deleted `/keys` reference."""
-    from pydantic_ai_pax.config.credential_store import has_credentials
-    from pydantic_ai_pax.models.profiles import account
-
-    if member.plugin_login is not None or member.provider in LOGINS:
+    """Whether a pooled `Account` can run `model_name`, by the same rule as a single account."""
+    if member.plugin_login is not None:
         return True
-    acct = account(member.provider, member.profile)
     pinned = member.pinned(model_name)
-    if (key := _saved_api_key(store, pinned)) is not None:
-        keyed = _saved_key_runs(store, parse_model(pinned), name=pinned, key=key, keys=keys)
-        return has_credentials(account=acct) if keyed is None else keyed
-    if not has_credentials(account=acct):
-        return True
-    return _credential_usable(acct, keys=keys, checked=checked)
+    return _account_has_credentials(store, parse_model(pinned), name=pinned, keys=keys, checked=checked)
 
 
 def _pool_has_credentials(
@@ -247,19 +233,14 @@ def _pool_has_credentials(
     from pydantic_ai_pax.models.accounts import pool
 
     mode = _pooling(ref, pool_accounts=pool_accounts, listed_accounts=listed_accounts)
-    if mode == 'all':
-        members = pool(store, ref.provider, listed_accounts)
-        return bool(members) and all(
-            _pool_member_usable(store, member, model_name=ref.name, keys=keys, checked=checked) for member in members
-        )
-    if mode == 'several':
-        members = pool(store, ref.provider, listed_accounts)
-        if len(members) > 1:
-            return all(
-                _pool_member_usable(store, member, model_name=ref.name, keys=keys, checked=checked)
-                for member in members
-            )
-    return None
+    if mode is None:
+        return None
+    members = pool(store, ref.provider, listed_accounts)
+    if mode == 'several' and len(members) <= 1:
+        return None
+    return bool(members) and all(
+        _pool_member_usable(store, member, model_name=ref.name, keys=keys, checked=checked) for member in members
+    )
 
 
 def model_has_credentials(

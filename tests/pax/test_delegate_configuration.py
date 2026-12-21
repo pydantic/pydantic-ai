@@ -1031,6 +1031,8 @@ async def test_delegation_hides_accounts_with_deleted_key_reference(
     # Unreadable or corrupt credential files fail closed without blocking unrelated models.
     credential_store.credentials_path(account='openai@corrupt').write_bytes(b'\xff\xfe')
     store.add_model(name='openai@corrupt:gpt-5')
+    credential_store.credentials_path(account='openai@truncated').write_text('{"token":')
+    store.add_model(name='openai@truncated:gpt-5')
     assert await offered_enum() == [
         'fixture:active',
         'openai-compatible:overridden',
