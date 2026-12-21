@@ -1411,11 +1411,30 @@ class _RecordsContentFiles:
         outer_digests = _dumped_file_digests.get()
         token = _dumped_file_digests.set(record.digests)
         try:
-            if info.mode_is_json:
+            if info.mode_is_json():
                 # The model-facing text of a tool return is always dumped with aliases (see
                 # `_tool_return_text`); dump the stored form the same way so a history round trip
-                # reloads content whose keys match the text resumed runs send.
-                return tool_return_ta.dump_python(value, mode='json', by_alias=True)
+                # reloads content whose keys match the text resumed runs send. Every other dump
+                # setting the caller gave this field is forwarded, as a plain serializer's return
+                # isn't shaped by them: without `include`/`exclude` a filtered export would dump
+                # the keys it was asked to omit, and without `context` a context-aware serializer
+                # in the content couldn't redact itself.
+                return tool_return_ta.dump_python(
+                    value,
+                    mode='json',
+                    by_alias=True,
+                    # `SerializationInfo` types these as `IncExCall`, the same shapes `dump_python`
+                    # takes as `IncEx`.
+                    include=cast(Any, info.include),
+                    exclude=cast(Any, info.exclude),
+                    exclude_unset=info.exclude_unset,
+                    exclude_defaults=info.exclude_defaults,
+                    exclude_none=info.exclude_none,
+                    exclude_computed_fields=info.exclude_computed_fields,
+                    round_trip=info.round_trip,
+                    serialize_as_any=info.serialize_as_any,
+                    context=info.context,
+                )
             return handler(value)
         finally:
             _dumped_file_digests.reset(token)

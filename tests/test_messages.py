@@ -4942,6 +4942,73 @@ def test_tool_return_aliases_survive_dump_python_json_roundtrip():
     assert 'order_id' not in restored_parts[0].model_response_str()
 
 
+def test_tool_return_python_dump_keeps_python_representation():
+    """A `dump_python(mode='python')` history dump keeps the content's Python form: field-name
+    keys and values such as `datetime` stay objects, unlike the JSON-mode dump that stores the
+    alias keys the model was shown.
+    """
+    from datetime import UTC, datetime
+
+    from pydantic import BaseModel, ConfigDict
+    from pydantic.alias_generators import to_camel
+
+    from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, ToolReturnPart
+
+    class Order(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
+        order_id: int
+        placed_at: datetime
+
+    placed_at = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                ToolReturnPart(tool_name='get_order', content=Order(order_id=1, placed_at=placed_at), tool_call_id='c1')
+            ]
+        )
+    ]
+
+    dumped = ModelMessagesTypeAdapter.dump_python(messages, mode='python')
+    assert dumped[0]['parts'][0]['content'] == {'order_id': 1, 'placed_at': placed_at}
+
+
+def test_tool_return_json_dump_honours_exclude_and_context():
+    """A JSON-mode history dump that excludes a key under a tool return's content, or gives a
+    context a content serializer redacts from, honours both while still storing alias keys.
+    """
+    from pydantic import BaseModel, ConfigDict, SerializationInfo, field_serializer
+    from pydantic.alias_generators import to_camel
+
+    from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, ToolReturnPart
+
+    class Secret(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
+        api_key: str
+        customer_name: str
+
+        @field_serializer('api_key')
+        def _mask_api_key(self, value: str, info: SerializationInfo) -> str:
+            context: dict[str, bool] = info.context or {}
+            return 'REDACTED' if context.get('redact') else value
+
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name='get_secret', content=Secret(api_key='sk-1', customer_name='Ann'), tool_call_id='c1'
+                )
+            ]
+        )
+    ]
+    content_exclude = {'__all__': {'parts': {'__all__': {'content': {'customer_name'}}}}}
+
+    excluded = ModelMessagesTypeAdapter.dump_python(messages, mode='json', exclude=content_exclude)
+    assert excluded[0]['parts'][0]['content'] == {'apiKey': 'sk-1'}
+
+    redacted = ModelMessagesTypeAdapter.dump_python(messages, mode='json', context={'redact': True})
+    assert redacted[0]['parts'][0]['content'] == {'apiKey': 'REDACTED', 'customerName': 'Ann'}
+
+
 CREDENTIAL_URL = 'https://user:s3cret@proxy.example/v1/?key=abc'
 REDACTED_URL = 'https://proxy.example/v1/?key=REDACTED-839e15dc'
 
