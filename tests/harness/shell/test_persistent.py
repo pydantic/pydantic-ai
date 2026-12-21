@@ -280,6 +280,12 @@ class TestShellTool:
         assert len(set(progress)) == len(progress)
         assert isinstance(recorder.events[-1], CommandFinishedEvent)
 
+    async def test_exactly_the_budget_reports_no_progress(self, tmp_path: Path) -> None:
+        recorder = Recorder()
+        await shell(tmp_path, {'command': "head -c 16000 /dev/zero | tr '\\0' x"}, capabilities=[recorder])
+        assert len(recorder.output) == 16_000
+        assert not any(isinstance(event, CommandProgressEvent) for event in recorder.events)
+
     async def test_large_sparse_log_is_not_scanned(self, tmp_path: Path) -> None:
         recorder = Recorder()
         script = 'import os; os.ftruncate(1, 1 << 32)'

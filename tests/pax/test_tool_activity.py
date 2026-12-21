@@ -168,6 +168,7 @@ def test_progress_past_the_output_budget_keeps_a_busy_command_from_reading_quiet
     # Past the harness's event budget only progress arrives: the frozen tail gives way and the count is a floor.
     now[0] = QUIET_AFTER * 3
     tracker.observe(CommandProgressEvent(tool_call_id='c1', log_bytes=40_000))
+    tracker.observe(CommandProgressEvent(tool_call_id='unknown', log_bytes=1))
     assert row() == '⠦ shell make test · 45s · output paused · 2+ lines'
     # Once the log stops growing, `quiet` still flags a stalled command.
     now[0] += QUIET_AFTER

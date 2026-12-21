@@ -133,8 +133,8 @@ class _CommandOutput(Generic[AgentDepsT]):
         self.redact = redact
         self.held = ''
         """Decoded text not yet emitted: its end may be the start of a secret the next chunk completes."""
-        self.reported = 0
-        """The log size the last `CommandProgressEvent` named."""
+        self.reported = (0, 0)
+        """The `(clears, size)` of the log the last `CommandProgressEvent` reported."""
 
     def _masked(self, text: str, *, final: bool) -> str:
         """The part of `held + text` safe to emit, masked; the rest is held for the next chunk."""
@@ -161,9 +161,11 @@ class _CommandOutput(Generic[AgentDepsT]):
         if self.ctx is None:
             return False
         if self.emitted >= _OUTPUT_TAIL_BYTES:
-            if (size := await self.job.size(self.job.output_path)) != self.reported:
-                self.reported = size
-                await self.ctx.emit(CommandProgressEvent(log_bytes=size))
+            # Only output the events did not cover counts, and a clear that leaves the same size still counts.
+            log = (await self._clears(), await self.job.size(self.job.output_path))
+            if log not in (self.reported, (self.clears, self.offset)):
+                self.reported = log
+                await self.ctx.emit(CommandProgressEvent(log_bytes=log[1]))
             return False
         chunk = await self._read()
         # Checked after the read: a chunk read since a clear began may come from the emptied log, at the

@@ -14,7 +14,7 @@ import anyio
 import pytest
 
 from pydantic_ai.workspaces import CommandResult, FileEntry, LocalWorkspaceBackend, WorkspaceCommand
-from pydantic_ai_harness.shell import Shell
+from pydantic_ai_harness.shell import CommandProgressEvent, Shell
 
 from .._tool_calls import call_tool
 from ._context import PAST_DEADLINE, SET_DEADLINE, bounded_until, run_context
@@ -518,6 +518,14 @@ class TestShellLogLimits:
         assert '"exit_code": 0' in output
         assert recorder.finished.truncated
         assert recorder.finished.line_count is None
+
+    async def test_progress_reports_each_clear_past_the_event_budget(self, tmp_path: Path) -> None:
+        """Past the event budget, a log `max_log_bytes` keeps clearing still reports progress, even at a size seen before."""
+        recorder = Recorder()
+        command = "for i in $(seq 60); do printf '%04000d\\n' 0; sleep 0.02; done"
+        await shell(tmp_path, {'command': command, 'timeout': 60}, capabilities=[recorder], max_log_bytes=2000)
+        progress = [event for event in recorder.events if isinstance(event, CommandProgressEvent)]
+        assert len(progress) >= 2
 
     async def test_events_without_a_limit(self, tmp_path: Path) -> None:
         recorder = Recorder()
