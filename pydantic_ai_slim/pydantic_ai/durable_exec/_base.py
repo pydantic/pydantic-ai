@@ -2482,8 +2482,14 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> Any:
-            if not labelled_union_secret_dump(toolset, tool) or await replay_patched(ctx, LABELLED_UNION_SECRET_PATCH):
-                tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
+            patched = (
+                await replay_patched(ctx, LABELLED_UNION_SECRET_PATCH)
+                if labelled_union_secret_dump(toolset, tool)
+                else True
+            )
+            tool_args = dump_function_call_args(
+                backend.parameter_transports, toolset, tool, tool_args, gate_labelled_dumps=patched
+            )
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await call_tool(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
@@ -2498,8 +2504,14 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> None:
-            if not labelled_union_secret_dump(toolset, tool) or await replay_patched(ctx, LABELLED_UNION_SECRET_PATCH):
-                tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
+            patched = (
+                await replay_patched(ctx, LABELLED_UNION_SECRET_PATCH)
+                if labelled_union_secret_dump(toolset, tool)
+                else True
+            )
+            tool_args = dump_function_call_args(
+                backend.parameter_transports, toolset, tool, tool_args, gate_labelled_dumps=patched
+            )
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await validate_args(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config

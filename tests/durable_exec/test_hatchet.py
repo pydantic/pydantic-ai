@@ -10,7 +10,7 @@ import asyncio
 import dataclasses
 import json
 import re
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -222,8 +222,8 @@ class Scenario:
     run: Standalone[Prompt, dict[str, Any]]
     calls: list[str]
     workflows: list[Any]
-    agent: Any = None
-    tool_fn: Any = None
+    agent: Agent[None, str] | None = None
+    tool_fn: Callable[..., Awaitable[str]] | None = None
 
 
 @dataclass
@@ -1507,8 +1507,9 @@ async def test_labelled_union_secret_replay_of_run_recorded_before_the_gated_dum
         return True
 
     scenario = app.labelled_secret_replay
-    agent = scenario.agent
-    schema = agent._function_toolset.tools['store_labelled_secret'].function_schema
+    assert scenario.agent is not None and scenario.tool_fn is not None
+    tool = scenario.agent._function_toolset.tools['store_labelled_secret']  # pyright: ignore[reportPrivateUsage]
+    schema = tool.function_schema
     with monkeypatch.context() as old_code:
         old_code.setattr(HatchetDurability, '_patched', take_every_patch)
         ref = await start(scenario.run, 'labelled secret replay')
@@ -1519,10 +1520,7 @@ async def test_labelled_union_secret_replay_of_run_recorded_before_the_gated_dum
     assert scenario.calls == ['tool:**********']
 
     upgraded = function_schema(scenario.tool_fn, GenerateToolJsonSchema)
-    fields = [name for name in _LABELLED_SECRET_FIELDS if hasattr(upgraded, name)]
-    saved = {name: getattr(schema, name) for name in fields if hasattr(schema, name)}
-    for name in fields:
-        setattr(schema, name, getattr(upgraded, name))
+    tool.function_schema = upgraded
     try:
         details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
         (task_run,) = details.task_runs.values()
@@ -1535,15 +1533,14 @@ async def test_labelled_union_secret_replay_of_run_recorded_before_the_gated_dum
         assert outputs['pydantic_ai_test_labelled_secret_replay'] == first
         assert scenario.calls == ['tool:**********']
 
-        schema.warned_of_masked_secret = False
+        upgraded.warned_of_masked_secret = False
         fresh = await start(scenario.run, 'labelled secret fresh')
         await finished_in_olap(app.hatchet, fresh.workflow_run_id)
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             assert await fresh.aio_result() == {'output': 'done'}
         assert scenario.calls == ['tool:**********', 'tool:dummy-replay-secret']
     finally:
-        for name, value in saved.items():
-            setattr(schema, name, value)
+        tool.function_schema = schema
 
 
 async def test_replay_patch_added_before_a_recorded_marker_is_not_taken(app: App, monkeypatch: pytest.MonkeyPatch):
@@ -2631,24 +2628,6 @@ class LabelledSecretB(BaseModel):
     key: SecretStr
 
 
-_LABELLED_SECRET_FIELDS = (
-    'json_parameter_serializers',
-    'json_kwargs_serializer',
-    'secret_parameter_serializers',
-    'secret_kwargs_serializer',
-    'secret_moving_parameters',
-    'secret_moving_kwargs',
-    'secret_bytes_modes',
-    'secret_bytes_kwargs_mode',
-    'secret_masked_parameters',
-    'secret_masked_kwargs',
-    'has_labelled_union_secret',
-    'computed_parameter_serializers',
-    'computed_kwargs_serializer',
-    'computed_field_names',
-)
-
-
 def _build_labelled_secret_replay(hatchet: Hatchet) -> Scenario:
     """A run recorded with the pre-fix schema search, whose tool takes a secret in a labelled-union choice.
 
@@ -2660,7 +2639,9 @@ def _build_labelled_secret_replay(hatchet: Hatchet) -> Scenario:
 
     calls: list[str] = []
 
-    def main_contains_schema(schema: Any, matches: Any, definitions: dict[str, Any], seen: set[str]) -> bool:
+    def main_contains_schema(
+        schema: Any, matches: Callable[[dict[str, Any]], bool], definitions: dict[str, Any], seen: set[str]
+    ) -> bool:
         if is_list(schema):
             return any(main_contains_schema(item, matches, definitions, seen) for item in schema)
         if not is_str_dict(schema):

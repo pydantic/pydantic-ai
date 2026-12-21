@@ -26,6 +26,8 @@ def dump_function_call_args(
     toolset: FunctionToolset[Any],
     tool: ToolsetTool[Any],
     tool_args: dict[str, Any],
+    *,
+    gate_labelled_dumps: bool = True,
 ) -> dict[str, Any]:
     """The arguments the shared dispatch hands a function tool call's parameter transport.
 
@@ -43,6 +45,7 @@ def dump_function_call_args(
         tool_args,
         by_alias=transports._function_args_by_alias,  # pyright: ignore[reportPrivateUsage]
         round_trip=transports._function_args_round_trip,  # pyright: ignore[reportPrivateUsage]
+        gate_labelled_dumps=gate_labelled_dumps,
     )
 
 
@@ -84,6 +87,7 @@ def dump_json_function_args(
     *,
     by_alias: bool | None,
     round_trip: bool = False,
+    gate_labelled_dumps: bool = True,
 ) -> dict[str, Any]:
     """Prepare a function tool's validated arguments to cross a durable boundary as JSON.
 
@@ -108,7 +112,9 @@ def dump_json_function_args(
     return (
         tool_args
         if function_schema is None
-        else function_schema.dump_json_parameters(tool_args, by_alias=by_alias, round_trip=round_trip)
+        else function_schema.dump_json_parameters(
+            tool_args, by_alias=by_alias, round_trip=round_trip, gate_labelled_dumps=gate_labelled_dumps
+        )
     )
 
 

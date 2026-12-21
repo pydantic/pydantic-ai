@@ -2554,6 +2554,8 @@ async def test_dump_json_function_args_keeps_secret_masked_when_a_shared_type_un
     toolset = FunctionToolset[None]([union_with_a_shared_type])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
     tool = (await toolset.get_tools(ctx))['union_with_a_shared_type']
+    assert toolset.tools['union_with_a_shared_type'].function_schema.secret_bytes_modes == {}
+    assert toolset.tools['union_with_a_shared_type'].function_schema.secret_masked_parameters == {'item'}
     validated = tool.args_validator.validate_python(
         {'item': {'kind': 'stored', 'key': b'text'}, 'backup': {'kind': 'stored', 'key': b'text'}}
     )
@@ -2689,6 +2691,29 @@ class B64SecretUnion(TypedDict):
 
 def store_secret_union(cfg: B64SecretUnion) -> str:
     return 'ok'  # pragma: no cover
+
+
+def labelled_and_plain_secret(
+    labelled: Annotated[LabelledKeyA, Tag('a')] | Annotated[LabelledKeyB, Tag('b')], plain: SecretStr
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+async def test_dump_json_function_args_gate_off_keeps_only_the_labelled_parameter_undumped():
+    """With the replay gate off, only the labelled-union parameter keeps its old dump; others dump as usual.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([labelled_and_plain_secret])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['labelled_and_plain_secret']
+    validated = tool.args_validator.validate_python(
+        {'labelled': {'kind': 'b', 'key': b'text'}, 'plain': SecretStr('text')}
+    )
+
+    gated_off = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_labelled_dumps=False)
+    assert gated_off['labelled'] == validated['labelled']
+    assert gated_off['plain'] == 'text'
 
 
 async def test_dump_json_function_args_encodes_a_secret_of_a_labelled_union_of_bytes():

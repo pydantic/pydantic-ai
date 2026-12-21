@@ -124,6 +124,13 @@ class FunctionSchema:
     The shared dispatch asks a replay patch before dumping such a tool's arguments, so a run recorded before
     the patch replays its tool calls with the old arguments. Tools without one never ask.
     """
+    labelled_union_secret_parameters: frozenset[str] = frozenset()
+    """The parameters `has_labelled_union_secret` found, whose dump a replay gate holds back.
+
+    With the gate off, only these parameters keep their old dump; every other parameter dumps as it does now.
+    """
+    labelled_union_secret_kwargs: bool = False
+    """Whether the arguments `**kwargs` takes are among `labelled_union_secret_parameters`."""
     computed_parameter_serializers: dict[str, SchemaSerializer] = field(default_factory=dict[str, SchemaSerializer])
     """A serializer for each parameter whose schema has computed fields, for a `round_trip` `dump_json_parameters`."""
     computed_kwargs_serializer: SchemaSerializer | None = None
@@ -197,7 +204,7 @@ class FunctionSchema:
         return stripped if all(_removed_at(stripped, loc) for loc in locs) else None
 
     def dump_json_parameters(
-        self, args_dict: dict[str, Any], *, by_alias: bool | None, round_trip: bool
+        self, args_dict: dict[str, Any], *, by_alias: bool | None, round_trip: bool, gate_labelled_dumps: bool = True
     ) -> dict[str, Any]:
         """Dump each argument whose parameter takes a `Json` value, a secret or computed fields, for `revalidate`.
 
@@ -232,7 +239,14 @@ class FunctionSchema:
         token = _keeps_set_file_fields.set(round_trip)
         try:
             dumped = {
-                name: self._dump_json_argument(name, value, masked, by_alias=by_alias, round_trip=round_trip)
+                name: self._dump_json_argument(
+                    name,
+                    value,
+                    masked,
+                    by_alias=by_alias,
+                    round_trip=round_trip,
+                    gate_labelled_dumps=gate_labelled_dumps,
+                )
                 for name, value in args_dict.items()
             }
         finally:
@@ -250,9 +264,21 @@ class FunctionSchema:
         return dumped
 
     def _dump_json_argument(
-        self, name: str, value: Any, masked: list[str], *, by_alias: bool | None, round_trip: bool
+        self,
+        name: str,
+        value: Any,
+        masked: list[str],
+        *,
+        by_alias: bool | None,
+        round_trip: bool,
+        gate_labelled_dumps: bool = True,
     ) -> Any:
-        """Dump one argument for `dump_json_parameters`."""
+        """Dump one argument for `dump_json_parameters`.
+
+        With the replay gate off (`gate_labelled_dumps=False`), an argument whose parameter holds a secret in a
+        labelled-union choice is returned as it is, as a run recorded before the gate recorded it; every other
+        argument dumps as usual.
+        """
         if name in self.parameter_fields or name == self.single_arg_name:
             json_serializer = self.json_parameter_serializers.get(name)
             secret_serializer = self.secret_parameter_serializers.get(name)
@@ -260,12 +286,16 @@ class FunctionSchema:
             moves_secrets = name in self.secret_moving_parameters
             bytes_mode = self.secret_bytes_modes.get(name)
             mask_bytes = name in self.secret_masked_parameters
+            gated = name in self.labelled_union_secret_parameters
         else:
             bytes_mode = self.secret_bytes_kwargs_mode
             json_serializer, secret_serializer = self.json_kwargs_serializer, self.secret_kwargs_serializer
             computed_serializer = self.computed_kwargs_serializer
             moves_secrets = self.secret_moving_kwargs
             mask_bytes = self.secret_masked_kwargs
+            gated = self.labelled_union_secret_kwargs
+        if gated and not gate_labelled_dumps:
+            return value
         serializer = json_serializer or secret_serializer or (computed_serializer if round_trip else None)
         if serializer is None:
             return value
@@ -492,6 +522,10 @@ def function_schema(
         )
         return_schema = {}
 
+    labelled_union_secret_parameters, labelled_union_secret_kwargs = _labelled_union_secret_parameters(
+        arguments, secret_parameter_serializers, secret_kwargs_serializer
+    )
+
     return FunctionSchema(
         name=name,
         description=description,
@@ -537,9 +571,9 @@ def function_schema(
             and not secret_moving_kwargs
             and _secret_bytes_masked(arguments.kwargs, arguments.definitions_by_ref)
         ),
-        has_labelled_union_secret=_has_labelled_union_secret(
-            arguments, secret_parameter_serializers, secret_kwargs_serializer
-        ),
+        has_labelled_union_secret=bool(labelled_union_secret_parameters or labelled_union_secret_kwargs),
+        labelled_union_secret_parameters=labelled_union_secret_parameters,
+        labelled_union_secret_kwargs=labelled_union_secret_kwargs,
         computed_parameter_serializers=computed_parameter_serializers,
         computed_kwargs_serializer=computed_kwargs_serializer,
         computed_field_names=_computed_field_names(arguments),
@@ -856,25 +890,28 @@ def _secret_bytes_mode(
     return None if mode == 'utf8' else mode
 
 
-def _has_labelled_union_secret(
+def _labelled_union_secret_parameters(
     arguments: _ArgumentSchemas,
     secret_parameter_serializers: dict[str, Any],
     secret_kwargs_serializer: Any,
-) -> bool:
-    """Whether a secret parameter's schema holds a secret inside a labelled-union choice."""
+) -> tuple[frozenset[str], bool]:
+    """The secret parameters whose schemas hold a secret inside a labelled-union choice, and for `**kwargs`."""
 
     def is_labelled_union(node: Mapping[str, Any]) -> bool:
         choices: Sequence[Any] = node.get('choices') or []
         return node.get('type') == 'union' and any(is_tuple(choice) for choice in choices)
 
-    return any(
-        _contains_schema(arguments.parameters[name], is_labelled_union, arguments.definitions_by_ref, set())
+    parameters = frozenset(
+        name
         for name in secret_parameter_serializers
-    ) or (
+        if _contains_schema(arguments.parameters[name], is_labelled_union, arguments.definitions_by_ref, set())
+    )
+    kwargs = (
         arguments.kwargs is not None
         and secret_kwargs_serializer is not None
         and _contains_schema(arguments.kwargs, is_labelled_union, arguments.definitions_by_ref, set())
     )
+    return parameters, kwargs
 
 
 def _secret_bytes_masked(schema: core_schema.CoreSchema, definitions: Mapping[str, Any]) -> bool:
