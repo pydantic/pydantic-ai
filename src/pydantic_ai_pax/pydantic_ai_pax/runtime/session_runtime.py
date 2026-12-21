@@ -483,6 +483,7 @@ def create_shell(
     session.model_chosen = 'model' in settings.model_fields_set
     session.tool_retries = settings.tool_retries
     session.instructions = settings.instructions
+    session.interrupt_note = settings.interrupt_note
     models = ModelResolver(
         console=console,
         store=store,
@@ -1679,6 +1680,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.model_chosen = model is not None or self.session.model_chosen
         child.tool_retries = self.session.tool_retries
         child.instructions = self.session.instructions
+        child.interrupt_note = self.session.interrupt_note
         child.trust = self.session.trust
         child.resolve_trust = self.session.resolve_trust
         child.folder_trust = self.session.folder_trust
