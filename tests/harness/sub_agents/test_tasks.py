@@ -1016,14 +1016,19 @@ async def test_reconcile_settles_orphaned_running_tasks_after_open(tmp_path: Pat
     orphan_id, live_id, other_id, finished_id = 'a' * 32, 'b' * 32, 'c' * 32, 'd' * 32
     closed_owner = DelegationTasks(directory=tmp_path)
     assert await closed_owner.reconcile(conversation_id='target') == []
-    async with DelegationTasks(directory=tmp_path).opened() as owner:
+    observed: list[tuple[str, int]] = []
+
+    async def observe(event: DelegationTaskEvent) -> None:
+        observed.append((event.task.id, len(event.task.messages)))
+
+    async with DelegationTasks(directory=tmp_path, observer=observe).opened() as owner:
         # Written after `opened()`, simulating another Pax process starting tasks and dying later.
-        (tmp_path / f'{orphan_id}.json').write_text(
-            json.dumps(
-                json.loads(saved_task(orphan_id, status='running'))
-                | {'background': True, 'owner_pid': dead_pid, 'conversation_id': 'target'}
-            )
-        )
+        orphan_data = json.loads(TASK.dump_json(replace(settled_task(orphan_id), status='running', outcome=None))) | {
+            'background': True,
+            'owner_pid': dead_pid,
+            'conversation_id': 'target',
+        }
+        (tmp_path / f'{orphan_id}.json').write_text(json.dumps(orphan_data))
         (tmp_path / f'{finished_id}.json').write_text(
             json.dumps(json.loads(saved_task(finished_id, status='finished')) | {'conversation_id': 'target'})
         )
@@ -1041,6 +1046,8 @@ async def test_reconcile_settles_orphaned_running_tasks_after_open(tmp_path: Pat
         )
         settled = await owner.reconcile(conversation_id='target')
         assert [record.id for record in settled] == [orphan_id]
+        assert observed == [(orphan_id, 2)]
+        assert owner.records[orphan_id].messages == []
         assert orphan_id in owner.records
         assert live_id not in owner.records
         assert other_id not in owner.records

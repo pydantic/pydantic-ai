@@ -709,7 +709,14 @@ class DelegationTasks:
         record.usage = _history_usage(record.messages)
 
     async def reconcile(self, *, conversation_id: str | None = None) -> list[DelegationTask]:
-        """Settle saved `running` tasks whose owning process has exited, persisting and returning them."""
+        """Settle saved `running` tasks whose owning process has exited, persisting and returning them.
+
+        Scans `directory` for tasks still saved as `running` whose `owner_pid` is no longer alive (skipping tasks
+        running in live processes, including this one). Filters by `conversation_id` when given, or scans all
+        conversations when omitted. Returns `[]` while the owner is closed or has no `directory`. For each
+        settled task, notifies the observer with its history before releasing the history to disk, and queues
+        reports on any active receiver.
+        """
         if self.directory is None or not self._open:
             return []
         reader = _IndexedReader(index=await to_thread.run_sync(_read_index, self.directory))
@@ -727,7 +734,14 @@ class DelegationTasks:
                 or await _running_elsewhere(record)
             ):
                 continue
-            await self._settle_and_save_interrupted(record)
+            await self._settle_interrupted(record)
+            self._withhold_cancelled_report(record)
+            self.records[record.id] = record
+            # Observers are told with its history, which it then keeps in the file only.
+            with self._holding_history(record):
+                await self.save(record)
+                await self.notify(record)
+            self._release(record)
             self.queue_reports(conversation_id=record.conversation_id, parent_id=record.parent_id)
             settled.append(record)
         return settled
