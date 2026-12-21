@@ -2550,25 +2550,26 @@ async def test_dump_json_function_args_sends_secret_bytes_as_they_are_where_the_
     assert dump_json_function_args(toolset, tool, validated, by_alias=True) == sent
 
 
-async def test_dump_json_function_args_keeps_secret_masked_when_a_shared_type_union_choices_disagree():
-    """A union of a base64 choice and a plain choice over a shared type keeps its secret masked, with a warning.
+async def test_dump_json_function_args_sends_secret_bytes_when_a_shared_type_plain_union_choices_disagree():
+    """A plain union of a base64 choice and a plain choice over a shared type sends its bytes as they are.
 
-    The other parameter, of the plain choice alone, keeps its bytes as they are. Not a VCR test: no model
-    request is involved.
+    Masking is for labelled unions only: a plain union's validated choice reads the bytes as sent, so masking
+    would take a secret such calls send today. Not a VCR test: no model request is involved.
     """
     toolset = FunctionToolset[None]([union_with_a_shared_type])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
     tool = (await toolset.get_tools(ctx))['union_with_a_shared_type']
     assert toolset.tools['union_with_a_shared_type'].function_schema.secret_bytes_modes == {}
-    assert toolset.tools['union_with_a_shared_type'].function_schema.secret_masked_parameters == {'item'}
+    assert toolset.tools['union_with_a_shared_type'].function_schema.secret_masked_parameters == frozenset()
     validated = tool.args_validator.validate_python(
         {'item': {'kind': 'stored', 'key': b'text'}, 'backup': {'kind': 'stored', 'key': b'text'}}
     )
 
-    with pytest.warns(UserWarning, match='`item.key`'):
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
         dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
 
-    assert dumped == {'item': {'kind': 'stored', 'key': '**********'}, 'backup': {'kind': 'stored', 'key': b'text'}}
+    assert dumped == {'item': {'kind': 'stored', 'key': b'text'}, 'backup': {'kind': 'stored', 'key': b'text'}}
 
 
 def encode_each(first: Base64Pointer, second: Utf8Keys) -> str:
@@ -2799,28 +2800,25 @@ async def test_dump_json_function_args_gate_off_keeps_a_plain_union_parameter_un
     assert gated_on == {'item': {'kind': 'b', 'key': 'dGV4dA=='}}
 
 
-async def test_dump_json_function_args_gate_off_keeps_a_disagreeing_union_parameter_undumped():
-    """With the replay gate off, a parameter masked as its union choices disagree keeps its old dump.
+async def test_dump_json_function_args_gate_off_keeps_a_labelled_disagreeing_parameter_undumped():
+    """With the replay gate off, a labelled parameter masked as its choices disagree keeps its old dump.
 
-    The plain-choice parameter beside it is not gated and dumps as it does now either way. Not a VCR test: no
-    model request is involved.
+    A plain union's choices disagreeing is not masked or gated and dumps as it does now either way. Not a VCR
+    test: no model request is involved.
     """
-    toolset = FunctionToolset[None]([union_with_a_shared_type])
+    toolset = FunctionToolset[None]([store_labelled_disagree])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    tool = (await toolset.get_tools(ctx))['union_with_a_shared_type']
-    gated = toolset.tools['union_with_a_shared_type'].function_schema.gated_secret_parameters
+    tool = (await toolset.get_tools(ctx))['store_labelled_disagree']
+    gated = toolset.tools['store_labelled_disagree'].function_schema.gated_secret_parameters
     assert gated == frozenset({'item'})
-    validated = tool.args_validator.validate_python(
-        {'item': {'kind': 'stored', 'key': b'text'}, 'backup': {'kind': 'stored', 'key': b'text'}}
-    )
+    validated = tool.args_validator.validate_python({'item': {'kind': 'b', 'key': b'text'}})
 
     gated_off = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=False)
     assert gated_off['item'] is validated['item']
-    assert gated_off['backup'] == {'kind': 'stored', 'key': b'text'}
 
     with pytest.warns(UserWarning, match='`item.key`'):
         gated_on = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=True)
-    assert gated_on['item'] == {'kind': 'stored', 'key': '**********'}
+    assert gated_on['item'] == {'kind': 'b', 'key': '**********'}
 
 
 def store_b64_twice(first: B64LabelledA, second: B64LabelledA) -> str:

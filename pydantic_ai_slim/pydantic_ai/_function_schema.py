@@ -954,7 +954,7 @@ def _gated_secret_parameters(
     """The parameters whose dump changed where unions were followed for secret bytes, and for `**kwargs`.
 
     A union or definition reference decided no secret bytes mode before, so a parameter whose encoding one now
-    decides dumps differently, as does one masked where union choices disagree.
+    decides dumps differently, as does one masked where labelled-union choices disagree.
     """
     parameters = (
         labelled_union_secret_parameters
@@ -984,38 +984,45 @@ def _is_union_or_definition_ref(node: Mapping[str, Any]) -> bool:
     return node.get('type') in ('union', 'definition-ref')
 
 
+def _is_labelled_union(node: Mapping[str, Any]) -> bool:
+    """Whether `node` is a union whose choices carry `Tag` labels."""
+    choices: Sequence[Any] = node.get('choices') or []
+    return node.get('type') == 'union' and any(is_tuple(choice) for choice in choices)
+
+
 def _labelled_union_secret_parameters(
     arguments: _ArgumentSchemas,
     secret_parameter_serializers: Collection[str],
     has_secret_kwargs_serializer: bool,
 ) -> tuple[frozenset[str], bool]:
     """The secret parameters whose schemas hold a secret inside a labelled-union choice, and for `**kwargs`."""
-
-    def is_labelled_union(node: Mapping[str, Any]) -> bool:
-        choices: Sequence[Any] = node.get('choices') or []
-        return node.get('type') == 'union' and any(is_tuple(choice) for choice in choices)
-
     parameters = frozenset(
         name
         for name in secret_parameter_serializers
-        if _contains_schema(arguments.parameters[name], is_labelled_union, arguments.definitions_by_ref, set())
+        if _contains_schema(arguments.parameters[name], _is_labelled_union, arguments.definitions_by_ref, set())
     )
     kwargs = (
         arguments.kwargs is not None
         and has_secret_kwargs_serializer
-        and _contains_schema(arguments.kwargs, is_labelled_union, arguments.definitions_by_ref, set())
+        and _contains_schema(arguments.kwargs, _is_labelled_union, arguments.definitions_by_ref, set())
     )
     return parameters, kwargs
 
 
-def _secret_bytes_masked(schema: core_schema.CoreSchema, definitions: Mapping[str, Any]) -> bool:
-    """Whether secret bytes in `schema` stay masked, as union choices read them with different modes.
+def _secret_bytes_masked(schema: core_schema.CoreSchema, definitions: dict[str, Any]) -> bool:
+    """Whether secret bytes in a labelled union in `schema` stay masked, as its choices read them with different modes.
 
     No single encoding revalidates under every choice, so sending the bytes encoded any one way would corrupt
-    them under another. Where the schema isn't followed at all, the bytes keep going as they are, as before.
+    them under another. A plain union's choices disagreeing keeps its bytes as they are, as before: masking them
+    would take a secret such calls send today, where the validated choice reads them as sent. Where the schema
+    isn't followed at all, the bytes likewise keep going as they are.
     """
     collected = _SecretBytesCollect()
-    return _collect_secret_bytes_modes(schema, 'utf8', collected, definitions, set()) and collected.union_disagrees
+    return (
+        _collect_secret_bytes_modes(schema, 'utf8', collected, definitions, set())
+        and collected.union_disagrees
+        and _contains_schema(schema, _is_labelled_union, definitions, set())
+    )
 
 
 def _stock_secret_leaves(schema: Mapping[str, Any]) -> set[str] | None:
