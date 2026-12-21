@@ -106,9 +106,10 @@ def _message_adapter() -> TypeAdapter[CapabilityEvent]:
     # version moves. Only the newest is kept: the version only grows, so an older adapter is never used again.
     global _cached_message_adapter
     version = event_registry_version()
-    if _cached_message_adapter is None or _cached_message_adapter[0] != version:
-        _cached_message_adapter = (version, TypeAdapter(CapabilityEvent))
-    return _cached_message_adapter[1]
+    cached = _cached_message_adapter
+    if cached is None or cached[0] != version:
+        cached = _cached_message_adapter = (version, TypeAdapter(CapabilityEvent))
+    return cached[1]
 
 
 def serialize_message(message: SubAgentMessageEvent) -> bytes:

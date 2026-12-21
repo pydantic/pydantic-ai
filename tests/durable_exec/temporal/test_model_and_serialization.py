@@ -3222,7 +3222,7 @@ async def test_pydantic_ai_payload_converter_builds_type_adapter_once() -> None:
     assert type_adapter.call_count == 1
 
 
-async def test_pydantic_ai_payload_converter_reuses_more_than_128_type_adapters() -> None:
+async def test_pydantic_ai_payload_converter_reuses_adapters_for_many_hints() -> None:
     """Cyclic access over 129 distinct hints does not rebuild adapters after warmup."""
     temporal_payload_converter._type_adapters.clear()  # pyright: ignore[reportPrivateUsage]
     hints = [type(f'Result{i}', (BaseModel,), {'__annotations__': {'v': int}}) for i in range(129)]
@@ -3249,8 +3249,10 @@ async def test_pydantic_ai_payload_converter_keeps_only_the_newest_registry_vers
             temporal_payload_converter.type_adapter(AgentStreamEvent)
 
             @dataclass
-            class _RegisteredEvent(CustomEvent, name=tag):
+            class RegisteredEvent(CustomEvent, name=tag):
                 pass
+
+            assert CUSTOM_EVENT_TYPES[tag] is RegisteredEvent
 
         adapter = temporal_payload_converter.type_adapter(AgentStreamEvent)
         assert temporal_payload_converter._type_adapters == {  # pyright: ignore[reportPrivateUsage]
