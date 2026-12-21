@@ -61,8 +61,12 @@ _CONTEXT_WINDOW_KEY = 'context_window'
 
 def mark_context_input_tokens(response: ModelResponse | StreamedResponse, input_tokens: int) -> None:
     """Record the input tokens that measure the context of `response`, when its usage sums several model requests."""
-    metadata = response.metadata or {}
-    metadata.setdefault(_PYDANTIC_AI_METADATA_KEY, {})[_CONTEXT_INPUT_TOKENS_KEY] = input_tokens
+    metadata = dict(response.metadata or {})
+    namespace = metadata.get(_PYDANTIC_AI_METADATA_KEY)
+    metadata[_PYDANTIC_AI_METADATA_KEY] = {
+        **(namespace if _utils.is_str_dict(namespace) else {}),
+        _CONTEXT_INPUT_TOKENS_KEY: input_tokens,
+    }
     response.metadata = metadata
 
 
@@ -72,7 +76,7 @@ def marked_context_input_tokens(response: ModelResponse | StreamedResponse) -> i
     if not _utils.is_str_dict(namespace):
         return None
     for key in (_CONTEXT_INPUT_TOKENS_KEY, _INITIAL_INPUT_TOKENS_KEY):
-        if isinstance(input_tokens := namespace.get(key), int):
+        if isinstance(input_tokens := namespace.get(key), int) and not isinstance(input_tokens, bool):
             return input_tokens
     return None
 
@@ -110,15 +114,23 @@ def compacted_size(request: ModelRequest) -> int | None:
 
 def mark_compaction_kept_responses(holder: ModelMessage, kept: int) -> None:
     """Record on the message holding a compaction's part how many responses with usage it kept as they were after it."""
-    metadata = holder.metadata or {}
-    metadata.setdefault(_PYDANTIC_AI_METADATA_KEY, {})[_COMPACTION_KEPT_RESPONSES_KEY] = kept
+    metadata = dict(holder.metadata or {})
+    namespace = metadata.get(_PYDANTIC_AI_METADATA_KEY)
+    metadata[_PYDANTIC_AI_METADATA_KEY] = {
+        **(namespace if _utils.is_str_dict(namespace) else {}),
+        _COMPACTION_KEPT_RESPONSES_KEY: kept,
+    }
     holder.metadata = metadata
 
 
 def compaction_kept_responses(holder: ModelMessage) -> int:
     """How many responses with usage `holder`'s compaction kept, as `mark_compaction_kept_responses` recorded, or 0."""
     namespace = (holder.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
-    if _utils.is_str_dict(namespace) and isinstance(kept := namespace.get(_COMPACTION_KEPT_RESPONSES_KEY), int):
+    if (
+        _utils.is_str_dict(namespace)
+        and isinstance(kept := namespace.get(_COMPACTION_KEPT_RESPONSES_KEY), int)
+        and not isinstance(kept, bool)
+    ):
         return kept
     return 0
 
@@ -130,10 +142,14 @@ def mark_context_window(response: ModelResponse, model_name: str, context_window
     """
     if context_window is None:
         return
-    metadata = response.metadata or {}
-    metadata.setdefault(_PYDANTIC_AI_METADATA_KEY, {})[_CONTEXT_WINDOW_KEY] = {
-        'model_name': model_name,
-        'tokens': context_window,
+    metadata = dict(response.metadata or {})
+    namespace = metadata.get(_PYDANTIC_AI_METADATA_KEY)
+    metadata[_PYDANTIC_AI_METADATA_KEY] = {
+        **(namespace if _utils.is_str_dict(namespace) else {}),
+        _CONTEXT_WINDOW_KEY: {
+            'model_name': model_name,
+            'tokens': context_window,
+        },
     }
     response.metadata = metadata
 
@@ -149,6 +165,7 @@ def recorded_context_window(messages: Sequence[ModelMessage], model_name: str) -
             _utils.is_str_dict(recorded)
             and recorded.get('model_name') == model_name
             and isinstance(tokens := recorded.get('tokens'), int)
+            and not isinstance(tokens, bool)
         ):
             return tokens
     return None
