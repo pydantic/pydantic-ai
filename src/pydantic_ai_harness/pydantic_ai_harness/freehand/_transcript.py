@@ -83,6 +83,8 @@ _RESPONSE_PART_ADAPTER: Final[TypeAdapter[ModelResponsePart]] = TypeAdapter(Mode
 _JSON_TOKEN_RE: Final = re.compile(r'\\.|"|[\[\]{}]')
 _MAX_EDITED_TRANSCRIPT_BYTES: Final = 16 * 1024 * 1024
 _MAX_EDITED_JSON_DEPTH: Final = 64
+_MAX_EDITED_MESSAGES: Final = 2_000
+_MAX_EDITED_PARTS: Final = 10_000
 _TRUSTED_ONLY_REQUEST_PART_TYPES = (
     CapabilityPart,
     CompactionPart,
@@ -202,7 +204,7 @@ def _missing_opening_system_prompts(
     return [part for part in trusted if (part.content, part.dynamic_ref) not in present]
 
 
-def _request_part_key(part: ModelRequestPart) -> bytes:
+def _request_part_key(part: ModelRequestPart, *, from_json: bool = False) -> bytes:
     """Canonical JSON bytes of `part` as projected to `transcript.json`, ignoring volatile timestamps."""
     projected = _strip_request_part_metadata(part)
     if isinstance(
@@ -210,6 +212,8 @@ def _request_part_key(part: ModelRequestPart) -> bytes:
     ):
         projected = replace(projected, timestamp=_KEY_EPOCH)
     dumped = _REQUEST_PART_ADAPTER.dump_json(projected)
+    if from_json:
+        return dumped
     return _REQUEST_PART_ADAPTER.dump_json(_strip_request_part_metadata(_REQUEST_PART_ADAPTER.validate_json(dumped)))
 
 
@@ -218,13 +222,15 @@ def _normalize_response_part_for_key(part: ModelResponsePart) -> ModelResponsePa
     return replace(projected, timestamp=_KEY_EPOCH) if isinstance(projected, BaseToolReturnPart) else projected
 
 
-def _response_part_key(part: ModelResponsePart) -> bytes:
+def _response_part_key(part: ModelResponsePart, *, from_json: bool = False) -> bytes:
     """Canonical JSON bytes of `part` as projected to `transcript.json`, ignoring volatile timestamps."""
     dumped = _RESPONSE_PART_ADAPTER.dump_json(_normalize_response_part_for_key(part))
+    if from_json:
+        return dumped
     return _RESPONSE_PART_ADAPTER.dump_json(_strip_response_part_metadata(_RESPONSE_PART_ADAPTER.validate_json(dumped)))
 
 
-def _response_key(message: ModelResponse) -> bytes:
+def _response_key(message: ModelResponse, *, from_json: bool = False) -> bytes:
     """Canonical JSON bytes of `message` as projected to `transcript.json`, ignoring volatile timestamps."""
     projected = replace(
         message,
@@ -232,7 +238,10 @@ def _response_key(message: ModelResponse) -> bytes:
         timestamp=_KEY_EPOCH,
         metadata=None,
     )
-    reloaded = _MESSAGE_ADAPTER.validate_json(_MESSAGE_ADAPTER.dump_json(projected))
+    dumped = _MESSAGE_ADAPTER.dump_json(projected)
+    if from_json:
+        return dumped
+    reloaded = _MESSAGE_ADAPTER.validate_json(dumped)
     assert isinstance(reloaded, ModelResponse)
     return _MESSAGE_ADAPTER.dump_json(
         replace(reloaded, parts=[_strip_response_part_metadata(part) for part in reloaded.parts], metadata=None)
@@ -313,59 +322,57 @@ def _lower_untrusted_part(
     return part
 
 
-def _sanitize_untrusted_part(message: ModelRequest, part: ModelRequestPart) -> list[ModelRequestPart]:
-    sanitized = sanitize_messages(
-        [replace(message, parts=[part], metadata=None)],
-        max_authority='user',
-        strip_instructions=True,
-        strip_compaction_parts=True,
-        allowed_file_url_schemes=('http', 'https'),
-        allowed_file_url_force_download=(),
-        allow_uploaded_files=False,
-        strip_workspace_refs=True,
-        strip_provider_part_state=True,
-    )
-    if not sanitized:  # pragma: no cover
-        return []
-    req = sanitized[0]
-    assert isinstance(req, ModelRequest)
-    return list(req.parts)
-
-
-def _sanitize_edited_request(
+def _partition_request_parts(
     message: ModelRequest,
     message_index: int,
     trusted_pool: dict[bytes, deque[ModelRequestPart]],
-) -> ModelRequest | None:
-    """Restore untouched trusted parts from in-memory history and sanitize/lower only new or modified parts."""
-    merged: list[tuple[int, ModelRequestPart]] = []
-    untrusted: list[tuple[int, ModelRequestPart]] = []
+    batch: list[ModelMessage],
+    batch_meta: list[tuple[int, int]],
+) -> list[tuple[int, ModelRequestPart]]:
+    """Keep untouched trusted request parts and queue new or modified parts for batch sanitization."""
+    kept: list[tuple[int, ModelRequestPart]] = []
     for part_index, part in enumerate(message.parts):
-        if bucket := trusted_pool.get(_request_part_key(part)):
-            merged.append((part_index, bucket.popleft()))
+        if bucket := trusted_pool.get(_request_part_key(part, from_json=True)):
+            kept.append((part_index, bucket.popleft()))
         elif not isinstance(part, _TRUSTED_ONLY_REQUEST_PART_TYPES):
-            untrusted.append((part_index, part))
-
-    for part_index, part in untrusted:
-        for sanitized_part in _sanitize_untrusted_part(message, part):
-            if (lowered := _lower_untrusted_part(sanitized_part, message_index, part_index)) is not None:
-                merged.append((part_index, lowered))
-
-    if not merged:
-        return None
-    merged.sort(key=lambda item: item[0])
-    return replace(
-        message,
-        parts=[part for _, part in merged],
-        instructions=None,
-        metadata=_strip_reserved_metadata(message.metadata),
-    )
+            batch.append(replace(message, parts=[part], metadata={'slot': len(batch)}))
+            batch_meta.append((message_index, part_index))
+    return kept
 
 
-def _sanitize_untrusted_response_part(message: ModelResponse, part: ModelResponsePart) -> list[ModelResponsePart]:
-    resolved_ids = {part.tool_call_id} if isinstance(part, ToolCallPart) else set[str]()
-    sanitized = sanitize_messages(
-        [replace(message, parts=[part], metadata=None)],
+def _partition_response_parts(
+    message: ModelResponse,
+    message_index: int,
+    trusted_pool: dict[bytes, deque[ModelResponsePart]],
+    batch: list[ModelMessage],
+    batch_meta: list[tuple[int, int]],
+    resolved_ids: set[str],
+) -> list[tuple[int, ModelResponsePart]]:
+    """Keep untouched trusted response parts and queue new or modified parts for batch sanitization."""
+    kept: list[tuple[int, ModelResponsePart]] = []
+    for part_index, part in enumerate(message.parts):
+        if bucket := trusted_pool.get(_response_part_key(part, from_json=True)):
+            kept.append((part_index, bucket.popleft()))
+        elif not isinstance(part, _TRUSTED_ONLY_RESPONSE_PART_TYPES):
+            if isinstance(part, ToolCallPart):
+                resolved_ids.add(part.tool_call_id)
+            batch.append(replace(message, parts=[part], metadata={'slot': len(batch)}))
+            batch_meta.append((message_index, part_index))
+    return kept
+
+
+def _apply_sanitized_batch(
+    batch: Sequence[ModelMessage],
+    batch_meta: Sequence[tuple[int, int]],
+    resolved_ids: set[str],
+    req_kept: Mapping[int, list[tuple[int, ModelRequestPart]]],
+    resp_kept: Mapping[int, list[tuple[int, ModelResponsePart]]],
+) -> None:
+    """Sanitize all untrusted parts in a single `sanitize_messages` pass and merge them back by slot."""
+    if not batch:
+        return
+    sanitized_batch = sanitize_messages(
+        batch,
         max_authority='user',
         strip_instructions=True,
         strip_compaction_parts=True,
@@ -376,36 +383,45 @@ def _sanitize_untrusted_response_part(message: ModelResponse, part: ModelRespons
         strip_provider_part_state=True,
         resolved_tool_call_ids=resolved_ids,
     )
-    if not sanitized:
-        return []
-    resp = sanitized[0]
-    assert isinstance(resp, ModelResponse)
-    return list(resp.parts)
+    for sanitized_msg in sanitized_batch:
+        assert sanitized_msg.metadata is not None
+        slot = sanitized_msg.metadata['slot']
+        assert isinstance(slot, int)
+        message_index, part_index = batch_meta[slot]
+        if isinstance(sanitized_msg, ModelRequest):
+            for sanitized_part in sanitized_msg.parts:
+                if (lowered := _lower_untrusted_part(sanitized_part, message_index, part_index)) is not None:
+                    req_kept[message_index].append((part_index, lowered))
+        else:
+            for sanitized_part in sanitized_msg.parts:
+                resp_kept[message_index].append((part_index, sanitized_part))
 
 
-def _sanitize_edited_response(
-    message: ModelResponse,
-    trusted_pool: dict[bytes, deque[ModelResponsePart]],
-) -> ModelResponse | None:
-    """Restore untouched parts from unmatched trusted responses and sanitize new or modified parts."""
-    merged: list[tuple[int, ModelResponsePart]] = []
-    untrusted: list[tuple[int, ModelResponsePart]] = []
-    for part_index, part in enumerate(message.parts):
-        if bucket := trusted_pool.get(_response_part_key(part)):
-            merged.append((part_index, bucket.popleft()))
-        elif not isinstance(part, _TRUSTED_ONLY_RESPONSE_PART_TYPES):
-            untrusted.append((part_index, part))
-
-    for part_index, part in untrusted:
-        for sanitized_part in _sanitize_untrusted_response_part(message, part):
-            merged.append((part_index, sanitized_part))
-
-    if not merged:
+def _rebuild_sanitized_message(
+    message: ModelMessage,
+    message_index: int,
+    matched_responses: Mapping[int, ModelResponse],
+    req_kept: Mapping[int, list[tuple[int, ModelRequestPart]]],
+    resp_kept: Mapping[int, list[tuple[int, ModelResponsePart]]],
+) -> ModelMessage | None:
+    if isinstance(message, ModelRequest):
+        if not (merged := req_kept[message_index]):
+            return None
+        merged.sort(key=lambda item: item[0])
+        return replace(
+            message,
+            parts=[part for _, part in merged],
+            instructions=None,
+            metadata=_strip_reserved_metadata(message.metadata),
+        )
+    if (untouched := matched_responses.get(message_index)) is not None:
+        return untouched
+    if not (merged_resp := resp_kept[message_index]):
         return None
-    merged.sort(key=lambda item: item[0])
+    merged_resp.sort(key=lambda item: item[0])
     return replace(
         message,
-        parts=[part for _, part in merged],
+        parts=[part for _, part in merged_resp],
         provider_details=None,
         provider_response_id=None,
         workspace_ref=None,
@@ -423,19 +439,35 @@ def _sanitize_edited_messages(
     trusted_responses = _build_trusted_response_pool(stripped_prefix)
     matched_responses: dict[int, ModelResponse] = {}
     for message_index, message in enumerate(edited):
-        if isinstance(message, ModelResponse) and (bucket := trusted_responses.get(_response_key(message))):
+        if isinstance(message, ModelResponse) and (
+            bucket := trusted_responses.get(_response_key(message, from_json=True))
+        ):
             matched_responses[message_index] = bucket.popleft()
     trusted_response_parts = _build_remaining_response_part_pool(trusted_responses)
 
-    sanitized: list[ModelMessage] = []
+    req_kept: dict[int, list[tuple[int, ModelRequestPart]]] = {}
+    resp_kept: dict[int, list[tuple[int, ModelResponsePart]]] = {}
+    batch: list[ModelMessage] = []
+    batch_meta: list[tuple[int, int]] = []
+    resolved_ids: set[str] = set()
     for message_index, message in enumerate(edited):
         if isinstance(message, ModelRequest):
-            if (req := _sanitize_edited_request(message, message_index, trusted_requests)) is not None:
-                sanitized.append(req)
-        elif (untouched := matched_responses.get(message_index)) is not None:
-            sanitized.append(untouched)
-        elif (resp := _sanitize_edited_response(message, trusted_response_parts)) is not None:
-            sanitized.append(resp)
+            req_kept[message_index] = _partition_request_parts(
+                message, message_index, trusted_requests, batch, batch_meta
+            )
+        elif message_index not in matched_responses:
+            resp_kept[message_index] = _partition_response_parts(
+                message, message_index, trusted_response_parts, batch, batch_meta, resolved_ids
+            )
+
+    _apply_sanitized_batch(batch, batch_meta, resolved_ids, req_kept, resp_kept)
+
+    sanitized: list[ModelMessage] = []
+    for message_index, message in enumerate(edited):
+        if (
+            rebuilt := _rebuild_sanitized_message(message, message_index, matched_responses, req_kept, resp_kept)
+        ) is not None:
+            sanitized.append(rebuilt)
     return sanitized
 
 
@@ -852,6 +884,32 @@ def _with_revert_note(messages: Sequence[ModelMessage], display_path: str, error
     return reverted
 
 
+def _parse_edited_messages(raw: bytes) -> tuple[list[ModelMessage] | None, str | None, str | None]:
+    """Check JSON depth and validate `raw` once via `ModelMessagesTypeAdapter`."""
+    if _exceeds_json_depth(raw, _MAX_EDITED_JSON_DEPTH):
+        return (
+            None,
+            'invalid_structure',
+            f'edited transcript JSON nesting exceeds maximum depth ({_MAX_EDITED_JSON_DEPTH})',
+        )
+    try:
+        return ModelMessagesTypeAdapter.validate_json(raw), None, None
+    except ValidationError as error:
+        return None, 'validation_error', error.errors()[0]['msg']
+
+
+def _check_edited_bounds(edited: Sequence[ModelMessage], trusted_prefix: Sequence[ModelMessage]) -> str | None:
+    """Reject edited transcripts that exceed message or part count caps relative to trusted history."""
+    max_messages = max(_MAX_EDITED_MESSAGES, len(trusted_prefix))
+    if len(edited) > max_messages:
+        return f'edited transcript exceeds maximum message count ({len(edited)} > {max_messages})'
+    max_parts = max(_MAX_EDITED_PARTS, sum(len(message.parts) for message in trusted_prefix))
+    edited_parts = sum(len(message.parts) for message in edited)
+    if edited_parts > max_parts:
+        return f'edited transcript exceeds maximum part count ({edited_parts} > {max_parts})'
+    return None
+
+
 @dataclass
 class EditableTranscript(AbstractCapability[AgentDepsT]):
     """Mirror conversation history to `transcript.json` in `ctx.workspace` and adopt model edits.
@@ -986,25 +1044,19 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         disk_sha: str,
         *,
         anchor: int | None = None,
+        parsed: list[ModelMessage] | None = None,
     ) -> list[ModelMessage]:
         display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
-        if _exceeds_json_depth(raw, _MAX_EDITED_JSON_DEPTH):
-            return self._reject_edit(
-                ctx,
-                state,
-                messages,
-                disk_sha,
-                display_path,
-                'invalid_structure',
-                f'edited transcript JSON nesting exceeds maximum depth ({_MAX_EDITED_JSON_DEPTH})',
-            )
         trusted_prefix, tail = _extract_tail(messages, state.turn_tool_call_ids, state.saved_len, anchor=anchor)
-        try:
-            edited = ModelMessagesTypeAdapter.validate_json(raw)
-        except ValidationError as error:
-            return self._reject_edit(
-                ctx, state, messages, disk_sha, display_path, 'validation_error', error.errors()[0]['msg']
-            )
+        if parsed is None:
+            edited, reason, detail = _parse_edited_messages(raw)
+            if edited is None:
+                assert reason is not None and detail is not None
+                return self._reject_edit(ctx, state, messages, disk_sha, display_path, reason, detail)
+        else:
+            edited = parsed
+        if (bound_error := _check_edited_bounds(edited, trusted_prefix)) is not None:
+            return self._reject_edit(ctx, state, messages, disk_sha, display_path, 'invalid_structure', bound_error)
 
         if (problem := _validate_edited_messages(edited, tail)) is not None:
             return self._reject_edit(ctx, state, messages, disk_sha, display_path, 'invalid_structure', problem)
@@ -1082,17 +1134,17 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         state.workspace_path = candidate_path
         state.saved_len = len(prefix)
         state.saved_bytes = len(prefix_bytes)
-        if not _exceeds_json_depth(raw, _MAX_EDITED_JSON_DEPTH):
-            anchor_response = messages[anchor]
-            assert isinstance(anchor_response, ModelResponse)
-            anchor_call_ids = tuple(call.tool_call_id for call in anchor_response.tool_calls)
-            try:
-                on_disk = ModelMessagesTypeAdapter.validate_json(raw)
-            except ValidationError:
-                on_disk = None
-            if on_disk is not None and _find_response_index(on_disk, anchor_call_ids) is not None:
-                return None
-        return await self._adopt_edit(ctx, state, messages, raw, read.sha256, anchor=anchor)
+        on_disk, reason, detail = _parse_edited_messages(raw)
+        if on_disk is None:
+            assert reason is not None and detail is not None
+            display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
+            return self._reject_edit(ctx, state, messages, read.sha256, display_path, reason, detail)
+        anchor_response = messages[anchor]
+        assert isinstance(anchor_response, ModelResponse)
+        anchor_call_ids = tuple(call.tool_call_id for call in anchor_response.tool_calls)
+        if _find_response_index(on_disk, anchor_call_ids) is not None:
+            return None
+        return await self._adopt_edit(ctx, state, messages, raw, read.sha256, anchor=anchor, parsed=on_disk)
 
     async def process_history(
         self,

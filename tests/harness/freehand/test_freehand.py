@@ -17,6 +17,7 @@ import pytest
 from inline_snapshot import snapshot
 from logfire.testing import CaptureLogfire
 from opentelemetry.sdk.trace import ReadableSpan
+from pydantic_core import to_json
 
 from pydantic_ai import (
     Agent,
@@ -95,6 +96,7 @@ from pydantic_ai_harness import (
 from pydantic_ai_harness.compaction import PinnedPart
 from pydantic_ai_harness.freehand import DEFAULT_MAX_OUTPUT_CHARS
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
+from tests.harness._recording_durability import RecordingDurability
 
 
 def _workspace_cap(root: Path) -> LocalWorkspace[object]:
@@ -1913,6 +1915,63 @@ class TestFreehandEditableTranscript:
         assert res_quoted.output == 'accepted'
         assert 'Loaded edited transcript' in _note_texts(res_quoted.all_messages())[0]
 
+        # Message count cap rejects edits with too many messages.
+        step4 = 0
+
+        def respond_too_many_msgs(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step4
+            step4 += 1
+            if step4 == 1:
+                path = tmp_path / 'many_msgs.json'
+                payload = [
+                    {'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': f'm{i}'}]} for i in range(6)
+                ]
+                path.write_text(json.dumps(payload), encoding='utf-8')
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo many_msgs'})])
+            return ModelResponse(parts=[TextPart('kept_msgs')])
+
+        with monkeypatch.context() as mp:
+            mp.setattr('pydantic_ai_harness.freehand._transcript._MAX_EDITED_MESSAGES', 4)
+            agent_msgs = Agent(
+                FunctionModel(respond_too_many_msgs),
+                capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='many_msgs.json', meter=False)],
+            )
+            res_msgs = await agent_msgs.run('original')
+        assert res_msgs.output == 'kept_msgs'
+        notes_msgs = _note_texts(res_msgs.all_messages())
+        assert len(notes_msgs) == 1
+        assert 'maximum message count' in notes_msgs[0]
+
+        # Part count cap rejects edits with too many total parts across messages.
+        step5 = 0
+
+        def respond_too_many_parts(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step5
+            step5 += 1
+            if step5 == 1:
+                path = tmp_path / 'many_parts.json'
+                payload = [
+                    {
+                        'kind': 'request',
+                        'parts': [{'part_kind': 'user-prompt', 'content': f'p{i}'} for i in range(8)],
+                    }
+                ]
+                path.write_text(json.dumps(payload), encoding='utf-8')
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo many_parts'})])
+            return ModelResponse(parts=[TextPart('kept_parts')])
+
+        with monkeypatch.context() as mp:
+            mp.setattr('pydantic_ai_harness.freehand._transcript._MAX_EDITED_PARTS', 5)
+            agent_parts = Agent(
+                FunctionModel(respond_too_many_parts),
+                capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='many_parts.json', meter=False)],
+            )
+            res_parts = await agent_parts.run('original')
+        assert res_parts.output == 'kept_parts'
+        notes_parts = _note_texts(res_parts.all_messages())
+        assert len(notes_parts) == 1
+        assert 'maximum part count' in notes_parts[0]
+
     @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX symlinks and O_NOFOLLOW')
     async def test_custom_transcript_path_refuses_symlinks_on_posix(self, tmp_path: Path) -> None:
         checkout = tmp_path / 'checkout'
@@ -2103,10 +2162,11 @@ class TestFreehandEditableTranscript:
                 path = anyio.Path(tmp_path / transcript_rel)
                 data = json.loads((await path.read_bytes()).decode('utf-8'))
                 # Drop Exchange 1 (first 4 messages), keep Exchange 2 untouched, and modify Exchange 3's text
-                # while keeping Exchange 3's ThinkingPart untouched and trying to keep its provider metadata.
+                # and tool call while keeping Exchange 3's ThinkingPart untouched and trying to keep its provider metadata.
                 kept = data[4:]
                 # Exchange 3 is at index 3 in `kept` (after Exchange 2's request, response, tool-return).
                 kept[3]['parts'][1]['content'] = 'EDITED_TEXT_3'
+                kept[3]['parts'][2]['args'] = {'command': 'echo edited3'}
                 await path.write_text(json.dumps(kept), encoding='utf-8')
                 return result
 
@@ -2153,16 +2213,19 @@ class TestFreehandEditableTranscript:
                     )
                 ]
             ),
-            # Exchange 3: partially edited (ThinkingPart untouched, TextPart modified).
+            # Exchange 3: partially edited (ThinkingPart untouched, TextPart and ToolCallPart modified).
             ModelResponse(
                 parts=[
                     ThinkingPart('thought 3', id='rs_3'),
                     TextPart('original text 3', id='msg_3'),
+                    ToolCallPart('shell', {'command': 'echo orig3'}, tool_call_id='call_3', id='fc_3'),
                 ],
                 provider_name='anthropic',
                 provider_details={'container': {'id': 'cnt_mod'}},
                 provider_response_id='resp_mod',
             ),
+            ModelRequest(parts=[ToolReturnPart('shell', content='orig3', tool_call_id='call_3')]),
+            ModelResponse(parts=[TextPart('after call 3')]),
         ]
 
         agent = Agent(
@@ -2201,7 +2264,8 @@ class TestFreehandEditableTranscript:
         assert isinstance(untouched_ret, ToolReturnPart)
         assert untouched_ret.metadata == {'app_tag': 'keep-me'}
 
-        # Exchange 3 modified response keeps untouched ThinkingPart.id while clearing response-level provider state.
+        # Exchange 3 modified response keeps untouched ThinkingPart.id while clearing response-level provider state
+        # and modified part IDs, and preserving the paired modified ToolCallPart.
         modified_resp = raw_msgs[3]
         assert isinstance(modified_resp, ModelResponse)
         assert modified_resp.provider_details is None
@@ -2211,42 +2275,13 @@ class TestFreehandEditableTranscript:
         assert isinstance(modified_resp.parts[1], TextPart)
         assert modified_resp.parts[1].content == 'EDITED_TEXT_3'
         assert modified_resp.parts[1].id is None
+        assert isinstance(modified_resp.parts[2], ToolCallPart)
+        assert modified_resp.parts[2].args_as_dict() == {'command': 'echo edited3'}
+        assert modified_resp.parts[2].id is None
 
-    async def test_normal_turns_use_incremental_writes_and_hash_checked_reads(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_normal_turns_use_incremental_writes_and_hash_checked_reads(self, tmp_path: Path) -> None:
         transcript_rel = 'incremental.json'
-        freehand = Freehand[object](transcript_path=transcript_rel, meter=False)
-        transcript_cap = next(cap for cap in freehand.capabilities if getattr(cap, 'id', None) == 'freehand_transcript')
-        orig_write = getattr(transcript_cap, '_write_transcript_op')
-        orig_read = getattr(transcript_cap, '_read_transcript_op')
-        write_calls: list[tuple[int, str | None]] = []
-        read_results: list[tuple[str, str | None]] = []
-
-        async def spy_write(
-            ctx: RunContext[object],
-            messages: list[ModelMessage],
-            configured_path: str | None,
-            conversation_id: str | None,
-            append_to_sha: str | None = None,
-            append_base_bytes: int = 0,
-        ) -> object:
-            write_calls.append((len(messages), append_to_sha))
-            return await orig_write(ctx, messages, configured_path, conversation_id, append_to_sha, append_base_bytes)
-
-        async def spy_read(
-            ctx: RunContext[object],
-            workspace_path: str,
-            max_bytes: int,
-            expected_sha: str,
-        ) -> object:
-            result = await orig_read(ctx, workspace_path, max_bytes, expected_sha)
-            read_results.append((result.status, result.data_b64))
-            return result
-
-        monkeypatch.setattr(transcript_cap, '_write_transcript_op', spy_write)
-        monkeypatch.setattr(transcript_cap, '_read_transcript_op', spy_read)
-
+        durability = RecordingDurability()
         step = 0
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -2260,23 +2295,43 @@ class TestFreehandEditableTranscript:
 
         agent = Agent(
             FunctionModel(respond),
-            capabilities=[_workspace_cap(tmp_path), freehand],
+            name='freehand_incremental',
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path=transcript_rel, meter=False), durability],
         )
-        result = await agent.run('run three steps')
+        large_marker = 'TURN1_UNIQUE_MARKER_' + ('x' * 8192)
+        result = await agent.run(large_marker)
         assert result.output == 'all done'
 
-        # Turn 2 and Turn 3 reads hash-check in the durable op and return no base64 transcript payload.
-        assert read_results == [('unchanged', None), ('unchanged', None)]
-        # Turn 1 writes the initial message; every subsequent write appends only the newly added delta.
-        assert len(write_calls) == 4
-        assert write_calls[0][0] == 1 and write_calls[0][1] is None
-        assert write_calls[1][0] == 2 and write_calls[1][1] is not None
-        assert write_calls[2][0] == 2 and write_calls[2][1] is not None
-        assert write_calls[3][0] == 1 and write_calls[3][1] is not None
+        # Turn 2 and Turn 3 durable reads hash-check inside the op without returning the transcript bytes.
+        read_results = [
+            payload for name, payload in durability.results if name.endswith('freehand_transcript.read_transcript')
+        ]
+        assert len(read_results) == 2
+        for payload in read_results:
+            serialized = to_json(payload).decode()
+            assert large_marker not in serialized
+            assert len(serialized) < len(large_marker)
+
+        # Turn 1 durable write sends the initial prompt; subsequent writes append only the newly added turn messages
+        # and do not re-send earlier conversation content across the durable boundary.
+        write_args = [
+            cache_key[1]
+            for name, cache_key in durability.calls
+            if name.endswith('freehand_transcript.write_transcript')
+        ]
+        assert len(write_args) == 4
+        assert large_marker in to_json(write_args[0]).decode()
+        for later_args in write_args[1:]:
+            serialized = to_json(later_args).decode()
+            assert large_marker not in serialized
+            assert len(serialized) < len(large_marker)
 
         # The incrementally appended JSON file on disk parses cleanly and matches the complete conversation.
         persisted = ModelMessagesTypeAdapter.validate_json((tmp_path / transcript_rel).read_bytes())
         assert len(persisted) == len(result.all_messages()) == 6
+        assert isinstance(persisted[0], ModelRequest)
+        assert isinstance(persisted[0].parts[0], UserPromptPart)
+        assert persisted[0].parts[0].content == large_marker
         assert isinstance(persisted[-1], ModelResponse)
         assert isinstance(persisted[-1].parts[0], TextPart)
         assert persisted[-1].parts[0].content == 'all done'
