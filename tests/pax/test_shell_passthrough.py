@@ -9,17 +9,21 @@ import shlex
 import signal
 import sys
 import time
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
 
 import anyio
 import pytest
+from prompt_toolkit.application import create_app_session
+from prompt_toolkit.input.defaults import create_pipe_input
+from prompt_toolkit.output import DummyOutput
 from rich.console import Console
+from rich.text import Text
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
 from pydantic_ai.messages import (
     InstructionBaselinePart,
     InstructionPart,
@@ -31,7 +35,13 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.workspaces import CommandResult, LocalWorkspaceBackend, WorkspaceCommand
+from pydantic_ai.workspaces import (
+    CommandResult,
+    LocalWorkspaceBackend,
+    WorkspaceBackend,
+    WorkspaceCommand,
+    WorkspaceRef,
+)
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax import chat
 from pydantic_ai_pax.cli.bang_lines import BangLine
@@ -49,7 +59,12 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.processes import taskkill_path
-from pydantic_ai_pax.runtime.session import ShellLineWorkspace
+from pydantic_ai_pax.runtime.session import (
+    ConversationWorkspace,
+    LocalWrapper,
+    ShellLineWorkspace,
+    shell_line_workspace_name,
+)
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output
@@ -946,3 +961,114 @@ async def test_legacy_shell_context_user_prompt_still_resumes(tmp_path: Path, mo
     )
     assert '$ echo old' in text
     assert _sent_prompts(requests[0]) == [legacy, 'continue']
+
+
+async def test_shell_workspace_label_and_name_resolution(tmp_path: Path) -> None:
+    """`shell_line_workspace_name` and `shell_workspace_label` name local, sandbox, wrapper, and remote workspaces without I/O."""
+
+    class SandboxWorkspace(ConversationWorkspace[None]):
+        def __init__(self, *, active: bool = False, wrapped: bool = False) -> None:
+            self.active = active
+            self.wrapped = wrapped
+
+        def supplies(self, messages: Sequence[ModelMessage]) -> bool:
+            del messages
+            return self.active
+
+        def shell_line_workspace_name(self, messages: Sequence[ModelMessage]) -> str | None:
+            del messages
+            return 'the Fake sandbox' if self.active else None
+
+        def local_wrapper(self) -> LocalWrapper[None] | None:
+            return (lambda cap: cap) if self.wrapped else None
+
+        def local_wrapper_name(self) -> str | None:
+            return 'the bubblewrap wrapper' if self.wrapped else None
+
+    class RemoteSSH(AbstractCapability[None]):
+        def get_workspace(
+            self, ctx: RunContext[None], *, ref: WorkspaceRef | None = None
+        ) -> WorkspaceBackend:  # pragma: no cover
+            raise AssertionError('label lookup must not open the workspace')
+
+    class UnnamedSandbox(ConversationWorkspace[None]):
+        def supplies(self, messages: Sequence[ModelMessage]) -> bool:
+            del messages
+            return True
+
+    class UnnamedWrapper(ConversationWorkspace[None]):
+        def local_wrapper(self) -> LocalWrapper[None] | None:
+            return lambda cap: cap
+
+    base_cw = ConversationWorkspace[None]()
+    assert base_cw.shell_line_workspace_name([]) is None
+    assert base_cw.local_wrapper_name() is None
+
+    assert shell_line_workspace_name([], [], folder=tmp_path) is None
+    assert shell_line_workspace_name([SandboxWorkspace(active=True)], [], folder=tmp_path) == 'the Fake sandbox'
+    # A supplier whose `shell_line_workspace_name` is None runs `!` locally (or falls through to wrapper), like `_shell_line`.
+    assert shell_line_workspace_name([UnnamedSandbox()], [], folder=tmp_path) is None
+    assert shell_line_workspace_name([SandboxWorkspace(wrapped=True)], [], folder=tmp_path) == 'the bubblewrap wrapper'
+    assert shell_line_workspace_name([UnnamedWrapper()], [], folder=tmp_path) == 'UnnamedWrapper'
+    # Under `--agent` (`attaches=False`) with no promotable LocalWorkspace, a wrapper does not wrap the `!` line.
+    assert shell_line_workspace_name([SandboxWorkspace(wrapped=True)], [], folder=tmp_path, attaches=False) is None
+    assert (
+        shell_line_workspace_name(
+            [LocalWorkspace(id='local', working_dir=tmp_path), SandboxWorkspace(wrapped=True)],
+            [],
+            folder=tmp_path,
+            attaches=False,
+        )
+        == 'the bubblewrap wrapper'
+    )
+    assert shell_line_workspace_name([RemoteSSH()], [], folder=tmp_path) == 'RemoteSSH'
+    # A remote workspace supplying the conversation beats a local wrapper, matching `_shell_line`.
+    assert shell_line_workspace_name([RemoteSSH(), SandboxWorkspace(wrapped=True)], [], folder=tmp_path) == 'RemoteSSH'
+
+    shell = create_shell(
+        Agent(TestModel(), deps_type=type(None)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=False, width=80),
+        settings=Settings(model='test'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=tmp_path,
+    )
+    try:
+        assert shell.shell_workspace_label() == (tmp_path.name, True)
+        shell.plugins = (SandboxWorkspace(active=True),)
+        assert shell.shell_workspace_label() == ('the Fake sandbox', False)
+    finally:
+        await shell.close('exit')
+
+    # A sandbox on the agent itself reaches the composer's shell-mode rule through `Terminal`'s wiring.
+    shell = create_shell(
+        Agent(TestModel(), deps_type=type(None), capabilities=[SandboxWorkspace(active=True)]),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=True, width=80, height=24),
+        settings=Settings(model='test'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        load_plugins=False,
+        signals=False,
+    )
+    assert shell.terminal is not None
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        async with shell.process:
+            drive = asyncio.create_task(shell.terminal.drive(shell))
+            while (editor := shell.terminal.editor) is None:
+                await anyio.wait_all_tasks_blocked()
+            editor.buffer.replace('!ls')
+            assert 'runs in the Fake sandbox' in Text.from_ansi(editor.frame()[2]).plain
+            editor.buffer.replace('')
+            shell.send_input('/exit')
+            assert await asyncio.wait_for(drive, timeout=READINESS_WAIT_TIMEOUT) == 'exit'
+    await shell.close('exit')

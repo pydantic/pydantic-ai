@@ -161,6 +161,7 @@ from pydantic_ai_pax.runtime.session import (
     current_session_id,
     runs_unwrapped,
     shell_line_workspace,
+    shell_line_workspace_name,
     supplies_workspace,
     unknown_outcome_notice,
     unreachable_workspace,
@@ -219,7 +220,12 @@ from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, linkify_text, print_prompt
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, Spinners
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLine
-from pydantic_ai_pax.ui.rendering.tool_output import one_line, terminal_plain_text, terminal_text
+from pydantic_ai_pax.ui.rendering.tool_output import (
+    BackgroundCompletionLookup,
+    one_line,
+    terminal_plain_text,
+    terminal_text,
+)
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 
@@ -499,6 +505,7 @@ def create_shell(
     session.agent_folder = agent_folder
     session.model = settings.model
     session.model_chosen = 'model' in settings.model_fields_set
+    session.model_cooldowns = process.model_cooldowns
     session.tool_retries = settings.tool_retries
     session.instructions = settings.instructions
     session.interrupt_note = settings.interrupt_note
@@ -530,6 +537,7 @@ def create_shell(
         project=project,
         settings_for=settings_for,
         workspace=lambda: Path(session.workspace),
+        cooldowns=process.model_cooldowns,
     )
     session.project_instructions = lambda: ProjectInstructions[DepsT].pending(context.project)
     session.saved_model_settings = context.live_model_overrides
@@ -1505,6 +1513,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             only_plugins=self.process.plugins.only,
             # A terminal session moves into a resumed Claude Code or Codex session's directory, and stays there.
             workspace=self.session.workspace if self.sessions.follow_imports is not None else None,
+            model=self.context.settings.model,
         )
 
     @property
@@ -2532,6 +2541,23 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return await self._command(text)
         return await self._prompt(text, batch=batch)
 
+    def shell_workspace_label(self) -> tuple[str, bool]:
+        """`(workspace_name, is_local)` for the composer's shell-mode hint, matching `_shell_line`'s routing."""
+        run_level = (*self.plugins, *self.loader.run_capabilities())
+        configured = (*(agent_capabilities(self.session.agent) or ()), *run_level)
+        folder = folder_pax_picked(Path(self.session.workspace), agent_folder=self.session.agent_folder)
+        if name := shell_line_workspace_name(
+            configured,
+            self.session.messages,
+            folder=folder,
+            attaches=self.session.agent_folder is None,
+            run_level=run_level,
+            linked=self.session.linked_root(folder),
+        ):
+            return name, False
+        workspace = Path(self.session.workspace)
+        return workspace.name or str(workspace), True
+
     def runs_unwrapped(self) -> bool:
         """Whether the conversation's next run works straight in this machine's folder, with no sandbox around it.
 
@@ -3222,6 +3248,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                             run_ended=self._end_run,
                             run_started=self._clear_delivered_wakes,
                             tasks=self.tasks if self.session.delegations is not None else None,
+                            background_tools=self.tasks,
                         )
                     finally:
                         self._end_run()
@@ -3302,7 +3329,13 @@ def _model_label(agent: AbstractAgent[DepsT, OutputT]) -> str:
 
 
 def _stream_renderer(
-    console: Console, *, settings: Settings, renderers: Sequence[Renderer], smooth: bool = True
+    console: Console,
+    *,
+    settings: Settings,
+    renderers: Sequence[Renderer],
+    smooth: bool = True,
+    is_background_handoff: Callable[[str], bool] | None = None,
+    background_completion: BackgroundCompletionLookup | None = None,
 ) -> StreamRenderer:
     """The renderer for a turn's events, configured by the display settings."""
     renderer_cls = CompactStreamRenderer if settings.transcript == 'compact' else StreamRenderer
@@ -3318,6 +3351,8 @@ def _stream_renderer(
         tool_calls=settings.tool_calls,
         renderers=renderers,
         smooth=smooth,
+        is_background_handoff=is_background_handoff,
+        background_completion=background_completion,
     )
 
 
@@ -3436,12 +3471,17 @@ async def _run_prompt(
     images: Sequence[BinaryContent] = (),
     extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
     tasks: Tasks | None = None,
+    background_tools: Tasks,
     turn_text: str | None = None,
 ) -> TurnEnd:
     """Run one interactive prompt; `run_started` is called when its run starts, before its first request."""
     # Without the tasks' feed, a task-control run of a custom agent still shows its tasks' questions.
     renderer = _stream_renderer(
-        console, settings=settings, renderers=[*renderers, tasks.row if tasks is not None else question_row]
+        console,
+        settings=settings,
+        renderers=[*renderers, tasks.row if tasks is not None else question_row],
+        is_background_handoff=background_tools.consume_background_handoff,
+        background_completion=background_tools.consume_completion_info,
     )
     status.streamed_chars = 0
     status.output_tokens = None
@@ -3451,6 +3491,7 @@ async def _run_prompt(
 
     async def observe(event: AgentStreamEvent) -> None:
         async with render_lock:
+            background_tools.note_tool_call(event)
             status.observe(event)
             await renderer.on_stream_event(event)
 
@@ -3539,6 +3580,7 @@ async def _run_prompt(
             if tasks is not None:
                 tasks.sink = None
                 tasks.render_sink = None
+            background_tools.clear_turn_tracking()
             # A cancelled turn is still stopping here: the interrupt resets `activity` once it has.
             if status.interrupting is None:
                 status.activity = 'ready'

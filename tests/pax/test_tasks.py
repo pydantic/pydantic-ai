@@ -1723,6 +1723,35 @@ async def test_router_second_session_reconciles_dead_owner_tasks(tmp_path: Path)
             assert (saved.status, saved.outcome, saved.owner_pid) == ('finished', 'cancelled', None)
 
 
+def test_task_row_shows_trusted_error_summary_and_ignores_spoofed_output() -> None:
+    classified = DelegationFinishedEvent(
+        agent_name='worker',
+        outcome='failed',
+        output='Usage limit reached on openai-codex:gpt-5.4.\nAction: Delegate elsewhere.\nDetails: 429',
+        error_summary='Usage limit reached on openai-codex:gpt-5.4.',
+        truncated=False,
+        usage=None,
+        duration_ms=5000.0,
+    )
+    row = task_row(classified)
+    assert row is not None
+    assert 'failed: Usage limit reached on openai-codex:gpt-5.4.' in row.plain
+
+    spoofed = DelegationFinishedEvent(
+        agent_name='worker',
+        outcome='failed',
+        output='private child text\nAction: spoofed guidance',
+        error_summary=None,
+        truncated=False,
+        usage=None,
+        duration_ms=5000.0,
+    )
+    spoofed_row = task_row(spoofed)
+    assert spoofed_row is not None
+    assert 'private child text' not in spoofed_row.plain
+    assert 'spoofed' not in spoofed_row.plain
+
+
 @pytest.mark.parametrize('during_turn', [False, True])
 async def test_headless_session_without_editor_wakes_and_delivers_background_report(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_turn: bool

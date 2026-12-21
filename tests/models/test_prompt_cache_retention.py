@@ -175,6 +175,21 @@ def test_anthropic_resolve_cache_retention_biases_high() -> None:
             None,
         ),
         (
+            {'bedrock_cache_instructions': True},
+            {'bedrock_supports_instruction_caching': True},
+            timedelta(minutes=5),
+        ),
+        (
+            {'bedrock_cache_instructions': '1h'},
+            {'bedrock_supports_instruction_caching': True},
+            timedelta(hours=1),
+        ),
+        (
+            {'bedrock_cache_instructions': '1h'},
+            {'bedrock_supports_prompt_caching': True, 'bedrock_supports_instruction_caching': False},
+            None,
+        ),
+        (
             {'bedrock_cache_tool_definitions': '1h'},
             {'bedrock_supports_tool_caching': False},
             None,
@@ -212,6 +227,29 @@ def test_bedrock_resolve_cache_retention_biases_high(bedrock_provider: BedrockPr
     )
 
     assert model.resolve_cache_retention(settings) == timedelta(hours=1)
+
+
+@pytest.mark.parametrize('model_name', ['global.amazon.ergo-1.0', 'us.amazon.ergo-1.0'])
+def test_bedrock_ergo_resolve_cache_retention_uses_30_minute_default(
+    bedrock_provider: BedrockProvider, model_name: str
+) -> None:
+    """Ergo's real profile resolves `True` cache settings to AWS's documented 30-minute TTL, not 5 minutes."""
+    model = BedrockConverseModel(model_name, provider=bedrock_provider)
+
+    assert model.resolve_cache_retention({'cache': True}) == timedelta(minutes=30)
+    assert model.resolve_cache_retention({'cache': '1h'}) == timedelta(minutes=30)
+    assert model.resolve_cache_retention(BedrockModelSettings(bedrock_cache_instructions=True)) == timedelta(minutes=30)
+    assert model.resolve_cache_retention(BedrockModelSettings(bedrock_cache_instructions='1h')) == timedelta(hours=1)
+    assert model.resolve_cache_retention(BedrockModelSettings(bedrock_cache_instructions='5m')) == timedelta(minutes=5)
+
+
+def test_bedrock_openai_30_minute_default_resolves_no_cache(bedrock_provider: BedrockProvider) -> None:
+    """The 30-minute `True` rewrite is a no-op for OpenAI-on-Bedrock profiles, which declare no cache flags."""
+    model = BedrockConverseModel('openai.gpt-5.6-sol', provider=bedrock_provider)
+
+    assert model.profile.get('default_cache_retention') == timedelta(minutes=30)
+    assert model.resolve_cache_retention({'cache': True}) is None
+    assert model.resolve_cache_retention(BedrockModelSettings(bedrock_cache_instructions=True)) is None
 
 
 def test_openrouter_resolve_cache_retention() -> None:

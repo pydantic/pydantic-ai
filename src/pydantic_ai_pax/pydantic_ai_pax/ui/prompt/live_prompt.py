@@ -119,6 +119,7 @@ class LivePrompt:
         queue_in_toolbar: Callable[[], bool] | None = None,
         full_screen: bool = False,
         selected: Callable[[Callable[[], Sequence[SelectedSpan]]], None] = lambda _: None,
+        shell_workspace: Callable[[], tuple[str, bool]] = lambda: ('this folder', True),
     ) -> None:
         """Bind editing state, terminal ownership and per-session services.
 
@@ -133,6 +134,8 @@ class LivePrompt:
         `queue_in_toolbar=None` appends the queue count here; a callback leaves it to the toolbar,
         except over a notice when the callback returns `True`.
         `full_screen` takes the whole terminal from the start; otherwise the panel starts compact and grows.
+        `shell_workspace` returns `(name, is_local)` for where a `!` line runs, read on every paint of a `!` draft;
+        `is_local` decides whether `!!`, which needs this terminal, reads as available.
         """
         self.console = console
         self.commands = commands
@@ -146,6 +149,7 @@ class LivePrompt:
         self.run_now = run_now
         self.clock = clock
         self.selected = selected
+        self.shell_workspace = shell_workspace
         self.chords = {'ctrl-o': self.toggle_details, **(chords or {})}
         self.toggle_plan_mode = toggle_plan_mode
         self.pinned = pinned
@@ -740,7 +744,7 @@ class LivePrompt:
             case 'up' | 'down':
                 self.recall(backwards=key == 'up')
             case _:
-                self.buffer.edit(key)
+                self._edit_draft(key)
         if key not in ('tab', 'backtab', 'escape') and not cycles:
             self.refresh_completions()
 
@@ -968,6 +972,15 @@ class LivePrompt:
         self._enqueue(QueuedPrompt(command, recorded=recorded))
         return route
 
+    def _edit_draft(self, key: str) -> None:
+        """Edit the draft, keeping the cursor after a shell draft's hidden prefix and deletions after its bangs."""
+        _, bangs, skip = _shell_prefix(self.buffer.text)
+        if key == 'backspace' and self.buffer.cursor == skip > bangs:
+            # The hidden whitespace goes with the bang before it: one press leaves the mode, or steps `!!` down to `!`.
+            self.buffer.replace_range(bangs - 1, skip, '', group='backspace')
+        else:
+            self.buffer.edit(key, floor=bangs if key in _KILL_KEYS else skip)
+
     def recall(self, *, backwards: bool) -> None:
         """Walk queued prompts, newest first, before command history.
 
@@ -984,6 +997,7 @@ class LivePrompt:
             backwards=backwards,
             queued=tuple(entry.text for entry in self._recall_queue),
             recorded=tuple(entry.recorded for entry in self._recall_queue),
+            floor=_shell_prefix(self.buffer.text)[2],
         )
         offset = self.buffer.recall_offset
         if offset == 0:
@@ -1230,32 +1244,11 @@ class LivePrompt:
             # Keep the non-runnable state visible even when the queue preview is capped.
             rows.insert(0, muted + truncate("Editing - won't send while you edit it", width) + reset)
         rows += _capped(queued, limit=limit, room=room - len(rows), more=muted + '+{} more queued' + reset)
-        title = self._working_title(width, muted=muted) if self.interrupts.visible else ''
-        rows.append(muted + title + '─' * max(0, width - visible_length(title)) + reset)
-        # The box has no side borders: the draft and the suggestions are rows between the top and
-        # bottom rules, so no row can drift out of alignment with the corners. The draft wraps two
-        # cells narrower, after a `❯ ` (or `! ` for shell input) marker on its first row shown
-        # (a tall draft scrolls to the cursor, and the marker stays visible) and an indent on the rest.
         # The pinned row only takes a spare row: `paint` keeps `height - 2` rows, and the title,
         # one draft row, the rule, and the footer come first.
-        pinned = self.pinned() if height - len(rows) - 5 >= 1 else ''
-        inner = max(1, height - len(rows) - 4 - bool(pinned))
-        popup_want = min(6, len(self._completions))
-        draft = self.buffer.rows(width=width - 2, limit=max(1, min(height // 3, inner - popup_want)))
-        accent = theme.sgr(theme.ACCENT)
-        marker = {'shell': '!'}.get(input_kind(self.buffer.text), '❯')
-        rows.append(f'{accent}{marker}{reset} {draft[0]}')
-        rows.extend(map('  {}'.format, draft[1:]))
-        popup_limit = max(0, min(6, len(self._completions), inner - len(draft)))
-        start = max(0, self._selection - popup_limit + 1)
-        for index, item in enumerate(self._completions[start : start + popup_limit], start=start):
-            line = truncate(
-                ' '.join(terminal_text(f'{item.display or item.text}  {item.display_meta or ""}').split()), width
-            )
-            rows.append((accent if index == self._selection else muted) + line + reset)
-        # Use the session's current delivery state, not a notice that survives until the next key.
-        status = truncate(self.steering_status(), width)
-        rows.append(muted + status + '─' * max(0, width - visible_length(status)) + reset)
+        pinned = self.pinned() if height - len(rows) - 6 >= 1 else ''
+        inner = max(1, height - len(rows) - 5 - bool(pinned))
+        rows.extend(self._composer_rows(width=width, height=height, inner=inner, muted=muted))
         if pinned:
             rows.append(truncate(pinned, width) + reset)
         rows.append(muted + truncate(self._footer(width, muted=muted), width) + reset)
@@ -1264,6 +1257,90 @@ class LivePrompt:
         if len(rows) < height - 2 and (self.input_changed() or self.questions.menu is not None):
             rows.insert(-1 - bool(pinned), muted + self.input_hint(width=width) + reset)
         return tuple(rows)
+
+    def _composer_rows(self, *, width: int, height: int, inner: int, muted: str) -> list[str]:
+        """Top rule, draft with prompt/shell marker, completion popup, and bottom rule."""
+        reset = '\x1b[0m'
+        prefix, _, skip = _shell_prefix(self.buffer.text)
+        shell_mode = bool(prefix)
+        rule_color = theme.sgr(theme.SHELL) if shell_mode else muted
+        title = self._working_title(width, muted=rule_color) if self.interrupts.visible else ''
+        rows = [rule_color + title + '─' * max(0, width - visible_length(title)) + reset]
+        # The box has no side borders: the draft and the suggestions are rows between the top and
+        # bottom rules, so no row can drift out of alignment with the corners. The draft wraps
+        # narrower by the marker plus one space (`❯ `, `! `, or `!! `) on its first row shown
+        # (a tall draft scrolls to the cursor, and the marker stays visible) and an indent on the rest.
+        popup_want = min(6, len(self._completions))
+        marker = prefix or '❯'
+        marker_width = len(marker) + 1
+        draft = self.buffer.rows(
+            width=max(1, width - marker_width),
+            limit=max(1, min(height // 3, inner - popup_want)),
+            skip=skip,
+        )
+        accent = theme.sgr(theme.ACCENT)
+        marker_color = theme.sgr(theme.SHELL) if shell_mode else accent
+        rows.append(f'{marker_color}{marker}{reset} {draft[0]}')
+        rows.extend(map((' ' * marker_width + '{}').format, draft[1:]))
+        popup_limit = max(0, min(6, len(self._completions), inner - len(draft)))
+        start = max(0, self._selection - popup_limit + 1)
+        for index, item in enumerate(self._completions[start : start + popup_limit], start=start):
+            line = truncate(
+                ' '.join(terminal_text(f'{item.display or item.text}  {item.display_meta or ""}').split()), width
+            )
+            rows.append((accent if index == self._selection else muted) + line + reset)
+        rows.append(
+            self._bottom_rule(
+                width, shell_mode=shell_mode, interactive=prefix == '!!', rule_color=rule_color, muted=muted
+            )
+        )
+        return rows
+
+    def _bottom_rule(self, width: int, *, shell_mode: bool, interactive: bool, rule_color: str, muted: str) -> str:
+        """The rule below the draft: shell-mode hint when in shell mode, else the session's steering status."""
+        reset = '\x1b[0m'
+        if not shell_mode:
+            # Use the session's current delivery state, not a notice that survives until the next key.
+            status = truncate(self.steering_status(), width)
+            return muted + status + '─' * max(0, width - visible_length(status)) + reset
+        workspace_raw, is_local = self.shell_workspace()
+        workspace = ' '.join(terminal_text(workspace_raw, keep='').split())
+        if interactive and not is_local:
+            head = '─ shell mode (terminal)'
+            candidates = [
+                f'not available in {workspace} · Backspace to exit',
+                f'not available in {workspace}',
+                'not available here',
+                '',
+            ]
+        elif interactive:
+            head = '─ shell mode (terminal)'
+            candidates = [
+                'runs on this machine · output not saved · Backspace to exit',
+                'runs on this machine · output not saved',
+                'output not saved · Backspace to exit',
+                'Backspace to exit',
+                '',
+            ]
+        else:
+            head = '─ shell mode'
+            candidates = [
+                f'runs in {workspace} · output saved for the next prompt · Backspace to exit',
+                f'runs in {workspace} · Backspace to exit',
+                f'runs in {workspace}',
+                '',
+            ]
+        label = truncate(f'{head} ', width)
+        for detail in candidates:
+            candidate = f'{head} · {detail} ' if detail else f'{head} '
+            if visible_length(candidate) <= width:
+                label = candidate
+                break
+        if label.startswith(head):
+            styled = f'{rule_color}{head}{reset}{muted}{label[len(head) :]}{reset}'
+        else:
+            styled = f'{rule_color}{label}{reset}'
+        return styled + rule_color + '─' * max(0, width - visible_length(label)) + reset
 
     def _working_title(self, width: int, *, muted: str) -> str:
         """The rule above the draft while work runs: the animation, its time, and the keys that act on it.
@@ -1512,6 +1589,22 @@ class LivePrompt:
             self.output.restore()
 
 
+def _shell_prefix(text: str) -> tuple[str, int, int]:
+    """`(marker, bangs, skip)` matching `shell_command(text)`, or `('', 0, 0)`.
+
+    `bangs` ends the last `!`; `skip` also hides the whitespace before the command once one follows, so a bare `! `
+    still shows its space.
+    """
+    stripped = text.lstrip()
+    if not stripped.startswith('!'):
+        return '', 0, 0
+    first_end = len(text) - len(stripped) + 1
+    after_first = text[first_end:].lstrip()
+    marker, bangs = ('!!', len(text) - len(after_first) + 1) if after_first.startswith('!') else ('!', first_end)
+    command = text[bangs:].lstrip()
+    return marker, bangs, len(text) - len(command) if command else bangs
+
+
 def _capped(rows: list[str], *, limit: int, room: int, more: str) -> list[str]:
     """Up to `limit` rows plus a `more` count for the rest, never taller than `room`."""
     if len(rows) <= min(limit, room):
@@ -1546,6 +1639,7 @@ def _toolbar_text(text: str) -> str:
 
 
 _DRAFT_EDIT_KEYS = frozenset({'backspace', 'delete', 'left', 'right', 'home', 'end'})
+_KILL_KEYS = frozenset({'ctrl-u', 'ctrl-w', 'alt-backspace'})
 
 
 def _edits_draft(key: str) -> bool:
