@@ -6519,8 +6519,8 @@ async def test_run_stream_captured_and_after_run_histories_include_function_tool
     assert any(isinstance(part, ToolReturnPart) and part.content == 'sunny in London' for part in sent_parts)
 
 
-async def test_run_stream_captured_history_includes_output_tool_return_when_consumer_raises():
-    """A consumer raising after `get_output()` still leaves the processed tool return in the captured history."""
+async def test_run_stream_captured_history_excludes_output_tool_return_when_consumer_raises():
+    """A consumer raising after `get_output()` leaves the captured history as it was before the fix: no tool return, and continuation repairs it."""
 
     class Out(BaseModel):
         x: int
@@ -6546,20 +6546,16 @@ async def test_run_stream_captured_history_includes_output_tool_return_when_cons
             streamed_messages = result.all_messages()
             raise RuntimeError('consumer boom')
 
-    assert len(captured) == len(streamed_messages)
-    assert captured[-1] == streamed_messages[-1]
-    last_part = captured[-1].parts[0]
-    assert isinstance(last_part, ToolReturnPart)
-    assert last_part.content == 'Final result processed.'
+    assert len(captured) == len(streamed_messages) - 1
+    assert isinstance(captured[-1], ModelResponse)
+    assert not any(isinstance(part, ToolReturnPart) for message in captured for part in message.parts)
 
     continued = await agent.run('again', message_history=list(captured))
     assert continued.output == Out(x=1)
-    sent_parts = [part for message in seen_by_model for part in message.parts]
-    assert any(isinstance(part, ToolReturnPart) and part.content == 'Final result processed.' for part in sent_parts)
 
 
-async def test_run_stream_after_model_request_retry_keeps_tool_return_paired():
-    """A `ModelRetry` rejecting the streamed response cannot leave a tool return without its tool call."""
+async def test_run_stream_after_model_request_retry_leaves_no_tool_return_in_captured_history():
+    """A `ModelRetry` rejecting the streamed response leaves the captured history as on main: the rejected response, no tool return."""
 
     class Out(BaseModel):
         x: int
@@ -6581,11 +6577,8 @@ async def test_run_stream_after_model_request_retry_keeps_tool_return_paired():
         async with agent.run_stream('hi') as result:
             await result.get_output()
 
-    called = {
-        part.tool_call_id for message in captured if isinstance(message, ModelResponse) for part in message.tool_calls
-    }
-    returned = {part.tool_call_id for message in captured for part in message.parts if isinstance(part, ToolReturnPart)}
-    assert returned and returned <= called
+    assert isinstance(captured[-1], ModelResponse)
+    assert not any(isinstance(part, ToolReturnPart) for message in captured for part in message.parts)
 
 
 async def test_run_stream_hook_error_after_streamed_response_leaves_no_orphan_tool_return():
@@ -6608,6 +6601,39 @@ async def test_run_stream_hook_error_after_streamed_response_leaves_no_orphan_to
         async with agent.run_stream('hi') as result:
             await result.get_output()
 
+    assert not any(isinstance(part, ToolReturnPart) for message in captured for part in message.parts)
+
+
+async def test_run_stream_hook_replaced_response_leaves_no_tool_return_in_captured_history():
+    """An `after_model_request` hook replacing the streamed response with other tool calls leaves the captured history as on main: the replacement, no tool return."""
+
+    class Out(BaseModel):
+        x: int
+
+    hooks = Hooks()
+
+    @hooks.on.after_model_request
+    async def replace_response(
+        ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(tool_name='final_result', args={'x': 2}, tool_call_id='call_replaced', tool_kind='output')
+            ]
+        )
+
+    async def stream_function(_messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        assert info.output_tools is not None and len(info.output_tools) == 1
+        yield {0: DeltaToolCall(info.output_tools[0].name, '{"x": 1}')}
+
+    agent = Agent(FunctionModel(stream_function=stream_function), output_type=Out, capabilities=[hooks])
+
+    with capture_run_messages() as captured:
+        async with agent.run_stream('hi') as result:
+            assert await result.get_output() == Out(x=1)
+
+    assert isinstance(captured[-1], ModelResponse)
+    assert [part.tool_call_id for part in captured[-1].tool_calls] == ['call_replaced']
     assert not any(isinstance(part, ToolReturnPart) for message in captured for part in message.parts)
 
 

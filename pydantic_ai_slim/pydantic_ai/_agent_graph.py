@@ -4062,6 +4062,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         | None
     ) = field(repr=False, init=False, default=None)
     _did_stream: bool = field(repr=False, init=False, default=False)
+    _streamed_tool_results: tuple[list[_messages.ToolCallPart], _messages.ModelRequest] | None = field(
+        repr=False, init=False, default=None
+    )
+    """The tool calls of this step's streamed response that `run_stream()` ran, and the request with their results.
+
+    The consumer drives those calls while the stream is still open, before the step commits its response, so the
+    step commits the request itself, right after the response.
+    """
     _capability_load_records: list[_enqueue.CapabilityLoadRecord] = field(
         repr=False, init=False, default_factory=list[_enqueue.CapabilityLoadRecord]
     )
@@ -6823,6 +6831,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             ctx.state.message_history[-1] = interrupted
             ctx.state.appended_messages.replace(response, interrupted)
             raise
+
+        if self._streamed_tool_results is not None:
+            tool_calls, request = self._streamed_tool_results
+            # A hook can replace the streamed response with one that makes other calls, which the results don't answer.
+            if response.tool_calls == tool_calls:
+                ctx.state.appended_messages.append(ctx.state.message_history, request)
 
         # Set the `_result` attribute since we can't use `return` in an async iterator
         self._result = CallToolsNode(response)
