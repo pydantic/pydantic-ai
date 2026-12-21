@@ -3600,28 +3600,27 @@ you cancel waits for your next prompt.
   backgrounded tool call is marked as moved to the background (`◐ … · in
   background` in compact mode, or `moved to background · /tasks to inspect` in
   detailed mode) instead of finished, and its live panel row tracks elapsed
-  time. When the call finishes (or is
-  cancelled via `/tasks`), Pax prints a completion row with the outcome,
-  elapsed time, and expandable Ctrl+O output, and delivers its result
-  automatically as a follow-up message (waking an idle session just like
-  delegated tasks and watched shell jobs). Closing the session, or clearing,
-  forking, or switching conversations,
-  cancels any backgrounded tool calls still running and writes their cancelled
-  outcomes and any undelivered results into the saved history so a resumed
-  conversation sees them resolved. When only delegated tasks qualify, Ctrl+B
-  backgrounds them directly; when a single tool call qualifies, it backgrounds
-  that call directly; when multiple eligible tasks or tool calls are running,
-  Ctrl+B opens a picker to move one or all of them. A call becomes eligible once
-  its approval checks and `before_tool_execute` hooks have passed and the tool is
-  about to run, so pending approvals are never shown or backgrounded. The
-  foreground-tool hint appears once a call has been visible for 1.5 seconds so
-  fast calls do not flicker the panel (Ctrl+B itself works immediately). Because a backgrounded
+  time. When the call finishes (or is cancelled via `/tasks`), Pax prints a
+  completion row with the outcome, elapsed time, and expandable Ctrl+O output,
+  and delivers its result automatically as a follow-up message (waking an idle
+  session just like delegated tasks and watched shell jobs). Closing the
+  session, or clearing, forking, or switching conversations, cancels any
+  backgrounded tool calls still running and writes their cancelled outcomes and
+  any undelivered results into the saved history so a resumed conversation sees
+  them resolved. When only delegated tasks qualify, Ctrl+B backgrounds them
+  directly; when a single tool call qualifies, it backgrounds that call
+  directly; when multiple eligible tasks or tool calls are running, Ctrl+B opens
+  a picker to move one or all of them. A call becomes eligible once its approval
+  checks and `before_tool_execute` hooks have passed and the tool is about to
+  run, so pending approvals are never shown or backgrounded. The foreground-tool
+  hint appears once a call has been visible for 1.5 seconds so fast calls do not
+  flicker the panel (Ctrl+B itself works immediately). Because a backgrounded
   tool call is detached when the turn finishes, tools that rely on run-scoped
   resources (such as an MCP session entered only for that turn, a per-run
   toolset copy, or `Shell(persist_cwd=True)`'s run cwd) can fail once the turn
   ends and report that failure in the follow-up result; detached calls also stay
-  parented to the ended turn's trace span. In tmux, send Ctrl+B
-  through to the application or change the tmux prefix.
+  parented to the ended turn's trace span. In tmux, send Ctrl+B through to the
+  application or change the tmux prefix.
 
 Task rows use the selected `/theme`: foreground and background modes, running
 activity, and failures each have their own role colour.
