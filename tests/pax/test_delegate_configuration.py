@@ -926,10 +926,11 @@ class _AcmeModelPlugin(Plugin[NoSettings, object]):
 
 
 async def test_delegation_hides_plugin_models_with_saved_base_url_or_api_key(tmp_path: Path) -> None:
-    """Plugin models with a saved `base_url` or `api_key` are omitted, even with `coder` loaded first.
+    """Plugin models with a saved `base_url` or `api_key` are omitted.
 
-    A stale `plugin_login` row for a core provider does not hide its models. Not a VCR test: local `FunctionModel`
-    tool-schema assembly and the credential predicate against an isolated settings database, with no provider requests.
+    A core-provider model keeps its saved `api_key` even when a stale `plugin_login` row names its profile.
+    Not a VCR test: local `FunctionModel` tool-schema assembly and the credential predicate against an isolated
+    settings database, with no provider requests.
     """
     api_keys.save_key(name='WORK_KEY', value='work-secret')
     store = SettingsStore(tmp_path / 'config.db')
