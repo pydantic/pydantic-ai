@@ -952,12 +952,10 @@ async def test_shell_workspace_label_and_name_resolution(tmp_path: Path) -> None
             return 'the bubblewrap wrapper' if self.wrapped else None
 
     class RemoteSSH(AbstractCapability[None]):
-        # Never called: label lookup does no I/O.
         def get_workspace(
             self, ctx: RunContext[None], *, ref: WorkspaceRef | None = None
         ) -> WorkspaceBackend:  # pragma: no cover
-            del ctx, ref
-            return LocalWorkspaceBackend(working_dir=tmp_path)
+            raise AssertionError('label lookup must not open the workspace')
 
     class UnnamedSandbox(ConversationWorkspace[None]):
         def supplies(self, messages: Sequence[ModelMessage]) -> bool:

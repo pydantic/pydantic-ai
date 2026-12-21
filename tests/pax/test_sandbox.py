@@ -4024,11 +4024,18 @@ def test_a_shell_line_runs_locally_while_the_history_names_no_sandbox(tmp_path: 
     assert workspace.shell_line_workspace([]) is None
     assert workspace.shell_line_workspace_name([]) is None
     assert workspace.local_wrapper_name() is None
+    assert plugin._sandboxes == {}  # pyright: ignore[reportPrivateUsage]
+
+
+def test_the_shell_hint_names_the_wrapper_and_the_history_s_sandbox(tmp_path: Path, provider: FakeProvider) -> None:
+    plugin = plugin_of(load(tmp_path))
+    [workspace] = [c for c in plugin.get_capabilities() if isinstance(c, ConversationWorkspace)]
     plugin._bubblewrap_on = True  # pyright: ignore[reportPrivateUsage]
     assert workspace.local_wrapper_name() == 'the bubblewrap wrapper'
     ref = WorkspaceRef(provider=provider.name, id='sbx-1')
     history = [ModelResponse(parts=[TextPart('ok')], workspace_ref=ref)]
     assert workspace.shell_line_workspace_name(history) == f'the {provider.title} sandbox'
+    # Naming opens nothing.
     assert plugin._sandboxes == {}  # pyright: ignore[reportPrivateUsage]
 
 

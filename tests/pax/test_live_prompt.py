@@ -753,6 +753,19 @@ async def test_draft_rows_follow_a_prompt_marker() -> None:
         assert plain == ['❯ line 12', *(f'  line {index}' for index in range(13, 19)), '  line 19 ']
 
 
+async def test_one_backspace_at_a_shell_draft_s_start_leaves_or_steps_down_the_mode() -> None:
+    """Hidden whitespace after the bangs goes with the bang before it; Ctrl+U stops at the bangs, not after them."""
+    async with editor() as (live, _, _):
+        for text, after in (('! ls', 'ls'), ('!   ls', 'ls'), ('!! ls', '!ls'), ('!ls', 'ls')):
+            live.buffer.replace(text)
+            live.feed('home')
+            live.feed('backspace')
+            assert live.buffer.text == after, text
+        live.buffer.replace('! ls')
+        live.feed('ctrl-u')
+        assert live.buffer.text == '!'
+
+
 async def test_shell_draft_shows_bang_prompt_marker() -> None:
     async with editor() as (live, _, _):
         live.shell_workspace = lambda: ('demo-repo', True)

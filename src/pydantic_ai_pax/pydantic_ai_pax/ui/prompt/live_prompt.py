@@ -744,7 +744,7 @@ class LivePrompt:
             case 'up' | 'down':
                 self.recall(backwards=key == 'up')
             case _:
-                self.buffer.edit(key, floor=_shell_prefix(self.buffer.text)[1])
+                self._edit_draft(key)
         if key not in ('tab', 'backtab', 'escape') and not cycles:
             self.refresh_completions()
 
@@ -972,6 +972,15 @@ class LivePrompt:
         self._enqueue(QueuedPrompt(command, recorded=recorded))
         return route
 
+    def _edit_draft(self, key: str) -> None:
+        """Edit the draft, keeping the cursor after a shell draft's hidden prefix and deletions after its bangs."""
+        _, bangs, skip = _shell_prefix(self.buffer.text)
+        if key == 'backspace' and self.buffer.cursor == skip > bangs:
+            # The hidden whitespace goes with the bang before it: one press leaves the mode, or steps `!!` down to `!`.
+            self.buffer.replace_range(bangs - 1, skip, '', group='backspace')
+        else:
+            self.buffer.edit(key, floor=bangs if key in _KILL_KEYS else skip)
+
     def recall(self, *, backwards: bool) -> None:
         """Walk queued prompts, newest first, before command history.
 
@@ -988,7 +997,7 @@ class LivePrompt:
             backwards=backwards,
             queued=tuple(entry.text for entry in self._recall_queue),
             recorded=tuple(entry.recorded for entry in self._recall_queue),
-            floor=_shell_prefix(self.buffer.text)[1],
+            floor=_shell_prefix(self.buffer.text)[2],
         )
         offset = self.buffer.recall_offset
         if offset == 0:
@@ -1252,7 +1261,7 @@ class LivePrompt:
     def _composer_rows(self, *, width: int, height: int, inner: int, muted: str) -> list[str]:
         """Top rule, draft with prompt/shell marker, completion popup, and bottom rule."""
         reset = '\x1b[0m'
-        prefix, skip = _shell_prefix(self.buffer.text)
+        prefix, _, skip = _shell_prefix(self.buffer.text)
         shell_mode = bool(prefix)
         rule_color = theme.sgr(theme.SHELL) if shell_mode else muted
         title = self._working_title(width, muted=rule_color) if self.interrupts.visible else ''
@@ -1575,17 +1584,20 @@ class LivePrompt:
             self.output.restore()
 
 
-def _shell_prefix(text: str) -> tuple[str, int]:
-    """`(marker, skip)` matching `shell_command(text)` (including whitespace before/between bangs), or `('', 0)`."""
+def _shell_prefix(text: str) -> tuple[str, int, int]:
+    """`(marker, bangs, skip)` matching `shell_command(text)`, or `('', 0, 0)`.
+
+    `bangs` ends the last `!`; `skip` also hides the whitespace before the command once one follows, so a bare `! `
+    still shows its space.
+    """
     stripped = text.lstrip()
     if not stripped.startswith('!'):
-        return '', 0
+        return '', 0, 0
     first_end = len(text) - len(stripped) + 1
     after_first = text[first_end:].lstrip()
-    marker, end = ('!!', len(text) - len(after_first) + 1) if after_first.startswith('!') else ('!', first_end)
-    # Whitespace before the command hides too, once a command follows: a bare `! ` still shows its space.
-    command = text[end:].lstrip()
-    return marker, len(text) - len(command) if command else end
+    marker, bangs = ('!!', len(text) - len(after_first) + 1) if after_first.startswith('!') else ('!', first_end)
+    command = text[bangs:].lstrip()
+    return marker, bangs, len(text) - len(command) if command else bangs
 
 
 def _capped(rows: list[str], *, limit: int, room: int, more: str) -> list[str]:
@@ -1622,6 +1634,7 @@ def _toolbar_text(text: str) -> str:
 
 
 _DRAFT_EDIT_KEYS = frozenset({'backspace', 'delete', 'left', 'right', 'home', 'end'})
+_KILL_KEYS = frozenset({'ctrl-u', 'ctrl-w', 'alt-backspace'})
 
 
 def _edits_draft(key: str) -> bool:
