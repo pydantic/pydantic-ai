@@ -25,7 +25,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import TypeAdapter
 
-from pydantic_ai import Agent, AgentRunResult, RunContext, ToolOutput
+from pydantic_ai import Agent, AgentRunResult, RunContext, ToolOutput, capture_run_messages
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, PrefixTools, Toolset, on_event
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
@@ -55,6 +55,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
@@ -315,6 +316,55 @@ class TestSubAgentsTaskControl:
         assert 'slow result' in report
         [backgrounded] = recorder.of(TaskBackgroundedEvent)
         assert backgrounded.reason == 'requested'
+
+    async def test_a_report_a_failed_run_saved_in_its_request_is_not_delivered_again(self) -> None:
+        """A report a failed run took into its request reaches a run continuing from it once (#19163).
+
+        The run takes the settled task's report into its first request, then fails in `before_model_request`, before
+        acknowledging it, so the owner still holds the report undelivered. Continuing from the failed run's messages
+        would otherwise deliver it again next to the copy the history holds.
+        """
+        gate = Gate()
+        slow = Agent(scripted(call('pause'), text('slow result')), tools=[gate.pause])
+        owner = DelegationTasks()
+
+        class FailRequest(AbstractCapability[object]):
+            async def before_model_request(
+                self, ctx: RunContext[object], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                raise RuntimeError('request preparation failed')
+
+        def reports(messages: Sequence[ModelMessage]) -> list[str]:
+            return [report for report in task_texts(messages) if 'slow result' in report]
+
+        def agent(*capabilities: AbstractCapability[Any]) -> Agent[None, str]:
+            return Agent(
+                scripted(call('delegate_task', agent_name='researcher', task='Slow.', background=True), text('Ok.')),
+                capabilities=[
+                    controlled(researcher(slow)),
+                    DelegationReports(owner, conversation_id='session', priority='asap'),
+                    *capabilities,
+                ],
+            )
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with owner.opened():
+                with owner.bind():
+                    await agent().run('Go.', conversation_id='session')
+                    (record,) = owner.records.values()
+                    gate.opened.set()
+                    while record.status != 'finished':
+                        await anyio.lowlevel.checkpoint()
+
+                    with capture_run_messages() as messages:
+                        with pytest.raises(RuntimeError, match='request preparation failed'):
+                            await agent(FailRequest()).run('Next.', conversation_id='session')
+                    assert len(reports(messages)) == 1
+                    assert not record.delivered
+
+                    result = await agent().run(None, message_history=list(messages), conversation_id='session')
+        assert len(reports(result.all_messages())) == 1
+        assert record.delivered
 
     async def test_background_reports_from_one_step_arrive_in_call_order(self) -> None:
         """A task that finishes first still reports after one the model called before it in the same response."""
