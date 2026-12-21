@@ -50,11 +50,6 @@ INCLUDED: Mapping[str, Mapping[str, Binds]] = {
     },
     # `web` answers questions in the browser and the terminal at once while its `ask_user` setting is on.
     'pydantic_ai_pax.builtin_plugins.web': {'pydantic_ai_pax.builtin_plugins.ask_user_menu': AskUser},
-    # `freehand` replaces `coder` (same `shell` tool, minimal prompt) and `compaction` (self-managed `transcript.json`).
-    'pydantic_ai_pax.builtin_plugins.freehand': {
-        'pydantic_ai_pax.builtin_plugins.coder': Freehand,
-        COMPACTION_FACTORY: Freehand,
-    },
 }
 """Factory of a plugin, to the factories of the plugins it already provides.
 
@@ -65,6 +60,13 @@ history compaction, so `compaction` runs alongside it. While a plugin includes a
 included one stays off and `/plugins` greys it out, so a second chain is never registered. Keyed
 by factory, not id, so a user's own id for the same plugin, or a row saved from the former harness
 catalog, matches too.
+"""
+
+SOLE_CONTEXT: Mapping[str, Binds] = {'pydantic_ai_pax.builtin_plugins.freehand': Freehand}
+"""Factory of a plugin that, while it binds these, includes every other plugin whose `Plugin.shapes_context` holds.
+
+A plugin a launch keeps, such as `web` under `pax --web`, is left on. A drop-in file or a project's declaration is not
+imported to read its class, so it counts as shaping the context.
 """
 
 AGENT_INCLUDED: Mapping[str, Binds] = {

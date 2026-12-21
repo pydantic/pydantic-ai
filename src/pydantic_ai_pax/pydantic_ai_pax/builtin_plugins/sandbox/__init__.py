@@ -477,6 +477,8 @@ class SandboxPlugin(Plugin[SandboxSettings]):
     `/workspace bubblewrap` wraps this folder's commands in bubblewrap instead, keeping every conversation in place.
     """
 
+    shapes_context = False
+
     # Tagged, so a build without bubblewrap uses the default instead of failing to load `workspace`.
     requires = {'bubblewrap': [BUBBLEWRAP_FEATURE]}
 

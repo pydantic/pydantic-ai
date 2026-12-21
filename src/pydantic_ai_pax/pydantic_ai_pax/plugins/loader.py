@@ -96,6 +96,8 @@ from pydantic_ai_pax.plugins.appended_instructions import AppendedInstructions, 
 from pydantic_ai_pax.plugins.compatibility import (
     AGENT_OWNER,
     INCLUDED,
+    SOLE_CONTEXT,
+    Binds,
     agent_skip_notice,
     binds,
     filter_yielded,
@@ -111,6 +113,7 @@ from pydantic_ai_pax.plugins.factories import (
     forget_file,
     scope,
     settings_capability,
+    shapes_context,
 )
 from pydantic_ai_pax.plugins.git import ADD_USAGE, CHECKOUTS_DIR, checkout_dir, install_git_plugin
 from pydantic_ai_pax.plugins.keys import KeySlot
@@ -400,6 +403,8 @@ class SessionPlugins(Generic[DepsT]):
         self.enabled = enabled
         self._agent_includes = agent_includes
         self._agent_yields = agent_yields
+        self._shaping: dict[str, bool] = {}
+        """Each unloaded module declaration's `Plugin.shapes_context`, by factory, read once."""
         self._supplied = supplied if supplied is not None else ()
         self.kept = kept
         """Plugins still listed with `enabled=False`, and never taken from an unapproved project declaration."""
@@ -511,7 +516,7 @@ class SessionPlugins(Generic[DepsT]):
     def _loaded_includes(self) -> dict[str, frozenset[str]]:
         """Each loaded plugin's name, and the agent's own capabilities, mapped to the factories they include."""
         includes = {
-            name: _includes(entry.declaration.factory, entry.loaded)
+            name: self._includes(entry, entry.loaded)
             for name, entry in self._entries.items()
             if entry.loaded is not None
         }
@@ -1011,7 +1016,7 @@ class SessionPlugins(Generic[DepsT]):
         self._commands.register_many(command for command in displaced if command.name not in self._commands)
 
     async def _unload_included(self, entry: PluginEntry[DepsT], loaded: LoadedPlugin[DepsT]) -> None:
-        included = _includes(entry.declaration.factory, loaded)
+        included = self._includes(entry, loaded)
         # Only loaded plugins are unloaded, and `_entries` holds every one, so the declarations need no new read.
         for other in list(self._entries.values()):
             if other.loaded is not None and other.declaration.factory in included:
@@ -1020,11 +1025,11 @@ class SessionPlugins(Generic[DepsT]):
     async def attach(self, name: str, loaded: LoadedPlugin[DepsT]) -> None:
         """Join a process-scoped plugin that is already running: no `session_start`, it had its own.
 
-        Skipped where the plugin is not declared, as when plugins are off, or already joined. A command
+        Skipped where the plugin is not declared, as when plugins are off, included, or already joined. A command
         another one here already has fails it with `PluginError`, leaving it out of this session.
         """
         entry = next((entry for entry in self.entries() if entry.name == name), None)
-        if entry is None or entry.loaded is not None:
+        if entry is None or entry.loaded is not None or entry.included_in is not None:
             return
         displaced: list[Command] = []
         try:
@@ -1476,11 +1481,57 @@ class SessionPlugins(Generic[DepsT]):
         except Exception:  # noqa: BLE001 -- any import failure: the caller decides what it means.
             return None
 
+    def _includes(self, entry: PluginEntry[DepsT], loaded: LoadedPlugin[DepsT]) -> frozenset[str]:
+        """The factories a loaded plugin includes, given the capabilities it actually binds."""
+        bound: list[AbstractCapability[DepsT]] = [
+            capability for capability in loaded.capabilities if isinstance(capability, AbstractCapability)
+        ]
+        return frozenset(
+            other for other, kind in self._includable(entry).items() if any(binds(cap, kind) for cap in bound)
+        )
+
+    def _includable(self, owner: PluginEntry[DepsT]) -> Mapping[str, Binds]:
+        """`INCLUDED` for `owner`, plus every other plugin shaping the context when `SOLE_CONTEXT` names it."""
+        factory = owner.declaration.factory
+        included = INCLUDED.get(factory, {})
+        if (sole := SOLE_CONTEXT.get(factory)) is None:
+            return included
+        kept = {entry.declaration.factory for entry in self._entries.values() if entry.name in self.kept}
+        return {
+            **{
+                entry.declaration.factory: sole
+                for entry in self._entries.values()
+                if entry.declaration.factory not in kept | {factory} and self._shapes_context(entry)
+            },
+            **included,
+        }
+
+    def _shapes_context(self, entry: PluginEntry[DepsT]) -> bool:
+        """The entry's `Plugin.shapes_context`; a drop-in, a project's declaration, or one that won't import shapes it."""
+        if entry.path is not None or entry.project:
+            return True
+        if entry.loaded is not None:
+            return type(entry.loaded.plugin).shapes_context
+        factory = entry.declaration.factory
+        if (known := self._shaping.get(factory)) is None:
+            try:
+                module = self._process.import_module(entry.name, entry.declaration, fresh=False)
+                known = shapes_context(module, entry.declaration)
+            except Exception:  # noqa: BLE001 -- one that can't be read is held off, as an unknown plugin is.
+                known = True
+            self._shaping[factory] = known
+        return known
+
     async def _load_released(self, owner: PluginEntry[DepsT]) -> None:
         """Load the enabled plugins `owner` could include that it no longer keeps off."""
-        included = INCLUDED.get(owner.declaration.factory, {})
+        included = self._includable(owner)
         for entry in self.registration_order():
-            if entry.declaration.factory in included and self.wanted(entry) and entry.included_in is None:
+            # From what is loaded now: one loaded earlier in this loop may include the next.
+            if (
+                entry.declaration.factory in included
+                and self.wanted(entry)
+                and included_by(entry.declaration.factory, self._loaded_includes()) is None
+            ):
                 # Like `load_all`: one that fails is reported and keeps its error, and the rest still load.
                 try:
                     await self.load(entry.name, reason='enabled')
@@ -1875,18 +1926,6 @@ def _save(
     tags = stored_requirements(store.plugin_requirements(entry.name), stored.settings)
     update['settings'] = {**cleaned, **withheld(stored.settings, tags)}
     store.save_plugin(stored.model_copy(update=update), requires=host.requirements)
-
-
-def _includes(factory: str, loaded: LoadedPlugin[DepsT]) -> frozenset[str]:
-    """The factories a loaded plugin includes, given the capabilities it actually binds."""
-    bound: list[AbstractCapability[DepsT]] = [
-        capability for capability in loaded.capabilities if isinstance(capability, AbstractCapability)
-    ]
-    return frozenset(
-        included
-        for included, kind in INCLUDED.get(factory, {}).items()
-        if any(binds(capability, kind) for capability in bound)
-    )
 
 
 def _check_not_included(entry: PluginEntry[DepsT]) -> None:

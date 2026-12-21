@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import importlib
 import io
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -11,17 +13,20 @@ from pydantic import ValidationError
 from rich.console import Console
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace, WindowsWorkspace
+from pydantic_ai.capabilities import AgentCapability, LocalWorkspace, Toolset, WindowsWorkspace
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness.freehand import Freehand, FreehandMeterPart
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.freehand import FreehandPlugin, FreehandSettings
 from pydantic_ai_pax.commands import Commands
+from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
+from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart, load_plugin, loader as loader_module
+from pydantic_ai_pax.plugins.factories import shapes_context
 from pydantic_ai_pax.plugins.loader import PluginLoader
 
 
@@ -143,3 +148,186 @@ async def test_non_default_settings_configure_freehand(tmp_path: Path) -> None:
         for part in msg.parts
         if isinstance(part, FreehandMeterPart)
     ] == []
+
+
+class Quiet(Plugin):
+    """A third-party plugin that only shows things, so it stays on under Freehand."""
+
+    shapes_context = False
+
+
+class Loud(Plugin):
+    """A third-party plugin that declares nothing, so it counts as shaping the model's context."""
+
+
+QUIET = PluginSettings(id='quiet', factory='tests.pax.test_freehand_plugin:Quiet')
+LOUD = PluginSettings(id='loud', factory='tests.pax.test_freehand_plugin:Loud')
+HELD = ('freehand', 'compaction', 'coder', 'repo_context', 'memory', 'diffs')
+
+
+def _loader(store: SettingsStore, *, kept: frozenset[str] = frozenset()) -> PluginLoader[None]:
+    return PluginLoader(
+        store=store,
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        builtin=(*(p for p in DEFAULT_PLUGINS if p.id in HELD), QUIET, LOUD),
+        kept=kept,
+    )
+
+
+def _statuses(loader: PluginLoader[None]) -> dict[str, str]:
+    return {entry.name: entry.status for entry in loader.entries()}
+
+
+BEFORE = {
+    'freehand': 'off',
+    'compaction': 'on',
+    'coder': 'on',
+    'repo_context': 'on',
+    'memory': 'off',
+    'diffs': 'on',
+    'quiet': 'on',
+    'loud': 'on',
+}
+UNDER_FREEHAND = {
+    'freehand': 'on',
+    'compaction': 'included',
+    'coder': 'included',
+    'repo_context': 'included',
+    'memory': 'included',
+    'diffs': 'on',
+    'quiet': 'on',
+    'loud': 'included',
+}
+
+
+async def test_freehand_holds_off_every_plugin_that_shapes_context_and_restores_them(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'settings.db')
+    loader = _loader(store)
+    await loader.load_all()
+    assert _statuses(loader) == BEFORE
+
+    await loader.enable('freehand')
+    assert _statuses(loader) == UNDER_FREEHAND
+
+    restarted = _loader(store)
+    await restarted.load_all()
+    assert _statuses(restarted) == UNDER_FREEHAND
+
+    await restarted.disable('freehand')
+    assert _statuses(restarted) == BEFORE
+
+
+async def test_changes_under_freehand_are_kept_or_refused(tmp_path: Path) -> None:
+    loader = _loader(SettingsStore(tmp_path / 'settings.db'))
+    await loader.load_all()
+    await loader.enable('freehand')
+
+    await loader.disable('repo_context')
+    with pytest.raises(ValueError, match='memory is included in freehand; disable freehand to use it'):
+        await loader.enable('memory')
+
+    await loader.disable('freehand')
+    assert _statuses(loader) == {**BEFORE, 'repo_context': 'off'}
+
+
+async def test_a_kept_plugin_stays_on_under_freehand(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'settings.db')
+    store.save_plugin(LOUD.model_copy(update={'id': 'loud_alias', 'enabled': False}))
+    loader = _loader(store, kept=frozenset({'loud'}))
+    await loader.load_all()
+    await loader.enable('freehand')
+    assert _statuses(loader)['loud'] == 'on'
+
+
+def test_builtins_left_on_under_freehand() -> None:
+    left_on = {
+        plugin.id
+        for plugin in DEFAULT_PLUGINS
+        if not shapes_context(importlib.import_module(plugin.factory.partition(':')[0]), plugin)
+    }
+    assert left_on == {
+        'persistence',
+        'diffs',
+        'observability',
+        'notifications',
+        'terminal_status',
+        'herdr',
+        'aoe',
+        'worktrees',
+        'workspace',
+        'spend_limits',
+    }
+
+
+class Other(Plugin):
+    """Another third-party plugin that shapes the context."""
+
+
+class Includer(Plugin):
+    """Binds a capability that, per the patched `INCLUDED`, already provides `Loud`."""
+
+    def get_capabilities(self) -> Sequence[AgentCapability[None]]:
+        return [Toolset(FunctionToolset([]))]
+
+
+async def test_turning_freehand_off_restores_past_a_plugin_that_includes_the_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    includer = PluginSettings(id='includer', factory='tests.pax.test_freehand_plugin:Includer')
+    other = PluginSettings(id='other', factory='tests.pax.test_freehand_plugin:Other')
+    monkeypatch.setattr(loader_module, 'INCLUDED', {includer.factory: {LOUD.factory: Toolset}})
+    freehand = next(p for p in DEFAULT_PLUGINS if p.id == 'freehand')
+    loader: PluginLoader[None] = PluginLoader(
+        store=SettingsStore(tmp_path / 'settings.db'),
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        builtin=(freehand, includer, LOUD, other),
+    )
+    await loader.load_all()
+    await loader.enable('freehand')
+    assert _statuses(loader) == {'freehand': 'on', 'includer': 'included', 'loud': 'included', 'other': 'included'}
+
+    await loader.disable('freehand')
+    assert _statuses(loader) == {'freehand': 'off', 'includer': 'on', 'loud': 'included', 'other': 'on'}
+
+
+async def test_a_declaration_that_cannot_be_read_is_held_off(tmp_path: Path) -> None:
+    ambiguous = PluginSettings(id='ambiguous', factory='tests.pax.test_freehand_plugin', enabled=False)
+    freehand = next(p for p in DEFAULT_PLUGINS if p.id == 'freehand')
+    loader: PluginLoader[None] = PluginLoader(
+        store=SettingsStore(tmp_path / 'settings.db'),
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        builtin=(freehand, ambiguous, QUIET),
+    )
+    await loader.load_all()
+    await loader.enable('freehand')
+    assert _statuses(loader) == {'freehand': 'on', 'ambiguous': 'included', 'quiet': 'on'}
+    await loader.disable('freehand')
+    assert _statuses(loader) == {'freehand': 'off', 'ambiguous': 'off', 'quiet': 'on'}
+
+
+async def test_a_drop_in_is_held_off_whatever_it_declares(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'settings.db')
+    store.plugins_dir.mkdir()
+    (store.plugins_dir / 'dropped.py').write_text(
+        'from pydantic_ai_pax.plugins import Plugin\n\n\nclass Dropped(Plugin):\n    shapes_context = False\n'
+    )
+    freehand = next(p for p in DEFAULT_PLUGINS if p.id == 'freehand')
+    loader: PluginLoader[None] = PluginLoader(
+        store=store,
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        builtin=(freehand,),
+    )
+    await loader.load_all()
+    assert _statuses(loader) == {'freehand': 'off', 'dropped': 'on'}
+    await loader.enable('freehand')
+    assert _statuses(loader) == {'freehand': 'on', 'dropped': 'included'}
+    await loader.disable('freehand')
+    assert _statuses(loader) == {'freehand': 'off', 'dropped': 'on'}
