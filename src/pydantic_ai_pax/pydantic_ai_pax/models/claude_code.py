@@ -299,9 +299,9 @@ def _read(running: RunningLogin) -> None:
     running.done.set()
 
 
-def authorization_url(running: RunningLogin, *, timeout: float = URL_TIMEOUT) -> str | None:
+def authorization_url(running: RunningLogin, *, timeout: float | None = None) -> str | None:
     """The link `claude auth login` prints to sign in, or `None` when it exits or shows none in `timeout`."""
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + (URL_TIMEOUT if timeout is None else timeout)
     while time.monotonic() < deadline:
         try:
             line = running.output.get(timeout=0.05)
@@ -350,16 +350,16 @@ async def _login_in_terminal(running: RunningLogin, *, console: Console, who: st
 
 
 async def _login_with_dialogs(running: RunningLogin, *, dialogs: Dialogs, who: str, profile: str | None) -> str:
-    result: list[str] = []
+    result: list[str] = [CANCELLED]
 
     async def authorize(show: Callable[[str], None]) -> None:
         url = await to_thread.run_sync(partial(authorization_url, running))
         if url is None:
-            result.append(_failure(running.seen) if running.process.poll() is not None else _no_link())
+            result[0] = _failure(running.seen) if running.process.poll() is not None else _no_link()
             return
         show(f'Open this link to sign in:\n\n{url}')
         waited = await _wait(running, timeout=LOGIN_TIMEOUT)
-        result.append(CANCELLED if waited is None else await _finished(running, profile))
+        result[0] = CANCELLED if waited is None else await _finished(running, profile)
 
     description = (
         f'Sign in to {who} in your browser. This closes by itself once Claude Code has the sign-in; '
@@ -367,7 +367,7 @@ async def _login_with_dialogs(running: RunningLogin, *, dialogs: Dialogs, who: s
     )
     if not await dialogs.wait(title=f'Signing in to {who}', description=description, task=authorize):
         return CANCELLED
-    return result[0] if result else CANCELLED
+    return result[0]
 
 
 async def _wait(running: RunningLogin, *, timeout: float, console: Console | None = None) -> str | None:
@@ -379,7 +379,7 @@ async def _wait(running: RunningLogin, *, timeout: float, console: Console | Non
     prompt: asyncio.Task[str | None] | None = None
     try:
         async with asyncio.timeout(timeout):
-            while not exited.done():
+            while True:
                 if console is None:
                     await asyncio.wait({exited})
                     break
