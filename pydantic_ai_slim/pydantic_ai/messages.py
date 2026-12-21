@@ -1415,7 +1415,7 @@ def _forward_set_selection(selection: set[int | str]) -> pydantic.main.IncEx:
     ints = {item for item in selection if isinstance(item, int) and not isinstance(item, bool)}
     if strs and ints:
         # `IncEx` can't spell a mixed int/str selection; a level is a model or a list in practice.
-        return {item: True for item in selection}  # pyright: ignore[reportReturnType]
+        return cast(pydantic.main.IncEx, {item: True for item in selection})
     return strs or ints
 
 
@@ -1426,24 +1426,21 @@ def _forward_dict_selection(selection: dict[int | str, pydantic_core.core_schema
             for key, spec in selection.items()
             if isinstance(key, str) and (forwarded := _forward_spec(spec)) is not False
         }
-    if _all_int_keys(selection):
+    if all(_is_int_key(key) for key in selection):
         return {
             key: forwarded
             for key, spec in selection.items()
             if _is_int_key(key) and (forwarded := _forward_spec(spec)) is not False
         }
     # Mixed int/str keys, as above.
-    return {  # pyright: ignore[reportReturnType]
-        key: forwarded for key, spec in selection.items() if (forwarded := _forward_spec(spec)) is not False
-    }
+    return cast(
+        pydantic.main.IncEx,
+        {key: forwarded for key, spec in selection.items() if (forwarded := _forward_spec(spec)) is not False},
+    )
 
 
 def _is_int_key(key: int | str) -> TypeGuard[int]:
     return isinstance(key, int) and not isinstance(key, bool)
-
-
-def _all_int_keys(selection: dict[int | str, pydantic_core.core_schema.IncExCall]) -> bool:
-    return all(_is_int_key(key) for key in selection)
 
 
 def _contains_bytes(value: Any) -> bool:
@@ -1456,23 +1453,27 @@ def _contains_bytes(value: Any) -> bool:
     stack: list[Any] = [value]
     while stack:
         item = stack.pop()
-        if isinstance(item, bytes | bytearray):
+        if isinstance(item, (bytes, bytearray)):
             return True
         item_id = id(item)
         if item_id in seen:
             continue
-        if type(item) is dict:
-            seen.add(item_id)
+        seen.add(item_id)
+        if isinstance(item, dict):
             mapping = cast(Mapping[Any, Any], item)
             stack.extend(mapping.keys())
             stack.extend(mapping.values())
-        elif type(item) in (list, tuple, set, frozenset):
-            seen.add(item_id)
+        elif isinstance(item, list | tuple | set | frozenset):
             stack.extend(cast(Iterable[Any], item))
         elif hasattr(item, '__dict__'):
-            seen.add(item_id)
             stack.extend(item.__dict__.values())
+        elif hasattr(item, '__slots__'):
+            stack.extend(_slot_children(item))
     return False
+
+
+def _slot_children(item: Any) -> list[Any]:
+    return [getattr(item, slot) for slot in cast(Iterable[Any], item.__slots__) if hasattr(item, slot)]
 
 
 class _RecordsContentFiles:
@@ -2460,7 +2461,9 @@ class ToolKind(Generic[ArgsT_co, ContentT_co, MetadataT_co]):
     def _validate_content(self, content: Any) -> ContentT_co | None:
         """`content` validated against the declared shape (as is without one), or `None` if it doesn't fit.
 
-        Content that doesn't validate as it is but is a JSON string is parsed and validated again.
+        Content that doesn't validate as it is gets a retry validating by serialization alias,
+        and content that doesn't validate as it is but is a JSON string is parsed and validated
+        again, also by alias.
         """
         adapter = self._content_adapter
         if adapter is None:

@@ -5122,13 +5122,18 @@ def test_tool_return_json_dump_forwards_false_and_empty_leaves():
     assert content_of(exclude=pet_spec({'name': True}))['pet'] == {'lives': 9}
     assert content_of(include=pet_spec(...))['pet'] == {'name': 'Tom', 'lives': 9}
     assert 'pet' not in content_of(exclude=pet_spec(...))
+    assert content_of(include={'content': ...}) == {'customerName': 'Ann', 'pet': {'name': 'Tom', 'lives': 9}}
+    assert content_of(include=pet_spec({'name': None}))['pet'] == {'name': 'Tom'}
+
+    list_part = ToolReturnPart(tool_name='get_pets', content=[Pet(name='Tom'), Pet(name='Bob')], tool_call_id='c2')
+    list_dumped = TypeAdapter(ToolReturnPart).dump_python(list_part, mode='json', include={'content': {0: {'name'}}})
+    assert list_dumped['content'] == [{'name': 'Tom'}]
 
     # A callable selection nested under the content can't be forwarded to the JSON dump, so the
     # dump keeps the handler's form rather than failing.
     callable_part = ToolReturnPart(tool_name='get_note', content={'a': 1, 'b': 2}, tool_call_id='c1')
 
-    def select_a(name: str) -> bool:
-        return name == 'a'
+    select_a: Callable[[str], bool] = {'a'}.__contains__
 
     callable_include: Any = {'content': select_a}
     dumped_callable = TypeAdapter(ToolReturnPart).dump_python(callable_part, mode='json', include=callable_include)
@@ -5137,8 +5142,10 @@ def test_tool_return_json_dump_forwards_false_and_empty_leaves():
 
 def test_tool_return_bytes_content_keeps_handler_bytes_form():
     """Bytes content keeps the handler's form through a JSON history dump: the adapter's base64
-    spelling, reloading as that string, as on main.
+    spelling, reloading as that string.
     """
+    from pydantic import BaseModel, ConfigDict
+
     from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, ToolReturnPart
 
     messages: list[ModelMessage] = [
@@ -5146,6 +5153,21 @@ def test_tool_return_bytes_content_keeps_handler_bytes_form():
     ]
     dumped = ModelMessagesTypeAdapter.dump_python(messages, mode='json')
     assert dumped[0]['parts'][0]['content'] == {'data': '_w=='}
+
+    from pydantic.alias_generators import to_camel
+
+    class Blob(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
+        byte_data: bytes
+        display_name: str
+
+    blob_messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[ToolReturnPart(tool_name='t', content=Blob(byte_data=b'hello', display_name='x'), tool_call_id='c1')]
+        )
+    ]
+    blob_dumped = ModelMessagesTypeAdapter.dump_python(blob_messages, mode='json')
+    assert blob_dumped[0]['parts'][0]['content'] == {'byte_data': 'hello', 'display_name': 'x'}
     reloaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
     part = reloaded[0].parts[0]
     assert isinstance(part, ToolReturnPart)
@@ -5153,8 +5175,10 @@ def test_tool_return_bytes_content_keeps_handler_bytes_form():
 
 
 def test_forward_selection_converter_leaves():
-    """Unit test: the selection converter keeps `False` and empty leaves, and mixed int/str
-    keys survive a level.
+    """Unit test of the private selection converter: mixed int/str selections at one level are
+    not reachable through the typed public `dump_python` include signatures, so the converter's
+    handling of them is pinned directly. It keeps `False` and empty leaves, and mixed keys
+    survive a level.
     """
     from pydantic_core.core_schema import IncExCall
 
