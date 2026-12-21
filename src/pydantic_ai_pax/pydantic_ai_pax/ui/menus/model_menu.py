@@ -33,6 +33,7 @@ from pydantic_ai_pax.models.model_settings import (
 )
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, base_model, parse_model, provider_of
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.ui.menus.accounts_menu import account_options, choose_account
 from pydantic_ai_pax.ui.menus.custom_model_menu import create_custom_model
 from pydantic_ai_pax.ui.menus.custom_params import edit_custom_params
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, run_settings_menu
@@ -159,7 +160,15 @@ class ModelSettingsSource:
     def apply(self, row: FieldRow, raw: str) -> str:
         """Validate the whole form with this change, then save it."""
         if row.key == DISPLAY_NAME:
-            return self._apply_identity(row, raw)
+            if problem := self.problem(row, raw):
+                return problem
+            saved = self._store.model_settings(self.model)
+            if raw.strip():
+                saved[DISPLAY_NAME] = raw.strip()
+            else:
+                saved.pop(DISPLAY_NAME, None)
+            self._store.save_model_settings(self.model, saved)
+            return f'Saved display label for {self.model}.'
         try:
             form = self._validated(row, raw)
         except (ValidationError, ValueError) as exc:
@@ -176,18 +185,6 @@ class ModelSettingsSource:
             values.pop('codex_speed', None)
         self._store.save_model_settings(self.model, values)
         return f'Saved {row.key} for {self.model}. Applies when this model is selected.'
-
-    def _apply_identity(self, row: FieldRow, raw: str) -> str:
-        """Save the cosmetic label."""
-        if problem := self.problem(row, raw):
-            return problem
-        saved = self._store.model_settings(self.model)
-        if raw.strip():
-            saved[DISPLAY_NAME] = raw.strip()
-        else:
-            saved.pop(DISPLAY_NAME, None)
-        self._store.save_model_settings(self.model, saved)
-        return f'Saved display label for {self.model}.'
 
     def reset(self, row: FieldRow) -> str:
         """Drop one override."""
@@ -426,8 +423,6 @@ def _run_provider(menu: ModelMenu, runners: Runners, messages: list[str], *, foc
         if isinstance(value, _EditSettings):
             raise _OpenSettings(menu=menu, model=value.model)
         if isinstance(value, str):
-            from pydantic_ai_pax.ui.menus.accounts_menu import choose_account
-
             name = choose_account(menu.store, value, runners, menu.settings.accounts)
             if name is None:
                 continue
@@ -605,8 +600,6 @@ async def _pick_catalog_model(menu: ModelMenu, dialogs: Dialogs, provider: str) 
     )
     if name is None:
         return None
-    from pydantic_ai_pax.ui.menus.accounts_menu import account_options
-
     accounts = await to_thread.run_sync(account_options, context.store, name, context.settings.accounts)
     if accounts:
         name = await dialogs.choose(title=f'Which {provider} account?', options=accounts)

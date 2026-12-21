@@ -3045,6 +3045,7 @@ def test_legacy_model_label_edits_preserve_saved_overrides(tmp_path: Path) -> No
     assert source.current(rows['display_name']) == ''
     source.apply(rows['display_name'], 'Work')
     source.apply(rows['max_tokens'], '128')
+    assert store.model_settings('openai:deployment')['display_name'] == 'Work'
     source.reset(rows['display_name'])
     reopened = SettingsStore(path)
     assert 'openai:deployment' in reopened.models()
