@@ -10,7 +10,7 @@ Use the prefix and interface for your task:
 | --- | --- | --- | --- |
 | `Agent` | `cloudflare:` | Chat, including supported vision inputs | [`CloudflareChatModel`][pydantic_ai.models.cloudflare.CloudflareChatModel] |
 | `Agent` | `cloudflare-decisions:` | Clef decisions | [`CloudflareDecisionsModel`][pydantic_ai.models.cloudflare_decisions.CloudflareDecisionsModel] |
-| `Agent` | `cloudflare-clairic:` | Clairic typed extraction, computation, estimates and forecasts | [`CloudflareClairicModel`][pydantic_ai.models.cloudflare_clairic.CloudflareClairicModel] |
+| `Agent` | `cloudflare-clairic:` | Clairic typed extraction, estimates and forecasts | [`CloudflareClairicModel`][pydantic_ai.models.cloudflare_clairic.CloudflareClairicModel] |
 | `Embedder` | `cloudflare:` | Text embeddings | [`CloudflareEmbeddingModel`][pydantic_ai.embeddings.cloudflare.CloudflareEmbeddingModel] |
 | `ImageGenerator` | `cloudflare:` | Image generation and editing | [`CloudflareImageGenerationModel`][pydantic_ai.images.cloudflare.CloudflareImageGenerationModel] |
 
@@ -49,7 +49,7 @@ depend on the selected model. Profiles are conservative for unlisted models; pas
 `profile` when enabling additional capabilities you have verified.
 
 With `Agent`, `cloudflare:` always selects the chat adapter, `cloudflare-decisions:` the
-[decision adapter](#decisions), and `cloudflare-clairic:` the [Clairic adapter](#clairic-extraction-and-computation). `Agent` does not validate catalog tasks; embedding and image IDs
+[decision adapter](#decisions), and `cloudflare-clairic:` the [Clairic adapter](#clairic-extraction-estimates-and-forecasts). `Agent` does not validate catalog tasks; embedding and image IDs
 require `Embedder` and `ImageGenerator` respectively.
 
 ## Embeddings
@@ -200,11 +200,11 @@ at most 64 questions and four images per request. Requests over those transport 
 [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] before being sent, so a
 [`FallbackModel`](overview.md#fallback-model) can take over.
 
-## Clairic extraction, computation, estimates and forecasts {#clairic-extraction-and-computation}
+## Clairic extraction, estimates and forecasts {#clairic-extraction-estimates-and-forecasts}
 
 [`CloudflareClairicModel`][pydantic_ai.models.cloudflare_clairic.CloudflareClairicModel] runs
 [Clairic](https://developers.cloudflare.com/workers-ai/models/clairic/), Cloudflare's preview model
-for typed extraction, computation, estimation and forecasting, and
+for typed extraction, estimation and forecasting, and
 [Clairic Flash](https://developers.cloudflare.com/workers-ai/models/clairic-flash/), its faster variant.
 Cloudflare describes Clairic as in preview and Clairic Flash as in early research preview, so expect their
 behavior and limits to change. Select either with the `cloudflare-clairic:` prefix. The adapter uses the same

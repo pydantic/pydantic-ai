@@ -230,7 +230,7 @@ CloudflareClairicModelName = Literal['@cf/cloudflare/clairic', '@cf/cloudflare/c
 
 @dataclass(init=False)
 class CloudflareClairicModel(Model[httpx2.AsyncClient]):
-    """Extract, compute, estimate and forecast typed values with Cloudflare Clairic.
+    """Extract, estimate and forecast typed values with Cloudflare Clairic.
 
     Use one structured output object. Python scalar and list types infer native field
     types; `ClairicField` adds native controls, and `ClairicNumberEstimate`,

@@ -39,7 +39,7 @@ Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to 
 | [Claude Agent](claude-agent.md) | Subscription access | `claude-agent:` |
 | [Cloudflare Workers AI](cloudflare.md) | Inference platform, with separate embedding and image interfaces | `cloudflare:` |
 | [Cloudflare Workers AI decisions](cloudflare.md#decisions) | [Decision model](decision.md) | `cloudflare-decisions:` |
-| [Cloudflare Workers AI Clairic](cloudflare.md#clairic-extraction-and-computation) | Typed extraction and prediction | `cloudflare-clairic:` |
+| [Cloudflare Workers AI Clairic](cloudflare.md#clairic-extraction-estimates-and-forecasts) | Typed extraction and prediction | `cloudflare-clairic:` |
 | [Cohere](cohere.md) | Model developer | `cohere:` |
 | [Crusoe](crusoe.md) | Inference platform | `crusoe:` |
 | [DeepSeek](deepseek.md) | Model developer | `deepseek:`; explicit Responses model |
