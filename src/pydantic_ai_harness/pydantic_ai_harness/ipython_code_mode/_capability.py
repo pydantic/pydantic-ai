@@ -47,8 +47,9 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
     (another provider's, bubblewrap-wrapped, or attached with no ref), or that is read-only, is
     refused with `UserError` before any code runs: the code would run on the host, outside that
     workspace, or could write here despite the read-only workspace. A local, writable workspace and
-    a run with no workspace are unaffected; a realtime session is checked against the workspace its
-    capabilities supply.
+    a run with no workspace at all are unaffected, but an explicit `UnavailableWorkspace` is refused
+    with its reason; a realtime session whose agent has a workspace capability is refused, since
+    realtime sessions do not support workspaces yet.
     """
 
     tools: ToolSelector[AgentDepsT] = field(default='all')

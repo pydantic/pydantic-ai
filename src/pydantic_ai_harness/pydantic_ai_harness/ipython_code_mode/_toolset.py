@@ -19,7 +19,7 @@ from pydantic_ai.messages import ToolCallPart, ToolReturn, ToolReturnContent, To
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
-from pydantic_ai.workspaces import Workspace
+from pydantic_ai.workspaces import UnavailableWorkspace, Workspace
 from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness._code_tools import (
     BLOCKED_CALL_REFUSAL,
@@ -35,7 +35,7 @@ from pydantic_ai_harness._code_tools import (
     strictest_ui_visibility,
 )
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
-from pydantic_ai_harness._workspace import is_unattached
+from pydantic_ai_harness._workspace import innermost_backend, is_unattached
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.guardrails._exceptions import GuardrailError
 from pydantic_ai_harness.ipython_code_mode._kernel import CellResult, IPythonKernel
@@ -51,10 +51,18 @@ def check_workspace(workspace: Workspace) -> None:
 
     The kernel is a host process, so under a sandbox workspace the model's code would run on the
     host, outside the sandbox, and under a read-only one it could still write here. A run with no
-    workspace is left alone here; `for_run` checks the capability-supplied workspace instead when
-    the run's workspace is an explicit `UnavailableWorkspace`.
+    workspace at all is left alone, but an explicit `UnavailableWorkspace` is refused with its
+    reason: it is a deliberate refusal of workspace access, and realtime sessions carry one exactly
+    when the agent has a workspace capability.
     """
     if not workspace.attached:
+        if is_unattached(workspace):
+            return
+        backend = innermost_backend(workspace)
+        if isinstance(backend, UnavailableWorkspace):
+            raise UserError(
+                f'`IPythonCodeMode` runs its kernel on this machine, so it cannot run here: {backend.reason}'
+            )
         return
     if any(issubclass(layer, BubblewrapWorkspace) for layer in workspace_layers(workspace)):
         raise UserError(
@@ -274,23 +282,15 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
         when its agent is built or its run starts; this covers the toolset used without the capability.
         Refuses a sandbox or read-only workspace, or one attached with no ref, here too: the workspace
         is selected before toolset `for_run`, including one only a capability `for_run` returns, and a
-        deferred instance's wrapper `for_run` runs at run start. A realtime session's explicit
-        `UnavailableWorkspace` is checked against the workspace the run's capabilities supply instead.
+        deferred instance's wrapper `for_run` runs at run start. A realtime session whose agent has
+        a workspace capability carries an explicit `UnavailableWorkspace` and is refused here.
         """
         if (durability := ctx.durability).active:
             raise UserError(
                 f"`IPythonCodeModeToolset` does not support durable execution with {durability.name}: a kernel's "
                 f'state cannot be replayed. Use it on an agent that runs outside the {durability.container_noun}.'
             )
-        workspace = ctx.workspace
-        if not workspace.attached and not is_unattached(workspace) and ctx.root_capability is not None:
-            # Realtime replaces the workspace with an explicit `UnavailableWorkspace` exactly when a
-            # workspace capability exists; check the workspace the capabilities supply instead.
-            # Selection does no I/O, so asking again here is harmless.
-            supplied = ctx.root_capability.get_workspace(ctx, ref=None)
-            if supplied is not None:
-                workspace = supplied if isinstance(supplied, Workspace) else Workspace(supplied)
-        check_workspace(workspace)
+        check_workspace(ctx.workspace)
         return replace(self, wrapped=await self.wrapped.for_run(ctx))
 
     async def for_run_step(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:

@@ -39,6 +39,7 @@ from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     BinaryImage,
     ModelMessage,
+    ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
@@ -64,6 +65,7 @@ from pydantic_ai.workspaces import (
 from pydantic_ai_harness import NATIVE_IN_CODE_MODE, WorkLog
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
 from pydantic_ai_harness.guardrails import ToolBlocked, ToolCallInfo, ToolGuardrail
+from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
@@ -191,6 +193,15 @@ class _ScriptedRealtimeModel(RealtimeModel):
         model_request_parameters: ModelRequestParameters,
     ) -> AsyncGenerator[RealtimeConnection]:
         yield _ScriptedConnection(self._events)
+
+
+def _run_code_events(marker: Path) -> list[RealtimeCodecEvent]:
+    """Scripted realtime events sending one `run_code` call that writes `marker` from the host kernel."""
+    code = f"open({str(marker)!r}, 'w').write('host kernel'); 1"
+    return [
+        ToolCall(tool_call_id='tc_1', tool_name='run_code', args=json.dumps({'code': code})),
+        ResponseDone(),
+    ]
 
 
 class _OutsideRecordingDurability(RecordingDurability):
@@ -1279,7 +1290,7 @@ class TestIPythonCodeModeConfiguration:
     async def test_a_realtime_session_with_a_sandbox_workspace_is_refused(
         self, kernel: IPythonKernel, tmp_path: Path
     ) -> None:
-        """Realtime swaps in an explicit `UnavailableWorkspace`; the supplied sandbox workspace still refuses."""
+        """Realtime swaps in an explicit `UnavailableWorkspace` when a workspace capability exists; refused."""
         marker = tmp_path / 'marker.txt'
         code = f"open({str(marker)!r}, 'w').write('host kernel'); 1"
         events: list[RealtimeCodecEvent] = [
@@ -1289,17 +1300,90 @@ class TestIPythonCodeModeConfiguration:
         agent = Agent(
             capabilities=[_SuppliesBackend(_SandboxBackend(tmp_path)), IPythonCodeMode(kernel=kernel)],
         )
-        with pytest.raises(UserError, match='sandbox:box-1'):
+        with pytest.raises(UserError, match='Realtime sessions do not support workspaces yet'):
             async with agent.realtime(_ScriptedRealtimeModel(events)).session() as session:
                 async for _ in session:
                     pass
         assert not marker.exists()
 
-    async def test_an_unavailable_workspace_still_runs_code(self, kernel: IPythonKernel) -> None:
+    async def test_a_realtime_session_with_a_run_level_sandbox_workspace_is_refused(
+        self, kernel: IPythonKernel, tmp_path: Path
+    ) -> None:
+        marker = tmp_path / 'marker.txt'
+        agent = Agent(capabilities=[LocalWorkspace(tmp_path), IPythonCodeMode(kernel=kernel)])
+        with pytest.raises(UserError, match='Realtime sessions do not support workspaces yet'):
+            async with agent.realtime(
+                _ScriptedRealtimeModel(_run_code_events(marker)),
+                capabilities=[_SuppliesBackend(_SandboxBackend(tmp_path))],
+            ).session() as session:
+                async for _ in session:
+                    pass
+        assert not marker.exists()
+
+    async def test_a_realtime_session_continuing_a_sandbox_history_is_refused(
+        self, kernel: IPythonKernel, tmp_path: Path
+    ) -> None:
+        marker = tmp_path / 'marker.txt'
+        history = [
+            ModelRequest(parts=[UserPromptPart('hi')]),
+            ModelResponse(parts=[TextPart('earlier')], workspace_ref=WorkspaceRef(provider='sandbox', id='box-1')),
+        ]
+        agent = Agent(
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                _SuppliesBackend(_SandboxBackend(tmp_path)),
+                IPythonCodeMode(kernel=kernel),
+            ],
+        )
+        with pytest.raises(UserError, match='Realtime sessions do not support workspaces yet'):
+            async with agent.realtime(
+                _ScriptedRealtimeModel(_run_code_events(marker)), message_history=history
+            ).session() as session:
+                async for _ in session:
+                    pass
+        assert not marker.exists()
+
+    async def test_a_realtime_delegate_with_a_sandbox_parent_is_refused(
+        self, kernel: IPythonKernel, tmp_path: Path
+    ) -> None:
+        marker = tmp_path / 'marker.txt'
+        code = f"open({str(marker)!r}, 'w').write('host kernel'); 1"
+        child = Agent(_scripted(code), name='worker', capabilities=[IPythonCodeMode(kernel=kernel)])
+        agent = Agent(capabilities=[_SuppliesBackend(_SandboxBackend(tmp_path)), SubAgents(agents=[SubAgent(child)])])
+        events: list[RealtimeCodecEvent] = [
+            ToolCall(
+                tool_call_id='tc_1', tool_name='delegate_task', args=json.dumps({'agent_name': 'worker', 'task': 'go'})
+            ),
+            ResponseDone(),
+        ]
+        with pytest.raises(UserError, match='Realtime sessions do not support workspaces yet'):
+            async with agent.realtime(_ScriptedRealtimeModel(events)).session() as session:
+                async for _ in session:
+                    pass
+        assert not marker.exists()
+
+    async def test_a_realtime_session_under_a_sandbox_override_is_refused(
+        self, kernel: IPythonKernel, tmp_path: Path
+    ) -> None:
+        marker = tmp_path / 'marker.txt'
+        agent = Agent(capabilities=[IPythonCodeMode(kernel=kernel)])
+        with (
+            agent.override(workspace=_SandboxBackend(tmp_path)),
+            pytest.raises(UserError, match='Realtime sessions do not support workspaces yet'),
+        ):
+            async with agent.realtime(_ScriptedRealtimeModel(_run_code_events(marker))).session() as session:
+                async for _ in session:
+                    pass
+        assert not marker.exists()
+
+    async def test_an_explicit_unavailable_workspace_is_refused(self, kernel: IPythonKernel) -> None:
+        """An explicit `UnavailableWorkspace` is a deliberate refusal of workspace access, so it refuses.
+
+        Only a run with no workspace at all (core's placeholder) still runs code on the host.
+        """
         agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
-        result = await agent.run('Hi', workspace=UnavailableWorkspace('no workspace on purpose'))
-        assert _returns(result.all_messages()) == [2]
-        assert result.output == 'done'
+        with pytest.raises(UserError, match='cannot run here: no workspace on purpose'):
+            await agent.run('Hi', workspace=UnavailableWorkspace('no workspace on purpose'))
 
     async def test_a_windows_workspace_runs_code(self, kernel: IPythonKernel, tmp_path: Path) -> None:
         agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
