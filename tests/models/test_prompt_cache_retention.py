@@ -239,6 +239,8 @@ def test_bedrock_ergo_resolve_cache_retention_uses_30_minute_default(
     assert model.resolve_cache_retention({'cache': True}) == timedelta(minutes=30)
     assert model.resolve_cache_retention({'cache': '1h'}) == timedelta(minutes=30)
     assert model.resolve_cache_retention(BedrockModelSettings(bedrock_cache_instructions=True)) == timedelta(minutes=30)
+    assert model.resolve_cache_retention(BedrockModelSettings(bedrock_cache_instructions='1h')) == timedelta(hours=1)
+    assert model.resolve_cache_retention(BedrockModelSettings(bedrock_cache_instructions='5m')) == timedelta(minutes=5)
 
 
 def test_openrouter_resolve_cache_retention() -> None:
