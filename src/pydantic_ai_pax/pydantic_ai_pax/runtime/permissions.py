@@ -235,9 +235,9 @@ def protected_paths(store: SettingsStore | None = None, managed: LoadedManaged |
     `pax sessions` finds live processes through, each as written and resolved. So is the managed settings file,
     whether or not one exists: where a standard user can create it, as under `%ProgramData%` on Windows, writing it
     would apply its settings to everyone; elsewhere it is root-owned, so asking beats failing on `sudo`. In Pax's state
-    folder, the orchestrator's chat file, which `workspace_destroy` reads the user's consent from, and the workspace
-    registry, which it acts on. Apart from `live/`, which the discovery folders above cover, the rest of that folder
-    stays open, as the checkouts of a cloned workspace are under it.
+    folder, the orchestrator's chat file, which `workspace_destroy` reads the user's consent from, the workspace
+    registry, which it acts on, and `hooks/`, whose copies pinned hooks run. Apart from `live/`, which the discovery
+    folders above cover, the rest of that folder stays open, as the checkouts of a cloned workspace are under it.
     """
     return tuple(_reasons_by_glob(store, managed))
 
@@ -256,8 +256,11 @@ def _reasons_by_glob(store: SettingsStore | None = None, managed: LoadedManaged 
     # Under both names, as for the config folder: the old name is a link to the new folder, or the user's own link.
     state = state_dir()
     for name in (DIRECTORY_NAME, LEGACY_DIRECTORY_NAME):
-        for file in (state.with_name(name) / 'orchestrator.json', state.with_name(name) / 'workspaces' / 'registry'):
+        named = state.with_name(name)
+        for file in (named / 'orchestrator.json', named / 'workspaces' / 'registry'):
             reasons.update(dict.fromkeys(_spellings(file), ORCHESTRATOR_PROTECTED))
+        # The copies pinned hooks run are Pax's own settings, like the config folder.
+        reasons.update(dict.fromkeys(_spellings(named / 'hooks'), PROTECTED))
     # So an agent can't hide its own process from `pax sessions` with a plain `rm`.
     for directory in discovery_directories() or ():
         reasons.update(dict.fromkeys(_spellings(directory), LIVE_PROTECTED))
