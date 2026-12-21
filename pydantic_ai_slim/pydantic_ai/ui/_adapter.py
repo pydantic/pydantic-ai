@@ -35,7 +35,6 @@ from pydantic_ai._conversation_marks import mark_stored
 from pydantic_ai._deferred_capabilities import (
     code_unloaded_capability_ids,
     filter_revoked_loads,
-    registered_loaded_capability_ids,
     requires_load_approval,
     without_tool_removals,
 )
@@ -984,9 +983,13 @@ class _RejectLoadApprovalsOnClientHeldHistory(AbstractCapability[AgentDepsT]):
     # It adds no toolsets or durable operations, so a durable workflow has nothing to register for it.
     _safe_at_runtime: ClassVar[bool] = True
 
-    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+    def _after_capabilities_resolved(
+        self,
+        capabilities: Mapping[str, AbstractCapability[AgentDepsT]],
+        messages: list[ModelMessage],
+    ) -> None:
         # Adapters stream the error's text to the client, so it names no capability: their IDs are server config.
-        if any(requires_load_approval(capability) for capability in ctx.capabilities.values()):
+        if any(requires_load_approval(capability) for capability in capabilities.values()):
             raise UserError(
                 "A capability with `defer_loading='require_approval'` needs the conversation history held on the "
                 'server, but the client holds it here, so it could send a `load_capability` result that loads the '
@@ -1047,10 +1050,10 @@ def _strip_blocked_tool_results(messages: list[ModelMessage], *, start: int, blo
 class _GuardServerHeldLoadApprovals(AbstractCapability[AgentDepsT]):
     """Enforces `'require_approval'` on client-submitted `load_capability` results once capabilities resolve.
 
-    Checked in `before_run` against `ctx.capabilities`, so dynamic per-run factories have already resolved:
-    runs with no `'require_approval'` capability keep main's behavior, while any run that has one drops
-    client-submitted results and rejects `DeferredToolResults.calls` entries for loads other than plainly
-    deferred (`defer_loading=True`) capabilities.
+    Checked right after `for_run` resolves all capabilities, before `loaded_capability_ids` is seeded or any
+    lifecycle hook (`wrap_run`, `before_run`) runs: runs with no `'require_approval'` capability keep main's
+    behavior, while any run that has one drops client-submitted results and rejects `DeferredToolResults.calls`
+    entries for loads other than plainly deferred (`defer_loading=True`) capabilities.
     """
 
     # It adds no toolsets or durable operations, so a durable workflow has nothing to register for it.
@@ -1058,19 +1061,21 @@ class _GuardServerHeldLoadApprovals(AbstractCapability[AgentDepsT]):
 
     check: _PendingServerLoadCheck
 
-    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
-        if not any(requires_load_approval(capability) for capability in ctx.capabilities.values()):
+    def _after_capabilities_resolved(
+        self,
+        capabilities: Mapping[str, AbstractCapability[AgentDepsT]],
+        messages: list[ModelMessage],
+    ) -> None:
+        if not any(requires_load_approval(capability) for capability in capabilities.values()):
             return
-        plain = frozenset(cid for cid, cap in ctx.capabilities.items() if cap.defer_loading is True)
+        plain = frozenset(cid for cid, cap in capabilities.items() if cap.defer_loading is True)
         blocked = {tool_call_id for tool_call_id, cap_id in self.check.pending_loads.items() if cap_id not in plain}
         if not blocked:
             return
         if bad_deferred := [cid for cid in self.check.deferred_load_call_ids if cid in blocked]:
             _raise_answers_for_calls_not_pending(bad_deferred)
-        dropped = _strip_blocked_tool_results(ctx.messages, start=self.check.new_turn_start, blocked=blocked)
+        dropped = _strip_blocked_tool_results(messages, start=self.check.new_turn_start, blocked=blocked)
         if dropped:
-            ctx.loaded_capability_ids.clear()
-            ctx.loaded_capability_ids.update(registered_loaded_capability_ids(ctx.messages, ctx.capabilities.keys()))
             warn_dropped_tool_results(dropped, stacklevel=4)
 
 

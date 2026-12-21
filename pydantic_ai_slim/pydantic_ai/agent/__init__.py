@@ -850,6 +850,16 @@ def _validate_static_tool_choice(
                 )
 
 
+def _run_post_resolution_checks(
+    capabilities: dict[str, AbstractCapability[Any]],
+    messages: list[_messages.ModelMessage],
+) -> list[_messages.ModelMessage] | None:
+    """Run internal post-resolution hooks once `for_run` has settled `capabilities`, before active state or lifecycle hooks."""
+    for capability in capabilities.values():
+        capability._after_capabilities_resolved(capabilities, messages)  # pyright: ignore[reportPrivateUsage]
+    return messages or None
+
+
 def _select_pre_run_workspace(
     initial_ctx: RunContext[AgentDepsT],
     *,
@@ -2502,6 +2512,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         instrumentation_settings = _run_instrumentation_settings([run_capability])
         _set_run_context_instrumentation(initial_ctx, instrumentation_settings)
         capabilities_dict = resolved_caps.capabilities
+        message_history = _run_post_resolution_checks(capabilities_dict, state.message_history)
         cap_instructions = resolved_caps.instructions
         cap_native_tools = resolved_caps.native_tools
         cap_model_settings = resolved_caps.model_settings

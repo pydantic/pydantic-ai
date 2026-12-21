@@ -1615,6 +1615,13 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
     # --- Run lifecycle hooks ---
 
+    def _after_capabilities_resolved(
+        self,
+        capabilities: Mapping[str, AbstractCapability[AgentDepsT]],
+        messages: list[ModelMessage],
+    ) -> None:
+        """Internal hook called right after `for_run` resolves all capabilities, before active state or lifecycle hooks."""
+
     async def before_run(
         self,
         ctx: RunContext[AgentDepsT],
