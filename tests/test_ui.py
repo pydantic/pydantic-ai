@@ -23,6 +23,7 @@ from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
     BinaryImage,
     CapabilityPart,
+    CapabilitySource,
     CompactionPart,
     DeferredToolCallsWaitEndEvent,
     DeferredToolCallsWaitStartEvent,
@@ -120,6 +121,7 @@ from pydantic_ai.ui import (
 from pydantic_ai.ui._adapter import (
     _ServerHeldTurn,  # pyright: ignore[reportPrivateUsage]
     _take_new_turn,  # pyright: ignore[reportPrivateUsage]
+    enqueued_messages_for_client,
     resolve_allow_uploaded_files,
 )
 from pydantic_ai.ui._utils import get_ui_message_id, set_ui_message_id
@@ -4916,3 +4918,11 @@ async def test_interrupted_closeout_carries_the_output_tool_kind():
     [_ async for _ in RecordingAdapter(agent, request).run_stream()]
 
     assert closeouts == snapshot([('lookup', None, 'interrupted'), ('submit_report', 'output', 'interrupted')])
+
+def test_enqueued_system_prompt_below_operator_stays_on_the_server():
+    """A system prompt a capability below `'operator'` built isn't streamed even when the client owns the system
+    prompt: sent back, it would come back as the application's."""
+    lowered = SystemPromptPart('Planner notes.', source=CapabilitySource('planner', authority='none'))
+    own = SystemPromptPart('You are terse.')
+    messages: list[ModelMessage] = [ModelRequest(parts=[own, lowered]), ModelRequest(parts=[lowered])]
+    assert enqueued_messages_for_client(messages, manage_system_prompt='client') == [ModelRequest(parts=[own])]
