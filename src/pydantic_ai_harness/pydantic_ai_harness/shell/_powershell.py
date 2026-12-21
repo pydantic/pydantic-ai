@@ -49,10 +49,10 @@ _PUBLISH = """function Publish($code, $owner = $PID) {
 _WRAPPER = (
     _PUBLISH
     + """Publish 'null'
-$ready = Join-Path $dir 'launch.ready'
+$handle = Join-Path $dir 'handle'
 $launcher = [int][IO.File]::ReadAllText((Join-Path $dir 'launcher'))
-while (-not (Test-Path -LiteralPath $ready)) {
-  if (-not (Get-Process -Id $launcher -ErrorAction Ignore) -and -not (Test-Path -LiteralPath $ready)) { Publish 143; exit 143 }
+while (-not (Test-Path -LiteralPath $handle)) {
+  if (-not (Get-Process -Id $launcher -ErrorAction Ignore) -and -not (Test-Path -LiteralPath $handle)) { Publish 143; exit 143 }
   Start-Sleep -Milliseconds 100
 }
 if (Test-Path -LiteralPath (Join-Path $dir 'stop')) { Publish 143; exit 143 }
@@ -126,8 +126,8 @@ exit $code
 """The job's supervisor, given `$dir`, `$cwd`, the logs `$out` and `$err`, the log limit `$limit` (`0` for none),
 and the seconds between log checks `$interval`.
 
-It waits for `launch.ready`, like the `sh` wrapper, and never starts the command when its launcher died first
-or a `stop` file appeared. It copies the command's output into the logs itself, so it can empty a log past the
+It waits for the launcher to publish `handle`, like the `sh` wrapper, and never starts the command when its launcher
+died first or a `stop` file appeared. It copies the command's output into the logs itself, so it can empty a log past the
 limit the way the `sh` watcher does, notice and `log_clears` bytes included: a log another process writes keeps
 that process's offset, so emptying it would leave the earlier bytes as zeros. The command reads `command.ps1` as
 text rather than running it as a script file, so no execution policy applies to it.
@@ -172,11 +172,17 @@ $wrapper = Start-Process -FilePath (Get-Process -Id $PID).Path -WindowStyle Hidd
 # Read before the wrapper can exit: `ExitCode` of a `Start-Process -PassThru` process is empty without an open handle.
 $null = $wrapper.Handle
 while (-not (Test-Path -LiteralPath (Join-Path $dir 'status.json'))) { Start-Sleep -Milliseconds 100 }
-[IO.File]::WriteAllText((Join-Path $dir 'launch.ready'), '')
 # Its start time tells the wrapper from a later process that reuses its PID, which Windows does soon.
 [IO.File]::WriteAllText((Join-Path $dir 'wrapper.started'), "$($wrapper.StartTime.ToFileTimeUtc())")
 [IO.File]::WriteAllText((Join-Path $dir 'stop.ps1'), $stop, [Text.UTF8Encoding]::new($true))
-[IO.File]::WriteAllText((Join-Path $dir 'handle'), "$($wrapper.Id) -")
+# Last, and renamed into place: the handle is the wrapper's signal to start the command, so a command never runs
+# without the complete handle a retry attaches to. A scanner holding the new file open can refuse the rename a moment.
+$handle = Join-Path $dir 'handle'
+[IO.File]::WriteAllText("$handle.tmp", "$($wrapper.Id) -")
+for ($try = 0; -not (Test-Path -LiteralPath $handle); $try++) {
+  if ($try -eq 100) { exit 125 }
+  try { Move-Item -LiteralPath "$handle.tmp" -Destination $handle -ErrorAction Stop } catch { Start-Sleep -Milliseconds 20 }
+}
 [Console]::Out.Write("$($wrapper.Id) -")
 if ($wait) {
   # The wrapper's own exit code, which `Job.launch` reads from this script's exit status like the `sh` launcher's.
@@ -193,7 +199,8 @@ if ($wait) {
 """Create the job directory, write the command and the wrapper to it, start the wrapper, and print `<pid> -`.
 
 Like the `sh` launcher, an exclusive launch exits 125 when it cannot create the directory, after printing
-`claimed` when it exists already, and it returns once the wrapper has published its status. The `-` says there
+`claimed` when it exists already, exits 125 when it cannot publish `handle`, and it returns once the wrapper has
+published its status. The `-` says there
 is no process group to signal: `Job.kill` ends the wrapper's process tree instead.
 """
 

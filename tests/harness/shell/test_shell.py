@@ -2991,6 +2991,28 @@ class TestShellOnWindowsWorkspace:
         script, rest = _read_powershell_literal(rest.split('\n$script = ', 1)[1])
         assert command in script and rest.startswith('\n$supervisor = ')
 
+    async def test_the_wrapper_starts_the_command_only_once_the_handle_is_published(self) -> None:
+        """A launch killed between a separate start signal and the handle left a running command no retry could find.
+
+        It reads the launcher script instead of running it, as the test above does; the end-to-end tests in
+        `tests/harness/coder/test_windows.py` start, attach to and stop jobs through it in the Windows CI job.
+        """
+        backend = _RecordsLaunchers('C:\\work')
+        await call_tool(
+            [Shell[None](tools=['start_command'])], 'start_command', {'command': 'Write-Output hi'}, workspace=backend
+        )
+        [launcher] = backend.launchers
+        supervisor, rest = _read_powershell_literal(launcher.split('\n$supervisor = ', 1)[1])
+        _, body = _read_powershell_literal(rest.split('\n$stop = ', 1)[1])
+        assert 'launch.ready' not in launcher
+        assert "$handle = Join-Path $dir 'handle'" in supervisor
+        assert 'while (-not (Test-Path -LiteralPath $handle))' in supervisor
+        publish = body.index('Move-Item -LiteralPath "$handle.tmp" -Destination $handle')
+        # The wrapper has published its status, and every other job file is written, before the handle is renamed in.
+        assert body.index("'status.json'") < publish
+        assert body.rindex('[IO.File]::WriteAllText((Join-Path $dir') < publish
+        assert body.index('[IO.File]::WriteAllText("$handle.tmp"') < publish
+
     async def test_tools_name_powershell_and_leave_out_run_command(self) -> None:
         """`run_command` wraps commands in `sh`, and the `shell` description would otherwise teach `tail` and `kill`."""
         offered: dict[str, str | None] = {}
