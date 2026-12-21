@@ -14,7 +14,14 @@ description: "Let a local Pydantic AI agent run Python and call its tools from a
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
-The kernel always runs on this machine. A run whose workspace isn't this machine's own folder — another provider's (container, VM, remote sandbox), bubblewrap-wrapped, or attached with no ref — or that is read-only, is therefore refused with `UserError` before any code runs, until the kernel can run through the workspace: otherwise the model's Python would run on the host, outside that workspace, or could write here despite the read-only workspace. Use `IPythonCodeMode` with a local, writable workspace or no workspace, and [Code Mode](code-mode.md) for sandboxed runs. A run with no workspace at all is not refused, but an explicit `UnavailableWorkspace` is refused with its reason. A realtime session is refused when its agent has a workspace capability or runs under `override(workspace=...)`, since realtime sessions do not support workspaces yet. A custom wrapper of your own that confines commands over a local workspace is not detected.
+The kernel always runs on this machine. A run whose workspace is not this machine's own writable folder is refused with `UserError` before any code runs, until the kernel can run through the workspace. Use `IPythonCodeMode` with a local, writable workspace or no workspace at all, and [Code Mode](code-mode.md) where the workspace is not this machine's own folder.
+
+Refused, with the reason named:
+
+- another provider's workspace (container, VM, remote sandbox), bubblewrap-wrapped, attached with no ref, read-only, or an explicit `UnavailableWorkspace`;
+- a realtime session whose agent has a workspace capability or runs under `override(workspace=...)`, since realtime sessions do not support workspaces yet.
+
+Not detected: a custom wrapper of your own that confines commands over a local workspace.
 
 ```mermaid
 flowchart TB

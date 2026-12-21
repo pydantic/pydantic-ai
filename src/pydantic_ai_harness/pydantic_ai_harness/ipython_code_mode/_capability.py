@@ -43,13 +43,13 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
     agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[IPythonCodeMode()])
     ```
 
-    The kernel runs on this machine, so a run whose workspace isn't this machine's own folder
-    (another provider's, bubblewrap-wrapped, or attached with no ref), or that is read-only, is
-    refused with `UserError` before any code runs: the code would run on the host, outside that
-    workspace, or could write here despite the read-only workspace. A local, writable workspace and
-    a run with no workspace at all are unaffected, but an explicit `UnavailableWorkspace` is refused
-    with its reason; a realtime session is refused when its agent has a workspace capability or runs
-    under `override(workspace=...)`, since realtime sessions do not support workspaces yet.
+    The kernel runs on this machine. A run whose workspace is not this machine's own writable folder is
+    refused with `UserError` before any code runs, until the kernel can run through the workspace. Use it
+    with a local, writable workspace or no workspace at all, and `CodeMode` where the workspace is not
+    this machine's own folder. Refused, with the reason named: another provider's workspace, bubblewrap-
+    wrapped, attached with no ref, read-only, or an explicit `UnavailableWorkspace`; and a realtime
+    session whose agent has a workspace capability or runs under `override(workspace=...)`, since
+    realtime sessions do not support workspaces yet.
     """
 
     tools: ToolSelector[AgentDepsT] = field(default='all')

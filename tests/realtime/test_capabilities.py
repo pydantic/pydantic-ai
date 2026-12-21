@@ -115,6 +115,7 @@ from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import RunContext, Tool, ToolDefinition, ToolUIVisibility
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE
+from pydantic_ai.workspaces import LocalWorkspaceBackend
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..conftest import tool_part_stamps
@@ -1459,6 +1460,20 @@ async def test_on_run_error_recovers_toolset_enter_failure() -> None:
 
     assert session.result is not None
     assert session.result.output == 'recovered before resolving'
+
+
+async def test_an_overridden_workspace_gets_the_realtime_placeholder() -> None:
+    """Under `override(workspace=...)`, a realtime session still gets the placeholder workspace.
+
+    Realtime does not select a workspace yet, so an overridden workspace is replaced by the explicit
+    `UnavailableWorkspace` carrying the realtime reason, like a workspace capability's is.
+    """
+    agent = Agent(deps_type=type(None))
+
+    with agent.override(workspace=LocalWorkspaceBackend('/tmp')):
+        async with agent._resolve_realtime_session(_RecordingModel()) as resolution:  # pyright: ignore[reportPrivateUsage]
+            with pytest.raises(Exception, match='Realtime sessions do not support workspaces yet'):
+                await resolution.run_context.workspace.working_dir()
 
 
 async def test_unrecovered_session_error_propagates() -> None:

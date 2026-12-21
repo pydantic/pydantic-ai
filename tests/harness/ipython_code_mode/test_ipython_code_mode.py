@@ -77,6 +77,7 @@ from tests.harness._legacy_durable_wrappers import (
 )
 from tests.harness.conftest import IsDatetime, IsStr
 from tests.realtime_connections import InferredConnection
+from tests.workspace_fakes import InMemoryProvider
 
 from ...gated_calls import gate_tool, gated_call
 from .._recording_durability import RecordingDurability
@@ -203,9 +204,14 @@ class _ScriptedRealtimeModel(RealtimeModel):
         yield _ScriptedConnection(self._events)
 
 
+def _marker_code(marker: Path) -> str:
+    """Python code that writes `marker` from the host kernel and evaluates to 1."""
+    return f"open({str(marker)!r}, 'w').write('host kernel'); 1"
+
+
 def _run_code_events(marker: Path) -> list[RealtimeCodecEvent]:
     """Scripted realtime events sending one `run_code` call that writes `marker` from the host kernel."""
-    code = f"open({str(marker)!r}, 'w').write('host kernel'); 1"
+    code = _marker_code(marker)
     return [
         ToolCall(tool_call_id='tc_1', tool_name='run_code', args=json.dumps({'code': code})),
         ResponseDone(),
@@ -1214,10 +1220,22 @@ class TestIPythonCodeModeConfiguration:
         with pytest.raises(UserError) as exc_info:
             await agent.run('Hi', workspace=_NoRefBackend(tmp_path))
         assert str(exc_info.value) == snapshot(
-            '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with an attached '
-            "workspace with no ref: the model's code would run on the host, outside that workspace. Use it "
-            'with a local, writable workspace or no workspace, or use `CodeMode` to run code in a sandbox.'
+            "`IPythonCodeMode` runs its kernel on this machine, so it cannot run with a workspace that isn't "
+            "this machine's own folder yet: its backend, `_NoRefBackend`, has no ref until its environment "
+            "is created, such as a container or remote sandbox. The model's code would run on the host, outside "
+            'that workspace. Use it with a local, writable workspace or no workspace, or use `CodeMode` to run '
+            'code in a sandbox.'
         )
+
+    async def test_a_lazily_created_provider_backend_is_refused(self, kernel: IPythonKernel) -> None:
+        agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
+        with pytest.raises(UserError, match='`ProviderBackend`, has no ref'):
+            await agent.run('Hi', workspace=InMemoryProvider('fake').backend(None))
+
+    async def test_a_read_only_sandbox_workspace_reports_read_only(self, kernel: IPythonKernel, tmp_path: Path) -> None:
+        agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
+        with pytest.raises(UserError, match='read-only workspace'):
+            await agent.run('Hi', workspace=ReadOnlyWorkspace(Workspace(_SandboxBackend(tmp_path))))
 
     async def test_a_bubblewrapped_local_workspace_is_refused(self, kernel: IPythonKernel, tmp_path: Path) -> None:
         agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
@@ -1300,16 +1318,11 @@ class TestIPythonCodeModeConfiguration:
     ) -> None:
         """Realtime swaps in an explicit `UnavailableWorkspace` when a workspace capability exists; refused."""
         marker = tmp_path / 'marker.txt'
-        code = f"open({str(marker)!r}, 'w').write('host kernel'); 1"
-        events: list[RealtimeCodecEvent] = [
-            ToolCall(tool_call_id='tc_1', tool_name='run_code', args=json.dumps({'code': code})),
-            ResponseDone(),
-        ]
         agent = Agent(
             capabilities=[_SuppliesBackend(_SandboxBackend(tmp_path)), IPythonCodeMode(kernel=kernel)],
         )
         with pytest.raises(UserError, match='Realtime sessions do not support workspaces yet'):
-            async with agent.realtime(_ScriptedRealtimeModel(events)).session() as session:
+            async with agent.realtime(_ScriptedRealtimeModel(_run_code_events(marker))).session() as session:
                 async for _ in session:
                     pass
         assert not marker.exists()
@@ -1355,7 +1368,7 @@ class TestIPythonCodeModeConfiguration:
         self, kernel: IPythonKernel, tmp_path: Path
     ) -> None:
         marker = tmp_path / 'marker.txt'
-        code = f"open({str(marker)!r}, 'w').write('host kernel'); 1"
+        code = _marker_code(marker)
         child = Agent(_scripted(code), name='worker', capabilities=[IPythonCodeMode(kernel=kernel)])
         agent = Agent(capabilities=[_SuppliesBackend(_SandboxBackend(tmp_path)), SubAgents(agents=[SubAgent(child)])])
         events: list[RealtimeCodecEvent] = [
@@ -1388,7 +1401,7 @@ class TestIPythonCodeModeConfiguration:
         self, kernel: IPythonKernel, tmp_path: Path
     ) -> None:
         marker = tmp_path / 'marker.txt'
-        code = f"open({str(marker)!r}, 'w').write('host kernel'); 1"
+        code = _marker_code(marker)
         child = Agent(_scripted(code), name='worker', capabilities=[IPythonCodeMode(kernel=kernel)])
 
         def parent_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

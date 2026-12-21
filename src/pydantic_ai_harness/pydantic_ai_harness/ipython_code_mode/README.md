@@ -7,7 +7,14 @@
 > [!WARNING]
 > **Not a sandbox: do not serve it from a webserver.** Model-written code runs as a full Python process with the permissions of the user running the agent: it can read and write files, reach the network, read environment variables and credentials, and start processes. Do not run `IPythonCodeMode` in a webserver, or anywhere it handles untrusted input such as user prompts, documents, or web pages, unless the whole agent runs inside a sandbox (a container or VM with only the access it needs). For production and web-facing agents, use the Monty-based [Code Mode](../code_mode/).
 
-The kernel always runs on this machine. A run whose workspace isn't this machine's own folder — another provider's (container, VM, remote sandbox), bubblewrap-wrapped, or attached with no ref — or that is read-only, is therefore refused with `UserError` before any code runs, until the kernel can run through the workspace: otherwise the model's Python would run on the host, outside that workspace, or could write here despite the read-only workspace. Use `IPythonCodeMode` with a local, writable workspace or no workspace, and [Code Mode](../code_mode/) for sandboxed runs. A run with no workspace at all is not refused, but an explicit `UnavailableWorkspace` is refused with its reason. A realtime session is refused when its agent has a workspace capability or runs under `override(workspace=...)`, since realtime sessions do not support workspaces yet. A custom wrapper of your own that confines commands over a local workspace is not detected.
+The kernel always runs on this machine. A run whose workspace is not this machine's own writable folder is refused with `UserError` before any code runs, until the kernel can run through the workspace. Use `IPythonCodeMode` with a local, writable workspace or no workspace at all, and [Code Mode](../code_mode/) where the workspace is not this machine's own folder.
+
+Refused, with the reason named:
+
+- another provider's workspace (container, VM, remote sandbox), bubblewrap-wrapped, attached with no ref, read-only, or an explicit `UnavailableWorkspace`;
+- a realtime session whose agent has a workspace capability or runs under `override(workspace=...)`, since realtime sessions do not support workspaces yet.
+
+Not detected: a custom wrapper of your own that confines commands over a local workspace.
 
 ```mermaid
 flowchart TB

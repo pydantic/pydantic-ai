@@ -55,18 +55,21 @@ def check_workspace(workspace: Workspace) -> None:
     reason: it is a deliberate refusal of workspace access, and realtime sessions carry one exactly
     when the agent has a workspace capability.
     """
+    if workspace.read_only:
+        raise UserError(
+            '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with a read-only workspace: '
+            'the kernel could write here even though the workspace is read-only. Use it with a writable '
+            'local workspace or no workspace.'
+        )
     if not workspace.attached:
-        if workspace.read_only:
-            raise UserError(
-                '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with a read-only workspace: '
-                'the kernel could write here even though the workspace is read-only. Use it with a writable '
-                'local workspace or no workspace.'
-            )
         if is_unattached(workspace):
             return
         backend = innermost_backend(workspace)
         reason = backend.reason if isinstance(backend, UnavailableWorkspace) else 'the workspace reports no environment'
-        raise UserError(f'`IPythonCodeMode` runs its kernel on this machine, so it cannot run here: {reason}')
+        raise UserError(
+            f'`IPythonCodeMode` runs its kernel on this machine, so it cannot run here: {reason}. '
+            'Use it with a local, writable workspace or no workspace.'
+        )
     if any(issubclass(layer, BubblewrapWorkspace) for layer in workspace_layers(workspace)):
         raise UserError(
             '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with a bubblewrapped workspace: '
@@ -74,18 +77,20 @@ def check_workspace(workspace: Workspace) -> None:
             'workspace, or use `CodeMode` to run code in a sandbox.'
         )
     ref = workspace.ref
-    if ref is None or ref.provider not in _HOST_PROVIDERS:
-        where = f'the `{ref.provider}:{ref.id}` workspace' if ref is not None else 'an attached workspace with no ref'
+    if ref is None:
+        backend_type = type(innermost_backend(workspace)).__name__
         raise UserError(
-            f'`IPythonCodeMode` runs its kernel on this machine, so it cannot run with {where}: '
+            "`IPythonCodeMode` runs its kernel on this machine, so it cannot run with a workspace that isn't "
+            f"this machine's own folder yet: its backend, `{backend_type}`, has no ref until its environment "
+            "is created, such as a container or remote sandbox. The model's code would run on the host, outside "
+            'that workspace. Use it with a local, writable workspace or no workspace, or use `CodeMode` to run '
+            'code in a sandbox.'
+        )
+    if ref.provider not in _HOST_PROVIDERS:
+        raise UserError(
+            f'`IPythonCodeMode` runs its kernel on this machine, so it cannot run with the `{ref.provider}:{ref.id}` workspace: '
             "the model's code would run on the host, outside that workspace. Use it with a local, writable "
             'workspace or no workspace, or use `CodeMode` to run code in a sandbox.'
-        )
-    if workspace.read_only:
-        raise UserError(
-            '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with a read-only workspace: '
-            'the kernel could write here even though the workspace is read-only. Use it with a writable '
-            'local workspace or no workspace.'
         )
 
 
