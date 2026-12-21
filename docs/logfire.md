@@ -414,6 +414,8 @@ Versions 2, 3, and 4 are deprecated compatibility formats. Passing one of these 
 
 Version 6 is opt-in: it changes the role of messages you already receive, so pass it explicitly once your telemetry consumer is ready for the new role.
 
+At every version, the error a durable engine suspends a run with (listed in its `control_flow_error_types`, such as pgtask's `TaskSuspended`) leaves the tool and agent-run spans UNSET, since a suspension is control flow, not a failure.
+
 Agent run spans carry the agent name under both `agent_name` and `gen_ai.agent.name` at every version, so a dashboard keyed on either name keeps working when you change versions.
 
 Instructions are recorded under `gen_ai.system_instructions` as one text part per instruction, in the order the model sees them, when `include_content` is enabled. Join the parts' `content` with `\n\n` for the full instructions. `pydantic_ai.instructions` lists the same instructions, by index, with the identity of each: its `source` (`kind` of `agent`, `toolset`, `capability` or `run`, plus the `id` of a toolset or capability), its `name` and whether it is `dynamic`. An instruction gets a source only when it has an id: the agent's literal instructions, a named instruction function, or an instruction from a toolset or capability with an `id`. An unnamed instruction function, a toolset without an `id`, or instructions given directly to a model's `request` have a `null` source, as in `{"source": null, "name": null, "dynamic": true}` for an `@agent.instructions` function. It holds ids rather than text, so it is recorded whether or not `include_content` is enabled; the id of an MCP server derived from its URL is replaced with `[REDACTED]`, as in `model_request_parameters`. Agent run spans record the same two attributes as the model request spans.
@@ -486,8 +488,6 @@ Pydantic AI's own [retry feedback](retries.md#feedback-that-belongs-to-no-tool-c
 - New (v6): it takes the voice the part reaches the model in — a `{"role": "system"}` message for a `'no_output'` cause, and the `{"role": "user"}` message it was already on for a `'validation_error'` or `'model_retry'`
 
 That move shows up on `pydantic_ai.all_messages`, which records the stored message history. A model request span's `gen_ai.input.messages` records the history as sent, and by then the part has been translated into the prompt part its `retry.cause` calls for, so that attribute reads the same at every version. A history recorded before this part existed carries these parts too — a stored [`RetryPromptPart`][pydantic_ai.messages.RetryPromptPart] is [translated as it loads](retries.md#feedback-that-belongs-to-no-tool-call) — so only an instance your own code still holds records itself, and a tool-less one stays on `user`.
-
-At every version, the error a durable engine suspends a run with (listed in its `control_flow_error_types`, such as pgtask's `TaskSuspended`) leaves the tool and agent-run spans UNSET, since a suspension is control flow, not a failure.
 
 ---
 
