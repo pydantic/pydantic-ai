@@ -63,6 +63,7 @@ from pydantic_ai_harness.sub_agents import (
     SubAgents,
     TaskOutputPart,
     TaskQuestionPart,
+    _tasks as tasks_module,
     is_task_report,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -1084,6 +1085,11 @@ async def test_reconcile_settles_a_finished_task_resumed_and_orphaned_by_another
     async with DelegationTasks(directory=tmp_path).opened() as owner:
         assert owner.records[task_id].status == 'finished'
         resumed = replace(settled_task(task_id), conversation_id='target', background=True, status='running')
+        # A stale `running` copy of the run this owner already finished is skipped.
+        path.write_text(
+            json.dumps(json.loads(TASK.dump_json(replace(resumed, outcome=None))) | {'owner_pid': 2**22 + 12345})
+        )
+        assert await owner.reconcile(conversation_id='target') == []
         path.write_text(
             json.dumps(
                 json.loads(TASK.dump_json(replace(resumed, outcome=None, run_id='e' * 32)))
@@ -1095,6 +1101,27 @@ async def test_reconcile_settles_a_finished_task_resumed_and_orphaned_by_another
         on_disk = TASK.validate_json(path.read_bytes())
         assert (on_disk.status, on_disk.outcome, on_disk.run_id) == ('finished', 'cancelled', 'e' * 32)
         assert [record.id for record in owner.reports(conversation_id='target')] == [task_id]
+
+
+async def test_reconcile_skips_a_task_resumed_between_probe_and_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dead-owner task another process resumes after the header probe is left to that process.
+
+    Not a VCR test: exercises task-store reconciliation without model calls.
+    """
+    task_id = 'a' * 32
+    orphan = replace(settled_task(task_id), conversation_id='target', status='running', outcome=None)
+    resumed = replace(orphan, run_id='e' * 32, owner_pid=os.getpid(), started_at=time.time())
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        write_task(tmp_path, replace(orphan, owner_pid=2**22 + 12345))
+
+        async def read_resumed(path: object) -> DelegationTask:
+            return resumed
+
+        monkeypatch.setattr(tasks_module, '_read', read_resumed)
+        assert await owner.reconcile(conversation_id='target') == []
+        assert task_id not in owner.records
 
 
 TASK = TypeAdapter(DelegationTask)
