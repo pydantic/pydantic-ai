@@ -133,6 +133,9 @@ def _status_error_at_origin(
     )
 
 
+_LISTEN_ACK_TIMEOUT_SECONDS = 5.0
+
+
 async def _await_watch_task(task: asyncio.Task[None]) -> None:
     """Join a cancelled subscription watcher, swallowing only its cancellation."""
     done, _pending = await asyncio.wait({task})
@@ -1640,10 +1643,12 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         # Entered on a temporary stack first: if the ack honors none of the requested lists, the
         # stream is closed again instead of being held open for the whole session.
         subscription_stack = AsyncExitStack()
+        subscription: Subscription | None = None
+        error_type = ''
         try:
             from mcp.client.subscriptions import listen
 
-            with anyio.fail_after(5):
+            with anyio.fail_after(_LISTEN_ACK_TIMEOUT_SECONDS):
                 subscription = await subscription_stack.enter_async_context(
                     listen(
                         self.client.session,
@@ -1653,12 +1658,14 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                     )
                 )
         except Exception as e:
+            error_type = type(e).__name__
+        if subscription is None:
             await subscription_stack.aclose()
-            # Name only the exception type: a server rejection's text is untrusted, and a bare
-            # `TimeoutError` stringifies to nothing.
+            # Warned after the handler, naming only the exception type: a server rejection's text
+            # is untrusted, a bare `TimeoutError` stringifies to nothing, and a warning raised as
+            # an error must chain no server error to it.
             warnings.warn(
-                f'Could not listen for MCP list changes from {self.label}; cached lists remain enabled '
-                f'({type(e).__name__}).',
+                f'Could not listen for MCP list changes from {self.label}; cached lists remain enabled ({error_type}).',
                 UserWarning,
                 stacklevel=2,
             )

@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+import traceback
 import warnings
 import weakref
 from collections.abc import Callable, Generator, Sequence
@@ -1734,6 +1735,48 @@ class TestMCPToolsetIntegration:
         assert 'listen is not supported' not in str(caught[0].message)
         assert [tool.name for tool in first] == [tool.name for tool in second]
 
+    async def test_listen_refused_warning_chains_no_server_error(self, monkeypatch: pytest.MonkeyPatch):
+        """With warnings as errors, the refused-listen UserWarning chains no server error text to it."""
+        if not MCP_SDK_V2:
+            pytest.skip('`subscriptions/listen` needs MCP SDK v2')
+        from contextlib import asynccontextmanager
+
+        from mcp.client import subscriptions
+
+        server: FastMCP[None] = FastMCP('listen_refused_chaining')
+
+        @server.tool()
+        async def echo() -> str:
+            return 'hello'
+
+        toolset = MCPToolset(server)
+        original_metadata = toolset._server_metadata  # pyright: ignore[reportPrivateUsage]
+
+        def advertise_list_changes(init_result: mcp_types.InitializeResult | None):
+            info, capabilities, instructions = original_metadata(init_result)
+            if capabilities.tools is None:
+                object.__setattr__(capabilities, 'tools', mcp_types.ToolsCapability(list_changed=True))
+            else:
+                object.__setattr__(capabilities.tools, 'list_changed', True)
+            return info, capabilities, instructions
+
+        @asynccontextmanager
+        async def refuse_listen(*args: object, **kwargs: object):
+            raise RuntimeError('server secret text')
+            yield
+
+        monkeypatch.setattr(toolset, '_server_metadata', advertise_list_changes)
+        monkeypatch.setattr(subscriptions, 'listen', refuse_listen)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            with pytest.raises(UserWarning, match=r'Could not listen.*\(RuntimeError\)\.') as exc_info:
+                async with toolset:
+                    pass
+        warning = exc_info.value
+        assert warning.__context__ is None
+        assert 'server secret text' not in str(warning)
+        assert 'server secret text' not in ''.join(traceback.format_exception(warning))
+
     async def test_listen_success_starts_background_watcher(self, monkeypatch: pytest.MonkeyPatch):
         """A successful `listen()` starts a background watcher that disables caching when the stream ends."""
         if not MCP_SDK_V2:
@@ -1781,6 +1824,8 @@ class TestMCPToolsetIntegration:
             async with toolset:
                 tools = await toolset.list_tools()
         assert [tool.name for tool in tools] == ['ping']
+        assert toolset._subscription_cache_tools is False  # pyright: ignore[reportPrivateUsage]
+        assert toolset._cached_tools is None  # pyright: ignore[reportPrivateUsage]
 
     async def test_listen_honoring_no_requested_lists_disables_caching(self, monkeypatch: pytest.MonkeyPatch):
         """A listen ack that declines the requested tools notification leaves tools uncached for the session."""
@@ -1916,10 +1961,14 @@ class TestMCPToolsetIntegration:
         assert listen_calls == []
         assert [tool.name for tool in tools] == ['ping']
 
-    async def test_watch_subscription_unexpected_end_warns_with_type_only(self):
-        """A stream that raises ends the watcher with a type-only warning and stops caching that list."""
+    async def test_listen_stream_raising_warns_with_type_only_and_stops_caching(self, monkeypatch: pytest.MonkeyPatch):
+        """A listen stream that raises ends the watcher with a type-only warning and stops caching that list."""
         if not MCP_SDK_V2:
             pytest.skip('`subscriptions/listen` needs MCP SDK v2')
+        from contextlib import asynccontextmanager
+
+        from mcp.client import subscriptions
+
         server: FastMCP[None] = FastMCP('listen_watcher_raises')
 
         @server.tool()
@@ -1927,6 +1976,17 @@ class TestMCPToolsetIntegration:
             return 'pong'
 
         toolset = MCPToolset(server)
+        original_metadata = toolset._server_metadata  # pyright: ignore[reportPrivateUsage]
+
+        def advertise_list_changes(init_result: mcp_types.InitializeResult | None):
+            info, capabilities, instructions = original_metadata(init_result)
+            if capabilities.tools is None:
+                object.__setattr__(capabilities, 'tools', mcp_types.ToolsCapability(list_changed=True))
+            else:
+                object.__setattr__(capabilities.tools, 'list_changed', True)
+            return info, capabilities, instructions
+
+        raised = anyio.Event()
 
         class RaisingSubscription:
             honored = mcp_types.SubscriptionFilter(tools_list_changed=True)
@@ -1935,17 +1995,34 @@ class TestMCPToolsetIntegration:
                 return self
 
             async def __anext__(self) -> str:
+                raised.set()
                 raise RuntimeError('server secret text')
 
-        with pytest.warns(UserWarning, match=r'listener .* ended unexpectedly \(RuntimeError\)') as caught:
-            await toolset._watch_subscription(RaisingSubscription(), True, False, False)  # pyright: ignore[reportPrivateUsage, reportArgumentType]
-        assert 'server secret text' not in str(caught[0].message)
+        @asynccontextmanager
+        async def raising_listen(*args: object, **kwargs: object):
+            yield RaisingSubscription()
+
+        monkeypatch.setattr(toolset, '_server_metadata', advertise_list_changes)
+        monkeypatch.setattr(subscriptions, 'listen', raising_listen)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            async with toolset:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await raised.wait()
+        ended = [w for w in caught if 'ended unexpectedly' in str(w.message)]
+        assert len(ended) == 1
+        assert '(RuntimeError)' in str(ended[0].message)
+        assert 'server secret text' not in str(ended[0].message)
         assert toolset._subscription_cache_tools is False  # pyright: ignore[reportPrivateUsage]
 
-    async def test_narrow_to_honored_disables_only_declined_lists(self):
-        """`_narrow_to_honored` disables caching for declined resources/prompts and keeps honored tools."""
+    async def test_listen_honoring_only_tools_disables_other_caches(self, monkeypatch: pytest.MonkeyPatch):
+        """An ack honoring only tools leaves resources and prompts uncached for the session."""
         if not MCP_SDK_V2:
             pytest.skip('`subscriptions/listen` needs MCP SDK v2')
+        from contextlib import asynccontextmanager
+
+        from mcp.client import subscriptions
+
         server: FastMCP[None] = FastMCP('listen_narrow')
 
         @server.tool()
@@ -1953,12 +2030,85 @@ class TestMCPToolsetIntegration:
             return 'pong'
 
         toolset = MCPToolset(server)
-        honored = mcp_types.SubscriptionFilter(tools_list_changed=True)
-        result = toolset._narrow_to_honored(honored, True, True, True)  # pyright: ignore[reportPrivateUsage]
-        assert result == (True, False, False)
-        assert toolset._subscription_cache_tools is True  # pyright: ignore[reportPrivateUsage]
-        assert toolset._subscription_cache_resources is False  # pyright: ignore[reportPrivateUsage]
-        assert toolset._subscription_cache_prompts is False  # pyright: ignore[reportPrivateUsage]
+        original_metadata = toolset._server_metadata  # pyright: ignore[reportPrivateUsage]
+
+        def advertise_list_changes(init_result: mcp_types.InitializeResult | None):
+            info, capabilities, instructions = original_metadata(init_result)
+            for field, capability_type in (
+                ('tools', mcp_types.ToolsCapability),
+                ('resources', mcp_types.ResourcesCapability),
+                ('prompts', mcp_types.PromptsCapability),
+            ):
+                capability = getattr(capabilities, field)
+                if capability is None:
+                    object.__setattr__(capabilities, field, capability_type(list_changed=True))
+                else:
+                    object.__setattr__(capability, 'list_changed', True)
+            return info, capabilities, instructions
+
+        class FakeSubscription:
+            honored = mcp_types.SubscriptionFilter(tools_list_changed=True)
+
+            def __aiter__(self) -> Self:
+                return self
+
+            async def __anext__(self) -> str:
+                await anyio.Event().wait()
+                raise StopAsyncIteration  # pragma: no cover
+
+        @asynccontextmanager
+        async def partial_listen(*args: object, **kwargs: object):
+            yield FakeSubscription()
+
+        monkeypatch.setattr(toolset, '_server_metadata', advertise_list_changes)
+        monkeypatch.setattr(subscriptions, 'listen', partial_listen)
+        async with toolset:
+            assert toolset._subscription_cache_tools is True  # pyright: ignore[reportPrivateUsage]
+            assert toolset._subscription_cache_resources is False  # pyright: ignore[reportPrivateUsage]
+            assert toolset._subscription_cache_prompts is False  # pyright: ignore[reportPrivateUsage]
+
+    async def test_listen_unanswered_times_out_and_falls_back_to_cache(self, monkeypatch: pytest.MonkeyPatch):
+        """A listen request the server never answers times out and falls back to caching as today."""
+        if not MCP_SDK_V2:
+            pytest.skip('`subscriptions/listen` needs MCP SDK v2')
+        from contextlib import asynccontextmanager
+
+        from mcp.client import subscriptions
+
+        from pydantic_ai import mcp as mcp_module
+
+        server: FastMCP[None] = FastMCP('listen_unanswered')
+
+        @server.tool()
+        async def echo() -> str:
+            return 'hello'
+
+        toolset = MCPToolset(server)
+        original_metadata = toolset._server_metadata  # pyright: ignore[reportPrivateUsage]
+
+        def advertise_list_changes(init_result: mcp_types.InitializeResult | None):
+            info, capabilities, instructions = original_metadata(init_result)
+            if capabilities.tools is None:
+                object.__setattr__(capabilities, 'tools', mcp_types.ToolsCapability(list_changed=True))
+            else:
+                object.__setattr__(capabilities.tools, 'list_changed', True)
+            return info, capabilities, instructions
+
+        @asynccontextmanager
+        async def hanging_listen(*args: object, **kwargs: object):
+            await anyio.Event().wait()
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(toolset, '_server_metadata', advertise_list_changes)
+        monkeypatch.setattr(subscriptions, 'listen', hanging_listen)
+        # Shrink the ack bound so the test proves the timeout without waiting it out.
+        monkeypatch.setattr(mcp_module, '_LISTEN_ACK_TIMEOUT_SECONDS', 0.1)
+        with pytest.warns(UserWarning, match=r'Could not listen.*\(TimeoutError\)\.'):
+            async with toolset:
+                first = await toolset.list_tools()
+                assert toolset._cached_tools is not None  # pyright: ignore[reportPrivateUsage]
+                second = await toolset.list_tools()
+        assert [tool.name for tool in first] == [tool.name for tool in second]
 
     async def test_listen_end_to_end_invalidates_cache_on_server_change(self):
         """A live `MCPServer` change between requests invalidates the cached tools via the listen stream.
