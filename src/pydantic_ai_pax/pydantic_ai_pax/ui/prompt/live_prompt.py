@@ -1514,6 +1514,11 @@ class LivePrompt:
             self.paint()
             self.keys.start()
 
+    @property
+    def stepped_aside(self) -> int:
+        """How many menus, dialogs or commands hold the editor suspended now."""
+        return self._suspended
+
     @asynccontextmanager
     async def suspended(self) -> AsyncGenerator[None]:
         """Hand input and terminal margins to a menu without losing the draft."""

@@ -26,6 +26,7 @@ from anyio import (
     create_memory_object_stream,
     create_task_group,
     get_cancelled_exc_class,
+    sleep,
     to_thread,
 )
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
@@ -62,6 +63,7 @@ from pydantic_ai_pax.builtin_plugins.coder import CoderSettings, operator_paths
 from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE
 from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
 from pydantic_ai_pax.builtin_plugins.work_logs import WORK_LOGS, delete_work_logs
+from pydantic_ai_pax.cli.bang_lines import BangLine, BangLines
 from pydantic_ai_pax.cli.command_context import CommandContext, CommandProvider
 from pydantic_ai_pax.cli.effort import effort_command, effort_completions
 from pydantic_ai_pax.cli.self_update import Relaunch, Updates, WebHandoff, running
@@ -229,6 +231,21 @@ from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
+
+
+_LINE_TERMINAL_POLL = 0.05
+"""Seconds between a `!` line's checks for the terminal while a menu, dialog or command has it."""
+
+
+@dataclass(frozen=True)
+class _FinishedLine:
+    """A finished `!` line's parts, for the conversation it started in."""
+
+    command: str
+    conversation_id: str
+    parts: list[ModelRequestPart]
+
+
 _MidTurnAction: TypeAlias = str | Callable[[], Awaitable[None]]
 _PLUGIN_ACTIONS = ('list', 'add', 'enable', 'disable', 'remove', 'reload', 'configure')
 _PLUGINS_OFF = 'Plugins are off for this session; saved plugin settings are unchanged.'
@@ -1221,6 +1238,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     tasks: Tasks = field(init=False)
     shell_jobs: ShellJobWatcher = field(init=False)
     """Per-session watcher for background shell jobs launched by this conversation's runs."""
+    bang_lines: BangLines = field(default_factory=BangLines, init=False)
+    """The `!` lines running beside the live composer."""
+    _shell_parts: list[_FinishedLine] = field(default_factory=list[_FinishedLine], init=False, repr=False)
+    """Finished `!` lines, saved once no run holds the conversation, into the one each started in."""
     plan_mode: SessionPlanMode[DepsT] = field(init=False)
     """Per-session plan-mode toggle (`/plan` and `Shift+Tab`), off by default."""
     permissions: tuple[AgentCapability[DepsT], ...] = field(init=False)
@@ -1775,6 +1796,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return await open_tasks(self.tasks)
         if len(args) != 2 or args[0] not in ('stop', 'background', 'resume'):
             raise ValueError('Usage: /tasks [stop|background|resume ID]')
+        if (stopped := self._stop_line(f'/tasks {args[0]} {args[1]}')) is not None:
+            return stopped
+        if (line := self.bang_lines.find(args[1])) is not None:
+            raise ValueError(f'A `!` line [{line.id}] can only be stopped.')
         target = self.tasks.resolve_target(args[1])
         if isinstance(target, BackgroundToolRecord):
             name = terminal_text(target.tool_name, keep='')
@@ -1986,7 +2011,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         try:
             # Commands and turns run here: a process-scoped plugin's host follows this session meanwhile.
             with handling(self.loader.live_session):
-                async with self.process.tasks.opened(view=self.tasks) as owner, self.shell_jobs.opened():
+                async with (
+                    self.process.tasks.opened(view=self.tasks) as owner,
+                    self.shell_jobs.opened(),
+                    self.bang_lines.opened(),
+                ):
                     if isinstance(self.agent, StockAgent):
                         self.session.delegations = owner
                     self.session.shell_jobs = self.shell_jobs
@@ -2002,6 +2031,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.session.delegations = None
             self.session.shell_jobs = None
             with CancelScope(shield=True):
+                # However the session ends, a finished line's output stays saved, as its footer said.
+                try:
+                    await self._save_shell_parts()
+                except Exception as exc:  # noqa: BLE001 -- a failed save must not stop the teardown.
+                    self.console.print(f'`!` output not saved: {exc}', style=theme.color(theme.WARNING), markup=False)
                 await self._close_tools()
             await self.forks.close()
             if self.terminal is not None:
@@ -2134,13 +2168,41 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Hand the terminal to a command or shell, restoring the editor afterwards."""
         return (self.editor.suspended if self.editor is not None else bare_screen)()
 
+    @asynccontextmanager
+    async def _line_terminal(self) -> AsyncGenerator[bool]:
+        """Whether a `!` line may have the terminal: once no menu, dialog or command has it, one line at a time.
+
+        `False` once this session no longer shows on the terminal.
+        """
+        while (editor := self.editor) is not None:
+            if editor.stepped_aside < 1:
+                async with self.screen.overlay():
+                    # Taken whole: nothing else stepped the editor aside while the line waited for its turn.
+                    if editor.stepped_aside == 1 and self.editor is editor:
+                        yield True
+                        return
+            await sleep(_LINE_TERMINAL_POLL)
+        yield False
+
     def run_now(self, text: str) -> bool:
-        """Run a `during_turn` command over a streaming turn instead of queueing it.
+        """Run a `during_turn` command, or a `!` line, over a streaming turn instead of queueing it.
 
         Key handlers call this from an input reader callback, which runs on the event loop but
         outside any task, so it hands the command to the turn's task rather than spawning one.
         """
-        if self._mid_turn_commands is None or not self.commands.runs_during_turn(text):
+        if self._mid_turn_commands is None:
+            return False
+        if (stopped := self._stop_line(text)) is not None:
+            # A line Esc doesn't reach stops at once: it needs no screen, so it waits for no menu or turn.
+            if self.editor is not None:
+                self.editor.notice = stopped
+            return True
+        if self._runs_beside(command := shell_command(text)):
+            # Out of `interrupts`, so Esc keeps stopping the turn: it runs as in the background.
+            assert command is not None
+            self._start_line(command, foreground=False)
+            return True
+        if not self.commands.runs_during_turn(text):
             return False
         self._mid_turn_commands.send_nowait(text)
         return True
@@ -2225,7 +2287,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             or self.tasks.running()
             or self.tasks.tools_busy(self.session.summary.id)
             or self.shell_jobs.busy(self.session.summary.id)
+            or self.bang_lines.busy()
         )
+
+    def promote_background(self) -> str:
+        """Ctrl+B: move a foreground `!` line to the background, else the turn's tasks or tool calls."""
+        return self.bang_lines.promote() or self.tasks.promote()
 
     def plugins_busy(self, text: str) -> bool:
         """Keep plugin-owned transports alive until all children using them settle."""
@@ -2303,6 +2370,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     async def _rewind(self) -> None:
         assert self.editor is not None
+        # Saved first, so a rewind that drops them drops them, as it drops any other history after its point.
+        await self._save_shell_parts()
         with self._handling_input():
             async with self.forks.busy(), self._released():
                 try:
@@ -2426,6 +2495,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             or self.shell_jobs.waiting(self.session.summary.id)
         ):
             return None
+        await self._save_shell_parts()
         with self._handling_input():
             async with self.forks.busy():
                 if await self._turn(None):
@@ -2457,11 +2527,15 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         return None
 
     async def _dispatch_input(self, text: str, *, batch: bool = False) -> bool:
+        await self._save_shell_parts()
         if (command := shell_command(text)) is not None:
-            async with self.forks.busy(), self._released():
-                parts = await self._shell_line(command)
-                if parts is not None:
-                    await self.session.commit_messages([*self.session.messages, ModelRequest(parts=parts)])
+            if self._runs_beside(command):
+                async with self.forks.busy():
+                    await self._bang_line(command)
+            else:
+                async with self.forks.busy(), self._released():
+                    self._finished(command, self.session.summary.id, await self._shell_line(command))
+            await self._save_shell_parts()
             return self.interrupts.exit_requested
         if is_command_input(text):
             return await self._command(text)
@@ -2502,7 +2576,61 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             linked=self.session.linked_root(folder),
         )
 
-    async def _shell_line(self, command: str) -> list[ModelRequestPart] | None:
+    def _runs_beside(self, command: str | None) -> bool:
+        """Whether `command` runs beside the live composer: a `!` line, not a `!!` one that takes the terminal."""
+        return command is not None and not command.startswith('!') and self.editor is not None and self.bang_lines.open
+
+    def _stop_line(self, text: str) -> str | None:
+        """Stop the `!` line `text` names as `/tasks stop ID`, returning the notice; `None` if it names none."""
+        words = text.split()
+        if len(words) != 3 or words[:2] != ['/tasks', 'stop'] or (line := self.bang_lines.find(words[2])) is None:
+            return None
+        line.cancel()
+        return f'Stopping `! {one_line(line.command)}` [{line.id}].'
+
+    def _finished(self, command: str, conversation_id: str, parts: list[ModelRequestPart] | None) -> None:
+        if parts:
+            self._shell_parts.append(_FinishedLine(command, conversation_id, parts))
+
+    def _start_line(self, command: str, *, foreground: bool) -> BangLine:
+        conversation_id = self.session.summary.id
+
+        async def execute(line: BangLine) -> None:
+            self._finished(command, conversation_id, await self._shell_line(command, line=line))
+
+        return self.bang_lines.start(command, execute, echo=foreground)
+
+    async def _bang_line(self, command: str) -> None:
+        """Run `command` beside the composer until it ends, Esc stops it, or Ctrl+B moves it to the background."""
+        line = self._start_line(command, foreground=True)
+        if not await self.interrupts.run(line.settled()):
+            line.cancel()
+            await line.done.wait()
+
+    async def _save_shell_parts(self) -> None:
+        """Save finished `!` lines' parts for the next prompt; only the read loop does, between runs."""
+        if not self._shell_parts or self.session.running:
+            return
+        finished, self._shell_parts = self._shell_parts, []
+        current = self.session.summary.id
+        for line in finished:
+            if line.conversation_id != current:
+                # Its conversation was cleared or switched away while it ran: its output stays out of this one.
+                _report_muted(
+                    f'Not saved: `! {one_line(line.command)}` ended after you left its conversation.', self.console
+                )
+        if parts := [part for line in finished if line.conversation_id == current for part in line.parts]:
+            try:
+                await self.session.commit_messages([*self.session.messages, ModelRequest(parts=parts)])
+            except BaseException:
+                # Kept for the next save, as a write that failed or was cancelled saved nothing.
+                self._shell_parts = [
+                    *(line for line in finished if line.conversation_id == current),
+                    *self._shell_parts,
+                ]
+                raise
+
+    async def _shell_line(self, command: str, *, line: BangLine | None = None) -> list[ModelRequestPart] | None:
         """Run a `!` line where the conversation's runs work, its sandbox, wrapper or this machine; return what to save."""
         session = self.session
         # What a run's workspace is chosen from: the agent's own capabilities, then the next run's.
@@ -2530,10 +2658,19 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         except Exception as exc:  # noqa: BLE001 -- a refused line, or a sandbox that cannot be opened, as when deleted, must not end the shell.
             self.console.print(error_message(exc), style=theme.color(theme.ERROR), markup=False)
             return None
+        if line is not None:
+            line.activity = ''
         if place is not None:
-            return await run_workspace_command(command, place=place, console=self.console, interrupts=self.interrupts)
+            return await run_workspace_command(
+                command, place=place, console=self.console, interrupts=self.interrupts, line=line
+            )
         return await run_shell_command(
-            command, console=self.console, interrupts=self.interrupts, cwd=Path(session.workspace)
+            command,
+            console=self.console,
+            interrupts=self.interrupts,
+            cwd=Path(session.workspace),
+            line=line,
+            released=self._line_terminal,
         )
 
     def _plain_followups(self) -> tuple[QueuedPrompt, ...]:
@@ -3127,6 +3264,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 self.show_model()
         if ended.outcome == 'completed' and override.model is None:
             self._measured_model = session_model
+        await self._save_shell_parts()
         return ended
 
 
