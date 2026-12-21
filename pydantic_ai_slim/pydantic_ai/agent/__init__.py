@@ -401,7 +401,7 @@ class _WrapRunHandoff:
     step_values: RunStepValues = dataclasses.field(default_factory=RunStepValues)
     """This run's `wrap_run` and `before_run` values, as its steps last left them (see `run_step_scope`)."""
     conversation_owner: str | None = None
-    """The capability whose code started the run, which holds its conversation with the model (see `conversation_owner`)."""
+    """The capability whose code started the run, which holds the run's conversation (see `conversation_owner`)."""
 
     async def do_run(self) -> AgentRunResult[Any]:
         with set_current_run_context(self.run_ctx):
@@ -611,8 +611,8 @@ async def _run_lifecycle_hooks(
         try:
             handoff.step_values[:] = _step_context_values(handoff.wrap_context)
             if all(var is not CONVERSATION_OWNER_VAR for var, _ in handoff.step_values):
-                # Unchanged from the caller's, so not among what `wrap_run` and `before_run` set, but still the run's own
-                # for a step taken while another run's values are current.
+                # Unchanged from the caller's, so not among what `wrap_run` and `before_run` set, but still the run's
+                # own for a step taken while another run's values are current.
                 handoff.step_values.append((CONVERSATION_OWNER_VAR, handoff.conversation_owner))
             yield _RunLifecycle(short_circuited=short_circuited, context_values=handoff.step_values)
         except BaseException as exc:

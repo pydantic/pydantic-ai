@@ -119,9 +119,7 @@ def system_prompts_below_operator_as_data(
         replace(
             m,
             parts=[
-                _system_prompt_as_instruction(part, part.source)
-                if is_lowered_system_prompt_part(part, owner)
-                else part
+                _system_prompt_as_instruction(part, part.source) if is_lowered_system_prompt_part(part, owner) else part
                 for part in m.parts
             ],
         )
