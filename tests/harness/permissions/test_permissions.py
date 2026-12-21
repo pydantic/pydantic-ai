@@ -5538,7 +5538,33 @@ class _RealpathRecorder(LocalWorkspaceBackend):
         return await super().realpath(path)
 
 
+class _WindowsLinkBackend(_WindowsBackend):
+    """A `'windows'` workspace in `C:\\project` where `link` leads to `secrets`."""
+
+    async def working_dir(self) -> str:
+        return 'C:\\project'
+
+    async def realpath(self, path: str) -> str:
+        return path.replace('C:\\project\\link\\', 'C:\\project\\secrets\\')
+
+
 class TestRulesMatchTheFileACallReaches:
+    @pytest.mark.parametrize('glob', ['secrets/*', 'C:/project/secrets/*', 'c:/PROJECT/Secrets/*'])
+    async def test_on_a_windows_workspace_a_link_into_a_denied_folder_is_denied(self, glob: str) -> None:
+        """The resolved file is matched relative to the working directory, or as a drive path by a glob with a drive."""
+
+        def save(path: str, content: str) -> str:
+            raise NotImplementedError
+
+        rules = [PermissionRule[None]('deny', tools=['save'], args={'path': glob})]
+        agent = _rules_agent(
+            _calls(('save', {'path': 'link\\key', 'content': 'x'})), rules, 'full', Tool(save, tool_kind=WRITE_FILE_KIND)
+        )
+
+        result = await agent.run('go', workspace=Workspace(_WindowsLinkBackend()))
+
+        assert result.output == 'A permission rule denied this file write, so it did not run. Do not retry it.'
+
     """An `'ask'` or `'deny'` rule on a `FileSystem` tool's `path` also matches the file the call reaches."""
 
     @pytest.mark.parametrize('managed', [False, True])
