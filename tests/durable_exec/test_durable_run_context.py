@@ -30,6 +30,7 @@ from pydantic import (
     SecretBytes,
     SecretStr,
     SerializerFunctionWrapHandler,
+    Tag,
     TypeAdapter,
     ValidationError,
     computed_field,
@@ -894,6 +895,224 @@ async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
     params = ToolsetCallToolParams('login', tool_args=shipped, ctx=ctx, tool=tool)
     revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
     assert _revealed(revalidated) == _revealed(validated)
+
+
+class LabelledKeyA(TypedDict):
+    kind: Literal['a']
+    key: SecretBytes
+
+
+class LabelledKeyB(TypedDict):
+    kind: Literal['b']
+    key: SecretBytes
+
+
+def labelled_secret(labelled: Annotated[LabelledKeyA, Tag('a')] | Annotated[LabelledKeyB, Tag('b')]) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_sends_secret_in_labelled_union(round_trip: bool):
+    """A secret in a `Tag`-labelled union choice crosses a durable boundary as its value, not as the mask.
+
+    A labelled union's `choices` are `(schema, label)` tuples, which the search for a parameter's secret
+    serializer must descend. Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([labelled_secret])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['labelled_secret']
+    validated = tool.args_validator.validate_python({'labelled': {'kind': 'b', 'key': b'text'}})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped == snapshot({'labelled': {'kind': 'b', 'key': b'text'}})
+
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams('labelled_secret', tool_args=shipped, ctx=ctx, tool=tool)
+    revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+    assert _revealed(revalidated) == _revealed(validated)
+
+
+class LabelledJsonA(BaseModel):
+    kind: Literal['a']
+    data: Json[list[str]]
+
+
+class LabelledJsonB(BaseModel):
+    kind: Literal['b']
+    data: Json[list[str]]
+
+
+def labelled_json(labelled: Annotated[LabelledJsonA, Tag('a')] | Annotated[LabelledJsonB, Tag('b')]) -> str:
+    return 'ok'  # pragma: no cover
+
+
+async def test_dump_json_function_args_dumps_json_in_labelled_union():
+    """A `Json` value in a `Tag`-labelled union choice is dumped as a JSON string, as elsewhere.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([labelled_json])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['labelled_json']
+    validated = tool.args_validator.validate_python({'labelled': {'kind': 'b', 'data': '["x"]'}})
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped == snapshot({'labelled': {'kind': 'b', 'data': '["x"]'}})
+
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams('labelled_json', tool_args=shipped, ctx=ctx, tool=tool)
+    revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+    assert _revealed(revalidated) == _revealed(validated)
+
+
+class LabelledComputedA(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    kind: Literal['a'] = 'a'
+    x: int
+
+    @computed_field
+    @property
+    def double(self) -> int:
+        return self.x * 2
+
+
+class LabelledComputedB(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    kind: Literal['b'] = 'b'
+    x: int
+
+    @computed_field
+    @property
+    def double(self) -> int:
+        return self.x * 2
+
+
+def labelled_computed(labelled: Annotated[LabelledComputedA, Tag('a')] | Annotated[LabelledComputedB, Tag('b')]) -> str:
+    return 'ok'  # pragma: no cover
+
+
+async def test_dump_json_function_args_round_trips_computed_fields_in_labelled_union():
+    """A computed field in a `Tag`-labelled union choice is left out with `round_trip=True`, as elsewhere.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([labelled_computed])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['labelled_computed']
+    validated = tool.args_validator.validate_python({'labelled': {'kind': 'b', 'x': 3}})
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=True)
+
+    assert dumped == snapshot({'labelled': {'kind': 'b', 'x': 3}})
+
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams('labelled_computed', tool_args=shipped, ctx=ctx, tool=tool)
+    revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+    assert _revealed(revalidated) == _revealed(validated)
+
+
+class LabelledReorderedA(BaseModel):
+    kind: Literal['a'] = 'a'
+    keys: dict[str, SecretBytes]
+
+    @field_serializer('keys')
+    def reverse(self, keys: dict[str, SecretBytes]) -> dict[str, SecretBytes]:
+        return dict(reversed(keys.items()))
+
+
+class LabelledReorderedB(BaseModel):
+    kind: Literal['b'] = 'b'
+    keys: dict[str, SecretBytes]
+
+    @field_serializer('keys')
+    def reverse(self, keys: dict[str, SecretBytes]) -> dict[str, SecretBytes]:
+        return dict(reversed(keys.items()))
+
+
+def labelled_reordering_serializer(
+    labelled: Annotated[LabelledReorderedA, Tag('a')] | Annotated[LabelledReorderedB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+async def test_dump_json_function_args_sends_secret_behind_a_reordering_serializer_in_labelled_union():
+    """A secret behind a field serializer in a `Tag`-labelled choice is sent revealed, in the serializer's order.
+
+    The serializer reverses the dict entries, and dict items pair by key, so each secret is revealed where its
+    key lands. Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([labelled_reordering_serializer])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['labelled_reordering_serializer']
+    validated = tool.args_validator.validate_python(
+        {'labelled': {'kind': 'b', 'keys': {'a': b'a-secret', 'b': b'b-secret'}}}
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped == snapshot({'labelled': {'kind': 'b', 'keys': {'b': b'b-secret', 'a': b'a-secret'}}})
+
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams('labelled_reordering_serializer', tool_args=shipped, ctx=ctx, tool=tool)
+    revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+    assert revalidated['labelled'].keys == {'a': SecretBytes(b'a-secret'), 'b': SecretBytes(b'b-secret')}
+
+
+class LabelledReversedListA(BaseModel):
+    kind: Literal['a'] = 'a'
+    keys: list[SecretBytes]
+
+    @field_serializer('keys', mode='wrap', when_used='json')
+    def reverse(self, keys: Any, handler: SerializerFunctionWrapHandler) -> list[Any]:
+        return list(reversed(handler(keys)))
+
+
+class LabelledReversedListB(BaseModel):
+    kind: Literal['b'] = 'b'
+    keys: list[SecretBytes]
+
+    @field_serializer('keys', mode='wrap', when_used='json')
+    def reverse(self, keys: Any, handler: SerializerFunctionWrapHandler) -> list[Any]:
+        return list(reversed(handler(keys)))
+
+
+def labelled_reversing_list_serializer(
+    labelled: Annotated[LabelledReversedListA, Tag('a')] | Annotated[LabelledReversedListB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+async def test_dump_json_function_args_keeps_a_secret_behind_a_reversing_list_serializer_masked_in_labelled_union():
+    """A secret in a list a JSON-only serializer reverses stays masked in a labelled choice, with one warning.
+
+    The serializer function over the secret puts the parameter among the secret-moving ones, so the list's
+    items are not paired by position: pairing them would reveal each secret at the other's place. Not a VCR
+    test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([labelled_reversing_list_serializer])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['labelled_reversing_list_serializer']
+    validated = tool.args_validator.validate_python({'labelled': {'kind': 'b', 'keys': [b'one', b'two']}})
+
+    with pytest.warns(
+        UserWarning,
+        match=(
+            "Tool 'labelled_reversing_list_serializer' will receive `'\\*\\*\\*\\*\\*\\*\\*\\*\\*\\*'` in place of "
+            "the secret at `labelled.keys` in its arguments, as its value can't be sent to the durable unit. "
+            'See https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments'
+        ),
+    ):
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped == snapshot({'labelled': {'kind': 'b', 'keys': ['**********', '**********']}})
 
 
 class Credential(BaseModel):

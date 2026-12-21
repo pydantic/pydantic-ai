@@ -32,6 +32,7 @@ from ._utils import (
     is_list,
     is_model_like,
     is_str_dict,
+    is_tuple,
     run_in_executor,
     takes_run_context,
 )
@@ -1049,7 +1050,8 @@ def _contains_schema(
     schema: Any, matches: Callable[[dict[str, Any]], bool], definitions: dict[str, Any], seen: set[str]
 ) -> bool:
     """Whether `schema` validates a value with a schema that `matches` anywhere, including in the `definitions`."""
-    if is_list(schema):
+    # A labelled union's `choices` are `(schema, label)` tuples, so a tuple is descended like a list.
+    if is_list(schema) or is_tuple(schema):
         return any(_contains_schema(item, matches, definitions, seen) for item in schema)
     if not is_str_dict(schema):
         return False
