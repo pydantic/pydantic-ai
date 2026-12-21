@@ -156,7 +156,7 @@ def main() -> None:
     # A waiver against an older release that the `--against` release doesn't hold is new since that release, as
     # when its PR waited in the merge queue across it. One the release holds shipped with its change, so a
     # finding firing again is a new change that needs a new waiver.
-    released_waivers = (
+    released_waivers: set[str] = (
         released_files(args.against, args.waivers)
         if any(release_version(waiver.against) < release_version(args.against) for waiver in waivers.values())
         else set()
