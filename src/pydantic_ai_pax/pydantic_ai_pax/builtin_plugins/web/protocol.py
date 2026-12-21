@@ -53,7 +53,7 @@ from pydantic_ai_harness.file_system import (
 from pydantic_ai_harness.permissions import PermissionAction
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent
 from pydantic_ai_harness.shell._jobs import metadata_exit_code
-from pydantic_ai_harness.sub_agents import DelegationOutcome, ParentMessagePart
+from pydantic_ai_harness.sub_agents import DelegationOutcome, ParentMessagePart, TaskOutputPart
 from pydantic_ai_pax.config import PermissionMode
 from pydantic_ai_pax.plugins import ForkEnd, ForkInfo, ForkStatus, PanelIcon, PluginOrigin, PluginStatus, QueuedInput
 from pydantic_ai_pax.runtime.eager_timing import NESTED_CALL
@@ -67,6 +67,7 @@ from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.write_diffs import WriteDiff
 from pydantic_ai_pax.ui.prompt.prompt_queue import InputKind, input_kind
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_result, native_stream_event
+from pydantic_ai_pax.ui.rendering.task_reports import task_report_body, task_report_label, task_report_outcome
 from pydantic_ai_pax.ui.rendering.tool_output import FileChangeTracker
 from pydantic_ai_pax.ui.rendering.usage_report import SessionUsage, format_cost, starts_turn
 
@@ -76,7 +77,7 @@ MONTY_TOOL = 'run_code'
 RESULT_CHARS = 20_000
 """The most of a tool result the browser receives; the model's copy is unchanged."""
 
-ItemKind = Literal['user', 'assistant', 'thinking', 'tool']
+ItemKind = Literal['user', 'assistant', 'thinking', 'tool', 'task_report']
 ToolState = Literal['running', 'done', 'error', 'interrupted']
 
 
@@ -1279,6 +1280,19 @@ def _end_turn(history: _HistoryEntriesContext) -> None:
         history.entries.append(TurnSummary(id=f'h{len(history.entries)}', usage=usage_info(history.usage)))
 
 
+def _task_report_item(part: TaskOutputPart, *, id: str) -> Item:
+    """A delivered or saved `TaskOutputPart` as a collapsible transcript item."""
+    outcome = task_report_outcome(part)
+    state: ToolState = 'done' if outcome == 'done' else 'interrupted' if outcome == 'cancelled' else 'error'
+    return Item(
+        id=id,
+        kind='task_report',
+        name=task_report_label(part),
+        text=_display_text(task_report_body(part)),
+        state=state,
+    )
+
+
 def _add_request_entries(history: _HistoryEntriesContext, request: ModelRequest, *, run_id: str | None) -> None:
     """Add `request`'s typed prompts, the first with `run_id`, and join its tool results to their calls."""
     for part in request.parts:
@@ -1288,6 +1302,8 @@ def _add_request_entries(history: _HistoryEntriesContext, request: ModelRequest,
                     user_item(part, id=f'h{len(history.entries)}', image_ids=history.image_ids, run_id=run_id)
                 )
                 run_id = None
+            case TaskOutputPart():
+                history.entries.append(_task_report_item(part, id=f'h{len(history.entries)}'))
             case ParentMessagePart():
                 # A task's message from the agent that delegated it, shown where the prompt it stands for was.
                 history.entries.append(Item(id=f'h{len(history.entries)}', kind='user', text=part.content))
@@ -1414,23 +1430,27 @@ class EventTranslator:
             for message in messages
         ]
 
+    def _enqueued_reports(self, event: EnqueuedMessagesEvent) -> list[ItemMessage]:
+        items: list[ItemMessage] = []
+        for message in event.messages:
+            if not isinstance(message, ModelRequest):
+                continue
+            for part in message.parts:
+                if isinstance(part, TaskOutputPart):
+                    self._count += 1
+                    items.append(ItemAdded(item=_task_report_item(part, id=f'live{self._count}')))
+        return items
+
     def _translate(self, event: AgentStreamEvent) -> list[ItemMessage]:
         event = native_stream_event(event) or event
+        if isinstance(event, EnqueuedMessagesEvent):
+            return self._enqueued_reports(event)
         if isinstance(event, PartStartEvent):
             return self._start(event)
         if isinstance(event, PartDeltaEvent):
             return self._delta(event)
-        if isinstance(event, SandboxCallStartedEvent):
-            call = event.call
-            parent = _parent(call.tool_call_id)
-            sub = SubCall(id=call.tool_call_id, name=call.tool_name, args=call.args_as_json_str())
-            return [] if parent is None else [SubCallAdded(id=parent, call=sub)]
-        if isinstance(event, SandboxCallFinishedEvent):
-            result = event.result
-            parent = _parent(result.tool_call_id)
-            state = tool_result_state(result)
-            done = SubCallDone(id=parent or '', call_id=result.tool_call_id, text=tool_result_text(result), state=state)
-            return [] if parent is None else [done]
+        if isinstance(event, (SandboxCallStartedEvent, SandboxCallFinishedEvent)):
+            return self._sandbox_call(event)
         if isinstance(event, FunctionToolCallEvent):
             part = event.part
             if part.tool_call_id in self._streamed:
@@ -1446,6 +1466,19 @@ class EventTranslator:
                 messages.append(ShellDone(id=result.tool_call_id, exit_code=exit_code))
             return messages
         return self._harness(event)
+
+    @staticmethod
+    def _sandbox_call(event: SandboxCallStartedEvent | SandboxCallFinishedEvent) -> list[ItemMessage]:
+        if isinstance(event, SandboxCallStartedEvent):
+            call = event.call
+            parent = _parent(call.tool_call_id)
+            sub = SubCall(id=call.tool_call_id, name=call.tool_name, args=call.args_as_json_str())
+            return [] if parent is None else [SubCallAdded(id=parent, call=sub)]
+        result = event.result
+        parent = _parent(result.tool_call_id)
+        state = tool_result_state(result)
+        done = SubCallDone(id=parent or '', call_id=result.tool_call_id, text=tool_result_text(result), state=state)
+        return [] if parent is None else [done]
 
     def _start(self, event: PartStartEvent) -> list[ItemMessage]:
         part = event.part

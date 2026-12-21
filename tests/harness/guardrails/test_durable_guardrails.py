@@ -349,7 +349,9 @@ async def test_a_deliberate_plain_data_replacement_is_not_rebuilt() -> None:
 
 
 async def test_a_carried_guard_error_does_not_outlive_its_run() -> None:
-    def refuse(prompt: str) -> bool:
+    # Async, so no worker thread runs it: anyio's worker holds the exception a sync guard raised until
+    # the thread gets past reporting it, which can be after the run ended and this test collected.
+    async def refuse(prompt: str) -> bool:
         raise InputBlocked('no')
 
     agent = Agent(FunctionModel(_respond), capabilities=[InputGuardrail(guard=refuse)])

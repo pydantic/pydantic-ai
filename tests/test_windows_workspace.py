@@ -6,6 +6,7 @@ How `Workspace` treats a `'windows'` backend's paths is checked everywhere, with
 from __future__ import annotations
 
 import codecs
+import ntpath
 import os
 import shutil
 import stat
@@ -30,8 +31,8 @@ from pydantic_ai.workspaces import (
     WorkspaceBackend,
     WorkspaceRef,
     WorkspaceTimeoutError,
+    host_realpath,
 )
-from pydantic_ai.workspaces._host import _realpath  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from pydantic_ai.workspaces.windows import (
     _job_objects,  # pyright: ignore[reportPrivateUsage]
@@ -288,15 +289,24 @@ def test_realpath_does_not_follow_a_link_to_a_network_share(monkeypatch: pytest.
             raise OSError(path)
         return links[path]
 
+    def abspath(path: str) -> str:
+        return ntpath.normpath(ntpath.join(r'C:\repo', path))
+
     resolved: list[str] = []
-    fake_os = SimpleNamespace(name='nt', readlink=readlink, path=SimpleNamespace(realpath=resolved.append))
+    fake_os = SimpleNamespace(
+        name='nt',
+        readlink=readlink,
+        path=SimpleNamespace(realpath=resolved.append, abspath=abspath),
+    )
     monkeypatch.setattr('pydantic_ai.workspaces._host.os', fake_os)
-    assert _realpath(r'C:\repo\docs\x\..\y') == r'\\attacker\share\y'
-    assert _realpath(r'C:\repo\lib\deep\z') == r'\\host\s\d\z'
-    assert _realpath(r'C:\repo\unc\z') == r'\\?\UNC\host\s\z'
+    assert host_realpath(r'C:\repo\docs\x\..\y') == r'\\attacker\share\y'
+    assert host_realpath(Path(r'docs\x\..\y')) == r'\\attacker\share\y'
+    assert host_realpath(r'C:docs\y') == r'\\attacker\share\y'
+    assert host_realpath(r'C:\repo\lib\deep\z') == r'\\host\s\d\z'
+    assert host_realpath(r'C:\repo\unc\z') == r'\\?\UNC\host\s\z'
     with pytest.raises(OSError, match='too many symbolic links'):
-        _realpath(r'C:\loop\z')
+        host_realpath(r'C:\loop\z')
     assert resolved == []
-    for unresolved in (r'C:\repo\lib\file', r'C:\gone\vendor', r'\\host\s\link'):
-        _realpath(unresolved)
-    assert resolved == [r'C:\repo\lib\file', r'C:\gone\vendor', r'\\host\s\link']
+    for unresolved in (r'C:\repo\lib\file', r'C:\gone\vendor', r'\\host\s', r'\\host\s\link'):
+        host_realpath(unresolved)
+    assert resolved == [r'C:\repo\lib\file', r'C:\gone\vendor', r'\\host\s', r'\\host\s\link']

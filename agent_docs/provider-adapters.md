@@ -73,6 +73,7 @@ What a provider's API requires, accepts or rejects is a fact about that provider
 - **The code that decides a provider fact carries a comment** naming the requirement, with a link to the API reference (or the SDK type) that states it. When the fact is a profile flag (see "Gate a capability on a profile flag" below), the comment goes where the flag is set, and the adapter branch that only reads the flag needs none. When the adapter itself encodes the fact, the comment goes on that branch. Examples: a marker only one provider accepts, a placeholder a provider needs under certain conditions, a setting that breaks prompt caching on one provider.
 - **And a test that pins it,** a recorded cassette where possible. A provider changing its behavior should then fail a test, not surface in a user's bug report.
 - **A fact without both is a review finding** in code the PR adds or changes. Adding citations and tests to existing branches is its own PR, like any other alignment (see the top of this file).
+- Silence or exempt a lossy-schema or compatibility warning on the claim that a dropped wire keyword or field is redundant only after a live probe confirms the provider treats the dropped keyword or field as redundant; schema theory alone does not establish provider behavior. Record that confirmed fact using the comment and test requirements above.
 
 ### One method per part type, one dispatch per message kind
 
