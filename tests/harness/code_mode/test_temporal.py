@@ -1748,6 +1748,13 @@ async def test_remote_turns_keep_the_session_after_a_syntax_error_the_server_wil
     assert _NOT_KEPT not in output
 
 
+async def test_remote_turns_bind_a_tool_passed_as_a_value(client: Client, workflow_id: str) -> None:
+    """A tool handed to a helper as a value binds inside the turn and runs as a direct call (#19083)."""
+    code = "async def apply(fn, value):\n    return await fn(value=value)\nawait apply(echo, value='hi')"
+    output = await _run(client, workflow_id, snippet_agents['default'], code)
+    assert output == 'hi'
+
+
 _CUT = '[the rest is not shown: a turn returns at most {} bytes]'
 
 

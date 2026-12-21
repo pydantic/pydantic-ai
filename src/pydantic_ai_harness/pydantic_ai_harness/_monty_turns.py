@@ -18,7 +18,7 @@ import base64
 import io
 import math
 import pickle
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
@@ -296,6 +296,8 @@ class TurnRequest:
     """Downgrade `'read-write'` mounts to `'read-only'` for this turn (e.g. while `PlanMode` is active)."""
     escaped: bool = False
     """The engine sends JSON with non-ASCII text escaped, as Azure Durable Task does; see `wire_bytes`."""
+    tool_names: tuple[str, ...] = ()
+    """The session's tool names: a lookup of one binds it as a callable value, as `MontyExecutor` does live."""
 
 
 @dataclass
@@ -499,7 +501,7 @@ async def _run_turn(
         else:
             assert request.resume is not None, 'a turn that loads a snapshot resumes it'
             snapshot = pauses.seen(await _resume(paused, request.resume))
-        snapshot = await _answer_in_turn(snapshot, pauses)
+        snapshot = await _answer_in_turn(snapshot, pauses, request.tool_names)
     except BaseException as error:
         failure = MontyFailure.from_error(error)
         # An activity cancelled while the snippet runs.
@@ -624,6 +626,21 @@ def _longest(texts: dict[str, str]) -> str:
     return max(texts, key=lambda key: len(texts[key]))
 
 
+def tool_value(name: str) -> Callable[..., object]:
+    """A value that binds `name` in the sandbox as that external function.
+
+    Resuming a name lookup with it makes later calls through the bound name suspend as calls to
+    `name`, exactly as a direct call does; the placeholder itself is never called on the host.
+    """
+
+    def placeholder(*args: object, **kwargs: object) -> object:
+        raise AssertionError(f'sandbox tool placeholder {name!r} was called on the host')
+
+    placeholder.__name__ = name
+    placeholder.__qualname__ = name
+    return placeholder
+
+
 def _shown(value: object) -> str:
     """`value` as the model would read it: a string as itself, anything else as its `repr`."""
     if isinstance(value, str):
@@ -635,11 +652,13 @@ def _shown(value: object) -> str:
 
 
 async def _answer_in_turn(
-    snapshot: AsyncSnapshot | MontyComplete, pauses: _Pauses
+    snapshot: AsyncSnapshot | MontyComplete, pauses: _Pauses, tool_names: tuple[str, ...]
 ) -> AsyncFunctionSnapshot | AsyncFutureSnapshot | MontyComplete:
     """Answer the pauses CodeMode answers the same way every time, without leaving the turn.
 
-    A name lookup is left undefined, so the sandbox raises `NameError`. An OS call other than a sleep
+    A name lookup for one of the session's tools binds that tool as a callable value, so a call
+    through it pauses as a direct call does; any other name lookup is left undefined, so the sandbox
+    raises `NameError`. An OS call other than a sleep
     is answered from the mounts, as CodeMode does without an `os_access` handler, which this path
     never has. Its arguments, such as a `PurePosixPath`, need not then cross the activity boundary.
     A call whose arguments `to_wire` cannot encode, or that take more than half of what a turn may
@@ -647,7 +666,10 @@ async def _answer_in_turn(
     """
     while True:
         if isinstance(snapshot, AsyncNameLookupSnapshot):
-            snapshot = pauses.seen(await snapshot.resume())
+            if snapshot.object_id is None and snapshot.variable_name in tool_names:
+                snapshot = pauses.seen(await snapshot.resume(value=tool_value(snapshot.variable_name)))
+            else:
+                snapshot = pauses.seen(await snapshot.resume())
         elif not isinstance(snapshot, AsyncFunctionSnapshot):
             return snapshot
         elif snapshot.is_os_function and snapshot.function_name not in SLEEP_FUNCTIONS:

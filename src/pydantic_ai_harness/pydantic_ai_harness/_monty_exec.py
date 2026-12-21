@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import sys
-from collections.abc import Awaitable, Callable, Container, Coroutine, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Container, Coroutine, Iterable, Iterator, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
@@ -71,6 +71,7 @@ try:
         from_wire,
         oversized,
         settled_data,
+        tool_value,
     )
 except ImportError as _import_error:  # pragma: no cover
     raise ImportError(
@@ -537,6 +538,8 @@ class TurnFeed:
     read_only_mounts: bool = False
     escaped: bool = False
     """Size turns with non-ASCII text escaped, as the engine sends them; see `wire_bytes`."""
+    valid_names: Iterable[str] = field(default_factory=frozenset[str])
+    """The session's tool names, carried on each request so a turn binds one used as a value."""
 
     async def start(self, code: str, type_check_stubs: str | None) -> TurnSnapshot:
         state = self.run_state.stored_state
@@ -549,6 +552,8 @@ class TurnFeed:
             type_check_stubs=type_check_stubs,
             read_only_mounts=self.read_only_mounts,
             escaped=self.escaped,
+            # Sorted: a durable replay rebuilds the request, and the recorded activity input must match.
+            tool_names=tuple(sorted(self.valid_names)),
         )
         return await self._turn(request)
 
@@ -568,6 +573,7 @@ class TurnFeed:
             resume=resume,
             read_only_mounts=self.read_only_mounts,
             escaped=self.escaped,
+            tool_names=tuple(sorted(self.valid_names)),
         )
         return await self._turn(request)
 
@@ -744,8 +750,14 @@ class MontyExecutor:
             state = await call_monty(self.portal, feed_start)
             while not isinstance(state, MontyComplete | TurnComplete):
                 if isinstance(state, AsyncNameLookupSnapshot):
-                    # Leave the name undefined so the sandbox raises `NameError`.
-                    state = await call_monty(self.portal, state.resume)
+                    if state.object_id is None and state.variable_name in self.valid_names:
+                        # Bind a tool name used as a value, so a call through it suspends as a direct call.
+                        state = await call_monty(
+                            self.portal, partial(state.resume, value=tool_value(state.variable_name))
+                        )
+                    else:
+                        # Leave the name undefined so the sandbox raises `NameError`.
+                        state = await call_monty(self.portal, state.resume)
                 elif isinstance(state, AsyncFunctionSnapshot | TurnFunctionSnapshot):
                     state = await self._handle_function(state)
                 else:

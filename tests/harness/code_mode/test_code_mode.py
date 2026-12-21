@@ -4888,6 +4888,86 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
         )
         assert result.return_value == 'recovered'
 
+    async def test_tool_passed_as_value_to_a_helper(self) -> None:
+        """A tool bound as a callable value runs through the helper as a direct call does (#19083)."""
+        snippets = [
+            "r = await list_items(cursor=None)\nr['items']",
+            'async def all_pages(fn):\n'
+            '    out = []; cursor = None\n'
+            '    while True:\n'
+            '        r = await fn(cursor=cursor)\n'
+            "        out.extend(r['items'])\n"
+            "        if r['next_cursor'] is None:\n"
+            '            return out\n'
+            "        cursor = r['next_cursor']\n"
+            'await all_pages(list_items)',
+        ]
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = sum(isinstance(p, ToolReturnPart) for m in messages for p in m.parts)
+            if done < len(snippets):
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': snippets[done]})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent: Agent[None, str] = Agent(FunctionModel(model), capabilities=[CodeMode()])
+
+        @agent.tool_plain
+        def list_items(cursor: str | None = None) -> dict[str, object]:
+            if cursor is None:
+                return {'items': [1, 2], 'next_cursor': 'p2'}
+            return {'items': [3], 'next_cursor': None}
+
+        result = await agent.run('go')
+        returns = [p.content for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+        assert returns == [[1, 2], [1, 2, 3]]
+
+    async def test_sequential_tool_passed_as_value_to_a_helper(self) -> None:
+        """A `sequential=True` tool passed as a value is settled per call, as a direct call is."""
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = sum(isinstance(p, ToolReturnPart) for m in messages for p in m.parts)
+            if done == 0:
+                code = 'async def call_it(fn):\n    return await fn(cursor=None)\nawait call_it(list_items)'
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': code})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent: Agent[None, str] = Agent(FunctionModel(model), capabilities=[CodeMode()])
+
+        @agent.tool_plain(sequential=True)
+        def list_items(cursor: str | None = None) -> dict[str, object]:
+            return {'items': [1, 2], 'next_cursor': None}
+
+        result = await agent.run('go')
+        returns = [p.content for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+        assert returns == [{'items': [1, 2], 'next_cursor': None}]
+
+    async def test_tool_passed_as_value_still_rejects_positional_args(self) -> None:
+        """Calling a tool through a value with positional args raises the direct call's `TypeError`."""
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = sum(isinstance(p, ToolReturnPart) for m in messages for p in m.parts)
+            if done == 0:
+                code = (
+                    'async def call_it(fn):\n'
+                    '    try:\n'
+                    '        await fn(1)\n'
+                    '    except TypeError as e:\n'
+                    '        return str(e)\n'
+                    'await call_it(add)'
+                )
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': code})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent: Agent[None, str] = Agent(FunctionModel(model), capabilities=[CodeMode()])
+
+        @agent.tool_plain
+        def add(a: int, b: int) -> int:
+            return a + b
+
+        result = await agent.run('go')
+        returns = [p.content for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+        assert returns == ['add() does not accept positional arguments; use keyword arguments']
+
     async def test_print_output_preserved_in_runtime_error(self) -> None:
         """When sandbox code prints before crashing, the print output is included
         in the ModelRetry error message so the model can use it for debugging."""
