@@ -75,6 +75,7 @@ from pydantic_ai.models._continuation import observe_continuation_segments
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage
 
+from ._deactivation import suspends_run
 from .abstract import (
     AbstractCapability,
     CapabilityOrdering,
@@ -354,7 +355,13 @@ class Instrumentation(AbstractCapability[Any]):
                 record_exception=False,
                 set_status_on_exception=False,
             ) as span,
-            _record_uncaught_errors(span, include_content=settings.include_content),
+            # A durable engine suspending this run is control flow, not a failure: at v5+ it leaves
+            # the span UNSET, as a deferral does on the tool span; older versions keep the ERROR shape.
+            _record_uncaught_errors(
+                span,
+                include_content=settings.include_content,
+                skip_errors=lambda error: settings.version >= 5 and suspends_run(ctx, error),
+            ),
             # Entered with the span and exited with it, so `_run_usage` ends up holding exactly
             # the usage this run recorded — nested runs report their own on their own spans.
             _usage_attribution.accumulate(self._run_usage),
@@ -790,7 +797,9 @@ class Instrumentation(AbstractCapability[Any]):
         the span is recording), records the exception and sets status `ERROR` on failure.
 
         A `SkipToolExecution` replacement is recorded as the result without marking the span as an
-        error. When `handle_tool_control_flow` is True, the helper additionally special-cases
+        error. So is an error the run's durable engine suspends the run with, at v5+: `suspends_run`
+        decides, and the span is left `UNSET` with nothing recorded. When
+        `handle_tool_control_flow` is True, the helper additionally special-cases
         `CallDeferred`/`ApprovalRequired` (deferrals are control flow, not errors) and records
         `ToolRetryError`'s retry prompt as the tool result before re-raising.
         Either way, a failure that makes the call or output be retried sets the retry attributes
@@ -841,14 +850,25 @@ class Instrumentation(AbstractCapability[Any]):
                 span.set_status(StatusCode.ERROR)
                 raise
             except BaseException as e:
-                _record_retry(span, names, e, run_context)
-                _record_exception(span, e, include_content=include_content)
-                span.set_status(StatusCode.ERROR)
+                self._record_tool_failure(span, e, run_context)
                 raise
 
             self._record_tool_result(span, result, serialize_result)
 
         return result
+
+    def _record_tool_failure(self, span: Span, error: BaseException, run_context: RunContext[Any]) -> None:
+        """Record an unexpected tool/output failure on its span, unless the durable engine suspends the run with it.
+
+        A suspension is control flow, not a failure, as a deferral is at v5+: `suspends_run` decides,
+        and the span is left `UNSET` with nothing recorded. Older versions keep the ERROR shape.
+        """
+        settings = self.settings
+        if settings.version >= 5 and suspends_run(run_context, error):
+            return
+        _record_retry(span, self._instrumentation_names, error, run_context)
+        _record_exception(span, error, include_content=settings.include_content)
+        span.set_status(StatusCode.ERROR)
 
     def _record_deferral(
         self, span: Span, exc: CallDeferred | ApprovalRequired, *, handle_tool_control_flow: bool

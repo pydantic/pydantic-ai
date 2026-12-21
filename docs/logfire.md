@@ -470,6 +470,7 @@ Note: The `modality` field is only included for image, audio, and video content 
 Builds on version 4 with improved handling of deferred tool calls:
 
 - [`CallDeferred`][pydantic_ai.exceptions.CallDeferred] and [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired] exceptions no longer record an exception event or set the span status to ERROR — the span is left as UNSET, since deferrals are control flow, not errors.
+- The error a durable engine suspends a run with (listed in its `control_flow_error_types`, such as pgtask's `TaskSuspended`) likewise leaves the tool and agent-run spans UNSET, since a suspension is control flow, not a failure.
 
 #### Version 6 (opt-in)
 

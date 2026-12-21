@@ -33,6 +33,8 @@ from absurd_sdk import (
 )
 from fastmcp import FastMCP
 from inline_snapshot import snapshot
+from logfire.testing import CaptureLogfire
+from opentelemetry.trace import StatusCode
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, ImageUrl, ToolReturn
@@ -41,6 +43,7 @@ from pydantic_ai.capabilities import (
     Capability,
     DurableTraits,
     DynamicCapability,
+    Instrumentation,
     ModelFallback,
     Toolset,
     durable_operation,
@@ -48,7 +51,13 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.durable_exec import _patches as patches
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.durable_exec._toolset import CallToolResult
-from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, UserError
+from pydantic_ai.exceptions import (
+    ModelHTTPError,
+    ModelRateLimitError,
+    ModelRetry,
+    PydanticAIDeprecationWarning,
+    UserError,
+)
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -67,6 +76,8 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai_harness import BackgroundTools
@@ -1464,6 +1475,46 @@ class TestDurableSleep:
             'a__sleep#2',
             'a__model.request#3',
         ]
+
+    @pytest.mark.parametrize('version, status', [(5, StatusCode.UNSET), (2, StatusCode.ERROR)])
+    async def test_a_suspending_attempt_is_not_an_error(
+        self, absurd: AsyncAbsurd, capfire: CaptureLogfire, version: int, status: StatusCode
+    ) -> None:
+        """A tool's `durable_sleep` suspends the task; that is control flow, not a failure.
+
+        At instrumentation v5 neither span reports it; at v2 both keep the ERROR shape deferrals had.
+        """
+        engine = AbsurdDurability()
+        if version == 2:
+            with pytest.warns(
+                PydanticAIDeprecationWarning, match=r'Instrumentation format versions 2, 3, and 4 are deprecated'
+            ):
+                instrumentation: Instrumentation = Instrumentation(settings=InstrumentationSettings(version=2))
+        else:
+            instrumentation = Instrumentation()
+        agent = Agent(TestModel(), name='a', capabilities=[engine, instrumentation])
+
+        @agent.tool_plain(durable=False)
+        async def wait_once() -> str:
+            await engine.durable_sleep(1)
+            return 'awake'
+
+        async with running_task_context(absurd):
+            with pytest.raises(SuspendTask):
+                await agent.run('go')
+
+        spans = capfire.exporter.exported_spans
+        run_span = next(s for s in spans if s.name.startswith(('invoke_agent', 'agent run')) and s.parent is None)
+        run_span_id = run_span.context.span_id if run_span.context is not None else None
+        tool_span = next(
+            s
+            for s in spans
+            if s.name.startswith(('execute_tool', 'running tool'))
+            and s.parent is not None
+            and s.parent.span_id == run_span_id
+        )
+        assert tool_span.status.status_code is status
+        assert run_span.status.status_code is status
 
 
 class TestRetryAfter:

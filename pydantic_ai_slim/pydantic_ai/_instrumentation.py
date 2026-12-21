@@ -1646,6 +1646,7 @@ def record_uncaught_errors(
     *,
     include_content: bool,
     event_attributes: Callable[[Exception], Mapping[str, AttributeValue]] | None = None,
+    skip_errors: Callable[[Exception], bool] | None = None,
 ) -> Generator[None]:
     """Record exceptions leaving `span`'s scope the way `use_span` would have.
 
@@ -1655,10 +1656,14 @@ def record_uncaught_errors(
     the span's whole scope -- the scope `use_span` covered -- not just the call that may fail, so
     that failures while finalizing the span still mark it. `event_attributes` adds attributes to the
     exception event for an error, for what the event needs to say even when content is withheld.
+    `skip_errors`, when given and true for an error, leaves the span unrecorded and the status
+    unset, for an error that is control flow rather than a failure.
     """
     try:
         yield
     except Exception as error:
+        if skip_errors is not None and skip_errors(error):
+            raise
         attributes = event_attributes(error) if event_attributes else None
         record_exception(span, error, include_content=include_content, escaped=False, attributes=attributes)
         set_error_status(span, error, include_content=include_content)

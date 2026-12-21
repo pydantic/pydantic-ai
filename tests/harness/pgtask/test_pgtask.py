@@ -20,11 +20,21 @@ pytest.importorskip('fastmcp')
 
 from fastmcp import FastMCP
 from inline_snapshot import snapshot
-from pgtask import Task, get_current_task
+from logfire.testing import CaptureLogfire
+from opentelemetry.trace import StatusCode
+from pgtask import Task, TaskSuspended, get_current_task
 
 from pydantic_ai import Agent, Tool, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, Capability, durable_operation
-from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, RunCancelled, ToolFailed, UserError
+from pydantic_ai.capabilities import AbstractCapability, Capability, Instrumentation, durable_operation
+from pydantic_ai.exceptions import (
+    ModelHTTPError,
+    ModelRateLimitError,
+    ModelRetry,
+    PydanticAIDeprecationWarning,
+    RunCancelled,
+    ToolFailed,
+    UserError,
+)
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -40,6 +50,8 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
@@ -348,6 +360,48 @@ class TestReplay:
         assert outputs == ['ok', 'ok']
         assert counter['calls'] == 1
         assert list(await checkpoints(pgtask_db, task_id)) == [('crash__model.request', 0)]
+
+    @pytest.mark.parametrize('version, status', [(5, StatusCode.UNSET), (2, StatusCode.ERROR)])
+    async def test_a_suspending_attempt_is_not_an_error(
+        self, pgtask_db: PGTaskDatabase, capfire: CaptureLogfire, version: int, status: StatusCode
+    ) -> None:
+        """A tool's `durable_sleep` suspends the task; that is control flow, not a failure.
+
+        At instrumentation v5 neither span reports it; at v2 both keep the ERROR shape deferrals had.
+        """
+        engine = PGTaskDurability()
+        if version == 2:
+            with pytest.warns(
+                PydanticAIDeprecationWarning, match=r'Instrumentation format versions 2, 3, and 4 are deprecated'
+            ):
+                instrumentation: Instrumentation = Instrumentation(settings=InstrumentationSettings(version=2))
+        else:
+            instrumentation = Instrumentation()
+        agent = Agent(TestModel(), name='a', capabilities=[engine, instrumentation])
+
+        @agent.tool_plain(durable=False)
+        async def wait_once() -> str:
+            await engine.durable_sleep(0.1)
+            return 'awake'
+
+        async def body(attempt: int) -> None:
+            with pytest.raises(TaskSuspended):
+                await agent.run('hi')
+
+        await run_in_task(pgtask_db, body)
+
+        spans = capfire.exporter.exported_spans
+        run_span = next(s for s in spans if s.name.startswith(('invoke_agent', 'agent run')) and s.parent is None)
+        run_span_id = run_span.context.span_id if run_span.context is not None else None
+        tool_span = next(
+            s
+            for s in spans
+            if s.name.startswith(('execute_tool', 'running tool'))
+            and s.parent is not None
+            and s.parent.span_id == run_span_id
+        )
+        assert tool_span.status.status_code is status
+        assert run_span.status.status_code is status
 
     async def test_run_identity_is_stable_across_attempts(self, pgtask_db: PGTaskDatabase) -> None:
         seen: list[tuple[str | None, str | None]] = []

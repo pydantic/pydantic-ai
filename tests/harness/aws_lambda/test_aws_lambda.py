@@ -29,6 +29,7 @@ from aws_durable_execution_sdk_python.serdes import DEFAULT_JSON_SERDES
 from inline_snapshot import snapshot
 from logfire.testing import CaptureLogfire
 from opentelemetry.sdk.metrics.export import ExponentialHistogramDataPoint, HistogramDataPoint
+from opentelemetry.trace import StatusCode
 
 from pydantic_ai import Agent, RunContext, RunUsage
 from pydantic_ai._run_context import get_current_run_context
@@ -46,6 +47,7 @@ from pydantic_ai.exceptions import (
     ModelHTTPError,
     ModelRateLimitError,
     ModelRetry,
+    PydanticAIDeprecationWarning,
     UserError,
 )
 from pydantic_ai.messages import (
@@ -62,6 +64,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
@@ -2046,6 +2049,51 @@ class TestReplayTelemetry:
 
         # The model request was replayed; the attempt ran, so it and its run are reported.
         assert _span_names(capfire) == snapshot(['execute_tool act', 'invoke_agent a'])
+
+    @pytest.mark.parametrize(
+        'version, tool_status',
+        [(5, StatusCode.UNSET), (2, StatusCode.ERROR)],
+    )
+    def test_a_suspending_attempt_is_not_an_error(
+        self, capfire: CaptureLogfire, version: int, tool_status: StatusCode
+    ) -> None:
+        """A tool's `durable_sleep` suspends the invocation; that is control flow, not a failure.
+
+        At instrumentation v5 neither span reports it; at v2 the tool span keeps the ERROR shape
+        deferrals had. The run span stays UNSET at both: `SuspendExecution` is a `BaseException`,
+        which the run span never records.
+        """
+        engine = AWSLambdaDurability()
+        if version == 2:
+            with pytest.warns(
+                PydanticAIDeprecationWarning, match=r'Instrumentation format versions 2, 3, and 4 are deprecated'
+            ):
+                instrumentation: Instrumentation = Instrumentation(settings=InstrumentationSettings(version=2))
+        else:
+            instrumentation = Instrumentation()
+        agent = Agent(TestModel(), name='a', capabilities=[engine, instrumentation])
+
+        @agent.tool_plain(durable=False)
+        async def wait_once() -> str:
+            await engine.durable_sleep(1)
+            return 'awake'
+
+        first = FakeDurableContext()
+        with pytest.raises(SuspendExecution):
+            run_durable(lambda: agent.run('go'), context=first)
+
+        spans = capfire.exporter.exported_spans
+        run_span = next(s for s in spans if s.name.startswith(('invoke_agent', 'agent run')) and s.parent is None)
+        run_span_id = run_span.context.span_id if run_span.context is not None else None
+        tool_span = next(
+            s
+            for s in spans
+            if s.name.startswith(('execute_tool', 'running tool'))
+            and s.parent is not None
+            and s.parent.span_id == run_span_id
+        )
+        assert tool_span.status.status_code is tool_status
+        assert run_span.status.status_code is StatusCode.UNSET
 
     def test_a_replayed_fallback_emits_no_attempt_spans(self, capfire: CaptureLogfire) -> None:
         """The failed attempt before a fallback was recorded when it ran."""
