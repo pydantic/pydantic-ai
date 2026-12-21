@@ -1,8 +1,9 @@
 """Deprecated: bounded background conversation naming, independent of foreground agent execution.
 
 Session naming is application policy (a resume-picker prompt, queue bounds, and a failure
-policy), so Pax now owns its own copy. This module is kept unchanged for existing imports
-and emits a `HarnessDeprecationWarning`; it will be removed in a future release.
+policy), so Pax now owns its own copy. This module is kept for existing imports and only
+receives fixes to how it frames the conversation. It emits a `HarnessDeprecationWarning`
+and will be removed in a future release.
 """
 
 from __future__ import annotations
