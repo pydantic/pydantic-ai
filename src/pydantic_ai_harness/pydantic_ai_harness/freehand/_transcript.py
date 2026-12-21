@@ -253,6 +253,11 @@ def _response_key(message: ModelResponse, *, from_json: bool = False) -> bytes:
     )
 
 
+def _request_key(message: ModelRequest, *, from_json: bool = False) -> bytes:
+    """Canonical bytes of `message`'s parts as projected to `transcript.json`, ignoring volatile timestamps."""
+    return b'\n'.join(_request_part_key(part, from_json=from_json) for part in message.parts)
+
+
 def _build_trusted_request_pool(messages: Sequence[ModelMessage]) -> dict[bytes, deque[ModelRequestPart]]:
     """Index untouched request parts from trusted history for single-use restoration."""
     pool: dict[bytes, deque[ModelRequestPart]] = {}
@@ -283,13 +288,6 @@ def _build_remaining_response_part_pool(
             for part in message.parts:
                 pool.setdefault(_response_part_key(part), deque()).append(part)
     return pool
-
-
-def _strip_reserved_metadata(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
-    if metadata is None or '__pydantic_ai__' not in metadata:
-        return metadata
-    remaining = {key: value for key, value in metadata.items() if key != '__pydantic_ai__'}
-    return remaining or None
 
 
 def _lower_untrusted_part(
@@ -405,10 +403,12 @@ def _apply_sanitized_batch(
 def _rebuild_sanitized_message(
     message: ModelMessage,
     message_index: int,
-    matched_responses: Mapping[int, ModelResponse],
+    matched: Mapping[int, ModelMessage],
     req_kept: Mapping[int, list[tuple[int, ModelRequestPart]]],
     resp_kept: Mapping[int, list[tuple[int, ModelResponsePart]]],
 ) -> ModelMessage | None:
+    if (untouched := matched.get(message_index)) is not None:
+        return untouched
     if isinstance(message, ModelRequest):
         if not (merged := req_kept[message_index]):
             return None
@@ -417,10 +417,8 @@ def _rebuild_sanitized_message(
             message,
             parts=[part for _, part in merged],
             instructions=None,
-            metadata=_strip_reserved_metadata(message.metadata),
+            metadata=None,
         )
-    if (untouched := matched_responses.get(message_index)) is not None:
-        return untouched
     if not (merged_resp := resp_kept[message_index]):
         return None
     merged_resp.sort(key=lambda item: item[0])
@@ -431,8 +429,29 @@ def _rebuild_sanitized_message(
         provider_details=None,
         provider_response_id=None,
         workspace_ref=None,
-        metadata=_strip_reserved_metadata(message.metadata),
+        metadata=None,
     )
+
+
+def _match_untouched_messages(
+    edited: Sequence[ModelMessage],
+    trusted: Sequence[ModelMessage],
+    trusted_responses: dict[bytes, deque[ModelResponse]],
+) -> dict[int, ModelMessage]:
+    """Map each edited message identical to a trusted one to that trusted message, single-use."""
+    trusted_requests: dict[bytes, deque[ModelRequest]] = {}
+    for message in trusted:
+        if isinstance(message, ModelRequest):
+            trusted_requests.setdefault(_request_key(message), deque()).append(message)
+    matched: dict[int, ModelMessage] = {}
+    for message_index, message in enumerate(edited):
+        if isinstance(message, ModelRequest):
+            bucket = trusted_requests.get(_request_key(message, from_json=True))
+        else:
+            bucket = trusted_responses.get(_response_key(message, from_json=True))
+        if bucket:
+            matched[message_index] = bucket.popleft()
+    return matched
 
 
 def _sanitize_edited_messages(
@@ -441,14 +460,10 @@ def _sanitize_edited_messages(
 ) -> list[ModelMessage]:
     """Sanitize an edited transcript while preserving untouched trusted messages and parts verbatim."""
     stripped_prefix = _strip_request_scoped_parts(trusted_prefix)
-    trusted_requests = _build_trusted_request_pool(stripped_prefix)
     trusted_responses = _build_trusted_response_pool(stripped_prefix)
-    matched_responses: dict[int, ModelResponse] = {}
-    for message_index, message in enumerate(edited):
-        if isinstance(message, ModelResponse) and (
-            bucket := trusted_responses.get(_response_key(message, from_json=True))
-        ):
-            matched_responses[message_index] = bucket.popleft()
+    matched = _match_untouched_messages(edited, stripped_prefix, trusted_responses)
+    matched_ids = {id(message) for message in matched.values()}
+    trusted_requests = _build_trusted_request_pool([m for m in stripped_prefix if id(m) not in matched_ids])
     trusted_response_parts = _build_remaining_response_part_pool(trusted_responses)
 
     req_kept: dict[int, list[tuple[int, ModelRequestPart]]] = {}
@@ -457,11 +472,13 @@ def _sanitize_edited_messages(
     batch_meta: list[tuple[int, int]] = []
     resolved_ids: set[str] = set()
     for message_index, message in enumerate(edited):
+        if message_index in matched:
+            continue
         if isinstance(message, ModelRequest):
             req_kept[message_index] = _partition_request_parts(
                 message, message_index, trusted_requests, batch, batch_meta
             )
-        elif message_index not in matched_responses:
+        else:
             resp_kept[message_index] = _partition_response_parts(
                 message, message_index, trusted_response_parts, batch, batch_meta, resolved_ids
             )
@@ -470,9 +487,7 @@ def _sanitize_edited_messages(
 
     sanitized: list[ModelMessage] = []
     for message_index, message in enumerate(edited):
-        if (
-            rebuilt := _rebuild_sanitized_message(message, message_index, matched_responses, req_kept, resp_kept)
-        ) is not None:
+        if (rebuilt := _rebuild_sanitized_message(message, message_index, matched, req_kept, resp_kept)) is not None:
             sanitized.append(rebuilt)
     return sanitized
 

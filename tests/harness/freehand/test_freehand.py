@@ -791,6 +791,40 @@ class TestFreehandEditableTranscript:
         rejected = _finished_spans(capfire, 'freehand transcript edit rejected')
         assert [dict(s.attributes or {})['pydantic_ai.freehand.reason'] for s in rejected] == ['invalid_structure']
 
+    @pytest.mark.moves_cache_prefix(reason='The edit drops an earlier exchange.')
+    async def test_edited_transcript_keeps_untouched_request_metadata(self, tmp_path: Path) -> None:
+        transcript_file = tmp_path / 'transcript.json'
+        kept_metadata = {'__pydantic_ai__': {'note': 1}, 'app': 'kept'}
+        prior_history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('DROPPED')], metadata={'app': 'dropped'}),
+            ModelResponse(parts=[TextPart('dropped reply')]),
+            ModelRequest(parts=[UserPromptPart('KEPT')], metadata=kept_metadata),
+            ModelResponse(parts=[TextPart('kept reply')]),
+        ]
+        step = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo t1'})])
+            if step == 2:
+                data = json.loads(transcript_file.read_text(encoding='utf-8'))
+                transcript_file.write_text(json.dumps(data[2:]), encoding='utf-8')
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo t2'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='transcript.json', meter=False)],
+        )
+        result = await agent.run('continue', message_history=prior_history)
+        assert result.output == 'done'
+        messages = result.all_messages()
+        assert 'DROPPED' not in str(messages)
+        kept = next(m for m in messages if isinstance(m, ModelRequest) and 'KEPT' in str(m.parts))
+        assert kept.metadata == kept_metadata
+
     async def test_edited_transcript_parses_off_the_event_loop(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1067,7 +1101,7 @@ class TestFreehandEditableTranscript:
         # `force_download`, dropping `s3://`, and stripping `__pydantic_ai__`.
         raw_msgs = result.all_messages()
         assert isinstance(raw_msgs[0], ModelRequest)
-        assert raw_msgs[0].metadata == {'app_key': 'kept'}
+        assert raw_msgs[0].metadata is None
         assert [p for p in raw_msgs[0].parts if isinstance(p, UserPromptPart)] == []
         edited_parts = [p for p in raw_msgs[0].parts if isinstance(p, FreehandEditedTranscriptPart)]
         assert len(edited_parts) == 1
@@ -1564,7 +1598,7 @@ class TestFreehandEditableTranscript:
         assert deltas[0].content == 'mode step 2'
         # Reserved metadata injected on the edited opening request was stripped while custom metadata stayed.
         assert isinstance(raw_msgs[0], ModelRequest)
-        assert raw_msgs[0].metadata == {'custom': 'kept'}
+        assert raw_msgs[0].metadata is None
         # Because the append-mode baseline and delta survived, step 3 keeps the stable initial instruction block
         # rather than re-sending the updated block in the standing instructions.
         assert 'mode step 1' in observed_instructions[2]
