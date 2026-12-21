@@ -759,7 +759,7 @@ async def _prepare_transcript_path(
 ) -> str:
     """Resolve the workspace path for `transcript.json`, restricting default metadata paths on POSIX."""
     if configured_path is not None:
-        return await workspace.resolve(configured_path)
+        return await workspace.resolve(resolve_transcript_path(configured_path, conversation_id))
     base = await metadata_dir(workspace, DEFAULT_TRANSCRIPT_SUBDIR)
     if conversation_id:
         segment = safe_segment(conversation_id)
@@ -879,7 +879,10 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
             raw = existing[:-3] + b',\n' + _dump_message_lines(_strip_request_scoped_parts(messages)) + b'\n]\n'
         else:
             raw = _dump_messages(messages)
-        await _write_transcript_bytes(ctx.workspace, workspace_path, raw, configured_path or workspace_path)
+        label = (
+            resolve_transcript_path(configured_path, conversation_id) if configured_path is not None else workspace_path
+        )
+        await _write_transcript_bytes(ctx.workspace, workspace_path, raw, label)
         return _TranscriptWriteResult(workspace_path=workspace_path, sha256=_sha256(raw), size_bytes=len(raw))
 
     @durable_operation('read_transcript')

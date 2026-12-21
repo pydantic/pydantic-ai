@@ -255,6 +255,126 @@ class TestFreehandBasics:
         assert len({p.parent.name for p in transcripts}) == 4
         assert (tmp_path / '.pydantic-ai-harness' / 'freehand' / 'a_b' / 'transcript.json').exists()
 
+    async def test_custom_transcript_path_with_conversation_id_isolates_concurrent_and_resumed_runs(
+        self, tmp_path: Path
+    ) -> None:
+        a_started = anyio.Event()
+        b_done = anyio.Event()
+        observed_a: list[list[ModelMessage]] = []
+        observed_instructions: dict[str, str] = {}
+
+        class _CoordinatedShell(AbstractCapability[object]):
+            async def after_tool_execute(
+                self,
+                ctx: RunContext[object],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+                result: object,
+            ) -> object:
+                if ctx.conversation_id == 'conv-a':
+                    a_started.set()
+                    await b_done.wait()
+                return result
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            first_req = messages[0]
+            assert isinstance(first_req, ModelRequest)
+            first_part = first_req.parts[0]
+            assert isinstance(first_part, UserPromptPart)
+            prompt = str(first_part.content)
+            if info.instructions is not None:
+                observed_instructions[prompt] = info.instructions
+            if prompt == 'task A':
+                observed_a.append(list(messages))
+                if len(observed_a) == 1:
+                    return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo from_a'}, tool_call_id='ca1')])
+                return ModelResponse(parts=[TextPart('done A')])
+            return ModelResponse(parts=[TextPart('done B')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[
+                _workspace_cap(tmp_path),
+                Freehand(transcript_path='state/{conversation_id}/transcript.json', meter=False),
+                _CoordinatedShell(),
+            ],
+        )
+
+        results: dict[str, str] = {}
+
+        async def run_a() -> None:
+            res = await agent.run('task A', conversation_id='conv-a')
+            results['a'] = res.output
+
+        async def run_b() -> None:
+            await a_started.wait()
+            res = await agent.run('task B', conversation_id='conv-b')
+            b_done.set()
+            results['b'] = res.output
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_a)
+            tg.start_soon(run_b)
+
+        assert results == {'a': 'done A', 'b': 'done B'}
+        assert 'state/conv-a/transcript.json' in observed_instructions['task A']
+        assert 'state/conv-b/transcript.json' in observed_instructions['task B']
+        assert (tmp_path / 'state' / 'conv-a' / 'transcript.json').exists()
+        assert (tmp_path / 'state' / 'conv-b' / 'transcript.json').exists()
+        # Run A never adopted Run B's conversation or emitted a transcript edit note.
+        assert all('task B' not in str(m) for m in observed_a[-1])
+        assert _note_texts(observed_a[-1]) == []
+
+        # Unsafe conversation_id characters are sanitized into one safe segment inside `{conversation_id}`.
+        await agent.run('task unsafe', conversation_id='a/b')
+        unsafe_files = sorted((tmp_path / 'state').rglob('transcript.json'))
+        assert len(unsafe_files) == 3
+        assert all(f.parent.parent == tmp_path / 'state' for f in unsafe_files)
+
+        # Sequential deferred-tool resume on the same configured template also stays isolated from another conversation.
+        resumed_seen: list[list[ModelMessage]] = []
+
+        def respond_defer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            first_req = messages[0]
+            assert isinstance(first_req, ModelRequest)
+            first_part = first_req.parts[0]
+            assert isinstance(first_part, UserPromptPart)
+            prompt = str(first_part.content)
+            if prompt == 'defer A':
+                resumed_seen.append(list(messages))
+                if len(resumed_seen) == 1:
+                    return ModelResponse(parts=[ToolCallPart('needs_ok', {}, tool_call_id='defer_a1')])
+                return ModelResponse(parts=[TextPart('resumed A')])
+            return ModelResponse(parts=[TextPart('finished C')])
+
+        defer_agent = Agent(
+            FunctionModel(respond_defer),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                _workspace_cap(tmp_path),
+                Freehand(transcript_path='state/{conversation_id}/transcript.json', meter=False),
+            ],
+        )
+
+        @defer_agent.tool_plain
+        def needs_ok() -> str:
+            raise CallDeferred()
+
+        paused = await defer_agent.run('defer A', conversation_id='conv-defer-a')
+        assert isinstance(paused.output, DeferredToolRequests)
+        other = await defer_agent.run('other C', conversation_id='conv-other-c')
+        assert other.output == 'finished C'
+        resumed = await defer_agent.run(
+            message_history=paused.all_messages(),
+            conversation_id='conv-defer-a',
+            deferred_tool_results=DeferredToolResults(calls={'defer_a1': 'approved'}),
+        )
+        assert resumed.output == 'resumed A'
+        assert all('other C' not in str(m) for m in resumed_seen[-1])
+        assert _note_texts(resumed.all_messages()) == []
+
     async def test_default_path_explicitly_passed_reuses_guidance(self, tmp_path: Path) -> None:
         seen_instructions: list[str] = []
 

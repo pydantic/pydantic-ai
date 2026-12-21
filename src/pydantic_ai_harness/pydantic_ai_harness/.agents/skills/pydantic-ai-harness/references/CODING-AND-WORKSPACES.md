@@ -75,8 +75,9 @@ except UserError as e:
 Minimal coding-agent alternative to `Coder` with zero extra dependencies: a short descriptive prompt, one
 `Shell(denied_commands=[], tools=['shell'])` tool, self-managed `transcript.json` inside `ctx.workspace`
 (`.pydantic-ai-harness/freehand/<conversation_id>/transcript.json`, git-ignored by default; custom paths are not
-git-ignored), a per-turn `FreehandMeterPart` status meter, spill-on-overflow `ToolOutputLimits` (40,000 chars, no
-extra spill-query tool), and prompt caching (`cache=True`). Automatic compaction is off by default.
+git-ignored and should include `{conversation_id}` when multiple conversations share a workspace), a per-turn
+`FreehandMeterPart` status meter, spill-on-overflow `ToolOutputLimits` (40,000 chars, no extra spill-query tool), and
+prompt caching (`cache=True`). Automatic compaction is off by default.
 
 ```python
 from pydantic_ai import Agent

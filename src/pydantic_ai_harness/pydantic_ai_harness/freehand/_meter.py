@@ -10,8 +10,7 @@ from typing import TYPE_CHECKING
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import InstructionCapabilityPart, ModelMessage, ModelRequest, OperatorSource, OperatorText
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness.compaction._context_window import resolve_context_window
-from pydantic_ai_harness.compaction._shared import estimate_context_tokens
+from pydantic_ai_harness.compaction import estimate_context_tokens, resolve_context_window
 
 if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext

@@ -84,6 +84,10 @@ def validate_transcript_path(path: str | None) -> str | None:
 def resolve_transcript_path(transcript_path: str | None, conversation_id: str | None) -> str:
     """Return the workspace-relative (or explicit) path of the editable `transcript.json`."""
     if transcript_path is not None:
+        if '{conversation_id}' in transcript_path:
+            if not conversation_id:  # pragma: no cover
+                raise UserError('`Freehand.transcript_path` with `{conversation_id}` requires a conversation ID.')
+            return transcript_path.replace('{conversation_id}', safe_segment(conversation_id))
         return transcript_path
     if conversation_id:
         return f'{METADATA_DIR}/{DEFAULT_TRANSCRIPT_SUBDIR}/{safe_segment(conversation_id)}/{TRANSCRIPT_FILENAME}'
