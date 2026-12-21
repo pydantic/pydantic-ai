@@ -187,7 +187,7 @@ and nothing else; a sandbox has whatever its provider configures. Three fields s
 |---|---|
 | `env` | Variables added to every command's environment, on top of the workspace's own. |
 | `denied_env_patterns` | Glob patterns (`fnmatch`) for variable names dropped from `env`. Mirrors `denied_commands`. |
-| `secret_env` | Secrets added like `env`, with their values masked in what the tools return. |
+| `secret_env` | Secrets added like `env`, with their values masked in what the tools return, or a function of the run context that returns them. |
 
 `denied_env_patterns` filters `Shell(env=)` only, not `LocalWorkspace(env=)`, so
 you can build `env` from a larger mapping and drop sensitive names on the way in.
@@ -222,6 +222,34 @@ from pydantic_ai_harness import Shell
 
 Shell(secret_env={'DEPLOY_TOKEN': 'tok-...'})
 ```
+
+When each run needs its own secrets, such as each user's token, pass a function that takes the
+run context and returns them. It can be sync or async:
+
+```python {names="defined"}
+from dataclasses import dataclass
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai_harness import Shell
+
+
+@dataclass
+class Deps:
+    deploy_token: str
+
+
+def secret_env(ctx: RunContext[Deps]) -> dict[str, str]:
+    return {'DEPLOY_TOKEN': ctx.deps.deploy_token}
+
+
+agent = Agent('anthropic:claude-opus-5-5', deps_type=Deps, capabilities=[Shell(secret_env=secret_env)])
+```
+
+The function is called on each tool call, so keep it cheap, and return the same values for the
+whole run: when a run checks on a background command, its output is masked with that run's values.
+Runs that share one agent each get their own secrets. Under [durable execution](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/)
+the function is called inside the durable unit that runs the tool, such as a Temporal activity, with
+the run context rebuilt there. A function can't be set from an [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/).
 
 Masking replaces exact occurrences of each value in what the tools return. It guards against a
 secret printed by accident, not against a command that transforms it (`base64`, `rev`, `cut`, JSON

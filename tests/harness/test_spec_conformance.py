@@ -56,7 +56,10 @@ OPT_OUT: dict[str, dict[str, str]] = {
         "Kept out of specs by `from_spec`: a spec-loaded instance uses the host run's model, the default browser and "
         'prose output.',
     ),
-    'Coder': {'workspace': "Deprecated and ignored: the working directory is the workspace capability's."},
+    'Coder': {
+        'workspace': "Deprecated and ignored: the working directory is the workspace capability's.",
+        'secret_env': 'Credentials, which a spec keeps out of `Coder`: its spec only turns bundled parts on or off.',
+    },
     'DaytonaSandbox': {'client': _RUNTIME_ONLY},
     'E2BSandbox': {'client': _RUNTIME_ONLY, 'network': 'The deprecated name of `network_options`.'},
     'KubernetesSandbox': {'defer_loading': _NO_DEFERRED_WORKSPACE},

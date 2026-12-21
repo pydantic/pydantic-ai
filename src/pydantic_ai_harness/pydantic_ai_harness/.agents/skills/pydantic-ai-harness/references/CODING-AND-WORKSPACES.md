@@ -375,7 +375,8 @@ Parameters: `denied_commands` (default `rm`, `rmdir`, `mkfs`, `dd`, `format`, `s
 (per-file `ulimit -f`), `max_log_bytes=100_000_000` (see below), `persist_cwd=False` (sticky `cd`),
 `allow_interactive=False`, `env`, `denied_env_patterns`, `secret_env` (added like `env`; exact occurrences
 masked as `[REDACTED:<name>]` in tool results, so not a value a command encodes or slices, nor logs the
-model reads with file tools; short values are masked everywhere).
+model reads with file tools; short values are masked everywhere; or a function of the run context, sync or async,
+called on each tool call, for per-run secrets such as a user's token from `ctx.deps`).
 
 - `max_log_bytes` bounds `start_command` and `shell` logs, including with `tools=['shell']`: a log past
   it is emptied and gets a `[Log exceeded max_log_bytes=...]` notice while the command keeps running.

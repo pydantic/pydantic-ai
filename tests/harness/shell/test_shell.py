@@ -2674,6 +2674,38 @@ class TestShellSecretEnv:
         assert output.startswith('[... output truncated, 112 earlier bytes omitted]\n\nwww')
         assert 'BBBB' not in output
 
+    async def test_secret_env_function_gives_each_concurrent_run_its_own_secrets(self, tmp_path: Path) -> None:
+        """One agent serving two users at once injects and masks each run's own token, never the other's."""
+        resolved: list[str] = []
+        both_resolved = anyio.Event()
+
+        async def secret_env(ctx: RunContext[str]) -> Mapping[str, str]:
+            # Each run waits here until the other resolved too, so both calls are in flight on the shared toolset.
+            resolved.append(ctx.deps)
+            if len(resolved) == 2:
+                both_resolved.set()
+            await both_resolved.wait()
+            return {'USER_TOKEN': ctx.deps}
+
+        command = 'printf "token=%s" "$USER_TOKEN"'
+        agent = Agent(
+            scripted_model([('run_command', {'command': command})]),
+            deps_type=str,
+            capabilities=[Shell(secret_env=secret_env), LocalWorkspace(tmp_path)],
+        )
+        outputs: dict[str, str] = {}
+
+        async def run(token: str) -> None:
+            outputs[token] = (await agent.run('Use the tools', deps=token)).output
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run, 'tok-alice-1')
+            tg.start_soon(run, 'tok-bob-22')
+        assert outputs == {
+            'tok-alice-1': '[stdout]\ntoken=[REDACTED:USER_TOKEN]',
+            'tok-bob-22': '[stdout]\ntoken=[REDACTED:USER_TOKEN]',
+        }
+
     def test_repr_hides_secret_env(self) -> None:
         assert _SECRET not in repr(Shell(secret_env={'TMP_TOKEN': _SECRET}))
 

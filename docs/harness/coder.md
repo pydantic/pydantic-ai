@@ -115,6 +115,22 @@ agent = Agent(
 
 Don't pass `os.environ`: that hands the model's commands every secret in the process, LLM API keys included.
 
+For credentials that differ per run, such as each user's token, pass `secret_env=` instead. It is handed to the
+bundled `Shell`, so the values reach `shell` commands and are masked in what the tool returns. It takes a mapping
+or a function of the run context; see [Shell](shell.md#environment-control):
+
+```python {names="defined"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai_harness.coder import Coder
+
+agent = Agent(
+    '{{ anthropic:large }}',
+    deps_type=str,
+    capabilities=[LocalWorkspace('.'), Coder[str](secret_env=lambda ctx: {'GH_TOKEN': ctx.deps})],
+)
+```
+
 ## Sharing a workspace
 
 A workspace outlives the run that used it. To continue the conversation in the same files, pass its messages:

@@ -72,6 +72,7 @@ from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits, wrapped_up_by
 from tests.harness._authority import untrusted
 from tests.harness._bundled_skills import shrink_bundled_skills_budget
 from tests.harness._strict_requests import PROVIDERS, capturing_model, strict_tools
+from tests.harness._tool_calls import scripted_model
 from tests.workspace_fakes import FakeWorkspace, FilesystemOnlyWorkspaceBackend
 
 
@@ -654,6 +655,24 @@ async def test_coder_custom_sub_agents_keeps_delegation_guidance(tmp_path: Path,
     parts = model.last_model_request_parameters.instruction_parts or []
     text = '\n'.join(part.content for part in parts)
     assert ("Don't spawn sub-agents with `spawn_worker`" in text) is delegates_unprompted
+
+
+async def test_coder_masks_a_per_run_secret_env_in_its_shell(tmp_path: Path) -> None:
+    """`Coder(secret_env=)` reaches its `shell` tool: the run's token is in the command's environment and masked."""
+    coder = Coder[str](
+        repo_context=False,
+        skills=False,
+        sub_agents=False,
+        secret_env=lambda ctx: {'DEPLOY_TOKEN': ctx.deps},
+    )
+    agent = Agent(
+        scripted_model([('shell', {'command': 'printf "token=%s\\n" "$DEPLOY_TOKEN"'})]),
+        deps_type=str,
+        capabilities=[LocalWorkspace(tmp_path), coder],
+    )
+    output = (await agent.run('go', deps='tok-carol-333')).output
+    assert output.startswith('token=[REDACTED:DEPLOY_TOKEN]\n')
+    assert 'tok-carol-333' not in output
 
 
 def test_coder_members_and_parameters() -> None:

@@ -12,7 +12,7 @@ from pydantic_ai_harness.shell._events import (
     ShellLaunchTool,
 )
 from pydantic_ai_harness.shell._persistent import MAX_FOREGROUND_WAIT
-from pydantic_ai_harness.shell._toolset import RUN_SCOPED_TOOL_NAMES, SHELL_TOOL_NAMES, ShellToolset
+from pydantic_ai_harness.shell._toolset import RUN_SCOPED_TOOL_NAMES, SHELL_TOOL_NAMES, SecretEnvFunc, ShellToolset
 from pydantic_ai_harness.shell._watcher import ShellJobFinishedPart, ShellJobReports, ShellJobWatcher
 
 __all__ = [
@@ -27,6 +27,7 @@ __all__ = [
     'CommandFinishedEvent',
     'CommandOutputEvent',
     'CommandStartedEvent',
+    'SecretEnvFunc',
     'Shell',
     'ShellJobFinishedPart',
     'ShellJobReports',

@@ -11,10 +11,11 @@ import shlex
 import uuid
 import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
-from typing import Annotated, Any, NoReturn
+from typing import Annotated, Any, NoReturn, TypeAlias
 
 import anyio
 from pydantic import AliasChoices, Field
@@ -146,6 +147,55 @@ _WINDOWS_JOB_HINT = (
 NO_JOB_NOTIFICATION_HINT = 'No notification arrives when a background job finishes.'
 """What the `shell` description says about finished jobs; a watcher replaces it when it notifies automatically."""
 
+SecretEnvFunc: TypeAlias = Callable[[RunContext[AgentDepsT]], Mapping[str, str] | Awaitable[Mapping[str, str]]]
+"""A function of the run context, sync or async, that returns the `secret_env` mapping for a tool call."""
+
+
+class _Secrets:
+    """One tool call's `secret_env`: the variables it adds to the command environment and the values it masks."""
+
+    def __init__(self, secret_env: Mapping[str, str] | None) -> None:
+        self.env = dict(secret_env) if secret_env is not None else None
+        masked = {name: value for name, value in (secret_env or {}).items() if value}
+        self.values = list(masked.values())
+        self.masks = [f'[REDACTED:{name}]' for name in masked]
+        self.encoded = [value.encode() for value in self.values]
+
+    def redact(self, text: str) -> str:
+        """`text` with every occurrence of a secret masked; overlapping occurrences form one masked span.
+
+        Spans are found in the original text, so masking one secret cannot leave part of another that overlaps it.
+        At a shared start, the longest span names the mask.
+        """
+        parts: list[str] = []
+        end = 0
+        for start, negative_length, number in secret_spans(text, self.values):
+            if start >= end:
+                parts += [text[end:start], self.masks[number]]
+            end = max(end, start - negative_length)
+        return ''.join(parts) + text[end:]
+
+    def redact_tail(self, text: str, max_chars: int) -> str:
+        """`text` masked, or as much of its end as a `max_chars` cap needs, so masking a large output costs little.
+
+        The end starts after any secret it would split. It grows while masking leaves it no longer than the cap,
+        as a run of overlapping secrets masks to one span, so the cap still sees all it would keep.
+        """
+        window = (max_chars + 1) * max(map(len, self.values))
+        while True:
+            start = past_secrets(text, max(0, len(text) - window), self.values)
+            masked = self.redact(text[start:])
+            if not start or len(masked) > max_chars:
+                return masked
+            window *= 2
+
+
+_CALL_SECRETS: ContextVar[_Secrets | None] = ContextVar('_CALL_SECRETS', default=None)
+"""The secrets `ShellToolset.call_tool` resolved for the tool call running in this task.
+
+Set per call, not on the toolset, because one toolset serves every concurrent run of an agent.
+"""
+
 
 class ShellToolset(FunctionToolset[AgentDepsT]):
     """Gives an agent the ability to execute shell commands in the run's workspace.
@@ -176,7 +226,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         max_log_bytes: int | None = None,
         env: Mapping[str, str] | None = None,
         denied_env_patterns: Sequence[str] = (),
-        secret_env: Mapping[str, str] | None = None,
+        secret_env: Mapping[str, str] | SecretEnvFunc[AgentDepsT] | None = None,
         tools: Sequence[str] = RUN_SCOPED_TOOL_NAMES,
         cwd: Path | None = None,
         id: str | None = None,
@@ -206,11 +256,9 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         self._allow_interactive = allow_interactive
         self._env = dict(env) if env is not None else None
         self._denied_env_patterns = list(denied_env_patterns)
-        self._secret_env = dict(secret_env) if secret_env is not None else None
-        secrets = {name: value for name, value in (secret_env or {}).items() if value}
-        self._secret_values = list(secrets.values())
-        self._secret_masks = [f'[REDACTED:{name}]' for name in secrets]
-        self._secret_bytes = [value.encode() for value in self._secret_values]
+        self._secret_env_func = secret_env if callable(secret_env) else None
+        # The secrets of every call when `secret_env` is a mapping, and of none when it is a function.
+        self._secrets = _Secrets(None if callable(secret_env) else secret_env)
         self._tools = tuple(tools)
         # Each workspace's job directory, looked up on its first command; weak, so no finished run's workspace is kept.
         self._jobs_dirs: weakref.WeakKeyDictionary[Workspace, str] = weakref.WeakKeyDictionary()
@@ -277,7 +325,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             allow_interactive=self._allow_interactive,
             env=self._env,
             denied_env_patterns=self._denied_env_patterns,
-            secret_env=self._secret_env,
+            secret_env=self._secrets.env if self._secret_env_func is None else self._secret_env_func,
             tools=self._tools,
             id=self.id,
         )
@@ -313,17 +361,25 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         capped; a future tool returning rich `ToolReturn.content` needs this
         seam extended.
         """
+        secrets = self._secrets
+        if self._secret_env_func is not None:
+            # Called on each tool call, so a toolset shared by concurrent runs never holds one run's secrets.
+            resolved = self._secret_env_func(ctx)
+            secrets = _Secrets(await resolved if isinstance(resolved, Awaitable) else resolved)
+        token = _CALL_SECRETS.set(secrets)
         try:
             result: object = await super().call_tool(name, tool_args, ctx, tool)
         except (ModelRetry, ToolFailed) as exc:
-            if (masked := self._redact(exc.message)) == exc.message:
+            if (masked := secrets.redact(exc.message)) == exc.message:
                 raise
             raise type(exc)(masked) from None
+        finally:
+            _CALL_SECRETS.reset(token)
         text = result.return_value if is_tool_return(result) else result
         if not isinstance(text, str):
             return result
-        if self._secret_values:
-            text = self._redact_tail(text)
+        if secrets.values:
+            text = secrets.redact_tail(text, self._max_output_chars)
         capped = truncate_tail(text, self._max_output_chars)
         # A cap too small for the marker leaves a bare tail, which reads as a command's own output.
         bare_tail = capped != text and not capped.startswith(TRUNCATION_MARKER_START)
@@ -336,33 +392,10 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             return ToolReturn(capped, metadata={TRUNCATED_METADATA_KEY: True})
         return capped
 
-    def _redact_tail(self, text: str) -> str:
-        """`text` masked, or as much of its end as the output cap needs, so masking a large output costs little.
-
-        The end starts after any secret it would split. It grows while masking leaves it no longer than the cap,
-        as a run of overlapping secrets masks to one span, so the cap still sees all it would keep.
-        """
-        window = (self._max_output_chars + 1) * max(map(len, self._secret_values))
-        while True:
-            start = past_secrets(text, max(0, len(text) - window), self._secret_values)
-            masked = self._redact(text[start:])
-            if not start or len(masked) > self._max_output_chars:
-                return masked
-            window *= 2
-
-    def _redact(self, text: str) -> str:
-        """`text` with every occurrence of a secret masked; overlapping occurrences form one masked span.
-
-        Spans are found in the original text, so masking one secret cannot leave part of another that overlaps it.
-        At a shared start, the longest span names the mask.
-        """
-        parts: list[str] = []
-        end = 0
-        for start, negative_length, number in secret_spans(text, self._secret_values):
-            if start >= end:
-                parts += [text[end:start], self._secret_masks[number]]
-            end = max(end, start - negative_length)
-        return ''.join(parts) + text[end:]
+    def _call_secrets(self) -> _Secrets:
+        """The secrets of the tool call running now; a tool method called outside `call_tool` gets a mapping's."""
+        secrets = _CALL_SECRETS.get()
+        return self._secrets if secrets is None else secrets
 
     def _resolve_env(self) -> dict[str, str] | None:
         """The variables handed to the workspace for each command, on top of its own environment.
@@ -371,13 +404,14 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         `None` adds nothing. An explicit `env` is added, minus names that match
         `denied_env_patterns` (glob, via `fnmatch`), then `secret_env`, which the patterns do not filter.
         """
-        if self._env is None and self._secret_env is None:
+        secrets = self._call_secrets()
+        if self._env is None and secrets.env is None:
             return None
         return {
             name: value
             for name, value in (self._env or {}).items()
             if not any(fnmatch.fnmatchcase(name, pattern) for pattern in self._denied_env_patterns)
-        } | (self._secret_env or {})
+        } | (secrets.env or {})
 
     async def _cwd_for(self, ctx: RunContext[AgentDepsT]) -> str:
         """The absolute workspace directory the next `start_command` command starts in."""
@@ -624,6 +658,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             timeout: Seconds to wait in foreground mode (default: the configured timeout).
         """
         self._check_command(command)
+        secrets = self._call_secrets()
         return await run_persistent_command(
             ctx,
             command,
@@ -634,8 +669,8 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             mode=mode,
             timeout=self._default_timeout if timeout is None else timeout,
             log_limit=self._max_log_bytes,
-            secrets=self._secret_bytes,
-            redact=self._redact,
+            secrets=secrets.encoded,
+            redact=secrets.redact,
         )
 
     @recoverable
@@ -683,8 +718,9 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
     async def _read_bg_output(self, job: Job) -> tuple[str, str]:
         """The retained tail of a background command's stdout and stderr logs."""
         limit = self._max_output_chars * _OUTPUT_BYTES_PER_CHAR
-        stdout = await job.tail(job.output_path, limit, secrets=self._secret_bytes)
-        stderr = await job.tail(job.stderr_path, limit, secrets=self._secret_bytes)
+        secrets = self._call_secrets().encoded
+        stdout = await job.tail(job.output_path, limit, secrets=secrets)
+        stderr = await job.tail(job.stderr_path, limit, secrets=secrets)
         return stdout.decode('utf-8', errors='replace'), stderr.decode('utf-8', errors='replace')
 
     @recoverable

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, get_args
@@ -33,7 +33,7 @@ from pydantic_ai_harness.detect_loops import DetectLoops
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.repo_context import RepoContext
-from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT, Shell
+from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT, SecretEnvFunc, Shell
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.skills._loader import DiscoveryBudget
 from pydantic_ai_harness.sub_agents import SubAgents, TaskControl
@@ -361,6 +361,9 @@ class Coder(CombinedCapability[AgentDepsT]):
             the parent's budget and can still spend the last request on its own answer, causing the
             parent to raise. Pass a `WrapUpAtLimits` to use it in place of the bundled one, or `False`
             to leave it out, such as when the agent binds its own.
+        secret_env: Passed to the bundled `Shell(secret_env=...)`: secrets added to each `shell` command's
+            environment and masked in what the tool returns, or a function of the run context that returns
+            them, for secrets that differ per run.
     """
 
     def __init__(
@@ -381,6 +384,7 @@ class Coder(CombinedCapability[AgentDepsT]):
         max_image_side: int | None = MAX_IMAGE_SIDE,
         detect_loops: bool | DetectLoops[AgentDepsT] = True,
         wrap_up_at_limits: bool | WrapUpAtLimits[AgentDepsT] = True,
+        secret_env: Mapping[str, str] | SecretEnvFunc[AgentDepsT] | None = None,
     ) -> None:
         if autonomy not in get_args(Autonomy):
             raise ValueError(f'`autonomy` must be one of {", ".join(map(repr, get_args(Autonomy)))}, not {autonomy!r}.')
@@ -426,6 +430,7 @@ class Coder(CombinedCapability[AgentDepsT]):
                 allow_interactive=True,
                 # No env patterns: the workspace, not the host process, supplies the command environment.
                 tools=['shell'],
+                secret_env=secret_env,
             ),
         ]
         if bundled_repo_context is not None:

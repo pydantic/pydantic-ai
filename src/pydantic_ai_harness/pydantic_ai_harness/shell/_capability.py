@@ -23,7 +23,7 @@ from pydantic_ai_harness._workspace import WorkingDirWorkspace, require_workspac
 from pydantic_ai_harness.announce_working_directory import AnnounceWorkingDirectory
 from pydantic_ai_harness.announce_working_directory._capability import LoadedWorkingDirectory
 from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT
-from pydantic_ai_harness.shell._toolset import RUN_SCOPED_TOOL_NAMES, ShellToolset
+from pydantic_ai_harness.shell._toolset import RUN_SCOPED_TOOL_NAMES, SecretEnvFunc, ShellToolset
 
 _DEFAULT_DENIED_COMMANDS: tuple[str, ...] = (
     'rm',
@@ -157,14 +157,20 @@ class Shell(AbstractCapability[AgentDepsT]):
     provider-credential denylist.
     """
 
-    secret_env: Mapping[str, str] | None = field(default=None, kw_only=True, repr=False)
+    secret_env: Mapping[str, str] | SecretEnvFunc[AgentDepsT] | None = field(default=None, kw_only=True, repr=False)
     """Secrets added to every command's environment, like `env`, and masked in what the tools return.
 
-    Exact occurrences of each value are replaced with `[REDACTED:<name>]` in tool results and retry or failure
-    messages before the model sees them. This guards against a secret printed by accident, not against a command
-    that transforms or splits it, and a short or common value is masked everywhere it appears.
-    `denied_env_patterns` does not filter these. Log files, which the model can read with other tools, and the
-    persistent `shell` tool's events hold the raw output.
+    Exact occurrences of each value are replaced with `[REDACTED:<name>]` in tool results, the persistent `shell`
+    tool's output events, and retry or failure messages before the model sees them. This guards against a secret
+    printed by accident, not against a command that transforms or splits it, and a short or common value is masked
+    everywhere it appears. `denied_env_patterns` does not filter these. Log files, which the model can read with
+    other tools, hold the raw output.
+
+    For secrets that differ per run, such as each user's own token, pass a function of the run context, sync or
+    async, that returns the mapping. It is called on each tool call, so keep it cheap (read `ctx.deps`, say) and give
+    it the same values throughout a run: a background command's output is masked with the values of the call that
+    reads it. Under durable execution it is also called in the durable unit, from the run context that unit
+    rebuilds. A function cannot be supplied through a serializable spec.
     """
 
     tools: Sequence[str] = RUN_SCOPED_TOOL_NAMES

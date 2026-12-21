@@ -1,4 +1,4 @@
-"""LocalWorkspace capability matrix on real Prefect and DBOS engines."""
+"""LocalWorkspace capability matrix on real Prefect, DBOS and Temporal engines."""
 
 from __future__ import annotations
 
@@ -223,3 +223,54 @@ async def test_temporal_new_worker_keeps_shell_cwd(tmp_path: Path, monkeypatch: 
     finally:
         _restart_ready = None
         _restart_continue = None
+
+
+@workflow.defn
+class ShellSecretWorkflow(PydanticAIWorkflow):
+    agent: Agent[str, str]
+
+    @workflow.run
+    async def run(self, token: str) -> str:
+        result = await self.agent.run('go', deps=token)
+        return next(str(p.content) for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart))
+
+
+def _secret_model(messages: list[ModelMessage], info: object) -> ModelResponse:
+    if any(isinstance(p, ToolReturnPart) for m in messages for p in m.parts):
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'printf "token=%s" "$USER_TOKEN"'})])
+
+
+@pytest.mark.temporal
+@pytest.mark.xdist_group(name='harness-temporal')
+@skip_temporal_sandbox_on_314
+async def test_temporal_shell_secret_env_function_reads_the_run_deps(tmp_path: Path) -> None:
+    """The command activity calls a `secret_env` function with the run context it rebuilds, so the run's token is
+    injected and masked there."""
+    agent = Agent(
+        FunctionModel(_secret_model),
+        name='secret_shell',
+        deps_type=str,
+        capabilities=[
+            LocalWorkspace(tmp_path),
+            Shell[str](secret_env=lambda ctx: {'USER_TOKEN': ctx.deps}),
+            TemporalDurability(),
+        ],
+    )
+    ShellSecretWorkflow.agent = agent
+    ShellSecretWorkflow.__pydantic_ai_agents__ = [agent]
+    runner = SandboxedWorkflowRunner(
+        restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types')
+    )
+    queue = f'secret-{uuid4().hex}'
+    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
+        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
+        async with Worker(client, task_queue=queue, workflows=[ShellSecretWorkflow], workflow_runner=runner):
+            output = await client.execute_workflow(
+                ShellSecretWorkflow.run,
+                'tok-dana-4444',
+                id=queue,
+                task_queue=queue,
+                execution_timeout=timedelta(seconds=60),
+            )
+    assert output == '[stdout]\ntoken=[REDACTED:USER_TOKEN]'
