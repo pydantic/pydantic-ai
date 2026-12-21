@@ -2469,7 +2469,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         await self.loader.fire(TurnEnd(text=extra_start.text, outcome='cancelled'))
         return None
 
-    async def _take_batched_followups(self) -> tuple[tuple[str, Sequence[BinaryContent]], ...]:
+    async def _take_batched_followups(
+        self, popped: list[tuple[str, Sequence[BinaryContent]]]
+    ) -> tuple[tuple[str, Sequence[BinaryContent]], ...]:
         """Drain consecutive plain queued follow-ups after an interrupt, stopping at hooks, overrides, or edits."""
         extra: list[tuple[str, Sequence[BinaryContent]]] = []
         while candidates := self._plain_followups():
@@ -2480,6 +2482,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 break
             print_prompt(self.console, raw_text)
             extra.append(accepted)
+            popped.append(accepted)
         return tuple(extra)
 
     async def _prompt(self, text: str, *, batch: bool = False) -> bool:
@@ -2571,6 +2574,42 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.console.print()
         return completed
 
+    def _report_interrupted(self) -> None:
+        _report_unknown_outcomes(self.session, self.console)
+        queued = () if self.interrupts.exit_requested else self._plain_followups()
+        if queued:
+            noun = 'message' if len(queued) == 1 else 'messages'
+            _report_muted(f'Interrupted. Sending {len(queued)} queued {noun}...', self.console)
+        else:
+            _report_muted('Interrupted. Type what to do instead.', self.console)
+
+    async def _run_interruptible_turn(self, run_turn: Callable[[], Awaitable[None]], *, batch: bool) -> bool:
+        editor = self.editor
+        if batch and editor is not None:
+            editor.guard_queued_escape(count=1 + len(self._plain_followups()))
+        try:
+            return await self.interrupts.run(run_turn())
+        finally:
+            if editor is not None:
+                editor.clear_escape_guard()
+
+    async def _cleanup_interrupted_turn(
+        self,
+        previous_tasks: set[tuple[str, int]],
+        popped: Sequence[tuple[str, Sequence[BinaryContent]]],
+    ) -> None:
+        if popped:
+            await self.session.save_cancelled_prompts(popped)
+        # An interrupt is the final answer to a waiting approval or question; closing the session is not.
+        await self.session.settle_pending_checkpoint()
+        for record in self.tasks.records():
+            if (
+                (record.id, record.generation) not in previous_tasks
+                and not record.background
+                and record.outcome == 'cancelled'
+            ):
+                await self.tasks.owner.cancel(record.id)
+
     async def _turn(
         self,
         text: str | None,
@@ -2586,30 +2625,22 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         automated = text is None
         start = TurnStart(text=text or '', automated=automated)
         ended: TurnEnd | None = None
+        popped: list[tuple[str, Sequence[BinaryContent]]] = [(text, images)] if text is not None else []
 
         async def run_turn() -> None:
             nonlocal ended
-            ended = await self.run_turn(start, images=images, batch=batch, automated=automated)
+            ended = await self.run_turn(start, images=images, batch=batch, automated=automated, popped=popped)
 
         previous_tasks = {(record.id, record.generation) for record in self.tasks.records()}
         started = time.monotonic()
-        completed = await self.interrupts.run(run_turn())
+        completed = await self._run_interruptible_turn(run_turn, batch=batch)
         if not completed:
-            # An interrupt is the final answer to a waiting approval or question; closing the session is not.
-            await self.session.settle_pending_checkpoint()
-            for record in self.tasks.records():
-                if (
-                    (record.id, record.generation) not in previous_tasks
-                    and not record.background
-                    and record.outcome == 'cancelled'
-                ):
-                    await self.tasks.owner.cancel(record.id)
+            await self._cleanup_interrupted_turn(previous_tasks, popped)
         self.sessions.namer.submit(self.session.summary.id, client=self.sessions.naming)
         if self.editor is not None:
             await self.editor.output.drain()
         if not completed:
-            _report_unknown_outcomes(self.session, self.console)
-            _report_muted('Interrupted. Type what to do instead.', self.console)
+            self._report_interrupted()
         elif ended is not None and ended.outcome == 'completed':
             _report_muted(f'Done in {format_duration(time.monotonic() - started)}', self.console)
         self._count_failure(ended)
@@ -2651,6 +2682,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         batch: bool = False,
         headless: bool = False,
         automated: bool = False,
+        popped: list[tuple[str, Sequence[BinaryContent]]] | None = None,
     ) -> TurnEnd:
         """Apply turn hooks and settings, then run with optional terminal rendering."""
         self.status.restore_text_age(self.session.messages, keep_live=False)
@@ -2658,7 +2690,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.turning = True
         self.live_session.changed()
         try:
-            ended = await self._run_turn(start, images=images, batch=batch, headless=headless, automated=automated)
+            ended = await self._run_turn(
+                start, images=images, batch=batch, headless=headless, automated=automated, popped=popped
+            )
         finally:
             self.turning = False
             self.live_session.changed()
@@ -2675,6 +2709,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         batch: bool,
         headless: bool,
         automated: bool,
+        popped: list[tuple[str, Sequence[BinaryContent]]] | None = None,
     ) -> TurnEnd:
         try:
             await self.loader.fire(start)
@@ -2707,10 +2742,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             )
         # Drain follow-ups only after `TurnStart` and override checks leave a non-empty plain prompt.
         extra_prompts = (
-            await self._take_batched_followups()
+            await self._take_batched_followups(popped if popped is not None else [])
             if batch and not override.active and (override.text.strip() or images)
             else ()
         )
+        if popped is not None:
+            popped.clear()
         return await self._run_interactive_turn(
             start,
             override,
