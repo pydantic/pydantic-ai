@@ -6802,20 +6802,23 @@ async def test_bedrock_ergo_cache_instructions_only(
         return f'Sunny in {city}'
 
     sent_requests = _capture_ergo_converse_kwargs(mocker, model)
-    await agent.run(
-        'Hi!',
-        model_settings=BedrockModelSettings(bedrock_cache_instructions=True, bedrock_cache_tool_definitions=True),
-    )
+    settings = BedrockModelSettings(bedrock_cache_instructions=True, bedrock_cache_tool_definitions=True)
+    result = await agent.run('Hi!', model_settings=settings)
+    await agent.run('Again?', message_history=result.all_messages(), model_settings=settings)
 
-    [sent] = sent_requests
-    assert [block for block in sent['system'] if 'cachePoint' in block] == [{'cachePoint': {'type': 'default'}}]
-    assert sent['toolConfig']['tools']
-    assert all('cachePoint' not in tool for tool in sent['toolConfig']['tools'])
+    first, second = sent_requests
+    assert [block for block in first['system'] if 'cachePoint' in block] == [{'cachePoint': {'type': 'default'}}]
+    assert first['toolConfig']['tools']
+    assert all('cachePoint' not in tool for tool in first['toolConfig']['tools'])
+    assert second['system'] == first['system']
 
 
-@pytest.mark.parametrize('cache', [True, '1h'], ids=['true', '1h'])
+@pytest.mark.parametrize('cache', [True, '1h', '5m'], ids=['true', '1h', '5m'])
 async def test_bedrock_ergo_cache_unified_setting(
-    allow_model_requests: None, bedrock_provider: BedrockProvider, mocker: MockerFixture, cache: Literal[True, '1h']
+    allow_model_requests: None,
+    bedrock_provider: BedrockProvider,
+    mocker: MockerFixture,
+    cache: Literal[True, '1h', '5m'],
 ):
     """The unified `cache` reaches only Ergo's instruction checkpoint, without a `ttl` even when `'1h'` is requested."""
     model = BedrockConverseModel('us.amazon.ergo-1.0', provider=bedrock_provider)
@@ -6859,6 +6862,60 @@ async def test_bedrock_ergo_cache_messages_and_markers_stay_inert(
     [sent] = sent_requests
     assert [block for block in sent['system'] if 'cachePoint' in block] == [{'cachePoint': {'type': 'default'}}]
     assert all('cachePoint' not in block for message in sent['messages'] for block in message['content'])
+
+
+@pytest.mark.parametrize('ttl', ['5m', '1h'])
+async def test_bedrock_ergo_cache_explicit_ttl_forwarded(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, mocker: MockerFixture, ttl: Literal['5m', '1h']
+):
+    """An explicit legacy `ttl` on `bedrock_cache_instructions` is forwarded for Ergo, unverified live (see #19018)."""
+    model = BedrockConverseModel('global.amazon.ergo-1.0', provider=bedrock_provider)
+    agent = Agent(model, instructions='System instructions.')
+
+    sent_requests = _capture_ergo_converse_kwargs(mocker, model)
+    await agent.run('Hi!', model_settings=BedrockModelSettings(bedrock_cache_instructions=ttl))
+
+    [sent] = sent_requests
+    assert [block for block in sent['system'] if 'cachePoint' in block] == [
+        {'cachePoint': {'type': 'default', 'ttl': ttl}}
+    ]
+
+
+async def test_bedrock_ergo_cache_instructions_streaming(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, mocker: MockerFixture
+):
+    """The streaming path sends the same Ergo instruction cache point as the non-streaming path."""
+    model = BedrockConverseModel('global.amazon.ergo-1.0', provider=bedrock_provider)
+    agent = Agent(model, instructions='System instructions.')
+
+    sent_requests = _capture_ergo_converse_kwargs(mocker, model)
+    async with agent.run_stream('Hi!', model_settings=BedrockModelSettings(bedrock_cache_instructions=True)) as result:
+        async for _chunk in result.stream_text():
+            pass
+
+    [sent] = sent_requests
+    assert [block for block in sent['system'] if 'cachePoint' in block] == [{'cachePoint': {'type': 'default'}}]
+
+
+async def test_bedrock_instruction_cache_point_suppressed_when_flag_false(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, mocker: MockerFixture
+):
+    """The wire instruction gate honors an explicit `bedrock_supports_instruction_caching=False` on its own."""
+    model = BedrockConverseModel(
+        'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+        provider=bedrock_provider,
+        profile=BedrockModelProfile(
+            bedrock_supports_prompt_caching=True,
+            bedrock_supports_instruction_caching=False,
+        ),
+    )
+    agent = Agent(model, instructions='System instructions.')
+
+    sent_requests = _capture_ergo_converse_kwargs(mocker, model)
+    await agent.run('Hi!', model_settings=BedrockModelSettings(bedrock_cache_instructions=True))
+
+    [sent] = sent_requests
+    assert all('cachePoint' not in block for block in sent['system'])
 
 
 async def test_unified_cache_tool_points_skipped_for_nova(

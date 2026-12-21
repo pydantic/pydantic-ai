@@ -243,6 +243,15 @@ def test_bedrock_ergo_resolve_cache_retention_uses_30_minute_default(
     assert model.resolve_cache_retention(BedrockModelSettings(bedrock_cache_instructions='5m')) == timedelta(minutes=5)
 
 
+def test_bedrock_openai_30_minute_default_resolves_no_cache(bedrock_provider: BedrockProvider) -> None:
+    """The 30-minute `True` rewrite is a no-op for OpenAI-on-Bedrock profiles, which declare no cache flags."""
+    model = BedrockConverseModel('openai.gpt-5.6-sol', provider=bedrock_provider)
+
+    assert model.profile.get('default_cache_retention') == timedelta(minutes=30)
+    assert model.resolve_cache_retention({'cache': True}) is None
+    assert model.resolve_cache_retention(BedrockModelSettings(bedrock_cache_instructions=True)) is None
+
+
 def test_openrouter_resolve_cache_retention() -> None:
     model = OpenRouterModel(
         'anthropic/claude-sonnet-4.6',
