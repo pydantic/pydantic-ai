@@ -1497,7 +1497,7 @@ class TestDurableSleep:
         @agent.tool_plain(durable=False)
         async def wait_once() -> str:
             await engine.durable_sleep(1)
-            return 'awake'
+            return 'awake'  # pragma: no cover - the sleep suspends before this
 
         async with running_task_context(absurd):
             with pytest.raises(SuspendTask):
