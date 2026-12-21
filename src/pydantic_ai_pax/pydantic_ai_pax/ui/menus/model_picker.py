@@ -22,7 +22,6 @@ from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, preview_width, wra
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, RowHandlers, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.model_identity import model_id_problem, model_label
-from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, edit_model_settings
 from pydantic_ai_pax.ui.menus.slash_search import SEARCH_HINT, slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
@@ -339,6 +338,8 @@ async def _edited_model(context: CommandContext, value: object, runners: Runners
 
 
 async def _edit_model(context: CommandContext, request: EditModel, runners: Runners) -> tuple[str, list[str]]:
+    from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, edit_model_settings
+
     if not request.label_only:
         return request.name, await edit_model_settings(context, request.name, runners)
     source = ModelSettingsSource(context.store, request.name)
@@ -359,6 +360,7 @@ async def _duplicate_model(context: CommandContext, request: DuplicateModel, run
     Cancelling the name prompt, or a name another session took first, creates nothing and
     leaves the source selected. Deletion protection never blocks copying a model.
     """
+    from pydantic_ai_pax.ui.menus.model_menu import edit_model_settings
 
     def problem(text: str) -> str | None:
         try:
