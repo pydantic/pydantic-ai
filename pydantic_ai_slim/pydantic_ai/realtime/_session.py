@@ -2040,6 +2040,10 @@ class RealtimeSession:
         match content:
             case str():
                 await self._send_text(content, respond=respond is not False)
+            case SystemPromptPart() if content.source.authority != 'operator':
+                # One a capability below `'operator'` built goes as that capability's data, as when it's enqueued.
+                text = _pending_message_text(PendingMessage(messages=[ModelRequest(parts=[content])]))
+                await self._send_text(text, respond=respond is not False, parts=[content])
             case SystemPromptPart():
                 await self._send_text(SystemPromptText(content.content), respond=respond is not False, parts=[content])
             case BinaryContent():

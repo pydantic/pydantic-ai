@@ -13,7 +13,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Final, Literal, assert_never
+from typing import Final, Literal, TypeGuard, assert_never
 
 from typing_extensions import TypedDict
 
@@ -71,6 +71,7 @@ from .messages import (
     _is_lowered_system_prompt,  # pyright: ignore[reportPrivateUsage]
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
     _RenderedStatePart,  # pyright: ignore[reportPrivateUsage]
+    _system_prompt_as_instruction,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
     _withdrawal_text,  # pyright: ignore[reportPrivateUsage]
 )
@@ -79,6 +80,36 @@ from .messages import (
 def has_capability_parts(messages: Sequence[ModelMessage]) -> bool:
     """Whether any request in `messages` holds a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]."""
     return any(_has_capability_parts(message) for message in messages)
+
+
+def _is_lowered_system_prompt_part(part: ModelRequestPart) -> TypeGuard[SystemPromptPart]:
+    return isinstance(part, SystemPromptPart) and part.source.authority != 'operator'
+
+
+def system_prompts_below_operator_as_data(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+    """`messages` with each `SystemPromptPart` below `'operator'` as the instruction part it stands for.
+
+    That's a `SystemPromptPart` a capability below `'operator'` built (see `SystemPromptPart.source`), whichever way it
+    reached the history: it renders by the rules for a downgraded instruction part at that authority, framed data on
+    the user channel behind a note naming the capability, as one that capability enqueues does, request scope included.
+    The backstop behind the checks on each way a capability adds to the history, so a way added later can't put such a
+    part in the application's voice. A pure function of the stored parts, so the same history renders the same bytes.
+    `Model.prepare_messages` applies it first, and so does a realtime session to what it seeds and sends.
+    """
+    if not any(isinstance(m, ModelRequest) and any(map(_is_lowered_system_prompt_part, m.parts)) for m in messages):
+        return list(messages)
+    return [
+        replace(
+            m,
+            parts=[
+                _system_prompt_as_instruction(part, part.source) if _is_lowered_system_prompt_part(part) else part
+                for part in m.parts
+            ],
+        )
+        if isinstance(m, ModelRequest)
+        else m
+        for m in messages
+    ]
 
 
 def effective_authority(part: ModelRequestPart) -> Authority:
@@ -637,7 +668,11 @@ def render_capability_parts_for_live_channel(messages: list[ModelMessage]) -> li
     spelling the lookalike check reads as one (`neutralize_lookalike_frames`). The stored parts are left as they are.
 
     TODO(#12507): give the live channel lookalike notes instead, and send these bodies as written.
+
+    A `SystemPromptPart` below `'operator'` goes as the downgraded instruction part it stands for, as in
+    `Model.prepare_messages` (`system_prompts_below_operator_as_data`).
     """
+    messages = system_prompts_below_operator_as_data(messages)
     if not has_capability_parts(messages):
         return messages
     return render_capability_parts(
