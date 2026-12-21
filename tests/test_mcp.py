@@ -946,7 +946,10 @@ class TestMCPToolsetIntegration:
                 for worker in workers:
                     worker.stop()
 
-    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 only counts entries')
+    @pytest.mark.skipif(
+        not MCP_SDK_V2 or Version(importlib.metadata.version('fastmcp-slim')) < Version('4.1.4'),
+        reason='FastMCP before 4.1.4 stops the current session on any exit',
+    )
     async def test_exit_keeps_a_session_opened_after_the_client_was_closed(self):
         client = Client(FastMCP('server'))
         with no_leaked_tasks():
@@ -989,14 +992,20 @@ class TestMCPToolsetIntegration:
             FunctionModel(lambda _, __: ModelResponse(parts=[TextPart('done')])), deps_type=Deps, toolsets=[toolset]
         )
 
-        async def run() -> weakref.ref[Deps]:
+        async def run() -> tuple[weakref.ref[Deps], asyncio.Event]:
             deps = Deps()
+            loop = asyncio.get_running_loop()
+            released = asyncio.Event()
+            deps_ref = weakref.ref(deps, lambda _: loop.call_soon_threadsafe(released.set))
             await agent.run('Hello', deps=deps)
-            return weakref.ref(deps)
+            return deps_ref, released
 
         with no_leaked_tasks():
-            deps_ref = await run()
+            deps_ref, released = await run()
         gc.collect()
+        # A single collection can leave finalizer tasks queued on the loop still holding the run.
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            await released.wait()
         assert deps_ref() is None
 
     def test_event_loop_that_ends_with_the_toolset_entered_closes_the_session(self):
