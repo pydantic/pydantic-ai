@@ -74,6 +74,7 @@ from pydantic_ai_pax.ui.rendering.task_reports import print_task_report
 from pydantic_ai_pax.ui.rendering.tool_group import ToolCallGroup
 from pydantic_ai_pax.ui.rendering.tool_output import (
     PROSE,
+    BackgroundCompletionInfo,
     BackgroundCompletionLookup,
     ColorSystemName,
     ToolOutput,
@@ -525,7 +526,8 @@ class StreamRenderer:
         self._sandbox_calls = SandboxCallOrder()
         self.show_tool_output = show_tool_output
         self.tool_arg_chars = tool_arg_chars
-        self._is_background_handoff = is_background_handoff
+        self._live_handoff = is_background_handoff
+        self._replayed_handoffs: set[str] = set()
         self._background_completion = background_completion
         self._tool_output = ToolOutput(
             console,
@@ -650,16 +652,33 @@ class StreamRenderer:
                 if isinstance(part, PeerMessagePart):
                     await self.print_renderable(peer_message_row(part))
                 elif isinstance(part, BackgroundToolResultPart):
-                    await self._prepare_standalone_block()
-                    self.stop_loading()
                     info = (
                         self._background_completion(event.enqueue_id)
                         if self._background_completion is not None
                         else None
                     )
-                    self._tool_output.render_background_completion(part, info)
+                    await self.render_background_completion(part, info=info)
                 elif isinstance(part, TaskOutputPart):
                     await self.render_task_report(part)
+
+    async def render_background_completion(
+        self, part: BackgroundToolResultPart, *, info: BackgroundCompletionInfo | None = None
+    ) -> None:
+        """Render a delivered or replayed background tool result."""
+        await self._prepare_standalone_block()
+        self.stop_loading()
+        self._tool_output.render_background_completion(part, info)
+
+    def replay_background_handoff(self, tool_call_id: str) -> None:
+        """Show the next result for `tool_call_id` as a background handoff, for a restored conversation."""
+        self._replayed_handoffs.add(tool_call_id)
+
+    def _is_background_handoff(self, tool_call_id: str) -> bool:
+        """Consume a replayed or live handoff for `tool_call_id`, returning whether this result is one."""
+        if tool_call_id in self._replayed_handoffs:
+            self._replayed_handoffs.discard(tool_call_id)
+            return True
+        return self._live_handoff is not None and self._live_handoff(tool_call_id)
 
     async def render_task_report(self, part: TaskOutputPart) -> None:
         """Render a delivered or replayed background task report."""
@@ -736,7 +755,7 @@ class StreamRenderer:
         """A grouped style counts calls only; otherwise a failure gets its row, after the explored group it ends."""
         delegated = event.part.tool_call_id in self._delegations
         self._delegations.discard(event.part.tool_call_id)
-        if self._is_background_handoff is not None and self._is_background_handoff(event.part.tool_call_id):
+        if self._is_background_handoff(event.part.tool_call_id):
             self._explored.close()
             if self._group is not None:
                 self._group.close()
