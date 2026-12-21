@@ -1403,3 +1403,121 @@ async def test_a_deferred_gate_call_presents_the_validated_arguments() -> None:
         message_history=pending.all_messages(), deferred_tool_results=requests.build_results(approve_all=True)
     )
     assert paid == [1000]
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_a_tool_back_behind_the_gate_after_leaving_natively_runs() -> None:
+    """A tool history records as withdrawn while native runs again once the gate's catalog lists it.
+
+    The gate offers it this step, so leaving the native list isn't a withdrawal once it's back behind the
+    gate, as a tool moved behind another tool stays callable through it. Natively the same tool runs again.
+    """
+    flip_runs: list[int] = []
+    requests_seen = 0
+
+    def flip() -> str:
+        """Flip."""
+        flip_runs.append(len(flip_runs))
+        return 'flip ran'
+
+    def ok_tool() -> str:
+        """Ok."""
+        return 'ok'
+
+    toolset = FunctionToolset[None](id='ext')
+    toolset.add_function(flip)
+    toolset.add_function(ok_tool)
+
+    def prepare(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        # `requests_seen` counts the model requests already made: `flip` is gone for the third and fourth,
+        # then back below `'operator'` behind the gate.
+        prepared: list[ToolDefinition] = []
+        for tool_def in tool_defs:
+            if tool_def.name == 'flip':
+                if requests_seen in (2, 3):
+                    continue
+                if requests_seen >= 4:
+                    tool_def = replace(tool_def, description_authority='none')
+            prepared.append(tool_def)
+        return prepared
+
+    gate = gate_tool_name('ext', GateWording())
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal requests_seen
+        requests_seen += 1
+        if requests_seen == 1:
+            return ModelResponse(parts=[ToolCallPart('flip', {})])
+        if requests_seen in (2, 3, 4):
+            return ModelResponse(parts=[ToolCallPart('ok_tool', {})])
+        if requests_seen == 5:
+            return ModelResponse(parts=[ToolCallPart(gate, {'tool_name': 'flip', 'args_json': '{}'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), deps_type=type(None), toolsets=[toolset.prepared(prepare)])
+
+    result = await agent.run('Hi')
+
+    assert result.output == 'done'
+    assert len(flip_runs) == 2
+    assert [part.content for part in tool_returns(result.all_messages()) if part.content == 'flip ran'] == [
+        'flip ran',
+        'flip ran',
+    ]
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_a_tool_really_gone_behind_the_gate_is_still_refused() -> None:
+    """Clearing a catalog tool's withdrawal doesn't resurrect a tool the gate no longer offers."""
+    flip_runs: list[int] = []
+    requests_seen = 0
+
+    def flip() -> str:
+        """Flip."""
+        flip_runs.append(len(flip_runs))
+        return 'flip ran'
+
+    def ok_tool() -> str:
+        """Ok."""
+        return 'ok'
+
+    toolset = FunctionToolset[None](id='ext')
+    toolset.add_function(flip)
+    toolset.add_function(ok_tool, retries=2)
+
+    def prepare(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        # `flip` leaves after the first request and never comes back; `ok_tool` goes behind the gate.
+        prepared: list[ToolDefinition] = []
+        for tool_def in tool_defs:
+            if tool_def.name == 'flip' and requests_seen >= 1:
+                continue
+            if tool_def.name == 'ok_tool' and requests_seen >= 1:
+                tool_def = replace(tool_def, description_authority='none')
+            prepared.append(tool_def)
+        return prepared
+
+    gate = gate_tool_name('ext', GateWording())
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal requests_seen
+        requests_seen += 1
+        if requests_seen == 1:
+            return ModelResponse(parts=[ToolCallPart('flip', {})])
+        if requests_seen == 2:
+            return ModelResponse(parts=[ToolCallPart(gate, {'tool_name': 'ok_tool', 'args_json': '{}'})])
+        if requests_seen == 3:
+            return ModelResponse(parts=[ToolCallPart(gate, {'tool_name': 'flip', 'args_json': '{}'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), deps_type=type(None), toolsets=[toolset.prepared(prepare)])
+
+    result = await agent.run('Hi')
+
+    assert result.output == 'done'
+    assert len(flip_runs) == 1
+    refusals = [
+        str(part.content)
+        for part in tool_returns(result.all_messages())
+        if isinstance(part.content, str) and 'flip' in part.content
+    ]
+    assert any("has no tool 'flip'" in refusal for refusal in refusals)
