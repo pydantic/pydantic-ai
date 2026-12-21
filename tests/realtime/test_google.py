@@ -5658,6 +5658,17 @@ async def test_long_running_tools_reach_the_connection(
         assert conn._answers_tool_calls_per_response is not (settings == {'async_tool_calls': True})  # pyright: ignore[reportPrivateUsage]
 
 
+async def test_hidden_long_running_tool_is_not_declared_non_blocking() -> None:
+    """A `long_running` tool the request parameters hide from the model isn't declared, so it isn't `NON_BLOCKING`."""
+    model = GoogleRealtimeModel(_OPTIONAL_MODEL, provider=GoogleProvider(client=_fake_client(_RecordingSession())))
+    parameters = ModelRequestParameters(
+        function_tools=[_INSTANT_TOOL, _SLOW_TOOL], tool_visibility={_SLOW_TOOL.name: 'withheld'}
+    )
+    async with model.connect(messages=[], model_settings=None, model_request_parameters=parameters) as conn:
+        assert conn._non_blocking_tools == frozenset()  # pyright: ignore[reportPrivateUsage]
+        assert conn._tools_answered_alone == frozenset()  # pyright: ignore[reportPrivateUsage]
+
+
 def _long_running_connection(session: _RecordingSession | None = None) -> GoogleRealtimeConnection:
     """A blocking session's connection on a model that takes scheduling, with `search_flights` declared `NON_BLOCKING`."""
     return GoogleRealtimeConnection(
