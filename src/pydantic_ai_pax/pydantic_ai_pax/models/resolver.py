@@ -68,17 +68,39 @@ def _saved_api_key(store: SettingsStore, name: str) -> str | None:
     return None
 
 
+def _saved_base_url(store: SettingsStore, name: str) -> str | None:
+    """The endpoint saved for `name`, or else for its pooled `PROVIDER@*:NAME` or plain `PROVIDER:NAME`."""
+    plain = base_model(name)
+    for candidate in dict.fromkeys((name, with_profile(plain, ALL), plain)):
+        if isinstance(value := store.model_settings(candidate).get('base_url'), str):
+            return value
+    return None
+
+
+def _saved_key_runs(store: SettingsStore, ref: ModelRef, *, name: str, key: str) -> bool | None:
+    """Whether the `/keys` entry `key` saved for `name` runs it, or `None` when it still needs its connection."""
+    from pydantic_ai_pax.config.api_keys import load_keys
+
+    try:
+        if key not in load_keys():
+            return False
+    except UserError:
+        return False
+    # A compatible connection's model still needs the connection's endpoint unless it saves its own.
+    if ref.provider == 'openrouter' or ref.provider not in CONNECTIONS or _saved_base_url(store, name) is not None:
+        return True
+    return None
+
+
 def _account_has_credentials(store: SettingsStore, ref: ModelRef, *, name: str) -> bool:
     """Whether the single account named by `ref` has stored, env, or model-level credentials."""
-    from pydantic_ai_pax.config.api_keys import load_keys
     from pydantic_ai_pax.config.credential_store import has_credentials
     from pydantic_ai_pax.models.profiles import account
 
     if (key := _saved_api_key(store, name)) is not None and ref.provider not in LOGINS:
-        try:
-            return key in load_keys()
-        except UserError:
-            return False
+        keyed = _saved_key_runs(store, ref, name=name, key=key)
+        if keyed is not None:
+            return keyed
     if ref.profile in (None, DEFAULT):
         if ref.provider == 'github-copilot':
             return has_credentials(account=ref.provider) or any(os.getenv(var) for var in COPILOT_ENV_TOKENS)

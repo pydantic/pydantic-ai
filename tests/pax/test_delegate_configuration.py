@@ -610,6 +610,8 @@ async def test_delegation_hides_saved_models_for_signed_out_accounts(
     store.save_model_settings('openai@work:gpt-keyed', {'api_key': 'WORK_KEY'})
     store.save_model_settings('openai@work:gpt-stale-key', {'api_key': 'DELETED_KEY'})
     store.save_model_settings('openrouter:keyed-conn', {'api_key': 'OR_KEY'})
+    store.save_model_settings('openai-compatible:keyed-no-conn', {'api_key': 'OR_KEY'})
+    store.save_model_settings('openai-compatible:keyed-url', {'api_key': 'OR_KEY', 'base_url': 'https://llm.test/v1'})
     for name in (
         'fixture:active',
         'fixture:other',
@@ -623,6 +625,8 @@ async def test_delegation_hides_saved_models_for_signed_out_accounts(
         'openrouter:missing-conn',
         'openrouter:keyed-conn',
         'openrouter@default:keyed-conn',
+        'openai-compatible:keyed-no-conn',
+        'openai-compatible:keyed-url',
         'openai@work:gpt-5',
         'openai@work:gpt-keyed',
         'openai@work:gpt-stale-key',
@@ -667,6 +671,7 @@ async def test_delegation_hides_saved_models_for_signed_out_accounts(
         'fixture:other',
         'openai-codex@*:gpt-pooled-ok',
         'openai-codex@signed-in:gpt-ok',
+        'openai-compatible:keyed-url',
         'openai@work:gpt-keyed',
         'openrouter:keyed-conn',
         'openrouter@default:keyed-conn',
