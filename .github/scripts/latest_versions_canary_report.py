@@ -317,16 +317,13 @@ def _leg_failures(
 ) -> list[tuple[str, str, str]]:
     if outcome is None:
         return [(f'canary job on Python {python} left no readable report', '', f'leg {label}')]
-    for stage, result in (('resolve', outcome.resolve), ('install', outcome.install), ('test', outcome.test)):
+    for stage, result in (('install', outcome.install), ('test', outcome.test)):
         if result == 'success':
             continue
         if result == 'skipped':
             return [(f'canary job on Python {python} fails before its {stage} step', '', f'leg {label}')]
         if result == 'cancelled':
             return [(f'{stage} step times out or is cancelled on Python {python}', '', f'leg {label}')]
-        if stage == 'resolve':
-            # One universal resolution serves every interpreter, so its failure has no version.
-            return [('dependency resolution fails', '', f'leg {label}')]
         if stage == 'install':
             return [(f'install fails on Python {python}', '', f'leg {label}')]
         tests: list[tuple[str, str, str]] = []

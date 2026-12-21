@@ -452,14 +452,14 @@ def test_stage_failures_and_missing_reports(tmp_path: Path, root: Path):
     reports = tmp_path / 'more'
     write_leg(reports, '3.11', suite='all-extras-1', install='failure', test='skipped')
     write_leg(reports, '3.12', suite='all-extras-2', test='cancelled')
-    write_leg(reports, '3.13', suite='durable-exec', resolve='skipped', install='skipped', test='skipped')
+    write_leg(reports, '3.13', suite='durable-exec', install='skipped', test='skipped')
     write_leg(reports, '3.14', suite='harness-temporal', cases=[])
     (reports / 'latest-versions-canary-3.15-all-extras-3').mkdir()
     (reports / 'latest-versions-canary-3.15').mkdir()
     (reports / 'unrelated').mkdir()
     observation = report.collect(reports, root)
     assert list(observation.failures) == [
-        'canary job on Python 3.13 fails before its resolve step',
+        'canary job on Python 3.13 fails before its install step',
         'canary job on Python 3.15 left no readable report',
         'install fails on Python 3.11',
         'pytest fails on Python 3.14 with no failing test reported',
