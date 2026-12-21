@@ -4,7 +4,6 @@ import asyncio
 import copy
 import logging
 import time
-from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Generator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
@@ -473,9 +472,9 @@ class _DetachedToolQueue:
         if conversation_id is None:
             self._delivered.clear()
         else:
-            for enqueue_id, comp in list(self._delivered.items()):
-                if comp.conversation_id == conversation_id:
-                    del self._delivered[enqueue_id]
+            self._delivered = {
+                eid: comp for eid, comp in self._delivered.items() if comp.conversation_id != conversation_id
+            }
 
     @contextmanager
     def receiving(
@@ -514,12 +513,8 @@ class _DetachedToolQueue:
             self._delivered[enqueue_id] = entry[1]
 
     def take_completion(self, enqueue_id: str) -> BackgroundCallCompletion | None:
-        """Consume the completion delivered under `enqueue_id`, whether acknowledged before or after rendering."""
-        if (delivered := self._delivered.pop(enqueue_id, None)) is not None:
-            return delivered
-        if (in_flight := self._in_flight.get(enqueue_id)) is not None:
-            return in_flight[1]
-        return None
+        """Consume the completion delivered under `enqueue_id`."""
+        return self._delivered.pop(enqueue_id, None)
 
     def _drain_pending(self, conversation_id: str, receiver: _ToolReceiver, *, priority: _ToolPriority) -> bool:
         queued = self._pending.pop(conversation_id, [])
@@ -645,7 +640,7 @@ class Tasks:
         self._tool_records: dict[str, BackgroundToolRecord] = {}
         self._tool_keys: dict[object, str] = {}
         self._call_previews: dict[str, str] = {}
-        self._pending_handoffs: dict[str, deque[object]] = {}
+        self._pending_handoffs: set[str] = set()
         self._first_seen: dict[object, float] = {}
         self.request_picker = request_picker
         self._pending_rows: dict[str, DelegationStartedEvent] = {}
@@ -728,12 +723,9 @@ class Tasks:
 
     def consume_background_handoff(self, call_id: str) -> bool:
         """Consume one Ctrl+B background handoff for `call_id`, returning whether this result is that handoff."""
-        queue = self._pending_handoffs.get(call_id)
-        if not queue:
+        if call_id not in self._pending_handoffs:
             return False
-        queue.popleft()
-        if not queue:
-            del self._pending_handoffs[call_id]
+        self._pending_handoffs.discard(call_id)
         return True
 
     def consume_completion_info(self, enqueue_id: str) -> BackgroundCompletionInfo | None:
@@ -798,7 +790,7 @@ class Tasks:
         if self.calls is None or not self.calls.background(call):
             return False
         self._record_background_tool(call)
-        self._pending_handoffs.setdefault(call.call_id, deque()).append(call.invocation)
+        self._pending_handoffs.add(call.call_id)
         return True
 
     def tool_records(self) -> tuple[BackgroundToolRecord, ...]:
@@ -1207,7 +1199,7 @@ class Tasks:
         clean_name = terminal_text(call.tool_name, keep='')
         clean_id = terminal_text(call.call_id[:8], keep='')
         if record is None:
-            return f'{accent}{glyph} {info}{clean_name} {muted}[{clean_id}] background\x1b[0m'
+            return f'{accent}{glyph} {info}{clean_name} {muted}[{clean_id}] · background\x1b[0m'
         elapsed = format_duration(now_mono - record.started_monotonic, started_at=record.started_at)
         return f'{accent}{glyph} {info}{clean_name} {muted}[{clean_id}] {elapsed} · background\x1b[0m'
 

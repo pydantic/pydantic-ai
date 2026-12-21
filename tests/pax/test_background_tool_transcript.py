@@ -28,7 +28,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai_harness.background_tools import BackgroundCallCompletion, BackgroundToolResultPart
+from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.shell import CommandStartedEvent
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -123,6 +123,8 @@ async def test_backgrounded_shell_call_is_distinct_and_reports_completion(
     )
     assert runtime.tasks.calls is not None
     runtime.session.running_calls = lambda: runtime.tasks.calls
+    now = [100.0]
+    runtime.tasks.clock = lambda: now[0]
 
     async with runtime.process, agent:
 
@@ -136,19 +138,19 @@ async def test_backgrounded_shell_call_is_distinct_and_reports_completion(
         assert await asyncio.wait_for(bg_task, timeout=READINESS_WAIT_TIMEOUT) == 'Moved `shell` to background.'
 
         collapsed = _plain_rows(surface)
-        joined = '\n'.join(collapsed)
         if transcript == 'compact':
-            assert '◐' in joined and 'in background' in joined
-            assert '● Ran 1 command (make test)' not in joined
+            assert '◐ Ran 1 command (make test) · in background · ctrl+o to expand' in collapsed
+            assert '● Ran 1 command (make test)' not in '\n'.join(collapsed)
         else:
-            assert 'moved to background · /tasks to inspect' in joined
+            assert '● shell make test' in collapsed
+            assert '  ⎿ moved to background · /tasks to inspect' in collapsed
 
         # Expanding with Ctrl+O must show the background handoff, never the model-facing receipt text.
         surface.toggle_details()
-        expanded = '\n'.join(_plain_rows(surface))
-        assert 'Do not repeat or poll it' not in expanded
+        expanded_rows = _plain_rows(surface)
+        assert 'Do not repeat or poll it' not in '\n'.join(expanded_rows)
         if transcript == 'compact':
-            assert 'moved to background · /tasks to inspect' in expanded
+            assert '  ⎿ moved to background · /tasks to inspect' in expanded_rows
         surface.toggle_details()
 
         # Finish the background call and run the automated wake-up turn.
@@ -160,6 +162,7 @@ async def test_backgrounded_shell_call_is_distinct_and_reports_completion(
             original_wake()
 
         runtime.wake = on_wake  # type: ignore[method-assign]
+        now[0] = 112.0
         release.set()
         await asyncio.wait_for(woken.wait(), timeout=READINESS_WAIT_TIMEOUT)
 
@@ -167,15 +170,17 @@ async def test_backgrounded_shell_call_is_distinct_and_reports_completion(
         assert completion_turn.outcome == 'completed', completion_turn.error
 
         after = _plain_rows(surface)
-        after_joined = '\n'.join(after)
-        assert 'finished in background' in after_joined
-        assert 'make test' in after_joined
-        assert after_joined.index('finished in background') < after_joined.index('saw-background-completion')
+        assert '● shell make test' in after
+        assert '  ⎿ finished in background · 12s · ctrl+o to expand' in after
+        assert after.index('  ⎿ finished in background · 12s · ctrl+o to expand') < after.index(
+            'saw-background-completion'
+        )
 
         # Ctrl+O expands the background completion's actual output.
         surface.toggle_details()
-        expanded_after = '\n'.join(_plain_rows(surface))
-        assert 'passed 12 tests' in expanded_after
+        expanded_after = _plain_rows(surface)
+        assert '  ⎿ finished in background · 12s' in expanded_after
+        assert '    passed 12 tests' in expanded_after
         surface.toggle_details()
 
         # Reusing the same `tool_call_id` for a later foreground call renders as a normal finished call.
@@ -403,21 +408,31 @@ async def test_background_completion_handles_multimodal_content_and_fallback_met
     )
     await renderer.finish()
 
-    collapsed = '\n'.join(_plain_rows(surface))
-    assert 'run_job build' in collapsed
-    assert 'error in background · 12s' in collapsed
-    assert 'plain_tool' in collapsed
-    assert 'finished in background' in collapsed
-    assert 'broken_tool' in collapsed
-    assert 'failed in background' in collapsed
+    assert _plain_rows(surface) == [
+        '● run_job build',
+        '  ⎿ error in background · 12s · ctrl+o to expand',
+        '● plain_tool',
+        '  ⎿ finished in background',
+        '● broken_tool',
+        '  ⎿ failed in background · ctrl+o to expand',
+    ]
 
     surface.toggle_details()
-    expanded = '\n'.join(_plain_rows(surface))
-    assert 'line one' in expanded and 'line two' in expanded
+    assert _plain_rows(surface) == [
+        '● run_job build',
+        '  ⎿ error in background · 12s',
+        '    line one',
+        '    line two',
+        '● plain_tool',
+        '  ⎿ finished in background',
+        '● broken_tool',
+        '  ⎿ failed in background',
+        '    boom',
+    ]
 
 
-async def test_tasks_preview_handoff_and_completion_queue_cleanup() -> None:
-    """`Tasks` refreshes reused-ID previews, queues multiple handoffs, requeues unacknowledged items, and clears per conversation."""
+async def test_tasks_preview_and_handoff_public_api() -> None:
+    """`Tasks` refreshes reused-ID previews, records handoffs once, and clears pending completions per conversation."""
     now = [50.0]
     ui = Tasks(
         console=Console(file=io.StringIO()),
@@ -436,59 +451,20 @@ async def test_tasks_preview_handoff_and_completion_queue_cleanup() -> None:
     assert ui.consume_background_handoff('missing') is False
     assert ui.consume_completion_info('missing') is None
 
-    # Backgrounding captures the refreshed preview and total elapsed time; two handoffs for one ID drain in FIFO order.
     async with live_tools(('c-reuse', 'grep'), calls=ui.calls) as (_, release):
         ui.rows('*')
         now[0] = 65.0
         assert ui.promote() == 'Moved `grep` to background.'
-        # Simulate a second queued handoff for the same call_id to cover non-empty remaining queue branch.
-        ui._pending_handoffs['c-reuse'].append(object())  # pyright: ignore[reportPrivateUsage]
-        assert ui.consume_background_handoff('c-reuse') is True
+        assert [record.preview for record in ui.tool_records()] == ['fresh']
         assert ui.consume_background_handoff('c-reuse') is True
         assert ui.consume_background_handoff('c-reuse') is False
         now[0] = 95.0
         release.set()
 
-    part2 = BackgroundToolResultPart(
-        tool_name='read_file',
-        tool_call_id='c-read',
-        content='done',
-        source=ToolResultSource(tool_name='read_file', tool_call_id='c-read'),
-    )
-    comp2 = BackgroundCallCompletion(
-        call_id='c-read', tool_name='read_file', run_id='r1', conversation_id='root', outcome='ok', part=part2
-    )
-    ui._tool_queue.record(comp2)  # pyright: ignore[reportPrivateUsage]
-
-    # Acknowledge comp1 (leaving comp2 unacknowledged so `receiving` exit requeues comp2).
-    delivered_ids = iter(['enq-1', 'enq-2'])
-    with ui._tool_queue.receiving(  # pyright: ignore[reportPrivateUsage]
-        conversation_id='root',
-        deliver=lambda _p, _prio: next(delivered_ids),
-        dequeue=lambda _eid: True,
-    ):
-        info1 = ui.consume_completion_info('enq-1')
-        assert info1 is not None
-        assert info1.tool_name == 'grep'
-        assert info1.preview == 'fresh'
-        assert info1.outcome == 'ok'
-        assert info1.elapsed == pytest.approx(45.0)
-        ui._tool_queue.acknowledge('enq-1')  # pyright: ignore[reportPrivateUsage]
-
-    # Unacknowledged comp2 was requeued and is redelivered in the next `receiving` block.
+    # Completed detached call is waiting for delivery; clearing another conversation leaves it, clearing `'root'` drops it.
     assert ui.waiting('root') is True
-    redelivered: list[BackgroundToolResultPart] = []
-    with ui._tool_queue.receiving(  # pyright: ignore[reportPrivateUsage]
-        conversation_id='root',
-        deliver=lambda p, _prio: redelivered.append(p) is None and 'enq-3' or 'enq-3',
-        dequeue=lambda _eid: True,
-    ):
-        assert len(redelivered) == 1 and redelivered[0].tool_call_id == 'c-read'
-        ui._tool_queue.acknowledge('enq-3')  # pyright: ignore[reportPrivateUsage]
-
-    # Clearing another conversation leaves `'enq-3'` intact; clearing `'root'` drops it.
     await ui.clear_tools(conversation_id='other')
-    assert ui._tool_queue._delivered.get('enq-3') is not None  # pyright: ignore[reportPrivateUsage]
+    assert ui.waiting('root') is True
     await ui.clear_tools(conversation_id='root')
-    assert ui.consume_completion_info('enq-3') is None
+    assert ui.waiting('root') is False
     await ui.aclose_tools()

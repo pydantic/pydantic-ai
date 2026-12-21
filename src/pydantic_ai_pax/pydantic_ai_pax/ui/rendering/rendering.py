@@ -575,7 +575,7 @@ class StreamRenderer:
             case FunctionToolCallEvent() | FunctionToolResultEvent():
                 await self._render_tool(event)
             case EnqueuedMessagesEvent():
-                await self._render_peer_messages(event)
+                await self._render_enqueued_messages(event)
             case _:
                 pass
 
@@ -584,7 +584,7 @@ class StreamRenderer:
         await self.finish()
         self.stop_loading()
 
-    async def _render_peer_messages(self, event: EnqueuedMessagesEvent) -> None:
+    async def _render_enqueued_messages(self, event: EnqueuedMessagesEvent) -> None:
         """Print a row for each peer message or settled background tool result `event` delivered."""
         for message in event.messages:
             for part in message.parts:
@@ -668,7 +668,8 @@ class StreamRenderer:
         self._delegations.discard(event.part.tool_call_id)
         if self._is_background_handoff is not None and self._is_background_handoff(event.part.tool_call_id):
             self._explored.close()
-            self._close_group()
+            if self._group is not None:
+                self._group.close()
             self._grep_output.discard(event.part.tool_call_id)
             self._tool_output.render_background_handoff(event.part.tool_call_id, name=event.part.tool_name)
             self._tool_output.discard_call(event.part.tool_call_id)

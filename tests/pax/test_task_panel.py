@@ -268,11 +268,7 @@ async def test_background_tool_panel_row_counts_total_elapsed_without_mutating_s
         assert ui.promote() == 'Moved `shell` to background.'
         now[0] = 280.0
         rows = ui.rows('*')
-        assert len(rows) == 1
-        plain = Text.from_ansi(rows[0]).plain
-        assert 'shell [call1234]' in plain
-        assert '3m' in plain
-        assert 'background' in plain
+        assert [Text.from_ansi(row).plain for row in rows] == ['* shell [call1234] 3m · background']
 
     # Painting a call that was backgrounded directly on `RunningCalls` omits elapsed time and creates no record.
     calls2 = RunningCalls()
@@ -281,6 +277,5 @@ async def test_background_tool_panel_row_counts_total_elapsed_without_mutating_s
         [call] = calls2.live()
         assert calls2.background(call)
         rows2 = ui2.rows('*')
-        assert len(rows2) == 1
-        assert 'grep [call9999] background' in Text.from_ansi(rows2[0]).plain
-        assert ui2._tool_records == {}  # pyright: ignore[reportPrivateUsage]
+        assert [Text.from_ansi(row).plain for row in rows2] == ['* grep [call9999] · background']
+        assert not ui2.is_tool('call9999zzzz')
