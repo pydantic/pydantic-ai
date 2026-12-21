@@ -10,6 +10,7 @@ import asyncio
 import dataclasses
 import json
 import re
+import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import date
@@ -1541,8 +1542,11 @@ async def test_labelled_union_secret_replay_of_run_recorded_before_the_gated_dum
         fresh_details = await app.hatchet.runs.aio_get_details(fresh.workflow_run_id)
         (fresh_task_run,) = fresh_details.task_runs.values()
         fresh_log = await durable_event_log(app.hatchet, fresh_task_run.external_id)
-        # A fresh run asks for the patch and records its marker: one entry more than the recorded run.
+        # A fresh run asks for the patch at its start and records its marker: one entry more than the recorded
+        # run, ahead of the model request the first gated tool call follows.
         assert len(fresh_log) == len(log) + 1
+        fresh_kinds = [entry.kind.value for entry in sorted(fresh_log, key=lambda entry: entry.node_id)]
+        assert fresh_kinds[1] == 'MEMO' and fresh_kinds.index('RUN') > 1
     finally:
         tool.function_schema = schema
 
@@ -2679,7 +2683,11 @@ def _build_labelled_secret_replay(hatchet: Hatchet) -> Scenario:
         name='pydantic_ai_test_labelled_secret_replay', input_validator=Prompt, idempotency=one_run_per_prompt()
     )
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, str]:
-        return {'output': (await agent.run(input.prompt)).output}
+        # The replay's gated-off dump warns that the secret stays masked, as it was recorded; the suite's
+        # warnings-as-errors would otherwise fail the replayed task on it.
+        with warnings.catch_warnings():
+            warnings.filterwarnings('ignore', message='.*in place of the secret at `choice`', category=UserWarning)
+            return {'output': (await agent.run(input.prompt)).output}
 
     return Scenario(
         run=run, calls=calls, workflows=[run, *durability.workflows], agent=agent, tool_fn=store_labelled_secret

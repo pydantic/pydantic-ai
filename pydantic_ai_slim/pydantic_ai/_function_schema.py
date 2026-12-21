@@ -301,6 +301,8 @@ class FunctionSchema:
             mask_bytes = self.secret_masked_kwargs
             gated = self.gated_secret_kwargs
         if gated and not gate_secret_dumps:
+            if secret_serializer is not None:
+                masked.append(name)
             return value
         serializer = json_serializer or secret_serializer or (computed_serializer if round_trip else None)
         if serializer is None:

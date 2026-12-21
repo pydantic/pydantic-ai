@@ -50,6 +50,7 @@ from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
     AgentNode,
     CapabilityOrdering,
+    DurableTraits,
     ValidatedToolArgs,
     WrapModelRequestHandler,
     WrapRunHandler,
@@ -445,8 +446,8 @@ That is, secrets revealed inside labelled-union choices, secret bytes encoded as
 reads them where none was found before, and secret bytes masked where labelled-union choices disagree. A history
 recorded before sent the masked or raw form, so its tool call's recorded input holds that. Engines with a patch
 primitive (Temporal, DBOS, Hatchet, pgtask, aws_lambda, absurd) dump only where it is set, so a replay of such a
-history hands the tool call the input it recorded. Asked only when a tool's dump is gated, before its arguments
-are dumped.
+history hands the tool call the input it recorded. Asked at the start of a run whose toolsets contain a gated
+tool, before the run can first suspend, and again at a gated tool's call where the answer is already recorded.
 """
 
 _CONVERSATION_ID_NAMESPACE = uuid.UUID('b4a5470b-7dc5-4744-b6d4-27f7c81a3775')
@@ -1429,6 +1430,27 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         up front (Temporal: worker activities) or decorate them by name (DBOS: `@DBOS.step`).
         """
         self._register_toolsets(agent)
+
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(replay_patches=(UNION_SECRET_DUMP_PATCH,))
+
+    def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
+        if patch_id != UNION_SECRET_DUMP_PATCH:
+            return super()._needs_replay_patch(ctx, patch_id)
+        if self._agent is None:
+            return False
+        found = False
+
+        def visit(ts: AbstractToolset[AgentDepsT]) -> None:
+            nonlocal found
+            if isinstance(ts, FunctionToolset) and any(
+                tool.function_schema.has_gated_secret_dump for tool in ts.tools.values()
+            ):
+                found = True
+
+        for toolset in self._agent.toolsets:
+            toolset.apply(visit)
+        return found
 
     @classmethod
     def from_agent(cls, agent: AbstractAgent[Any, Any]) -> Self | None:

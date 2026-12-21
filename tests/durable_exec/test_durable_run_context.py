@@ -2748,7 +2748,8 @@ async def test_dump_json_function_args_gate_off_keeps_only_the_labelled_paramete
         {'labelled': {'kind': 'b', 'key': b'text'}, 'plain': SecretStr('text')}
     )
 
-    gated_off = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=False)
+    with pytest.warns(UserWarning, match='`labelled`'):
+        gated_off = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=False)
     # Identity, not equality: the JSON dump of this choice equals the validated value, so only `is` distinguishes
     # the gated-off return from a dump. The plain secret dumps to a `str`, where the validated value is a
     # `SecretStr` that also compares equal to `'text'`.
@@ -2772,7 +2773,8 @@ async def test_dump_json_function_args_gate_off_keeps_labelled_kwargs_undumped()
     assert toolset.tools['labelled_secret_in_kwargs'].function_schema.gated_secret_kwargs is True
     validated = tool.args_validator.validate_python({'choice': {'kind': 'b', 'key': b'text'}})
 
-    gated_off = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=False)
+    with pytest.warns(UserWarning, match='`choice`'):
+        gated_off = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=False)
     assert gated_off['choice'] is validated['choice']
 
     gated_on = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=True)
@@ -2793,7 +2795,8 @@ async def test_dump_json_function_args_gate_off_keeps_a_plain_union_parameter_un
     assert 'item' in toolset.tools['store_plain_b64'].function_schema.gated_secret_parameters
     validated = tool.args_validator.validate_python({'item': {'kind': 'b', 'key': b'text'}})
 
-    gated_off = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=False)
+    with pytest.warns(UserWarning, match='`item`'):
+        gated_off = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=False)
     assert gated_off['item'] is validated['item']
 
     gated_on = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=True)
@@ -2813,11 +2816,12 @@ async def test_dump_json_function_args_gate_off_keeps_a_labelled_disagreeing_par
     assert gated == frozenset({'item'})
     validated = tool.args_validator.validate_python({'item': {'kind': 'b', 'key': b'text'}})
 
-    gated_off = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=False)
+    # The gate-off dump reports the parameter as masked, warning once per tool as a masked dump does.
+    with pytest.warns(UserWarning, match='`item`'):
+        gated_off = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=False)
     assert gated_off['item'] is validated['item']
 
-    with pytest.warns(UserWarning, match='`item.key`'):
-        gated_on = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=True)
+    gated_on = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=True)
     assert gated_on['item'] == {'kind': 'b', 'key': '**********'}
 
 
@@ -2839,7 +2843,8 @@ async def test_dump_json_function_args_gate_off_keeps_a_definition_ref_parameter
         {'first': {'kind': 'a', 'key': b'text'}, 'second': {'kind': 'a', 'key': b'text'}}
     )
 
-    gated_off = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=False)
+    with pytest.warns(UserWarning, match='`first`'):
+        gated_off = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=False)
     assert gated_off['first'] is validated['first']
     assert gated_off['second'] is validated['second']
 
