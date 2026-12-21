@@ -228,7 +228,8 @@ A directory your code names, such as a skills library outside the working direct
 at `'none'`. Pass it as `configured_roots=[directory]` to
 [`authority_of`][pydantic_ai.workspaces.Workspace.authority_of] or `load_text` to count it in: it gets the level of
 the `authority` mapping entry covering it, else the workspace's `authority`. It never raises a level, so a lowered
-workspace lowers it too.
+workspace lowers it too. [`lowest_authority_under`][pydantic_ai.workspaces.lowest_authority_under] takes no
+`configured_roots`: for a directory outside the working directory, name it in the `authority` mapping instead.
 
 [`lowest_authority_under(workspace, directory)`][pydantic_ai.workspaces.lowest_authority_under] gives the lowest
 level of any path at or under a directory, for a capability that reads a whole directory at one level, such as a

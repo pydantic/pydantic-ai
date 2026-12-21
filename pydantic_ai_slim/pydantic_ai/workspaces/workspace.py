@@ -744,6 +744,9 @@ class Workspace(WorkspaceBackend):
 
         The answer reflects the filesystem now: call it when reading the file, and keep the level with the text,
         rather than asking again when the text is sent.
+
+        An override must accept `configured_roots` and pass it on: one that ignores it puts every configured root
+        back at `'none'`.
         """
         if isinstance(configured_roots, str):
             raise UserError(
