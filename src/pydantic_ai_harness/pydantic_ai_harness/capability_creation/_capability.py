@@ -16,6 +16,7 @@ from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest
+from pydantic_ai_harness._workspace import confines_commands
 from pydantic_ai_harness.capability_creation._store import AuthoredCapability, CapabilityStore
 from pydantic_ai_harness.capability_creation._toolset import (
     AUTHORING_TOOL_METADATA_KEY,
@@ -147,8 +148,13 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
         return args
 
     async def _check_workspace(self, workspace: Workspace) -> None:
-        """Raise unless the workspace is this machine and writable, and holds `directory` at `'operator'`."""
-        if workspace.ref is None or workspace.ref.provider != 'local' or workspace.read_only:
+        """Raise unless the workspace is this machine, unsandboxed, writable, and holds `directory` at `'operator'`."""
+        if (
+            workspace.ref is None
+            or workspace.ref.provider != 'local'
+            or workspace.read_only
+            or confines_commands(workspace)
+        ):
             raise UserError(
                 '`CapabilityCreation` imports model-written Python into the agent process, so it only runs when '
                 "the workspace is this machine and writable. Use a writable `LocalWorkspaceBackend('.')` as the run's "
