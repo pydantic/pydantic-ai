@@ -76,6 +76,9 @@ AFTER_RUN = 'Run was ending; queued to run after it.'
 NOT_ACCEPTING = 'Run not accepting steering; queued after this turn.'
 """The notice for a next-checkpoint draft the active run refused, queued as a follow-up instead."""
 
+QUEUED_ESCAPE_GRACE = 1.5
+"""Seconds after a post-interrupt queued turn starts during which a stray Esc warns instead of cancelling."""
+
 
 class PromptRewind(Exception):
     """Open the rewind picker without submitting or clearing the draft."""
@@ -186,6 +189,8 @@ class LivePrompt:
         self.notice = ''
         self._chord_prefix = ''
         self._last_escape: float | None = None
+        self._escape_guard: tuple[float, str] | None = None
+        """Deadline and warning notice protecting a post-interrupt queued turn from a stray second Esc."""
         self.buffer = PromptBuffer(history=list(reversed(list(history.load_history_strings()))))
         self.output = PromptSurface(
             output=console.file,
@@ -748,8 +753,26 @@ class LivePrompt:
         """Expand or collapse the output of every finished command in the transcript, for Ctrl+O."""
         return 'Showing command output.' if self.output.toggle_details() else 'Hiding command output.'
 
+    def guard_queued_escape(self, *, count: int, seconds: float = QUEUED_ESCAPE_GRACE) -> None:
+        """Warn on a single Esc during the first `seconds` of a turn started from the queue after an interrupt."""
+        noun = 'message' if count == 1 else 'messages'
+        self._escape_guard = (self.clock() + seconds, f'Sending queued {noun}. Press Esc again to cancel.')
+
+    def clear_escape_guard(self) -> None:
+        """Remove any active post-interrupt queued-turn Esc guard."""
+        self._escape_guard = None
+
     def _interrupt_from_escape(self) -> None:
-        """Cancel the active operation; a repeat press on a visible one says cleanup is still running."""
+        """Cancel the active operation; a repeat press on a visible one says cleanup is still running.
+
+        Within the grace window of a turn started from the queue after an interrupt, one press only warns.
+        """
+        if self._escape_guard is not None:
+            deadline, notice = self._escape_guard
+            self._escape_guard = None
+            if self.clock() < deadline:
+                self.notice = notice
+                return
         already = self.interrupts.interrupting and self.interrupts.visible
         cancelled = self.interrupts.cancel(exit_on_repeat=False)
         telemetry.record('prompt interrupt', key='escape', cancelled_turn=cancelled)
