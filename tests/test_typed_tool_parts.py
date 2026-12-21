@@ -355,6 +355,44 @@ def test_a_json_string_content_history_round_trips_byte_for_byte() -> None:
     assert ModelMessagesTypeAdapter.dump_json(reloaded) == dumped
 
 
+def test_aliased_content_reloads_typed_from_either_key_form() -> None:
+    """A JSON history stores a tool return's model content under its serialization aliases, so
+    narrowing a reloaded part validates alias-keyed content against a shape that validates by
+    field name (`validate_by_alias=False`), and older field-name-stored histories the same way.
+    """
+    from pydantic import ConfigDict
+    from pydantic.alias_generators import to_camel
+
+    class AliasedOrder(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_alias=False)
+        order_id: int
+        customer_name: str
+
+    aliased_kind = ToolKind('test', 'alias-reload', content=AliasedOrder)
+
+    class AliasedReturnPart(ToolReturnPart[AliasedOrder], kind=aliased_kind):
+        pass
+
+    original = ToolReturnPart(
+        'get_order', AliasedOrder(order_id=1, customer_name='Ann'), tool_call_id='c1', tool_kind='test.alias-reload'
+    )
+    reloaded = ModelMessagesTypeAdapter.validate_json(
+        ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[original])])
+    )
+    (part,) = reloaded[0].parts
+    assert isinstance(part, AliasedReturnPart)
+    assert part.model_response_str() == original.model_response_str() == '{"orderId":1,"customerName":"Ann"}'
+
+    old_form = ToolReturnPart(
+        'get_order', {'order_id': 1, 'customer_name': 'Ann'}, tool_call_id='c1', tool_kind='test.alias-reload'
+    )
+    reloaded_old = ModelMessagesTypeAdapter.validate_json(
+        ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[old_form])])
+    )
+    (old_part,) = reloaded_old[0].parts
+    assert isinstance(old_part, AliasedReturnPart)
+
+
 def test_a_kind_without_a_declared_shape_is_promoted_as_is() -> None:
     response = ModelResponse(parts=[ToolCallPart('audit', '{"anything": true}', tool_kind='test.audit')])
     (call,) = response.parts

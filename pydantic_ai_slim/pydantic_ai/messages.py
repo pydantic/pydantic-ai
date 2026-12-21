@@ -2359,6 +2359,14 @@ class ToolKind(Generic[ArgsT_co, ContentT_co, MetadataT_co]):
             return adapter.validate_python(content)
         except pydantic.ValidationError:
             pass
+        try:
+            # Stored content may carry serialization aliases (the form a JSON history dump now
+            # writes) or field names (the form older histories hold), while the declared shape
+            # validates by whichever one its config picks. Accept either key form on this retry;
+            # nested models follow their own config through the same flags.
+            return adapter.validate_python(content, by_alias=True, by_name=True)
+        except pydantic.ValidationError:
+            pass
         if isinstance(content, str):
             try:
                 return adapter.validate_json(content)
