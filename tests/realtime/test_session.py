@@ -9867,7 +9867,7 @@ async def test_agent_realtime_session_approved_tool_cut_off_records_who_approved
         await asyncio.Event().wait()
         return 'never'  # pragma: no cover
 
-    def approve(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
+    def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
         ids = [call.tool_call_id for call in requests.approvals]
         return DeferredToolResults(approvals=dict.fromkeys(ids, True), answered_by=dict.fromkeys(ids, 'alice'))
 
