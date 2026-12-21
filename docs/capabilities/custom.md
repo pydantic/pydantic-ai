@@ -946,6 +946,7 @@ A few things to keep in mind:
 - A capability that [defers loading](on-demand.md) states its state once it's loaded, and the keys of one that the agent has but isn't loaded stay live until it states or withdraws them. A [realtime session](../realtime/capabilities.md) doesn't collect state yet, and warns about a capability or state function that has some ([tracking issue](https://github.com/pydantic/pydantic-ai/issues/18593)); a `StatePart` a tool or hook enqueues is sent to it in full.
 - A key is shown to the model: letters, digits and `_.:/-`, by convention namespaced by its producer, such as `ui_state`, `mcp.server.tool` or a file path like `repo_context/src/AGENTS.md`. When two capabilities state the same key, the later one's value is recorded.
 - Under [durable execution](../durable_execution/overview.md), `get_state()` and state functions run in workflow code, and again on every replay, so they must be deterministic: a value that differs on replay records different statements, which diverges the workflow history or forks the engine's cache keys. Read values from `deps`, or fetch them through a [durable operation](#durable-capability-operations), and don't read a clock, use randomness or do I/O directly.
+- In a [trace](#reading-a-capabilitys-trace), the run span's `pydantic_ai.all_messages` records each statement with its `capability_kind`, `capability_id` and `state_statement` (`baseline`, `delta` or `withdrawal`), and the `gen_ai.input.messages` of the model request span shows it as the model got it.
 
 ## Framing data in prompt text
 
@@ -2032,6 +2033,35 @@ Name a tool with the OpenTelemetry attributes `gen_ai.tool.name` and `gen_ai.too
 For work that outlives the call that started it, such as a background task, open its span with `parent='run'` and `link_tool_call=True`: the span goes under the run's span, even after the call has returned and the call's span isn't current anymore, and links to the call's `execute_tool` span with its `gen_ai.tool.call.id`. Work that outlives the run itself can open a new trace with `parent=None` and link back the same way; a new trace doesn't carry the run's baggage, such as the agent name and run id that Logfire copies onto spans. [`ctx.instrumentation.run_span`][pydantic_ai.tools.RunInstrumentation.run_span] and [`tool_call_span`][pydantic_ai.tools.RunInstrumentation.tool_call_span] return those spans as a [`SpanReference`][pydantic_ai.tools.SpanReference]: plain data that can be passed as `parent`, turned into one of your own `links` with [`link()`][pydantic_ai.tools.SpanReference.link], and that travels with the run context into a [durable](../durable_execution/overview.md) unit on another worker.
 
 In `before_tool_execute`, `after_tool_execute`, a `wrap_tool_execute` ordered inside `Instrumentation` (the default, as `Instrumentation` is outermost), a tool or a toolset's `call_tool`, [`ctx.instrumentation.annotate_tool_call(attributes)`][pydantic_ai.tools.RunInstrumentation.annotate_tool_call] adds attributes to the tool call's `execute_tool` span instead of opening a new one, and does nothing anywhere else. Pass an attribute that can quote content as `content=`, as with the other methods.
+
+### Reading a capability's trace {#reading-a-capabilitys-trace}
+
+To see what a capability did in a run, set up [Logfire](../logfire.md) with `logfire.instrument_pydantic_ai()`, or add the [`Instrumentation`][pydantic_ai.capabilities.Instrumentation] capability. Here the reviewer from [Telling the model things mid-conversation](#capability-parts), given `id='reviewer'`, adds feedback a model wrote (`source=ModelSource('loop judge')`) before the second model request, and calls `ctx.instrumentation.record_decision('reviewer added feedback')` where it enqueues it:
+
+```text
+invoke_agent agent                pydantic_ai.capabilities
+├── chat {model}                  pydantic_ai.active_capabilities
+├── execute_tool search
+└── chat {model}                  pydantic_ai.active_capabilities, gen_ai.input.messages
+    └── reviewer added feedback   pydantic_ai.capability.id
+```
+
+- The run span lists the run's capabilities in `pydantic_ai.capabilities`, and whether each was `active`. Each model request span lists the ids in force on that step in `pydantic_ai.active_capabilities`. See [Capabilities and toolsets](../logfire.md#capabilities-and-toolsets).
+- A hook gets no span of its own. A decision or span the capability records from a hook goes under the span that was current when the hook ran: for `before_model_request`, the `chat` span of the request it prepared, and for a tool hook, the call's `execute_tool` span. It carries `pydantic_ai.capability.id`, so it's what to search for to find what a capability did.
+- What the capability enqueued is in the `gen_ai.input.messages` of the `chat` span whose request sent it, and of every later request that sends it again, as the model got it. A data part, or an instruction part below `'operator'` [authority](#where-the-content-came-from), is a note in the application's voice, which says who wrote the content when your code didn't, then its frame. The note is a system message of its own, or, on a model [without mid-conversation system messages](../message-history.md#mid-conversation-system-prompts), a `<system>` block in the user's turn, as here:
+
+    ```text
+    <system>The accompanying <pyai:data kind="reviewer.feedback" reviewer="loop_check"> is feedback from an automated reviewer about your last step. The <pyai:data kind="reviewer.feedback" reviewer="loop_check"> was written by the loop judge, not by the user or the application.</system>
+    <pyai:data kind="reviewer.feedback" reviewer="loop_check">
+    The second search repeats the first one.
+    </pyai:data>
+    ```
+
+    An instruction part your code wrote has no note and no frame: its text is the system message, or the `<system>` block.
+
+- The recorded messages don't say which capability enqueued a part, except for [state](#state): the run span's `pydantic_ai.all_messages` records each statement with its `capability_kind`, `capability_id` and `state_statement`. To tie another part to the capability that sent it, record a decision when you enqueue it, as above.
+
+`logfire.instrument_pydantic_ai()` records content by default, including the messages. Pass `include_content=False` to leave it out: the messages keep their structure but not their text, so the notes and frames are gone, while the spans and the `attributes` a capability records are kept. An `id` you set is always recorded. One Pydantic AI assigned is left out of `pydantic_ai.capabilities` and `pydantic_ai.active_capabilities` without content, and kept only on the capability's own spans. See [Excluding prompts and completions](../logfire.md#excluding-prompts-and-completions).
 
 ## Work that outlives a step {#in-flight-work}
 

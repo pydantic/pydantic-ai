@@ -341,7 +341,7 @@ For the child run's model streaming, pass an `event_stream_handler`. See [capabi
 
 ## Telemetry
 
-`SubAgents` opens no span for plain delegation: the child run is a core agent run, with its own spans under the parent's `execute_tool delegate_task` span. A timeout or a reached budget returns a successful steering message, so that span alone doesn't say the delegation went wrong. `SubAgents` records how it ended on the `execute_tool delegate_task` span, so "which sub-agents time out, and on which model" is one query whether or not the run records content:
+`SubAgents` opens no span for plain delegation: the child run is a core agent run, with its own spans under the parent's `execute_tool delegate_task` span. With content recorded, the child's report is that span's `gen_ai.tool.call.result`, and the parent's next model request span shows it as the tool's return in `gen_ai.input.messages`. A timeout or a reached budget returns a successful steering message, so that span alone doesn't say the delegation went wrong. `SubAgents` records how it ended on the `execute_tool delegate_task` span, so "which sub-agents time out, and on which model" is one query whether or not the run records content:
 
 | Attribute | Value |
 | --- | --- |
