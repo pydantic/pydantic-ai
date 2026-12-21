@@ -10,6 +10,7 @@ import anyio
 import anyio.from_thread
 import anyio.lowlevel
 import pytest
+from opentelemetry.trace import StatusCode
 
 pytest.importorskip('pillow_heif')
 
@@ -477,28 +478,52 @@ class TestConvertFiles:
         heic = _heic()
 
         await Agent(
-            recorder.model, capabilities=[ConvertFiles(), Instrumentation(settings=InstrumentationSettings())]
+            recorder.model,
+            capabilities=[ConvertFiles(id='convert'), Instrumentation(settings=InstrumentationSettings())],
         ).run(['look', heic])
 
         (sent,) = _images(recorder.requests[0])
         (attributes,) = _convert_spans(capfire)
-        assert attributes['convert_files.source_media_type'] == 'image/heic'
-        assert attributes['convert_files.target_media_type'] == 'image/jpeg'
-        assert attributes['convert_files.source_bytes'] == len(heic.data)
-        assert attributes['convert_files.target_bytes'] == len(sent.data)
-        assert attributes['convert_files.cache_hit'] is False
+        assert {key: value for key, value in attributes.items() if key.startswith('pydantic_ai.')} == {
+            'pydantic_ai.convert_files.source_media_type': 'image/heic',
+            'pydantic_ai.convert_files.target_media_type': 'image/jpeg',
+            'pydantic_ai.convert_files.source_bytes': len(heic.data),
+            'pydantic_ai.convert_files.cache_hit': False,
+            'pydantic_ai.capability.id': 'convert',
+            'pydantic_ai.capability.namespace': 'convert_files',
+            'pydantic_ai.convert_files.outcome': 'converted',
+            'pydantic_ai.convert_files.target_bytes': len(sent.data),
+        }
 
-    async def test_failed_conversion_records_exception_on_span(self, capfire: CaptureLogfire) -> None:
+    @pytest.mark.parametrize('include_content', [False, True])
+    async def test_failed_conversion_is_recorded_as_an_outcome(
+        self, capfire: CaptureLogfire, include_content: bool
+    ) -> None:
         recorder = _Recorder(_profile('image/jpeg', 'image/png'))
         corrupt = BinaryContent(b'not an image', media_type='image/heic')
 
         await Agent(
-            recorder.model, capabilities=[ConvertFiles(), Instrumentation(settings=InstrumentationSettings())]
+            recorder.model,
+            capabilities=[
+                ConvertFiles(),
+                Instrumentation(settings=InstrumentationSettings(include_content=include_content)),
+            ],
         ).run(['look', corrupt])
 
-        (span,) = [s for s in capfire.exporter.exported_spans_as_dict() if s['name'] == 'convert_file']
-        assert [event['name'] for event in span['events']] == ['exception']
-        assert 'convert_files.target_bytes' not in span['attributes']
+        (span,) = [
+            s
+            for s in capfire.exporter.exported_spans
+            if s.name == 'convert_file' and (s.attributes or {}).get('logfire.span_type') == 'span'
+        ]
+        assert not span.events
+        assert span.status.status_code is StatusCode.UNSET
+        attributes = dict(span.attributes or {})
+        assert attributes['pydantic_ai.convert_files.outcome'] == 'failed'
+        assert 'pydantic_ai.convert_files.target_bytes' not in attributes
+        if include_content:
+            assert str(attributes['pydantic_ai.convert_files.error']).startswith('UnidentifiedImageError: ')
+        else:
+            assert 'pydantic_ai.convert_files.error' not in attributes
 
     async def test_second_request_reuses_converted_image(self, capfire: CaptureLogfire) -> None:
         recorder = _Recorder(_profile('image/jpeg', 'image/png'), call_tool='noop')
@@ -513,7 +538,7 @@ class TestConvertFiles:
         await agent.run(['look', _heic()])
 
         assert len(recorder.requests) == 2
-        assert [a['convert_files.cache_hit'] for a in _convert_spans(capfire)] == [False, True]
+        assert [a['pydantic_ai.convert_files.cache_hit'] for a in _convert_spans(capfire)] == [False, True]
         assert _images(recorder.requests[0])[0].data == _images(recorder.requests[1])[0].data
 
     async def test_max_cached_evicts_least_recently_used(self, capfire: CaptureLogfire) -> None:
@@ -529,7 +554,7 @@ class TestConvertFiles:
         for image in (a, b, a, c, a, b):
             await agent.run(['look', image])
 
-        hits: list[bool] = [span['convert_files.cache_hit'] is True for span in _convert_spans(capfire)]
+        hits: list[bool] = [span['pydantic_ai.convert_files.cache_hit'] is True for span in _convert_spans(capfire)]
         assert hits == [False, False, True, False, True, False]
 
     async def test_max_cached_bytes_evicts_least_recently_used(self, capfire: CaptureLogfire) -> None:
@@ -551,7 +576,7 @@ class TestConvertFiles:
         for image in (a, b, a, c, a, b):
             await agent.run(['look', image])
 
-        hits: list[bool] = [span['convert_files.cache_hit'] is True for span in _convert_spans(capfire)]
+        hits: list[bool] = [span['pydantic_ai.convert_files.cache_hit'] is True for span in _convert_spans(capfire)]
         assert hits == [False, False, True, False, True, False]
 
     async def test_max_cached_bytes_skips_oversized_entry_without_evicting_existing(
@@ -584,7 +609,7 @@ class TestConvertFiles:
         for image in (small, large, large, small):
             await agent.run(['look', image])
 
-        hits: list[bool] = [span['convert_files.cache_hit'] is True for span in _convert_spans(capfire)]
+        hits: list[bool] = [span['pydantic_ai.convert_files.cache_hit'] is True for span in _convert_spans(capfire)]
         assert hits == [False, False, False, True]
 
     async def test_format_outside_the_raster_allowlist_is_sent_unchanged(self, capfire: CaptureLogfire) -> None:
@@ -598,8 +623,8 @@ class TestConvertFiles:
 
         assert result.output == 'done'
         assert _images(recorder.requests[0])[0] is ppm
-        (span,) = [s for s in capfire.exporter.exported_spans_as_dict() if s['name'] == 'convert_file']
-        assert [event['name'] for event in span['events']] == ['exception']
+        (attributes,) = _convert_spans(capfire)
+        assert attributes['pydantic_ai.convert_files.outcome'] == 'failed'
 
     async def test_image_over_max_pixels_is_sent_unchanged(self) -> None:
         recorder = _Recorder(_profile('image/jpeg', 'image/png'))
@@ -639,7 +664,7 @@ class TestConvertFiles:
 
         await agent.run(['look', _heic()])
 
-        assert [a['convert_files.cache_hit'] for a in _convert_spans(capfire)] == [False, False]
+        assert [a['pydantic_ai.convert_files.cache_hit'] for a in _convert_spans(capfire)] == [False, False]
         assert _format(_images(recorder.requests[1])[0]) == 'JPEG'
 
     @pytest.mark.parametrize('max_cached_bytes', [0, -1])
@@ -656,7 +681,7 @@ class TestConvertFiles:
 
         await agent.run(['look', _heic()])
 
-        assert [a['convert_files.cache_hit'] for a in _convert_spans(capfire)] == [False, False]
+        assert [a['pydantic_ai.convert_files.cache_hit'] for a in _convert_spans(capfire)] == [False, False]
         assert _format(_images(recorder.requests[1])[0]) == 'JPEG'
 
     async def test_same_image_twice_in_a_request_is_converted_once(self, capfire: CaptureLogfire) -> None:

@@ -1075,6 +1075,7 @@ def test_google_json_mode_support_by_image_model(model_name: str, supports_json_
         ('gemini-3.5-flash-lite', False),
         ('gemini-3.8-flash', False),
         ('gemini-4-argon', False),
+        ('gemini-helium', False),
         ('gemini-nano-banana-2.1', False),
         ('gemini-nano-banana-3', False),
         # An unrecognized name, like a tuned model's endpoint, keeps sending them.

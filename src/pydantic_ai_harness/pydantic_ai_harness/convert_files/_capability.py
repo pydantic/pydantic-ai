@@ -76,6 +76,8 @@ class ConvertFiles(AbstractCapability[AgentDepsT]):
     request and not recomputed on replay.
     """
 
+    telemetry_namespace = 'convert_files'
+
     _: KW_ONLY
 
     max_cached: int = 128
@@ -157,29 +159,33 @@ class ConvertFiles(AbstractCapability[AgentDepsT]):
         # The instance cache is a shortcut of this worker only. Under a durable engine whether the operation is
         # scheduled must not depend on it, or a replay on another worker would make different calls.
         cached = not ctx.in_durable_context
-        with ctx.tracer.start_as_current_span('convert_file') as span:
-            data = self._cache.get(key) if cached else None
-            if span.is_recording():
-                span.set_attributes(
-                    {
-                        'convert_files.source_media_type': item.media_type,
-                        'convert_files.target_media_type': target,
-                        'convert_files.source_bytes': len(item.data),
-                        'convert_files.cache_hit': data is not None,
-                    }
-                )
+        data = self._cache.get(key) if cached else None
+        with ctx.instrumentation.open_span(
+            'convert_file',
+            attributes={
+                'pydantic_ai.convert_files.source_media_type': item.media_type,
+                'pydantic_ai.convert_files.target_media_type': target,
+                'pydantic_ai.convert_files.source_bytes': len(item.data),
+                'pydantic_ai.convert_files.cache_hit': data is not None,
+            },
+        ) as span:
             if data is None:
                 result = await self._convert_image(item, target)
                 if isinstance(result, str):
-                    span.record_exception(_ImageConversionError(result))
+                    # The original is sent instead, so the span is not an error. The reason can quote the image's
+                    # bytes or a path, so it is content.
+                    span.set_attribute('pydantic_ai.convert_files.outcome', 'failed')
+                    if ctx.trace_include_content:
+                        span.set_attribute('pydantic_ai.convert_files.error', result)
                     return None
                 data = result.data
                 if cached:
                     self._remember(key, data)
             else:
                 self._cache.move_to_end(key)
-            if span.is_recording():
-                span.set_attribute('convert_files.target_bytes', len(data))
+            span.set_attributes(
+                {'pydantic_ai.convert_files.outcome': 'converted', 'pydantic_ai.convert_files.target_bytes': len(data)}
+            )
         return data
 
     @durable_operation(name='convert')
@@ -206,10 +212,6 @@ class ConvertFiles(AbstractCapability[AgentDepsT]):
         while len(self._cache) > self.max_cached or self._cached_bytes > self.max_cached_bytes:
             _, evicted = self._cache.popitem(last=False)
             self._cached_bytes -= len(evicted)
-
-
-class _ImageConversionError(Exception):
-    """An image that could not be converted, as recorded on the `convert_file` span."""
 
 
 def _digest(item: BinaryContent) -> str:

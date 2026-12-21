@@ -857,7 +857,7 @@ def test_adapter_narrowing_applies_over_the_user_profile():
 
 @pytest.mark.skipif(not google_available(), reason='google not installed')
 def test_tiff_support_differs_by_gemini_family_and_transport():
-    """Gemini 2.5 rejected TIFF on the Gemini API only; Gemini 3 reads it on both; older models weren't probed."""
+    """Gemini 2.5 rejected TIFF on the Gemini API only; Gemini 3 and `gemini-helium` read it on both; older models weren't probed."""
     vertex = GoogleCloudProvider(project='test', location='us-central1')
     gemini_2_0_api = GoogleModel('gemini-2.0-flash', provider=GoogleProvider(api_key='test'))
     gemini_2_5_api = GoogleModel('gemini-2.5-flash', provider=GoogleProvider(api_key='test'))
@@ -870,6 +870,11 @@ def test_tiff_support_differs_by_gemini_family_and_transport():
     assert 'image/tiff' in gemini_2_5_vertex.profile.get('supported_image_media_types', ())
     assert 'image/tiff' in gemini_3_api.profile.get('supported_image_media_types', ())
     assert 'image/tiff' in gemini_3_vertex.profile.get('supported_image_media_types', ())
+    # `gemini-helium` reads TIFF on both APIs (verified live 2026-12-18, a 2x2 TIFF answered correctly on each).
+    helium_api = GoogleModel('gemini-helium', provider=GoogleProvider(api_key='test'))
+    helium_vertex = GoogleModel('gemini-helium', provider=vertex)
+    assert 'image/tiff' in helium_api.profile.get('supported_image_media_types', ())
+    assert 'image/tiff' in helium_vertex.profile.get('supported_image_media_types', ())
 
 
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
