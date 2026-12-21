@@ -3294,7 +3294,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             same_endpoint=self._same_endpoint(message),
             response_start=len(context.openai_messages),
             unresolvable_reasoning_ids=unresolvable_reasoning_ids,
-            expired_background_reasoning=self._is_expired_background_response(message),
+            expired_background_reasoning=self._is_expired_background_response(message) and self._same_endpoint(message),
         )
         response_parts: Sequence[ModelResponsePart] = message.parts
         if not self.profile.get('openai_responses_supports_interleaved_function_calls', True):
@@ -3626,6 +3626,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if should_send_item_id and item.id:
                 tool_search_call['id'] = item.id
             context.openai_messages.append(tool_search_call)
+        elif results := self._web_search_results_sent_back(
+            item, response_context.message, from_same_provider=from_same_provider
+        ):
+            # Recorded results win over every other replay form, expired or not: main sends them
+            # as a function call and its output whenever they were recorded.
+            self._map_web_search_with_results(item, results, response_context, context)
         elif (
             context.send_item_ids
             and response_context.expired_background_reasoning
@@ -3650,10 +3656,6 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # An expired background response: a `code_interpreter_call` refuses to replay without
             # its ID, so send it as a function call and its output instead (live-verified).
             self._map_code_execution_as_function_call(item, code, response_context, context)
-        elif results := self._web_search_results_sent_back(
-            item, response_context.message, from_same_provider=from_same_provider
-        ):
-            self._map_web_search_with_results(item, results, response_context, context)
         elif should_send_item_id:  # pragma: no branch
             self._map_stateful_native_tool_call(item, response_context, context)
 
@@ -3703,12 +3705,14 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             ),
             None,
         )
-        if return_part is None:
-            output: str = '{"status": "completed"}'
-        elif isinstance(return_part.content, str):
-            output = return_part.content
-        else:
-            output = to_json(return_part.content).decode()
+        # Status only, as main sends `outputs: None` for the call itself: the recorded logs are
+        # not replayed, so nothing in them needs lookalike handling on the way back in.
+        status = 'completed'
+        if return_part is not None:
+            content = cast(dict[str, Any], return_part.content)
+            if isinstance(content, dict) and isinstance(content_status := content.get('status'), str):
+                status = content_status
+        output = to_json({'status': status}).decode()
         context.openai_messages += [
             self._map_function_call(call, item.tool_call_id, None, context, should_send_item_id=False),
             FunctionCallOutput(type='function_call_output', call_id=item.tool_call_id, output=output),
@@ -4200,9 +4204,9 @@ def _completed_at_datetime(value: object) -> datetime | None:
         completed = value
     elif isinstance(value, str):
         try:
-            completed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+            completed = datetime.fromisoformat(value)
         except ValueError:
-            completed = None
+            pass
     if completed is not None and completed.tzinfo is None:
         completed = completed.replace(tzinfo=UTC)
     return completed

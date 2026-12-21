@@ -753,7 +753,7 @@ async def test_expired_code_interpreter_sent_as_function_call(allow_model_reques
         i for i in sent_input if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'function_call_output'
     ]
     assert len(outputs) == 1
-    assert '1' in outputs[0]['output']
+    assert json.loads(outputs[0]['output']) == {'status': 'completed'}
 
 
 async def test_non_openai_provider_does_not_keep_empty_background_reasoning(allow_model_requests: None):
@@ -815,3 +815,94 @@ async def test_stream_fallback_retrieve_keeps_empty_background_reasoning(allow_m
         streamed_response.provider_details is not None
         and streamed_response.provider_details.get('completed_at') is not None
     )
+
+
+async def test_expired_web_search_with_recorded_results_sends_results(allow_model_requests: None):
+    """Past 5 minutes with recorded results: results win, as on main, over the bare call form."""
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
+    history = _history_with_empty_thinking(
+        [
+            _empty_thinking_part(),
+            NativeToolCallPart(
+                tool_name='web_search',
+                args={'type': 'search', 'query': 'quito', 'queries': ['quito']},
+                tool_call_id='ws_1',
+                id='ws_1',
+                provider_name='openai',
+            ),
+            NativeToolReturnPart(
+                tool_name='web_search',
+                tool_call_id='ws_1',
+                content={
+                    'status': 'completed',
+                    'results': [
+                        {
+                            'type': 'text_result',
+                            'url': 'https://example.com',
+                            'title': 'Dummy',
+                            'snippet': 'Quito has 2.7M people',
+                        }
+                    ],
+                },
+                provider_name='openai',
+            ),
+        ],
+        completed_at=datetime.now(UTC) - timedelta(minutes=6),
+    )
+
+    await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
+
+    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
+    assert _reasoning_inputs(sent_input) == snapshot([])
+    assert [
+        i for i in sent_input if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'web_search_call'
+    ] == []
+    outputs: list[Any] = [
+        i for i in sent_input if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'function_call_output'
+    ]
+    assert len(outputs) == 1
+    assert 'Quito has 2.7M people' in outputs[0]['output']
+
+
+async def test_expired_background_from_other_endpoint_sends_only_text(allow_model_requests: None):
+    """Past 5 minutes from another endpoint: no search or code call is sent, only text, as on main."""
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
+    history = _history_with_empty_thinking(
+        [
+            _empty_thinking_part(),
+            NativeToolCallPart(
+                tool_name='web_search',
+                args={'type': 'search', 'query': 'quito'},
+                tool_call_id='ws_1',
+                id='ws_1',
+                provider_name='openai',
+            ),
+            NativeToolCallPart(
+                tool_name='code_execution',
+                args={'container_id': 'cntr_1', 'code': 'print(1)'},
+                tool_call_id='ci_1',
+                id='ci_1',
+                provider_name='openai',
+            ),
+            NativeToolReturnPart(
+                tool_name='code_execution',
+                tool_call_id='ci_1',
+                content={'status': 'completed', 'logs': ['1']},
+                provider_name='openai',
+            ),
+            TextPart(content='done', id='msg_1', provider_name='openai'),
+        ],
+        completed_at=datetime.now(UTC) - timedelta(minutes=6),
+        provider_url='https://proxy.example/v1/',
+    )
+
+    await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
+
+    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
+    assert _reasoning_inputs(sent_input) == snapshot([])
+    types: list[Any] = [cast(dict[str, Any], i).get('type') for i in sent_input if isinstance(i, dict)]
+    assert 'web_search_call' not in types
+    assert 'function_call' not in types
+    assert {'role': 'assistant', 'content': 'done'} in sent_input
