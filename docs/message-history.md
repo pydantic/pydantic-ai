@@ -38,7 +38,7 @@ agent = Agent('{{ openai:medium }}', instructions='Be a helpful assistant.')
 
 result = agent.run_sync('Tell me a joke.')
 print(result.output)
-#> Did you hear about the toothpaste scandal? They called it Colgate.
+# > Did you hear about the toothpaste scandal? They called it Colgate.
 
 # all messages from the run
 print(result.all_messages())
@@ -106,10 +106,10 @@ async def main():
 
         async for text in result.stream_text():
             print(text)
-            #> Did you hear
-            #> Did you hear about the toothpaste
-            #> Did you hear about the toothpaste scandal? They called
-            #> Did you hear about the toothpaste scandal? They called it Colgate.
+            # > Did you hear
+            # > Did you hear about the toothpaste
+            # > Did you hear about the toothpaste scandal? They called
+            # > Did you hear about the toothpaste scandal? They called it Colgate.
 
         # complete messages once the stream finishes
         print(result.all_messages())
@@ -169,11 +169,11 @@ agent = Agent('{{ openai:medium }}', instructions='Be a helpful assistant.')
 
 result1 = agent.run_sync('Tell me a joke.')
 print(result1.output)
-#> Did you hear about the toothpaste scandal? They called it Colgate.
+# > Did you hear about the toothpaste scandal? They called it Colgate.
 
 result2 = agent.run_sync('Explain?', message_history=result1.new_messages())
 print(result2.output)
-#> This is an excellent joke invented by Samuel Colvin, it needs no explanation.
+# > This is an excellent joke invented by Samuel Colvin, it needs no explanation.
 
 print(result2.all_messages())
 """
@@ -481,10 +481,7 @@ agent = Agent('{{ anthropic:large }}')
 @agent.tool
 def run_tests(ctx: RunContext) -> str:
     ctx.enqueue(
-        SystemPromptPart(
-            "The user can't see the output of `run_tests`. "
-            'Summarize its failures in your final answer.'
-        )
+        SystemPromptPart("The user can't see the output of `run_tests`. Summarize its failures in your final answer.")
     )
     return '3 failed, 41 passed'
 ```
@@ -549,11 +546,11 @@ statements = [
     if isinstance(part, StatePart)
 ]
 print([(part.key, part.statement_type, part.text) for part in statements])  # (1)!
-#> [('page', 'baseline', 'cart'), ('page', 'baseline', 'checkout')]
+# > [('page', 'baseline', 'cart'), ('page', 'baseline', 'checkout')]
 current = StatePart.current(second.all_messages(), 'page')  # (2)!
 assert current is not None
 print(current.text)
-#> checkout
+# > checkout
 ```
 
 1. A short value is stated again in full when that's shorter than a diff; a longer one is recorded as a `delta`.
@@ -583,9 +580,7 @@ ORIGIN = 'my_app.hidden_test_output'
 
 def has_note(messages: list[ModelMessage]) -> bool:
     return any(
-        isinstance(part, SystemPromptPart)
-        and part.metadata is not None
-        and part.metadata.get('origin') == ORIGIN
+        isinstance(part, SystemPromptPart) and part.metadata is not None and part.metadata.get('origin') == ORIGIN
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
@@ -600,8 +595,7 @@ def run_tests(ctx: RunContext) -> str:
     if not has_note(ctx.messages):  # (1)!
         ctx.enqueue(
             SystemPromptPart(
-                "The user can't see the output of `run_tests`. "
-                'Summarize its failures in your final answer.',
+                "The user can't see the output of `run_tests`. Summarize its failures in your final answer.",
                 metadata={'origin': ORIGIN},
             )
         )
@@ -656,7 +650,7 @@ runnable = repair_messages(stored)
 closed_out = runnable[-1].parts[-1]
 assert isinstance(closed_out, ToolReturnPart)
 print(closed_out.content)
-#> The tool call was interrupted before a result was produced.
+# > The tool call was interrupted before a result was produced.
 ```
 
 `runnable` can now be passed as `message_history=` alongside a new prompt. It is also what to reach for outside a run — in a store, a UI, or a capability that wants to record a history it knows a later run can pick up. Pass `repair_last_response=False` to leave the live frontier alone and repair only the rest.
@@ -812,11 +806,13 @@ result2 = agent.run_sync(  # (3)!
    ```python {lint="skip" format="skip"}
    from pydantic import TypeAdapter
    from pydantic_ai import ModelMessage
+
    ModelMessagesTypeAdapter = TypeAdapter(list[ModelMessage])
    ```
 2. Alternatively you can serialize to/from JSON directly:
    ```python {test="skip - fragment: history_step_1 comes from the example above" lint="skip" format="skip"}
    from pydantic_core import to_json
+
    ...
    as_json_objects = to_json(history_step_1)
    same_history_as_step_1 = ModelMessagesTypeAdapter.validate_json(as_json_objects)
@@ -1020,11 +1016,11 @@ agent = Agent('{{ openai:medium }}', instructions='Be a helpful assistant.')
 
 conversation: Conversation = agent.run_sync('Tell me a joke.').conversation
 print(len(conversation.messages))
-#> 2
+# > 2
 print(conversation.usage.requests)
-#> 1
+# > 1
 print(conversation.conversation_id == conversation.messages[-1].conversation_id)
-#> True
+# > True
 ```
 
 _(This example is complete, it can be run "as is")_
@@ -1040,9 +1036,9 @@ agent = Agent('{{ openai:medium }}', instructions='Be a helpful assistant.')
 first = agent.run_sync('Tell me a joke.')
 second = agent.run_sync('Explain?', conversation=first.conversation)
 print(second.usage.requests)
-#> 2
+# > 2
 print(second.conversation_id == first.conversation_id)
-#> True
+# > True
 ```
 
 _(This example is complete, it can be run "as is")_
@@ -1116,7 +1112,7 @@ agent = Agent('{{ openai:medium }}', instructions='Be a helpful assistant.')
 
 result1 = agent.run_sync('Tell me a joke.')
 print(result1.output)
-#> Did you hear about the toothpaste scandal? They called it Colgate.
+# > Did you hear about the toothpaste scandal? They called it Colgate.
 
 result2 = agent.run_sync(
     'Explain?',
@@ -1124,7 +1120,7 @@ result2 = agent.run_sync(
     message_history=result1.new_messages(),
 )
 print(result2.output)
-#> This is an excellent joke invented by Samuel Colvin, it needs no explanation.
+# > This is an excellent joke invented by Samuel Colvin, it needs no explanation.
 
 print(result2.all_messages())
 """
@@ -1239,14 +1235,14 @@ science_agent = Agent(
 
 biography_result = biography_agent.run_sync('Who was Albert Einstein?')
 print(biography_result.output)
-#> Albert Einstein was a German-born theoretical physicist.
+# > Albert Einstein was a German-born theoretical physicist.
 
 science_result = science_agent.run_sync(
     'What was his most famous equation?',
     message_history=biography_result.new_messages(),
 )
 print(science_result.output)
-#> Albert Einstein's most famous equation is (E = mc^2).
+# > Albert Einstein's most famous equation is (E = mc^2).
 ```
 
 _(This example is complete, it can be run "as is")_
@@ -1415,7 +1411,7 @@ result = agent.run_sync('How many seats do we have?')
 request = result.all_messages()[0]
 assert isinstance(request, ModelRequest)
 print([part.part_kind for part in request.parts])
-#> ['capability', 'user-prompt']
+# > ['capability', 'user-prompt']
 ```
 
 The request hasn't been sent yet, so this doesn't change anything a provider has cached, and every later request sends it in the same place. The content goes into the request holding the prompt rather than into a request of its own, and content placed there later in the same step goes after it, still before the prompt. When the request being sent holds no user prompt, such as one carrying tool results later in the run, the content is added where `placement='append'` (the default) puts it. So is content delivered when the run would otherwise end or when it pauses, and content enqueued in a realtime session, which has no prompt request to place it in.
@@ -1508,7 +1504,7 @@ async def main():
                 sent_now = agent_run.set_enqueue_priority(follow_up, 'asap')
                 removed = agent_run.dequeue(typo)
                 print(sent_now, removed)
-                #> True True
+                # > True True
                 clicked = True
             node = await agent_run.next(node)
 ```
@@ -1614,6 +1610,7 @@ def filter_responses(messages: list[ModelMessage]) -> list[ModelMessage]:
     """Remove all ModelResponse messages, keeping only ModelRequest messages."""
     return [msg for msg in messages if isinstance(msg, ModelRequest)]
 
+
 # Create agent with history processor
 agent = Agent('{{ openai:medium }}', capabilities=[ProcessHistory(filter_responses)])
 
@@ -1639,6 +1636,7 @@ from pydantic_ai.capabilities import ProcessHistory
 async def keep_recent_messages(messages: list[ModelMessage]) -> list[ModelMessage]:
     """Keep only the last 5 messages to manage token usage."""
     return messages[-5:] if len(messages) > 5 else messages
+
 
 agent = Agent('{{ openai:medium }}', capabilities=[ProcessHistory(keep_recent_messages)])
 
@@ -1671,6 +1669,7 @@ def context_aware_processor(
     if current_tokens > 1000:
         return messages[-3:]  # Keep only recent messages when token usage is high
     return messages
+
 
 agent = Agent('{{ openai:medium }}', capabilities=[ProcessHistory(context_aware_processor)])
 ```
@@ -1718,14 +1717,10 @@ async def summarize_old_messages(messages: list[ModelMessage]) -> list[ModelMess
     # Keep the first request (the task) and the latest turn, and summarize everything
     # between them. The latest turn starts at a request that answers no tool call, so
     # no call is cut off from its result.
-    latest_turn = max(
-        index for index, message in enumerate(messages) if starts_a_turn(message)
-    )
+    latest_turn = max(index for index, message in enumerate(messages) if starts_a_turn(message))
     if latest_turn <= 1:
         return messages
-    summary = await summarize_agent.run(
-        'Summarize the conversation so far.', message_history=messages[1:latest_turn]
-    )
+    summary = await summarize_agent.run('Summarize the conversation so far.', message_history=messages[1:latest_turn])
     # Every model receives the summary as framed user-voice text
     summary_request = ModelRequest(parts=[CompactionPart(content=summary.output)])
     return [messages[0], summary_request, *messages[latest_turn:]]
@@ -1812,7 +1807,7 @@ history = [
 # The last exchange was 30 minutes ago, well past Anthropic's 5-minute default.
 outlook = prompt_cache_outlook(history, profile=profile, now=now)
 print(outlook)
-#> cold
+# > cold
 ```
 
 A `'cold'` outlook is the signal to flush pending maintenance for free; `'warm'` means the mutation would sacrifice a live cache hit, so defer it if it can wait; `'unknown'` (no documented retention, or a history without timestamps) should be treated like `'warm'` — never mutate on a guess.

@@ -15,8 +15,7 @@ from dataclasses import KW_ONLY, dataclass, replace
 from typing import Any, ClassVar, Generic, Literal, NotRequired, TypeVar
 
 import pytest
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter
-from pydantic.alias_generators import to_camel
+from pydantic import BaseModel, TypeAdapter
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, AgentRunResultEvent, ModelRetry, RunContext, Tool, ToolKind, ToolOutput, tools
@@ -361,6 +360,8 @@ def test_aliased_content_reloads_typed_from_either_key_form() -> None:
     narrowing a reloaded part validates alias-keyed content against a shape that validates by
     field name (`validate_by_alias=False`), and older field-name-stored histories the same way.
     """
+    from pydantic import ConfigDict
+    from pydantic.alias_generators import to_camel
 
     class AliasedOrder(BaseModel):
         model_config = ConfigDict(alias_generator=to_camel, validate_by_alias=False)
@@ -396,6 +397,8 @@ def test_default_config_field_name_history_stays_untyped() -> None:
     """A pre-fix field-name history of a default-config aliased model (`validate_by_alias=True`,
     `validate_by_name=False`) loads exactly as it did before the alias dump: untyped.
     """
+    from pydantic import ConfigDict
+    from pydantic.alias_generators import to_camel
 
     class DefaultOrder(BaseModel):
         model_config = ConfigDict(alias_generator=to_camel)
@@ -419,6 +422,8 @@ def test_alias_retry_reaches_nested_models() -> None:
     """The `by_alias` retry's runtime flag reaches nested models and overrides their config, so
     alias-keyed nested content validates against a nested shape that validates by field name.
     """
+    from pydantic import ConfigDict
+    from pydantic.alias_generators import to_camel
 
     class Inner(BaseModel):
         model_config = ConfigDict(alias_generator=to_camel, validate_by_alias=False)
@@ -449,6 +454,8 @@ def test_json_string_content_validates_by_alias() -> None:
     """`typed_content` of a part whose content is a JSON string keyed by aliases validates
     against a shape that validates by field name, through the `by_alias` JSON retry.
     """
+    from pydantic import ConfigDict
+    from pydantic.alias_generators import to_camel
 
     class JsonOrder(BaseModel):
         model_config = ConfigDict(alias_generator=to_camel, validate_by_alias=False)
@@ -475,6 +482,7 @@ def test_serialization_alias_only_content_reloads_untyped_with_alias_text() -> N
     is the stored mapping, not the validated model, while the text sent to the model keeps
     the aliases.
     """
+    from pydantic import Field
 
     class SerOnlyOrder(BaseModel):
         order_id: int = Field(serialization_alias='orderId')
@@ -503,6 +511,7 @@ def test_serialization_alias_migration_shape_reloads_typed() -> None:
     """Adding the serialization alias to the names a field validates by (`AliasChoices`) makes
     the same shape reload typed from a new JSON history, aliases intact.
     """
+    from pydantic import AliasChoices, Field
 
     class MigratedOrder(BaseModel):
         order_id: int = Field(serialization_alias='orderId', validation_alias=AliasChoices('order_id', 'orderId'))

@@ -33,7 +33,6 @@ from pydantic import (
     ValidationError,
     WithJsonSchema,
 )
-from pydantic.alias_generators import to_camel
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import PydanticSerializationError, SchemaValidator, core_schema
 from pytest import LogCaptureFixture
@@ -7650,6 +7649,22 @@ def test_tool_return_aliases_survive_history_json_roundtrip():
 
     Regression test for https://github.com/pydantic/pydantic-ai/issues/16346.
     """
+    import json
+
+    from pydantic import BaseModel, ConfigDict
+    from pydantic.alias_generators import to_camel
+
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import (
+        ModelMessage,
+        ModelMessagesTypeAdapter,
+        ModelRequest,
+        ModelResponse,
+        TextPart,
+        ToolCallPart,
+        ToolReturnPart,
+    )
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
 
     class Order(BaseModel):
         model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
