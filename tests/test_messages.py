@@ -5094,16 +5094,9 @@ def test_tool_return_json_dump_forwards_dump_settings():
         assert 'displayName' not in part_content_of(round_trip=True)
         assert part_content_of(polymorphic_serialization=True)['pet'] == {'name': 'Tom', 'lives': 9}
     assert content_of(serialize_as_any=True)['pet'] == {'name': 'Tom', 'lives': 9}
-    # An explicit `by_alias=False` keeps the handler's field-name stored form.
-    assert content_of(by_alias=False) == {
-        'api_key': 'sk-1',
-        'customer_name': 'Ann',
-        'maybe_note': None,
-        'tier': 'free',
-        'unset_note': 'unset-default',
-        'pet': {'name': 'Tom'},
-        'display_name': 'ANN',
-    }
+    # An explicit `by_alias=False` does not change the stored form: a JSON history always
+    # stores tool-return content under serialization aliases.
+    assert content_of(by_alias=False) == content_of()
 
     # A dump-load-dump cycle is stable for aliased content.
     once = ModelMessagesTypeAdapter.dump_json(messages)
@@ -5415,10 +5408,6 @@ def test_forward_selection_converter_leaves():
 def test_needs_handler_form_edge_shapes():
     """`_needs_handler_form` reads a single-string `__slots__` as one slot name, and a node whose
     children can't be read counts as needing the handler, so its dump keeps the handler form.
-
-    These defensive branches can't be reached by dumping return content through the public
-    adapter (they need arbitrary user objects' `__dict__`/`__slots__` shapes), so they pin the
-    walk directly.
     """
 
     class SingleSlot:
@@ -5472,9 +5461,6 @@ def test_needs_handler_form_edge_shapes():
 def test_needs_handler_form_nested_models_and_one_shot_iterables():
     """A handler-form value nested in a multi-field model is found directly and behind a
     computed field, and the walk never consumes a one-shot iterable it passes over.
-
-    The walk itself is pinned directly because its no-consumption guarantee (a generator left
-    intact for the serializer) is not observable after a public dump has serialized the value.
     """
 
     class Inner(BaseModel):

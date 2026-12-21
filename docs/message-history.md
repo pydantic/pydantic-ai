@@ -888,10 +888,9 @@ _(This example is complete, it can be run "as is")_
     sent to it as that string from the first run. Return a [`BinaryContent`][pydantic_ai.messages.BinaryContent]
     for binary data and it round-trips exactly, in this adapter and in any model of your own. In JSON, a tool
     return that's a model with serialization aliases is stored under those aliases, so a reloaded history
-    sends the model the same keys it saw in the original run, unless the dump explicitly passes
-    `by_alias=False`, which keeps the field-name keys instead; and a JSON history stored before that was
-    fixed keeps the field-name keys it was written with. Content holding `bytes` or `bytearray`, a
-    `datetime`, `date`, `time`, `timedelta`
+    sends the model the same keys it saw in the original run — an explicit `by_alias=False` on the dump
+    does not change that — and a JSON history stored before that was fixed keeps the field-name keys it
+    was written with. Content holding `bytes` or `bytearray`, a `datetime`, `date`, `time`, `timedelta`
     or `Decimal`, or a non-finite float anywhere inside it is the exception, as is content held in
     an iterator or a `deque` (containers the stored-form walk does not read into) and a dump whose
     `include`/`exclude` selection holds a callable at any level: it keeps field-name keys, so a reloaded
