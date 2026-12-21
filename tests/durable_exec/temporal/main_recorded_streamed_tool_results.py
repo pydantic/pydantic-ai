@@ -51,7 +51,7 @@ def _function(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:  # p
     )
 
 
-def _side_step() -> str:  # pragma: no cover
+def side_step() -> str:  # pragma: no cover
     return 'side done'
 
 
@@ -69,7 +69,7 @@ main_recorded_streamed_tool_results_agent = Agent(
         )
     ],
 )
-main_recorded_streamed_tool_results_agent.tool_plain(_side_step)
+main_recorded_streamed_tool_results_agent.tool_plain(side_step)
 
 
 @workflow.defn

@@ -2026,7 +2026,7 @@ def _streamed_tool_results_function(messages: list[ModelMessage], _info: AgentIn
     )
 
 
-def _side_step() -> str:
+def side_step() -> str:
     return 'side done'
 
 
@@ -2037,7 +2037,7 @@ _streamed_tool_results_agent = Agent(
     end_strategy='exhaustive',
     capabilities=[DBOSDurability()],
 )
-_streamed_tool_results_agent.tool_plain(_side_step)
+_streamed_tool_results_agent.tool_plain(side_step)
 
 
 async def _run_stream_and_continue() -> str:
@@ -2097,17 +2097,11 @@ async def test_dbos_run_stream_commits_streamed_tool_results_outside_a_workflow(
 
     Not a VCR test: it pins that no patch probe reaches DBOS outside a workflow; the model is a `FunctionModel`.
     """
-    probes: list[str] = []
-    real_patch_async = DBOS.patch_async
-
-    async def spy_patch_async(patch_name: str) -> bool:
-        probes.append(patch_name)
-        return await real_patch_async(patch_name)
-
-    monkeypatch.setattr(DBOS, 'patch_async', spy_patch_async)
+    patch_async = AsyncMock(wraps=DBOS.patch_async)
+    monkeypatch.setattr(DBOS, 'patch_async', patch_async)
 
     assert await _run_stream_and_continue() == 'from model'
-    assert 'pydantic_ai:streamed_tool_results' not in probes
+    assert all(call.args[0] != 'pydantic_ai:streamed_tool_results' for call in patch_async.call_args_list)
 
 
 _streamed_tool_results_crash_armed = threading.Event()
