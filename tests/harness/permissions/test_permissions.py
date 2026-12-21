@@ -2289,7 +2289,8 @@ class TestProtectedApprovalsAreNotRemembered:
         await agent.run('go', conversation_id='c')
         assert [asked.subject for asked in person.asked] == ['.pax/settings.json', '.pax/settings.json', 'notes.md']
         workspace = WorkspaceRef(provider='local', id=str(tmp_path))
-        assert remembered == {RememberedApproval('c', 'write_file', str((tmp_path / 'notes.md').resolve()), workspace)}
+        target = str((tmp_path / 'notes.md').resolve())
+        assert remembered == {RememberedApproval('c', 'write_file', 'notes.md', workspace, target)}
 
     async def test_an_approval_remembered_before_does_not_cover_a_protected_write(self, tmp_path: Path) -> None:
         """Such as one remembered while the path was not protected, in a `remembered` set the caller keeps."""
@@ -5525,6 +5526,18 @@ class TestMCPBridge:
         assert asked == [('add', 'call0')]
 
 
+class _RealpathRecorder(LocalWorkspaceBackend):
+    """A local workspace that records each path it follows symlinks in."""
+
+    def __init__(self, working_dir: Path) -> None:
+        super().__init__(working_dir)
+        self.looked_up: list[str] = []
+
+    async def realpath(self, path: str) -> str:
+        self.looked_up.append(path)
+        return await super().realpath(path)
+
+
 class TestRulesMatchTheFileACallReaches:
     """An `'ask'` or `'deny'` rule on a `FileSystem` tool's `path` also matches the file the call reaches."""
 
@@ -5590,6 +5603,25 @@ class TestRulesMatchTheFileACallReaches:
 
         assert isinstance(result.output, str)
         assert result.output.startswith('A permission rule denied this')
+
+    async def test_a_location_outside_the_workspace_is_not_looked_up(self, tmp_path: Path) -> None:
+        """Looking up a path such as a Windows network share would reach it before `FileSystem` refuses the call."""
+        project = tmp_path / 'project'
+        project.mkdir()
+        backend = _RealpathRecorder(project)
+        rules = [PermissionRule[None]('deny', tools=['read_file'], args={'path': 'secrets/*'})]
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('read_file', {'path': '../secrets/key'}), ('read_file', {'path': 'secrets/key'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[FileSystem(), Permissions('full', rules=rules)],
+        )
+
+        await agent.run('go', workspace=Workspace(backend))
+
+        # Both calls are denied, so `FileSystem` looks neither up.
+        assert str(tmp_path.resolve() / 'secrets' / 'key') not in backend.looked_up
+        assert str(project.resolve() / 'secrets' / 'key') in backend.looked_up
 
     async def test_an_ask_rule_asks_about_a_link_into_its_folder(self, tmp_path: Path) -> None:
         (tmp_path / 'export').mkdir()

@@ -179,6 +179,8 @@ class _Remembered(BaseModel):
     subject: str
     workspace: WorkspaceRef | None = None
     """The workspace the call ran in; `None` for none, and on an entry recorded before it was kept."""
+    target: str | None = None
+    """Where a file write landed, symlinks followed; `None` for any other call."""
 
 
 class _RememberedMetadata(BaseModel):
@@ -205,11 +207,7 @@ class RememberedApproval(NamedTuple):
     """The tool approved."""
 
     subject: str
-    """The command, the file written, or the tool call as `name(args)`, approved.
-
-    A file written is the absolute path the write reached, resolved against the working directory and with symlinks
-    followed, so an approval for `notes.md` doesn't cover a `notes.md` reached from another directory.
-    """
+    """The command, the path written as the call gave it, or the tool call as `name(args)`, approved."""
 
     workspace: WorkspaceRef | None = None
     """The workspace the approval holds in, `None` for a run without one.
@@ -218,6 +216,13 @@ class RememberedApproval(NamedTuple):
     workspace.
 
     An approval doesn't carry over to another workspace, even one with a file at the same path.
+    """
+
+    target: str | None = None
+    """Where a file write landed: the path resolved against the working directory, symlinks followed.
+
+    `None` for any other call. A write to the same path that lands elsewhere, such as through a link since pointed
+    at another folder, asks again.
     """
 
 
@@ -556,8 +561,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
                 and not ctx.durability.active
                 and _remember(ctx.tool_call_metadata)
             ):
-                subject, workspace = await _remembered_as(ctx, asked)
-                self.remembered.add(RememberedApproval(ctx.conversation_id, tool_name, subject, workspace))
+                workspace, target = await _remembered_as(ctx, asked)
+                self.remembered.add(
+                    RememberedApproval(ctx.conversation_id, tool_name, asked.subject, workspace, target)
+                )
             return decision._replace(verdict='allow', source='approved')
         # A protected change is approved one call at a time: no remembered approval covers it.
         if asked is not None and not person_only and await self._remembered(ctx, tool_name, asked):
@@ -568,12 +575,14 @@ class Permissions(AbstractCapability[AgentDepsT]):
         # Read the workspace only when an approval of this tool in this conversation could hold.
         if not self._may_remember(ctx, tool_name):
             return False
-        subject, workspace = await _remembered_as(ctx, asked)
+        workspace, target = await _remembered_as(ctx, asked)
         if ctx.durability.active:
             # In-process memory would not survive a replay or a move to another worker; history does.
-            remembered = _Remembered(conversation_id=ctx.conversation_id, subject=subject, workspace=workspace)
+            remembered = _Remembered(
+                conversation_id=ctx.conversation_id, subject=asked.subject, workspace=workspace, target=target
+            )
             return _remembered_in(ctx.messages, remembered, tool_name)
-        return RememberedApproval(ctx.conversation_id, tool_name, subject, workspace) in self.remembered
+        return RememberedApproval(ctx.conversation_id, tool_name, asked.subject, workspace, target) in self.remembered
 
     def _may_remember(self, ctx: RunContext[AgentDepsT], tool_name: str) -> bool:
         """Whether an approval of `tool_name` is remembered in this conversation, on any subject."""
@@ -607,9 +616,11 @@ class Permissions(AbstractCapability[AgentDepsT]):
         namespace: object = existing.get(_PYDANTIC_AI_METADATA_KEY, {})
         if not is_str_dict(namespace) or 'permissions' in namespace:
             return tool_return
-        subject, workspace = await _remembered_as(ctx, asked)
+        workspace, target = await _remembered_as(ctx, asked)
         remembered = _RememberedMetadata(
-            permissions=_Remembered(conversation_id=ctx.conversation_id, subject=subject, workspace=workspace)
+            permissions=_Remembered(
+                conversation_id=ctx.conversation_id, subject=asked.subject, workspace=workspace, target=target
+            )
         )
         # Without a workspace, the entry keeps the shape it had before the workspace was recorded.
         dumped = remembered.model_dump(exclude_defaults=True)
@@ -1090,17 +1101,21 @@ def _nests_tool_return(result: object) -> bool:
     return isinstance(result, list) and any(isinstance(item, ToolReturn) for item in cast(list[object], result))
 
 
-async def _remembered_as(ctx: RunContext[Any], asked: _Asked) -> tuple[str, WorkspaceRef | None]:
-    """The subject and workspace an approval of `asked` is remembered by: a write by the file it reaches."""
+async def _remembered_as(ctx: RunContext[Any], asked: _Asked) -> tuple[WorkspaceRef | None, str | None]:
+    """The workspace an approval of `asked` holds in, and where a file write lands, besides its subject.
+
+    The subject stays the path as written: a tool such as an editor's `write_file` may resolve it against another
+    directory than the workspace's, so the target alone mustn't let a differently written path run unasked.
+    """
     workspace = ctx.workspace
-    subject = asked.subject
+    target = None
     if asked.action == 'write':
-        subject = (await write_locations(workspace, subject))[-1]
+        target = (await write_locations(workspace, asked.subject))[-1]
     elif asked.action == 'command':
         # A workspace has its ref once it exists: name the one the command runs in, not none.
         await working_dir(workspace)
     # A tool's approval doesn't depend on the workspace, which may not exist yet when it is given.
-    return subject, None if asked.action == 'tool' else workspace.ref
+    return (None if asked.action == 'tool' else workspace.ref), target
 
 
 def _from_root(paths: WorkspacePaths, location: str, root: str | None) -> str:
