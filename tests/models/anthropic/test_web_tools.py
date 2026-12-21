@@ -1167,6 +1167,72 @@ def test_anthropic_citations_batch_decode_follows_the_open_turn(history: list[Mo
     assert [part.tool_call_id for part in response.parts if isinstance(part, NativeToolCallPart)] == expected_calls
 
 
+def test_anthropic_batch_decode_resolves_citations_from_history():
+    """A batch result resolves a citation of a page fetched earlier in the conversation."""
+    model = AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(api_key='x'))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Fetch https://example.com/page and summarize it.')]),
+        ModelResponse(
+            parts=[
+                NativeToolReturnPart(
+                    tool_name='web_fetch',
+                    content={
+                        'type': 'web_fetch_result',
+                        'url': 'https://example.com/page',
+                        'title': 'Example',
+                        'content': {
+                            'type': 'document',
+                            'source': {'type': 'text', 'media_type': 'text/plain', 'data': 'Hello world.'},
+                            'title': 'Example',
+                        },
+                    },
+                    tool_call_id='srvtoolu_fetch_1',
+                )
+            ]
+        ),
+        ModelRequest(parts=[UserPromptPart(content='Cite that page.')]),
+    ]
+    message = {
+        'id': 'msg_1',
+        'type': 'message',
+        'role': 'assistant',
+        'model': 'claude-sonnet-4-6',
+        'content': [
+            {
+                'type': 'text',
+                'text': 'Hello world.',
+                'citations': [
+                    {
+                        'type': 'char_location',
+                        'cited_text': 'Hello world.',
+                        'document_index': 0,
+                        'document_title': 'Example',
+                        'start_char_index': 0,
+                        'end_char_index': 12,
+                    }
+                ],
+            }
+        ],
+        'stop_reason': 'end_turn',
+        'stop_sequence': None,
+        'usage': {'input_tokens': 5, 'output_tokens': 1},
+    }
+    response = model.batch_decode(
+        BatchResult(custom_id='item', status='succeeded', body=json.dumps({'type': 'succeeded', 'message': message})),
+        BatchRequest(
+            custom_id='item',
+            messages=history,
+            model_request_parameters=ModelRequestParameters(),
+        ),
+    )
+    text_part = response.parts[0]
+    assert isinstance(text_part, TextPart)
+    assert text_part.citations is not None
+    assert [(type(s).__name__, getattr(s, 'url', None)) for c in text_part.citations for s in c.sources] == [
+        ('WebCitationSource', 'https://example.com/page')
+    ]
+
+
 @pytest.mark.vcr()
 async def test_anthropic_explicit_code_execution_caller_on_previous_web_tool_versions(
     allow_model_requests: None, anthropic_model: AnthropicModelFactory, request_capture: RequestCapture

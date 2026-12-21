@@ -40,6 +40,7 @@ from .._batch_codec import (
     unrun_error,
 )
 from ..batch import Batch, BatchRequest, BatchResult, BatchStatus, EncodedBatchRequest
+from ._citations import fetched_pages_from_history
 from ._errors import ERROR_TYPE_STATUS_CODES, api_error
 from ._native_tools import open_turn_has_code_execution
 
@@ -178,6 +179,7 @@ def batch_decode(model: AnthropicModel, result: BatchResult, request: BatchReque
             message,
             model_request_parameters,
             cast('AnthropicModelSettings', prepared_settings or {}),
+            fetched_pages_from_history(request.messages),
             code_execution_in_open_turn=open_turn_has_code_execution(request.messages, model.system),
         )
         return batch_priced(response)
