@@ -187,8 +187,9 @@ OpenAI background mode.
 
 Under durable execution, put the capability on the agent. With Temporal, DBOS or Prefect, submitting and each check
 are durable steps and a recovered run continues with the same batch; the waits between checks are durable on
-Temporal and DBOS, and plain sleeps on Prefect. Under the Harness's Azure Durable Task engine, submitting and each
-check are activities and the waits between them are durable timers, so a recovered run continues with the same batch.
+Temporal and DBOS, and plain sleeps on Prefect. Under the Harness's Azure Durable Task engine, and under Dapr with
+Diagrid's `DaprWorkflowDurability`, submitting and each check are activities and the waits between them are durable
+timers, so a recovered run continues with the same batch.
 Under the Harness's AWS Lambda, Absurd and pgtask engines, submitting and each check are durable steps, and each wait
 between checks suspends the execution until it's over, so no process is held while the batch is processed and a
 recovered run doesn't wait again through waits it already did (Lambda rounds waits up to whole seconds). Render

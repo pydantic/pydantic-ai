@@ -29,6 +29,7 @@ NUMBER_WORDS = {
     'eight': 8,
     'nine': 9,
     'ten': 10,
+    'eleven': 11,
 }
 
 
