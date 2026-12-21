@@ -10,8 +10,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Generator
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncGenerator, Callable, Generator
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from types import FrameType
 from typing import TYPE_CHECKING
@@ -45,7 +45,8 @@ if TYPE_CHECKING:
 HELP = (
     '!COMMAND: Run COMMAND with the system shell (/bin/sh, or cmd.exe on Windows); save command and output for the next prompt.'
     ' In a /workspace conversation it runs in the sandbox.'
-    ' It runs beside the prompt: Esc stops it, Ctrl+B moves it to the background.'
+    ' It runs beside the prompt: Esc or Ctrl+C stops it, Ctrl+B moves it to the background,'
+    ' and /tasks stop ID stops it there.'
     ' On this machine, a full-screen program such as `!vim` gets the terminal, and only its exit status is saved\n'
     '!!COMMAND: Give COMMAND the terminal from the start, for prompts and REPLs; save only its exit status.'
     ' Only on this machine, not in a sandbox'
@@ -363,14 +364,33 @@ async def _terminal_on_demand(
             await finished.wait()
 
 
+@asynccontextmanager
+async def _granted(
+    released: Callable[[], AbstractAsyncContextManager[bool]], finished: anyio.Event
+) -> AsyncGenerator[bool]:
+    """`released()`, or `False` if the command ends while it waits for another line to give the terminal back."""
+    granted = False
+    async with AsyncExitStack() as stack:
+        async with anyio.create_task_group() as race:
+
+            async def stop() -> None:
+                await finished.wait()
+                race.cancel_scope.cancel()
+
+            race.start_soon(stop)
+            granted = await stack.enter_async_context(released())
+            race.cancel_scope.cancel()
+        yield granted and not finished.is_set()
+
+
 async def _take_screen(
     pty: PtyRun, line: BangLine, released: Callable[[], AbstractAsyncContextManager[bool]], finished: anyio.Event
 ) -> None:
     """Hand a full-screen command the terminal until it ends, or drop its screen when there is none to take."""
     if line.backgrounded:
         return pty.discard_screen()
-    async with released() as granted:
-        # Its session is no longer on the terminal.
+    async with _granted(released, finished) as granted:
+        # Its session is no longer on the terminal, or it ended while another line had it.
         if not granted:
             return pty.discard_screen()
         try:
@@ -384,7 +404,7 @@ async def _relay_secret(
     pty: PtyRun, released: Callable[[], AbstractAsyncContextManager[bool]], finished: anyio.Event
 ) -> None:
     """Send typed keys to the command while it reads a password, with the editor stepped aside."""
-    async with released() as granted:
+    async with _granted(released, finished) as granted:
         with pty.keys_relayed() if granted else contextlib.nullcontext():
             while pty.reading_secret() and not finished.is_set():
                 await anyio.sleep(_SECRET_POLL)

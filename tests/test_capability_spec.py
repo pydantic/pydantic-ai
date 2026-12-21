@@ -405,6 +405,16 @@ def test_agent_from_spec_direct_image_generation():
     assert cap.get_toolset() is not None
 
 
+def test_image_generation_from_spec_takes_dimensions_as_a_list():
+    """Called directly rather than through a spec, which validates `dimensions` into a tuple, it takes a list too."""
+    cap = ImageGeneration[None].from_spec(
+        native=False,
+        fallback_image_model='openai:gpt-image-1.5',
+        dimensions=[1280, 720],  # pyright: ignore[reportArgumentType]
+    )
+    assert cap.dimensions == (1280, 720)
+
+
 def test_agent_from_spec_rejects_invalid_image_dimensions_length():
     with pytest.raises(ValueError, match='`dimensions` must contain exactly two integers'):
         Agent.from_spec(

@@ -125,7 +125,7 @@ from ..conftest import IsDatetime, legacy_retry_prompt_part, try_import
 from ..models.conftest import serve_images
 from ..realtime_connections import lifecycle_events
 from .test_session import FakeRealtimeModel, make_tool_manager
-from .ws_helpers import collect_codec_events, collect_session_events
+from .ws_helpers import collect_codec_events, collect_session_events, parameters_with_hidden_tools
 
 with try_import() as imports_successful:
     from openai import AsyncOpenAI
@@ -4748,6 +4748,34 @@ async def test_connect_tool_without_description(monkeypatch: pytest.MonkeyPatch)
         pass
     tool = json.loads(ws.sent[0])['session']['tools'][0]
     assert tool == {'type': 'function', 'name': 'ping', 'parameters': {'type': 'object'}}
+
+
+async def test_connect_advertises_only_declared_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A direct `connect()` leaves out the tools its request parameters hide from the model."""
+    ws = FakeWebSocket([_created(), _updated()])
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
+    ping = ToolDefinition(name='ping', parameters_json_schema={'type': 'object'})
+    async with OpenAIRealtimeModel('gpt-realtime').connect(
+        messages=[], model_settings=None, model_request_parameters=parameters_with_hidden_tools(ping)
+    ):
+        pass
+    assert [tool['name'] for tool in json.loads(ws.sent[0])['session']['tools']] == ['ping']
+
+
+async def test_connect_webrtc_advertises_only_declared_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sideband attached with `connect_webrtc()` leaves out the tools its request parameters hide from the model."""
+    ws = FakeWebSocket([json.dumps({'type': 'session.updated', 'session': {}})])
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
+    model = OpenAIRealtimeModel('gpt-realtime', provider=OpenAIProvider(api_key='k'))
+    ping = ToolDefinition(name='ping', parameters_json_schema={'type': 'object'})
+    async with model.connect_webrtc(
+        WebRTCSession(provider_name='openai', session_id='rtc_tools'),
+        messages=[],
+        model_settings=None,
+        model_request_parameters=parameters_with_hidden_tools(ping),
+    ):
+        pass
+    assert [tool['name'] for tool in json.loads(ws.sent[0])['session']['tools']] == ['ping']
 
 
 async def test_connect_without_transcription_model_omits_transcription(monkeypatch: pytest.MonkeyPatch) -> None:

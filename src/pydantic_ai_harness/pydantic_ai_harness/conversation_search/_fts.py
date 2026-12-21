@@ -1349,8 +1349,7 @@ class SqliteIndexedHistorySource:
         if not store._text_in_database:  # pyright: ignore[reportPrivateUsage]
             # The index would copy text the media store keeps outside the database into it.
             raise UserError('`SqliteIndexedHistorySource` needs a store with the default `media_store` or `None`.')
-        # Every CI Python links a SQLite with FTS5.
-        if not _FTS5_AVAILABLE:  # pragma: no cover
+        if not _FTS5_AVAILABLE:
             raise UserError('`SqliteIndexedHistorySource` needs SQLite built with FTS5, which this Python lacks.')
         self._store = store
         self._index = _SqliteSearchIndex(store)

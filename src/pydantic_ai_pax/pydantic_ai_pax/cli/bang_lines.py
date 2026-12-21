@@ -22,6 +22,8 @@ class BangLine:
 
     command: str
     started: float
+    id: str = ''
+    """Short and per session, as `/tasks stop ID` takes it."""
     activity: str = 'resolving workspace'
     """What the row shows after the elapsed time: the workspace being resolved, then the latest output line."""
     echo: bool = True
@@ -63,6 +65,7 @@ class BangLines:
     def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
         self.clock = clock
         self.lines: list[BangLine] = []
+        self._started = 0
         self._group: TaskGroup | None = None
 
     @asynccontextmanager
@@ -88,7 +91,8 @@ class BangLines:
     def start(self, command: str, execute: Callable[[BangLine], Awaitable[None]], *, echo: bool = True) -> BangLine:
         """Start `execute` for `command`'s line in the session's group, listed in the panel until it ends."""
         assert self._group is not None
-        line = BangLine(command, self.clock(), echo=echo)
+        self._started += 1
+        line = BangLine(command, self.clock(), id=f'sh{self._started}', echo=echo)
         self.lines.append(line)
 
         async def body() -> None:
@@ -103,6 +107,10 @@ class BangLines:
 
     def busy(self) -> bool:
         return bool(self.lines)
+
+    def find(self, line_id: str) -> BangLine | None:
+        """The running line with ID `line_id`."""
+        return next((line for line in self.lines if line.id == line_id), None)
 
     def promote(self) -> str:
         """Move the newest foreground line to the background; `''` when none runs in the foreground."""
@@ -119,9 +127,9 @@ class BangLines:
         rows: list[str] = []
         for line in self.lines:
             details = [format_duration(max(0.0, now - line.started)), terminal_text(line.activity, keep='')]
-            details.append(
-                'background' if line.backgrounded else f'{accent}Ctrl+B{muted} background' if line.echo else ''
-            )
+            details.append(f'{accent}Ctrl+B{muted} background' if line.echo else f'/tasks stop {line.id}')
             command = one_line(line.command)
-            rows.append(f'{accent}{glyph} {info}! {command} {muted}· {" · ".join(filter(None, details))}\x1b[0m')
+            rows.append(
+                f'{accent}{glyph} {info}! {command} {muted}[{line.id}] · {" · ".join(filter(None, details))}\x1b[0m'
+            )
         return tuple(rows)
