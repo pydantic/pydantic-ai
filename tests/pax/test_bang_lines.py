@@ -129,14 +129,14 @@ async def test_a_running_line_keeps_the_composer_and_moves_to_the_background(
         live.feed('i')
         assert live.buffer.text == 'hi'
         [row] = rows(runtime)
-        assert row.startswith('⠦ ! printf ') and row.endswith(' · step 1 · Ctrl+B background')
+        assert row.startswith('⠦ ! printf ') and '[sh1] · ' in row and row.endswith(' · step 1 · Ctrl+B background')
 
         assert runtime.promote_background() == f'Moved `! {command}` to background.'
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             # The read loop is free again while the line runs on.
             while runtime.interrupts.active:
                 await anyio.wait_all_tasks_blocked()
-        assert rows(runtime)[0].endswith(' · step 1 · background')
+        assert rows(runtime)[0].endswith(' · step 1 · /tasks stop sh1')
         assert runtime.background_running()
 
         release.write_text('go')
@@ -216,7 +216,7 @@ async def test_a_line_typed_during_a_turn_runs_at_once_and_is_saved_after_it(
         # Off the session's interrupts: Esc still reaches the turn, and Ctrl+B leaves the line alone.
         assert runtime.interrupts.elapsed < READINESS_WAIT_TIMEOUT and len(runtime.interrupts._runs) == 1  # pyright: ignore[reportPrivateUsage]
         assert runtime.bang_lines.promote() == ''
-        assert not rows(runtime)[0].endswith('Ctrl+B background')
+        assert rows(runtime)[0].endswith('/tasks stop sh1')
         release.write_text('go')
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await line.done.wait()
@@ -279,6 +279,63 @@ async def test_a_session_not_on_the_terminal_gives_a_line_no_terminal(tmp_path: 
         async with runtime._line_terminal() as granted:  # pyright: ignore[reportPrivateUsage]
             assert not granted
         runtime.bind(live)
+
+
+@pytest.mark.parametrize('during_turn', [False, True])
+async def test_tasks_stop_ends_a_line_esc_does_not_reach(
+    tmp_path: Path, shown: dict[str, anyio.Event], during_turn: bool
+) -> None:
+    """A backgrounded line, or one typed during a turn, stops with `/tasks stop ID`, its parts saved."""
+    async with live_shell(tmp_path) as (runtime, _):
+        if during_turn:
+            line = runtime._start_line('echo started; exec sleep 30', foreground=False)  # pyright: ignore[reportPrivateUsage]
+        else:
+            async with anyio.create_task_group() as group:
+                group.start_soon(runtime._dispatch_input, '!echo started; exec sleep 30')  # pyright: ignore[reportPrivateUsage]
+                await running_line(runtime, shown, 'started')
+                assert runtime.promote_background()
+            [line] = runtime.bang_lines.lines
+        await running_line(runtime, shown, 'started')
+        with pytest.raises(ValueError, match='can only be stopped'):
+            await runtime.tasks_command(['background', line.id])
+        assert (
+            await runtime.tasks_command(['stop', line.id]) == f'Stopping `! echo started; exec sleep 30` [{line.id}].'
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await line.done.wait()
+        assert 'Interrupted' in await saved(runtime)
+
+
+async def test_a_line_from_a_cleared_conversation_is_not_saved_into_the_next(
+    tmp_path: Path, shown: dict[str, anyio.Event]
+) -> None:
+    release = tmp_path / 'release'
+    async with live_shell(tmp_path) as (runtime, live):
+        line = runtime._start_line(f'echo old-convo; until [ -e "{release}" ]; do sleep 0.01; done', foreground=False)  # pyright: ignore[reportPrivateUsage]
+        await running_line(runtime, shown, 'old-convo')
+        await runtime._dispatch_input('/clear')  # pyright: ignore[reportPrivateUsage]
+        release.write_text('go')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await line.done.wait()
+        assert 'old-convo' not in await saved(runtime)
+        assert 'ended after its conversation closed' in transcript(runtime, live)
+
+
+async def test_a_line_waits_for_a_dialog_holding_the_screen(tmp_path: Path) -> None:
+    """A `!` line takes the terminal through the same owner a dialog holds, so the two never read keys at once."""
+    entered: list[bool] = []
+
+    async def line() -> None:
+        async with runtime._line_terminal() as granted:  # pyright: ignore[reportPrivateUsage]
+            entered.append(granted)
+
+    async with live_shell(tmp_path) as (runtime, _), anyio.create_task_group() as group:
+        async with runtime.screen.overlay():
+            group.start_soon(line)
+            await anyio.wait_all_tasks_blocked()
+            assert entered == []
+        await anyio.wait_all_tasks_blocked()
+        assert entered == [True]
 
 
 async def test_one_line_at_a_time_has_the_terminal(tmp_path: Path) -> None:
@@ -358,8 +415,9 @@ def test_rows_and_promote_without_a_foreground_line() -> None:
     now = [10.0]
     lines = BangLines(clock=lambda: now[0])
     assert lines.promote() == ''
-    line = BangLine('make\ntest', started=4.0, activity='', backgrounded=True, echo=False)
+    line = BangLine('make\ntest', started=4.0, id='sh7', activity='', backgrounded=True, echo=False)
     lines.lines.append(line)
     line.output('  \n')
-    assert [Text.from_ansi(row).plain for row in lines.rows('⠦')] == ['⠦ ! make test · 6s · background']
+    assert [Text.from_ansi(row).plain for row in lines.rows('⠦')] == ['⠦ ! make test [sh7] · 6s · /tasks stop sh7']
+    assert lines.find('sh7') is line and lines.find('sh8') is None
     assert lines.promote() == ''

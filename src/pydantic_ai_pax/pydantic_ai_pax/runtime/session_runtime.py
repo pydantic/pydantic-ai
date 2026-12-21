@@ -224,6 +224,17 @@ from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
+
+
+@dataclass(frozen=True)
+class _FinishedLine:
+    """A finished `!` line's parts, for the conversation it started in."""
+
+    command: str
+    conversation_id: str
+    parts: list[ModelRequestPart]
+
+
 _MidTurnAction: TypeAlias = str | Callable[[], Awaitable[None]]
 _PLUGIN_ACTIONS = ('list', 'add', 'enable', 'disable', 'remove', 'reload', 'configure')
 _PLUGINS_OFF = 'Plugins are off for this session; saved plugin settings are unchanged.'
@@ -1214,10 +1225,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Per-session watcher for background shell jobs launched by this conversation's runs."""
     bang_lines: BangLines = field(default_factory=BangLines, init=False)
     """The `!` lines running beside the live composer."""
-    _shell_parts: list[ModelRequestPart] = field(default_factory=list[ModelRequestPart], init=False, repr=False)
-    """Finished `!` lines' parts, saved once no run holds the conversation."""
-    _line_terminal_lock: Lock = field(default_factory=Lock, init=False, repr=False)
-    """Held while a `!` line has the terminal, so one line at a time takes it."""
+    _shell_parts: list[_FinishedLine] = field(default_factory=list[_FinishedLine], init=False, repr=False)
+    """Finished `!` lines, saved once no run holds the conversation, into the one each started in."""
     plan_mode: SessionPlanMode[DepsT] = field(init=False)
     """Per-session plan-mode toggle (`/plan` and `Shift+Tab`), off by default."""
     permissions: tuple[AgentCapability[DepsT], ...] = field(init=False)
@@ -1749,6 +1758,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return await open_tasks(self.tasks)
         if len(args) != 2 or args[0] not in ('stop', 'background', 'resume'):
             raise ValueError('Usage: /tasks [stop|background|resume ID]')
+        if (line := self.bang_lines.find(args[1])) is not None:
+            if args[0] != 'stop':
+                raise ValueError(f'A `!` line [{line.id}] can only be stopped.')
+            line.cancel()
+            return f'Stopping `! {one_line(line.command)}` [{line.id}].'
         target = self.tasks.resolve_target(args[1])
         if isinstance(target, BackgroundToolRecord):
             name = terminal_text(target.tool_name, keep='')
@@ -2103,13 +2117,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     @asynccontextmanager
     async def _line_terminal(self) -> AsyncGenerator[bool]:
-        """Whether a `!` line may have the terminal: one at a time, with this session's editor stepping aside if shown."""
-        async with self._line_terminal_lock:
-            if (editor := self.editor) is None:
-                yield False
-                return
-            async with editor.suspended():
-                yield True
+        """Whether a `!` line may have the terminal: owned as a dialog owns it, one at a time, while this session shows."""
+        if self.editor is None:
+            yield False
+            return
+        async with self.screen.overlay():
+            # The session may have left the terminal while the line waited for its turn.
+            yield self.screen.editor is not None
 
     def run_now(self, text: str) -> bool:
         """Run a `during_turn` command, or a `!` line, over a streaming turn instead of queueing it.
@@ -2398,7 +2412,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                     await self._bang_line(command)
             else:
                 async with self.forks.busy(), self._released():
-                    self._shell_parts.extend(await self._shell_line(command) or ())
+                    self._finished(command, self.session.summary.id, await self._shell_line(command))
             await self._save_shell_parts()
             return self.interrupts.exit_requested
         if is_command_input(text):
@@ -2427,9 +2441,15 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Whether `command` runs beside the live composer: a `!` line, not a `!!` one that takes the terminal."""
         return command is not None and not command.startswith('!') and self.editor is not None and self.bang_lines.open
 
+    def _finished(self, command: str, conversation_id: str, parts: list[ModelRequestPart] | None) -> None:
+        if parts:
+            self._shell_parts.append(_FinishedLine(command, conversation_id, parts))
+
     def _start_line(self, command: str, *, foreground: bool) -> BangLine:
+        conversation_id = self.session.summary.id
+
         async def execute(line: BangLine) -> None:
-            self._shell_parts.extend(await self._shell_line(command, line=line) or ())
+            self._finished(command, conversation_id, await self._shell_line(command, line=line))
 
         return self.bang_lines.start(command, execute, echo=foreground)
 
@@ -2442,8 +2462,17 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     async def _save_shell_parts(self) -> None:
         """Save finished `!` lines' parts for the next prompt; only the read loop does, between runs."""
-        if self._shell_parts and not self.session.running:
-            parts, self._shell_parts = self._shell_parts, []
+        if not self._shell_parts or self.session.running:
+            return
+        finished, self._shell_parts = self._shell_parts, []
+        current = self.session.summary.id
+        for line in finished:
+            if line.conversation_id != current:
+                # Its conversation was cleared or switched away while it ran: its output stays out of this one.
+                _report_muted(
+                    f'Not saved: `! {one_line(line.command)}` ended after its conversation closed.', self.console
+                )
+        if parts := [part for line in finished if line.conversation_id == current for part in line.parts]:
             await self.session.commit_messages([*self.session.messages, ModelRequest(parts=parts)])
 
     async def _shell_line(self, command: str, *, line: BangLine | None = None) -> list[ModelRequestPart] | None:

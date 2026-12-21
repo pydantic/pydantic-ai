@@ -318,7 +318,8 @@ its output are saved, so the model sees them on your next prompt. In a `/workspa
 the sandbox. The prompt stays usable while it runs, with a row above it showing the command, its time and
 latest output: <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> stops it, and <kbd>Ctrl</kbd>+<kbd>B</kbd> moves it to the
 background. A `!` line typed during a turn starts at once and runs as in the background, so <kbd>Esc</kbd> and
-<kbd>Ctrl</kbd>+<kbd>C</kbd> still stop the turn. A line
+<kbd>Ctrl</kbd>+<kbd>C</kbd> still stop the turn. A line running in the background shows its ID in its row, such as
+`sh1`: `/tasks stop sh1` stops it. A line
 that ran out of the transcript prints its last output lines when it ends. Keys go to Pax, not the command, except
 at a password prompt such as `sudo`'s; a full-screen program such as `!vim` still gets the terminal, and `!!` gives
 interactive programs, such as `!!python`, the whole terminal from the start.
