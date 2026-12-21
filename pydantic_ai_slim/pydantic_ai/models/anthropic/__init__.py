@@ -3689,8 +3689,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         assistant_content_params: list[_AssistantContentBlockParam] = []
         carried_thinking_params: list[BetaTextBlockParam] = []
         late_return_ids = self._late_native_tool_return_ids(message)
-        # How much of the content runs up to and including the last result for a native call made in an
-        # earlier response, whenever it follows other content in this response.
+        # How much of the content runs up to and including the last result of a native call made in an
+        # earlier response, when there is one.
         late_results = 0
         # Whether an advisor block was left out since the last block that was sent.
         advisor_gap = False
@@ -3722,9 +3722,6 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             advisor_gap = self._leave_out_joined_thinking(
                 response_part, assistant_content_params, emitted, advisor_gap, map_context
             )
-            # A block left out above may have been inside the late run counted so far; keep the
-            # split count within the content that is still sent.
-            late_results = min(late_results, len(assistant_content_params))
             if (
                 isinstance(response_part, NativeToolReturnPart)
                 and response_part.tool_call_id in late_return_ids

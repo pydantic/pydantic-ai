@@ -185,7 +185,7 @@ Verify against: `anthropic.types.beta` in the installed SDK, the SDK's own strea
 - An API fact goes in `AnthropicProvider.model_profile`, never in `anthropic_model_profile()`: Bedrock Converse and the OpenAI-compatible gateways share the family function.
 - The legacy Bedrock client changes the wire: betas travel in the body, the body carries its own API version, and an in-stream failure arrives as an AWS event-stream exception whose `type` is an AWS error code, not an Anthropic error type. Check a change to betas, versions or error mapping on that client too.
 - `request()` streams behind the scenes above the SDK's non-streaming limit (#9298), so a change to the stream path changes non-streamed runs.
-- Thinking blocks are signed and position-bound. A pass that drops or moves a block checks that it leaves no two thinking blocks adjacent (#16939, #16998) and that a late native tool result still goes ahead of a carried-thinking turn (#15378).
+- Thinking blocks are signed and position-bound. A pass that drops or moves a block checks that it leaves no two thinking blocks adjacent (#16939, #16998) and that a late native tool result still goes ahead of a carried-thinking turn (#15378, #16040).
 - Response mapping takes inputs from the history: the pages fetched earlier and whether code execution is open in the turn. Pass such an input on every path that maps a response: `request`, the stream and `batch_decode`.
 - Code execution and MCP result blocks are replayed by `provider_name` (`AnthropicModel._replays_native_tool_part`), as an exception to the replay rule. Do not copy it.
 - `count_tokens` builds the request the way `request` does, minus the blocks the counting endpoint rejects (#13936).

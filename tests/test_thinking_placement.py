@@ -304,6 +304,7 @@ _SAME_TURN_TOOL_SEARCH_RESULT_HISTORY: list[ModelMessage] = [
         provider_name='anthropic',
     ),
 ]
+
 # The same late result after text in the same response
 # (https://github.com/pydantic/pydantic-ai/issues/16040): everything up to and including the
 # result goes out ahead of the carried thinking, so no user turn sits between the
