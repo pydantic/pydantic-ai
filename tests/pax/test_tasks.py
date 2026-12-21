@@ -807,7 +807,9 @@ async def test_background_completion_continues_parent_without_user_input(
                 group.start_soon(shell.run)
                 pipe.send_text('launch\r')
                 await idle.wait()
-                # Nothing wakes this process, so the report waits for the restart.
+                # Nothing wakes this process, so the report waits for the restart. With no editor wake,
+                # `Tasks.deliver` falls back to the session wake, so that is cut too. `can_wake` is a class property,
+                # so patching it would also stop the restored shell below.
                 shell.tasks.wake = None
                 monkeypatch.setattr(shell.tasks, '_wake_session', None)
                 release.set()
