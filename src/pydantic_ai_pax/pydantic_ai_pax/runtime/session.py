@@ -963,11 +963,24 @@ class SelectionFallback(ModelFallback[DepsT]):
     def __init__(self, *models: str) -> None:
         # Every model, the first included: an inherited model may be any of them, and core skips the ones tried.
         super().__init__(*models)
+        self._ordered_models: tuple[str, ...] = models
         self.selection = frozenset(models)
         self._reselect = object()  # token: unique per instance, shared with for_run copies
         self._ran_as = []
         self._judged_step = None
         self._on_selection = False
+
+    @property
+    def token(self) -> object:
+        """Identity token shared by this fallback and its per-run or delegate copies."""
+        return self._reselect
+
+    def for_delegate(self) -> 'SelectionFallback[object]':
+        """A `SelectionFallback` sharing this selection's identity and ran-as map, usable by any delegate."""
+        copy: SelectionFallback[object] = SelectionFallback(*self._ordered_models)
+        copy._reselect = self._reselect
+        copy._ran_as = self._ran_as
+        return copy
 
     def suppression_token(self, models: Sequence[str]) -> object | None:
         """This fallback's token when any of `models` is in the selection, else `None`.
@@ -1021,22 +1034,29 @@ class SelectionFallback(ModelFallback[DepsT]):
 
 
 @dataclass
-class InheritedSelectionFallback(AbstractCapability[DepsT]):
-    """Attach the parent session's active `SelectionFallback` to delegates that do not bind it themselves."""
+class InheritedSelectionFallback(AbstractCapability[object]):
+    """Attach the parent session's active `SelectionFallback` (and resolver when needed) to non-`self` delegates."""
 
-    async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
+    resolve_model: 'ModelNameResolver | None' = None
+
+    async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
         fallback = _ACTIVE_FALLBACK.get()
         if fallback is None:
             return CombinedCapability([])
+        bound: list[object] = []
         if ctx.agent is not None:  # pragma: no branch
-            bound: list[AbstractCapability[DepsT]] = []
             ctx.agent.root_capability.apply(bound.append)
-            if any(
-                isinstance(cap, SelectionFallback) and cap._reselect is fallback._reselect  # pyright: ignore[reportPrivateUsage]
-                for cap in bound
-            ):
-                return CombinedCapability([])
-        return cast('AbstractCapability[DepsT]', await fallback.for_run(cast('RunContext[object]', ctx)))
+        if any(isinstance(cap, SelectionFallback) and cap.token is fallback.token for cap in bound):
+            return CombinedCapability([])
+        child_fallback = await fallback.for_run(ctx)
+        if self.resolve_model is not None:
+            resolve = self.resolve_model
+
+            async def _resolve(_ctx: ModelResolutionContext[object], model_id: str) -> Model | None:
+                return await resolve_model_name(resolve, model_id)
+
+            return CombinedCapability([SessionModels[object](_resolve), child_fallback])
+        return child_fallback
 
 
 ModelNameResolver = Callable[[str], Model | str | Awaitable[Model | str]]
@@ -3448,14 +3468,17 @@ class Session(Generic[DepsT, OutputT]):
         suppressed: frozenset[object] = frozenset()
         if model is not None and (token := self._reselect_for_override(active_models)) is not None:
             suppressed = frozenset({token})
-        override_fallback = next(
-            (cast('SelectionFallback[DepsT]', c) for c in capabilities if isinstance(c, SelectionFallback)), None
+        override_fallback: SelectionFallback[object] | None = next(
+            (c.for_delegate() for c in capabilities if isinstance(c, SelectionFallback)), None
         )
-        fallback = override_fallback if override_fallback is not None else self._bound_fallback
-        with (
-            _suppressed_fallback(suppressed),
-            _active_fallback(cast('SelectionFallback[object] | None', fallback)),
-        ):
+        delegate_fallback = (
+            override_fallback
+            if override_fallback is not None
+            else self._bound_fallback.for_delegate()
+            if self._bound_fallback is not None
+            else None
+        )
+        with _suppressed_fallback(suppressed), _active_fallback(delegate_fallback):
             return await self.agent.run(
                 content,
                 deps=self.deps,

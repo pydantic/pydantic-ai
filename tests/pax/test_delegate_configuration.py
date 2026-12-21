@@ -590,68 +590,116 @@ def test_delegates_clamp_oversized_parts(cache_notices: bool) -> None:
 async def test_delegation_hides_saved_models_for_signed_out_accounts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Saved models whose subscription, connection, or profile has no credentials are omitted from delegation."""
+    """Saved models whose subscription, connection, or profile has no credentials are omitted from delegation.
 
-    def _has_creds(*, account: str) -> bool:
-        return account == 'openai-codex@signed-in'
-
-    monkeypatch.setattr(credential_store, 'has_credentials', _has_creds)
-    monkeypatch.setattr(credential_store, 'profile_accounts', lambda: ['openai-codex@signed-in'])
-    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.coder.has_credentials', _has_creds)
+    Not a VCR test: exercises local `FunctionModel` tool-schema assembly and saved-model filtering against an
+    isolated settings database and credential store without making provider requests.
+    """
+    monkeypatch.delenv('GITHUB_COPILOT_API_KEY', raising=False)
+    monkeypatch.delenv('GITHUB_COPILOT_API_TOKEN', raising=False)
+    monkeypatch.delenv('COPILOT_GITHUB_TOKEN', raising=False)
+    credential_store.save_credentials(account='openai-codex@signed-in', value='tok')
+    credential_store.save_credentials(account='openai-codex@backup', value='tok')
 
     store = SettingsStore(tmp_path / 'config.db')
     store.save_chain(name='dead', models=['openai-codex:gpt-unavailable', 'github-copilot:claude-sonnet-4'])
     store.save_chain(name='live', models=['openai-codex:gpt-unavailable', 'openai-codex@signed-in:gpt-ok'])
+    store.save_model_settings('openai@work:gpt-keyed', {'api_key': 'WORK_KEY'})
+    store.save_model_settings('openrouter:keyed-conn', {'api_key': 'OR_KEY'})
     for name in (
         'fixture:active',
         'fixture:other',
+        'bare-alias',
         'openai-codex:gpt-unavailable',
         'openai-codex@signed-out:gpt-nope',
         'openai-codex@signed-in:gpt-ok',
+        'openai-codex@*:gpt-pooled-ok',
         'github-copilot:claude-sonnet-4',
-        'openai@work:gpt-5',
         'github-copilot@*:claude-sonnet-4',
+        'openrouter:missing-conn',
+        'openrouter:keyed-conn',
+        'openrouter@default:keyed-conn',
+        'openai@work:gpt-5',
+        'openai@work:gpt-keyed',
         'openai@bad profile:gpt-5',
     ):
         store.add_model(name=name)
 
-    host = PluginHost[object](
-        name='coder',
-        console=Console(file=io.StringIO()),
-        settings={'repo_context': False, 'skill_folders': [], 'agent_folders': []},
-        settings_database=store.path,
-        default_model_name=lambda: _async_value('fixture:active'),
-    )
-    schemas: list[JsonValue] = []
+    async def offered_enum(settings_map: dict[str, JsonValue] | None = None) -> list[str]:
+        overrides = settings_map or {}
 
-    def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        delegation = next(tool for tool in info.function_tools if tool.name == 'delegate_task')
-        schemas.append(delegation.parameters_json_schema['properties']['model'])
-        return ModelResponse(parts=[TextPart('done')])
+        def read_setting(key: str) -> JsonValue:
+            if key in overrides:
+                return overrides[key]
+            raise KeyError(key)
 
-    agent = await _stock_agent(host, FunctionModel(parent))
-    await agent.run('go', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
-    assert schemas == [
-        {
-            'type': 'string',
-            'enum': ['chain:live', 'fixture:active', 'fixture:other', 'openai-codex@signed-in:gpt-ok'],
-            'description': (
-                'Which model to run the sub-agent on, as one of the keys listed in the instructions. '
-                "Omit it to use the sub-agent's default model."
-            ),
-        }
+        host = PluginHost[object](
+            name='coder',
+            console=Console(file=io.StringIO()),
+            settings={'repo_context': False, 'skill_folders': [], 'agent_folders': []},
+            settings_database=store.path,
+            default_model_name=lambda: _async_value('fixture:active'),
+            setting=read_setting,
+        )
+        schemas: list[dict[str, JsonValue]] = []
+
+        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            delegation = next(tool for tool in info.function_tools if tool.name == 'delegate_task')
+            schemas.append(delegation.parameters_json_schema['properties']['model'])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = await _stock_agent(host, FunctionModel(parent))
+        await agent.run('go', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+        assert len(schemas) == 1
+        enum = schemas[0]['enum']
+        assert isinstance(enum, list)
+        return [item for item in enum if isinstance(item, str)]
+
+    assert await offered_enum() == [
+        'bare-alias',
+        'chain:live',
+        'fixture:active',
+        'fixture:other',
+        'openai-codex@*:gpt-pooled-ok',
+        'openai-codex@signed-in:gpt-ok',
+        'openai@work:gpt-keyed',
+        'openrouter:keyed-conn',
+        'openrouter@default:keyed-conn',
     ]
+
+    # With `accounts.pool` enabled and 2+ signed-in named accounts, unprofiled `openai-codex:` becomes runnable,
+    # and a Copilot environment token unlocks the default `github-copilot:` profile.
+    monkeypatch.setenv('GITHUB_COPILOT_API_KEY', 'env-copilot-token')
+    pooled_and_env = await offered_enum({'accounts.pool': True})
+    assert 'openai-codex:gpt-unavailable' in pooled_and_env
+    assert 'github-copilot:claude-sonnet-4' in pooled_and_env
+    assert 'openrouter:missing-conn' not in pooled_and_env
+    assert 'openai@work:gpt-5' not in pooled_and_env
+
+    # With `accounts.pool` + explicit `accounts` listing a signed-out provider, unprofiled models stay excluded.
+    listed_signed_out = await offered_enum(
+        {
+            'accounts.pool': True,
+            'accounts': [{'account': 'openai-codex@signed-out'}],
+            'models.chains': {'cfg-live': ['fixture:other']},
+        }
+    )
+    assert 'openai-codex:gpt-unavailable' not in listed_signed_out
+    assert 'openai-codex@*:gpt-pooled-ok' not in listed_signed_out
 
 
 async def _async_value(value: str | None) -> str | None:
     return value
 
 
-@pytest.mark.parametrize('agent_name', ['Explore', 'self'])
+@pytest.mark.parametrize(('agent_name', 'with_options'), [('Explore', False), ('Explore', True), ('self', False)])
 async def test_specialist_delegates_inherit_parent_fallback_chain_on_quota_error(
-    tmp_path: Path, agent_name: str
+    tmp_path: Path, agent_name: str, with_options: bool
 ) -> None:
-    """When the parent runs on a fallback chain, delegates inheriting its model fall back on quota errors."""
+    """When the parent runs on a fallback chain, delegates inheriting its model fall back on quota errors.
+
+    Not a VCR test: local `FunctionModel` streams drive the quota failure and fallback chain without provider requests.
+    """
     primary_calls = 0
     backup_calls = 0
     parent_step = 0
@@ -685,7 +733,12 @@ async def test_specialist_delegates_inherit_parent_fallback_chain_on_quota_error
     host = PluginHost[None](
         name='coder',
         console=Console(file=io.StringIO()),
-        settings={'repo_context': False, 'skill_folders': [], 'agent_folders': []},
+        settings={
+            'repo_context': False,
+            'skill_folders': [],
+            'agent_folders': [],
+            **({'sub_agent_models': {'alt': {'model': 'fixture:backup'}}} if with_options else {}),
+        },
         resolve_model=resolve_model,
     )
     plugin = CoderPlugin[None].from_host(host)
@@ -707,7 +760,7 @@ async def test_specialist_delegates_inherit_parent_fallback_chain_on_quota_error
         result = await session.prompt('delegate now')
 
     assert result.output == 'parent finished'
-    assert primary_calls >= 2
+    assert primary_calls == 3
     assert backup_calls == 1
     assert any(
         'explored on backup' in str(part.content)
@@ -715,3 +768,24 @@ async def test_specialist_delegates_inherit_parent_fallback_chain_on_quota_error
         for part in message.parts
         if isinstance(part, ToolReturnPart)
     )
+
+
+async def test_delegate_without_options_or_fallback_keeps_model_defaults_off(tmp_path: Path) -> None:
+    """Without model options or an active fallback chain, delegates run without `SessionModels` or `ModelDefaults`.
+
+    Not a VCR test: inspects capability wiring on a local `CoderPlugin` with no provider requests.
+    """
+    from pydantic_ai_pax.runtime.session import InheritedSelectionFallback, ModelDefaults, SessionModels
+
+    host = PluginHost[None](
+        name='coder',
+        console=Console(file=io.StringIO()),
+        settings={'repo_context': False, 'skill_folders': [], 'agent_folders': []},
+    )
+    plugin = CoderPlugin[None].from_host(host)
+    await plugin.prepare()
+    capabilities = [cap for cap in plugin.get_capabilities() if not callable(cap)]
+    (coder,) = [cap for cap in capabilities if isinstance(cap, Coder)]
+    (delegation,) = [cap for cap in coder.capabilities if isinstance(cap, SubAgents)]
+    assert not any(isinstance(cap, (SessionModels, ModelDefaults)) for cap in delegation.shared_capabilities)
+    assert any(isinstance(cap, InheritedSelectionFallback) for cap in delegation.shared_capabilities)

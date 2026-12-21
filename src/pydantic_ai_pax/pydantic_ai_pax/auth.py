@@ -1,7 +1,7 @@
 """Subscription login dispatch and Codex OAuth credential management."""
 
 import asyncio
-from collections.abc import Awaitable, Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
 from urllib.parse import parse_qs, urlparse
 
@@ -124,29 +124,12 @@ async def _add_subscription_models(
     return ''
 
 
-def _prune_stale_models(
-    store: SettingsStore, *, provider: str, profile: str | None, discovered: Collection[str]
-) -> None:
-    """Remove saved models for `(provider, profile)` that the account's live catalog no longer serves."""
-    keep = set(discovered)
-    for existing in store.models():
-        if existing in keep:
-            continue
-        try:
-            ref = parse_model(existing)
-        except ValueError:
-            continue
-        if ref.provider == provider and ref.profile == profile:
-            store.remove_model(name=existing)
-
-
 async def _add_codex_models(store: SettingsStore, *, codex: 'CodexAuth', profile: str | None) -> str:
     """Save every model a Codex login can use, or the built-in list when its catalog cannot be read."""
     try:
         provider = await codex.hold_provider(codex.account_provider(account(CODEX, profile)))
         names = await codex_models.discover(provider)
         models = [with_profile(f'{CODEX}:{name}', profile) for name in names]
-        _prune_stale_models(store, provider=CODEX, profile=profile, discovered=models)
         added = f'Added {len(models)} Codex models.'
     except UserError as exc:
         from pydantic_ai_pax.models.model_catalog import CODEX_MODELS
@@ -167,7 +150,6 @@ async def _add_copilot_models(
     except UserError as exc:
         return f'GitHub Copilot models were not added: {exc}'
     models = {name: with_profile(f'{github_copilot.ACCOUNT}:{name}', profile) for name in names}
-    _prune_stale_models(store, provider=github_copilot.ACCOUNT, profile=profile, discovered=models.values())
     for model in models.values():
         store.add_model(name=model)
     added = f'Added {len(models)} GitHub Copilot models.'

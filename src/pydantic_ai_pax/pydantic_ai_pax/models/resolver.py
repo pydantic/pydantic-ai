@@ -1,6 +1,7 @@
 """Model names to models: provider integrations loaded on demand, accounts, profiles, and `chain:` fallbacks."""
 
-from collections.abc import Awaitable, Callable, Mapping
+import os
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from functools import partial
@@ -11,9 +12,9 @@ from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
-from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config import AccountSettings, Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import CONNECTIONS, hosted
+from pydantic_ai_pax.models import CONNECTIONS, COPILOT_ENV_TOKENS, LOGINS, hosted
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, ModelRef, base_model, parse_model, with_profile
 from pydantic_ai_pax.plugins import (
     ModelProvider,
@@ -54,6 +55,94 @@ def _check_built(provider: str, built: Mapping[str, str], *, plugin: bool) -> No
 
         if plugin or not takes_key(provider):
             raise no_api_key(provider)
+
+
+def _saved_api_key(store: SettingsStore, name: str) -> str | None:
+    """The `/keys` entry saved for `name`, or for its plain `PROVIDER:NAME` on the default account it replaces."""
+    value = store.model_settings(name).get('api_key')
+    if isinstance(value, str):
+        return value
+    if parse_model(name).profile == DEFAULT:
+        plain = store.model_settings(base_model(name)).get('api_key')
+        return plain if isinstance(plain, str) else None
+    return None
+
+
+def _account_has_credentials(store: SettingsStore, ref: ModelRef, *, name: str) -> bool:
+    """Whether the single account named by `ref` has stored, env, or model-level credentials."""
+    from pydantic_ai_pax.config.credential_store import has_credentials
+    from pydantic_ai_pax.models.profiles import account
+
+    if _saved_api_key(store, name) is not None and ref.provider not in LOGINS:
+        return True
+    if ref.profile in (None, DEFAULT):
+        if ref.provider == 'github-copilot':
+            return has_credentials(account=ref.provider) or any(os.getenv(var) for var in COPILOT_ENV_TOKENS)
+        if ref.provider in (*LOGINS, *CONNECTIONS):
+            return has_credentials(account=ref.provider)
+        return True
+    return has_credentials(account=account(ref.provider, ref.profile)) or any(
+        row.provider == ref.provider and row.profile == ref.profile and row.plugin_login is not None
+        for row in store.accounts()
+    )
+
+
+def _pool_has_credentials(
+    store: SettingsStore, ref: ModelRef, *, pool_accounts: bool, listed_accounts: Sequence[AccountSettings]
+) -> bool | None:
+    """`bool` when `ref` resolves through account pooling, else `None` to check a single account."""
+    from pydantic_ai_pax.models.accounts import pool
+
+    listed = any(item.provider == ref.provider for item in listed_accounts)
+    if ref.profile == ALL or (ref.profile is None and pool_accounts and listed):
+        return bool(pool(store, ref.provider, listed_accounts))
+    if ref.profile is None and pool_accounts and len(pool(store, ref.provider, listed_accounts)) > 1:
+        return True
+    return None
+
+
+def model_has_credentials(
+    store: SettingsStore,
+    name: str,
+    *,
+    pool_accounts: bool = False,
+    listed_accounts: Sequence[AccountSettings] = (),
+    chains: Mapping[str, Sequence[str]] | None = None,
+) -> bool:
+    """Whether `name` can run with the signed-in accounts, env tokens, and saved keys under `store`.
+
+    Mirrors `ModelResolver._accounts`, `_api_key`, and provider token rules without importing provider SDKs.
+    """
+    from pydantic_ai_pax.models.chains import chain_name
+
+    all_chains = store.chains() if chains is None else chains
+    if (chain := chain_name(name)) is not None:
+        members = all_chains.get(chain)
+        return (
+            True
+            if members is None
+            else any(
+                model_has_credentials(
+                    store,
+                    member,
+                    pool_accounts=pool_accounts,
+                    listed_accounts=listed_accounts,
+                    chains=all_chains,
+                )
+                for member in members
+            )
+        )
+    try:
+        ref = parse_model(name)
+    except ValueError:
+        return False
+    if not ref.provider:
+        return True
+    if (
+        pooled := _pool_has_credentials(store, ref, pool_accounts=pool_accounts, listed_accounts=listed_accounts)
+    ) is not None:
+        return pooled
+    return _account_has_credentials(store, ref, name=name)
 
 
 class CodexProviderHold:
