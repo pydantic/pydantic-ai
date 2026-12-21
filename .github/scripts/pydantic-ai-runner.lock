@@ -26,7 +26,7 @@ listentome = false
 logfire = false
 logfire-api = false
 logfire-sdk = false
-openai = "2026-12-12T12:00:00Z"
+openai = "2026-12-16T04:00:00Z"
 pydantic = false
 pydantic-ai-harness = false
 pydantic-core = false
@@ -38,6 +38,7 @@ pydantic-monty-runtime = false
 pydantic-settings = false
 pytest-xdist = "2026-12-12T00:00:00Z"
 semver = "2026-11-26T10:00:00Z"
+termflow-md = "2026-12-16T00:00:00Z"
 
 [manifest]
 requirements = [
@@ -527,16 +528,16 @@ client = [
 
 [[package]]
 name = "genai-prices"
-version = "0.3.0"
+version = "0.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx2" },
     { name = "pydantic", version = "2.13.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.15'" },
     { name = "pydantic", version = "2.14.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.15'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/7f/ff/cb9d1191d6e24e854cc61e752f53f30613895c6d5a312712808694331fce/genai_prices-0.3.0.tar.gz", hash = "sha256:3ddd90d9bbccc0afd190eccc95056a872005d3b3544ecd2f4f278ee0859867f6", size = 178475, upload-time = "2026-12-04T11:34:09.822Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b6/77/b3350463b7127569c6462fdcbcac384d17ffa3663c1be64a71cf43065ef5/genai_prices-0.4.0.tar.gz", hash = "sha256:acf76956122ddb79c9e6a0fc4991955f79fe083b9cc4ba0f083b2af264744024", size = 182558, upload-time = "2026-12-16T18:09:35.094Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4b/54/a879a39549ff9a835110bd5ee8d8b4efa89f62be22ecde652c63ee2019ff/genai_prices-0.3.0-py3-none-any.whl", hash = "sha256:f0a70d1116f6ec0df62986daa6f0323ba72e0f7cd6fb6877d9f08855df39475e", size = 188420, upload-time = "2026-12-04T11:34:08.404Z" },
+    { url = "https://files.pythonhosted.org/packages/41/f8/9002205b6ca889063e5059fbf4e99df28bcabe7a92c7975ecbeb4f04f27a/genai_prices-0.4.0-py3-none-any.whl", hash = "sha256:5acb8af3e2af554222f24b4f5a9a9ec2ee80b4b1200ef4a9a16e4cdd3e6c6b41", size = 192545, upload-time = "2026-12-16T18:09:34.03Z" },
 ]
 
 [[package]]
@@ -945,7 +946,7 @@ wheels = [
 
 [[package]]
 name = "openai"
-version = "3.68.0"
+version = "3.70.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -956,9 +957,9 @@ dependencies = [
     { name = "sniffio" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a8/77/d50158769fc3c645b55c50c9eb9d35e958b3fe13f1869ccf5144dcc5ad86/openai-3.68.0.tar.gz", hash = "sha256:a04a68c6806814da43fef48d889533437f7407b0ac676444447604b6032e006a", size = 2553289, upload-time = "2026-12-12T04:28:09.691Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/8a/37/d0a1080e165c1ee918a3410015d1f1b6da1e03911dd143653c4aeebc5aaf/openai-3.70.0.tar.gz", hash = "sha256:7a679a40a5c946a2af53e8360dca22ead9f3c37ee89f68293e9ea7c5d0b3d988", size = 2574917, upload-time = "2026-12-16T01:53:24.032Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6f/c1/a6544b3d4cb0cf0f129ab3a0d66e81be1f1d885225542c90c69eb7008f75/openai-3.68.0-py3-none-any.whl", hash = "sha256:02f47b83d2cb76bc9b6717a41910d142ab5e99c5e1eeed66b1577bcb09f400aa", size = 2683719, upload-time = "2026-12-12T04:28:07.695Z" },
+    { url = "https://files.pythonhosted.org/packages/fd/8c/174b6c0aa92b9915e71552b960ada03bcb6598fdd70664b8c511e537fed5/openai-3.70.0-py3-none-any.whl", hash = "sha256:2dbfb921cf3059348c334a16feb7bbdca81cd6b967ee002a9d3f6656bfe6c844", size = 2700123, upload-time = "2026-12-16T01:53:21.045Z" },
 ]
 
 [[package]]
@@ -1327,10 +1328,12 @@ retries = [
 requires-dist = [
     { name = "ag-ui-protocol", marker = "extra == 'ag-ui'", specifier = ">=0.1.10" },
     { name = "anthropic", marker = "extra == 'anthropic'", specifier = ">=1.15.0,<3" },
+    { name = "anthropic", marker = "extra == 'claude-agent'", specifier = ">=1.15.0,<3" },
     { name = "anyio", specifier = ">=4.7.0" },
     { name = "argcomplete", marker = "extra == 'cli'", specifier = ">=3.5.0" },
     { name = "boto3", marker = "extra == 'bedrock'", specifier = ">=1.42.63,<2" },
     { name = "botocore", marker = "extra == 'bedrock-mantle'", specifier = ">=1.42.63,<2" },
+    { name = "claude-agent-sdk", marker = "extra == 'claude-agent'", specifier = ">=0.2.185,<0.3" },
     { name = "cohere", marker = "sys_platform != 'emscripten' and extra == 'cohere'", specifier = ">=5.20.6,<8" },
     { name = "dbos", marker = "extra == 'dbos'", specifier = ">=3.4.0" },
     { name = "ddgs", marker = "extra == 'duckduckgo'", specifier = ">=9.0.0" },
@@ -1338,7 +1341,7 @@ requires-dist = [
     { name = "fastmcp-slim", extras = ["client"], marker = "extra == 'mcp'", specifier = ">=3.3.0,<4.2.6" },
     { name = "fastmcp-slim", extras = ["client"], marker = "extra == 'mcp-tasks'", specifier = ">=4.0.0,<4.2.6" },
     { name = "fastmcp-tasks", marker = "extra == 'mcp-tasks'", specifier = ">=4.0.0,<4.2.6" },
-    { name = "genai-prices", specifier = ">=0.3.0" },
+    { name = "genai-prices", specifier = ">=0.4.0" },
     { name = "google-genai", marker = "extra == 'google'", specifier = ">=2.34.0,<4" },
     { name = "google-genai", marker = "extra == 'google-realtime'", specifier = ">=2.34.0,<4" },
     { name = "griffelib", specifier = ">=2.0" },
@@ -1353,17 +1356,18 @@ requires-dist = [
     { name = "livekit", marker = "extra == 'fishaudio-agents-realtime'", specifier = ">=1.2.0,<2" },
     { name = "logfire", extras = ["httpx"], marker = "extra == 'logfire'", specifier = ">=4.39.0" },
     { name = "markdownify", marker = "extra == 'web-fetch'", specifier = ">=1.2" },
+    { name = "mcp", marker = "extra == 'claude-agent'", specifier = ">=2.0.0,<3" },
     { name = "mistralai", marker = "extra == 'mistral'", specifier = ">=3.1.0,<4" },
-    { name = "openai", marker = "extra == 'bedrock-mantle'", specifier = ">=3.67.0,<4" },
-    { name = "openai", marker = "extra == 'cerebras'", specifier = ">=3.67.0,<4" },
-    { name = "openai", marker = "extra == 'crusoe'", specifier = ">=3.67.0,<4" },
-    { name = "openai", marker = "extra == 'elevenlabs-realtime'", specifier = ">=3.67.0,<4" },
-    { name = "openai", marker = "extra == 'openai'", specifier = ">=3.67.0,<4" },
-    { name = "openai", marker = "extra == 'openai-realtime'", specifier = ">=3.67.0,<4" },
-    { name = "openai", marker = "extra == 'openrouter'", specifier = ">=3.67.0,<4" },
-    { name = "openai", marker = "extra == 'snowflake'", specifier = ">=3.67.0,<4" },
-    { name = "openai", marker = "extra == 'xai-realtime'", specifier = ">=3.67.0,<4" },
-    { name = "openai", marker = "extra == 'zai'", specifier = ">=3.67.0,<4" },
+    { name = "openai", marker = "extra == 'bedrock-mantle'", specifier = ">=3.70.0,<4" },
+    { name = "openai", marker = "extra == 'cerebras'", specifier = ">=3.70.0,<4" },
+    { name = "openai", marker = "extra == 'crusoe'", specifier = ">=3.70.0,<4" },
+    { name = "openai", marker = "extra == 'elevenlabs-realtime'", specifier = ">=3.70.0,<4" },
+    { name = "openai", marker = "extra == 'openai'", specifier = ">=3.70.0,<4" },
+    { name = "openai", marker = "extra == 'openai-realtime'", specifier = ">=3.70.0,<4" },
+    { name = "openai", marker = "extra == 'openrouter'", specifier = ">=3.70.0,<4" },
+    { name = "openai", marker = "extra == 'snowflake'", specifier = ">=3.70.0,<4" },
+    { name = "openai", marker = "extra == 'xai-realtime'", specifier = ">=3.70.0,<4" },
+    { name = "openai", marker = "extra == 'zai'", specifier = ">=3.70.0,<4" },
     { name = "opentelemetry-api", specifier = ">=1.28.0" },
     { name = "opentelemetry-instrumentation-httpx", marker = "extra == 'logfire'", specifier = ">=0.65b0" },
     { name = "prefect", marker = "extra == 'prefect'", specifier = ">=3.9.0" },
@@ -1388,7 +1392,7 @@ requires-dist = [
     { name = "tiktoken", marker = "extra == 'openai-realtime'", specifier = ">=0.12.0" },
     { name = "tiktoken", marker = "extra == 'xai-realtime'", specifier = ">=0.12.0" },
     { name = "truststore", marker = "sys_platform != 'emscripten'", specifier = ">=0.10.5" },
-    { name = "typesafe-sdk", marker = "extra == 'typesafe'", specifier = ">=0.6.0,<1" },
+    { name = "typesafe-sdk", marker = "extra == 'typesafe'", specifier = ">=0.7.5,<1" },
     { name = "typing-inspection", specifier = ">=0.4.0" },
     { name = "uvicorn", marker = "extra == 'web'", specifier = ">=0.38.0" },
     { name = "voyageai", marker = "python_full_version < '3.14' and extra == 'voyageai'", specifier = ">=0.3.7,<1" },
@@ -1401,7 +1405,7 @@ requires-dist = [
     { name = "xai-sdk", marker = "extra == 'xai'", specifier = ">=1.21.0,<2" },
     { name = "xai-sdk", marker = "extra == 'xai-realtime'", specifier = ">=1.21.0,<2" },
 ]
-provides-extras = ["ag-ui", "anthropic", "bedrock", "bedrock-mantle", "cerebras", "cli", "cohere", "crusoe", "dbos", "duckduckgo", "elevenlabs-agents-realtime", "elevenlabs-realtime", "evals", "exa", "fishaudio-agents-realtime", "google", "google-realtime", "groq", "hatchet", "huggingface", "jsonschema", "logfire", "mcp", "mcp-tasks", "mistral", "openai", "openai-realtime", "openrouter", "prefect", "realtime", "retries", "sentence-transformers", "snowflake", "spec", "tavily", "temporal", "typesafe", "ui", "voyageai", "web", "web-fetch", "xai", "xai-realtime", "zai"]
+provides-extras = ["ag-ui", "anthropic", "bedrock", "bedrock-mantle", "cerebras", "claude-agent", "cli", "cohere", "crusoe", "dbos", "duckduckgo", "elevenlabs-agents-realtime", "elevenlabs-realtime", "evals", "exa", "fishaudio-agents-realtime", "google", "google-realtime", "groq", "hatchet", "huggingface", "jsonschema", "logfire", "mcp", "mcp-tasks", "mistral", "openai", "openai-realtime", "openrouter", "prefect", "realtime", "retries", "sentence-transformers", "snowflake", "spec", "tavily", "temporal", "typesafe", "ui", "voyageai", "web", "web-fetch", "xai", "xai-realtime", "zai"]
 
 [[package]]
 name = "pydantic-core"

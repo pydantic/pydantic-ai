@@ -52,7 +52,9 @@ def test_start_row_is_styled_like_a_tool_call() -> None:
     from pydantic_ai_harness.sub_agents import DelegationStartedEvent
     from pydantic_ai_pax.runtime.tasks import task_row
 
-    event = DelegationStartedEvent(agent_name='self', task='count\nthe files', truncated=False, model=None)
+    event = DelegationStartedEvent(
+        agent_name='self', task='count\nthe files', truncated=False, inherits_tools=True, model=None
+    )
     event.task_id = 'abcdef0123'
     row = task_row(event)
     assert row is not None
@@ -251,3 +253,52 @@ async def test_panel_hint_waits_for_delay_threshold_without_blocking_ctrl_b() ->
             # Pressing Ctrl+B itself works immediately even before `TOOL_HINT_DELAY` elapses.
             assert ui.promote() == 'Moved `run_command` to background.'
             assert [c.call_id for c in calls.live() if c.backgrounded] == ['call_fast_1']
+
+
+def test_panel_surfaces_stuck_undelivered_reports_without_flashing_normal_ones() -> None:
+    """Only root reports left undelivered past the recent-finish window warn, until delivered.
+
+    Not a VCR test: renders the live panel from local task records without model calls.
+    """
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=None)
+
+    # A just-finished root background report is still on the normal delivery path, so it must not flash a warning.
+    fresh = task(task_id='1' * 32)
+    fresh.background, fresh.status, fresh.outcome = True, 'finished', 'ok'
+    fresh.finished_at = time.time()
+    ui.owner.records[fresh.id] = fresh
+    assert not any('undelivered' in row for row in ui.rows('*'))
+    # Switching to the conversation wakes it to deliver the waiting report.
+    wakes: list[None] = []
+    ui.wake = lambda: wakes.append(None)
+    ui.wake_if_waiting()
+    assert wakes == [None]
+
+    # A finished grandchild whose parent is still running is waiting on its parent, not stuck or undelivered.
+    running_parent = task(task_id='2' * 32)
+    running_parent.background, running_parent.status = True, 'running'
+    child_of_running = task(task_id='3' * 32, parent_id=running_parent.id)
+    child_of_running.background, child_of_running.status, child_of_running.outcome = True, 'finished', 'ok'
+    child_of_running.finished_at = time.time() - 120
+    ui.owner.records[running_parent.id] = running_parent
+    ui.owner.records[child_of_running.id] = child_of_running
+    assert not any('undelivered' in row for row in ui.rows('*'))
+
+    # Once a root report stays undelivered past the 30s window, the panel warns until it is delivered.
+    fresh.finished_at = time.time() - 120
+    rows = ui.rows('*')
+    assert any('1 undelivered task report' in row for row in rows)
+    assert '/tasks' in rows[-1]
+
+    # An orphan waits for its parent's resume, so it is marked in `/tasks` without adding a lasting panel warning.
+    running_parent.status, running_parent.outcome, running_parent.delivered = 'finished', 'ok', True
+    running_parent.finished_at = time.time() - 120
+    assert any('1 undelivered task report' in row for row in ui.rows('*'))
+    stuck = task(task_id='4' * 32)
+    stuck.background, stuck.status, stuck.outcome = True, 'finished', 'ok'
+    stuck.finished_at = time.time() - 120
+    ui.owner.records[stuck.id] = stuck
+    assert any('2 undelivered task reports' in row for row in ui.rows('*'))
+
+    fresh.delivered = stuck.delivered = True
+    assert ui.rows('*') == ()

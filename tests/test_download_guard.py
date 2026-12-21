@@ -5,12 +5,19 @@ checks, so each site has to be reviewed rather than discovered by a reviewer mon
 that isn't. Other packages in the repository are outside it.
 
 It keys on where clients are built, so a `.get` on a client a caller injects through `http_client=` is outside it.
+
+The guard scans local source text with `ast` and makes no provider request, so its tests are unit tests rather than
+VCR tests.
 """
 
 from __future__ import annotations
 
 import ast
+import sys
+import unicodedata
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).parent.parent
 SOURCE_ROOTS = {
@@ -58,6 +65,10 @@ REVIEWED_HTTP_CLIENT_SITES: dict[str, str] = {
         "API client of `FirecrawlSearch` and `KeenableSearch`: the base URL is the developer's, and the caller "
         'routes it with `http_client=`.'
     ),
+    'pydantic_ai_harness/agent37_sandbox/_api.py': (
+        'Agent37 control and exec requests use fixed HTTPS hosts, validated instance ID path segments, and disabled '
+        'redirects. Applications can supply their own client with `http_client=`.'
+    ),
     'pydantic_ai/models/__init__.py': (
         '`create_async_http_client` serves SDKs that still take a legacy `httpx.AsyncClient`: '
         "it is the caller's client to configure."
@@ -71,8 +82,13 @@ REVIEWED_HTTP_CLIENT_SITES: dict[str, str] = {
     ),
     'pydantic_ai/providers/_openai_compatible.py': 'Model provider client; the caller supplies `http_client=`.',
     'pydantic_ai/providers/anthropic.py': 'Model provider client; the caller supplies `http_client=`.',
+    'pydantic_ai/providers/claude_agent.py': (
+        'The Anthropic SDK client over an in-process transport that hands each request to a local Claude Code '
+        'process; it opens no network connection of its own.'
+    ),
     'pydantic_ai/providers/cloudflare.py': 'Model provider client; the caller supplies `http_client=`.',
     'pydantic_ai/providers/cohere.py': 'Legacy `httpx` model provider client; caller configures `http_client=`.',
+    'pydantic_ai/providers/deepgram.py': 'Model provider client; the caller supplies `http_client=`.',
     'pydantic_ai/providers/elevenlabs.py': 'Model provider client; the caller supplies `http_client=`.',
     'pydantic_ai/providers/fishaudio.py': 'Model provider client; the caller supplies `http_client=`.',
     'pydantic_ai/providers/github.py': 'Legacy `httpx` model provider client; caller configures `http_client=`.',
@@ -130,9 +146,11 @@ def _dotted(node: ast.AST, modules: dict[str, str], names: dict[str, str]) -> st
     return '.'.join([root, *reversed(attributes)])
 
 
-def _calls(path: Path, package_parts: tuple[str, ...]) -> set[str]:
-    """Every dotted name this module calls."""
-    tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+def _calls(path: Path, package_parts: tuple[str, ...], source: str | None = None) -> set[str]:
+    """Every dotted name this module calls, optionally using an already-read `source`."""
+    # Python's parser NFKC-normalizes identifiers before building the AST, so a fullwidth spelling of a guarded
+    # name resolves to its ASCII form. Normalizing the whole source here would also rewrite string literals.
+    tree = ast.parse(source if source is not None else path.read_text(encoding='utf-8'), filename=str(path))
     modules, names = _imported_names(tree, package_parts)
     called: set[str] = set()
     for node in ast.walk(tree):
@@ -143,18 +161,39 @@ def _calls(path: Path, package_parts: tuple[str, ...]) -> set[str]:
     return called
 
 
-def _sites() -> dict[str, set[str]]:
-    """Every call the two source trees make, keyed by the file that makes it, relative to its source root."""
+def _guarded_http_sites() -> dict[str, set[str]]:
+    """Every call in `GUARDED_HTTP_CLIENTS`, keyed by the file that makes it, relative to its source root.
+
+    Files whose text cannot spell out any name a guarded call is built from are skipped before parsing; they
+    cannot contribute a guarded site. `_calls()` resolves a guarded name only through an import binding or an
+    unimported root, so the name's top-level root — or, for a package we scan, its final component, whose
+    package prefix a relative import can hide — is literal in the text: in an import statement or in the call,
+    as its attribute or unimported root. Python also NFKC-normalizes identifiers, so a non-ASCII spelling of a
+    guarded name can resolve to a guarded call; normalize non-ASCII sources before giving up. A call built
+    dynamically (`getattr`, `importlib`, `exec`) spells out no guarded name and is outside `_calls()`'s
+    resolution too, so this filter does not change whether it is found. A change to `_calls()` that follows
+    another binding form must re-check the text hints below.
+    """
+    # Drop a hint that contains another hint (`httpx2` contains `httpx`): a text matching it matches the shorter hint too.
+    text_hints = {
+        name.rsplit('.', 1)[-1] if name.split('.')[0] in SOURCE_ROOTS else name.split('.')[0]
+        for name in GUARDED_HTTP_CLIENTS
+    }
+    text_hints = frozenset(
+        hint for hint in text_hints if not any(other in hint for other in text_hints if other != hint)
+    )
     sites: dict[str, set[str]] = {}
     for package, root in SOURCE_ROOTS.items():
         for path in sorted(root.rglob('*.py')):
+            source = path.read_text(encoding='utf-8')
+            texts = (source,) if source.isascii() else (source, unicodedata.normalize('NFKC', source))
+            if not any(hint in text for text in texts for hint in text_hints):
+                continue
             rel = path.relative_to(root)
-            sites[f'{package}/{rel.as_posix()}'] = _calls(path, (package, *rel.parent.parts))
+            guarded = _calls(path, (package, *rel.parent.parts), source) & GUARDED_HTTP_CLIENTS
+            if guarded:
+                sites[f'{package}/{rel.as_posix()}'] = guarded
     return sites
-
-
-def _guarded_http_sites() -> dict[str, set[str]]:
-    return {path: called & GUARDED_HTTP_CLIENTS for path, called in _sites().items() if called & GUARDED_HTTP_CLIENTS}
 
 
 def test_no_unreviewed_http_client_is_created() -> None:
@@ -203,3 +242,109 @@ def test_relative_imports_and_module_convenience_calls_are_resolved(tmp_path: Pa
     assert _calls(sibling_mod_sample, ('pydantic_ai',)) & GUARDED_HTTP_CLIENTS == {
         'pydantic_ai._http.create_async_httpx2_client',
     }
+
+
+def test_guard_prefilter_admits_every_guarded_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every guarded client has an import spelling the scan admits and the resolver finds."""
+    source_root = tmp_path / 'pydantic_ai'
+    source_root.mkdir()
+    sample = source_root / 'sample.py'
+    monkeypatch.setattr(sys.modules[__name__], 'SOURCE_ROOTS', {'pydantic_ai': source_root})
+    for guarded in sorted(GUARDED_HTTP_CLIENTS):
+        module = guarded.rsplit('.', 1)[0]
+        sample.write_text(f'import {module}\n{guarded}()\n', encoding='utf-8')
+        assert _guarded_http_sites() == {'pydantic_ai/sample.py': {guarded}}, guarded
+
+
+@pytest.mark.parametrize(
+    ('source', 'rel', 'guarded'),
+    [
+        ('import httpx2 as h\nh.AsyncClient()\n', 'sample.py', 'httpx2.AsyncClient'),
+        ('from httpx2 import AsyncClient as Client\nClient()\n', 'sample.py', 'httpx2.AsyncClient'),
+        ('httpx2.AsyncClient()\n', 'sample.py', 'httpx2.AsyncClient'),
+        (
+            'from .._http import create_async_httpx2_client as make_client\nmake_client()\n',
+            'tools/sample.py',
+            'pydantic_ai._http.create_async_httpx2_client',
+        ),
+        (
+            'from ..models import create_async_http_client as make\nmake()\n',
+            'providers/sample.py',
+            'pydantic_ai.models.create_async_http_client',
+        ),
+        (
+            'from . import _http\n_http.create_async_httpx2_client()\n',
+            'sample.py',
+            'pydantic_ai._http.create_async_httpx2_client',
+        ),
+        (
+            'def make():\n    from httpcore2 import AsyncConnectionPool as Pool\n    return Pool()\n',
+            'sample.py',
+            'httpcore2.AsyncConnectionPool',
+        ),
+        ('AsyncClient()\nfrom httpx2 import AsyncClient\n', 'sample.py', 'httpx2.AsyncClient'),
+        ('import ｈｔｔｐｘ２\nｈｔｔｐｘ２.AsyncClient()\n', 'sample.py', 'httpx2.AsyncClient'),
+    ],
+)
+def test_guard_prefilter_keeps_guarded_call_forms(
+    source: str, rel: str, guarded: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Aliased, relative, late, unimported and NFKC-normalized forms pass the filter and resolve."""
+    source_root = tmp_path / 'pydantic_ai'
+    sample = source_root / rel
+    sample.parent.mkdir(parents=True, exist_ok=True)
+    sample.write_text(source, encoding='utf-8')
+    monkeypatch.setattr(sys.modules[__name__], 'SOURCE_ROOTS', {'pydantic_ai': source_root})
+    assert _guarded_http_sites() == {f'pydantic_ai/{rel}': {guarded}}
+
+
+@pytest.mark.parametrize(
+    'source',
+    [
+        'from httpx2 import *\nAsyncClient()\n',
+        'from pydantic_ai._http import *\ncreate_async_httpx2_client()\n',
+        "import importlib\nimportlib.import_module('httpx2').AsyncClient()\n",
+        "import httpx2\ngetattr(httpx2, 'AsyncClient')()\n",
+        'import httpx2\nClient = httpx2.AsyncClient\nClient()\n',
+    ],
+)
+def test_guard_scan_still_parses_forms_the_resolver_cannot_follow(
+    source: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Star, dynamic and assignment forms are still parsed, so the filter loses no coverage the resolver had.
+
+    Parsing is observable at the scan level only as a syntax error surfacing instead of the file being skipped.
+    """
+    source_root = tmp_path / 'pydantic_ai'
+    source_root.mkdir()
+    (source_root / 'sample.py').write_text(f'{source}def broken(:\n', encoding='utf-8')
+    monkeypatch.setattr(sys.modules[__name__], 'SOURCE_ROOTS', {'pydantic_ai': source_root})
+    with pytest.raises(SyntaxError):
+        _guarded_http_sites()
+
+
+def test_guard_scan_skips_files_that_cannot_name_a_guarded_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file whose text names no guarded client is not parsed, so its syntax error never surfaces."""
+    source_root = tmp_path / 'pydantic_ai'
+    source_root.mkdir()
+    (source_root / 'unrelated.py').write_text('VALUE = (\n', encoding='utf-8')
+    monkeypatch.setattr(sys.modules[__name__], 'SOURCE_ROOTS', {'pydantic_ai': source_root})
+    assert _guarded_http_sites() == {}
+
+
+def test_guard_scan_reports_an_unreviewed_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A file that aliases a guarded client through the filter is still reported as unreviewed."""
+    source_root = tmp_path / 'pydantic_ai'
+    (source_root / 'providers').mkdir(parents=True)
+    (source_root / 'providers' / 'new_client.py').write_text(
+        'from httpx2 import AsyncClient as Client\n\n\ndef build():\n    return Client()\n',
+        encoding='utf-8',
+    )
+    (source_root / 'unrelated.py').write_text('# 中文注释\nVALUE = 1\n', encoding='utf-8')
+    monkeypatch.setattr(sys.modules[__name__], 'SOURCE_ROOTS', {'pydantic_ai': source_root})
+    monkeypatch.setattr(sys.modules[__name__], 'REVIEWED_HTTP_CLIENT_SITES', {})
+    assert _guarded_http_sites() == {'pydantic_ai/providers/new_client.py': {'httpx2.AsyncClient'}}
+    with pytest.raises(AssertionError, match=r"\['pydantic_ai/providers/new_client\.py'\]"):
+        test_no_unreviewed_http_client_is_created()

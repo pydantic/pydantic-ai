@@ -1912,6 +1912,7 @@ async def test_openrouter_anthropic_system_message_moves_past_tool_results(allow
             ('system', 'Answer in French.'),
             ('assistant', 'Trouvé.'),
             ('user', 'Thanks.'),
+            ('system', 'The following tool(s) are no longer available: `lookup`'),
         ]
     )
 

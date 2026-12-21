@@ -16,12 +16,15 @@ with try_import() as imports_successful:
     from google.auth.exceptions import DefaultCredentialsError, GoogleAuthError
     from openai import OpenAIError
 
+    from pydantic_ai.providers._gateway_doubleword import DoublewordGatewayProvider
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.bedrock import BedrockProvider
     from pydantic_ai.providers.cerebras import CerebrasProvider
+    from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
     from pydantic_ai.providers.cohere import CohereProvider
     from pydantic_ai.providers.crusoe import CrusoeProvider
+    from pydantic_ai.providers.deepgram import DeepgramProvider
     from pydantic_ai.providers.deepseek import DeepSeekProvider
     from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
     from pydantic_ai.providers.fireworks import FireworksProvider
@@ -51,8 +54,11 @@ with try_import() as imports_successful:
 
     test_infer_provider_params = [
         ('anthropic', AnthropicProvider, 'ANTHROPIC_API_KEY'),
+        # Runs the user's own signed-in Claude Code, so it needs no API key.
+        ('claude-agent', ClaudeAgentProvider, None),
         ('cohere', CohereProvider, 'CO_API_KEY'),
         ('cloudflare', CloudflareProvider, 'CLOUDFLARE_API_TOKEN'),
+        ('deepgram', DeepgramProvider, 'DEEPGRAM_API_KEY'),
         ('deepseek', DeepSeekProvider, 'DEEPSEEK_API_KEY'),
         ('elevenlabs', ElevenLabsProvider, 'ELEVENLABS_API_KEY'),
         ('fishaudio', FishAudioProvider, 'FISH_API_KEY'),
@@ -87,6 +93,7 @@ with try_import() as imports_successful:
         ('gateway/google', GoogleCloudProvider, 'PYDANTIC_AI_GATEWAY_API_KEY'),
         ('gateway/anthropic', AnthropicProvider, 'PYDANTIC_AI_GATEWAY_API_KEY'),
         ('gateway/converse', BedrockProvider, 'PYDANTIC_AI_GATEWAY_API_KEY'),
+        ('gateway/doubleword', DoublewordGatewayProvider, 'PYDANTIC_AI_GATEWAY_API_KEY'),
     ]
     default_url_providers = [
         CerebrasProvider,

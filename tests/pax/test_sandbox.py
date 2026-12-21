@@ -38,7 +38,7 @@ from rich.console import Console
 from termflow.tui.completion import CompleteEvent, Document
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.computer_use import Click, Point, Region
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -1968,6 +1968,36 @@ async def test_the_sandbox_takes_the_launch_folder_s_trust(
     assert ("because it isn't from the operator: `AGENTS.md`" in sent) is not trusted
 
 
+async def test_the_sandbox_does_not_keep_your_home_files_yours(checkout: Path, provider: FakeProvider) -> None:
+    """Your own files keep `'operator'` in an untrusted folder's `LocalWorkspace`, never in its `/workspace` copy."""
+    seen: list[Authority] = []
+    yours = f'{provider.working_dir}/AGENTS.md'
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of(yours))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    def session_in(checkout: Path, *plugins: AgentCapability[None]) -> Session[None, str]:
+        agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+        session = Session(agent, deps=None, plugins=[*plugins, Probe()], workspace=checkout)
+        session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
+        # A path of yours that is also where the sandbox's copy of the folder sits.
+        session.operator_paths = lambda: [yours]
+        return session
+
+    await session_in(checkout).prompt('local')
+    loaded = load(checkout)
+    sandboxed = session_in(checkout, *loaded.capabilities)
+    loaded.host.conversation = sandboxed
+    await plugin_of(loaded).command(['fake'])
+    await sandboxed.prompt('sandboxed')
+
+    assert seen == ['operator', 'none']
+
+
 async def test_a_provider_that_puts_the_token_in_the_sandbox_says_so(checkout: Path, provider: FakeProvider) -> None:
     provider.token_in_sandbox = True
     loaded = load(checkout)
@@ -3720,8 +3750,9 @@ async def test_cancelling_the_first_turn_after_lowering_trust_keeps_it_on_restar
         tasks.cancel_scope.cancel()
 
     assert seen == ['none']
-    partial = session.messages[-1]
-    assert isinstance(partial, ModelResponse)
+    partial = next(
+        message for message in reversed(session.messages) if isinstance(message, ModelResponse)
+    )  # Pax's interrupt note follows it.
     assert (partial.text, partial.workspace_ref) == ('partial reply', ref)
     # The partial reply records no trust, so only the level saved before the run keeps it at none.
     assert SANDBOX_AUTHORITY not in (partial.metadata or {})

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import unicodedata
 import warnings
 from collections.abc import Awaitable, Callable, Sequence
@@ -50,7 +51,9 @@ from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is
 from pydantic_ai_pax.builtin_plugins.coder_recall import recall_capabilities
 from pydantic_ai_pax.builtin_plugins.coder_skill_commands import SkillCommands
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
+from pydantic_ai_pax.builtin_plugins.repo_context import CODEX_GLOBAL_OVERRIDE_FILE
 from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.config import INSTRUCTION_FILENAMES, AccountSettings
 from pydantic_ai_pax.config.project_settings import repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.profiles import parse_model
@@ -67,6 +70,7 @@ from pydantic_ai_pax.plugins import (
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime.session import (
     ClampOversizedParts,
+    InheritedSelectionFallback,
     LocalBackend,
     ModelDefaults,
     SessionModels,
@@ -302,6 +306,37 @@ class CoderSettings(BaseModel):
             if relative:
                 libraries.extend((parent / folder).as_posix() for parent in parents for folder in folders)
         return list(dict.fromkeys(libraries))
+
+
+def _below_home(value: str, *, home: Path) -> bool:
+    """Whether `value` is a `~/` folder inside `home`: not `home` itself (`~/`), nor outside it (`~/../shared`)."""
+    if not value.startswith('~/'):
+        return False
+    folder = Path(os.path.normpath(home / value[2:]))
+    return folder != home and folder.is_relative_to(home)
+
+
+def operator_paths(settings: CoderSettings, *, home: Path) -> list[str]:
+    """The files in your home that an untrusted folder's `LocalWorkspace` keeps at `'operator'` authority.
+
+    That is the skill and agent folders `settings` names under `home`, the instruction files in `home` itself
+    (`INSTRUCTION_FILENAMES`: `~/AGENTS.override.md`, `~/AGENTS.md`, `~/CLAUDE.md`, `~/.claude/CLAUDE.md`), and
+    Codex's global `~/.codex/AGENTS.override.md`. The folders between the repository and `home` are not on it: they
+    belong to whoever put them there.
+    """
+    # The skill and agent folders under `home`, which are yours whatever the folder you work in.
+    skills = [_expand_home(value, home=home) for value in settings.skill_folders if _below_home(value, home=home)]
+    agents = [_expand_home(value, home=home) for value in settings.agent_folders if _below_home(value, home=home)] + [
+        (home / f'{prefix}/{value}').as_posix()
+        for value in settings.agent_folders
+        if is_folder_name(value)
+        for prefix in ('.agents', '.claude', '.codex')
+    ]
+    return [
+        *dict.fromkeys([*skills, *agents]),
+        *(str(home / name) for name in INSTRUCTION_FILENAMES),
+        str(home / Path(CODEX_GLOBAL_OVERRIDE_FILE).relative_to('~')),
+    ]
 
 
 def _description(key: str) -> str:
@@ -592,22 +627,69 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             return self._skills
         return self._model_skills(await self._skill_libraries(directories))
 
+    def _host_setting(self, key: str) -> JsonValue:
+        try:
+            return self.host.setting(key)
+        except KeyError:
+            return None
+
+    def _model_filter_options(self) -> tuple[bool, list[AccountSettings], dict[str, list[str]]]:
+        pool_raw = self._host_setting('accounts.pool')
+        pool_accounts = pool_raw if isinstance(pool_raw, bool) else False
+        accounts_raw = self._host_setting('accounts.list')
+        listed_accounts = (
+            [AccountSettings.model_validate(item) for item in accounts_raw] if isinstance(accounts_raw, list) else []
+        )
+        chains_raw = self._host_setting('models.chains')
+        configured_chains = (
+            {
+                k: [m for m in v if isinstance(m, str)]
+                for k, v in chains_raw.items()
+                if isinstance(k, str) and isinstance(v, list)
+            }
+            if isinstance(chains_raw, dict)
+            else {}
+        )
+        return pool_accounts, listed_accounts, configured_chains
+
     async def _offered_models(self) -> tuple[str, ...]:
         """What `/model` lists, for delegation to offer, when it holds a model besides the active one.
 
         Empty when `sub_agent_models` is configured, so that menu stays the only one, or when sub-agents are off.
+        Excludes saved models whose signed-in account or profile credentials are missing.
         Read when the plugin loads, so the menu in the tool schema changes only when the saved models do and
         `/reload` or a new session reads them.
         """
         database = self.host.settings_database
         if self.settings.sub_agent_models or not self.settings.sub_agents or database is None:
             return ()
-        names = await anyio.to_thread.run_sync(SettingsStore(database).models)
-        names = [name for name in names if _is_clean_name(name)]
-        try:
-            configured = self.host.setting('model')
-        except KeyError:
-            configured = None
+        pool_accounts, listed_accounts, configured_chains = self._model_filter_options()
+
+        def load_usable() -> list[str]:
+            store = SettingsStore(database)
+            saved = store.models()
+            if not saved:
+                return []
+            from pydantic_ai_pax.models.resolver import model_has_credentials, saved_key_names
+
+            all_chains = {**store.chains(), **configured_chains}
+            keys = saved_key_names()
+            return [
+                name
+                for name in saved
+                if _is_clean_name(name)
+                and model_has_credentials(
+                    store,
+                    name,
+                    pool_accounts=pool_accounts,
+                    listed_accounts=listed_accounts,
+                    chains=all_chains,
+                    keys=keys,
+                )
+            ]
+
+        names = await anyio.to_thread.run_sync(load_usable)
+        configured = self._host_setting('model')
         active = configured if isinstance(configured, str) else await self.host.default_model_name()
         return tuple(names) if any(name != active for name in names) else ()
 
@@ -654,6 +736,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             if has_options
             else []
         )
+        shared.append(InheritedSelectionFallback(None if has_options else self.host.resolve_model))
         shared.append(ClampOversizedParts[DepsT]())
         if self._cache_monitor is not None:
             shared.append(self._cache_monitor)
@@ -673,6 +756,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         coder = Coder[DepsT](
             instructions=settings.instructions,
             unrestricted_filesystem=settings.unrestricted_filesystem,
+            workspace=settings.workspace,
             repo_context=settings.repo_context,
             # Pax supplies its own `Skills` below, with `skill_folders` and `disabled_skills`.
             skills=False,

@@ -14,6 +14,8 @@ VCR + public-API tests are the default. We test through the public API the way a
 
 Unit tests still earn their place — for internal behavior that is definitory and worth pinning against drift. That includes behavior you can't reach or reliably trigger through the public API (pre-request guards, defensive branches no real model produces), but also behavior a VCR test wouldn't actually protect: our cassette matchers aren't always sensitive to the request body, so a changed internal payload can still match an existing recording and pass green — a unit test asserting the internal shape directly is what catches that regression. Each unit test should still say why it isn't (or can't be) a VCR test.
 
+When a fix targets behavior of an SDK version other than the version pinned in `uv.lock`, test through the production call site instead of only testing a private helper. Simulate the target SDK behavior at the SDK boundary when CI runs on the locked version, so removing or disconnecting the production call site fails the test.
+
 Recording cassettes needs provider API keys and isn't trivial, so contributors routinely under-test the real behavior — writing the VCR test a contributor couldn't is core maintainer work.
 
 Recorded cassettes also double as a suite-wide prompt-cache prefix regression net. The cache-prefix invariant checks that consecutive requests extend the same serialized provider-cache prefix; tests that deliberately move it through compaction, dynamic tool disclosure, or history rewriting must use `@pytest.mark.moves_cache_prefix(reason=...)` on the test.
@@ -328,6 +330,10 @@ When `PYTEST_COLLECT_BUDGET_SECONDS` is set (on the same CI leg and events), a t
   - A higher-scoped parametrized fixture finishes its old value in the next test's setup, so that test is blamed for it if the value is in no cycle. One in a cycle is reported as described next.
   - An object in a cycle that's still referenced when its test ends, such as one a module-scoped fixture holds, is collected after the last test if it's dropped later. It's reported on stderr as `Leaked by a test, and dropped after it ended`, without failing anything or naming a test. Until then it keeps whatever it holds, so close resources explicitly in higher-scoped fixtures.
   - A leak finalized in an `xfail` test's teardown is reported as `xfail`, not as an error.
+
+## Restarting from any point
+
+`tests/restart_replay.py` checks the [message history invariant](../pydantic_ai_slim/pydantic_ai/AGENTS.md#message-history-invariant-restart-from-any-point) for what a restart rebuilds from `message_history`; state kept beside the history in a `ConversationStore` isn't covered yet. To check it, add a `Scenario` for the feature to `SCENARIOS` in `tests/test_restart_replay.py`, or call `assert_restart_reproduces_every_request` from the feature's own tests. It restarts a fresh agent from every boundary of a reference conversation and checks each restart sends the request the original run sent there; its module docstring lists the cut points. A scenario that fails on main is a strict `xfail` linked to the issue tracking the fix.
 
 ## Property tests
 

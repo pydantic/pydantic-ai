@@ -37,6 +37,7 @@ from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.plugins import TaskInfo, TaskProgress
 from pydantic_ai_pax.runtime.tasks import resume_prompt
 from tests.harness.sub_agents._sent import sent_texts, sent_voices
+from tests.pax.function_models import without_working_directory
 from tests.pax.test_web import TOKEN, WIRE, MakeWeb, Web, make_web, receive_until
 
 __all__ = ['make_web']
@@ -49,7 +50,7 @@ ORIGIN = {'origin': 'http://testserver'}
 
 def prompts(messages: list[ModelMessage]) -> list[str]:
     """What a task was sent: its task from the delegating agent, and what the user sent it since."""
-    return sent_texts(messages)
+    return sent_texts(without_working_directory(messages))
 
 
 def delegate(task: str, *, background: bool = False) -> DeltaToolCalls:
@@ -136,6 +137,9 @@ def test_workers_stream_steer_and_control(make_web: MakeWeb) -> None:
         web_.portal.call(release.set)
         messages, finished = until_finished(socket)
         assert (finished.outcome, finished.usage.requests) == ('ok', 2)
+        # Wait for the background report's automatic delivery turn to complete before prompting the task on its own.
+        receive_until(socket, TurnEnded)
+        assert web_.shell.tasks.owner.records[task_id].delivered
         streamed = [
             message
             for task_items in messages
@@ -176,9 +180,11 @@ def test_workers_stream_steer_and_control(make_web: MakeWeb) -> None:
         assert (restarted.status, restarted.prompt, restarted.background) == ('running', 'and the docs?', False)
         assert (again.id, again.outcome) == (task_id, 'ok')
         [history] = continued
-        assert sent_voices(history) == [('agent', 'child'), ('user', 'focus on tests'), ('user', 'and the docs?')], (
-            "the model sees what it did before, and the user's messages as the user's"
-        )
+        assert sent_voices(without_working_directory(history)) == [
+            ('agent', 'child'),
+            ('user', 'focus on tests'),
+            ('user', 'and the docs?'),
+        ], "the model sees what it did before, and the user's messages as the user's"
         live = [
             message.item.text
             for task_items in messages
@@ -328,7 +334,7 @@ def test_workers_echo_steering_only_for_a_live_task() -> None:
         activity='starting',
         usage=RunUsage(),
     )
-    start = DelegationStartedEvent(agent_name='Explore', task='look', truncated=False, model=None)
+    start = DelegationStartedEvent(agent_name='Explore', task='look', truncated=False, inherits_tools=False, model=None)
     workers.observe(TaskProgress(task=task, event=start))
     workers.observe(TaskProgress(task=task))
     assert [type(message) for message in published] == [TaskChanged, TaskItems], 'an unchanged row is not sent again'
@@ -365,7 +371,9 @@ def test_a_resumed_or_joined_run_starts_from_the_tasks_history() -> None:
     question = TaskQuestionAskedEvent(task_id='t', agent_name='self', question_id='q', question='Which?')
     workers.observe(TaskProgress(task=task, event=question))
     assert workers.items() == {}, 'nor does its question, a task-control message'
-    start = DelegationStartedEvent(agent_name='self', task='look again', truncated=False, model=None)
+    start = DelegationStartedEvent(
+        agent_name='self', task='look again', truncated=False, inherits_tools=True, model=None
+    )
     start.task_id = 't'
     workers.observe(TaskProgress(task=task, event=start))
     assert [item.text for item in workers.items()['t']] == ['look', 'first run', 'look again'], (

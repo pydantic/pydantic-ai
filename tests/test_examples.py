@@ -89,6 +89,8 @@ from pydantic_ai.realtime.codec import (
     ToolCall,
     ToolResult,
 )
+from pydantic_ai.transcription import TranscriptionModel, infer_transcription_model
+from pydantic_ai.transcription.test import TestTranscriptionModel
 
 from .conftest import TestEnv, legacy_retry_prompt_part, try_import
 from .docs_model_aliases import resolve_model_aliases, restore_model_aliases
@@ -632,6 +634,7 @@ def test_docs_examples(
     mocker.patch('pydantic_ai.agent.models.infer_model', side_effect=mock_infer_model)
     mocker.patch('pydantic_ai.embeddings.infer_embedding_model', side_effect=mock_infer_embedding_model)
     mocker.patch('pydantic_ai.images.infer_image_generation_model', side_effect=mock_infer_image_generation_model)
+    mocker.patch('pydantic_ai.transcription.infer_transcription_model', side_effect=mock_infer_transcription_model)
     mocker.patch('pydantic_ai._utils.group_by_temporal', side_effect=mock_group_by_temporal)
     mocker.patch.object(BatchModelRequests, '__post_init__', fast_batching)
     mocker.patch.object(MockPrintFunction, '__call__', mock_print)
@@ -713,6 +716,7 @@ def test_docs_examples(
     env.set('VOYAGE_API_KEY', 'testing')
     env.set('XAI_API_KEY', 'testing')
     env.set('ELEVENLABS_API_KEY', 'testing')
+    env.set('DEEPGRAM_API_KEY', 'testing')
     env.set('FISH_API_KEY', 'testing')
     env.set('TAVILY_API_KEY', 'testing')
     env.set('EXA_API_KEY', 'testing')
@@ -1238,6 +1242,19 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
             'ingredients': ['gluten-free flour', 'cocoa powder', 'sugar', 'eggs'],
             'steps': ['Mix the ingredients', 'Bake at 350°F for 30 minutes'],
         },
+    ),
+    # docs/multi-agent-applications.md: extract, decide, write
+    'Order A-1001 arrived with a cracked screen.': ToolCallPart(tool_name='get_order', args={'order_id': 'A-1001'}),
+    # docs/multi-agent-applications.md: shared typed state
+    'Acme Coffee charged me twice for the same order.': ToolCallPart(tool_name='find_disputed_charges', args={}),
+    (
+        'Complaint: Acme Coffee charged me twice for the same order.\n\nCharges:\n'
+        '{"charge_id":"ch_1","amount":"4.50","merchant":"Acme Coffee"}\n'
+        '{"charge_id":"ch_2","amount":"4.50","merchant":"Acme Coffee"}\n'
+        '{"charge_id":"ch_3","amount":"12.00","merchant":"Corner Books"}'
+    ): ToolCallPart(tool_name='final_result', args={'charge_ids': ['ch_2']}),
+    '{"charge_id":"ch_2","amount":"4.50","merchant":"Acme Coffee"}': ToolCallPart(
+        tool_name='final_result', args={'eligible': True, 'reason': 'A duplicate of ch_1.'}
     ),
     'What is 123 / 456?': ToolCallPart(
         tool_name='divide',
@@ -2141,6 +2158,15 @@ async def model_logic(  # noqa: C901
         )
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'joke_factory':
         return ModelResponse(parts=[TextPart('Did you hear about the toothpaste scandal? They called it Colgate.')])
+    elif isinstance(m, ToolReturnPart) and m.tool_name == 'get_order':
+        # docs/multi-agent-applications.md: the extraction agent classifies the email once it has read the order
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name='final_result', args={'order_id': 'A-1001', 'problem': 'damaged'})]
+        )
+    elif isinstance(m, ToolReturnPart) and m.tool_name == 'find_disputed_charges':
+        return ModelResponse(parts=[ToolCallPart(tool_name='check_eligibility', args={})])
+    elif isinstance(m, ToolReturnPart) and m.tool_name == 'check_eligibility':
+        return ModelResponse(parts=[TextPart('We have opened a dispute for the duplicate Acme Coffee charge.')])
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'get_jokes':
         args = {'response': []}
         return ModelResponse(
@@ -2371,6 +2397,19 @@ def mock_infer_embedding_model(model: EmbeddingModel | str) -> EmbeddingModel:
     }
     dimensions = dimensions_map.get(model_name, 8)
     return TestEmbeddingModel(model_name, provider_name=provider_name, dimensions=dimensions)
+
+
+def mock_infer_transcription_model(model: TranscriptionModel | str) -> TranscriptionModel:
+    """Mock transcription model inference while validating the provider and model name."""
+    if isinstance(model, TranscriptionModel):
+        return model
+
+    actual_model = infer_transcription_model(model)
+    return TestTranscriptionModel(
+        actual_model.model_name,
+        provider_name=actual_model.system,
+        text="Hi, I'd like to book a table for two tonight at seven.",
+    )
 
 
 def mock_infer_image_generation_model(model: ImageGenerationModel | str) -> ImageGenerationModel:

@@ -1131,7 +1131,7 @@ jobs:
             # would compile our declared minimums from source on 3.15.
             if [[ "$python" != 3.15 ]]; then
               baselines+=(--prefix "test-durations-$python-lowest-versions-"
-                --shards 2 --output "test-durations/$python-lowest-versions.json")
+                --shards 4 --output "test-durations/$python-lowest-versions.json")
             fi
           done
           for leg in 3.11-durable-exec-locked 3.12-durable-exec-locked 3.12-durable-exec-lowest; do
@@ -1163,11 +1163,12 @@ jobs:
   # 3.11's legacy coverage tracer makes it the slowest version, and in merge groups its shards were
   # the last jobs to finish, so it gets four shards to the other versions' two.
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, keeping
-  # three shards on 3.11 and one shard on every other version.
+  # three shards on 3.11 and two on every other version: as one shard, the 3.14 leg took a median
+  # 20 and up to 23 minutes, the slowest of such a pull request.
   test-all-extras:
     name: >-
       test on ${{ matrix.python-version }} (all-extras, shard ${{ matrix.shard }}/${{
-        matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || needs.classify.outputs.harness_only == 'true' && 1 || 2
+        matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || 2
       }})
     needs: [classify, test-durations-baseline]
     if: >-
@@ -1181,16 +1182,16 @@ jobs:
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-        shard: ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[1]' || '[1, 2]') }}
+        shard: [1, 2]
         # 3.11 and 3.14 collect coverage and 3.13 enforces the per-test budget, so a pull request skips
         # 3.12, and 3.15 unless it changes only `pydantic-ai-harness`: the `test` job runs the newest
-        # Python on a pull request, but not for that route, where this one-shard leg is the only 3.15
+        # Python on a pull request, but not for that route, where this leg is the only 3.15
         # run of `tests/harness` and `tests/pax`. The merge queue runs every version here, as does a
         # `main` push that doesn't reuse its results (see the `test` job's matrix).
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
         harness_only: ["${{ needs.classify.outputs.harness_only }}"]
         include: >-
-          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 2}, {"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}, {"python-version": "3.11", "shard": 4}]') }}
+          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}, {"python-version": "3.11", "shard": 4}]') }}
         exclude:
           - pull_request: "true"
             python-version: "3.12"
@@ -1204,7 +1205,7 @@ jobs:
       COLLECT_COVERAGE: ${{ matrix.python-version == '3.14' || matrix.python-version == '3.11' }}
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
-      SPLITS: ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || needs.classify.outputs.harness_only == 'true' && 1 || 2 }}
+      SPLITS: ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || 2 }}
       TEST_PATHS: ${{ needs.classify.outputs.harness_only == 'true' && 'tests/harness tests/pax' || '' }}
       DURATIONS_PREFIX: test-durations-${{ matrix.python-version }}-all-extras-
       DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-all-extras.json
@@ -1774,12 +1775,10 @@ jobs:
           include-hidden-files: true
 
   # The harness declares minimum bounds for its own dependencies, so a `pydantic-ai-harness`-only
-  # change still proves them here, running just `tests/harness` and `tests/pax` in one shard.
+  # change still proves them here, running just `tests/harness` and `tests/pax`, in four shards like
+  # the full suite: as one shard, the 3.14 leg took a median 19.5 and up to 24 minutes of its 30.
   test-lowest-versions:
-    name: >-
-      test on ${{ matrix.python-version }} (lowest-versions, shard ${{ matrix.shard }}/${{
-        needs.classify.outputs.harness_only == 'true' && 1 || 2
-      }})
+    name: test on ${{ matrix.python-version }} (lowest-versions, shard ${{ matrix.shard }}/4)
     needs: [classify, test-durations-baseline]
     if: >-
       needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
@@ -1793,7 +1792,7 @@ jobs:
       matrix:
         # No 3.15: our declared minimums (pydantic-core 2.41, numpy 2.3, tiktoken 0.12, ...) have no 3.15 wheels.
         python-version: ["3.11", "3.12", "3.13", "3.14"]
-        shard: ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[1]' || '[1, 2]') }}
+        shard: [1, 2, 3, 4]
         # A pull request runs only 3.14, the version that collects coverage (see the `test` job's
         # matrix).
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
@@ -1817,7 +1816,7 @@ jobs:
       DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-lowest-versions.json
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
-      SPLITS: ${{ needs.classify.outputs.harness_only == 'true' && 1 || 2 }}
+      SPLITS: 4
       TEST_PATHS: ${{ needs.classify.outputs.harness_only == 'true' && 'tests/harness tests/pax' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1878,8 +1877,11 @@ jobs:
           name: test-durations-baseline
           path: ${{ runner.temp }}/test-durations-baseline
 
-      # `-n logical` (see note on the `test` job). Split into 2 shards by test module (see the
-      # matching note in `test-all-extras` for why and how).
+      # `-n logical` (see note on the `test` job). Split into 4 shards by test module (see the
+      # matching note in `test-all-extras` for why and how). The runner's memory grows through a
+      # shard: with 2 shards the 16 GB 3.14 runners were lost late in a shard, and 3 shards still
+      # peaked at 15 GB (https://github.com/pydantic/pydantic-ai/issues/18659). The background
+      # `free`/`df` log below shows how close a shard gets.
       # The durable-execution suites and harness `temporal` tests run in `test-durable-exec`
       # (its `lowest` leg covers this resolution), keeping their grouped xdist chains off this
       # job's critical path.
@@ -1897,6 +1899,9 @@ jobs:
             --shards "$SPLITS" --shard "$SHARD" --exclude tests/durable_exec > "$RUNNER_TEMP/shard-args.txt"
           mapfile -t shard_args < "$RUNNER_TEMP/shard-args.txt"
           read -ra test_paths <<< "$TEST_PATHS"
+          (while sleep 30; do echo; echo "::group::resources $(date -u +%T)"; free -m; df -h / "$RUNNER_TEMP"; echo "::endgroup::"; done) &
+          logger=$!
+          trap 'kill "$logger" 2>/dev/null || true' EXIT
           uv run --no-sync "${runner[@]}" --durations=100 -n logical --dist=loadgroup \
             --ignore=tests/durable_exec -m "not temporal" "${shard_args[@]}" "${test_paths[@]}" \
             --store-durations --clean-durations --durations-path "$RUNNER_TEMP/test-durations.json"
@@ -2137,12 +2142,12 @@ jobs:
 
   # `WindowsWorkspaceBackend` and the PowerShell side of the harness's file and shell tools run only on
   # Windows, and every other test job runs on Linux. Their coverage joins the rest in the `coverage` job.
+  # It also runs the one test that reads a real Windows ACL, which a change to Pax alone must not skip.
   test-windows-workspace:
-    name: test Windows workspace
+    name: test Windows workspace and Pax managed settings
     needs: classify
     if: >-
-      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
-      && needs.classify.outputs.reuse != 'true'
+      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.reuse != 'true'
     runs-on: windows-latest
     timeout-minutes: 20
     env:
@@ -2171,7 +2176,7 @@ jobs:
       - run: uv sync --only-dev
 
       - name: run tests
-        run: uv run --package pydantic-ai-pax coverage run -m pytest tests/test_windows_workspace.py tests/harness/coder/test_windows.py
+        run: uv run --package pydantic-ai-pax coverage run -m pytest tests/test_windows_workspace.py tests/harness/coder/test_windows.py tests/pax/test_managed_settings.py::test_the_windows_api_reads_the_owner_and_entries_of_a_real_file tests/pax/test_managed_settings.py::test_a_junction_to_the_managed_folder_is_not_locked_down
 
       # The remote-sandbox fakes run commands as POSIX processes on the host, so their suites must skip here.
       - name: run sandbox backend tests
@@ -2525,6 +2530,7 @@ jobs:
       # request event. It calls `setup-uv` itself, without the local action's retry.
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: "0.13.7"
           python-version: "3.14"
           enable-cache: ${{ github.event_name != 'pull_request' }}
           cache-suffix: harness-localstack
@@ -2775,16 +2781,6 @@ jobs:
       - run: bwrap --ro-bind / / --unshare-all true
 
       - run: make integration-bubblewrap
-
-  # Advisory release check: resolve the workspace at the top of the ranges this tag declares and
-  # run the suite there, so a release shows whether its own dependency ranges already admit an
-  # SDK we cannot drive (the `anthropic` 1.0.0 case). Tag refs only. No job needs it, so a
-  # failure turns the tag run red without delaying or stopping `check`, `deploy-docs` or the
-  # release jobs.
-  latest-versions-canary:
-    name: latest versions canary
-    if: startsWith(github.ref, 'refs/tags/')
-    uses: ./.github/workflows/latest-versions-canary.yml
 
   coverage:
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
@@ -3108,7 +3104,7 @@ jobs:
               && needs.classify.outputs.docs_changed != 'true'
               && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,docs-only,docs-assets'
               || needs.classify.outputs.clai2_only == 'true'
-              && 'docs-only,content-checks,mypy,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-windows-workspace,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
+              && 'docs-only,content-checks,mypy,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
               || needs.classify.outputs.harness_only == 'true'
               && needs.classify.outputs.docs_changed == 'true'
               && 'content-checks,mypy,test-temporal-latest,test-examples,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
@@ -3172,6 +3168,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: "0.13.7"
           enable-cache: false
 
       # The committed bundle lags a web UI change until `pax-web-bundle.yml` lands its rebuild, so
@@ -3276,6 +3273,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: "0.13.7"
           enable-cache: false
 
       - id: engine

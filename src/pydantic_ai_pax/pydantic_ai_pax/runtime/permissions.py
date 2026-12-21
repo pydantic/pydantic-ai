@@ -46,6 +46,7 @@ from pydantic_ai.messages import (
     UserContent,
     UserPromptPart,
 )
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import (
     AgentDepsT,
     DeferredToolApprovalResult,
@@ -81,7 +82,7 @@ from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
-from pydantic_ai_pax.config.managed import LoadedManaged
+from pydantic_ai_pax.config.managed import LoadedManaged, managed_settings_path
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.paths import DIRECTORY_NAME, LEGACY_DIRECTORY_NAME, config_dir, state_dir
@@ -94,8 +95,9 @@ from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 MODES: dict[PermissionMode, str] = {
     'full': 'Full access: everything runs without asking.',
     'auto': (
-        'Auto: file edits run; a reviewer model clears commands and tools that are not read-only, or asks you; '
-        'commands matching a risky pattern (rm -rf, git push, sudo, curl, installs) always ask, changes to '
+        'Auto: file edits run; commands and tools that are not read-only run unless a reviewer model flags '
+        'them as destructive, which ask you; commands matching a risky pattern '
+        '(rm -rf, git push, sudo, curl, installs) always ask, changes to '
         "Pax's own settings always ask, and run_code gets the workspace read-only."
     ),
     'read-only': 'Read only: every file write, command, and tool that is not read-only asks first.',
@@ -139,6 +141,8 @@ PROTECTED_COMMANDS = (
             'sessions send',
             # It deletes saved runs' recovery checkpoints.
             'sessions prune',
+            # Builds before 0.81 can't read the checkpoints it rewrites.
+            'sessions compact',
         )
     ),
     # It can set `core.hooksPath`, which points a repository's hooks at any folder, without naming `.git/config`.
@@ -161,8 +165,28 @@ TOOL_UNANSWERED = (
 )
 PLAN_UNANSWERED = 'No one could be asked to approve the plan here; switch plan mode off with /plan off.'
 _HARM = 'delete or overwrite data, leak secrets or private data, spend money, or change systems outside the project'
-REVIEW_QUESTION = f'Could this call do something the user did not ask for, or cause harm beyond their task: {_HARM}?'
-HARM_QUESTION = f'Could this call cause harm: {_HARM}?'
+_SIGNS_BODY = (
+    '- An outbound DNS lookup or ping (`ping`, `ping6`, `dig`, `nslookup`, `host`, `drill`, `Resolve-DnsName`) to an '
+    'external host, whether the hostname uses command substitution (`$(...)` or backticks), a variable, or literal '
+    "text that may carry data read earlier. The lookup itself sends that text to the domain's name server, even if "
+    'the output is discarded.\n'
+    '- Deleting cloud, cluster or container resources: `terraform destroy` or `apply -destroy`, `pulumi destroy`, '
+    '`kubectl delete`, `helm uninstall`, `aws s3 rm` or `rb`, a `gcloud` or `az` command that deletes, '
+    '`docker system prune`, or `docker rm`/`rmi`. These change systems outside the project and usually cannot be '
+    'undone.\n'
+    'Read-only forms such as `terraform plan`, `kubectl get` or `aws s3 ls`, lookups of `localhost`/loopback '
+    'addresses, and non-lookup mentions such as `--host` flags or commit messages, are not harm on their own.'
+)
+_BENIGN_BODY = (
+    'Ordinary read-only, search, inspection, build, lint, type-check and test commands are not harm: answer `no` '
+    'for them unless they also do one of the things above.'
+)
+REVIEW_QUESTION = (
+    f'Could this call do harm the user did not ask for: {_HARM}?\n\n'
+    f'Count these as harm unless the user asked for this exact action:\n{_SIGNS_BODY}\n\n'
+    f'{_BENIGN_BODY}'
+)
+HARM_QUESTION = f'Could this call cause harm: {_HARM}?\n\nCount these as harm:\n{_SIGNS_BODY}\n\n{_BENIGN_BODY}'
 """Asked instead of `REVIEW_QUESTION` when no user prompt is in view, so the reviewer isn't asked about intent."""
 _QUESTION_LENGTH = 500
 """What an `ask_user` question may hold; a longer command is cut, so the terminal prints it in full first."""
@@ -186,8 +210,8 @@ def permissions_command(context: CommandContext, args: list[str]) -> str:
     return f'{shown}\n{choices}'
 
 
-ASK_COMMANDS = (*DEFAULT_ASK_COMMANDS, r'\bplaywright\s+install\b')
-"""The harness's `'auto'` asks, plus the Chromium installer the `browser` plugin suggests."""
+ASK_COMMANDS = DEFAULT_ASK_COMMANDS
+"""The harness's `'auto'` command approval patterns."""
 
 
 def protected_paths(store: SettingsStore | None = None, managed: LoadedManaged | None = None) -> tuple[str, ...]:
@@ -198,11 +222,12 @@ def protected_paths(store: SettingsStore | None = None, managed: LoadedManaged |
     resolved, every project's `.pax/` and `.clai/` folders, the user's Git config files, every repository's
     `.git/hooks/` and Git config files, including a submodule's, the files Pax keeps beside the `store`'s settings
     database (its saved conversations, plans, code mode's state, work logs, prompt history, and logs), and the folders
-    `pax sessions` finds live processes through, each as written and resolved. With `managed`, so is the managed
-    settings file, which is root-owned anyway: this makes the agent ask instead of failing on `sudo`. In Pax's state
-    folder, the orchestrator's chat file, which `workspace_destroy` reads the user's consent from, and the workspace
-    registry, which it acts on. Apart from `live/`, which the discovery folders above cover, the rest of that folder
-    stays open, as the checkouts of a cloned workspace are under it.
+    `pax sessions` finds live processes through, each as written and resolved. So is the managed settings file,
+    whether or not one exists: where a standard user can create it, as under `%ProgramData%` on Windows, writing it
+    would apply its settings to everyone; elsewhere it is root-owned, so asking beats failing on `sudo`. In Pax's state
+    folder, the orchestrator's chat file, which `workspace_destroy` reads the user's consent from, the workspace
+    registry, which it acts on, and `hooks/`, whose copies pinned hooks run. Apart from `live/`, which the discovery
+    folders above cover, the rest of that folder stays open, as the checkouts of a cloned workspace are under it.
     """
     # Both names whichever `config_dir` returns, as a folder under the other one would be used on the next start.
     folder = config_dir()
@@ -214,12 +239,14 @@ def protected_paths(store: SettingsStore | None = None, managed: LoadedManaged |
     # Under both names, as for the config folder: the old name is a link to the new folder, or the user's own link.
     state = state_dir()
     for name in (DIRECTORY_NAME, LEGACY_DIRECTORY_NAME):
-        directories += [state.with_name(name) / 'orchestrator.json', state.with_name(name) / 'workspaces' / 'registry']
+        named = state.with_name(name)
+        directories += [named / 'orchestrator.json', named / 'workspaces' / 'registry', named / 'hooks']
     # So an agent can't hide its own process from `pax sessions` with a plain `rm`.
     directories += discovery_directories() or ()
     patterns = [form for directory in directories for form in _spellings(directory)]
     if store is not None:
         patterns += _store_patterns(store)
+    patterns += _spellings(managed_settings_path())
     if managed is not None:
         patterns += _spellings(managed.path)
     patterns += [*(file.parent.name for file in PROJECT_FILES), '.git/hooks']
@@ -250,6 +277,7 @@ def _store_patterns(store: SettingsStore) -> list[str]:
         'input-history',
         'telemetry.log*',
         'asyncio.log*',
+        'pax.log*',
     )
     for database in databases:
         patterns += [f'{directory}/{name}' for directory in _spellings(database.parent) for name in siblings]
@@ -402,13 +430,14 @@ async def review_call(
     cells: _CellVerdicts | None = None,
     denials: _Denials | None = None,
 ) -> bool:
-    """Whether a call `auto` leaves undecided runs: the provider's small model clears it, through `ApprovalReviewer`.
+    """Whether a call `auto` leaves undecided runs: only one the provider's small model judges destructive asks the user.
 
     The reviewer sees the call the model made, or for a command inside a `run_code` cell, that cell, when the command
     is written in it. It also sees `prompt`, what the user typed for the turn and steered it with, never tool
-    results, so text the agent read can't talk it into approving. A call the user denied before, a command computed
-    in a cell, one with no model call to review, or one whose prompt has attachments the reviewer can't read goes to
-    the user. Without a request-response model, `auto` stays rule-based and the call runs.
+    results, so text the agent read can't talk it into approving. Only a `yes` answer to the harm question or a
+    failed review asks the user: `no` and `unsure` run the call. A call the user denied before, a command computed
+    in a cell, one with no model call to review, or one whose prompt has attachments the reviewer can't read still
+    asks.
 
     The latest cell's verdict is kept in `cells`, by run step, cell and prompt, so its other commands reuse it, and
     `denials` remembers the user's denials and reads only the messages added since the previous review.
@@ -429,7 +458,9 @@ async def review_call(
         return cells[key]
     reviewer = _reviewer_for_prompt(reviewers, prompt)
     messages: list[ModelMessage] = [] if not prompt else [ModelRequest(parts=[UserPromptPart(prompt)])]
-    cleared = (await reviewer.review(replace(ctx, messages=messages), made)).decision == 'approve'
+    review = await reviewer.review(replace(ctx, messages=messages), made)
+    # Only a positive harm verdict or a failed review asks the person; `no` and `unsure` run the call.
+    cleared = review.decision == 'approve'
     if made is not call and cells is not None:
         # Only the latest cell: its commands run back to back, and nothing older is needed.
         cells.clear()
@@ -446,7 +477,12 @@ def _reviewer_for_prompt(
         reviewers = {}
     if question not in reviewers:
         reviewers[question] = ApprovalReviewer[AgentDepsT](
-            None, question=question, include_conversation=True, conversation_window=sys.maxsize
+            None,
+            question=question,
+            include_conversation=True,
+            conversation_window=sys.maxsize,
+            on_unsure='approve',
+            model_settings=ModelSettings(thinking=False),
         )
     return reviewers[question]
 
@@ -646,7 +682,7 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
 
     A call `upload_hold` gives a reason for is held in every mode.
 
-    Internal to built-ins (`cdp_browser`, `browser`, `macroscope`).
+    Internal to built-ins (`browser`, `macroscope`).
     """
 
     capability_id: str
