@@ -698,10 +698,10 @@ async def test_history_steps(
         pytest.param(_search_parts('a', step=0)[:1], id='no-result'),
     ],
 )
-async def test_history_calls_left_out(
+async def test_history_calls_it_cant_send_back_framed(
     parts: list[ModelResponsePart], request_capture: RequestCapture, allow_model_requests: None
 ) -> None:
-    """A call with edited data or no result isn't sent back.
+    """A call with edited data or no result isn't sent back as a DeepSeek call, but as a text frame.
 
     No recording holds an edited history, so a mock transport answers.
     """
@@ -713,7 +713,14 @@ async def test_history_calls_left_out(
         'deepseek-flash', provider=_mock_provider(request_capture, _completion({'content': 'ok'}))
     )
     await Agent(model).run('What did you find?', message_history=history)
-    assert _assistant_message(request_capture.body(CHAT_PATH)) == {'role': 'assistant', 'content': 'Found it.'}
+    assistant = _assistant_message(request_capture.body(CHAT_PATH))
+    assert 'server_tool_calls' not in assistant
+    content = assistant['content']
+    assert isinstance(content, str)
+    assert content.startswith(
+        '<pyai:native_tool_call provider="deepseek" tool="web_search" id="a">{"queries":["a"]}</pyai:native_tool_call>'
+    )
+    assert content.endswith('\n\nFound it.')
 
 
 async def test_history_calls_from_other_provider_framed(

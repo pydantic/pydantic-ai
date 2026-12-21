@@ -553,8 +553,9 @@ class DeepSeekChatModel(OpenAIChatModel):
 
     @override
     def _owns_native_tool_part(self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart) -> bool:
-        # Without the web tools, this model sends none back, so a DeepSeek web tool call goes as a frame.
-        return self.profile.get('deepseek_supports_web_tools', False) and super()._owns_native_tool_part(response, part)
+        # Only a DeepSeek web tool call this model sends back, with its result: one it can't, without the web tools,
+        # without its result, or with missing or invalid details, goes as a frame rather than being dropped.
+        return super()._owns_native_tool_part(response, part) and self._replays_native_tool_part(response, part)
 
     @override
     def _supports_web_search(self, profile: ModelProfile) -> bool:

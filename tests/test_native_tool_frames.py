@@ -987,6 +987,48 @@ def test_a_legacy_part_of_an_unknown_kind_is_framed():
     )
 
 
+@needs_openai
+def test_deepseek_chat_frames_its_own_web_tool_calls_it_cant_send_back():
+    """With the web tools, a DeepSeek call without its result, or without its details, has nothing to go back as."""
+    model = DeepSeekChatModel('deepseek-flash', provider=DeepSeekProvider(api_key='test-key'))
+    assert model.profile.get('deepseek_supports_web_tools')
+    page = {'status': 'completed', 'page': {'url': 'https://example.com', 'title': 'Example'}}
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Read them.')]),
+        ModelResponse(
+            parts=[
+                native_exchange(
+                    'deepseek',
+                    'web_fetch',
+                    {'type': 'read_link', 'url': 'https://example.com'},
+                    page,
+                    tool_call_id='read_1',
+                    deepseek_web_tool={'kind': 'read_link', 'step': 0, 'signature': 'signed-page'},
+                )[0],
+                *native_exchange(
+                    'deepseek',
+                    'web_fetch',
+                    {'type': 'read_link', 'url': 'https://example.com'},
+                    page,
+                    tool_call_id='read_2',
+                ),
+                TextPart('Read them.'),
+            ],
+            provider_name='deepseek',
+        ),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    prepared = model.prepare_messages(history, ModelRequestParameters())
+    assert part_kinds(prepared[1]) == snapshot(
+        [
+            '<pyai:native_tool_call provider="deepseek" tool="web_fetch">',
+            '<pyai:native_tool_call provider="deepseek" tool="web_fetch">',
+            '<pyai:native_tool_result provider="deepseek" tool="web_fetch">',
+            'TextPart',
+        ]
+    )
+
+
 @needs_google
 def test_a_models_own_part_its_adapter_leaves_out_stays_left_out():
     """Gemini's own media-processing step isn't framed: `GoogleModel` leaves it out on purpose."""
