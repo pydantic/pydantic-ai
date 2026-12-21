@@ -104,6 +104,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import IsDatetime, IsNow, legacy_retry_prompt_part, no_leaked_tasks, try_import
 from ..models.conftest import serve_images
 from .simulation._loop import SimulatedLoop
+from .ws_helpers import parameters_with_hidden_tools
 
 with try_import() as imports_successful:
     import httpx2
@@ -3788,6 +3789,20 @@ async def test_openai_voice_custom_voice_object_reaches_session_start_payload(mo
             pass
 
     assert json.loads(ws.sent[0])['session']['audio']['output']['voice'] == {'id': 'voice_1234'}
+
+
+async def test_connect_advertises_only_declared_tools(model: OpenAILiveModel) -> None:
+    """A direct `connect()` leaves out the tools its request parameters hide from the model."""
+    ws = _FakeWebSocket([_started_frame()])
+    ping = ToolDefinition(name='ping', parameters_json_schema={'type': 'object'})
+    with _patched_connect(ws):
+        async with model.connect(
+            messages=[], model_settings=None, model_request_parameters=parameters_with_hidden_tools(ping)
+        ):
+            pass
+
+    tools = json.loads(ws.sent[0])['session']['delegation']['responses']['tools']
+    assert [tool['name'] for tool in tools] == ['ping']
 
 
 async def test_unsupported_settings_raise_before_answering_an_offer() -> None:
