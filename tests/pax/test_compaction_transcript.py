@@ -40,8 +40,6 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.compaction import (
-    compaction_end_label,
-    compaction_handler_label,
     compaction_part_label,
     compaction_reason_label,
     compaction_start_label,
@@ -94,23 +92,14 @@ def _surface_rows(surface: PromptSurface, *, width: int = 100) -> list[str]:
     return rows
 
 
-def test_compaction_labels_cover_reasons_handlers_and_part_kinds() -> None:
+def test_compaction_labels_cover_reasons_and_part_kinds() -> None:
     assert compaction_reason_label('threshold') == 'threshold'
     assert compaction_reason_label('context_overflow') == 'context overflow'
     assert compaction_reason_label('model_requested') == 'model requested'
     assert compaction_reason_label('custom_reason') == 'custom reason'
-    assert compaction_handler_label('native') == 'native'
-    assert compaction_handler_label('summarizing') == 'summary'
-    assert compaction_handler_label('sliding_window') == 'sliding window'
-    assert compaction_handler_label('my_handler') == 'my handler'
 
     assert compaction_start_label(_start_event('threshold')) == 'Compacting history (threshold)...'
     assert compaction_start_label(_start_event('')) == 'Compacting history...'
-    assert (
-        compaction_end_label(_end_event(handler='native', reason='context_overflow'))
-        == 'Compacted 12 messages down to 4 (native, context overflow)'
-    )
-    assert compaction_end_label(_end_event(handler='', reason='')) == 'Compacted 12 messages down to 4'
 
     summary_part = CompactionPart(content='  Summary text  ')
     native_part = CompactionPart(content='Anthropic summary', provider_name='anthropic')
@@ -151,7 +140,7 @@ async def test_stream_renderer_renders_and_expands_live_compaction() -> None:
 
     await renderer.on_stream_event(_end_event(handler='summarizing', reason='threshold'))
     collapsed = _surface_rows(surface)
-    assert collapsed == ['● Compacted 12 messages down to 4 (summary, threshold) · ctrl+o to expand']
+    assert collapsed == ['● Compacted history (summary) · ctrl+o to expand']
 
     # Narrow width truncates the header before appending the expand hint.
     narrow = _surface_rows(surface, width=42)
@@ -162,7 +151,7 @@ async def test_stream_renderer_renders_and_expands_live_compaction() -> None:
 
     assert surface.transcript.toggle_details() is True
     expanded = '\n'.join(_surface_rows(surface))
-    assert '● Compacted 12 messages down to 4 (summary, threshold)' in expanded
+    assert '● Compacted history (summary)' in expanded
     assert 'Kept key decisions' in expanded
 
 
@@ -186,7 +175,7 @@ async def test_stream_renderer_handles_cancelled_skipped_opaque_and_non_tty_comp
     opaque = CompactionPart(encrypted_content='blob', provider_name='openai')
     await renderer.on_stream_event(_end_event(handler='native', reason='context_overflow', part=opaque))
     before_toggle = _surface_rows(surface)
-    assert before_toggle[-1] == '● Compacted 12 messages down to 4 (native, context overflow)'
+    assert before_toggle[-1] == '● Compacted history (native, openai)'
     surface.transcript.toggle_details()
     assert _surface_rows(surface) == before_toggle
     surface.transcript.toggle_details()
@@ -207,7 +196,7 @@ async def test_stream_renderer_handles_cancelled_skipped_opaque_and_non_tty_comp
     await plain_renderer.on_stream_event(_end_event(handler='summarizing', reason='threshold'))
     plain = Text.from_ansi(plain_out.getvalue()).plain
     assert '○ Compacting history (threshold)...' in plain
-    assert '● Compacted 12 messages down to 4 (summary, threshold)' in plain
+    assert '● Compacted history (summary)' in plain
     assert 'ctrl+o' not in plain
 
 
@@ -258,9 +247,7 @@ async def test_compact_renderer_live_auto_compaction_flushes_segment() -> None:
 
     rows = _surface_rows(surface)
     assert any('Explored 1 file' in row for row in rows)
-    assert any(
-        '● Compacted 12 messages down to 4 (summary, context overflow) · ctrl+o to expand' == row for row in rows
-    )
+    assert any('● Compacted history (summary) · ctrl+o to expand' == row for row in rows)
     assert rows[-1] == 'Done.'
 
 
@@ -370,7 +357,7 @@ async def test_auto_compaction_end_to_end_renders_in_terminal_and_web() -> None:
     assert any(isinstance(event, CompactionStartEvent) for event in events)
     assert any(isinstance(event, CompactionEndEvent) for event in events)
     rows = _surface_rows(surface, width=120)
-    assert any('(summary, threshold) · ctrl+o to expand' in row for row in rows)
+    assert any('● Compacted history (summary) · ctrl+o to expand' == row for row in rows)
     compactions = [item for item in web_log.items.values() if item.kind == 'compaction']
     assert len(compactions) == 1
     assert compactions[0].name == 'Compacted history (summary)'

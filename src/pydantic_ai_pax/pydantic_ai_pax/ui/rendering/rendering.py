@@ -58,7 +58,6 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import DROP, PREVIEW, MarkdownB
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.compaction import (
     CompactionNotice,
-    compaction_end_label,
     compaction_part_label,
     compaction_start_label,
     compaction_summary,
@@ -592,9 +591,7 @@ class StreamRenderer:
                     await self._start_compaction(compaction_start_label(event))
                 return True
             case CompactionEndEvent():
-                await self._finish_compaction(
-                    label=compaction_end_label(event), summary=compaction_summary(event.record.part)
-                )
+                await self.render_compaction_part(event.record.part)
                 return True
             case PartEndEvent() if isinstance(event.part, CompactionPart):
                 if is_effective_compaction(event.part):
