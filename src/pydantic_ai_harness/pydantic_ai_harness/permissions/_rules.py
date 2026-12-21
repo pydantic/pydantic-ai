@@ -623,9 +623,11 @@ def decide(
     With `strict`, as for managed rules, a deny matched only inside quoted text in `command` stays a deny.
 
     An ask or deny rule also globs the value the model `sent`, which is the text of one validation turned into
-    another type, such as a URL, and holds a function tool parameter by its alias. One that names its tools also
-    matches on an argument no glob could match, missing or not text, that the model didn't send and that `takes`
-    says no tool the rule names declares: a misspelled name, or an aliased parameter named by its Python name.
+    another type, such as a URL, and holds a function tool parameter by its alias. The caller adds to `sent` the schema
+    default of each argument the call leaves out, which an allow rule, reading only `args`, never matches. One that
+    names its tools also matches on an argument no glob could match, missing or not text, that the model didn't send
+    and that `takes` says no tool the rule names declares: a misspelled name, or an aliased parameter named by its
+    Python name.
 
     An ask or deny rule also globs each of the `resolved` locations of an argument, such as where a file tool's
     `path` leads once resolved against the working directory and with symlinks followed: an absolute glob the

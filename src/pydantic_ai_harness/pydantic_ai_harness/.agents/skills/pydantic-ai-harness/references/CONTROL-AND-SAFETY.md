@@ -479,7 +479,8 @@ whatever the order. A compound command runs by rule only if an allow rule matche
 an ask or deny rule matching any one decides it. An allow skips `'read-only'`'s blanket ask but not `ask_commands`.
 A denied call returns a `ToolReturnPart` with `outcome='denied'`, even when it was approved.
 `args` globs match string values by Python parameter name; ask and deny rules also glob the text the model sent
-(aliases, `Path`, URLs, enums). An ask or deny rule whose `tools` lists names raises `UserError` when tools are
+(aliases, `Path`, URLs, enums) and the schema default of an argument the call leaves out, which allow rules never
+match on. An ask or deny rule whose `tools` lists names raises `UserError` when tools are
 prepared if a named tool's schema types one of its `args` as non-string, and treats an argument none of its named
 tools declares (a misspelling) as matching.
 `parse_permission_rules({'allow': ['Bash(git status:*)'], 'deny': ['Bash(rm -rf)']})` builds rules from

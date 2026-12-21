@@ -50,7 +50,7 @@ from tests.conftest import no_leaked_tasks
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs
 from tests.pax.menu_script import Script, pick
 from tests.pax.surface_terminal import SurfaceTerminal
-from tests.pax.test_live_prompt import editor, highlighted, popup_shows
+from tests.pax.test_live_prompt import editor, highlighted, pasted, popup_shows
 from tests.pax.test_permissions import request as permission_request
 from tests.pax.test_session_runtime import runtime_over
 from tests.pax.test_steering import running
@@ -1841,8 +1841,42 @@ async def test_routing_keys_wait_below_six_rows() -> None:
         assert responses[0].cancelled
 
 
-async def test_paste_while_choosing_answer_or_follow_up_reaches_the_draft() -> None:
-    """A paste, such as a message another tool types into the terminal, is kept rather than consumed by the choice."""
+@pytest.mark.parametrize('armed', [True, False])
+async def test_paste_while_choosing_answer_or_follow_up_queues_the_draft_and_starts_a_new_one(armed: bool) -> None:
+    """A paste, such as a message another tool types into the terminal, queues the draft rather than joining it.
+
+    Not a VCR test: drives the local composer with key events and no model.
+    """
+    async with editor() as (live, _, _):
+        responses: list[AskUserResponse] = []
+
+        async def ask() -> None:
+            responses.append(await live.questions.ask(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            live.buffer.replace('first')
+            live.feed('enter')
+            if armed:
+                await anyio.lowlevel.checkpoint()
+            assert live.questions.routing
+            live.feed('paste', 'second')
+            assert not live.questions.routing
+            assert [prompt.text for prompt in live.queued_prompts()] == ['first']
+            assert live.buffer.text == 'second'
+            assert live.questions.menu is not None and not responses
+            live.questions.submit(None)
+        assert responses[0].cancelled
+
+
+async def test_an_empty_paste_while_choosing_answer_or_follow_up_leaves_the_draft_to_the_composer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A paste with no text, such as an image, closes the choice without queueing the draft.
+
+    Not a VCR test: drives the local composer with key events and no model.
+    """
     async with editor() as (live, _, _):
         responses: list[AskUserResponse] = []
 
@@ -1855,10 +1889,14 @@ async def test_paste_while_choosing_answer_or_follow_up_reaches_the_draft() -> N
             live.buffer.replace('first')
             live.feed('enter')
             await anyio.lowlevel.checkpoint()
-            assert live.questions.routing
-            live.feed('paste', ' second')
+            # An empty paste reads the clipboard for an image, which goes into the draft, not into a new entry.
+            image = BinaryContent(data=b'png', media_type='image/png')
+            monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', lambda: [image])
+            live.feed('paste', '')
+            await pasted(live)
             assert not live.questions.routing
-            assert live.buffer.text == 'first second'
+            assert live.queued_prompts() == []
+            assert live.images.resolve(live.buffer.text) == ('first', [image])
             live.questions.submit(None)
         assert responses[0].cancelled
 
