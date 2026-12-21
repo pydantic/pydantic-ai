@@ -297,7 +297,7 @@ class TurnRequest:
     """Downgrade `'read-write'` mounts to `'read-only'` for this turn (e.g. while `PlanMode` is active)."""
     escaped: bool = False
     """The engine sends JSON with non-ASCII text escaped, as Azure Durable Task does; see `wire_bytes`."""
-    tool_names: tuple[str, ...] = ()
+    value_names: tuple[str, ...] = ()
     """Bound session tools (not output functions), empty when the run predates the gate: a lookup of one
     binds it as a callable value, as `MontyExecutor` does live."""
 
@@ -503,7 +503,7 @@ async def _run_turn(
         else:
             assert request.resume is not None, 'a turn that loads a snapshot resumes it'
             snapshot = pauses.seen(await _resume(paused, request.resume))
-        snapshot = await _answer_in_turn(snapshot, pauses, request.tool_names)
+        snapshot = await _answer_in_turn(snapshot, pauses, request.value_names)
     except BaseException as error:
         failure = MontyFailure.from_error(error)
         # An activity cancelled while the snippet runs.
@@ -644,14 +644,14 @@ def tool_value(name: str) -> Callable[..., object]:
 
 
 def bound_tool_value(
-    variable_name: str, object_id: UUID | None, tool_names: Container[str]
+    variable_name: str, object_id: UUID | None, value_names: Container[str]
 ) -> Callable[..., object] | None:
     """The value a name lookup resumes with when the name is one of the session's tools, else `None`.
 
     Only a plain undefined-name lookup binds: a lazy attribute lookup on a host-backed object
     (`object_id` set) and any name that is not a tool stay undefined, so the sandbox raises.
     """
-    if object_id is None and variable_name in tool_names:
+    if object_id is None and variable_name in value_names:
         return tool_value(variable_name)
     return None
 
@@ -667,7 +667,7 @@ def _shown(value: object) -> str:
 
 
 async def _answer_in_turn(
-    snapshot: AsyncSnapshot | MontyComplete, pauses: _Pauses, tool_names: Container[str]
+    snapshot: AsyncSnapshot | MontyComplete, pauses: _Pauses, value_names: Container[str]
 ) -> AsyncFunctionSnapshot | AsyncFutureSnapshot | MontyComplete:
     """Answer the pauses CodeMode answers the same way every time, without leaving the turn.
 
@@ -681,7 +681,7 @@ async def _answer_in_turn(
     """
     while True:
         if isinstance(snapshot, AsyncNameLookupSnapshot):
-            if (value := bound_tool_value(snapshot.variable_name, snapshot.object_id, tool_names)) is not None:
+            if (value := bound_tool_value(snapshot.variable_name, snapshot.object_id, value_names)) is not None:
                 snapshot = pauses.seen(await snapshot.resume(value=value))
             else:
                 snapshot = pauses.seen(await snapshot.resume())

@@ -1899,7 +1899,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         type_check_stubs: str | None,
         limits: ResourceLimits,
         blocks_thread_wakeups: bool,
-        tool_names: Collection[str],
+        value_names: Collection[str],
     ) -> tuple[Callable[[], Awaitable[Snapshot]], BlockingPortal | None]:
         """How to start feeding `code`, and the portal to call Monty through: in turns, or on the live session."""
         read_only_mounts = requires_read_only_mounts(tuple(ctx.capabilities.values()), ctx)
@@ -1913,7 +1913,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 _resolve_resource_limits(self.resource_limits),
                 read_only_mounts=read_only_mounts,
                 escaped=in_durable_task_orchestration(),
-                tool_names=tool_names,
+                value_names=value_names,
             )
             return partial(feed.start, code, type_check_stubs), None
         type_check = type_check_stubs is not None
@@ -2069,14 +2069,14 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         # Set after any restore, which can reset the session and with it the record.
         execution.file_digests = run_state.file_digests
         # Output functions are submitted, not called as tools, so only session tools bind as values.
-        tool_names: set[str] = (
+        value_names: set[str] = (
             {name for name in callable_defs if name not in tool.output_names} if run_state.binds_tool_values else set()
         )
         executor = partial(
             MontyExecutor,
             dispatch=partial(self._dispatch_tool_call, ctx, execution, tool_manager, tool),
             valid_names=callable_defs,
-            tool_names=tool_names,
+            value_names=value_names,
             sequential_names=sequential_tools,
             inline_names=set(tool.inline_names),
             global_sequential=global_sequential,
@@ -2099,7 +2099,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 type_check_stubs=type_check_stubs if type_check else None,
                 limits=limits,
                 blocks_thread_wakeups=blocks_thread_wakeups,
-                tool_names=tool_names,
+                value_names=value_names,
             )
             return await self._feed(executor(portal=portal), start, run_state, execution, fresh_repl=fresh_repl)
 
