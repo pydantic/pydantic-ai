@@ -44,8 +44,8 @@ WebSocket transport probe (2026-09-15), and the live service on the dates given 
   logs record it. So the variables travel as stdin data frames, which the SDK sends before the EOF
   the wrapper waits on, and the wrapper runs the command under `env` with them. The wrapper refuses to
   run the command when they don't arrive whole. `test_commands_get_a_usable_environment` in the live
-  tier is what checks a real Sprite delivers stdin data to a non-TTY exec; it has not run against this
-  path yet.
+  tier is what checks a real Sprite delivers stdin data to a non-TTY exec; it passed on this path on
+  2026-12-21.
 * A disconnect does not stop a non-TTY command at once; it keeps running for
   `max_run_after_disconnect` (10 seconds by default; `0` means no limit, as the TTY default shows).
   The backend asks for one second, so closing the socket on a timeout or cancellation ends the
