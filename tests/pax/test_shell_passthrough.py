@@ -949,8 +949,9 @@ async def test_shell_workspace_label_and_name_resolution(tmp_path: Path) -> None
 
     class RemoteSSH(AbstractCapability[None]):
         # Never called: label lookup does no I/O.
-        # pragma: no cover
-        def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None = None) -> WorkspaceBackend:
+        def get_workspace(
+            self, ctx: RunContext[None], *, ref: WorkspaceRef | None = None
+        ) -> WorkspaceBackend:  # pragma: no cover
             del ctx, ref
             return LocalWorkspaceBackend(working_dir=tmp_path)
 
@@ -969,7 +970,8 @@ async def test_shell_workspace_label_and_name_resolution(tmp_path: Path) -> None
 
     assert shell_line_workspace_name([], [], folder=tmp_path) is None
     assert shell_line_workspace_name([SandboxWorkspace(active=True)], [], folder=tmp_path) == 'the Fake sandbox'
-    assert shell_line_workspace_name([UnnamedSandbox()], [], folder=tmp_path) == 'UnnamedSandbox'
+    # A supplier whose `shell_line_workspace_name` is None runs `!` locally (or falls through to wrapper), like `_shell_line`.
+    assert shell_line_workspace_name([UnnamedSandbox()], [], folder=tmp_path) is None
     assert shell_line_workspace_name([SandboxWorkspace(wrapped=True)], [], folder=tmp_path) == 'the bubblewrap wrapper'
     assert shell_line_workspace_name([UnnamedWrapper()], [], folder=tmp_path) == 'UnnamedWrapper'
     # Under `--agent` (`attaches=False`) with no promotable LocalWorkspace, a wrapper does not wrap the `!` line.

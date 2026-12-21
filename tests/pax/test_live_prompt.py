@@ -867,12 +867,18 @@ async def test_shell_draft_shows_bang_prompt_marker() -> None:
         live.feed('s')
         assert Text.from_ansi(live.frame()[1]).plain == '! ls '
 
-        # Ctrl+W deletes words inside shell mode without stripping the `!` prefix.
+        # Ctrl+W deletes words inside shell mode without stripping the `!` prefix, even at `cursor == floor`.
         live.buffer.replace('!git status')
         live.feed('ctrl-w')
         assert live.buffer.text == '!git '
         live.feed('ctrl-w')
         assert live.buffer.text == '!'
+        live.feed('ctrl-w')
+        assert live.buffer.text == '!'
+        live.buffer.replace('!rm file')
+        live.feed('home')
+        live.feed('ctrl-w')
+        assert live.buffer.text == '!rm file'
         assert live.frame()[1].startswith(f'{shell}!\x1b[0m ')
 
         # Pressing Enter on bare `!` or `!!` still submits it as a plain prompt.

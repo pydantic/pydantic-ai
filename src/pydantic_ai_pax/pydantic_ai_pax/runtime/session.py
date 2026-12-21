@@ -634,7 +634,9 @@ def shell_line_workspace_name(
     """
     for supplier in _conversation_workspaces(configured):
         if supplier.supplies(messages):
-            return supplier.shell_line_workspace_name(messages) or type(supplier).__name__
+            if name := supplier.shell_line_workspace_name(messages):
+                return name
+            break
     if (
         wrapped := _wrapped_local_suppliers(
             configured, folder, messages, attaches=attaches, run_level=run_level, resolve=False, linked=linked
