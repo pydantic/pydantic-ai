@@ -1259,9 +1259,10 @@ async def test_a_parallel_input_guardrail_block_after_the_response_streamed_keep
     The refusal names the workspace the history last worked in, so the next turn continues there.
     """
     agent = _blocks_after_the_stream()
-    workspace: WorkspaceRef | None = None
     if pending:
         session = await _session_with_pending_deferred(tmp_path, agent)
+        workspace = latest_workspace_ref(session.messages)
+        assert workspace is not None
     else:
         store = SqliteSessionStore(database=tmp_path / 'sessions.db')
         workspace = WorkspaceRef(provider=local_workspace_provider(), id=str(tmp_path))
