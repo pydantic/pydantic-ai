@@ -229,6 +229,8 @@ def test_run_code_nested_calls_and_eager_nested_reconciliation() -> None:
     tracker.observe(SandboxCallStartedEvent(call=ToolCallPart('read_file', {}, tool_call_id='no_parent')))
     tracker.observe(SandboxCallFinishedEvent(result=ToolReturnPart('read_file', 'ok', tool_call_id='missing__1')))
     tracker.observe(SandboxCallFinishedEvent(result=ToolReturnPart('read_file', 'ok', tool_call_id='rc1__wrong')))
+    # A provider ID with a non-numeric `__` suffix is a top-level call, not one nested in `rc1`.
+    tracker.observe(SandboxCallStartedEvent(call=ToolCallPart('read_file', {}, tool_call_id='rc1__wrong')))
     tracker.observe(SandboxCallFinishedEvent(result=ToolReturnPart('read_file', 'ok', tool_call_id='rc1__2')))
     assert (
         Text.from_ansi(tracker.format_foreground_row('rc1', 'run_code', glyph='⠦', elapsed=397.0, now=now[0])).plain
@@ -236,22 +238,22 @@ def test_run_code_nested_calls_and_eager_nested_reconciliation() -> None:
     )
 
     # Concurrent nested shell calls keep isolated output buffers; finishing the newer one reveals the still-running earlier one.
-    tracker.observe(SandboxCallStartedEvent(call=ToolCallPart('shell', {'command': 'pytest a'}, tool_call_id='rc1__a')))
-    tracker.observe(CommandStartedEvent(tool_call_id='rc1__a', command='pytest a', pid=101))
-    tracker.observe(CommandOutputEvent(tool_call_id='rc1__a', text='a line 1\n'))
-    tracker.observe(CommandStartedEvent(tool_call_id='rc1__b', command='pytest b', pid=102))
-    tracker.observe(CommandOutputEvent(tool_call_id='rc1__b', text='b line 1\n'))
-    tracker.observe(CommandOutputEvent(tool_call_id='rc1__a', text='a line 2\n'))
+    tracker.observe(SandboxCallStartedEvent(call=ToolCallPart('shell', {'command': 'pytest a'}, tool_call_id='rc1__7')))
+    tracker.observe(CommandStartedEvent(tool_call_id='rc1__7', command='pytest a', pid=101))
+    tracker.observe(CommandOutputEvent(tool_call_id='rc1__7', text='a line 1\n'))
+    tracker.observe(CommandStartedEvent(tool_call_id='rc1__8', command='pytest b', pid=102))
+    tracker.observe(CommandOutputEvent(tool_call_id='rc1__8', text='b line 1\n'))
+    tracker.observe(CommandOutputEvent(tool_call_id='rc1__7', text='a line 2\n'))
     assert (
         Text.from_ansi(tracker.format_foreground_row('rc1', 'run_code', glyph='⠦', elapsed=397.0, now=now[0])).plain
         == '⠦ run_code · 6m 37s · shell pytest b · b line 1 · 1 line'
     )
-    tracker.observe(SandboxCallFinishedEvent(result=ToolReturnPart('shell', 'ok', tool_call_id='rc1__b')))
+    tracker.observe(SandboxCallFinishedEvent(result=ToolReturnPart('shell', 'ok', tool_call_id='rc1__8')))
     assert (
         Text.from_ansi(tracker.format_foreground_row('rc1', 'run_code', glyph='⠦', elapsed=397.0, now=now[0])).plain
         == '⠦ run_code · 6m 37s · shell pytest a · a line 2 · 2 lines'
     )
-    tracker.observe(SandboxCallFinishedEvent(result=ToolReturnPart('shell', 'ok', tool_call_id='rc1__a')))
+    tracker.observe(SandboxCallFinishedEvent(result=ToolReturnPart('shell', 'ok', tool_call_id='rc1__7')))
 
     # A top-level provider-assigned call ID containing `__` attaches directly to that call, not a synthetic parent.
     tracker.observe(FunctionToolCallEvent(part=ToolCallPart('shell', {}, tool_call_id='prov__top')))

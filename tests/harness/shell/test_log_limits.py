@@ -135,12 +135,20 @@ class _ClearedOnEveryRead(LocalWorkspaceBackend):
 
 
 class _ClearedOnEverySize(LocalWorkspaceBackend):
-    """Reports a new `max_log_bytes` clear of a job's log each time the log's size is read, leaving the log as is."""
+    """Reports a new `max_log_bytes` clear of a job's log each time the log's size is read, leaving the log as is.
+
+    Reading the size past the event budget also creates `checked` in the working directory, for the command to end on.
+    """
+
+    def __init__(self, working_dir: Path) -> None:
+        super().__init__(working_dir)
+        self.checked = working_dir / 'checked'
 
     async def stat(self, path: str) -> FileEntry:
         entry = await super().stat(path)
         if path.endswith('/output.log'):
             await anyio.to_thread.run_sync(self._clear, Path(path))
+            await anyio.Path(self.checked).touch()
         return entry
 
     @staticmethod
@@ -545,8 +553,8 @@ class TestShellLogLimits:
         await call_tool(
             [Shell[None](denied_commands=[], tools=['shell']), recorder],
             'shell',
-            # The sleep keeps the wait polling past the budget, whatever the machine's speed.
-            {'command': "head -c 20000 /dev/zero | tr '\\0' x; sleep 1", 'timeout': 30},
+            # The command runs until the first check past the budget; the wait's final drain checks once more.
+            {'command': "head -c 20000 /dev/zero | tr '\\0' x; " + bounded_until('[ -e checked ]'), 'timeout': 30},
             workspace=_ClearedOnEverySize(tmp_path),
         )
         sizes = [event.log_bytes for event in recorder.events if isinstance(event, CommandProgressEvent)]

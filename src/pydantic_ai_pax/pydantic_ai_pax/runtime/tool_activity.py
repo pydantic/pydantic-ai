@@ -13,6 +13,7 @@ from pydantic_ai_harness.shell import (
     CommandProgressEvent,
     CommandStartedEvent,
 )
+from pydantic_ai_pax.runtime.eager_timing import NESTED_CALL
 from pydantic_ai_pax.runtime.sandbox_calls import (
     DelegationCallStartedEvent,
     DelegationToolCallEvent,
@@ -72,6 +73,11 @@ def _argument_preview(part: ToolCallPart) -> str:
         if isinstance(value, str) and (preview := _first_non_empty(value)):
             return preview
     return ''
+
+
+def _parent_id(tool_call_id: str) -> str | None:
+    """The `run_code` call a nested `parent__N` call belongs to, as the web UI reads it; `None` for a top-level call."""
+    return nested.group('parent') if (nested := NESTED_CALL.fullmatch(tool_call_id)) else None
 
 
 def _feed_shell_output(call: ToolCallActivity, text: str, *, now: float) -> None:
@@ -185,8 +191,7 @@ class ToolActivityTracker:
             entry.argument = preview
 
     def _start_nested(self, event: SandboxCallStartedEvent) -> None:
-        parent_id = event.call.tool_call_id.rpartition('__')[0]
-        if not parent_id:
+        if (parent_id := _parent_id(event.call.tool_call_id)) is None:
             return
         # Retain early nested state even if the parent's `FunctionToolCallEvent` arrives later.
         parent = self._calls.setdefault(parent_id, ToolCallActivity())
@@ -196,16 +201,15 @@ class ToolActivityTracker:
         )
 
     def _finish_nested(self, event: SandboxCallFinishedEvent) -> None:
-        parent_id = event.result.tool_call_id.rpartition('__')[0]
-        parent = self._calls.get(parent_id)
-        if parent is not None:
+        parent_id = _parent_id(event.result.tool_call_id)
+        if parent_id is not None and (parent := self._calls.get(parent_id)) is not None:
             parent.nested.pop(event.result.tool_call_id, None)
 
     def _resolve_shell_target(self, tool_call_id: str | None) -> ToolCallActivity | None:
         if tool_call_id is not None:
             if (direct := self._calls.get(tool_call_id)) is not None:
                 return direct
-            if (parent_id := tool_call_id.rpartition('__')[0]) and (parent := self._calls.get(parent_id)) is not None:
+            if (parent_id := _parent_id(tool_call_id)) and (parent := self._calls.get(parent_id)) is not None:
                 return parent.nested.get(tool_call_id)
             return None
         command_calls = [call for call in self._calls.values() if call.has_command]
@@ -221,7 +225,7 @@ class ToolActivityTracker:
         if target is None:
             if call_id is None:
                 return
-            if parent_id := call_id.rpartition('__')[0]:
+            if parent_id := _parent_id(call_id):
                 parent = self._calls.setdefault(parent_id, ToolCallActivity())
                 target = parent.nested.setdefault(call_id, ToolCallActivity(name='shell'))
             else:

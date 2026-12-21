@@ -408,7 +408,7 @@ command ends or the wait does (see [Telemetry](#telemetry)):
 |---|---|---|
 | `CommandStartedEvent` | stream | `command`, `pid` |
 | `CommandOutputEvent` | stream | `text`: a chunk of the combined log, decoded incrementally |
-| `CommandProgressEvent` | stream | `log_bytes`: the log's size, each time it grows once the output events' budget is spent |
+| `CommandProgressEvent` | stream | `log_bytes`: the log's size. Once the output events' budget is spent, the log is checked at most every 5 seconds, and an event is sent when it grew or `max_log_bytes` cleared it since the last report |
 | `CommandFinishedEvent` | stream | `pid`, `output_path`, `status_path`, `exit_code`, `truncated`, `line_count` |
 | `CommandBackgroundedEvent` | stream | `job_id`, `command`, `pid`, `launch_tool`, `output_path`, `status_path` (plus in-process `job` handle) |
 | `CommandCollectedEvent` | stream | `job_id` |
