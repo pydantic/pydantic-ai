@@ -84,6 +84,21 @@ async def test_custom_model_asks_which_account_when_the_provider_has_several(
     assert context.store.model_settings('openai@team:my-deployment') == {'display_name': 'Work'}
 
 
+async def test_custom_model_cancelled_at_the_account_choice_saves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context, _ = make_context(tmp_path)
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-test')
+    save_credentials(account='openai@team', value='{}')
+    context.settings = Settings.model_validate({'accounts': [{'account': 'openai'}, {'account': 'openai@team'}]})
+    dialogs = ScriptedDialogs([Type(text='my-deployment'), Type(text='Work'), Back()])
+    assert await create_custom_model(context, dialogs, provider='openai') is None
+    assert not dialogs.unused
+    assert 'openai:my-deployment' not in context.store.models()
+    assert context.store.model_settings('openai:my-deployment') == {}
+    assert context.store.model_settings('openai@team:my-deployment') == {}
+
+
 def test_menu_items_label_a_settings_only_model(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.store.save_model_settings('openai:my-deployment', {'display_name': 'Work'})
