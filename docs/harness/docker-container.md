@@ -237,7 +237,7 @@ A container shares your machine's kernel, so it is a weaker boundary than a VM, 
     - With `--user`, point `working_dir` at a directory that user can write, such as a mount, or pass `working_dir=None` to use the image's own.
     - With `--read-only`, mount a writable working directory.
 - On Linux, files written to a mounted directory belong to the container's user on your machine too, which is `root` by default. Pass `--user` with your own IDs to avoid that, such as `--user 1000:1000` from `id -u` and `id -g`.
-- While a command runs, its `env` values are visible in process listings (`ps`) on your machine.
+- A command's `env` values are not on the `docker exec` command line, which other users can read (`ps`). They travel in the `docker` client's environment, which processes running as your own user can still read.
 - Docker adds the proxy settings in your `~/.docker/config.json` to every new container as environment variables.
 - `image` is pulled by tag; pin a digest, such as `python:3.13-slim@sha256:...`, to get the same image every time.
 
@@ -251,8 +251,8 @@ A container shares your machine's kernel, so it is a weaker boundary than a VM, 
 | `allow_internet_access` | Whether a new container gets outbound network access, through Docker's default bridge. Default: `True`; `False` runs it with `--network none`. |
 | `docker_args` | Extra `docker run` arguments for a new container, such as mounts, `--memory` or `--user`. A `--pids-limit` here replaces the default of 2048. Default: `()`. |
 | `executable` | The container CLI to run, such as `'podman'`, looked up on `PATH` when the capability is created. Default: `'docker'`. |
-| `authority` | Who wrote the container's files: `'none'` for files nobody on your side wrote, such as a cloned third-party repository, or `'user'` for the user's own. Capabilities that put a file into the prompt give it no more [authority](../workspace-custom.md#workspace-authority) than this. Default: `'operator'`, files you wrote. |
-| `path_authority` | An `authority` level for specific directories and files, overriding `authority` under them. The longest matching path wins. Paths are container paths, relative to the working directory or absolute, and `~` isn't expanded. Default: `None`. |
+| `authority` | Who wrote the container's files: `'none'` for files nobody on your side wrote, such as a cloned third-party repository, or `'user'` for the user's own. Capabilities that put a file into the prompt give it no more [authority](../workspace-custom.md#workspace-authority) than this. Default: `'operator'`, files you wrote. A mapping gives directories and files their own levels, such as `{'.': 'none', 'AGENTS.md': 'operator'}`: `'.'` is the working directory (`'operator'` when left out), and the most specific path wins. Paths are container paths, relative to the working directory or absolute, and `~` isn't expanded. |
+| `path_authority` | Deprecated: put these paths in the `authority` mapping instead. Default: `None`. |
 | `desktop` | Give the container a graphical display for [`ComputerUse`](computer-use.md): `True` for 1280x800, or its `(width, height)`. Default: `False`. |
 
 `image`, `allow_internet_access` and `docker_args` only shape a new container. `working_dir` and `env` apply to every command, including after you reattach.

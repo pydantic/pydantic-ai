@@ -81,7 +81,17 @@ Check these rules when reviewing harness storage changes. Each README describes 
 
 `Conversation` and `StepPersistence` meet only through shared code: both externalize media with the same walker and key messages by SHA-256, and `step_persistence` has the importer from sessions to a `ConversationStore` (`tests/harness/step_persistence/test_conversation_store_migration.py`). Neither reads the other's tables at run time. The harness backends and step stores use distinct table names so they can share a database. Pax keeps its session and step stores in `sessions.db`.
 
-Capability state that would live inside the history or in a store of its own (#15797, #10141, #9004) is not shipped. A PR that adds it is a design question (see "What needs a human").
+| | Stores | Where | Keyed by |
+| --- | --- | --- | --- |
+| `ConversationStore` | The conversation: messages, usage, deferred requests, title, metadata, branches | A database the application picks | `conversation_id` plus `scope` |
+| `StatePart` (#15797) | Conversation-scoped capability state, as non-rendered parts in the history | Inside the messages, so inside whatever stores the conversation | Its position in the history |
+| `CapabilityStorage` (#10141, after V1) | Capability data that isn't conversation-scoped (memory receipts, step snapshots, spend), with per-path trust (#9004) | An attachable store | Capability and path |
+| `StepPersistence` | What each run did: step snapshots, events, the tool-effect ledger | A step store | `run_id` and `conversation_id` |
+
+What this area owes them:
+
+- A `StatePart` round-trips through every backend unchanged and in position. A store must not deduplicate equal parts or messages within one history: each position gets its own entry, even when two messages share one stored JSON row (`ConversationEntry.id` docstring). `ConversationStoreContract` pins both on every backend: one entry per position for a repeated message, and `StatePart`s that load back unchanged, so continuing a loaded conversation doesn't branch it.
+- Sharing one database is already the convention: the harness backends and step stores use non-clashing names, and Pax keeps both in `sessions.db`. A `CapabilityStorage` backend could join that database the same way. No API or ruling defines that yet, so a PR that adds one is a design question.
 
 ## Known failure classes
 

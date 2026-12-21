@@ -1512,7 +1512,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             return None
         tool = tool_manager.tools.get(RUN_CODE_TOOL_NAME)
         if tool is None:
-            return None  # pragma: no cover - `CodeMode` always contributes `run_code`
+            # A wrapper outside `CodeMode`, like a prefix, renamed `run_code`. The stream watchers only act on
+            # calls named `run_code`, so there's nothing for them to do.
+            return None
         return tool.toolset if isinstance(tool.toolset, cls) else None
 
     async def _functions_revealed_by(self, ctx: RunContext[AgentDepsT], names: Sequence[str]) -> dict[str, str]:
@@ -1656,7 +1658,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 metadata={'code_arg_name': 'code', 'code_arg_language': 'python'},
                 sequential=True,
                 tool_kind=RUN_CODE_KIND,
-                capability_id=self._capability_id(ctx),
+                # The framework runs a capability's wrapper toolset as the capability's own code.
+                capability_id=None if self.capability is None else ctx.attributed_capability_id,
                 ui_visibility=strictest_ui_visibility(callable_defs.values()),
             ),
             max_retries=self.max_retries,
@@ -1782,12 +1785,6 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         A durable workflow replays its code, so store I/O there would need to be deterministic.
         """
         return None if ctx.durability.active else self._repl
-
-    def _capability_id(self, ctx: RunContext[AgentDepsT]) -> str | None:
-        """The id `capability` is registered under this run, so `run_code` is attributed to it."""
-        if self.capability is None:
-            return None
-        return next((run_id for run_id, cap in ctx.capabilities.items() if cap is self.capability), None)
 
     def _turn_operation(self, ctx: RunContext[AgentDepsT]) -> Callable[[TurnRequest], Awaitable[MontyTurn]] | None:
         """`CodeMode`'s `monty_turn` operation for this run, or `None` when it isn't bound.

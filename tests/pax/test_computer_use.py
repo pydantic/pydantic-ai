@@ -751,7 +751,9 @@ async def test_a_turn_cut_off_mid_stream_keeps_computer_use_on(
         tasks.start_soon(session.prompt, 'click it')
         await streaming.wait()
         tasks.cancel_scope.cancel()
-    cut_off = session.messages[-1]
+    cut_off = next(
+        message for message in reversed(session.messages) if isinstance(message, ModelResponse)
+    )  # Pax's interrupt note follows it.
     assert isinstance(cut_off, ModelResponse) and cut_off.parts and COMPUTER_USE not in (cut_off.metadata or {})
 
     assert [segment() for segment in plugin.get_status_segments()] == ['fake sandbox (computer-use)', '']

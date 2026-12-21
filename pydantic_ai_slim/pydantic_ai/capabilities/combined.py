@@ -1,17 +1,22 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
-from copy import copy
-from dataclasses import dataclass, field, replace
+from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import copy, deepcopy
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Literal, Self, cast
+from functools import partial
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Self, cast
 
 import anyio
 from pydantic import ValidationError
 from typing_extensions import TypeIs
 
+from pydantic_ai._deferred_capabilities import context_code_unloaded_capability_ids
 from pydantic_ai._enqueue import (
     MessagesSnapshot,
+    PendingMessageQueue,
     copy_said,
     hold_added_messages,
     hold_feedback,
@@ -27,7 +32,7 @@ from pydantic_ai._instructions import (
     validate_instruction_id_segment,
 )
 from pydantic_ai._request_settings import merge_request_settings
-from pydantic_ai._utils import aclose_all, gather, replace_no_init
+from pydantic_ai._utils import aclose_all, await_maybe, gather, replace_no_init
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, SkipModelRequest, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -36,6 +41,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
     ToolCallPart,
+    _lower_authority,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import (
@@ -43,11 +49,14 @@ from pydantic_ai.tools import (
     AgentNativeTool,
     DeferredToolRequests,
     DeferredToolResults,
+    ObjectJsonSchema,
     RunContext,
     ToolDefinition,
 )
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, CombinedToolset
-from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
+from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset, capability_wrapper_toolset
+from pydantic_ai.toolsets._deferred_wrapper import DeferredWrapperToolset, WrappedToolsMarker
+from pydantic_ai.toolsets._definition_authority import lower_definitions
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
@@ -62,13 +71,14 @@ from .abstract import (
     WrapOutputValidateHandler,
     _combination_roots,  # pyright: ignore[reportPrivateUsage]
     _held_to_ceiling,  # pyright: ignore[reportPrivateUsage]
-    _history_processed,  # pyright: ignore[reportPrivateUsage]
-    _history_processing,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _process_history_held,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
     _serves_compaction_for,  # pyright: ignore[reportPrivateUsage]
+    _state_context,  # pyright: ignore[reportPrivateUsage]
+    _StateSource,  # pyright: ignore[reportPrivateUsage]
     leaf_capabilities,
+    merged_state,
 )
 from .wrapper import WrapperCapability
 
@@ -76,8 +86,16 @@ if TYPE_CHECKING:
     from pydantic_ai import _agent_graph
     from pydantic_ai.agent.abstract import AbstractAgent
     from pydantic_ai.capabilities.compaction import CompactionRequest, CompactionResult
-    from pydantic_ai.models import KnownModelName, Model, ModelRequestContext, ModelResolutionContext
-    from pydantic_ai.output import OutputContext
+    from pydantic_ai.models import (
+        InstructionVisibility,
+        KnownModelName,
+        Model,
+        ModelRequestContext,
+        ModelRequestParameters,
+        ModelResolutionContext,
+    )
+    from pydantic_ai.native_tools import AbstractNativeTool
+    from pydantic_ai.output import OutputContext, OutputMode, OutputObjectDefinition
     from pydantic_ai.result import FinalResult
     from pydantic_ai.run import AgentRunResult
     from pydantic_graph import End
@@ -105,8 +123,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     """
 
     capabilities: Sequence[AbstractCapability[AgentDepsT]]
-    # Combined capabilities are flattened for hook/tool ordering, but public instruction overrides
-    # belong to the container itself and therefore need a composition view that retains it.
+    # Combined capabilities are flattened for hook/tool ordering, but public instruction and state
+    # overrides belong to the container itself and therefore need a composition view that retains it.
     _instruction_sources: Sequence[AbstractCapability[AgentDepsT]] = field(init=False, repr=False)
     # The hook dispatch order. `capabilities` is the tree (plain groupings merged in, each deferred
     # group kept as one object) that walking and rebuilding use; here a deferred group's children
@@ -132,6 +150,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 isinstance(capability, CombinedCapability)
                 and not is_deferred_group(capability)
                 and type(capability).get_instructions is CombinedCapability.get_instructions
+                and type(capability).get_state is CombinedCapability.get_state
             ):
                 # Its own view, not its `capabilities`: those have already been flattened, so any
                 # container *it* retained would be splatted back out and its override lost. Every
@@ -312,6 +331,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     def _has_after_model_request(self) -> bool:
         return any(c._has_after_model_request for c in self._dispatch)
 
+    @property
+    def _screens_request_input(self) -> bool:
+        return any(c._screens_request_input for c in self._dispatch)
+
     def _handles_model_request_error(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> bool:
         return any(
             capability._has_on_model_request_error
@@ -353,6 +376,12 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 return False
         return True
 
+    async def _refuses_calls_to_withdrawn_tools(self, ctx: RunContext[AgentDepsT]) -> bool:
+        for capability in self._dispatch:
+            if not await capability._refuses_calls_to_withdrawn_tools(ctx):
+                return False
+        return True
+
     async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
         for capability in self._dispatch:
             if not await capability._refuses_output_while_pending(ctx):
@@ -373,6 +402,13 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     def _can_wrap_toolset(self) -> bool:
         return type(self).get_wrapper_toolset is not CombinedCapability.get_wrapper_toolset or any(
             c.defer_loading is not True and c._can_wrap_toolset for c in self._dispatch
+        )
+
+    @property
+    def _wrapper_toolset_only_relocates_tools(self) -> bool:
+        # The group's wrapper chains its children's, so it only relocates tools if every child's wrapper does.
+        return type(self).get_wrapper_toolset is CombinedCapability.get_wrapper_toolset and all(
+            c._wrapper_toolset_only_relocates_tools for c in self._dispatch if c._can_wrap_toolset
         )
 
     @property
@@ -448,6 +484,39 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             sourced.instruction for sourced in self._collect_child_instructions()
         ]
         return instructions or None
+
+    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None]:
+        # The composition view, as `_collect_state` walks, so a nested container that took `get_state` over is asked.
+        return merged_state(
+            [
+                partial(capability.get_state, _state_context(ctx, capability))
+                for capability in self._ordered_instruction_sources()
+                if capability._states_now(ctx)
+            ]
+        )
+
+    async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
+        if not self._states_now(ctx):
+            return []
+        if type(self).get_state is not CombinedCapability.get_state:
+            # A subclass that overrides `get_state` decides what this container says, as one that overrides
+            # `get_instructions` does. What it says can be its children's state, so it's stated at no more authority
+            # than any child has, as a wrapper's is.
+            state = await await_maybe(self.get_state(_state_context(ctx, self)))
+            return [_StateSource(self, state or {}, self._state_authority)]
+        # The composition view, which keeps a nested container that took `get_state` over.
+        return [
+            source
+            for capability in self._ordered_instruction_sources()
+            for source in await capability._collect_state(ctx)
+        ]
+
+    @property
+    def _state_authority(self) -> Authority:
+        authority = self._effective_authority
+        for capability in self._dispatch:
+            authority = _lower_authority(authority, capability._state_authority)
+        return authority
 
     def _ordered_instruction_sources(self) -> list[AbstractCapability[AgentDepsT]]:
         """The composition view, in the order the ordering pass settled the leaves into.
@@ -600,27 +669,27 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         toolsets: list[AbstractToolset[AgentDepsT]] = []
+        member_counts: dict[int, int] = {}
         for capability in self._dispatch:
             toolset = capability.get_toolset()
             # A deferred group's member contributes on the group's behalf, so loading the group reveals its tools.
             owner = capability.group if isinstance(capability, _GroupMember) else capability
             if toolset is None:
                 continue
-            elif isinstance(toolset, AbstractToolset):
-                # Pyright can't narrow Callable type aliases out of unions after isinstance check
-                toolsets.append(
-                    CapabilityOwnedToolset(
-                        wrapped=toolset,  # pyright: ignore[reportUnknownArgumentType]
-                        capability=owner,
-                    )
+            member_index = member_counts.get(id(owner), 0)
+            member_counts[id(owner)] = member_index + 1
+            if not isinstance(toolset, AbstractToolset):
+                toolset = DynamicToolset[AgentDepsT](toolset_func=toolset)
+            # The capability's tool definitions carry no more authority than the capability: below `'operator'`, core
+            # offers them through a gate tool and states their catalog as data. Read from the member itself, which
+            # `with_authority` may have lowered below its group.
+            toolsets.append(
+                CapabilityOwnedToolset(
+                    wrapped=lower_definitions(toolset, capability._effective_authority),  # pyright: ignore[reportUnknownArgumentType]
+                    capability=owner,
+                    member_index=member_index,
                 )
-            else:
-                toolsets.append(
-                    CapabilityOwnedToolset(
-                        wrapped=DynamicToolset[AgentDepsT](toolset_func=toolset),
-                        capability=owner,
-                    )
-                )
+            )
         return CombinedToolset(toolsets) if toolsets else None
 
     def get_native_tools(self) -> Sequence[AgentNativeTool[AgentDepsT]]:
@@ -631,22 +700,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 native_tools.extend(cap_native_tools)
                 continue
 
-            for native_tool in cap_native_tools:
-
-                def deferred_native_tool(
-                    ctx: RunContext[AgentDepsT],
-                    *,
-                    capability: AbstractCapability[AgentDepsT] = capability,
-                    native_tool: AgentNativeTool[AgentDepsT] = native_tool,
-                ) -> Any:
-                    cap_ctx = _ctx_for_active_cap(capability, ctx)
-                    if cap_ctx is None:
-                        return None
-                    if callable(native_tool):
-                        return native_tool(cap_ctx)
-                    return native_tool
-
-                native_tools.append(deferred_native_tool)
+            native_tools.extend(_DeferredNativeTool(capability, native_tool) for native_tool in cap_native_tools)
         return native_tools
 
     @property
@@ -672,7 +726,23 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         wrapped = toolset
         any_wrapped = False
         for capability in reversed(self._dispatch):
-            result = capability.get_wrapper_toolset(wrapped)
+            # A group member is itself to its wrapper, as to its hooks.
+            member = capability.wrapped if isinstance(capability, _GroupMember) else capability
+            if capability.defer_loading is True and _gates_deferred_wrappers.get():
+                # Unlike a wrapper model, a deferred capability's wrapper keeps applying before it loads: one that
+                # hides or guards the agent's tools must not stop doing so. The gate keeps the tools it adds hidden
+                # until the load, or skips a wrapper that only moves the agent's tools behind its own.
+                marker = WrappedToolsMarker(wrapped)
+                result = capability_wrapper_toolset(member, marker)
+                if result is not None:
+                    result = DeferredWrapperToolset(
+                        result,
+                        capability=capability,
+                        key=marker.key,
+                        skip_until_loaded=capability._wrapper_toolset_only_relocates_tools,
+                    )
+            else:
+                result = capability_wrapper_toolset(member, wrapped)
             if result is not None:
                 wrapped = result
                 any_wrapped = True
@@ -698,8 +768,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 if enclosing_inactive:
                     cap_ctx = _replace_capability_context(ctx, capability=capability, capability_active=False)
-                tool_defs = await capability.prepare_tools(cap_ctx, tool_defs)
-            else:
+                tool_defs = await _prepare_tools_held(capability, cap_ctx, tool_defs)
+            elif not _unloaded_from_code(capability, ctx):
                 tool_defs = await _prepare_unloaded_capability_tools(capability, ctx, tool_defs)
         return tool_defs
 
@@ -779,7 +849,12 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                     if (inner := _activation_combination(capability)) is not None:
                         newly_activated.extend(await inner._activate(cap_ctx))
                     continue
-                await capability.on_activate(cap_ctx)
+                try:
+                    await capability.on_activate(cap_ctx)
+                except BaseException:
+                    # `on_deactivate` won't run for it, so what it set up for this activation goes now.
+                    _drop_activation_state(capability, ctx)
+                    raise
                 activated[id(capability)] = capability
                 newly_activated.append(capability)
         except BaseException as error:
@@ -954,34 +1029,26 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 messages = await _process_history_held(capability, cap_ctx, messages)
         return messages
 
-    async def _before_model_request_step(
+    async def _process_history_step(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         if type(self).process_history is not CombinedCapability.process_history:
-            # A combination that processes the history itself runs its own `process_history`, then
-            # `before_model_request`.
-            return await super()._before_model_request_step(ctx, request_context)
-        # The children's steps run where `before_model_request` dispatches to them, so a subclass that overrides only
-        # `before_model_request` keeps their processing where its `super()` call is.
-        with _history_processing(done=False):
-            return await self.before_model_request(ctx, request_context)
+            # A combination that processes the history itself runs its own `process_history`.
+            return await super()._process_history_step(ctx, request_context)
+        for capability in self._dispatch:
+            if capability._has_process_history and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
+                request_context = await capability._process_history_step(cap_ctx, request_context)
+        return request_context
 
     async def before_model_request(
         self,
         ctx: RunContext[AgentDepsT],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        # Unless this combination, or a container around it, already processed the history, each child's
-        # `process_history` runs at its own position in the chain, right before its `before_model_request`.
-        with_processing = (
-            type(self).process_history is CombinedCapability.process_history and not _history_processed.get()
-        )
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 messages = request_context.messages
-                request_context = await _request_hook_held(
-                    'before_model_request', capability, cap_ctx, request_context, with_processing=with_processing
-                )
+                request_context = await _request_hook_held('before_model_request', capability, cap_ctx, request_context)
                 keep_mirroring(messages, request_context)
         return request_context
 
@@ -1431,22 +1498,29 @@ def _make_model_request_wrap(
         held = _held_to_ceiling(cap_ctx, 'wrap_model_request')
         if held is None:
             return await cap.wrap_model_request(cap_ctx, request_context=request_context, handler=inner)
-        handler = _HeldHandler(held, inner, request_context)
+        handler = _HeldHandler(held, inner, request_context, _RunHistory.of(cap_ctx, held))
         try:
             response = await cap.wrap_model_request(cap_ctx, request_context=request_context, handler=handler)
         except SkipModelRequest as e:
             if handler.handed_on(e):
+                handler.hold_added(request_context)
                 raise
             raise _writes_model_turn(held, 'raise `SkipModelRequest` with a response') from e
         except ModelRetry as e:
+            # The retry keeps the request's messages in history, with what the capability added to them.
+            handler.hold_added(request_context)
             if not handler.handed_on(e):
                 # The retry keeps the handler's response in history, so it can't have changed it either.
                 _check_handler_responses_unchanged(held, handler.returned)
-                handler.hold_unsent(request_context)
                 hold_feedback(e, held)
+            raise
+        except Exception:
+            # An outer `wrap_model_request` can recover from the error, and the run then keeps what this one added.
+            handler.hold_added(request_context)
             raise
         if not any(response is returned for returned, _ in handler.returned):
             raise _writes_model_turn(held, "return a response from `wrap_model_request` other than its handler's")
+        handler.hold_added(request_context)
         _check_handler_responses_unchanged(held, handler.returned)
         return response
 
@@ -1457,7 +1531,9 @@ class _HeldHandler:
     """The handler a capability below `'operator'` gets in `wrap_model_request`, recording what it hands back.
 
     What the handler returned or raised is the model's or an inner capability's, not the capability's own, and what
-    the capability added to the request before calling it is held as `before_model_request`'s additions are.
+    the capability added to the request or to the run's history before calling it, or after it returned, is held as
+    `before_model_request`'s additions are: the request's messages are the run's history objects, so an edit after the
+    request was sent is still stored.
     """
 
     def __init__(
@@ -1465,32 +1541,73 @@ class _HeldHandler:
         held: tuple[str, Authority],
         inner: Callable[[ModelRequestContext], Awaitable[ModelResponse]],
         request_context: ModelRequestContext,
+        history: _RunHistory,
     ) -> None:
         self._held = held
         self._inner = inner
+        self._received = request_context
+        # The run's history, `ctx.messages`, as it was before the capability ran, then after the handler last returned.
+        self._history = history
+        # The request context last handed to the handler, whose messages the run keeps.
+        self._sent: ModelRequestContext | None = None
+        # What the messages said before the capability ran, then after the handler last returned or raised.
         self._snapshot = snapshot_messages(request_context.messages)
-        self._instructions = copy_said(request_context.model_request_parameters.instruction_parts or [])
+        self._instructions = _InstructionsSaid.of(request_context)
         # Each response with a copy of it, so a change made to it in place isn't taken for the handler's.
         self.returned: list[tuple[ModelResponse, ModelResponse]] = []
         # Each error with what it told the model when raised, so one changed before it's re-raised isn't handed on.
         self._raised: list[tuple[BaseException, object]] = []
+        self._called = False
 
     async def __call__(self, request_context: ModelRequestContext) -> ModelResponse:
+        if self._called:
+            # A second call could hand on a copy of the messages without an edit made to the received request after
+            # the first, which the run still stores: an inner capability that answers the second call without the
+            # model lets it through unheld.
+            capability_id, ceiling = self._held
+            raise UserError(
+                f'Capability {capability_id!r} has {ceiling!r} authority, so it can call its `wrap_model_request` '
+                'handler only once per step.'
+            )
+        # Set before anything can raise or wait, so a concurrent call, or one after an error, is refused too.
+        self._called = True
         hold_added_messages(request_context.messages, self._snapshot, *self._held)
+        self._history.hold_added(request_context.messages)
         _check_instructions_unchanged(self._held, self._instructions, request_context)
+        self._sent = request_context
         try:
             response = await self._inner(request_context)
         except BaseException as e:
             self._raised.append((e, _what_it_says(e, copy=True)))
             raise
+        finally:
+            # What the model, or an inner capability, did to the messages isn't this capability's.
+            self._snapshot = snapshot_messages(self._messages(request_context))
+            self._history.snapshot_again()
         self.returned.append((response, copy_said(response)))
         return response
 
-    def hold_unsent(self, request_context: ModelRequestContext) -> None:
-        """Hold what the capability added to the request before raising without calling the handler, which the retry keeps."""
-        if not self.returned and not self._raised:
+    def _messages(self, sent: ModelRequestContext) -> list[ModelMessage]:
+        """The messages of the request context the capability received and of the one it handed on, each once."""
+        messages = self._received.messages
+        if sent.messages is messages:
+            return messages
+        received = {id(message) for message in messages}
+        return [*messages, *(message for message in sent.messages if id(message) not in received)]
+
+    def hold_added(self, request_context: ModelRequestContext) -> None:
+        """Hold what the capability added to the request or history since the handler last returned, or since it began.
+
+        Without a call to the handler, which a retry it raises skips, the request's instructions are checked too.
+        """
+        if self._sent is None:
             hold_added_messages(request_context.messages, self._snapshot, *self._held)
+            self._history.hold_added(request_context.messages)
             _check_instructions_unchanged(self._held, self._instructions, request_context)
+        else:
+            messages = self._messages(self._sent)
+            hold_added_messages(messages, self._snapshot, *self._held)
+            self._history.hold_added(messages)
 
     def handed_on(self, error: BaseException) -> bool:
         """Whether `error` is one the handler raised, unchanged."""
@@ -1617,6 +1734,40 @@ def is_deferred_group(capability: AbstractCapability[Any]) -> TypeIs[CombinedCap
     return isinstance(capability, CombinedCapability) and capability.defer_loading is True
 
 
+_gates_deferred_wrappers: ContextVar[bool] = ContextVar(
+    'pydantic_ai.capabilities.gates_deferred_wrappers', default=True
+)
+"""Whether `CombinedCapability.get_wrapper_toolset` gates a deferred capability's wrapper toolset on its load.
+
+`False` only while building the toolset of a durable run recorded before the gate, or of a realtime session on a model
+that keeps the tools it opened with, see `_gating_deferred_wrappers`.
+"""
+
+
+@contextmanager
+def _gating_deferred_wrappers(gate: bool) -> Generator[None]:
+    """Gate a deferred capability's wrapper toolset on its load, or, with `gate=False`, apply it as is.
+
+    A durable run recorded before the gate offered the tools such a wrapper adds, and applied a wrapper that only
+    relocates the agent's tools, before the capability loaded, so it replays that way.
+    """
+    token = _gates_deferred_wrappers.set(gate)
+    try:
+        yield
+    finally:
+        _gates_deferred_wrappers.reset(token)
+
+
+def _wraps_toolset_while_deferred(capability: AbstractCapability[Any]) -> bool:
+    """Whether `capability`'s tree holds a deferred capability that can wrap the run's toolset, so the gate applies."""
+    if isinstance(capability, WrapperCapability):
+        return _wraps_toolset_while_deferred(capability.wrapped)
+    return isinstance(capability, CombinedCapability) and any(
+        (child.defer_loading is True and child._can_wrap_toolset) or _wraps_toolset_while_deferred(child)  # pyright: ignore[reportPrivateUsage]
+        for child in capability._dispatch  # pyright: ignore[reportPrivateUsage]
+    )
+
+
 @dataclass
 class _GroupMember(WrapperCapability[AgentDepsT]):
     """A child of a deferred group, dispatched at its own ordering position.
@@ -1736,13 +1887,56 @@ async def _deactivate_in_order(
             if suspends_run(ctx, error):
                 raise
             errors.append(error)
+        finally:
+            # After `on_deactivate`, which can still read it to release what the activation held.
+            _drop_activation_state(capability, ctx)
     return errors
+
+
+def _drop_activation_state(capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> None:
+    """Drop the `'activation'`-scoped `CapabilityState` of `capability`, and of the capabilities it wraps."""
+    run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
+    if run_state is None:
+        # A context built outside a run, such as in a hook's unit test, holds no state to drop.
+        return
+    run_state.drop(capability, 'activation')
+    # A wrapper's hooks run the wrapped capability's own methods, which read its state, not the wrapper's.
+    while isinstance(capability, WrapperCapability):
+        capability = capability.wrapped
+        run_state.drop(capability, 'activation')
 
 
 def _ctx_for_cap(capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
     return _replace_capability_context(
         ctx, capability=capability, capability_active=_capability_active(capability, ctx)
     )
+
+
+@dataclass(frozen=True)
+class _DeferredNativeTool:
+    """A native tool of a deferred capability, resolved to the tool only while the capability is active.
+
+    Keeps the capability it belongs to, so a request that unloads the capability can drop the tool it had resolved.
+    """
+
+    capability: AbstractCapability[Any]
+    native_tool: AgentNativeTool[Any]
+
+    def __call__(self, ctx: RunContext[Any]) -> Any:
+        cap_ctx = _ctx_for_active_cap(self.capability, ctx)
+        if cap_ctx is None:
+            return None
+        if callable(self.native_tool):
+            return self.native_tool(cap_ctx)
+        return self.native_tool
+
+
+def native_tool_capability_id(native_tool: object) -> str | None:
+    """The id of the deferred capability that declared `native_tool`, one of a run's native tools or their factories.
+
+    `None` for a native tool no deferred capability declared.
+    """
+    return native_tool.capability.id if isinstance(native_tool, _DeferredNativeTool) else None
 
 
 def _ctx_for_active_cap(
@@ -1752,6 +1946,22 @@ def _ctx_for_active_cap(
     if capability.defer_loading is True and not capability_active:
         return None
     return _replace_capability_context(ctx, capability=capability, capability_active=capability_active)
+
+
+def _unloaded_from_code(capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> bool:
+    """Whether the application unloaded `capability` from code, as history records or as queued for the next request.
+
+    Its `prepare_tools` then doesn't run before a load, as it does for a capability that was never loaded: its tools
+    are offered as the hook last left them while it was loaded, rebuilt from the definitions its toolset gives without
+    the hook, so they stay the same bytes even if the hook would now shape them differently.
+    """
+    if capability.id in context_code_unloaded_capability_ids(ctx):
+        return True
+    queue = ctx.pending_messages
+    return isinstance(queue, PendingMessageQueue) and any(
+        capability.id in record.unloaded and record.reloadable is not None
+        for record in queue.queued_capability_unloads()
+    )
 
 
 async def _prepare_unloaded_capability_tools(
@@ -1770,7 +1980,7 @@ async def _prepare_unloaded_capability_tools(
     others = [d for d in tool_defs if d.capability_id != capability.id]
     cap_ctx = _replace_capability_context(ctx, capability=capability, capability_active=False)
     own = [d for d in tool_defs if d.capability_id == capability.id]
-    prepared = await capability.prepare_tools(cap_ctx, own)
+    prepared = await _prepare_tools_held(capability, cap_ctx, own)
     # It sees only its own tools, so it can't bring back one a permission filter removed ahead of it.
     if unknown := {d.name for d in prepared} - {d.name for d in own}:
         raise UserError(
@@ -1818,26 +2028,40 @@ def _capability_active(capability: AbstractCapability[AgentDepsT], ctx: RunConte
 
 
 @dataclass
-class _MirroredHistory:
-    """The run's history that a `before_model_request` hook's appends are written to, as it stood before the hook ran."""
+class _RunHistory:
+    """The run's history as it was before a capability below `'operator'` ran a hook, to hold what the hook added to it.
+
+    A hook's `ctx.messages` is the history list itself, as is the one `before_model_request`'s deprecated mirroring
+    appends to, so a message added there is stored with the run and sent from then on.
+    """
 
     history: list[ModelMessage]
     snapshot: MessagesSnapshot
+    # The capability that runs the hook, and its ceiling.
+    held: tuple[str, Authority]
 
     @classmethod
-    def of(cls, messages: list[ModelMessage]) -> _MirroredHistory:
+    def of(
+        cls, cap_ctx: RunContext[Any], held: tuple[str, Authority], messages: list[ModelMessage] | None = None
+    ) -> _RunHistory:
+        """The history `messages`, a `before_model_request` hook's, mirror their appends to, or else `cap_ctx`'s."""
         history = messages.mirrored if isinstance(messages, HistoryMirroringMessages) else None
-        return cls(history or [], snapshot_messages(history or []))
+        history = cap_ctx.messages if history is None else history
+        return cls(history, snapshot_messages(history), held)
 
-    def hold_added(self, messages: list[ModelMessage], capability_id: str, ceiling: Authority) -> None:
-        """Hold what the hook appended to the history and then removed from `messages`, its own list."""
-        in_request = {id(message) for message in messages}
+    def hold_added(self, checked: Sequence[ModelMessage] = ()) -> None:
+        """Hold what the hook added to the history or changed in it in place, but in `checked`, the request's messages.
+
+        Those are held already, as the request's.
+        """
+        in_checked = {id(message) for message in checked}
         hold_added_messages(
-            [message for message in self.history if id(message) not in in_request],
-            self.snapshot,
-            capability_id,
-            ceiling,
+            [message for message in self.history if id(message) not in in_checked], self.snapshot, *self.held
         )
+
+    def snapshot_again(self) -> None:
+        """Take the history as it stands now, so what a handler added to it isn't taken for the hook's."""
+        self.snapshot = snapshot_messages(self.history)
 
 
 async def _request_hook_held(
@@ -1845,8 +2069,6 @@ async def _request_hook_held(
     capability: AbstractCapability[AgentDepsT],
     cap_ctx: RunContext[AgentDepsT],
     request_context: ModelRequestContext,
-    *,
-    with_processing: bool = False,
 ) -> ModelRequestContext:
     """`capability`'s `before_model_request` or `prepare_model_request`, held to its authority below `'operator'`.
 
@@ -1854,21 +2076,16 @@ async def _request_hook_held(
     its own text, and what it adds to the request's messages is held as if it had enqueued it.
     """
     held = _held_to_ceiling(cap_ctx, hook)
-    if hook == 'prepare_model_request':
-        run_hook = capability.prepare_model_request
-    elif with_processing:
-        run_hook = capability._before_model_request_step  # pyright: ignore[reportPrivateUsage]
-    else:
-        run_hook = capability.before_model_request
+    run_hook = capability.prepare_model_request if hook == 'prepare_model_request' else capability.before_model_request
     if held is None or getattr(type(capability), hook) is getattr(AbstractCapability, hook):
         return await run_hook(cap_ctx, request_context)
     snapshot = snapshot_messages(request_context.messages)
-    mirrored = _MirroredHistory.of(request_context.messages)
-    instructions = copy_said(request_context.model_request_parameters.instruction_parts or [])
+    history = _RunHistory.of(cap_ctx, held, request_context.messages)
+    instructions = _InstructionsSaid.of(request_context)
 
     def hold_added() -> None:
         hold_added_messages(request_context.messages, snapshot, *held)
-        mirrored.hold_added(request_context.messages, *held)
+        history.hold_added(request_context.messages)
 
     try:
         request_context = await run_hook(cap_ctx, request_context)
@@ -1886,21 +2103,82 @@ async def _request_hook_held(
         _check_instructions_unchanged(held, instructions, request_context)
         hold_feedback(e, held)
         raise
+    except Exception:
+        # An outer `wrap_model_request` can recover from the error, and the run then keeps what the hook added.
+        hold_added()
+        raise
     hold_added()
     _check_instructions_unchanged(held, instructions, request_context)
     return request_context
 
 
+@dataclass
+class _InstructionsSaid:
+    """What decides the request's instructions and tool definitions before a hook ran."""
+
+    # Each instruction part, with whether it goes to the system prompt or to the history.
+    parts: list[tuple[InstructionPart, InstructionVisibility]]
+    # The template the output schema's instructions are rendered with.
+    prompted_output_template: str | Literal[False] | None
+    # The output schema those instructions describe, with its name and descriptions, and the mode that decides whether
+    # they're rendered at all.
+    output_object: OutputObjectDefinition | None
+    output_mode: OutputMode
+    # The text of each tool definition and the native tools, which the model reads as the operator's too.
+    tool_texts: dict[tuple[str, str], _ToolText]
+    native_tools: list[AbstractNativeTool]
+
+    @classmethod
+    def of(cls, request_context: ModelRequestContext) -> _InstructionsSaid:
+        params = request_context.model_request_parameters
+        parts = params.instruction_parts or []
+        return cls(
+            parts=list(zip(copy_said(parts), [params.instruction_visibility_of(part) for part in parts])),
+            prompted_output_template=params.prompted_output_template,
+            # Copied, as a hook can edit its JSON schema in place.
+            output_object=deepcopy(params.output_object),
+            output_mode=params.output_mode,
+            # Copied, as a hook can edit a schema or a native tool's description or lists in place.
+            tool_texts={key: deepcopy(_tool_text(tool_def)) for key, tool_def in _request_tool_defs(params)},
+            native_tools=[_native_tool_copy(tool) for tool in params.native_tools],
+        )
+
+
+def _native_tool_copy(tool: AbstractNativeTool) -> AbstractNativeTool:
+    """A copy of `tool` with its own lists and dicts, such as `MCPServerTool.allowed_tools`, so an edit to one is seen.
+
+    Its other fields are shared, so a field it compares by identity still compares equal.
+    """
+    copied = copy(tool)
+    for tool_field in fields(tool):
+        if isinstance(getattr(tool, tool_field.name), list | dict):
+            setattr(copied, tool_field.name, deepcopy(getattr(tool, tool_field.name)))
+    return copied
+
+
 def _check_instructions_unchanged(
-    held: tuple[str, Authority], instructions: Sequence[InstructionPart], request_context: ModelRequestContext
+    held: tuple[str, Authority], instructions: _InstructionsSaid, request_context: ModelRequestContext
 ) -> None:
-    """Raise if a capability below `'operator'` added to or changed the request's instructions.
+    """Raise if a capability below `'operator'` added to or changed the request's instructions or tool definitions.
 
     The model reads them as the operator's, so there's no lower authority to hold them to. Removing them adds nothing.
+    Where each one goes, and the output instructions `Model.prepare_request` renders from the output mode, template
+    and schema, decide what the system prompt says too, so a part that moves between the system prompt and the
+    history, or a change to any of those, is refused. The definition gate has run by the time a request hook does, so a
+    tool definition's text, or a native tool, can't be lowered here as `prepare_tools` lowers it.
     """
-    if any(
-        not any(says_the_same(part, old) for old in instructions)
-        for part in request_context.model_request_parameters.instruction_parts or ()
+    params = request_context.model_request_parameters
+    if (
+        any(
+            not any(
+                says_the_same(part, old) and params.instruction_visibility_of(part) == visibility
+                for old, visibility in instructions.parts
+            )
+            for part in params.instruction_parts or ()
+        )
+        or params.prompted_output_template != instructions.prompted_output_template
+        or params.output_object != instructions.output_object
+        or params.output_mode != instructions.output_mode
     ):
         capability_id, ceiling = held
         raise UserError(
@@ -1908,6 +2186,108 @@ def _check_instructions_unchanged(
             "instructions, which the model reads as the operator's. Only a capability with operator authority can "
             'write instructions.'
         )
+    texts = instructions.tool_texts
+    changed = any(not _keeps_text(tool_def, texts.get(key)) for key, tool_def in _request_tool_defs(params))
+    if changed or any(tool not in instructions.native_tools for tool in params.native_tools):
+        capability_id, ceiling = held
+        raise UserError(
+            f"Capability {capability_id!r} has {ceiling!r} authority, so it cannot add to or change the request's tool "
+            "definitions, which the model reads as the operator's. Only a capability with operator authority can "
+            "write them; one it changes in `prepare_tools` is offered at the capability's authority instead."
+        )
+
+
+class _ToolText(NamedTuple):
+    """What a tool definition says to the model: its name, its description and its schemas, with their descriptions."""
+
+    name: str
+    description: str | None
+    parameters: ObjectJsonSchema
+    returns: ObjectJsonSchema | None
+
+
+def _tool_text(tool_def: ToolDefinition) -> _ToolText:
+    return _ToolText(tool_def.name, tool_def.description, tool_def.parameters_json_schema, tool_def.return_schema)
+
+
+def _keeps_text(tool_def: ToolDefinition, text: _ToolText | None) -> bool:
+    """Whether `tool_def` says no more than `text`: dropping its description or return schema adds nothing."""
+    return (
+        text is not None
+        and tool_def.name == text.name
+        and tool_def.parameters_json_schema == text.parameters
+        and tool_def.description in (None, text.description)
+        and tool_def.return_schema in (None, text.returns)
+    )
+
+
+def _request_tool_defs(params: ModelRequestParameters) -> Iterator[tuple[tuple[str, str], ToolDefinition]]:
+    """The request's function and output tool definitions, each keyed by which of those it is and its name."""
+    for kind, tool_defs in (('function', params.function_tools), ('output', params.output_tools)):
+        for tool_def in tool_defs:
+            yield (kind, tool_def.name), tool_def
+
+
+async def _prepare_tools_held(
+    capability: AbstractCapability[AgentDepsT], cap_ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]
+) -> list[ToolDefinition]:
+    """`capability`'s `prepare_tools`, held to its authority below `'operator'`.
+
+    A definition whose text it changed is its own writing, so its `description_authority` is lowered to the
+    capability's: the definition gate then offers it as data rather than in the application's voice. Removing a
+    definition, its description or its return schema, or lowering its authority, adds nothing; a definition whose text
+    it keeps comes back at no more than the authority it was handed at. It's handed copies, so a change it makes in
+    place doesn't reach the definitions a toolset gives again next step.
+    """
+    held = _held_to_ceiling(cap_ctx, 'prepare_tools')
+    if held is None or type(capability).prepare_tools is AbstractCapability.prepare_tools:
+        return await capability.prepare_tools(cap_ctx, tool_defs)
+    texts = {tool_def.name: _tool_text(tool_def) for tool_def in tool_defs}
+    # What each definition was handed at: one it kept can't come back at more, which would undo a lowering upstream.
+    authorities: dict[str, Authority] = {tool_def.name: tool_def.description_authority for tool_def in tool_defs}
+    handed = [
+        replace(
+            tool_def,
+            parameters_json_schema=deepcopy(tool_def.parameters_json_schema),
+            return_schema=deepcopy(tool_def.return_schema),
+        )
+        for tool_def in tool_defs
+    ]
+    prepared = await capability.prepare_tools(cap_ctx, handed)
+    return [
+        _kept(tool_def, authorities[tool_def.name])
+        if _keeps_text(tool_def, texts.get(tool_def.name))
+        else _rewritten(held, tool_def)
+        for tool_def in prepared
+    ]
+
+
+def _kept(tool_def: ToolDefinition, handed: Authority) -> ToolDefinition:
+    """`tool_def`, whose text a capability below `'operator'` kept, at no more than the authority it was handed at."""
+    authority = _lower_authority(tool_def.description_authority, handed)
+    if authority == tool_def.description_authority:
+        return tool_def
+    return replace(tool_def, description_authority=authority)
+
+
+def _rewritten(held: tuple[str, Authority], tool_def: ToolDefinition) -> ToolDefinition:
+    """`tool_def`, whose text a capability below `'operator'` changed, lowered to its authority for the gate to offer.
+
+    A local fallback is never gated, and a definition with no capability or toolset has no gate to go through, so a
+    change to either has no lower-authority form, and is refused as a request hook's is.
+    """
+    capability_id, ceiling = held
+    if tool_def.unless_native is not None:
+        reason = 'is a local fallback for a native tool, which is never offered through a gate tool'
+    elif tool_def.capability_id is None and tool_def.toolset_id is None:
+        reason = 'belongs to no capability or toolset with an `id` to name a gate tool for'
+    else:
+        return replace(tool_def, description_authority=_lower_authority(tool_def.description_authority, ceiling))
+    raise UserError(
+        f'Capability {capability_id!r} has {ceiling!r} authority, so a tool definition it changes in `prepare_tools` '
+        f'is offered through a gate tool, as data, but the tool {tool_def.name!r} {reason}. Only a capability with '
+        'operator authority can change its definition.'
+    )
 
 
 async def _after_model_request_held(
@@ -1918,22 +2298,40 @@ async def _after_model_request_held(
 ) -> ModelResponse:
     """`capability`'s `after_model_request`, held to its authority when that's below `'operator'`.
 
-    It can't replace the response, change its parts in place or skip with a response of its own, and its `ModelRetry`
-    feedback is its own text.
+    It can't replace the response, change its parts in place or skip with a response of its own, its `ModelRetry`
+    feedback is its own text, and what it adds to the request's messages, the run's history objects, or to the history
+    itself, `ctx.messages`, is held as if it had enqueued it.
     """
     held = _held_to_ceiling(cap_ctx, 'after_model_request')
     if held is None or type(capability).after_model_request is AbstractCapability.after_model_request:
         return await capability.after_model_request(cap_ctx, request_context=request_context, response=response)
     said = copy_said(response)
+    snapshot = snapshot_messages(request_context.messages)
+    history = _RunHistory.of(cap_ctx, held)
+
+    def hold_added() -> None:
+        hold_added_messages(request_context.messages, snapshot, *held)
+        history.hold_added(request_context.messages)
+
     try:
         returned = await capability.after_model_request(cap_ctx, request_context=request_context, response=response)
     except SkipModelRequest as e:
         raise _writes_model_turn(held, 'raise `SkipModelRequest` with a response') from e
+    except RetryModelRequest:
+        # The next attempt starts from the request's messages as the hook left them.
+        hold_added()
+        raise
     except ModelRetry as e:
-        # The retry keeps the response in history, so it can't have changed it either.
+        # The retry keeps the request and the response in history, so it can't have changed either.
+        hold_added()
         _check_handler_responses_unchanged(held, [(response, said)], 'in `after_model_request`')
         hold_feedback(e, held)
         raise
+    except Exception:
+        # An outer `wrap_model_request` can recover from the error, and the run then keeps what the hook added.
+        hold_added()
+        raise
+    hold_added()
     # A durable hook's return comes back through its engine as a new object, so what the model reads is compared.
     if returned is not response and not says_the_same(returned, said):
         raise _writes_model_turn(held, 'return a different response from `after_model_request`')

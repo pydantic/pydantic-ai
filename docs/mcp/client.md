@@ -268,7 +268,9 @@ async def main():
     print(result.output)
 ```
 
-The loaded servers are configured by your code, wherever the file is, so they have the application's [authority](../capabilities/custom.md#where-the-content-came-from), like an `MCPToolset` you construct yourself.
+The loaded servers are configured by your code, wherever the file is, so they have the application's [authority](../capabilities/custom.md#where-the-content-came-from), like an [`MCPToolset`][pydantic_ai.mcp.MCPToolset] you construct yourself. [`load_mcp_toolsets()`][pydantic_ai.mcp.load_mcp_toolsets] leaves server instructions out. To have the model read a server's instructions as data, construct [`MCPToolset`][pydantic_ai.mcp.MCPToolset] with `include_instructions=True` yourself, pass it to an [`MCP`](../capabilities/mcp.md) capability as `local=`, and [lower that capability](../capabilities/mcp.md#lowering-an-untrusted-server).
+
+An application that reads a server file from a user's repository decides what authority that file gets. [Pax](../harness/pax.md), for example, caps it at `'none'` in a folder you haven't trusted.
 
 ## Tool call customization
 
@@ -766,6 +768,8 @@ To use sampling as a client, an `MCPToolset` needs to have a [`sampling_model`][
 A sampling request served in an agent run counts as one of that run's model requests: its tokens and cost are added to the run's usage, and the run's [usage limits](../agent.md#usage-limits) are checked before it's sent and once its response is in, so a request they refuse fails the server's sampling call. The check before a request also counts the requests of the run, and of other runs sharing its `RunUsage`, that are still in flight, so when a server asks for several at once, only those that fit under `request_limit` are sent and the rest fail the server's sampling call. A sampling request that fails, or is cancelled before its response arrives, isn't counted, just as a failed model request of the run's own isn't, so a server that keeps asking after failures isn't stopped by `request_limit`. Under durable execution, a sampling request served in a durable tool call isn't reliably counted: the engine can run the call in a separate worker or replay its recorded result on recovery, so the run's usage and usage limits may not count it ([#16038](https://github.com/pydantic/pydantic-ai/issues/16038)).
 
 The sampling model doesn't count tokens ahead of each request, even with [`count_tokens_before_request`][pydantic_ai.usage.UsageLimits.count_tokens_before_request] on, so a request whose input alone crosses a token limit, such as `per_request_input_tokens_limit`, is still sent and billed, then refused. [How the server asks](#how-the-server-asks) says which run a request is served in.
+
+The server writes the system prompt of its sampling requests. When the server is connected by an [`MCP`](../capabilities/mcp.md) capability [lowered below `'operator'`](../capabilities/mcp.md#lowering-an-untrusted-server), a request served in an agent run sends that system prompt to the sampling model as framed data at the capability's authority, not as a system message. A request served outside any run, or in a durable execution engine's tool activity, such as a Temporal activity, where the run's toolsets aren't attached, has no capability to find, so its system prompt is sent as a system message ([#18896](https://github.com/pydantic/pydantic-ai/issues/18896)).
 
 Let's say we have an MCP server that wants to use sampling (in this case to generate an SVG as per the tool arguments):
 

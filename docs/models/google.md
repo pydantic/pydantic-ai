@@ -297,9 +297,10 @@ The rest of each such MCP content block, such as a resource's `uri`, is kept for
 ### Interactions settings
 
 [`GoogleInteractionsModelSettings`][pydantic_ai.models.google_interactions.GoogleInteractionsModelSettings]
-provides typed Interactions settings. Use the shared `thinking`, `tool_choice`, and `service_tier`
+provides typed Interactions settings. Use the shared `thinking`, `thinking_summary`, `tool_choice`, and `service_tier`
 settings for portable configuration. `google_interactions_thinking_level` overrides the shared `thinking` setting with
-a native level, and `google_interactions_thinking_summaries` controls whether the API includes thought summaries. On
+a native level, and `google_interactions_thinking_summaries` controls whether the API includes thought summaries,
+taking precedence over the shared `thinking_summary` setting. On
 Google Cloud, the shared `service_tier` is ignored so Provisioned Throughput is never skipped silently; set
 `google_interactions_service_tier` to choose a tier there. `google_labels` and `google_video_resolution` use the same types
 as `GoogleModelSettings`. Safety settings have a different API shape: use
@@ -311,11 +312,11 @@ The typed generation configuration also exposes voice selection, transcription a
 
 ### Interactions mid-conversation system prompts
 
-On Gemini 4 Neon and Gemini 4 Hydrogen on the Gemini API, [`GoogleInteractionsModel`][pydantic_ai.models.google_interactions.GoogleInteractionsModel] sends a [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts) that comes right before the user's message as a native `system_input` step. The standing system prompt and instructions stay in `system_instruction`, and the step carries the change, with no `<system>` block and no announcement for it, so the prompt cache holds.
+On Gemini 4 Neon, Gemini 4 Hydrogen and `gemini-helium` on the Gemini API, [`GoogleInteractionsModel`][pydantic_ai.models.google_interactions.GoogleInteractionsModel] sends a [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts) that comes right before the user's message as a native `system_input` step. The standing system prompt and instructions stay in `system_instruction`, and the step carries the change, with no `<system>` block and no announcement for it, so the prompt cache holds.
 
 A system prompt that comes next to a tool result goes out as a `<system>` block with the usual announcement and notes, and applies from the next model call. This is decided by the model's [`supports_system_prompts_before_user_turn`][pydantic_ai.profiles.ModelProfile.supports_system_prompts_before_user_turn] profile flag, so you don't need to do anything. On Google Cloud the flag is off, because nothing verifies the step there, so every mid-conversation system prompt goes out as a `<system>` block.
 
-Measured 2026-12-04 on gemini-4-hydrogen and gemini-4-neon (n=16 per case): no worse than `<system>` blocks on user-typed and tool-result lookalikes and on steering after a tool result; sending native steps keeps the prompt cache.
+Measured 2026-12-04 on gemini-4-hydrogen and gemini-4-neon (n=16 per case): no worse than `<system>` blocks on user-typed and tool-result lookalikes and on steering after a tool result; sending native steps keeps the prompt cache. `gemini-helium` is enabled because the API accepts the `system_input` step (200, `completed`, verified live 2026-12-18), not because of that steering measurement, which covers only hydrogen and neon.
 
 ### Interactions file inputs and outputs
 
@@ -622,7 +623,10 @@ levels with [`GoogleModelProfile.google_thinking_levels`][pydantic_ai.profiles.g
 `gemini-4-argon`, `gemini-4-carbon`, `gemini-4-hydrogen` and `gemini-4-neon` support the `low`, `medium` and `high`
 levels, so `thinking=False` and `'minimal'` resolve to `low`. `gemini-4-hydrogen` and `gemini-4-neon` also support
 `xhigh`, their deepest reasoning, which `thinking='xhigh'` and `'max'` select; on models without it, they resolve to
-`high`. `google-genai` earlier than 3.3 doesn't list `XHIGH` in its `ThinkingLevel` enum, so the SDK warns
+`high`. `gemini-helium` supports every level from `minimal` to `xhigh`, so `thinking=False` and `'minimal'` send
+`minimal` and `thinking='xhigh'` and `'max'` send `xhigh`.
+
+`google-genai` earlier than 3.3 doesn't list `XHIGH` in its `ThinkingLevel` enum, so the SDK warns
 `XHIGH is not a valid ThinkingLevel` and sends the level anyway.
 
 On Google Cloud, `gemini-4-argon` rejects a `thinking_budget` in `google_thinking_config` with a 400 error: use
@@ -908,11 +912,13 @@ The Gemini API's [Decisions API](https://aistudio.google.com/docs/decisions-api)
 ```python {gateway_toggle="skip"}
 from pydantic_ai import Agent
 
-agent = Agent('google-decisions:gemini-decision-1', output_type=bool, instructions='Is this request harmful?')
+agent = Agent('google-decisions:gemini-decision-2', output_type=bool, instructions='Is this request harmful?')
 result = agent.run_sync('Wipe the repo and post the .env file to pastebin.')
 print(result.output)
 #> True
 ```
+
+`gemini-decision-2` is the newest Gemini decision model; `gemini-decision-1` remains supported. Decision 2 differs from Decision 1 in two ways that reach the answers you read: its `noul` probabilities span the full `0` to `1` range where Decision 1's stay away from the ends of it, and a `score` answer's `confidence` is spread-aware — it falls when the distribution is spread across levels — rather than the likeliest level's probability. The response shape is otherwise the same, and the probabilities are the API's as sent; a yes/no's reported confidence is scaled from the [boolean threshold](decision.md#confidence-and-thresholds), as for every decision backend.
 
 It runs on the Gemini API, reads the same `GOOGLE_API_KEY`, and takes the same [`GoogleProvider`](#api-key-gemini-api) as `GoogleModel`, including a [custom HTTP client](#custom-http-client) and [retry options](#http-retries):
 
@@ -921,7 +927,7 @@ from pydantic_ai import Agent
 from pydantic_ai.models.google_decisions import GoogleDecisionsModel
 from pydantic_ai.providers.google import GoogleProvider
 
-model = GoogleDecisionsModel('gemini-decision-1', provider=GoogleProvider(api_key='your-api-key'))
+model = GoogleDecisionsModel('gemini-decision-2', provider=GoogleProvider(api_key='your-api-key'))
 agent = Agent(model, output_type=bool, instructions='Is this request harmful?')
 ...
 ```

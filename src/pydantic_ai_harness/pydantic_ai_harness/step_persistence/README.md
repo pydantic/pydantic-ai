@@ -610,8 +610,10 @@ a `{table}_instructions` table: an owner must create it (or run the store once
 as an owner), and the app role needs `SELECT`/`INSERT` on it, or its first
 operation fails. Earlier releases can't read the new rows, so don't downgrade
 a store a newer release wrote to. Old rows keep their history until pruned or
-their conversation is deleted, and SQLite keeps freed space until you run
-`VACUUM`.
+their conversation is deleted; `SqliteStepStore.compact_inline_snapshots()`
+stores that history, and the long instructions of messages stored before 0.81,
+once, as new rows do. Each row is rewritten in its own short transaction, so
+other writers keep going. SQLite keeps freed space until you run `VACUUM`.
 
 `PostgresStepStore` and `MongoStepStore` also store each message once
 (`{table}_messages`, `snapshot_messages`) and each distinct long instructions
@@ -814,8 +816,8 @@ activity timestamp alone. `delete(source=...)` atomically removes the
 conversation and its run records, including the delegated runs below them
 (linked by `parent_run_id`) that no other saved conversation owns, from the same SQLite database, keeping shared
 media; it is not secure erasure. `prune_runs(finished_before=...)` deletes the
-step data of every run whose `run_completed` or `run_failed` event is older than
-the cutoff, in small transactions. It keeps conversation heads, the run a
+step data of every run whose latest event is a `run_completed` or `run_failed`
+older than the cutoff, in small transactions. It keeps conversation heads, the run a
 `running`, `failed` or `cancelled` head may still recover from, and any run
 with a kept run below it. A `SnapshotHistorySource` then no longer finds the
 pruned runs' snapshots, such as messages compaction dropped. A live local PID marks an unfinished
