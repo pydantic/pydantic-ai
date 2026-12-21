@@ -248,6 +248,10 @@ result = agent.run_sync('hello')
 # Tool calls are logged as they happen
 ```
 
+During a run, the toolset `get_wrapper_toolset` returns is your capability's own code in its `for_run`, `for_run_step`, `get_tools` and instructions, as your hooks are. There, [`ctx.attributed_capability_id`][pydantic_ai.tools.RunContext.attributed_capability_id] names the capability, [`ctx.emit()`][pydantic_ai.tools.RunContext.emit] stamps its id on the [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent]s it emits and refuses application [`CustomEvent`][pydantic_ai.messages.CustomEvent]s, [`ctx.instrumentation`][pydantic_ai.tools.RunContext.instrumentation] records spans for it, and what it [`enqueue`s][pydantic_ai.tools.RunContext.enqueue] is held to its [authority](#where-the-content-came-from). A [`ToolSelector`][pydantic_ai.tools.ToolSelector] function the wrapper calls there runs as the capability too. The toolset it wraps gets the context the run would have given it, so the tools beneath aren't taken for your capability's.
+
+`call_tool` isn't attributed to your capability: it gets the context of the tool being called, which names the capability that tool belongs to, if any. In `LoggingToolset` above, `get_tools` would run as `LogToolCalls`, and `call_tool` as the called tool.
+
 !!! note
     `get_wrapper_toolset` wraps the non-output *toolset* once per run (during toolset assembly). The [`prepare_tools`](#tool-preparation) and [`prepare_output_tools`](#tool-preparation) hooks also flow through `PreparedToolset` wrappers, so all three integrate at the toolset level — `get_wrapper_toolset` runs around `prepare_tools` (it sees the prepared defs), and `prepare_output_tools` wraps the output toolset independently.
 
@@ -1892,7 +1896,7 @@ Matching against [`ToolCallEvent`][pydantic_ai.messages.ToolCallEvent] and [`Too
 
 To react to a few event types rather than shape the whole stream, mark an async method with [`@on_event`][pydantic_ai.capabilities.on_event] instead. It receives events at the same point in the stream, filters by `isinstance` against the classes you pass it, and cannot change what other consumers see. Naming the classes also keeps your capability out of dispatch for everything else — see [Reacting to events](overview.md#reacting-to-events).
 
-Your capability can also publish its own events for other capabilities and the host application to react to, by defining namespaced [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent] subclasses and awaiting [`ctx.emit()`][pydantic_ai.tools.RunContext.emit] from a hook or a tool it contributes. See [Capability events](overview.md#capability-events) for both sides of that, and [Which event type do I use?](../agent.md#which-event-type) for why a capability publishes these rather than application [`CustomEvent`][pydantic_ai.messages.CustomEvent]s.
+Your capability can also publish its own events for other capabilities and the host application to react to, by defining namespaced [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent] subclasses and awaiting [`ctx.emit()`][pydantic_ai.tools.RunContext.emit] from a hook, a tool it contributes or its [wrapper toolset](#toolset-wrapping). See [Capability events](overview.md#capability-events) for both sides of that, and [Which event type do I use?](../agent.md#which-event-type) for why a capability publishes these rather than application [`CustomEvent`][pydantic_ai.messages.CustomEvent]s.
 
 For building web UIs that transform streamed events into protocol-specific formats (like SSE), see the [UI event streams](../ui/overview.md) documentation and the [`UIEventStream`][pydantic_ai.ui.UIEventStream] base class.
 
@@ -2289,7 +2293,7 @@ class AuditedCapability(WrapperCapability[Any]):
 
 The built-in [`PrefixTools`][pydantic_ai.capabilities.PrefixTools] is an example of a `WrapperCapability` — it wraps another capability and prefixes its tool names.
 
-A capability that runs code it doesn't register, like a strategy it delegates to, can read [`ctx.attributed_capability_id`][pydantic_ai.tools.RunContext.attributed_capability_id] to attribute what that code records to the capability whose hook is running. During a run, it's the id that capability is registered under in `ctx.capabilities`, and `None` in code the application calls directly. It records provenance, not proof, so don't authorize on it.
+A capability that runs code it doesn't register, like a strategy it delegates to, can read [`ctx.attributed_capability_id`][pydantic_ai.tools.RunContext.attributed_capability_id] to attribute what that code records to the capability whose hook is running. During a run, it's the id that capability is registered under in `ctx.capabilities`, and `None` in code the application calls directly. The toolset a capability's [`get_wrapper_toolset`](#toolset-wrapping) returns is attributed to the capability too, but the toolset it wraps isn't. The id records provenance, not proof, so don't authorize on it.
 
 ## Per-run state isolation
 
