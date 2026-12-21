@@ -6798,7 +6798,7 @@ async def test_bedrock_ergo_cache_instructions_only(
     agent = Agent(model, instructions='System instructions.')
 
     @agent.tool_plain
-    def get_weather(city: str) -> str:
+    def get_weather(city: str) -> str:  # pragma: no cover
         return f'Sunny in {city}'
 
     sent_requests = _capture_ergo_converse_kwargs(mocker, model)
@@ -6822,7 +6822,7 @@ async def test_bedrock_ergo_cache_unified_setting(
     agent = Agent(model, instructions='System instructions.')
 
     @agent.tool_plain
-    def get_weather(city: str) -> str:
+    def get_weather(city: str) -> str:  # pragma: no cover
         return f'Sunny in {city}'
 
     sent_requests = _capture_ergo_converse_kwargs(mocker, model)
