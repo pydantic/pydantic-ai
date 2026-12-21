@@ -679,7 +679,6 @@ class ModelSettings(TypedDict, total=False):
     * Anthropic
     * Claude Agent
     * Google
-    * Google Interactions
     * Groq
     * Mistral
     * Cohere (as `thinking`, with effort levels as a `token_budget`)
@@ -724,7 +723,7 @@ class ModelSettings(TypedDict, total=False):
     * Anthropic (as `thinking.display`)
     * Bedrock (Claude models as `thinking.display`; GPT-5.6 and GPT-6 only take `True`, as
       `reasoning.summary='auto'`; `gpt-oss` models only take `False`, as `include_reasoning`)
-    * Google (as `thinking_config.include_thoughts`)
+    * Google GenerateContent (as `thinking_config.include_thoughts`)
     * Google Interactions (as `generation_config.thinking_summaries`, sent only when thinking is set;
       `google_interactions_thinking_summaries` takes precedence)
     * Groq (as `reasoning_format`)
