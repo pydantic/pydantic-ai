@@ -3048,8 +3048,8 @@ value
 def test_capture_records_what_each_run_ends_with(run: RunCapture, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     """What each agent run holds once `Agent.iter` exits, and each result `run_stream` yields once that exits.
 
-    The messages a run adds after its last request, like an output tool's return, show, whether the run returns, raises
-    or is cancelled. `run_stream`'s result has its own copy of them, which the run's own doesn't hold. A run that raises
+    The messages a run adds after its last request, like an output tool's return, show in the run's own record and in
+    `run_stream`'s result alike, whether the run returns, raises or is cancelled. A run that raises
     before it starts holds only the error. A run through a subclass's `iter` that calls `super()` is recorded once, with
     the agent's name inferred as it is without the capture. A run handed a usage to count into holds no usage. An output
     `json` can't write is `unrecorded`.
@@ -3109,8 +3109,14 @@ def test_capture_records_what_each_run_ends_with(run: RunCapture, tmp_path: Path
                 'test_run_stream',
                 'iter',
                 {'type': 'Answer', 'value': {'text': 'streamed'}},
-                [('user-prompt', 'hi'), ('tool-call', '{"text": "streamed"}'), ('tool-call', '{}')],
-                2,
+                [
+                    ('user-prompt', 'hi'),
+                    ('tool-call', '{"text": "streamed"}'),
+                    ('tool-call', '{}'),
+                    ('tool-return', 'Final result processed.'),
+                    ('tool-return', 'again'),
+                ],
+                3,
                 1,
                 None,
             ),
