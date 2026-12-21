@@ -206,13 +206,25 @@ def frame_native_tool_parts(
 def _framed_part(
     message: ModelResponse, part: ModelResponsePart, frames: Callable[[ModelResponse, NativeToolPart], bool]
 ) -> ModelResponsePart:
-    """`part` as a `TextPart` holding its frame, where `frames` picks it, or `part` itself."""
+    """`part` as a `TextPart` holding its frame, where `frames` picks it, or `part` itself.
+
+    A Gemini thought signature on `part` stays on the frame, with the part's `provider_name` to judge it by: Gemini
+    rejects a later function call whose signature went missing, and the Google adapters send a text part's signature
+    back where they accept it. It's never part of the frame's body.
+    """
     if (
         not isinstance(part, NativeToolCallPart | NativeToolReturnPart)
         or isinstance(part, NativeToolSearchCallPart | NativeToolSearchReturnPart)
         or not frames(message, part)
     ):
         return part
+    signature = (part.provider_details or {}).get('thought_signature')
+    if isinstance(signature, str):
+        return TextPart(
+            content=native_tool_frame(part),
+            provider_name=part.provider_name,
+            provider_details={'thought_signature': signature},
+        )
     return TextPart(content=native_tool_frame(part))
 
 

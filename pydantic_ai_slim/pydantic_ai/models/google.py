@@ -1497,13 +1497,29 @@ class GoogleModel(Model[Client]):
         return self.profile.get('google_supports_tool_combination', False) and not self._is_google_cloud
 
     def _owns_native_tool_part(self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart) -> bool:
-        # A step from `GoogleInteractionsModel` shares the canonical system but comes from another API.
-        return super()._owns_native_tool_part(response, part) and not _is_interactions_step(part)
+        # A step from `GoogleInteractionsModel` shares the canonical system but comes from another API. Of the rest, a
+        # part `_content_model_response` sends back, and the ones it leaves out on purpose: media processing, which
+        # Gemini rejects, and a part rebuilt from grounding metadata, whose ID Gemini never issued. A Gemini 3 search
+        # with a real ID on a model without tool combination is left out for want of a wire shape, so it's framed.
+        # An own part of a kind with no wire shape counts too, for the mapping to raise on.
+        if not super()._owns_native_tool_part(response, part) or _is_interactions_step(part):
+            return False
+        return (
+            part.tool_name == _MEDIA_PROCESSING_TOOL_NAME
+            or part.tool_call_id.startswith(_utils.TOOL_CALL_ID_PREFIX)
+            or _replays_native_part(
+                part,
+                response,
+                self.accepts_stateless_artifacts,
+                supports_tool_combination=self._sends_tool_combination_parts,
+            )
+        )
 
     def _replays_native_tool_part(
         self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
     ) -> bool:
-        return _replays_native_part(
+        # A part of a kind with no wire shape isn't sent back: from another provider name, it goes as a frame.
+        return _has_wire_shape(part) and _replays_native_part(
             part,
             response,
             self.accepts_stateless_artifacts,
@@ -2394,8 +2410,8 @@ def _replays_native_part(
     """Whether native tool `item` of `m` goes back to Gemini: the one rule `_content_model_response` maps by.
 
     `GoogleModel._replays_native_tool_part` asks it too, so a part from another provider name that isn't sent back goes
-    as a frame instead (`Model._frame_native_tool_parts`). A kind with no tool type gets through, for the mapping to
-    raise on.
+    as a frame instead (`Model._frame_native_tool_parts`). A kind with no wire shape gets through, for the mapping to
+    raise on: `GoogleModel` only lets this model's own part of such a kind reach it, and frames any other.
     """
     if not accepts(m, item) or _is_interactions_step(item):
         return False
@@ -2408,9 +2424,18 @@ def _replays_native_part(
     ):
         # `executable_code` and `code_execution_result` parts, which every Gemini model takes.
         return True
-    if item.tool_name not in _NATIVE_TOOL_NAME_TO_TOOL_TYPE:  # pragma: no cover
+    if item.tool_name not in _NATIVE_TOOL_NAME_TO_TOOL_TYPE:
         return True
     return _can_echo_server_side_tool_part(item.tool_call_id, supports_tool_combination=supports_tool_combination)
+
+
+def _has_wire_shape(item: NativeToolCallPart | NativeToolReturnPart) -> bool:
+    """Whether native tool `item` has a Gemini part to go back as: a code execution call or result, or a `tool_type`."""
+    if item.tool_name == CodeExecutionTool.kind and (
+        isinstance(item, NativeToolCallPart) or isinstance(item.content, dict)
+    ):
+        return True
+    return item.tool_name in _NATIVE_TOOL_NAME_TO_TOOL_TYPE
 
 
 def _native_tool_call_part_dict(item: NativeToolCallPart, signature: bytes | None) -> PartDict:
@@ -2418,7 +2443,7 @@ def _native_tool_call_part_dict(item: NativeToolCallPart, signature: bytes | Non
     if item.tool_name == CodeExecutionTool.kind:
         return _attach_signature({'executable_code': cast(ExecutableCodeDict, item.args_as_dict())}, signature)
     tool_type = _NATIVE_TOOL_NAME_TO_TOOL_TYPE.get(item.tool_name)
-    if tool_type is None:  # pragma: no cover
+    if tool_type is None:
         raise UnexpectedModelBehavior(f'Unknown native tool name: {item.tool_name!r}')
     part: PartDict = {
         'tool_call': {'id': item.tool_call_id, 'tool_type': tool_type, 'args': item.args_as_dict()},
@@ -2434,7 +2459,7 @@ def _native_tool_return_part_dict(item: NativeToolReturnPart, signature: bytes |
             signature,
         )
     tool_type = _NATIVE_TOOL_NAME_TO_TOOL_TYPE.get(item.tool_name)
-    if tool_type is None:  # pragma: no cover
+    if tool_type is None:
         raise UnexpectedModelBehavior(f'Unknown native tool name: {item.tool_name!r}')
     response: dict[str, Any] = item.content if _utils.is_str_dict(item.content) else {'result': item.content}
     if item.tool_name == WebSearchTool.kind:

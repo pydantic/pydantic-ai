@@ -3862,6 +3862,7 @@ The secret phrase retrieved is **"emerald tiger"**.\
                                 }
                             ],
                         },
+                        {'type': 'thought', 'signature': IsStr()},
                         {
                             'type': 'model_output',
                             'content': [
@@ -3879,7 +3880,6 @@ The secret phrase retrieved is **"emerald tiger"**.\
                             'id': 'call_14053763028014287047',
                             'name': 'get_secret',
                             'arguments': {},
-                            'signature': 'c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=',
                         },
                         {
                             'type': 'model_output',
@@ -4391,8 +4391,8 @@ async def test_cross_api_history(
     """Each API gets the other's native tool parts as frames when a conversation continues on it.
 
     GenerateContent native parts carry no Interactions steps, and Interactions native steps include tools and result
-    shapes GenerateContent can't replay, such as a string code execution result. Without the GenerateContent code
-    execution call's thought signature, Interactions sends the first function call with the documented placeholder.
+    shapes GenerateContent can't replay, such as a string code execution result. A frame keeps its part's thought
+    signature, so Gemini's reasoning goes back on both APIs.
     """
 
     provider = interactions_model.provider

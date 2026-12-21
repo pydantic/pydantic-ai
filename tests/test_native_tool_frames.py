@@ -17,6 +17,7 @@ import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai._framing import NATIVE_TOOL_FRAME_ANNOUNCEMENT
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -28,6 +29,8 @@ from pydantic_ai.messages import (
     NativeToolSearchReturnPart,
     SystemPromptPart,
     TextPart,
+    ToolCallPart,
+    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models import Model, ModelRequestParameters
@@ -497,6 +500,19 @@ def test_the_announcement_gets_a_request_of_its_own_after_another_response():
 
 
 @needs_openai
+def test_a_history_that_opens_with_a_framed_response_announces_in_the_first_request_after_it():
+    """With another response between the framed one and the next request, the announcement goes in that request."""
+    history: list[ModelMessage] = [
+        code_response('srvtoolu_1'),
+        ModelResponse(parts=[TextPart('More.')], provider_name='openai'),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    prepared = chat_model().prepare_messages(history, ModelRequestParameters())
+    assert [type(message).__name__ for message in prepared] == ['ModelResponse', 'ModelResponse', 'ModelRequest']
+    assert announcements(prepared) == [(2, NATIVE_TOOL_FRAME_ANNOUNCEMENT)]
+
+
+@needs_openai
 async def test_another_responses_endpoints_web_search_with_results_is_replayed_not_framed():
     """A Responses search whose results this model accepts still goes back as a function call, while code doesn't.
 
@@ -804,6 +820,168 @@ def test_deepseek_chat_replays_another_provider_names_web_tool_calls_it_can_rest
             'NativeToolReturnPart',
             '<pyai:native_tool_call provider="deepseek-proxy" tool="web_fetch">',
             '<pyai:native_tool_result provider="deepseek-proxy" tool="web_fetch">',
+            'TextPart',
+        ]
+    )
+
+
+@needs_google
+def test_own_search_a_model_without_tool_combination_cant_take_is_framed():
+    """Gemini 3 search history with a real ID has no wire shape on Gemini 2.5, so it's framed, not dropped.
+
+    A search rebuilt from grounding metadata, whose ID Gemini never issued, is left out on purpose and stays left out.
+    """
+    model = GoogleModel('gemini-2.5-flash', provider=GoogleProvider(api_key='test-key'))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Search.')]),
+        ModelResponse(
+            parts=[
+                *native_exchange(
+                    'google',
+                    'web_search',
+                    {'queries': ['pydantic']},
+                    [{'uri': 'https://pydantic.dev', 'title': 'Pydantic'}],
+                    tool_call_id='search_1',
+                ),
+                *native_exchange('google', 'web_search', {'queries': ['logfire']}, [], tool_call_id='pyd_ai_search'),
+                TextPart('Found it.'),
+            ],
+            provider_name='google',
+            canonical_system='google',
+        ),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    prepared = model.prepare_messages(history, ModelRequestParameters())
+    assert part_kinds(prepared[1]) == snapshot(
+        [
+            '<pyai:native_tool_call provider="google" tool="web_search">',
+            '<pyai:native_tool_result provider="google" tool="web_search">',
+            'NativeToolCallPart',
+            'NativeToolReturnPart',
+            'TextPart',
+        ]
+    )
+
+
+def signed_code_execution(provider_name: str) -> list[NativeToolCallPart | NativeToolReturnPart]:
+    """A Gemini code execution call with its thought signature, and its result, as `GoogleModel` stores them."""
+    return [
+        NativeToolCallPart(
+            'code_execution',
+            {'code': 'print(2)', 'language': 'PYTHON'},
+            tool_call_id='code_1',
+            provider_name=provider_name,
+            provider_details={'thought_signature': 'c2lnbmVk'},
+        ),
+        NativeToolReturnPart(
+            'code_execution',
+            {'outcome': 'OUTCOME_OK', 'output': '2\n'},
+            tool_call_id='code_1',
+            provider_name=provider_name,
+        ),
+    ]
+
+
+@needs_google
+async def test_a_frame_keeps_its_parts_thought_signature_on_interactions():
+    """GenerateContent's signature on a framed call still goes back, so the next function call needs no placeholder."""
+    model = GoogleInteractionsModel('gemini-3-flash-preview', provider=GoogleProvider(api_key='test-key'))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Run it.')]),
+        ModelResponse(
+            parts=[*signed_code_execution('google'), ToolCallPart('get', {}, tool_call_id='call_1')],
+            provider_name='google',
+            canonical_system='google',
+        ),
+        ModelRequest(parts=[ToolReturnPart('get', 'ok', tool_call_id='call_1')]),
+    ]
+    params = ModelRequestParameters()
+    prepared = model.prepare_messages(history, params)
+    frame = prepared[1].parts[0]
+    assert isinstance(frame, TextPart)
+    assert (frame.provider_name, frame.provider_details) == ('google', {'thought_signature': 'c2lnbmVk'})
+    _, steps = await model._map_messages(prepared, params)  # pyright: ignore[reportPrivateUsage]
+    assert [step['type'] for step in steps] == snapshot(
+        ['user_input', 'user_input', 'thought', 'model_output', 'model_output', 'function_call', 'function_result']
+    )
+    assert steps[2] == {'type': 'thought', 'signature': 'c2lnbmVk'}
+    assert 'signature' not in steps[5]
+
+
+@needs_google
+async def test_a_frame_keeps_its_parts_thought_signature_on_generate_content():
+    """A legacy-named search `GoogleModel` frames still sends its signature back, on the frame's text part."""
+    model = GoogleModel('gemini-2.5-flash', provider=GoogleProvider(api_key='test-key'))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Search.')]),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart(
+                    'web_search',
+                    {'queries': ['pydantic']},
+                    tool_call_id='search_1',
+                    provider_name='google-gla',
+                    provider_details={'thought_signature': 'c2lnbmVk'},
+                ),
+                NativeToolReturnPart('web_search', [], tool_call_id='search_1', provider_name='google-gla'),
+            ],
+            provider_name='google-gla',
+        ),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    params = ModelRequestParameters()
+    _, contents = await model._map_messages(model.prepare_messages(history, params), params)  # pyright: ignore[reportPrivateUsage]
+    model_content = next(content for content in contents if content['role'] == 'model')
+    assert model_content['parts'] == snapshot(
+        [
+            {
+                'text': '<pyai:native_tool_call provider="google-gla" tool="web_search" id="search_1">{"queries":["pydantic"]}</pyai:native_tool_call>',
+                'thought_signature': b'signed',
+            },
+            {
+                'text': '<pyai:native_tool_result provider="google-gla" tool="web_search" id="search_1">[]</pyai:native_tool_result>'
+            },
+        ]
+    )
+
+
+@needs_google
+@pytest.mark.parametrize('kind', ['call', 'result'])
+async def test_a_models_own_part_of_an_unknown_kind_raises(kind: str):
+    """`GoogleModel` never returns a Google Maps part, so its own one is history this code didn't write."""
+    model = GoogleModel('gemini-3-flash-preview', provider=GoogleProvider(api_key='test-key'))
+    call, result = native_exchange('google', 'google_maps', {'query': 'q'}, {'places': []}, tool_call_id='maps_1')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Find.')]),
+        ModelResponse(parts=[call if kind == 'call' else result], provider_name='google', canonical_system='google'),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    params = ModelRequestParameters()
+    prepared = model.prepare_messages(history, params)
+    with pytest.raises(UnexpectedModelBehavior, match="Unknown native tool name: 'google_maps'"):
+        await model._map_messages(prepared, params)  # pyright: ignore[reportPrivateUsage]
+
+
+@needs_google
+def test_a_legacy_part_of_an_unknown_kind_is_framed():
+    """A pre-v2 part `GoogleModel` has no Gemini part for, here Google Maps, goes as a frame instead of failing."""
+    model = GoogleModel('gemini-3-flash-preview', provider=GoogleProvider(api_key='test-key'))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Find.')]),
+        ModelResponse(
+            parts=[
+                *native_exchange('google-gla', 'google_maps', {'query': 'q'}, {'places': []}, tool_call_id='maps_1'),
+                TextPart('Found it.'),
+            ],
+            provider_name='google-gla',
+        ),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    prepared = model.prepare_messages(history, ModelRequestParameters())
+    assert part_kinds(prepared[1]) == snapshot(
+        [
+            '<pyai:native_tool_call provider="google-gla" tool="google_maps">',
+            '<pyai:native_tool_result provider="google-gla" tool="google_maps">',
             'TextPart',
         ]
     )

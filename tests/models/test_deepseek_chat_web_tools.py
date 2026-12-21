@@ -761,8 +761,8 @@ async def test_without_web_tools(
 ) -> None:
     """`OpenAIChatModel`, and `DeepSeekChatModel` without the profile flag, don't send, map or replay the web tools.
 
-    `DeepSeekChatModel` leaves out a call it can't replay; `OpenAIChatModel` never returns one, so it sends the call
-    as a text frame. DeepSeek returns no web tool call for a request without the tools, so a mock transport does.
+    Neither sends a web tool call back, so both send the call as a text frame. DeepSeek returns no web tool call for
+    a request without the tools, so a mock transport does.
     """
     steps: list[JsonValue] = [{'index': 0, 'calls': [READ_DONE]}]
     annotation: dict[str, JsonValue] = {
@@ -791,21 +791,18 @@ async def test_without_web_tools(
     assert isinstance(text.citations[0].anchor, MarkerCitationAnchor)
     body = request_capture.body(CHAT_PATH)
     assert 'tools' not in body
-    if model_cls is DeepSeekChatModel:
-        assert _assistant_message(body) == {'role': 'assistant', 'content': 'Found it.'}
-    else:
-        assert _assistant_message(body) == snapshot(
-            {
-                'role': 'assistant',
-                'content': """\
+    assert _assistant_message(body) == snapshot(
+        {
+            'role': 'assistant',
+            'content': """\
 <pyai:native_tool_call provider="deepseek" tool="web_search" id="a">{"queries":["a"]}</pyai:native_tool_call>
 
 <pyai:native_tool_result provider="deepseek" tool="web_search" id="a">[]</pyai:native_tool_result>
 
 Found it.\
 """,
-            }
-        )
+        }
+    )
 
 
 async def test_web_search_options_without_web_tools(
