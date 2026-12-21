@@ -14,10 +14,11 @@ from __future__ import annotations as _annotations
 import json
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 
 import pytest
 from cassetter import Cassette, RecordMode
+from pydantic import JsonValue
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import NativeTool
@@ -54,7 +55,7 @@ with try_import() as imports_successful:
     from openai.types import responses as resp
     from openai.types.responses import ResponseFunctionWebSearch
     from openai.types.responses.response_function_web_search import ActionSearch
-    from openai.types.responses.response_output_message import Content, ResponseOutputMessage
+    from openai.types.responses.response_output_message import ResponseOutputMessage
     from openai.types.responses.response_output_text import ResponseOutputText
     from openai.types.responses.response_reasoning_item import ResponseReasoningItem
 
@@ -121,7 +122,7 @@ async def test_background_empty_reasoning_with_tool_vcr(
 
     bodies = request_capture.bodies('/responses')
     assert len(bodies) == 2
-    second_input: Any = bodies[1]['input']
+    second_input = bodies[1]['input']
     assert _reasoning_inputs(second_input) == snapshot(
         [
             {
@@ -132,11 +133,7 @@ async def test_background_empty_reasoning_with_tool_vcr(
             }
         ]
     )
-    assert [
-        (cast(dict[str, Any], item).get('type'), cast(dict[str, Any], item).get('id'))
-        for item in second_input
-        if isinstance(item, dict) and cast(dict[str, Any], item).get('type')
-    ] == snapshot(
+    assert [(item.get('type'), item.get('id')) for item in _input_dicts(second_input) if item.get('type')] == snapshot(
         [
             ('reasoning', 'rs_06a67cee4c061703006b2972ed010487d2a739bf3c71a04267'),
             ('function_call', 'fc_06a67cee4c061703006b2972ef19e887d28b165d1900a5b9bf'),
@@ -153,7 +150,7 @@ def _empty_background_reasoning_item(item_id: str = 'rs_1') -> ResponseReasoning
     return ResponseReasoningItem(id=item_id, summary=[], type='reasoning')
 
 
-def _background_completed(output_items: list[Any]) -> resp.Response:
+def _background_completed(output_items: Sequence[resp.ResponseOutputItem]) -> resp.Response:
     r = response_message(output_items)
     r.background = True
     r.status = 'completed'
@@ -161,10 +158,18 @@ def _background_completed(output_items: list[Any]) -> resp.Response:
     return r
 
 
-def _reasoning_inputs(input_items: Any) -> list[Any]:
-    return [
-        item for item in input_items if isinstance(item, dict) and cast(dict[str, Any], item).get('type') == 'reasoning'
-    ]
+def _is_json_dict(item: Any) -> TypeGuard[dict[str, JsonValue]]:
+    return isinstance(item, dict)
+
+
+def _input_dicts(input_items: object) -> list[dict[str, JsonValue]]:
+    if not isinstance(input_items, list):
+        return []
+    return [item for item in cast(list[Any], input_items) if _is_json_dict(item)]
+
+
+def _reasoning_inputs(input_items: object) -> list[dict[str, JsonValue]]:
+    return [item for item in _input_dicts(input_items) if item.get('type') == 'reasoning']
 
 
 def _empty_thinking_part(item_id: str = 'rs_1') -> ThinkingPart:
@@ -175,29 +180,33 @@ def _history_with_empty_thinking(
     parts: Sequence[ModelResponsePart],
     *,
     background: bool = True,
-    completed_at: Any = 'recent',
-    **response_fields: Any,
+    completed_at: datetime | str | None = 'recent',
+    provider_name: str = 'openai',
+    provider_url: str | None = 'https://api.openai.com/v1',
+    usage: RequestUsage | None = None,
+    provider_details: dict[str, Any] | None = None,
 ) -> list[ModelMessage]:
     """A history whose response is marked `background`, completed just now unless told otherwise.
 
     `completed_at` may be a datetime, an ISO string, `None` (omitted), or `'recent'` (the default).
     """
-    provider_details: dict[str, Any] = {'background': True} if background else {'finish_reason': 'completed'}
-    if background:
-        if completed_at == 'recent':
-            provider_details['completed_at'] = datetime.now(UTC)
-        elif completed_at is not None:
-            provider_details['completed_at'] = completed_at
+    if provider_details is None:
+        provider_details = {'background': True} if background else {'finish_reason': 'completed'}
+        if background:
+            if completed_at == 'recent':
+                provider_details['completed_at'] = datetime.now(UTC)
+            elif completed_at is not None:
+                provider_details['completed_at'] = completed_at
     return [
         ModelRequest(parts=[UserPromptPart(content='q')]),
         ModelResponse(
             parts=list(parts),
             model_name='gpt-5.6-sol',
-            provider_name=response_fields.pop('provider_name', 'openai'),
-            provider_url=response_fields.pop('provider_url', 'https://api.openai.com/v1'),
+            provider_name=provider_name,
+            provider_url=provider_url,
             provider_response_id='resp_1',
-            provider_details=response_fields.pop('provider_details', provider_details),
-            **response_fields,
+            provider_details=provider_details,
+            usage=usage or RequestUsage(),
         ),
         ModelRequest(parts=[UserPromptPart(content='again')]),
     ]
@@ -209,33 +218,34 @@ async def test_background_empty_reasoning_replayed_for_function_calls(allow_mode
     The follow-up request inside the same run must send the reasoning item back by ID, before the
     function call it was paired with; OpenAI rejects the call without it.
     """
-    mock_client = MockOpenAIResponses(
-        response=[
-            _text_response('', status='queued', background=True),
-            _background_completed(
-                [
-                    ResponseOutputMessage(
-                        id='msg_1',
-                        content=cast(
-                            list[Content], [ResponseOutputText(text='sunny', type='output_text', annotations=[])]
-                        ),
-                        role='assistant',
-                        status='completed',
-                        type='message',
-                    )
-                ]
-            ),
-        ],
-        retrieve_responses=[
-            _background_completed(
-                [
-                    _empty_background_reasoning_item(),
-                    _function_call_item('fc_1', '{"city":"Quito"}', name='get_weather'),
-                ]
-            )
-        ],
+    mock_client = cast(
+        AsyncOpenAI,
+        MockOpenAIResponses(
+            response=[
+                _text_response('', status='queued', background=True),
+                _background_completed(
+                    [
+                        ResponseOutputMessage(
+                            id='msg_1',
+                            content=[ResponseOutputText(text='sunny', type='output_text', annotations=[])],
+                            role='assistant',
+                            status='completed',
+                            type='message',
+                        )
+                    ]
+                ),
+            ],
+            retrieve_responses=[
+                _background_completed(
+                    [
+                        _empty_background_reasoning_item(),
+                        _function_call_item('fc_1', '{"city":"Quito"}', name='get_weather'),
+                    ]
+                )
+            ],
+        ),
     )
-    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=cast(AsyncOpenAI, mock_client)))
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
     agent = Agent(model=model)
 
     @agent.tool_plain
@@ -254,38 +264,39 @@ async def test_background_empty_reasoning_replayed_for_function_calls(allow_mode
     assert isinstance(first_response, ModelResponse)
     assert first_response.parts[0] == ThinkingPart(content='', id='rs_1', provider_name='openai')
 
-    second_input = get_mock_responses_kwargs(cast(AsyncOpenAI, mock_client))[1]['input']
+    second_input = get_mock_responses_kwargs(mock_client)[1]['input']
     reasoning = _reasoning_inputs(second_input)
     assert reasoning == [snapshot({'id': 'rs_1', 'summary': [], 'encrypted_content': None, 'type': 'reasoning'})]
-    types = [cast(dict[str, Any], item).get('type') for item in second_input if isinstance(item, dict)]
+    types = [item.get('type') for item in second_input if _is_json_dict(item)]
     assert types.index('reasoning') < types.index('function_call')
 
 
 async def test_background_empty_reasoning_replayed_for_plain_message(allow_model_requests: None):
     """A background turn whose output is a reasoning item followed by a plain message, then another turn."""
-    mock_client = MockOpenAIResponses(
-        response=[
-            _text_response('', status='queued', background=True),
-            _text_response('second answer', background=True),
-        ],
-        retrieve_responses=[
-            _background_completed(
-                [
-                    _empty_background_reasoning_item(),
-                    ResponseOutputMessage(
-                        id='msg_1',
-                        content=cast(
-                            list[Content], [ResponseOutputText(text='first answer', type='output_text', annotations=[])]
+    mock_client = cast(
+        AsyncOpenAI,
+        MockOpenAIResponses(
+            response=[
+                _text_response('', status='queued', background=True),
+                _text_response('second answer', background=True),
+            ],
+            retrieve_responses=[
+                _background_completed(
+                    [
+                        _empty_background_reasoning_item(),
+                        ResponseOutputMessage(
+                            id='msg_1',
+                            content=[ResponseOutputText(text='first answer', type='output_text', annotations=[])],
+                            role='assistant',
+                            status='completed',
+                            type='message',
                         ),
-                        role='assistant',
-                        status='completed',
-                        type='message',
-                    ),
-                ]
-            )
-        ],
+                    ]
+                )
+            ],
+        ),
     )
-    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=cast(AsyncOpenAI, mock_client)))
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
     agent = Agent(model=model)
     settings = OpenAIResponsesModelSettings(openai_background=True)
     _, sleep = _tracking_sleep()
@@ -296,11 +307,11 @@ async def test_background_empty_reasoning_replayed_for_plain_message(allow_model
     assert second.output == 'second answer'
     assert first.all_messages()[1].parts[0] == ThinkingPart(content='', id='rs_1', provider_name='openai')
 
-    second_input = get_mock_responses_kwargs(cast(AsyncOpenAI, mock_client))[1]['input']
+    second_input = get_mock_responses_kwargs(mock_client)[1]['input']
     assert _reasoning_inputs(second_input) == [
         snapshot({'id': 'rs_1', 'summary': [], 'encrypted_content': None, 'type': 'reasoning'})
     ]
-    assert [cast(dict[str, Any], item).get('id') for item in second_input if isinstance(item, dict)] == [
+    assert [item.get('id') for item in second_input if _is_json_dict(item)] == [
         None,
         'rs_1',
         'msg_1',
@@ -310,35 +321,36 @@ async def test_background_empty_reasoning_replayed_for_plain_message(allow_model
 
 async def test_background_empty_reasoning_replayed_for_web_search(allow_model_requests: None):
     """A background response with web search: the follow-up sends the reasoning item back by ID."""
-    mock_client = MockOpenAIResponses(
-        response=[
-            _text_response('', status='queued', background=True),
-            _text_response('second answer', background=True),
-        ],
-        retrieve_responses=[
-            _background_completed(
-                [
-                    _empty_background_reasoning_item(),
-                    ResponseFunctionWebSearch(
-                        id='ws_1',
-                        action=ActionSearch(type='search', query='Quito population'),
-                        status='completed',
-                        type='web_search_call',
-                    ),
-                    ResponseOutputMessage(
-                        id='msg_1',
-                        content=cast(
-                            list[Content], [ResponseOutputText(text='first answer', type='output_text', annotations=[])]
+    mock_client = cast(
+        AsyncOpenAI,
+        MockOpenAIResponses(
+            response=[
+                _text_response('', status='queued', background=True),
+                _text_response('second answer', background=True),
+            ],
+            retrieve_responses=[
+                _background_completed(
+                    [
+                        _empty_background_reasoning_item(),
+                        ResponseFunctionWebSearch(
+                            id='ws_1',
+                            action=ActionSearch(type='search', query='Quito population'),
+                            status='completed',
+                            type='web_search_call',
                         ),
-                        role='assistant',
-                        status='completed',
-                        type='message',
-                    ),
-                ]
-            )
-        ],
+                        ResponseOutputMessage(
+                            id='msg_1',
+                            content=[ResponseOutputText(text='first answer', type='output_text', annotations=[])],
+                            role='assistant',
+                            status='completed',
+                            type='message',
+                        ),
+                    ]
+                )
+            ],
+        ),
     )
-    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=cast(AsyncOpenAI, mock_client)))
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
     agent = Agent(model=model)
     settings = OpenAIResponsesModelSettings(openai_background=True)
     _, sleep = _tracking_sleep()
@@ -346,11 +358,11 @@ async def test_background_empty_reasoning_replayed_for_web_search(allow_model_re
         first = await agent.run('search then answer', model_settings=settings)
         await agent.run('again', model_settings=settings, message_history=first.all_messages())
 
-    second_input = get_mock_responses_kwargs(cast(AsyncOpenAI, mock_client))[1]['input']
+    second_input = get_mock_responses_kwargs(mock_client)[1]['input']
     assert _reasoning_inputs(second_input) == [
         snapshot({'id': 'rs_1', 'summary': [], 'encrypted_content': None, 'type': 'reasoning'})
     ]
-    types = [cast(dict[str, Any], item).get('type') for item in second_input if isinstance(item, dict)]
+    types = [item.get('type') for item in second_input if _is_json_dict(item)]
     assert types.index('reasoning') < types.index('web_search_call')
 
 
@@ -423,11 +435,7 @@ async def test_background_empty_reasoning_not_sent_when_send_reasoning_ids_false
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     assert _reasoning_inputs(sent_input) == []
-    function_calls: list[Any] = [
-        item
-        for item in sent_input
-        if isinstance(item, dict) and cast(dict[str, Any], item).get('type') == 'function_call'
-    ]
+    function_calls = [item for item in sent_input if _is_json_dict(item) and item.get('type') == 'function_call']
     assert function_calls == snapshot(
         [{'name': 'lookup', 'arguments': '{}', 'call_id': 'call_1', 'type': 'function_call'}]
     )
@@ -503,9 +511,7 @@ async def test_non_background_empty_reasoning_not_replayed(allow_model_requests:
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     assert _reasoning_inputs(sent_input) == []
-    assert [
-        t for item in sent_input if isinstance(item, dict) and (t := cast(dict[str, Any], item).get('type'))
-    ] == snapshot(
+    assert [t for item in sent_input if _is_json_dict(item) and (t := item.get('type'))] == snapshot(
         [
             'function_call',
             'function_call_output',
@@ -607,11 +613,7 @@ async def test_expired_background_reasoning_missing_completed_at(allow_model_req
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     assert _reasoning_inputs(sent_input) == snapshot([])
-    function_calls: list[Any] = [
-        item
-        for item in sent_input
-        if isinstance(item, dict) and cast(dict[str, Any], item).get('type') == 'function_call'
-    ]
+    function_calls = [item for item in sent_input if _is_json_dict(item) and item.get('type') == 'function_call']
     assert function_calls == snapshot(
         [{'name': 'lookup', 'arguments': '{}', 'call_id': 'call_1', 'type': 'function_call'}]
     )
@@ -634,9 +636,7 @@ async def test_pre_fix_background_history_without_thinking_part(allow_model_requ
     await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
-    calls: list[Any] = [
-        i for i in sent_input if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'function_call'
-    ]
+    calls = [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'function_call']
     assert calls == snapshot(
         [{'name': 'lookup', 'arguments': '{}', 'call_id': 'call_1', 'type': 'function_call', 'id': 'fc_1'}]
     )
@@ -698,9 +698,7 @@ async def test_expired_background_web_search_sent_without_id(allow_model_request
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     assert _reasoning_inputs(sent_input) == snapshot([])
-    web_search_items: list[Any] = [
-        i for i in sent_input if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'web_search_call'
-    ]
+    web_search_items = [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'web_search_call']
     assert web_search_items == snapshot(
         [{'action': {'type': 'search', 'query': 'Quito population'}, 'status': 'completed', 'type': 'web_search_call'}]
     )
@@ -728,9 +726,7 @@ async def test_expired_background_web_search_without_return_sent_without_id(allo
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     assert _reasoning_inputs(sent_input) == snapshot([])
-    web_search_items: list[Any] = [
-        i for i in sent_input if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'web_search_call'
-    ]
+    web_search_items = [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'web_search_call']
     assert web_search_items == snapshot(
         [{'action': {'type': 'search', 'query': 'Quito population'}, 'status': 'completed', 'type': 'web_search_call'}]
     )
@@ -764,20 +760,18 @@ async def test_expired_code_interpreter_sent_as_function_call(allow_model_reques
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     assert _reasoning_inputs(sent_input) == snapshot([])
-    assert [
-        i for i in sent_input if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'code_interpreter_call'
-    ] == []
-    calls: list[Any] = [
-        i for i in sent_input if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'function_call'
-    ]
+    assert [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'code_interpreter_call'] == []
+    calls = [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'function_call']
     assert len(calls) == 1
     assert calls[0]['name'] == 'code_execution'
-    assert json.loads(calls[0]['arguments']) == {'code': 'print(1)'}
-    outputs: list[Any] = [
-        i for i in sent_input if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'function_call_output'
-    ]
+    arguments = calls[0]['arguments']
+    assert isinstance(arguments, str)
+    assert json.loads(arguments) == {'code': 'print(1)'}
+    outputs = [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'function_call_output']
     assert len(outputs) == 1
-    assert json.loads(outputs[0]['output']) == {'status': 'completed'}
+    output = outputs[0]['output']
+    assert isinstance(output, str)
+    assert json.loads(output) == {'status': 'completed'}
 
 
 async def test_non_openai_provider_does_not_keep_empty_background_reasoning(allow_model_requests: None):
@@ -879,14 +873,12 @@ async def test_expired_web_search_with_recorded_results_sends_results(allow_mode
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     assert _reasoning_inputs(sent_input) == snapshot([])
-    assert [
-        i for i in sent_input if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'web_search_call'
-    ] == []
-    outputs: list[Any] = [
-        i for i in sent_input if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'function_call_output'
-    ]
+    assert [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'web_search_call'] == []
+    outputs = [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'function_call_output']
     assert len(outputs) == 1
-    assert 'Quito has 2.7M people' in outputs[0]['output']
+    output = outputs[0]['output']
+    assert isinstance(output, str)
+    assert 'Quito has 2.7M people' in output
 
 
 async def test_expired_background_from_other_endpoint_sends_only_text(allow_model_requests: None):
@@ -926,7 +918,7 @@ async def test_expired_background_from_other_endpoint_sends_only_text(allow_mode
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     assert _reasoning_inputs(sent_input) == snapshot([])
-    types: list[Any] = [cast(dict[str, Any], i).get('type') for i in sent_input if isinstance(i, dict)]
+    types = [i.get('type') for i in sent_input if _is_json_dict(i)]
     assert 'web_search_call' not in types
     assert 'function_call' not in types
     assert {'role': 'assistant', 'content': 'done'} in sent_input
@@ -988,9 +980,7 @@ async def test_expired_failed_web_search_keeps_failed_status(allow_model_request
     await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
-    web_search_items: list[Any] = [
-        i for i in sent_input if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'web_search_call'
-    ]
+    web_search_items = [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'web_search_call']
     assert web_search_items == snapshot(
         [{'action': {'type': 'search', 'query': 'quito'}, 'status': 'failed', 'type': 'web_search_call'}]
     )
@@ -1044,7 +1034,7 @@ async def test_azure_client_under_openai_provider_does_not_keep_empty_background
     azure_client = AsyncAzureOpenAI(
         api_key='not-used', api_version='2024-10-21', azure_endpoint='https://example.openai.azure.com'
     )
-    cast(Any, azure_client).responses = mock_client.responses
+    setattr(azure_client, 'responses', mock_client.responses)
     producer = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=azure_client))
 
     response = await producer.request(
@@ -1089,14 +1079,8 @@ async def test_expired_code_interpreter_status_from_return_part(allow_model_requ
     await model.request(no_return, settings, ModelRequestParameters())
 
     failed_input, no_return_input = (kwargs['input'] for kwargs in get_mock_responses_kwargs(mock_client))
-    failed_outputs: list[Any] = [
-        i for i in failed_input if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'function_call_output'
-    ]
-    no_return_outputs: list[Any] = [
-        i
-        for i in no_return_input
-        if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'function_call_output'
-    ]
+    failed_outputs = [i for i in failed_input if _is_json_dict(i) and i.get('type') == 'function_call_output']
+    no_return_outputs = [i for i in no_return_input if _is_json_dict(i) and i.get('type') == 'function_call_output']
     assert failed_outputs == snapshot(
         [{'type': 'function_call_output', 'call_id': 'ci_1', 'output': '{"status":"failed"}'}]
     )
@@ -1151,7 +1135,7 @@ async def test_background_expired_web_search_and_code_interpreter_vcr(
 
     # Move the clock past the limit instead of waiting, reading the completion time from the
     # recorded response itself.
-    completed_at = cast(datetime, (first_response.provider_details or {})['completed_at'])
+    completed_at = (first_response.provider_details or {})['completed_at']
     monkeypatch.setattr(
         'pydantic_ai.models.openai._responses_model._now_utc', lambda: completed_at + timedelta(minutes=6)
     )
@@ -1160,28 +1144,22 @@ async def test_background_expired_web_search_and_code_interpreter_vcr(
 
     bodies = request_capture.bodies('/responses')
     assert len(bodies) == 2
-    follow_up_input: Any = bodies[1]['input']
+    follow_up_input = bodies[1]['input']
     assert _reasoning_inputs(follow_up_input) == snapshot([])
-    input_items: list[Any] = [item for item in follow_up_input if isinstance(item, dict)]
-    types = [cast(dict[str, Any], item).get('type') for item in input_items]
+    input_items = _input_dicts(follow_up_input)
+    types = [item.get('type') for item in input_items]
     assert 'code_interpreter_call' not in types
-    assert all(not str(cast(dict[str, Any], item).get('id') or '').startswith(('ws_', 'ci_')) for item in input_items)
-    code_calls: list[Any] = [
-        item
-        for item in input_items
-        if cast(dict[str, Any], item).get('type') == 'function_call'
-        and cast(dict[str, Any], item).get('name') == 'code_execution'
+    assert all(not str(item.get('id') or '').startswith(('ws_', 'ci_')) for item in input_items)
+    code_calls = [
+        item for item in input_items if item.get('type') == 'function_call' and item.get('name') == 'code_execution'
     ]
     assert len(code_calls) == 1
-    bare_web_search = [item for item in input_items if cast(dict[str, Any], item).get('type') == 'web_search_call']
+    bare_web_search = [item for item in input_items if item.get('type') == 'web_search_call']
     web_search_results = [
-        item
-        for item in input_items
-        if cast(dict[str, Any], item).get('type') == 'function_call'
-        and cast(dict[str, Any], item).get('name') == 'web_search'
+        item for item in input_items if item.get('type') == 'function_call' and item.get('name') == 'web_search'
     ]
     assert bare_web_search or web_search_results
-    assert all('id' not in cast(dict[str, Any], item) for item in bare_web_search)
+    assert all('id' not in item for item in bare_web_search)
 
 
 async def test_timing_parts_do_not_trigger_expiry(allow_model_requests: None):
@@ -1267,9 +1245,7 @@ async def test_background_items_expire_flag_off_drops_empty_reasoning(allow_mode
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     assert _reasoning_inputs(sent_input) == snapshot([])
-    calls: list[Any] = [
-        i for i in sent_input if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'function_call'
-    ]
+    calls = [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'function_call']
     assert calls == snapshot(
         [{'name': 'lookup', 'arguments': '{}', 'call_id': 'call_1', 'type': 'function_call', 'id': 'fc_1'}]
     )
