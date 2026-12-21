@@ -778,10 +778,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         """Turn off defaults that haven't been checked live on this provider.
 
         Azure clients and the gateway lose the Batch API and Responses WebSockets, and the gateway loses on-demand
-        compaction. Azure clients lose the text form of a cut-off reasoning item. Azure clients and every provider
-        class except `OpenAIProvider` and `BedrockMantleProvider` lose the native `ComputerTool`. Azure clients also
-        replay a hosted tool search under `queries`. The check is on the
-        provider class, so the gateway's OpenAI route and `OpenAIProvider(base_url=...)` keep the tool.
+        compaction. Azure clients lose the text form of a cut-off reasoning item. Azure clients also replay a hosted
+        tool search under `queries`. Azure clients and every provider class except `OpenAIProvider` and
+        `BedrockMantleProvider` lose the native `ComputerTool`. The check is on the provider class, so the gateway's
+        OpenAI route and `OpenAIProvider(base_url=...)` keep the tool.
 
         `deprecation` is dropped for an Azure OpenAI client, as Azure retires models on its own schedule.
 
