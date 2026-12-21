@@ -892,6 +892,9 @@ async def test_timer_and_peer_wakes_are_held_after_user_interrupt_until_next_pro
             assert shell.send_message('peer ping', sender='alice') == 'queued'
             for _ in range(200):
                 await anyio.lowlevel.checkpoint()
+            shell.wake()
+            for _ in range(200):
+                await anyio.lowlevel.checkpoint()
             assert calls == 1
             # Without an editor only a prompt resumes, and later wakes don't repeat the line.
             assert output.getvalue().count('Send a prompt to continue.') == 2

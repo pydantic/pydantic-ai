@@ -1243,9 +1243,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _wakes_held_by_interrupt: bool = field(default=False, init=False, repr=False)
     """Whether automated wake-ups wait for the user after an interrupted turn."""
     _held_wake: bool = field(default=False, init=False, repr=False)
+    """Whether a plugin wake-up was held while `_wakes_held_by_interrupt` was active."""
     _held_notice: str = field(default='', init=False, repr=False)
     """The held-wake line last printed without an editor, so a later wake does not repeat it."""
-    """Whether a plugin wake-up was held while `_wakes_held_by_interrupt` was active."""
     turning: bool = field(default=False, init=False)
     """Whether a turn runs: from its `TurnStart` until its run ends, before plugins hear `TurnEnd`."""
     _handling: bool = field(default=False, init=False, repr=False)
