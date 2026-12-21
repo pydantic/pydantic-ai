@@ -22,6 +22,18 @@ So a `v1` PR that edits one of the `main`-run workflows changes nothing that exe
 PR that edits one cannot test its own change either: the edit takes effect only after merge.
 Reason about such a change by reading the diff.
 
+# `actions.lock` pins every action a workflow runs
+
+`.github/workflows/actions.lock` is the workflow lockfile that `gh actions-lock` writes. GitHub checks
+an onboarded workflow against it at job start, and runs the locked commit of each action. `v1`'s
+lockfile covers the `v1` copies that run, listed above. `main`'s lockfile covers the rest.
+
+- When a change adds, removes or re-pins an action, or adds or removes a workflow, run
+  `gh actions-lock --no-narrow` in the same change. That includes a backport and a `gh aw compile`.
+  Without `--no-narrow` the tool rewrites each SHA pin to a tag.
+- Run it through `gh` with the extension at `v0.5.1`, the version that wrote this lockfile.
+- Keep the SHA pins in the workflow files. The lockfile adds to them.
+
 # Naming
 
 Check names are what humans and agents refer to when they talk about CI, so they are
