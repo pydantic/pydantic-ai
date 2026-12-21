@@ -418,6 +418,8 @@ include = [
     ".github/scripts/douwebot_opencode_result.py",
     ".github/scripts/test_douwebot_opencode_run.py",
     ".github/scripts/test_douwebot_opencode_result.py",
+    ".github/scripts/douwebot_secret_guard.py",
+    ".github/scripts/test_douwebot_secret_guard.py",
     ".github/scripts/category_classify_opencode.py",
 ]
 
@@ -535,6 +537,7 @@ quote-style = "single"
 ".github/scripts/test_douwebot_usage_limit.py" = ["D"]
 ".github/scripts/test_douwebot_opencode_run.py" = ["D"]
 ".github/scripts/test_douwebot_opencode_result.py" = ["D"]
+".github/scripts/test_douwebot_secret_guard.py" = ["D"]
 ".github/scripts/test_triage_chain.py" = ["D"]
 "scripts/test_typecheck_changed.py" = ["D"]
 "scripts/test_check_complexity.py" = ["D"]
@@ -712,6 +715,26 @@ filterwarnings = [
     # TODO: Drop once starlette moves to `anyio.from_thread.BlockingPortal`.
     # https://github.com/Kludex/starlette/issues/3497
     "ignore:The anyio.abc.BlockingPortal alias is deprecated:DeprecationWarning:starlette.testclient",
+    # dbos 3.9.0 still imports the three modules OpenTelemetry 1.46 deprecated (`opentelemetry._logs`, the
+    # OTLP HTTP `_log_exporter` and `opentelemetry.sdk._logs`) when it sets up OTLP logging, so the warnings
+    # fail every test that runs that setup. There is nothing to bump to yet.
+    # TODO: Drop once dbos imports the public `opentelemetry.logs` modules.
+    # https://github.com/pydantic/pydantic-ai/issues/19123
+    "ignore:The opentelemetry(\\._logs|\\.exporter\\.otlp\\.proto\\.http\\._log_exporter|\\.sdk\\._logs) module is deprecated:DeprecationWarning:dbos._logger",
+    # temporalio 1.38.0 still imports the `opentelemetry._logs` module that `opentelemetry-api` 1.46 deprecated,
+    # so the warning fires at import time and fails every test module that imports it. There is nothing to
+    # bump to yet.
+    # TODO: Drop once temporalio imports `opentelemetry.logs`.
+    # https://github.com/pydantic/pydantic-ai/issues/19123
+    # https://github.com/temporalio/sdk-python/issues/2305
+    "ignore:The opentelemetry\\._logs module is deprecated:DeprecationWarning:temporalio.contrib.opentelemetry._logger_provider",
+    # pydantic-monty 1.7.0 still imports the `opentelemetry._logs` module that `opentelemetry-api` 1.46 deprecated,
+    # so the warning fires when `instrument_telemetry` runs and fails every test that enables telemetry. There
+    # is nothing to bump to yet.
+    # TODO: Drop once pydantic-monty imports `opentelemetry.logs`.
+    # https://github.com/pydantic/pydantic-ai/issues/19123
+    # https://github.com/pydantic/monty/issues/1714
+    "ignore:The opentelemetry\\._logs module is deprecated:DeprecationWarning:pydantic_monty",
 ]
 
 # https://coverage.readthedocs.io/en/latest/config.html#run

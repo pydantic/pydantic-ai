@@ -357,10 +357,22 @@ _ModelRequestHook: TypeAlias = Literal[
     'wrap_model_request',
     'after_model_request',
     'on_model_request_error',
+    # Not a model request hook, but it shapes the request's tool definitions.
+    'prepare_tools',
 ]
+_RunHook: TypeAlias = Literal[
+    'before_run',
+    'wrap_run',
+    'before_node_run',
+    'after_node_run',
+    'wrap_node_run',
+    'on_node_run_error',
+]
+_HeldHook: TypeAlias = _ModelRequestHook | _RunHook
+"""A hook in which what a capability below `'operator'` adds to the run's history is held to its authority."""
 
 
-def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _ModelRequestHook) -> tuple[str, Authority] | None:
+def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _HeldHook) -> tuple[str, Authority] | None:
     """The capability running `hook` with `cap_ctx` and its authority, when that's below `'operator'`.
 
     `None` for a capability at `'operator'`, and for an app-facing callback capability such as `Hooks`, whose
@@ -415,11 +427,18 @@ class _CapabilityAuthority:
     content you don't fully control, such as one built from a plugin or another team's code: as a class attribute of
     a subclass, or as a field of the capability's own. To lower one instance, use
     [`with_authority`][pydantic_ai.capabilities.AbstractCapability.with_authority]. The ceiling covers what the
-    capability sends mid-conversation, including its tools' `ToolReturn.content`, and its instructions, which below
+    capability sends mid-conversation, including its tools' `ToolReturn.content`, its instructions, which below
     `'operator'` reach the model as [framed data](../capabilities/custom.md#lowered-instructions) instead of as
-    instructions. Below `'operator'` its model request hooks can't write the model's turn either: a response they make
-    up raises `UserError`, and a `ModelRetry` they raise sends its message as the capability's own text. It doesn't
-    cap its tool names and descriptions or its tools' return values: review or leave those out yourself.
+    instructions, and the tool definitions it supplies through `get_toolset`. Below `'operator'`, those tools share
+    one gate tool and their catalog is stated as data. Tools added through `get_wrapper_toolset` stay native.
+    Below `'operator'` its model request hooks can't write the model's turn either: a response
+    they make up raises `UserError`, and a `ModelRetry` they raise sends its message as the capability's own text. It
+    doesn't cap its tools' return values: review or leave those out yourself.
+
+    A value that isn't an `Authority`, such as an identity provider's login URL in a field of the capability's own
+    named `authority`, counts as `'none'`: what the capability enqueues and its instructions are framed as data, and
+    its `get_toolset` tools are only offered through a gate tool. Give such a field another name to keep the
+    capability at `'operator'`.
 
     For a workspace capability, such as [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace], it's also the
     default authority of the workspace's files. It can map paths to levels there, and then what the capability
@@ -521,8 +540,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return False
 
-    def _runs_app_callbacks(self, hook: _ModelRequestHook) -> bool:
-        """Whether this capability's model request `hook` runs only the application's own functions, as `Hooks` does.
+    def _runs_app_callbacks(self, hook: _HeldHook) -> bool:
+        """Whether this capability's `hook` runs only the application's own functions, as `Hooks` does.
 
         Those aren't held to the capability's authority. A wrapper's own override of `hook` is the wrapper's code.
         """
@@ -585,6 +604,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     A [`get_wrapper_toolset`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset]
     wrapper applies before the load too, so one that hides or guards the agent's tools keeps
     doing so; the tools it adds stay hidden until the load.
+
+    Wrapping or merging a deferred capability keeps it deferred: a
+    [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] given an `id` of its own over
+    one is deferred under that `id`, and capabilities merged under one `id` are deferred if any of
+    them is.
 
     Requires a stable [`id`][pydantic_ai.capabilities.AbstractCapability.id] so
     message history can identify the capability. A
@@ -954,7 +978,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """Prepare an emitted event synchronously before immediate listeners or stream delivery."""
 
     def with_authority(self, authority: Authority) -> Self:
-        """Return a copy of this capability whose enqueued parts and instructions carry no more than `authority`.
+        """Return a copy whose enqueued parts, instructions and tool definitions carry no more than `authority`.
 
         Lowers this one instance, where the [`authority`][pydantic_ai.capabilities.AbstractCapability]
         class attribute lowers every instance of a class: for example, one plugin's capability at `'none'` while
@@ -962,11 +986,14 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         capability already has leaves it where it is. Like the class attribute, it covers what the capability sends
         mid-conversation and its instructions, its own and its toolsets', which then never enter the instruction
         prefix: they're stated in history as framed data at that authority, never in the application's voice. It
-        doesn't cover its tool definitions, except for an [`MCP`][pydantic_ai.capabilities.MCP] capability below
-        `'operator'`, whose server's tools are called through one gate tool, with their catalog sent as data
-        (see [lowering an untrusted server](../capabilities/mcp.md#lowering-an-untrusted-server)). On a container or
-        wrapper, it lowers the whole subtree: each capability inside keeps the lower of its own authority and
-        `authority`, so an `MCP` inside a wrapper lowered below `'operator'` goes through the gate tool too.
+        also covers definitions from `get_toolset`: below `'operator'`, those tools share one gate tool, and their
+        names, descriptions and input schemas are stated in its block as data at that authority (see
+        [definitions written below the operator](../toolsets.md#definition-authority)), so they also stay out of
+        Code Mode's catalog. The gate tool is named for the capability's `id`, else its toolset's, else its class.
+        Tools added through `get_wrapper_toolset` stay native. The ceiling doesn't cover tool return values.
+        To keep all of a capability's tools native, leave it at `'operator'`.
+        On a container or wrapper, it lowers the whole subtree: each capability inside keeps the lower of its own
+        authority and `authority`.
         """
         return _utils.replace_no_init(self, _authority_ceiling=_lower_authority(self._effective_authority, authority))
 
@@ -976,7 +1003,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         A capability may have an `authority` of its own that means something else, such as a login URL. That says
         nothing about what it can say, so it carries no authority, rather than failing a capability that never
-        enqueues a capability part.
+        enqueues a capability part. That lowers its instructions and the tool definitions from its `get_toolset`
+        too, as for `'none'`.
         """
         # A subclass can declare `authority` as a mapping of paths to levels, which the base's type doesn't say.
         own = cast('Authority | Mapping[str, Authority]', self.authority)
@@ -1051,12 +1079,15 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         record_resolution(self, resolved)
         return resolved
 
-    async def _for_run_keeping_authority(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+    async def _for_run_keeping_authority(
+        self, ctx: RunContext[AgentDepsT], *, attribute: bool = True
+    ) -> AbstractCapability[AgentDepsT]:
         """`for_run`, keeping the authority `with_authority` lowered this instance to.
 
-        `for_run` gets a context attributed to this capability, so what it enqueues is held to the same authority.
+        `for_run` gets a context attributed to this capability, so what it enqueues is held to the same authority. With
+        `attribute=False` it gets `ctx` as given, for a capability whose code runs as the wrapper the run knows it by.
         """
-        resolved = await self.for_run(ctx._attributed_to(self))  # pyright: ignore[reportPrivateUsage]
+        resolved = await self.for_run(ctx._attributed_to(self) if attribute else ctx)  # pyright: ignore[reportPrivateUsage]
         kept = self._keep_authority(resolved)
         if (run_state := ctx._run_state) is not None:  # pyright: ignore[reportPrivateUsage]
             # The instance the agent was built with, which a toolset it built may hold, reads the copy's state.
@@ -1488,6 +1519,16 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [`PreparedToolset`][pydantic_ai.toolsets.PreparedToolset],
         [`FilteredToolset`][pydantic_ai.toolsets.FilteredToolset],
         or custom [`WrapperToolset`][pydantic_ai.toolsets.WrapperToolset] subclasses.
+
+        During a run, the returned toolset's `for_run`, `for_run_step`, `get_tools` and instructions get a context
+        attributed to this capability, as its hooks do:
+        [`ctx.attributed_capability_id`][pydantic_ai.tools.RunContext.attributed_capability_id] names it there, and
+        what that code records, emits or enqueues is the capability's. The toolset it wraps gets the context the run
+        would have given it, so the tools beneath aren't taken for this capability's.
+
+        Its `call_tool` isn't attributed to this capability: it gets the context of the tool being called, which is
+        attributed to the capability that tool belongs to, if any, through the tool's `capability_id`. So in a wrapper
+        that logs tool calls, `get_tools` runs as this capability and `call_tool` as the called tool.
 
         Under [Temporal](../harness/temporal.md) or [Prefect](../harness/prefect.md), the durability
         capability also calls this once when the agent is constructed, around an empty placeholder toolset, to register
@@ -2896,8 +2937,19 @@ def _resolve_duplicates(
         _reject_class_crossing_id(capability_id, {type(survivor) for survivor in surviving})
         if not _declares_default_id(type(combined_duplicate)):
             raise UserError(_repeated_id_message(capability_id, surviving))
-        combined_duplicate = _no_more_trusted(combined_duplicate.combine(surviving), surviving)
+        combined_duplicate = _no_less_deferred(
+            _no_more_trusted(combined_duplicate.combine(surviving), surviving), surviving
+        )
     return combined_duplicate
+
+
+def _no_less_deferred(
+    combined: AbstractCapability[AgentDepsT], merged: Sequence[AbstractCapability[AgentDepsT]]
+) -> AbstractCapability[AgentDepsT]:
+    """`combined`, deferred if any of `merged` is: combining never reveals what one of them kept hidden until loaded."""
+    if combined.defer_loading is True or not any(capability.defer_loading is True for capability in merged):
+        return combined
+    return _utils.replace_no_init(combined, defer_loading=True)
 
 
 def _no_more_trusted(

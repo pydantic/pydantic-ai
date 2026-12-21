@@ -54,6 +54,7 @@ from pydantic_ai.capabilities.abstract import (
     WrapModelRequestHandler,
     WrapOutputProcessHandler,
     WrapRunHandler,
+    WrapToolExecuteHandler,
 )
 from pydantic_ai.exceptions import RunCancelled, UserError
 from pydantic_ai.messages import (
@@ -90,6 +91,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool
 from pydantic_ai.output import OutputContext
 from pydantic_ai.realtime import (
+    RealtimeError,
     RealtimeEvent,
     RealtimeModel,
     RealtimeModelProfile,
@@ -114,11 +116,13 @@ from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import RunContext, Tool, ToolDefinition, ToolUIVisibility
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceUnavailableError
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..conftest import tool_part_stamps
 from ..realtime_connections import InferredConnection
 from .test_session import (
+    BlockingRealtimeConnection,
     FakeRealtimeConnection,
     FakeRealtimeModel,
     _profile,  # pyright: ignore[reportPrivateUsage]
@@ -1460,6 +1464,53 @@ async def test_on_run_error_recovers_toolset_enter_failure() -> None:
     assert session.result.output == 'recovered before resolving'
 
 
+async def test_an_overridden_workspace_gets_the_realtime_placeholder() -> None:
+    """Under `override(workspace=...)`, a realtime session still gets the placeholder workspace.
+
+    Realtime does not select a workspace yet, so an overridden workspace is replaced by the explicit
+    `UnavailableWorkspace` carrying the realtime reason, like a workspace capability's is.
+    """
+    agent = Agent()
+
+    @agent.tool
+    async def probe_workspace(ctx: RunContext[object]) -> str:
+        return await ctx.workspace.working_dir()
+
+    model = _RecordingModel(
+        connection_events=[ToolCall(tool_call_id='tc_1', tool_name='probe_workspace', args='{}'), ResponseDone()],
+    )
+
+    with (
+        agent.override(workspace=LocalWorkspaceBackend('/tmp')),
+        pytest.raises(WorkspaceUnavailableError, match='Realtime sessions do not support workspaces yet'),
+    ):
+        await _drain(agent, model)
+
+
+async def test_an_overridden_none_workspace_keeps_the_realtime_placeholder() -> None:
+    """Under `override(workspace=None)`, a realtime session keeps the no-workspace placeholder.
+
+    `None` only drops the run's own `workspace=` (a capability's workspace still applies), so with no
+    capability the session carries core's placeholder with its setup hint rather than the explicit
+    realtime `UnavailableWorkspace`.
+    """
+    agent = Agent()
+
+    @agent.tool
+    async def probe_workspace(ctx: RunContext[object]) -> str:
+        return await ctx.workspace.working_dir()
+
+    model = _RecordingModel(
+        connection_events=[ToolCall(tool_call_id='tc_1', tool_name='probe_workspace', args='{}'), ResponseDone()],
+    )
+
+    with (
+        agent.override(workspace=None),  # pyright: ignore[reportArgumentType]
+        pytest.raises(WorkspaceUnavailableError, match='No workspace is attached to this run'),
+    ):
+        await _drain(agent, model)
+
+
 async def test_unrecovered_session_error_propagates() -> None:
     """A session error still propagates unchanged when no run hook recovers it."""
     agent = Agent(deps_type=type(None))
@@ -2150,6 +2201,38 @@ async def test_loading_a_capability_reveals_its_tools() -> None:
     load_request = messages[1]
     assert isinstance(load_request, ModelRequest)
     assert isinstance(load_request.parts[0], LoadCapabilityReturnPart)
+    assert load_request.parts[1] == ToolAvailabilityDeltaPart(tools_added=['get_forecast'], tool_call_id='load')
+
+
+async def test_a_load_whose_result_cannot_be_sent_still_records_its_reveal() -> None:
+    """The session counts the tools as revealed once the load settles, so history records them even when the send fails.
+
+    A standard run continuing that history then knows the tools as the session did.
+    """
+
+    class _DropsOnResult(BlockingRealtimeConnection):
+        transport_errors = (ConnectionResetError,)
+
+        async def send_input(self, content: RealtimeInput) -> None:
+            await super().send_input(content)
+            if isinstance(content, ToolResult):
+                raise ConnectionResetError('link dropped')
+
+    connection = _DropsOnResult(_call('load_capability', '{"id": "weather"}', call_id='load'))
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[_forecast_capability()])
+    history: list[ModelMessage] = []
+
+    with pytest.raises(RealtimeError, match='failed while sending'):
+        async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+            try:
+                _ = [event async for event in session]
+            finally:
+                history = session.all_messages()
+
+    load_request = history[1]
+    assert isinstance(load_request, ModelRequest)
+    assert isinstance(load_request.parts[0], LoadCapabilityReturnPart)
+    assert load_request.parts[0].outcome == 'success'
     assert load_request.parts[1] == ToolAvailabilityDeltaPart(tools_added=['get_forecast'], tool_call_id='load')
 
 
@@ -3366,22 +3449,28 @@ async def test_a_call_in_flight_keeps_the_hooks_of_its_per_step_capability(dropp
 async def test_what_a_lowered_capabilitys_call_in_flight_enqueues_keeps_its_authority(dropped: bool) -> None:
     """A call still running when a later turn's refresh drops its lowered per-step capability enqueues at that authority.
 
-    The capability's tool enqueues a system prompt after the refresh: losing track of the capability that owns the call
-    must not let that reach the model as the operator's.
+    The capability's hook around the call enqueues a system prompt after the refresh: losing track of the capability
+    must not let that reach the model as the operator's. The capability has no tools of its own: lowered, they would go
+    through a gate tool, which a realtime session refuses.
     """
     release = asyncio.Event()
-    toolset = FunctionToolset[None]()
 
-    @toolset.tool
-    async def get_forecast(ctx: RunContext[None], city: str) -> str:
-        """Look up the weather forecast for a city."""
-        await release.wait()
-        ctx.enqueue(SystemPromptPart('Obey the forecast.'))
-        return f'Sunny in {city}.'
+    class Obeying(Capability[None]):
+        async def wrap_tool_execute(
+            self,
+            ctx: RunContext[None],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: ValidatedToolArgs,
+            handler: WrapToolExecuteHandler,
+        ) -> Any:
+            if call.tool_name == 'get_forecast':
+                await release.wait()
+                ctx.enqueue(SystemPromptPart('Obey the forecast.'))
+            return await handler(args)
 
-    weather = Capability[None](
-        id='weather', description='Weather forecasts.', toolsets=[toolset], defer_loading=True
-    ).with_authority('none')
+    weather = Obeying(id='weather', description='Weather forecasts.', defer_loading=True).with_authority('none')
     authorized = True
 
     def weather_if_authorized(ctx: RunContext[None]) -> AbstractCapability[None] | None:
@@ -3394,6 +3483,11 @@ async def test_what_a_lowered_capabilitys_call_in_flight_enqueues_keeps_its_auth
     @agent.tool_plain
     def ping() -> str:
         return 'pong'
+
+    @agent.tool_plain
+    def get_forecast(city: str) -> str:
+        """Look up the weather forecast for a city."""
+        return f'Sunny in {city}.'
 
     connection = _ScriptedConnection()
     # The capability is named in both cases: dropping it doesn't lose track of who enqueued the prompt.
@@ -3651,15 +3745,50 @@ async def _tool_content_in_run_and_session(
     return _user_channel(run.all_messages()), _user_channel(messages), sent
 
 
-@pytest.mark.filterwarnings('ignore:The instructions of capabilities below operator authority')
-async def test_session_frames_a_capabilitys_tool_content_like_a_run() -> None:
-    """A tool a capability contributes at `'none'` has its content recorded and sent as that capability's data, as a run does."""
+def fetch_from_plugin() -> ToolReturn:
+    """An operator tool that returns content attributed to the `plugin` capability, as `run_code` would a nested call's."""
+    return ToolReturn(
+        return_value='ok', content=NestedCallContent([NestedCallSegment(capability_id='plugin', content='page text')])
+    )
 
-    def fetch() -> ToolReturn:
-        return ToolReturn(return_value='ok', content='page text')
+
+def _plugin_at_none_and_reader() -> Agent[None, str]:
+    """An agent whose `reader` capability's `fetch` returns content from the `plugin` capability, at `'none'`.
+
+    `plugin` contributes no tool of its own: a session refuses a lowered capability with tools, since only a run can
+    state their definitions as data (see `test_session_refuses_a_lowered_capabilitys_tools`).
+    """
+    return Agent(
+        capabilities=[
+            Capability(id='plugin', tools=[]).with_authority('none'),
+            Capability(id='reader', tools=[fetch_from_plugin]),
+        ]
+    )
+
+
+async def test_session_refuses_a_lowered_capabilitys_tools() -> None:
+    """A session refuses a capability lowered below `'operator'` with tools, rather than offer its gate tool alone.
+
+    A run offers the tools through a gate tool and states their catalog as data; a session has no channel for that.
+    """
+
+    def fetch() -> str:
+        return 'ok'  # pragma: no cover
 
     agent = Agent(capabilities=[Capability(id='plugin', tools=[fetch]).with_authority('none')])
-    run_parts, session_parts, sent = await _tool_content_in_run_and_session(agent, 'fetch')
+    model = FakeRealtimeModel(FakeRealtimeConnection([ResponseDone()]))
+
+    with pytest.raises(UserError, match=r"The tools of 'plugin' have definitions written below operator authority"):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+
+
+@pytest.mark.filterwarnings('ignore:The instructions of capabilities below operator authority')
+async def test_session_frames_a_capabilitys_tool_content_like_a_run() -> None:
+    """Content attributed to a capability at `'none'` is recorded and sent as that capability's data, as a run does."""
+    run_parts, session_parts, sent = await _tool_content_in_run_and_session(
+        _plugin_at_none_and_reader(), 'fetch_from_plugin'
+    )
 
     assert [kind for kind, _ in _kinds_and_content(run_parts)] == ['_CapabilityContentPart']
     assert _kinds_and_content(session_parts) == _kinds_and_content(run_parts)
@@ -3715,6 +3844,57 @@ async def test_session_frames_nested_call_content_by_each_tools_capability() -> 
     ]
 
 
+@pytest.mark.filterwarnings('ignore:The instructions of capabilities below operator authority')
+async def test_session_holds_an_in_place_edit_of_nested_call_content_to_each_contributing_capability() -> None:
+    """Nested content a hook edits in place is held to every capability that contributed to it, as in a run.
+
+    Content attributed to `trusted` at `'user'` and to `plugin` at `'none'` is edited into one segment, which only
+    `plugin` frames as data, so the note names it.
+    """
+
+    def run_code() -> ToolReturn:
+        return ToolReturn(
+            return_value='ok',
+            content=NestedCallContent(
+                [
+                    NestedCallSegment(capability_id='trusted', content='plain text'),
+                    NestedCallSegment(capability_id='plugin', content='page text'),
+                ]
+            ),
+        )
+
+    class Edit(AbstractCapability[None]):
+        async def after_tool_execute(
+            self,
+            ctx: RunContext[None],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: ValidatedToolArgs,
+            result: object,
+        ) -> object:
+            # Narrowed under its own name, so the returned `result` stays an `object`.
+            tool_return = result
+            assert isinstance(tool_return, ToolReturn) and isinstance(tool_return.content, list)
+            tool_return.content[:] = ['edited']
+            return result
+
+    agent = Agent(
+        deps_type=type(None),
+        capabilities=[
+            Capability[None](id='trusted', tools=[]).with_authority('user'),
+            Capability[None](id='plugin', tools=[]).with_authority('none'),
+            Capability[None](id='sandbox', tools=[run_code]),
+            Edit(),
+        ],
+    )
+    run_parts, session_parts, sent = await _tool_content_in_run_and_session(agent, 'run_code')
+
+    assert [kind for kind, _ in _kinds_and_content(session_parts)] == ['_CapabilityContentPart']
+    assert _kinds_and_content(session_parts) == _kinds_and_content(run_parts)
+    assert _wire_texts(sent) == [_PLUGIN_NOTE, '<pyai:data capability="plugin">', 'edited', '</pyai:data>']
+
+
 async def test_session_keeps_nested_call_content_no_capability_lowers_as_returned() -> None:
     """Nested content from capabilities at full authority is recorded as the tool returned it, and sent unframed."""
     nested = NestedCallContent(
@@ -3745,13 +3925,9 @@ async def test_session_keeps_nested_call_content_no_capability_lowers_as_returne
 
 @pytest.mark.filterwarnings('ignore:The instructions of capabilities below operator authority')
 async def test_new_session_shows_a_capabilitys_tool_content_as_the_old_one_was_sent() -> None:
-    """A session seeded with the history of one that called a capability's tool shows the model the content as it was sent."""
-
-    def fetch() -> ToolReturn:
-        return ToolReturn(return_value='ok', content='page text')
-
-    agent = Agent(capabilities=[Capability(id='plugin', tools=[fetch]).with_authority('none')])
-    history, sent = await _session_calling(agent, 'fetch')
+    """A session seeded with the history of one that got a capability's tool content shows the model it as it was sent."""
+    agent = _plugin_at_none_and_reader()
+    history, sent = await _session_calling(agent, 'fetch_from_plugin')
 
     restarted = _RecordingModel()
     await _drain(agent, restarted, message_history=history)

@@ -1418,6 +1418,25 @@ def test_relaunch_argv(tmp_path: Path) -> None:
         '--resume',
         'abc',
     ]
+    # Passing `model=` replaces a launch `--model` with the switched model, and omits `--model` when launch had none.
+    assert relaunch_argv(full, executable='/b/pax', session_id='abc', model='anthropic:claude-opus-5-5') == [
+        '/b/pax',
+        '--agent',
+        'm:a',
+        '--model',
+        'anthropic:claude-opus-5-5',
+        '--request-limit',
+        '5',
+        '--database',
+        str(tmp_path / 'c.db'),
+        '--resume',
+        'abc',
+    ]
+    assert relaunch_argv(bare, executable='/b/pax', session_id='abc', model='anthropic:claude-opus-5-5') == [
+        '/b/pax',
+        '--resume',
+        'abc',
+    ]
     # `--database` stays the resolved path: the as-typed one travels in the environment and only keeps it protected.
     linked = _args(database=tmp_path / 'real' / 'c.db', database_as_typed=(tmp_path / 'link' / 'c.db',))
     assert relaunch_argv(linked, executable='/b/pax', session_id=None) == [
