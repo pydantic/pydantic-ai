@@ -116,7 +116,6 @@ from ..parts_from_messages import part_types_from_messages
 from .citation_utils import IsCitationList
 
 with try_import() as imports_successful:
-    from google.auth.credentials import AnonymousCredentials
     from google.genai import Client, errors
     from google.genai.types import (
         Blob,
@@ -8067,33 +8066,42 @@ async def test_google_sampling_params_omitted_on_documented_models(
         ('gemini-3.6-flash', False),
     ],
 )
-async def test_google_sampling_params_cloud_config_builder(model_name: str, sent: bool):
+async def test_google_sampling_params_on_google_cloud(allow_model_requests: None, model_name: str, sent: bool):
     """On Google Cloud the 3.5 models keep sending the sampling parameters; from 3.6 on they are omitted.
 
-    These cells pin the config builder (the one code path every GoogleModel request shape goes
-    through) rather than the HTTP seam: a Vertex client's async HTTP client is built lazily by the
-    SDK and does not take an injected mock transport in this cassette-marked file, and anonymous
-    credentials fail refresh before any transport runs. Unit test: no request leaves the process,
-    so there is nothing a cassette could record.
+    No recording was made for this test, so a mock transport answers the request and the handler
+    records what the live code built. `base_url='http://localhost'` keeps the cassette layer out:
+    `vcr_config` ignores localhost, so the mock transport sees the request.
     """
-    model = GoogleModel(
-        model_name,
-        provider=GoogleCloudProvider(credentials=AnonymousCredentials(), project='p', location='global'),
-    )
-    _, config = await model._build_content_and_config(  # pyright: ignore[reportPrivateUsage]
-        [ModelRequest.user_text_prompt('Hello')],
-        {'temperature': 0.5, 'top_p': 0.9, 'top_k': 40},
-        ModelRequestParameters(),
-    )
+    captured: list[bytes] = []
 
+    async def handler(request: HTTPX2Request) -> HTTPX2Response:
+        captured.append(request.content)
+        return HTTPX2Response(
+            200,
+            json={
+                'candidates': [{'content': {'parts': [{'text': 'ok'}], 'role': 'model'}, 'finishReason': 'STOP'}],
+                'usageMetadata': {'promptTokenCount': 1, 'candidatesTokenCount': 1, 'totalTokenCount': 2},
+            },
+        )
+
+    async with HTTPX2AsyncClient(transport=HTTPX2MockTransport(handler)) as http_client:
+        model = GoogleModel(
+            model_name,
+            provider=GoogleCloudProvider(api_key='test-key', http_client=http_client, base_url='http://localhost'),
+        )
+        await Agent(model, model_settings={'temperature': 0.5, 'top_p': 0.9, 'top_k': 40}).run('Hello')
+
+    generation_config = json.loads(captured[0])['generationConfig']
+    assert isinstance(generation_config, dict)
     if sent:
-        assert config.get('temperature') == 0.5
-        assert config.get('top_p') == 0.9
-        assert config.get('top_k') == 40
+        assert generation_config['temperature'] == 0.5
+        assert generation_config['topP'] == 0.9
+        assert generation_config['topK'] == 40
     else:
-        assert config.get('temperature') is None
-        assert config.get('top_p') is None
-        assert config.get('top_k') is None
+        assert 'temperature' not in generation_config
+        assert 'topP' not in generation_config
+        assert 'topK' not in generation_config
 
 
 async def test_google_sampling_params_omitted_live(
