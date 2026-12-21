@@ -25,6 +25,8 @@ DEFAULT_MAX_OUTPUT_CHARS = 40_000
 class _FreehandToolOutputs(ToolOutputLimits[AgentDepsT]):
     """Spills large shell outputs to `.pydantic-ai-harness/tool-output/` without adding extra spill-query tools."""
 
+    id: str | None = None
+
     def get_toolset(self) -> None:
         return None
 
