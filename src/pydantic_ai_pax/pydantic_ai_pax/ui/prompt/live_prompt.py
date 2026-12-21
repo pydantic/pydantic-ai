@@ -189,6 +189,8 @@ class LivePrompt:
         self.notice = ''
         self._chord_prefix = ''
         self._last_escape: float | None = None
+        self.on_empty_enter: Callable[[], bool] | None = None
+        """Optional hook called on Enter with an empty draft; returning `True` wakes the prompt reader."""
         self._escape_guard: tuple[float, str] | None = None
         """Deadline and warning notice protecting a post-interrupt queued turn from a stray second Esc."""
         self.buffer = PromptBuffer(history=list(reversed(list(history.load_history_strings()))))
@@ -922,6 +924,7 @@ class LivePrompt:
         # The prompt being edited is out of the queue: each outcome below returns it or leaves it out.
         target, self._editing = self._editing, None
         if not text and target is None:
+            self._accept_empty()
             return
         recalled = self.buffer.history_index is not None
         self.buffer.reset()
@@ -945,6 +948,10 @@ class LivePrompt:
         route = self._deliver(command, recorded=text, target=target)
         self.restore_action_draft()
         telemetry.record('prompt submitted', route=route, recalled=recalled, **_submission(command, self.commands))
+
+    def _accept_empty(self) -> None:
+        if self.on_empty_enter is not None and self.on_empty_enter():
+            self.wake()
 
     def _deliver(self, command: str, *, recorded: str, target: QueuedPrompt | None) -> str:
         """Run, rewrite, or queue an accepted draft, returning the route telemetry records."""

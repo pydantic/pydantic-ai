@@ -2165,7 +2165,15 @@ the rule above the draft to `Interrupting` right away (naming the cleanup stage 
 cleanup passes a second) and updates the footer's `activity` field to `interrupting`
 (or `interrupting: <stage>`). Pressing Esc again while cleanup is still running shows
 `Still interrupting...` (or `Still interrupting (<stage>)...`) in the footer notice
-rather than being ignored silently. Esc does not request exit, even when pressed
+rather than being ignored silently. When nothing is queued, automated wake-ups
+(timers, background task reports, background shell job completions, and peer
+messages) pause instead of immediately restarting the agent; Pax lists any
+still-running background tasks or shell jobs and shows waiting items in the footer
+(`Waiting while paused: ... Enter continues.`). Press Enter on an empty draft to run
+waiting wake-ups, or type a prompt to resume normally. When Pax reads lines (its
+console is not a terminal), for a session the terminal is not showing, or while
+wake-ups are paused after an error, only a prompt resumes, and the line says
+`Send a prompt to continue.` instead. Esc does not request exit, even when pressed
 repeatedly. Arrow keys and Alt+key shortcuts keep their
 editing behavior. The active full-screen interface retains control of Esc rather
 than passing it to the agent turn; its behavior depends on that interface.
@@ -3043,7 +3051,8 @@ In the composer, sending text while a question waits offers **Answer this questi
 or **Queue follow-up** (`q`), naming the answer target. Enter does not choose for
 you. `r` toggles **Remember my choice**; `/input` changes or resets the preference
 later. Cancellation preserves the draft; a successful text answer clears it.
-Pasting while the choice is shown closes it and adds the pasted text to the draft.
+Pasting while the choice is shown closes it, queues the draft as a follow-up, and starts a new draft
+with the pasted text, so messages pasted in while a question waits stay separate entries.
 Question answers cannot carry images: queue an image-bearing draft instead.
 The setting remembers interaction preference only, never answer text or approval.
 Each subsequent question in a batch requires review or an explicit routing choice;
@@ -3598,10 +3607,12 @@ activity, and failures each have their own role colour.
 
 #### Sub-agent models and review directory
 
-With **Sub-agents** on and a saved model besides the active one, `delegate_task` takes an optional `model` argument,
-and the model can pick any model `/model` lists, by its `/model` name (`anthropic:claude-haiku-5-5`,
-`chain:cheap`), for a sub-agent. Ask for one of them in your prompt: "use `openai:gpt-5.6` for the review". There is no
-setting for this. Omitting `model` keeps the delegate's existing default, and with no other saved model nothing changes. A
+With **Sub-agents** on and a usable saved model besides the active one, `delegate_task` takes an optional `model` argument,
+and the model can pick any saved `/model` entry whose account, connection, or profile currently has credentials, by its
+`/model` name (`anthropic:claude-haiku-5-5`, `chain:cheap`), for a sub-agent. Saved models for signed-out accounts or
+missing profiles are left out; sign in (or save credentials) and run `/reload` (or start a new session) to offer them.
+Ask for one of them in your prompt: "use `openai:gpt-5.6` for the review". There is no setting for this. Omitting
+`model` keeps the delegate's existing default, and with no other usable saved model nothing changes. A
 sub-agent sends its task and any files it reads to the provider of the model it runs on. The
 list is read when Pax starts or the plugin reloads, in name order, so it changes only when your saved models
 do: `/reload` after `/model add` offers a new one. It carries no descriptions; use **Sub-agent models** for those.
@@ -3921,9 +3932,10 @@ reads the message from stdin. The model reads it as a peer message from the name
 gives (default `cli`), never as your words, so it cannot run a `/command` or `!` line, answer
 an open question or approval, or carry your approvals. It prints how the session took it:
 
-- `started`: the session was idle, and starts a turn on it.
-- `queued`: with `--when-idle`, a turn runs, and reads it before it ends, without touching your queued input
-  or draft. While the turn waits for you, it adds what it waits for.
+- `started`: the session was idle (and not paused after a user interrupt), and starts a turn on it.
+- `queued`: with `--when-idle`, a turn runs and reads it before it ends, without touching your queued input
+  or draft, or the session is paused after a user interrupt and holds it until the user resumes. While a turn
+  waits for you, it adds what it waits for.
 - `steered`: the session accepts it for the next feasible model request or, if the run has none
   left, the next turn. This is the default while a turn runs; `--steer` asks for it explicitly.
 

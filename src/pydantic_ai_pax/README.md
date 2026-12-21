@@ -145,7 +145,7 @@ A few keys to know:
 |---|---|
 | <kbd>Enter</kbd> | Send. While Pax works, <kbd>Enter</kbd> steers your message into the running turn at its next model request. |
 | <kbd>Alt</kbd>+<kbd>Enter</kbd> (<kbd>Option</kbd>+<kbd>Enter</kbd>; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> on [Windows](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#windows-terminal)) | Follow-up: while Pax works, queue your message as a separate turn after the current one. |
-| <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Stop the current turn. Your draft stays; queued messages run next with a hand-over line, and a stray <kbd>Esc</kbd> within 1.5s warns instead of cancelling them. |
+| <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Stop the current turn. Your draft stays; queued messages run next with a hand-over line, and a stray <kbd>Esc</kbd> within 1.5s warns instead of cancelling them. With nothing queued, automated wake-ups pause until you press <kbd>Enter</kbd> or send a prompt. |
 | <kbd>Up</kbd> | Edit a queued message. <kbd>Esc</kbd> stops editing; clear it to remove it. |
 | <kbd>Ctrl</kbd>+<kbd>N</kbd> | Steer the oldest queued message into the running turn, keeping your draft. |
 | <kbd>Esc</kbd> <kbd>Esc</kbd> | Rewind to an earlier prompt ([see below](#rewind-a-conversation)). |
@@ -207,8 +207,8 @@ remove it. Changes apply from your next prompt, with no restart.
 
 These are on from the start:
 
-- `coder`: the file and shell tools, delegating tasks to sub-agents (on any saved `/model` model, or
-  a configured sub-agent model menu), Agent Skills, and repo-scoped conversation search
+- `coder`: the file and shell tools, delegating tasks to sub-agents (on any saved `/model` model
+  whose account or profile has credentials, or a configured sub-agent model menu), Agent Skills, and repo-scoped conversation search
   (`search_conversation_history`). A turn that reaches `run.request_limit` in the
   main run ends with a final answer instead of an error (reaching the limit inside a `delegate_task`
   child still raises). Separately enable a read-only `Review`
@@ -297,6 +297,13 @@ delivered automatically when the call completes (waking an idle session). Open `
 check status or stop a backgrounded tool call with <kbd>Ctrl</kbd>+<kbd>X</kbd> or `/tasks stop ID`
 (which notifies the model). Closing or switching conversations cancels still-running calls and
 writes unresolved or undelivered tool outcomes into saved history so resumed sessions see them.
+
+A background delegated task's report that arrives after its turn ended, or while Pax is idle, also
+starts one automated turn that arrives unprompted and costs tokens, with or without a terminal
+(`--web` too). A report still undelivered 30 seconds after its task finished shows
+`! N undelivered task reports` in the live panel until it is delivered. `/tasks` marks undelivered
+rows and shows their report; a child's report whose parent task already finished reaches that
+parent only when it is resumed.
 
 ### Questions from the model
 

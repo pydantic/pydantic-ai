@@ -200,8 +200,11 @@ _TASK_MODELS: ContextVar[AsyncExitStack | None] = ContextVar('pax_task_models', 
 """The models a task prompt resolves, closed once it and the tasks running when it ends have settled."""
 _SUPPRESSED_FALLBACK: ContextVar[frozenset[object]] = ContextVar('pax_suppressed_fallback', default=frozenset())
 """The `_reselect` tokens of session `SelectionFallback`s to keep off for one override run (core runs a per-run
-copy, which shares the token). Delegated tasks run under a child id and keep the session fallback.
+copy, which shares the token). Delegated tasks run under a child id and keep the session fallback, unless the turn
+hands them its own through `_ACTIVE_FALLBACK`.
 """
+_ACTIVE_FALLBACK: ContextVar['SelectionFallback[object] | None'] = ContextVar('pax_active_fallback', default=None)
+"""The active turn's `SelectionFallback`, inherited by delegates via `InheritedSelectionFallback`."""
 
 
 @contextmanager
@@ -214,6 +217,15 @@ def _suppressed_fallback(suppressed: frozenset[object]) -> Generator[None]:
         yield
     finally:
         _SUPPRESSED_FALLBACK.reset(token)
+
+
+@contextmanager
+def _active_fallback(fallback: 'SelectionFallback[object] | None') -> Generator[None]:
+    token = _ACTIVE_FALLBACK.set(fallback)
+    try:
+        yield
+    finally:
+        _ACTIVE_FALLBACK.reset(token)
 
 
 async def workspace_authority(directory: str | Path) -> Authority:
@@ -959,6 +971,18 @@ class SelectionFallback(ModelFallback[DepsT]):
         self._judged_step = None
         self._on_selection = False
 
+    @property
+    def token(self) -> object:
+        """Identity token shared by this fallback and its per-run or delegate copies."""
+        return self._reselect
+
+    def for_delegate(self) -> 'SelectionFallback[object]':
+        """A `SelectionFallback` sharing this selection's identity and ran-as map, usable by any delegate."""
+        copy: SelectionFallback[object] = SelectionFallback(*(model for model in self.models if isinstance(model, str)))
+        copy._reselect = self._reselect
+        copy._ran_as = self._ran_as
+        return copy
+
     def suppression_token(self, models: Sequence[str]) -> object | None:
         """This fallback's token when any of `models` is in the selection, else `None`.
 
@@ -974,6 +998,11 @@ class SelectionFallback(ModelFallback[DepsT]):
         model = _unwrapped(model)
         return next((name for ref, name in self._ran_as if ref() is model), None)
 
+    def _kept_in_child(self) -> bool:
+        """Whether a delegated task keeps this suppressed fallback: yes, unless the turn hands it another one."""
+        active = _ACTIVE_FALLBACK.get()
+        return DelegationTasks.child_id() is not None and (active is None or active.token is self._reselect)
+
     async def prepare_model_request(
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
@@ -982,7 +1011,7 @@ class SelectionFallback(ModelFallback[DepsT]):
         if self._judged_step != ctx.run_step:
             self._judged_step = ctx.run_step
             self._on_selection = name in self.selection and (
-                self._reselect not in _SUPPRESSED_FALLBACK.get() or DelegationTasks.child_id() is not None
+                self._reselect not in _SUPPRESSED_FALLBACK.get() or self._kept_in_child()
             )
         if known is None and name is not None:
             # Recorded even off-selection: a delegated task inherits this instance and is named by it.
@@ -1008,6 +1037,32 @@ class SelectionFallback(ModelFallback[DepsT]):
         if not self._on_selection:
             return response
         return await super().after_model_request(ctx, request_context=request_context, response=response)
+
+
+@dataclass
+class InheritedSelectionFallback(AbstractCapability[object]):
+    """Attach the parent session's active `SelectionFallback` (and resolver when needed) to non-`self` delegates."""
+
+    resolve_model: 'ModelNameResolver | None' = None
+
+    async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
+        fallback = _ACTIVE_FALLBACK.get()
+        if fallback is None:
+            return CombinedCapability([])
+        bound: list[object] = []
+        if ctx.agent is not None:  # pragma: no branch
+            ctx.agent.root_capability.apply(bound.append)
+        if any(isinstance(cap, SelectionFallback) and cap.token is fallback.token for cap in bound):
+            return CombinedCapability([])
+        child_fallback = await fallback.for_run(ctx)
+        if self.resolve_model is not None:
+            resolve = self.resolve_model
+
+            async def _resolve(_ctx: ModelResolutionContext[object], model_id: str) -> Model | None:
+                return await resolve_model_name(resolve, model_id)
+
+            return CombinedCapability([SessionModels[object](_resolve), child_fallback])
+        return child_fallback
 
 
 ModelNameResolver = Callable[[str], Model | str | Awaitable[Model | str]]
@@ -3457,7 +3512,17 @@ class Session(Generic[DepsT, OutputT]):
         suppressed: frozenset[object] = frozenset()
         if model is not None and (token := self._reselect_for_override(active_models)) is not None:
             suppressed = frozenset({token})
-        with _suppressed_fallback(suppressed):
+        override_fallback: SelectionFallback[object] | None = next(
+            (c.for_delegate() for c in capabilities if isinstance(c, SelectionFallback)), None
+        )
+        delegate_fallback = (
+            override_fallback
+            if override_fallback is not None
+            else self._bound_fallback.for_delegate()
+            if self._bound_fallback is not None
+            else None
+        )
+        with _suppressed_fallback(suppressed), _active_fallback(delegate_fallback):
             return await self.agent.run(
                 content,
                 deps=self.deps,

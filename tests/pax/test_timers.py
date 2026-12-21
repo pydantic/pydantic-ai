@@ -813,3 +813,113 @@ async def test_a_registry_that_fails_to_open_fails_session_start(monkeypatch: py
     with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(RuntimeError, match='cannot open'):
         await plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
     await plugin.on_session_end(SessionEnd(reason='exit'))
+
+
+async def test_timer_and_peer_wakes_are_held_after_user_interrupt_until_next_prompt(tmp_path: Path) -> None:
+    """After Esc/interrupt, timers and peer messages do not restart the agent until the user sends input.
+
+    Not a VCR test: `FunctionModel` streams locally and `FakeClock` drives timer scheduling with no provider request.
+    """
+    clock = FakeClock()
+    streaming = anyio.Event()
+    resumed = anyio.Event()
+    after_resume = anyio.Event()
+    calls = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield 'working '
+            streaming.set()
+            await anyio.sleep_forever()
+        if calls == 2:
+            yield 'resumed'
+            resumed.set()
+            return
+        yield 'later-timer'
+        after_resume.set()
+
+    output = StringIO()
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream), deps_type=type(None)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=output, width=200),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=(PluginSettings(id='timers', factory='pydantic_ai_pax.builtin_plugins.timers'),),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    shell.shown_in(None)
+    await shell.loader.load_all()
+    plugin = _timers_plugin(shell)
+    plugin.timers.clock = clock
+    plugin.timers.sleep = clock.sleep
+    conversation_id = shell.session.summary.id
+
+    def fired() -> list[str]:
+        return [
+            part.content
+            for message in shell.session.messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, TimerFiredPart)
+        ]
+
+    def peers() -> list[tuple[str, str]]:
+        return [
+            (part.sender, part.content)
+            for message in shell.session.messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, PeerMessagePart)
+        ]
+
+    async def drive() -> None:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            shell.send_input('start')
+            await streaming.wait()
+            plugin.timers.schedule(prompt='Check status', delay_seconds=10, conversation_id=conversation_id)
+            assert shell.interrupts.cancel(exit_on_repeat=False)
+            await _wait_until_idle(shell)
+            # Timer firing after Esc must NOT restart the agent.
+            await clock.advance(10)
+            # Peer message after Esc is queued rather than starting an unsolicited turn.
+            assert shell.send_message('peer ping', sender='alice') == 'queued'
+            for _ in range(200):
+                await anyio.lowlevel.checkpoint()
+            shell.wake()
+            for _ in range(200):
+                await anyio.lowlevel.checkpoint()
+            assert calls == 1
+            # Without an editor only a prompt resumes, and later wakes don't repeat the line.
+            assert output.getvalue().count('Send a prompt to continue.') == 2
+            assert 'Enter continues' not in output.getvalue()
+            assert plugin.timers.waiting(conversation_id=conversation_id)
+            # Next user prompt delivers held items and lifts the interrupt hold.
+            shell.send_input('carry on')
+            await resumed.wait()
+            await _wait_until_idle(shell)
+            assert fired() == ['Check status']
+            assert peers() == [('alice', 'peer ping')]
+            # After user resumed, a new timer wakes normally again.
+            plugin.timers.schedule(prompt='Later check', delay_seconds=5, conversation_id=conversation_id)
+            await clock.advance(5)
+            await after_resume.wait()
+            await _wait_until_idle(shell)
+            shell.send_input('/exit')
+
+    reason = None
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(drive)
+        reason = await shell.loop()
+
+    assert reason == 'exit'
+    await shell.close(reason)
+    assert calls == 3
+    assert fired() == ['Check status', 'Later check']
+    assert peers() == [('alice', 'peer ping')]
