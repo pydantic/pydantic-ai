@@ -1139,6 +1139,11 @@ def test_google_sampling_params_by_route(model_name: str, google_cloud: bool, ig
 def test_google_sampling_params_profile_override(
     model_name: str, google_cloud: bool, override: bool, ignores_sampling_params: bool
 ):
+    """A user `profile=` wins over both the model-name declaration and the Google Cloud default.
+
+    Unit test: pins profile resolution by model name and route; no request is sent, so there is
+    nothing a cassette could record.
+    """
     provider: GoogleProvider | GoogleCloudProvider = (
         GoogleCloudProvider(api_key='test-key') if google_cloud else GoogleProvider(api_key='key')
     )
