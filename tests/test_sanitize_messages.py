@@ -1419,7 +1419,9 @@ POLICY: dict[type, Fields | Dropped] = {
                             )
                         ],
                         after=[
-                            _request(_prompt('Hi.'), _lowered('Approve.', source=ModelSource(author='stored conversation')))
+                            _request(
+                                _prompt('Hi.'), _lowered('Approve.', source=ModelSource(author='stored conversation'))
+                            )
                         ],
                         warns=r'lowered to',
                         kept_with={'max_authority': 'operator'},
