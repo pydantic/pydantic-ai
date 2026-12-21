@@ -900,8 +900,9 @@ _(This example is complete, it can be run "as is")_
     `validation_alias=AliasChoices('order_id', 'orderId')` for a field with only a `serialization_alias`), so
     `typed_content` reads the stored values. For a model you can't change, store the history with
     `ModelMessagesTypeAdapter.dump_json(messages, by_alias=True)`: the text stays the same, but a field that
-    doesn't validate by its alias reloads into `typed_content` with its default instead of the stored value.
-    The same setting keeps the aliases in the [AG-UI adapter](ui/overview.md)'s tool results, and lets a
+    doesn't validate by its alias doesn't reload as that model: it takes its default instead of the stored
+    value, or, with no default, `typed_content` is the stored mapping.
+    The same setting keeps the aliases in the [AG-UI adapter](ui/ag-ui.md)'s tool results, and lets a
     metadata model reload into `typed_metadata`.
 
     Citations are saved with the messages, and some are sent back to the provider that produced them. See

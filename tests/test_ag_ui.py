@@ -18,7 +18,8 @@ from unittest.mock import MagicMock
 
 import pytest
 from dirty_equals import IsJson, IsPartialDict
-from pydantic import BaseModel, Field, Json, JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, Json, JsonValue, TypeAdapter, ValidationError
+from pydantic.alias_generators import to_camel
 from pydantic_core import to_jsonable_python
 from pytest_mock import MockerFixture
 
@@ -199,6 +200,7 @@ with try_import() as imports_successful:
         INTERRUPT_ID_PREFIX,
         REASONING_MESSAGE_ROLE,
         detect_ag_ui_version,
+        dump_tool_return_content,
         parse_ag_ui_version,
     )
 
@@ -9616,6 +9618,17 @@ def test_detect_ag_ui_version_old(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr('pydantic_ai.ui.ag_ui._utils.importlib.metadata.version', _return_old_version)
     assert detect_ag_ui_version() == snapshot('0.1.10')
+
+
+def test_dump_tool_return_content_keeps_serialization_aliases_of_recipe_model() -> None:
+    """A `serialize_by_alias=True` model dumps its aliases as an AG-UI tool result, not its field names."""
+
+    class AliasedResult(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True, serialize_by_alias=True)
+
+        order_id: int
+
+    assert dump_tool_return_content(AliasedResult(order_id=7)) == '{"orderId":7}'
 
 
 def test_dump_messages_text_content() -> None:

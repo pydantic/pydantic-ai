@@ -19,7 +19,7 @@ from types import FrameType
 from typing import Annotated, Any, Literal, cast, get_args, get_origin, overload
 
 import pytest
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from pydantic.alias_generators import to_camel
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
 
@@ -2235,30 +2235,32 @@ def test_tool_return_aliased_model_keeps_aliases_through_stored_history():
 
     Pins the recipe documented in [message history](../docs/message-history.md): the model-facing text is
     the same before and after a round trip through `ModelMessagesTypeAdapter` and `ConversationTypeAdapter`,
-    `typed_content` and `typed_metadata` read the stored values back, and the AG-UI adapter dumps the
-    aliases too.
+    and `typed_content` and `typed_metadata` read the stored values back — including `line_id`, a field with
+    only a `serialization_alias`, made to validate by its alias as the recipe says.
     """
-    from pydantic_ai.ui.ag_ui._utils import dump_tool_return_content
 
     class AliasedResult(BaseModel):
         model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True, serialize_by_alias=True)
 
         order_id: int
+        line_id: int = Field(
+            default=0,
+            validation_alias=AliasChoices('line_id', 'lineId'),
+            serialization_alias='lineId',
+        )
 
     kind = ToolKind('probe', 'aliased', content=AliasedResult, metadata=AliasedResult)
 
     class AliasedReturnPart(ToolReturnPart[AliasedResult, AliasedResult], kind=kind):
         pass
 
-    content = AliasedResult(order_id=7)
-    part = AliasedReturnPart(tool_name='t', content=content, tool_call_id='c', metadata=AliasedResult(order_id=7))
+    content = AliasedResult(order_id=7, line_id=3)
+    part = AliasedReturnPart(tool_name='t', content=content, tool_call_id='c', metadata=content)
     messages: list[ModelMessage] = [ModelRequest(parts=[part])]
-
-    assert dump_tool_return_content(content) == '{"orderId":7}'
 
     loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
     reloaded = message_part(loaded, ToolReturnPart)
-    assert reloaded.model_response_str() == part.model_response_str() == '{"orderId":7}'
+    assert reloaded.model_response_str() == part.model_response_str() == '{"orderId":7,"lineId":3}'
     assert reloaded.typed_content == content
     assert reloaded.typed_metadata == content
 
@@ -2266,7 +2268,7 @@ def test_tool_return_aliased_model_keeps_aliases_through_stored_history():
         ConversationTypeAdapter.dump_json(Conversation(messages=messages))
     )
     carried = message_part(conversation.messages, ToolReturnPart)
-    assert carried.model_response_str() == '{"orderId":7}'
+    assert carried.model_response_str() == '{"orderId":7,"lineId":3}'
     assert carried.typed_content == content
     assert carried.typed_metadata == content
 
