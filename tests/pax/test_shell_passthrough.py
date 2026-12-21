@@ -611,7 +611,8 @@ def test_output_limit_counts_characters_and_marks_truncation_once(monkeypatch: p
     output.pipe_connection_lost(2, None)
     assert output.stdout.getvalue() == 'été\n[Output truncated after 3 characters]\n'
     assert output.stderr.getvalue() == 'err'
-    assert console_output.getvalue() == 'été!moreerr'
+    # All of it shows, with one line where the model's copy of stdout ends.
+    assert console_output.getvalue() == 'été\n[stdout past 3 characters is shown, not sent to the model]\n!moreerr'
 
 
 def test_decodes_split_and_invalid_utf8() -> None:
