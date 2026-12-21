@@ -648,7 +648,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::_capability_operation_schema"
       ]
     },
-    "FunctionSchema.has_labelled_union_secret": {
+    "FunctionSchema.has_gated_secret_dump": {
       "engines": [
         "durable_exec"
       ],
@@ -656,7 +656,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_engine_support.py::labelled_union_secret_dump"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_engine_support.py::gated_secret_dump"
       ]
     },
     "FunctionSchema.revalidate": {

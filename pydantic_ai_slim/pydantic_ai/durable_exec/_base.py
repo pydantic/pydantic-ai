@@ -125,7 +125,7 @@ from ._capability_operation import (
     operation_capability,
     recover_capability,
 )
-from ._engine_support import dump_function_call_args, labelled_union_secret_dump
+from ._engine_support import dump_function_call_args, gated_secret_dump
 from ._operation import (
     CacheIdentity,
     CapabilityOperationId,
@@ -443,7 +443,7 @@ LABELLED_UNION_SECRET_PATCH = 'pydantic_ai:labelled_union_secret_dump'
 
 A history recorded before sent those secrets masked, so its tool call's recorded input holds the mask. Engines with a
 patch primitive (Temporal, DBOS) dump only where it is set, so a replay of such a history hands the tool call the
-input it recorded. Asked at each tool call, before its arguments are dumped.
+input it recorded. Asked only when a tool's dump is gated, before its arguments are dumped.
 """
 
 _CONVERSATION_ID_NAMESPACE = uuid.UUID('b4a5470b-7dc5-4744-b6d4-27f7c81a3775')
@@ -2483,12 +2483,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             config: Any,
         ) -> Any:
             patched = (
-                await replay_patched(ctx, LABELLED_UNION_SECRET_PATCH)
-                if labelled_union_secret_dump(toolset, tool)
-                else True
+                await replay_patched(ctx, LABELLED_UNION_SECRET_PATCH) if gated_secret_dump(toolset, tool) else True
             )
             tool_args = dump_function_call_args(
-                backend.parameter_transports, toolset, tool, tool_args, gate_labelled_dumps=patched
+                backend.parameter_transports, toolset, tool, tool_args, gate_secret_dumps=patched
             )
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await call_tool(
@@ -2505,12 +2503,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             config: Any,
         ) -> None:
             patched = (
-                await replay_patched(ctx, LABELLED_UNION_SECRET_PATCH)
-                if labelled_union_secret_dump(toolset, tool)
-                else True
+                await replay_patched(ctx, LABELLED_UNION_SECRET_PATCH) if gated_secret_dump(toolset, tool) else True
             )
             tool_args = dump_function_call_args(
-                backend.parameter_transports, toolset, tool, tool_args, gate_labelled_dumps=patched
+                backend.parameter_transports, toolset, tool, tool_args, gate_secret_dumps=patched
             )
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await validate_args(
