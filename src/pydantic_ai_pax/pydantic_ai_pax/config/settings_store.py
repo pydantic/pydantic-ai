@@ -387,7 +387,7 @@ class SettingsStore:
                     continue
                 if key not in before:
                     raise ValueError(
-                        f'Cannot duplicate {source!r}: {name!r} inherits a different {key}. '
+                        f'Cannot duplicate {source!r}: {name!r} inherits a different {key!r}. '
                         'Set explicit connection settings first. Nothing was changed.'
                     )
                 settings[key] = before[key]
