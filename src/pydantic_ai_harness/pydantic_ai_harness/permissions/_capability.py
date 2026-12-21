@@ -20,9 +20,10 @@ from typing_extensions import TypedDict
 from pydantic_ai._enqueue import register_acted_on_metadata
 from pydantic_ai._run_context import set_permission_layers  # Private core waiver, #18151.
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import leaf_capabilities
 from pydantic_ai.durable_exec import DurableRunContext
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
 from pydantic_ai.messages import (
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -85,6 +86,13 @@ _STRICTNESS: dict[PermissionMode, int] = {'full': 0, 'auto': 1, 'read-only': 2}
 
 _FILE_SYSTEM_KINDS = frozenset(kind.id for kind in FILE_SYSTEM_TOOL_KINDS.values())
 """The kinds of `FileSystem`'s tools, whose `path` argument names a file in the workspace."""
+
+_RESOLVED_PATHS_PATCH = 'pydantic_ai_harness.permissions.resolved_paths'
+"""Matching path rules against the file a call reaches, and keying remembered approvals on the workspace.
+
+Both look up the workspace, in durable units a run recorded before doesn't have, and a remembered approval recorded
+before holds no workspace: such a run replays with neither, as it ran.
+"""
 
 
 PermissionAction = Literal['command', 'write', 'tool']
@@ -409,6 +417,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
             raise UserError(f'Permissions.ask_commands has an invalid pattern: {error}') from error
         self._protected_rules = tuple(PermissionRule[AgentDepsT]('ask', command=c) for c in self.protected_commands)
 
+    def durable_traits(self) -> DurableTraits:
+        """The replay patch for resolved paths, asked at the start of a run, before any call is decided."""
+        return DurableTraits(replay_patches=(_RESOLVED_PATHS_PATCH,))
+
     @classmethod
     def get_serialization_name(cls) -> str | None:
         """Return the stable name used in agent specs."""
@@ -706,6 +718,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
             tool_def.tool_kind not in _FILE_SYSTEM_KINDS
             or not isinstance(path, str)
             or not any(rule.verdict != 'allow' and 'path' in rule.args for rule in (*self.managed_rules, *self.rules))
+            or not await replay_patched(ctx, _RESOLVED_PATHS_PATCH)
             or (root := await working_dir(workspace)) is None
         ):
             return {}
@@ -1107,6 +1120,8 @@ async def _remembered_as(ctx: RunContext[Any], asked: _Asked) -> tuple[Workspace
     The subject stays the path as written: a tool such as an editor's `write_file` may resolve it against another
     directory than the workspace's, so the target alone mustn't let a differently written path run unasked.
     """
+    if not await replay_patched(ctx, _RESOLVED_PATHS_PATCH):
+        return None, None
     workspace = ctx.workspace
     target = None
     if asked.action == 'write':

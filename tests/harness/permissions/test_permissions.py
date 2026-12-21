@@ -32,7 +32,7 @@ from pydantic_ai.capabilities import (
     ValidatedToolArgs,
     WrapperCapability,
 )
-from pydantic_ai.durable_exec import DurableRunContext
+from pydantic_ai.durable_exec import DurableRunContext, WorkspaceCall
 from pydantic_ai.exceptions import ApprovalRequired, UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -5651,6 +5651,86 @@ class TestRulesMatchTheFileACallReaches:
 
         assert isinstance(result.output, DeferredToolRequests)
         assert not (tmp_path / 'notes' / 'a.txt').exists()
+
+
+class _PatchAnswering(RecordingDurability):
+    """A durable engine answering every replay patch with `patched`: `False` for a run recorded before the change."""
+
+    def __init__(self, *, patched: bool) -> None:
+        super().__init__(name='durable')
+        self.patched = patched
+
+    async def _patched(self, patch_id: str) -> bool:
+        self.calls.append(('patch', (patch_id,)))
+        return self.patched
+
+    def realpaths(self) -> list[str]:
+        """The paths the run looked up symlinks in, each a durable unit of its own."""
+        return [
+            call.path
+            for _, (call, *_) in self.calls
+            if isinstance(call, WorkspaceCall) and call.method == 'realpath'
+        ]
+
+
+class TestARunRecordedBeforeResolvedPaths:
+    """A durable run recorded before resolved paths replays without the workspace lookups they add."""
+
+    @pytest.mark.parametrize('recorded_before', [False, True], ids=['new', 'recorded-before'])
+    async def test_a_path_rule_looks_up_the_file_only_in_a_new_run(self, tmp_path: Path, recorded_before: bool) -> None:
+        (tmp_path / 'export').mkdir()
+        (tmp_path / 'link').symlink_to('export')
+        durability = _PatchAnswering(patched=not recorded_before)
+        rules = [PermissionRule[None]('ask', tools=['write_file'], args={'path': 'export/*'})]
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('write_file', {'path': 'link/a.txt', 'content': 'x'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                durability,
+                LocalWorkspace(tmp_path),
+                FileSystem(),
+                Permissions('read-only', rules=rules),
+            ],
+        )
+
+        result = await agent.run('go')
+
+        # Held either way, by the rule in a new run and by the mode in one recorded before, so the write never runs.
+        assert isinstance(result.output, DeferredToolRequests)
+        assert ('patch', ('pydantic_ai_harness.permissions.resolved_paths',)) in durability.calls
+        assert bool(durability.realpaths()) is not recorded_before
+
+    @pytest.mark.parametrize('recorded_before', [False, True], ids=['new', 'recorded-before'])
+    async def test_a_remembered_approval_keeps_its_old_entry_in_a_run_recorded_before(
+        self, tmp_path: Path, recorded_before: bool
+    ) -> None:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'echo hi'})])
+
+        person = _Person(*[PermissionDecision(approved=True, remember=True)] * 2)
+        agent = Agent[None, str](
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[
+                _PatchAnswering(patched=not recorded_before),
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                Permissions('read-only'),
+                HandleDeferredToolCalls[None](handler=lambda ctx, requests: ask_permissions(requests, person)),
+            ],
+        )
+
+        first = await agent.run('go', conversation_id='c')
+        await agent.run('again', message_history=first.all_messages(), conversation_id='c')
+
+        entry: dict[str, object] = {'conversation_id': 'c', 'subject': 'echo hi'}
+        if not recorded_before:
+            entry['workspace'] = {'provider': 'local', 'id': str(tmp_path)}
+        assert _return_metadata(first.all_messages()) == [{'__pydantic_ai__': {'permissions': entry}}]
+        assert len(person.asked) == 1
 
 
 class TestRememberedApprovalsHoldInTheirWorkspace:
