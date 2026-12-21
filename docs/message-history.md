@@ -900,14 +900,16 @@ _(This example is complete, it can be run "as is")_
     `model_config`, which changes every dump of that model, not only Pydantic AI's. Let each field validate
     by its name and its alias too (`validate_by_name=True`, plus
     `validation_alias=AliasChoices('order_id', 'orderId')` for a field with only a `serialization_alias`), so
-    [`typed_content`][pydantic_ai.messages.BaseToolReturnPart.typed_content] reads the stored values. For a
+    the [`typed_content`][pydantic_ai.messages.BaseToolReturnPart.typed_content] of a
+    [typed tool part](tools-advanced.md#typed-tool-parts) reads the stored values. For a
     model you can't change, store the history with
     `ModelMessagesTypeAdapter.dump_json(messages, by_alias=True)`: the text stays the same, but a field that
     doesn't validate by its alias takes its default instead of the stored value. With no default, the part
-    doesn't reload as that model, and `typed_content` is the stored mapping.
+    doesn't reload as that model — it stays a base part, and its `typed_content` is the stored mapping.
     Only `serialize_by_alias=True` keeps the aliases in the [AG-UI adapter](ui/ag-ui.md)'s tool results;
-    `by_alias=True` on a dump doesn't reach it. Either setting lets a metadata model reload into
-    [`typed_metadata`][pydantic_ai.messages.BaseToolReturnPart.typed_metadata].
+    `by_alias=True` on a dump doesn't reach it. For a metadata model that validates only by its alias, either
+    setting lets it reload into [`typed_metadata`][pydantic_ai.messages.BaseToolReturnPart.typed_metadata];
+    otherwise the `by_alias=True` caveat above applies to metadata too.
 
     Citations are saved with the messages, and some are sent back to the provider that produced them. See
     [citations in message history](citations.md#citations-in-message-history).
