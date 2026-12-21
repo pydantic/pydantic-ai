@@ -6482,10 +6482,11 @@ _TOOL_NAME_CHARACTERS = re.compile(r'[a-zA-Z0-9_-]+')
 def _check_tool_name_characters(model_name: str, profile: ModelProfile, params: ModelRequestParameters) -> None:
     """Raise when the profile restricts tool name characters and a sent tool's name uses another character.
 
-    The providers that set the flag answer such a request with a 400 that names neither the tool nor where it
-    came from (#17155), so the failure is raised here instead, naming the tool (and its toolset, when one is set)
-    and how to rename it. `ModelFeatureUnsupportedError`, not a plain `UserError`, so a `FallbackModel` still
-    falls back to a model that accepts the name, as it did when the provider's 400 fell back.
+    OpenAI and Anthropic answer such a request with a 400 that names neither the tool nor where it came from
+    (#17155); Bedrock's 400 quotes the name but still leaves the toolset unnamed. The failure is raised here
+    instead, naming the tool (and its toolset, when one is set) and how to rename it.
+    `ModelFeatureUnsupportedError`, not a plain `UserError`, so a `FallbackModel` still falls back to a model
+    that accepts the name, as it did when the provider's 400 fell back.
     """
     if not profile.get('restricts_tool_name_characters', False):
         return

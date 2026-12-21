@@ -1261,8 +1261,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 profile, AnthropicModelProfile(json_schema_transformer=_ClaudeAPIJsonSchemaTransformer)
             )
 
-        # Extracted for complexity: this function was already at the limit before these two defaults
-        # (agent_docs/complexity.md, extract a method).
+        # Separate method to keep this function under the complexity limit (agent_docs/complexity.md#extract-a-method).
         return self._restrict_characters_for_plain_client(profile, client)
 
     def _restrict_characters_for_plain_client(
@@ -1283,8 +1282,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 profile,
                 # Absent from `DEFAULT_PROFILE` on purpose, as above. A tool name outside
                 # `^[a-zA-Z0-9_-]{1,128}$` was rejected by the Claude API, directly and through the Gateway,
-                # and not checked on the other clients:
-                # https://github.com/pydantic/pydantic-ai/issues/17155
+                # and not checked on the other clients: https://github.com/pydantic/pydantic-ai/issues/17155
+                # The Messages API reference states the pattern for `tools[].name`:
+                # https://platform.claude.com/docs/en/api/messages
                 AnthropicModelProfile(restricts_tool_name_characters=type(client) is AsyncAnthropic),
             )
         return profile

@@ -806,7 +806,9 @@ def _strip_builtin_tools(profile: ModelProfile | None) -> ModelProfile:
 
 
 def _converse_tool_name_profile() -> ModelProfile:
-    # The Converse API's `ToolName` shape allows only `[a-zA-Z0-9_-]+` (botocore's service model), and Converse
+    # The Converse API's `ToolName` shape allows only `[a-zA-Z0-9_-]+` (botocore's bedrock-runtime service
+    # model; the Converse API reference documents `ToolSpecification`:
+    # https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html), and Converse
     # rejects a dotted name live on Claude and Nova models alike:
     # https://github.com/pydantic/pydantic-ai/issues/17155#issuecomment-7807200702
     return ModelProfile(restricts_tool_name_characters=True)
