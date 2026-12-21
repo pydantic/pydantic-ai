@@ -1265,9 +1265,9 @@ print(agent.run_sync('Research', usage_limits=UsageLimits(request_limit=2)).outp
 ```
 
 - Triggers on `request_limit` (the last allowed request), `tool_calls_limit` (fewer calls left than the
-  largest batch so far), input/output/total token and `cost_limit` limits (projected from the run's
+  most one step made so far, a `CodeMode` script's calls included), input/output/total token and `cost_limit` limits (projected from the run's
   responses), and the run's `timeout=` (`'timeout'`). `per_request_input_tokens_limit` is not projected.
-  `timeout_margin` (default `0.0`) keeps extra seconds in reserve; `None` turns the time trigger off. A larger batch that goes over
+  `timeout_margin` (default `0.0`) keeps extra seconds in reserve; `None` turns the time trigger off. A larger step that goes over
   `tool_calls_limit` still raises. With no `usage_limits`, the default `request_limit=50` applies.
 - `wrapped_up_by(result.new_messages())` returns the `LimitName` that cut the run short, or `None`; it reads
   the `WrapUpPart` on the final request, found by type.

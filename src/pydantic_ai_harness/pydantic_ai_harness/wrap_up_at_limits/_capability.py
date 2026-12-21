@@ -83,6 +83,17 @@ class _Timing:
 
 
 @dataclass
+class _ToolCalls:
+    """How many tool calls a run's steps made, to reserve the next step's by."""
+
+    last_used: int | None = None
+    """The run's `usage.tool_calls` at its previous request."""
+
+    largest_step: int = 0
+    """The most tool calls one step made, from one request to the next, counting the calls tools made themselves."""
+
+
+@dataclass
 class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
     """End the run with a final answer instead of raising when a usage limit or the run's timeout would stop it.
 
@@ -122,6 +133,7 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
     # Only the model request hooks read and change it, in the run's own code, which a durable engine replays, so the
     # default `tool_access='refuse'` keeps it out of every durable unit's payload.
     _timing: ClassVar[CapabilityState[_Timing]] = CapabilityState(_Timing)
+    _tool_calls: ClassVar[CapabilityState[_ToolCalls]] = CapabilityState(_ToolCalls)
 
     def __post_init__(self) -> None:
         check_operator_text(self.prompt, what='`WrapUpAtLimits.prompt`')
@@ -218,10 +230,25 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
         time_up = self._record_time_and_check(ctx)
         if ctx.usage_limits is not None:
             prompt_tokens = len(self.prompt) // CHARS_PER_TOKEN
-            limit = _limit_reached(ctx.usage, ctx.usage_limits, _run_responses(messages, ctx.run_id), prompt_tokens)
+            largest_step = self._record_tool_calls(ctx)
+            responses = _run_responses(messages, ctx.run_id)
+            limit = _limit_reached(ctx.usage, ctx.usage_limits, responses, prompt_tokens, largest_step)
             if limit is not None:
                 return limit
         return 'timeout' if time_up else None
+
+    def _record_tool_calls(self, ctx: RunContext[AgentDepsT]) -> int:
+        """Record the run's tool calls so far, and return the most one step has made.
+
+        Counted from `usage.tool_calls`, which also counts the calls a tool makes itself, such as a `CodeMode` script's,
+        where the step's response holds a single call.
+        """
+        tool_calls = self._tool_calls(ctx)
+        used = ctx.usage.tool_calls
+        if tool_calls.last_used is not None:
+            tool_calls.largest_step = max(tool_calls.largest_step, used - tool_calls.last_used)
+        tool_calls.last_used = used
+        return tool_calls.largest_step
 
     def _record_time_and_check(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Record this request's time left, and say whether it fits this request's step but not a final response.
@@ -254,11 +281,11 @@ def _run_responses(messages: list[ModelMessage], run_id: str | None) -> list[Mod
 
 
 def _limit_reached(
-    usage: RunUsage, limits: UsageLimits, responses: list[ModelResponse], prompt_tokens: int
+    usage: RunUsage, limits: UsageLimits, responses: list[ModelResponse], prompt_tokens: int, largest_step: int
 ) -> LimitName | None:
     """The limit that leaves room for this request but not for a final one after it, if any.
 
-    A batch of tool calls is assumed to be as large as the largest so far, and the token use and cost
+    A step is assumed to make as many tool calls as the run's largest batch or step so far, and the token use and cost
     of both requests are projected from `responses`, the run's responses so far, plus the final
     request's `prompt_tokens`. Input grows with the history; each response's output is its own.
     """
@@ -266,7 +293,8 @@ def _limit_reached(
     if reserved is not None and reserved.request_limit is not None and usage.requests >= reserved.request_limit:
         return 'request_limit'
     largest_batch = max((len(r.tool_calls) for r in responses), default=0)
-    if limits.tool_calls_limit is not None and limits.tool_calls_limit - usage.tool_calls < max(1, largest_batch):
+    next_step = max(1, largest_batch, largest_step)
+    if limits.tool_calls_limit is not None and limits.tool_calls_limit - usage.tool_calls < next_step:
         return 'tool_calls_limit'
     projections: tuple[tuple[LimitName, int | None, int, int], ...] = (
         (

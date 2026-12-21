@@ -72,11 +72,11 @@ Two `WrapUpAtLimits` on one agent combine into one: the later custom `prompt` an
 | Limit | The final request |
 |---|---|
 | `request_limit` | The last request the limit allows |
-| `tool_calls_limit` | The first request after which the tool calls left are fewer than the run's largest batch so far, or none are left |
+| `tool_calls_limit` | The first request after which the tool calls left are fewer than the most the run has made in one step so far, counting the calls its tools made themselves, such as a `CodeMode` script's, or none are left |
 | `input_tokens_limit`, `output_tokens_limit`, `total_tokens_limit`, `cost_limit` | The first request after which a final request is projected to go over the limit |
 | The run's `timeout=` | The first request after which a final response is projected not to finish before the deadline |
 
-- A batch of tool calls larger than any before it that would go over `tool_calls_limit` still raises `UsageLimitExceeded`, before any of its calls run. Answering such a batch as not executed and wrapping up after it needs core to stop counting denied tool results against the limit ([#8840](https://github.com/pydantic/pydantic-ai/pull/8840)); the request stays open in [#11846](https://github.com/pydantic/pydantic-ai/issues/11846).
+- A step that makes more tool calls than any before it and would go over `tool_calls_limit` still raises `UsageLimitExceeded`: a batch before any of its calls run, a `CodeMode` script at the call that goes over. Answering such a batch as not executed and wrapping up after it needs core to stop counting denied tool results against the limit ([#8840](https://github.com/pydantic/pydantic-ai/pull/8840)); the request stays open in [#11846](https://github.com/pydantic/pydantic-ai/issues/11846).
 - Token use is projected from this run's responses. Input and total tokens are assumed to grow on each further request by as much as the last response grew over the one before, plus the final prompt; output tokens to be at most the largest response's. Cost is projected the same way as input tokens, from the cost of this run's priced responses, without the final prompt's; a response with no known cost isn't counted. A final request that uses more than projected still raises `UsageLimitExceeded`.
 - `per_request_input_tokens_limit` isn't projected, and raises as before.
 - If the final answer fails output validation, no request is left for the retry and the run raises `UsageLimitExceeded`.
