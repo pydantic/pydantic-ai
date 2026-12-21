@@ -96,7 +96,7 @@ The public description is [Composition and middleware semantics](../../../docs/c
 
 ### Lifecycle
 
-- `ctx.attributed_capability_id` names the capability the current work is attributed to, not necessarily the one that owns a tool. Application code can have no attribution. See `test_attributed_capability_id_names_the_capability_whose_hook_or_tool_is_running` in `tests/test_capabilities.py`. (#18169)
+- `ctx.attributed_capability_id` names the capability the current work is attributed to, not necessarily the one that owns a tool. Application code can have no attribution. It records provenance, not proof: don't authorize on it. Reading it raises a `UserError` in a durable unit that rebuilds the run context outside the run, such as a Temporal activity. See `test_attributed_capability_id_names_the_capability_whose_hook_or_tool_is_running` in `tests/test_capabilities.py`. (#18169)
 - `for_agent()` returns a bound copy and `for_run()` returns a per-run copy or `self`. Neither mutates `self`: one instance serves concurrent runs. (#4640, #6333)
 - Model and workspace selection run before `for_run()`, so it can use `ctx.workspace`, and one that changes the selected workspace is refused. A workspace that only exists on what `for_run()` returns is asked for afterwards, and only when nothing else supplied one. (#10528)
 - A copy from `for_agent()` or `for_run()` keeps the authority of the capability it came from. (#11935)
