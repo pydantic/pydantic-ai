@@ -3023,7 +3023,9 @@ Choose it to type your own answer instead of the suggested options, including fo
 multi-select questions. Enter submits nonblank text. Esc returns to the choices
 and keeps your draft; Ctrl+C declines the whole request. Backspace and arrow keys
 edit the text. Multiline paste is inserted as text and waits for Enter; it does
-not submit an answer or select choices. The conversation stays visible while you type. Custom answers
+not submit an answer or select choices. A paste on one of the choices is ignored, and so is the Enter
+right after it, so text pasted and sent into the terminal, such as a message another tool delivers,
+never approves a tool call or picks an answer; press Enter again to choose. The conversation stays visible while you type. Custom answers
 appear in the transcript and reach the model as a one-item list under the question's header.
 A question from a session the terminal does not show, such as one the browser opened, waits until
 you show that session there with `/resume` before the picker opens, so keys you type for the session
@@ -3040,6 +3042,7 @@ In the composer, sending text while a question waits offers **Answer this questi
 or **Queue follow-up** (`q`), naming the answer target. Enter does not choose for
 you. `r` toggles **Remember my choice**; `/input` changes or resets the preference
 later. Cancellation preserves the draft; a successful text answer clears it.
+Pasting while the choice is shown closes it and adds the pasted text to the draft.
 Question answers cannot carry images: queue an image-bearing draft instead.
 The setting remembers interaction preference only, never answer text or approval.
 Each subsequent question in a batch requires review or an explicit routing choice;
@@ -3117,7 +3120,7 @@ per run rather than bound to the agent. The model is told to do the work itself 
 Outside `full`, a change to Pax's own settings or the web orchestrator's state always asks, and only you can approve it, one call at a time
 (the question offers no **Approve for this session**): a file write to your
 [Pax folder](#files) (its settings database, credential files, and `plugins/`), to the database and `plugins/`
-folder `--database` names, to the files Pax keeps beside that database (`sessions.db`, `plan.db`, `sessions.repl/`, `work-logs/`, `input-history`, `telemetry.log`, `asyncio.log` and `pax.log`, the last three with their rotated copies), to any `.pax/` or `.clai/` folder, to the web orchestrator's chat file `orchestrator.json` or its workspace registry under your state folder (`$XDG_STATE_HOME/pydantic-ai-pax/`), to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
+folder `--database` names, to the files Pax keeps beside that database (`sessions.db`, `plan.db`, `sessions.repl/`, `work-logs/`, `input-history`, `telemetry.log`, `asyncio.log` and `pax.log`, the last three with their rotated copies), to any `.pax/` or `.clai/` folder, to the web orchestrator's chat file `orchestrator.json`, its workspace registry, or the `hooks/` folder pinned hooks run from, under your state folder (`$XDG_STATE_HOME/pydantic-ai-pax/`), to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
 repository's `.git/hooks/`, `.git/config` or worktree `config.worktree`, or a submodule's `config`, `config.worktree` or `hooks/` under `.git/modules/` or `.git/worktrees/*/modules/` (where `core.hooksPath` can move the hooks); a shell command
 that names one of these in an argument or redirection, unless it only reads them with a program such as `cat` or
 `grep`; `pax config set` or `reset`, `pax --login`, `pax plugins add`, `enable`, `disable`, or `remove`, `pax sessions send`, which can start a turn in another session, `pax sessions prune`, and `pax sessions compact`; and `git config`,
@@ -3548,8 +3551,12 @@ not a result. Pax delivers a settled child's report through core's native
 queued-message API, as the child's output in a
 `<pyai:data kind="subagents.task_output">` frame, never in system voice. Reports are not user
 instructions or permission grants, and the transcript, `/rewind` and the web
-history don't show them as prompts you typed. In the interactive stock CLI, a report
-that arrives while idle automatically continues the parent. No extra user prompt
+history don't show them as prompts you typed. Instead, each delivered report appears where the
+model receives it (before the model's reply, and on `/resume` and web reload) as a collapsible row
+showing the agent name, short task ID, outcome, and a one-line preview; press Ctrl+O in the
+interactive terminal or click the row in the web UI to expand the full report. In both the
+interactive stock CLI and served/web sessions, a report that arrives while idle (including after a
+restart or `/resume`) automatically wakes and continues the parent. No extra user prompt
 is needed, and your unfinished draft and queued input are preserved. Reports
 arriving during a turn use that run's queue; completed reports are not replayed.
 Nested children join their descendants and receive their reports before settling.

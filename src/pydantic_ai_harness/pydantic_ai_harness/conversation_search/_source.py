@@ -188,7 +188,7 @@ def _canonical_message(message: ModelMessage) -> ModelMessage:
             if isinstance(part, SystemPromptPart) and part.dynamic_ref
             else part
             for part in message.parts
-            if not isinstance(part, InstructionDeltaPart | InstructionBaselinePart)
+            if not is_bookkeeping(part)
         ]
         return replace(
             message,
@@ -244,7 +244,7 @@ def message_hash(message: ModelMessage) -> str:
     return hashlib.sha256(ModelMessagesTypeAdapter.dump_json([_canonical_message(message)])).hexdigest()
 
 
-def _kept_tail(record: list[str], snapshot: list[str]) -> tuple[int, int, int]:
+def kept_tail(record: Sequence[str], snapshot: Sequence[str]) -> tuple[int, int, int]:
     """Return where the newest messages of `record` still in `snapshot` end in each, and how many there are.
 
     They are the messages a compaction left alone: it edits, drops and adds messages ahead of the newest ones. Where
@@ -281,15 +281,25 @@ def part_hashes(message: ModelMessage) -> list[str]:
     the same text apart. A request's part is hashed alone, since compaction can move it to another request. The parts
     `message_hash` leaves out have no hash here either, and a message with no others has its own `message_hash`.
     """
-    if isinstance(message, ModelRequest):
-        hashes = [
-            message_hash(ModelRequest(parts=[part]))
-            for part in message.parts
-            if not isinstance(part, InstructionDeltaPart | InstructionBaselinePart)
-        ]
-    else:
-        hashes = [message_hash(replace(message, parts=[part])) for part in message.parts]
+    hashes = [hash_ for index in range(len(message.parts)) if (hash_ := part_hash(message, index)) is not None]
     return hashes or [message_hash(message)]
+
+
+def part_hash(message: ModelMessage, index: int) -> str | None:
+    """The `part_hashes` entry of `message`'s part `index`, or `None` for instruction bookkeeping.
+
+    `SqliteIndexedHistorySource` hashes the parts of stored messages one at a time through this, so its keys match
+    the ones `part_hashes` gives the same message.
+    """
+    if isinstance(message, ModelRequest):
+        part = message.parts[index]
+        return None if is_bookkeeping(part) else message_hash(ModelRequest(parts=[part]))
+    return message_hash(replace(message, parts=[message.parts[index]]))
+
+
+def is_bookkeeping(part: object) -> bool:
+    """Whether `part` is instruction bookkeeping, which message and part hashes leave out."""
+    return isinstance(part, InstructionDeltaPart | InstructionBaselinePart)
 
 
 def delta_keys(message: ModelMessage) -> list[str]:
@@ -337,12 +347,8 @@ def _without_held_parts(messages: Sequence[ModelMessage], held: Counter[str]) ->
         # `part_hashes` skips the instruction bookkeeping, so its hashes line up with the other parts.
         keys = iter(part_hashes(message))
         if isinstance(message, ModelRequest):
-            kept = [
-                part
-                for part in message.parts
-                if isinstance(part, InstructionDeltaPart | InstructionBaselinePart) or is_new(next(keys))
-            ]
-            if not all(isinstance(part, InstructionDeltaPart | InstructionBaselinePart) for part in kept):
+            kept = [part for part in message.parts if is_bookkeeping(part) or is_new(next(keys))]
+            if not all(is_bookkeeping(part) for part in kept):
                 out.append(replace(message, parts=kept))
         elif kept := [part for part in message.parts if is_new(next(keys))]:
             out.append(replace(message, parts=kept))
@@ -358,6 +364,9 @@ def without_compaction_artifacts(messages: Sequence[ModelMessage]) -> list[Model
     `SummarizingCompaction` wrote one, the summary is a system prompt opening with `SUMMARY_PREFIX`. Only these parts
     are removed, since continuing a history merges their requests with the real turns next to them; a request left with
     nothing else is dropped.
+
+    `SqliteIndexedHistorySource` keeps what this finds per stored message. Its format fingerprint covers a probe of
+    each part named here; a new kind of artifact needs a probe there, in `_fts._keys_fingerprint`.
     """
     out: list[ModelMessage] = []
     for message in messages:
@@ -420,14 +429,18 @@ class SnapshotHistorySource:
         return await self._store.list_runs()
 
     async def run_history(self, *, run_id: str) -> list[ModelMessage]:
-        """Union one run's snapshots into its durable message record."""
+        """Union one run's snapshots into its durable message record.
+
+        `_fts._Record` repeats these steps for `SqliteIndexedHistorySource`: a change here needs the same change there,
+        and `_fts._RECORD_VERSION` bumped so existing indexes rebuild their runs.
+        """
         record: list[ModelMessage] = []
         record_hashes: list[str] = []
         recorded_parts: Counter[str] = Counter()
         for snapshot in await self._store.list_snapshots(run_id=run_id):
             messages = without_compaction_artifacts(snapshot.messages)
             hashes = [message_hash(message) for message in messages]
-            record_end, snapshot_end, length = _kept_tail(record_hashes, hashes)
+            record_end, snapshot_end, length = kept_tail(record_hashes, hashes)
             record_start, snapshot_start = record_end - length, snapshot_end - length
             # Ahead of the tail, a snapshot only holds what a compaction kept or wrote, so a part
             # the record already has is the same one, not a repeat.

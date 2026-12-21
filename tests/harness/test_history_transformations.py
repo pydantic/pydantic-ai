@@ -799,6 +799,10 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         "leaves a rewrite key's replaced statements out of copies of the request a `before_model_request` hook built; "
         'the history stays as it is'
     ),
+    'pydantic_ai.capabilities.combined._HeldHandler._messages': (
+        'lists the messages a lowered `wrap_model_request` received and handed on, to check what it added to them; '
+        'the history stays as it is'
+    ),
     **dict.fromkeys(
         [
             'pydantic_ai.messages.narrow_message_parts',
@@ -841,6 +845,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
     **dict.fromkeys(
         [
             'pydantic_ai.conversation_store.ConversationStore._sent_as_cleaned.<locals>.cleaned_from',
+            'pydantic_ai_harness.conversation_search._fts._StoredRecords._decode',
             'pydantic_ai_harness.conversation_search._source._without_held_parts',
             'pydantic_ai_harness.conversation_search._source.without_compaction_artifacts',
         ],
