@@ -91,6 +91,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool
 from pydantic_ai.output import OutputContext
 from pydantic_ai.realtime import (
+    RealtimeError,
     RealtimeEvent,
     RealtimeModel,
     RealtimeModelProfile,
@@ -120,6 +121,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import tool_part_stamps
 from ..realtime_connections import InferredConnection
 from .test_session import (
+    BlockingRealtimeConnection,
     FakeRealtimeConnection,
     FakeRealtimeModel,
     _profile,  # pyright: ignore[reportPrivateUsage]
@@ -2151,6 +2153,38 @@ async def test_loading_a_capability_reveals_its_tools() -> None:
     load_request = messages[1]
     assert isinstance(load_request, ModelRequest)
     assert isinstance(load_request.parts[0], LoadCapabilityReturnPart)
+    assert load_request.parts[1] == ToolAvailabilityDeltaPart(tools_added=['get_forecast'], tool_call_id='load')
+
+
+async def test_a_load_whose_result_cannot_be_sent_still_records_its_reveal() -> None:
+    """The session counts the tools as revealed once the load settles, so history records them even when the send fails.
+
+    A standard run continuing that history then knows the tools as the session did.
+    """
+
+    class _DropsOnResult(BlockingRealtimeConnection):
+        transport_errors = (ConnectionResetError,)
+
+        async def send_input(self, content: RealtimeInput) -> None:
+            await super().send_input(content)
+            if isinstance(content, ToolResult):
+                raise ConnectionResetError('link dropped')
+
+    connection = _DropsOnResult(_call('load_capability', '{"id": "weather"}', call_id='load'))
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[_forecast_capability()])
+    history: list[ModelMessage] = []
+
+    with pytest.raises(RealtimeError, match='failed while sending'):
+        async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+            try:
+                _ = [event async for event in session]
+            finally:
+                history = session.all_messages()
+
+    load_request = history[1]
+    assert isinstance(load_request, ModelRequest)
+    assert isinstance(load_request.parts[0], LoadCapabilityReturnPart)
+    assert load_request.parts[0].outcome == 'success'
     assert load_request.parts[1] == ToolAvailabilityDeltaPart(tools_added=['get_forecast'], tool_call_id='load')
 
 
