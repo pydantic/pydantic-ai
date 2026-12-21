@@ -59,6 +59,26 @@ first-party documentation and changelogs. Never use search snippets, third-party
 comparisons, generated summaries, or this comparison page itself as evidence
 for a competitor claim.
 
+## Budget
+
+Fourteen pages are a lot of research for one run, and a run that reaches its
+request or time limit before filing loses everything it found. Work so that
+never happens:
+
+- Spend at most about 20 tool calls on any one page, then move on. Leave out a
+  cell you could not settle rather than chasing it.
+- Keep a running findings file at
+  `$GITHUB_WORKSPACE/.comparison-drift-findings.md`, a scratch file that is
+  never committed. After each page, append every confirmed row (page, current text, proposed text, source
+  links) and a line saying the page is done. Earlier context may be compacted
+  away, so re-read this file instead of re-verifying quotes you already
+  confirmed.
+- When a "budget nearly spent" notice appears, stop researching at once. File
+  the issue from the findings file, list the pages you did not finish under
+  `## Not re-checked this run`, and give `Last checked` rows only for the pages
+  you finished. If the file holds no factual rows, call
+  `mcp__safeoutputs__noop` instead.
+
 ## Deduplication
 
 Open issues were prefetched before the sandbox started. Check existing
