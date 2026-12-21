@@ -296,6 +296,13 @@ check status or stop a backgrounded tool call with <kbd>Ctrl</kbd>+<kbd>X</kbd> 
 (which notifies the model). Closing or switching conversations cancels still-running calls and
 writes unresolved or undelivered tool outcomes into saved history so resumed sessions see them.
 
+A background delegated task's report that arrives after its turn ended, or while Pax is idle, also
+starts one automated turn that arrives unprompted and costs tokens, with or without a terminal
+(`--web` too). A report still undelivered 30 seconds after its task finished shows
+`! N undelivered task reports` in the live panel until it is delivered. `/tasks` marks undelivered
+rows and shows their report; a child's report whose parent task already finished reaches that
+parent only when it is resumed.
+
 ### Questions from the model
 
 When a task could go more than one way, the model can ask you instead of guessing. Pick

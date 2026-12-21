@@ -1514,7 +1514,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             delegate_tool=lambda: _delegate_tool(self._existing_capabilities()),
             detach_tools=True,
             can_wake=lambda: self.can_wake,
-            wake_session=wake,
+            wake_session=self._wake_prompt,
             request_picker=self._request_background_picker,
         )
 
@@ -1860,6 +1860,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if self.terminal is not None and self.terminal.lines:
             return False
         return not (self.prompt is not None and self.editor is None)
+
+    def _wake_prompt(self) -> None:
+        """Wake the idle prompt loop, the attached editor's or the inbox, without requesting a turn.
+
+        Callers check `can_wake`. A turn then runs only if something still waits, so a report the open run read
+        starts none.
+        """
+        (self.tasks.wake or self._inbox.wake)()
 
     def wake(self) -> bool:
         """Wake an idle prompt loop for an automated turn; `False` for a line-mode or headless prompt."""
