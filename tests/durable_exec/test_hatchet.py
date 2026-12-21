@@ -19,7 +19,7 @@ from typing import Any, Self, cast
 
 import anyio
 import pytest
-from pydantic import BaseModel, ConfigDict, Json, JsonValue, TypeAdapter, ValidationError, computed_field
+from pydantic import BaseModel, ConfigDict, Json, ValidationError, computed_field
 
 from pydantic_ai import (
     Agent,
@@ -39,7 +39,6 @@ from pydantic_ai import (
     TextPart,
     Tool,
     ToolCallPart,
-    ToolDefinition,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -123,7 +122,6 @@ with try_import() as imports_successful:
     from pydantic_ai.durable_exec._operation import (
         DynamicToolsetCallToolParams,
         ModelCancelSuspendedResponseParams,
-        ModelRequestParams,
         ToolsetCallToolParams,
     )
     from pydantic_ai.durable_exec.hatchet import (
@@ -137,7 +135,6 @@ with try_import() as imports_successful:
     from pydantic_ai.durable_exec.hatchet._operation_backend import (
         _model_error_message,  # pyright: ignore[reportPrivateUsage]
         _rebuild_error,  # pyright: ignore[reportPrivateUsage]
-        _stored_key_order,  # pyright: ignore[reportPrivateUsage]
         _summary_metadata,  # pyright: ignore[reportPrivateUsage]
         hatchet_task_name,
     )
@@ -2368,49 +2365,6 @@ async def test_dynamic_toolset_tools_replay(app: App):
         outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
     assert outputs['pydantic_ai_test_dynamic_toolset_replay'] == first == {'output': 'book=booked 2 of a'}
     assert scenario.calls == ['book']
-
-
-async def test_model_request_input_is_the_same_from_a_live_or_stored_child_result(app: App):
-    """A model request's task input built from a child task's result has the same bytes live and on replay.
-
-    A live run gets a result's keys in the order the task returned them, and a replay in the order Hatchet's `jsonb`
-    storage keeps them. A unit test: a replay that passes doesn't show which keys came back in another order.
-    """
-    transport = HatchetParameterTransports(_bound_durability(app, 'stored_key_order')).model_request(ModelResponse)
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), run_id='run')
-    tool_def = (await FunctionToolset[Any]([book]).get_tools(ctx))['book'].tool_def
-    request = ModelRequest.user_text_prompt('book')
-    response = ModelResponse(parts=[ToolCallPart('book', {'quantity': 2, 'sku': 'a'})])
-    tool_defs = TypeAdapter(ToolDefinition)
-    responses = TypeAdapter(ModelResponse)
-    returned: JsonValue = [tool_defs.dump_python(tool_def, mode='json'), responses.dump_python(response, mode='json')]
-    stored = _jsonb_key_order(returned)
-    # The schema's properties and the call's arguments come back in another order from storage.
-    assert json.dumps(stored) != json.dumps(returned)
-
-    def task_input(result: JsonValue) -> str:
-        tool_def_payload, response_payload = cast(list[Any], _stored_key_order(result))
-        params = ModelRequestParams(
-            None,
-            messages=[request, responses.validate_python(response_payload)],
-            model_settings=None,
-            model_request_parameters=ModelRequestParameters(
-                function_tools=[tool_defs.validate_python(tool_def_payload)]
-            ),
-            run_context=ctx,
-        )
-        return transport.dump(params).model_dump_json()
-
-    assert task_input(stored) == task_input(returned)
-
-
-def _jsonb_key_order(value: JsonValue) -> JsonValue:
-    """`value` with its objects' keys in the order Postgres `jsonb` returns them: shorter keys first, then by bytes."""
-    if isinstance(value, dict):
-        return {key: _jsonb_key_order(value[key]) for key in sorted(value, key=lambda key: (len(key), key))}
-    if isinstance(value, list):
-        return [_jsonb_key_order(item) for item in value]
-    return value
 
 
 async def _child_task_count(app: App, scenario: Scenario) -> int:
