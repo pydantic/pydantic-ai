@@ -206,6 +206,7 @@ class Terminal(Generic[DepsT, OutputT]):
             ),
             queue_in_toolbar=lambda: 'queued' in self._shown().context.settings.footer_fields,
             full_screen=self._shown().context.settings.full_screen,
+            shell_workspace=lambda: self._shown().shell_workspace_label(),
         )
         try:
             async with editor.opened():

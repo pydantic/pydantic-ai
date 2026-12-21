@@ -2856,6 +2856,8 @@ class RealtimeSession:
                 tool_kind=call_part.tool_kind,
                 ui_visibility=call_part.ui_visibility,
                 outcome='interrupted',
+                # Still held: the call's own task only lets it go once the cancellation reaches it.
+                answered_by=self._calls_answered_by.get(call_part.tool_call_id),
             )
             events.extend(self._complete_tool_call(call_part, cancelled_part))
         return events

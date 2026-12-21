@@ -57,8 +57,8 @@ import anyio
 import pytest
 from pydantic_core import to_jsonable_python
 
-from pydantic_ai import Agent, ModelRetry, RunContext, ToolOutput
-from pydantic_ai.capabilities import AbstractCapability, Capability
+from pydantic_ai import Agent, ModelRequestNode, ModelRetry, RunContext, ToolOutput
+from pydantic_ai.capabilities import AbstractCapability, AgentNode, Capability
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.messages import (
     INTERRUPTED_TOOL_RETURN_CONTENT,
@@ -160,7 +160,8 @@ PATHS: tuple[Path, ...] = ('dump', 'stream')
 
 # Never sent to the model: `metadata` is application data, timestamps are re-minted on load, and a capability
 # part's `record_id` only names it, which the id of a lowered system prompt, derived from its timestamp, follows.
-_INVISIBLE_PART_FIELDS = frozenset({'timestamp', 'metadata', 'part_kind', 'record_id'})
+# A tool reveal's `_private_tools` only decides what a client is sent.
+_INVISIBLE_PART_FIELDS = frozenset({'timestamp', 'metadata', 'part_kind', 'record_id', '_private_tools'})
 
 
 def _project_part(part: ModelRequestPart | ModelResponsePart) -> dict[str, Any]:
@@ -754,6 +755,16 @@ class _RequestScopedReminder(AbstractCapability[None]):
         return request_context
 
 
+@dataclass
+class _LoweredSystemPrompt(AbstractCapability[None]):
+    """Adds a system prompt to each run's first request from a node hook, so it's built as this capability's code."""
+
+    async def before_node_run(self, ctx: RunContext[None], *, node: AgentNode[None]) -> AgentNode[None]:
+        if isinstance(node, ModelRequestNode) and any(isinstance(p, UserPromptPart) for p in node.request.parts):
+            node.request.parts = [*node.request.parts, SystemPromptPart('Planner notes: answer in one line.')]
+        return node
+
+
 def _image_script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     if _results_since_question(messages):
         return ModelResponse(parts=[TextPart('That is a tiny image.')])
@@ -817,6 +828,13 @@ _SERVER_OWN_SYSTEM_PROMPT = (
 )
 
 
+_LOWERED_SYSTEM_PROMPT = (
+    "a system prompt a capability below `'operator'` built stays on the server, like a capability part, until there's "
+    "a carrier whose trust a client can't change (#11029): sent back, it would come back as the application's, so "
+    'client-held history loses it; server-held history keeps it'
+)
+
+
 def _gaps(reason: str, *keys: GapKey) -> dict[GapKey, str]:
     return dict.fromkeys(keys, reason)
 
@@ -828,6 +846,9 @@ _UNANSWERED_STORED_TAIL = (
     "a stored history that ends with an unanswered request, as a failed run's saved history does, gets it again "
     "from the client, which merges it with its new message into one request carrying only the new message's UI "
     "id, so `manage_message_history='server'` can't tell it was resubmitted; tracked on #11031"
+)
+_ALL_LOAD: tuple[tuple[Property, Path, Protocol], ...] = tuple(
+    ('load', path, protocol) for path in PATHS for protocol in PROTOCOLS
 )
 _ALL_SERVER_WIRE: tuple[tuple[Property, Path, Protocol], ...] = tuple(
     ('server_wire', path, protocol) for path in PATHS for protocol in PROTOCOLS
@@ -1080,6 +1101,18 @@ SCENARIOS = [
         id='request_scoped_system_prompt',
         script=_text_script,
         agent_kwargs={'capabilities': [_RequestScopedReminder()]},
+    ),
+    Scenario(
+        id='lowered_system_prompt',
+        script=_text_script,
+        agent_kwargs={'capabilities': [_LoweredSystemPrompt(id='planner').with_authority('none')]},
+        # Even when the frontend owns the system prompt, a capability's stays on the server.
+        adapter_kwargs={'manage_system_prompt': 'client'},
+        gaps=_gaps(
+            _LOWERED_SYSTEM_PROMPT,
+            *_ALL_LOAD,
+            *_ALL_WIRE,
+        ),
     ),
     Scenario(id='multimodal_tool_return', script=_image_script, setup=_image_tools),
     Scenario(
@@ -1719,6 +1752,7 @@ def test_server_held_history_has_none_of_the_client_round_trip_gaps() -> None:
             'enqueued_messages',
             'enqueued_system_prompt',
             'forged_framework_voice',
+            'lowered_system_prompt',
             'mid_run_tool_addition',
             'no_output_feedback',
             'output_validation_feedback',

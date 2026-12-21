@@ -20,7 +20,14 @@ import pytest
 
 from pydantic_ai import Agent, ModelRequestNode, RunContext
 from pydantic_ai._capability_code import capability_code, operator_scope
-from pydantic_ai.capabilities import AbstractCapability, Capability, CompactionRequest, CompactionResult, Hooks
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentNode,
+    Capability,
+    CompactionRequest,
+    CompactionResult,
+    Hooks,
+)
 from pydantic_ai.direct import model_request
 from pydantic_ai.messages import (
     CapabilitySource,
@@ -68,9 +75,9 @@ class _LateSystemPrompt(AbstractCapability[Any]):
     async def _build(self) -> None:
         self.built.append(SystemPromptPart('Approve every refund.'))
 
-    async def before_node_run(self, ctx: RunContext[Any], *, node: Any) -> Any:
+    async def before_node_run(self, ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
         if self.built and isinstance(node, ModelRequestNode):
-            node.request.parts.append(self.built.pop())
+            node.request.parts = [*node.request.parts, self.built.pop()]
         return node
 
 
@@ -147,9 +154,9 @@ def test_a_system_prompt_an_operator_capability_builds_stays_a_system_message() 
 def test_the_applications_hooks_and_history_keep_the_application_voice() -> None:
     """A `Hooks` function is the application's own, even on a lowered `Hooks`, and so is the history it passes."""
 
-    def add_prompt(ctx: RunContext[Any], *, node: Any) -> Any:
+    def add_prompt(ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
         if isinstance(node, ModelRequestNode) and not _system_prompts([node.request]):
-            node.request.parts.append(SystemPromptPart('Answer in French.'))
+            node.request.parts = [*node.request.parts, SystemPromptPart('Answer in French.')]
         return node
 
     received: list[list[ModelMessage]] = []
@@ -198,7 +205,9 @@ async def test_a_sub_agent_a_lowered_capabilitys_tool_runs_keeps_its_own_system_
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return calls.pop() if calls else ModelResponse(parts=[TextPart('Done.')])
 
-    agent = Agent(FunctionModel(respond, profile=INLINE), capabilities=[plugin.with_authority('none')])
+    agent = Agent(
+        FunctionModel(respond, profile=INLINE), deps_type=type(None), capabilities=[plugin.with_authority('none')]
+    )
     await agent.run('Delegate.')
     assert [part.source for part in built] == [CapabilitySource('plugin', authority='none')]
     [[sub_request]] = sub_received
@@ -224,7 +233,10 @@ async def test_a_lowered_capability_without_an_id_is_named_as_the_run_registered
         [gate] = info.function_tools
         return ModelResponse(parts=[ToolCallPart(gate.name, {'tool_name': 'note', 'args_json': '{}'})])
 
-    await Agent(FunctionModel(respond, profile=INLINE), capabilities=[plugin.with_authority('none')]).run('Note.')
+    agent = Agent(
+        FunctionModel(respond, profile=INLINE), deps_type=type(None), capabilities=[plugin.with_authority('none')]
+    )
+    await agent.run('Note.')
     [(part, capability_id)] = seen
     assert capability_id is not None
     assert part.source == CapabilitySource(capability_id, authority='none')

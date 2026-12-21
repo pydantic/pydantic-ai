@@ -36,6 +36,7 @@ from pydantic_ai import (
     AgentRunResultEvent,
     AgentStreamEvent,
     BinaryContent,
+    CachePoint,
     CancellationToken,
     CapabilityEvent,
     CapabilityInstructionSource,
@@ -64,6 +65,8 @@ from pydantic_ai import (
     PartStartEvent,
     RunContext,
     RunTimedOut,
+    StructuredContent,
+    TextContent,
     TextPart,
     TextPartDelta,
     Tool,
@@ -151,6 +154,7 @@ from pydantic_ai.messages import (
     OperatorSource,
     OperatorText,
     RunInstructionSource,
+    SystemPromptPart,
     ToolResultSource,
     ToolsetInstructionSource,
     _PreparedToolsRecord,  # pyright: ignore[reportPrivateUsage]
@@ -3167,6 +3171,24 @@ def test_cache_policy_keys_answered_by_only_when_set():
     assert projected_part('alice')['answered_by'] == 'alice'
 
 
+def test_cache_policy_keys_a_system_prompts_source_only_when_lowered():
+    """An operator system prompt's `source` stays out of its key, so the keys computed before the field was added are
+    unchanged, and a lowered one's is part of the key, since that prompt is sent as framed data instead.
+
+    A unit test, because the claim is what the cache key is made of.
+    """
+
+    def projected_part(part: SystemPromptPart) -> dict[str, Any]:
+        [projected] = projected_cache_inputs({'messages': [ModelRequest(parts=[part])]})['messages']
+        return projected['parts'][0]
+
+    operator = projected_part(SystemPromptPart('Be brief.'))
+    assert 'source' not in operator
+    lowered = projected_part(SystemPromptPart('Be brief.', source=CapabilitySource('plugin', authority='none')))
+    assert lowered['source'] == {'capability_id': 'plugin', 'authority': 'none', 'source_kind': 'capability'}
+    assert {key: value for key, value in lowered.items() if key != 'source'} == operator
+
+
 def test_cache_policy_excludes_timestamps_on_parts_outside_messages_module():
     """Framework parts outside `pydantic_ai.messages` still exclude per-run fields.
 
@@ -3420,7 +3442,7 @@ def test_cache_policy_keys_for_an_empty_unloaded_are_pinned():
 
 
 def test_cache_policy_keys_keep_a_set_tools_removed():
-    """An empty `ToolAvailabilityDeltaPart.tools_removed` stays out of the key, as the fields before it were hashed; a removal stays in.
+    """An empty `tools_removed` or `_private_tools` on a `ToolAvailabilityDeltaPart` stays out of the key; a set one stays in.
 
     The digest was computed before the field existed. A unit test, as a recorded run can't show a key matching one
     computed before a field existed.
@@ -3434,6 +3456,7 @@ def test_cache_policy_keys_keep_a_set_tools_removed():
 
     assert key_for(reveal) == snapshot('0335a3c81148f9cf0142f39b6c2b8b01')
     assert key_for(replace(reveal, tools_removed=['look'])) != key_for(reveal)
+    assert key_for(replace(reveal, _private_tools=['look'])) != key_for(reveal)
 
 
 def test_cache_policy_keys_for_unset_may_add_deferred_tools_are_pinned():
@@ -3823,13 +3846,16 @@ def test_cache_policy_escapes_reserved_keys_once():
         ImageUrl('https://example.com/a.png'),
         BinaryContent(data=b'\xff\xfe', media_type='image/png'),
         UploadedFile(file_id='file-abc123', provider_name='openai'),
+        TextContent('hello'),
+        StructuredContent({'count': 1}),
+        CachePoint(),
     ],
-    ids=['image_url', 'binary_content', 'uploaded_file'],
+    ids=['image_url', 'binary_content', 'uploaded_file', 'text_content', 'structured_content', 'cache_point'],
 )
-def test_cache_policy_keys_a_file_item_apart_from_a_dict_with_its_fields(
-    item: ImageUrl | BinaryContent | UploadedFile,
+def test_cache_policy_keys_a_content_item_apart_from_a_dict_with_its_fields(
+    item: ImageUrl | BinaryContent | UploadedFile | TextContent | CachePoint,
 ):
-    """A file item's key includes its type, so a dict with the same fields can't replay its task's result.
+    """A content item's key includes its type, so a dict with the same fields can't replay its task's result.
 
     That holds for a dict copied from the item's projection too. A unit test, since a recorded run can't show which
     inputs share a key.

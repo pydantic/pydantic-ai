@@ -1845,8 +1845,13 @@ model | context: ... | running: shell
 ```
 
 The prompt sits above the footer with one editable line when empty, after a `❯ `
-marker in the theme's accent colour (changing to `! ` while typing a `!` shell command);
-wrapped and multiline text is indented to match. It grows
+marker in the theme's accent colour, and wrapped or multiline text is indented to
+match. Typing `!` at the start switches the composer into shell mode. The marker
+becomes `!` (`!!` for a command that takes the terminal), and the marker and the
+rules around the draft take the theme's shell colour. The rule below the draft
+says where the line runs. In shell mode, Ctrl+U, Ctrl+W, Alt+Backspace and the
+cursor keys stop at the hidden `!`, so only Backspace at the start of the draft
+leaves shell mode, and Enter on a bare `!` or `!!` still sends it as a prompt. It grows
 for wrapped or pasted text, not to fill the terminal. Text pastes of five or more
 lines, or at least 1,000 characters, display as `[paste N lines]`. The full text
 is still submitted and saved in input history. Move the cursor inside a folded
@@ -5102,8 +5107,10 @@ turns compaction dropped or prior decisions from any repository. It searches a f
 `sessions.db` that Pax builds in the background from session start; on a large existing `sessions.db`
 the first build can take many minutes, and until it finishes, search covers the
 current conversation and the saved sessions in the same repository (including verified linked and
-removed worktrees) or directory outside Git. Imported sessions that were never continued have no
-records to index, so only that search before the build finishes finds them. A build that is cut short, by quitting for example,
+removed worktrees) or directory outside Git. That search reads the sessions newest first and stops after
+30 seconds, answering from what it read and saying that older messages were not searched. Imported
+sessions that were never continued have no records to index, so only that search before the build
+finishes finds them. A build that is cut short, by quitting for example,
 resumes where it stopped the next time Pax starts. The index needs a Python whose SQLite has FTS5;
 without it, search keeps covering only this repository's sessions. Deleting a session and
 `pax sessions prune` remove what they delete from the index too. While **Conversation

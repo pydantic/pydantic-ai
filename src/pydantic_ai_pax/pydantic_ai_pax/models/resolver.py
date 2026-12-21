@@ -19,6 +19,7 @@ from pydantic_ai_pax.models.profiles import ALL, DEFAULT, ModelRef, base_model, 
 from pydantic_ai_pax.plugins import (
     ModelProvider,
     PluginLogin,
+    _runs_already,  # pyright: ignore[reportPrivateUsage] -- same package
 )
 from pydantic_ai_pax.plugins.menus import Dialogs, SettingsMenu
 
@@ -286,9 +287,15 @@ def model_has_credentials(
     ref = parse_model(name)
     if not ref.provider:
         return True
+    built: dict[str, str] = {}
     if _saved_api_key(store, name) is not None:
+        built['api_key'] = ''
+    if _saved_base_url(store, name) is not None:
+        built['base_url'] = ''
+    if built:
         try:
-            _check_built(ref.provider, {'api_key': ''}, plugin=False)
+            # A plugin can't take a prefix Pax already runs, so any other prefix is a plugin's.
+            _check_built(ref.provider, built, plugin=not _runs_already(ref.provider))
         except UserError:
             return False
     if (

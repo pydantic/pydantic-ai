@@ -19,6 +19,7 @@ from pydantic_ai.messages import (
     BaseToolCallPart,
     BaseToolReturnPart,
     BinaryContent,
+    CachePoint,
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
     CapabilityPart,
@@ -27,7 +28,10 @@ from pydantic_ai.messages import (
     InstructionDeltaPart,
     ModelRequestAttempt,
     ModelResponse,
+    OperatorSource,
     RunInstructionSource,
+    SystemPromptPart,
+    TextContent,
     ToolAvailabilityDeltaPart,
     ToolReturnPart,
     ToolsetInstructionSource,
@@ -44,9 +48,14 @@ if TYPE_CHECKING:
 _NON_SERIALIZABLE = '<non-serializable>'
 _BINARY_KEY = '__pydantic_ai_binary__'
 _TYPE_KEY = f'{_BINARY_KEY}type'
-"""Tags a file item's projection with its type. Starts with `_BINARY_KEY`, so an ordinary dict's copy of it is escaped."""
+"""Tags a content item's projection with its type.
 
-_FILE_ITEM_TYPES = (FileUrl, BinaryContent, UploadedFile)
+Starts with `_BINARY_KEY`, so an ordinary dict's copy of it is escaped.
+"""
+
+_TYPE_TAGGED_ITEMS = (FileUrl, BinaryContent, UploadedFile, TextContent, CachePoint)
+"""The content items whose projection carries `_TYPE_KEY`: file items, text items (`StructuredContent` included) and
+cache points, any of which a task input can hold beside a plain dict with the same fields."""
 
 
 class _ProjectedDict(dict[str, Any]):
@@ -333,7 +342,14 @@ def _unset_delta_fields(obj: CapabilityLoadDeltaPart | ToolAvailabilityDeltaPart
             )
             if unset
         }
-    return set() if obj.tools_removed else {'tools_removed'}
+    return {
+        name
+        for name, unset in (
+            ('tools_removed', not obj.tools_removed),
+            ('_private_tools', not obj._private_tools),  # pyright: ignore[reportPrivateUsage]
+        )
+        if unset
+    }
 
 
 def _excluded_fields(obj: object, *, message_fields: frozenset[str]) -> frozenset[str]:
@@ -362,7 +378,8 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
 
     One independent check per field: an object can have several of them unset at once.
     """
-    unset: set[str] = set()
+    # First, while `obj` is still `object`: the checks below narrow it.
+    unset: set[str] = _unset_newer_request_part_fields(obj)
     if isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
         # A set stamp stays in the key, since the model task's cached response carries it.
         unset.add('ui_visibility')
@@ -378,12 +395,20 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
         unset.add('pricing_provider')
     if isinstance(obj, ToolDefinition):
         unset |= _unset_newer_tool_definition_fields(obj)
+    return frozenset(unset)
+
+
+def _unset_newer_request_part_fields(obj: object) -> set[str]:
+    """The fields of `_unset_newer_fields` that only a request part has."""
     if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
-        unset.add('answered_by')
+        return {'answered_by'}
     if isinstance(obj, CapabilityPart) and obj.compaction_survival is None:
         # A set policy stays in the key: it decides which parts later requests carry after a compaction.
-        unset.add('compaction_survival')
-    return frozenset(unset)
+        return {'compaction_survival'}
+    if isinstance(obj, SystemPromptPart) and isinstance(obj.source, OperatorSource):
+        # A lowered system prompt's stays in the key: it's sent as framed data rather than as a system message.
+        return {'source'}
+    return set()
 
 
 def _unset_newer_tool_definition_fields(tool: ToolDefinition) -> set[str]:
@@ -427,8 +452,8 @@ def _strip_dataclass_fields(obj: 'DataclassInstance') -> dict[str, Any]:
             value = _normalized_field_value(obj, f.name, getattr(obj, f.name), is_framework=is_framework)
             result[f.name] = _strip_cache_excluded_fields(value)
     projected = _project_dict(result, lambda item: item)
-    if isinstance(obj, _FILE_ITEM_TYPES):
-        # Otherwise a dict with the same fields would share the file item's key and could replay its result.
+    if isinstance(obj, _TYPE_TAGGED_ITEMS):
+        # Otherwise a dict with the same fields would share the item's key and could replay its result.
         return _ProjectedDict({_TYPE_KEY: to_qualified_name(type(obj)), **projected})
     return projected
 

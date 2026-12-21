@@ -735,6 +735,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         [
             'pydantic_ai._capability_parts.render_capability_parts',
             'pydantic_ai._capability_parts.render_capability_parts_for_live_channel',
+            'pydantic_ai._capability_parts.system_prompts_below_operator_as_data',
             'pydantic_ai._special_tokens.break_special_tokens_in_messages',
             'pydantic_ai._tool_search.synthesize_local_tool_search_messages',
             'pydantic_ai._tool_search._synthesize_local_response',
