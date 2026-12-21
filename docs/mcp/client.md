@@ -37,9 +37,6 @@ pip/uv-add "pydantic-ai-slim[mcp]"
     explicit `tools=` list skips tool discovery, so `cache_tools=False` doesn't make that fixed toolset
     dynamic.
 
-    Concurrent `Agent.run_sync` threads must each get their own toolset, client and transport: a shared
-    toolset belongs to the event loop that opened it.
-
     FastMCP 4 is also built on [`httpx2`](https://httpx2.pydantic.dev/) rather than legacy HTTPX.
     `MCPToolset` hands the [`auth`](#http-authentication) and
     [`http_client`](#custom-tls-ssl-configuration) objects you pass it straight to FastMCP without
@@ -66,6 +63,8 @@ You can use [`async with agent`][pydantic_ai.agent.Agent.__aenter__] to open and
 A stdio server's subprocess starts with the toolset's first connection. FastMCP's [`StdioTransport`](https://gofastmcp.com/clients/transports) keeps it running between connections by default, so later runs reuse it. It stops when the transport is closed or garbage-collected, for example once the agent and its toolsets go out of scope, whether or not you entered the agent with `async with agent:`. Before Python 3.13, an agent without `name=` can stay alive until the function that ran it returns, because Pydantic AI infers the agent's name from that function's local variables; passing `name=` avoids this. With `StdioTransport(..., keep_alive=False)`, the subprocess stops whenever its connection closes instead.
 
 Note that a shared `MCPToolset` instance connects to the server as a single identity; if your users have their own credentials for the MCP server, see [per-user authentication](#per-user-authentication).
+
+Concurrent [`Agent.run_sync`][pydantic_ai.agent.AbstractAgent.run_sync] threads must each get their own toolset, client and transport. `run_sync` runs on the calling thread's event loop, and a shared toolset belongs to the loop that opened it: sharing one across threads fails with a cross-loop `RuntimeError` on exit.
 
 If you set [`log_level`][pydantic_ai.mcp.MCPToolset.log_level] and the server doesn't handle `logging/setLevel` (it answers "method not found"), `MCPToolset` warns and connects without applying it.
 
