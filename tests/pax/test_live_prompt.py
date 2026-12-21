@@ -1817,6 +1817,7 @@ async def test_send_describes_answering_a_question_and_a_checkpoint_delivery() -
 
 
 async def test_escape_switches_working_rule_to_interrupting_and_second_escape_reports_notice() -> None:
+    """Not a VCR test: the Interrupting rule, its stage timing and the Esc notice are local editor state."""
     now = [100.0]
     async with editor() as (live, _, _):
         live.interrupts = Interrupts(clock=lambda: now[0])
