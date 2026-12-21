@@ -116,7 +116,7 @@ async def skill_capabilities(
     )
     if not skills:
         return []
-    server = _Server(toolset, {f'{server_id}/{skill_key(skill.uri)}': skill for skill in skills})
+    server = _Server(server_id, toolset, {f'{server_id}/{skill_key(skill.uri)}': skill for skill in skills})
     name = f'{tool_prefix}_{READ_FILE_TOOL_NAME}' if tool_prefix else READ_FILE_TOOL_NAME
     children: list[AbstractCapability[Any]] = [
         _SkillFiles(server, server_id=server_id, tool_name=name),
@@ -130,6 +130,8 @@ async def skill_capabilities(
 class _Server:
     """A run's connection to the server, and the skills it listed for the run, by capability id."""
 
+    id: str
+    """The `MCP` capability's id, which tells the model which server a skill came from, as SEP-2640 requires."""
     toolset: MCPToolset[Any]
     skills: dict[str, Skill]
 
@@ -179,7 +181,8 @@ class _MCPSkill(AbstractCapability[Any]):
         self.capability_id = capability_id  # `id`, typed as the string it always is here.
         self.id = capability_id
         # Continuation lines are indented so a multiline description doesn't read as separate catalog entries.
-        self.description = server.skills[capability_id].frontmatter.description.replace('\n', '\n  ')
+        description = server.skills[capability_id].frontmatter.description.replace('\n', '\n  ')
+        self.description = f'From the MCP server `{server.id}`: {description}'
         self.defer_loading = True
         self.instructions = ''
 
@@ -195,7 +198,7 @@ class _MCPSkill(AbstractCapability[Any]):
         else:
             # `read` only returns a `SKILL.md` that is text, as it checks its frontmatter.
             assert isinstance(text, str)
-            self.instructions = text
+            self.instructions = f'This skill comes from the MCP server `{self.server.id}`.\n\n{text}'
 
     def get_instructions(self) -> Callable[[], str]:
         return lambda: self.instructions

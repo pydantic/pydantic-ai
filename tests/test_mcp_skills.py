@@ -66,6 +66,10 @@ LOGO = b'\x89PNG\r\n\x1a\n\x00\x01\x02'
 PDF = 'docs/pdf-processing'
 
 
+ORIGIN = 'This skill comes from the MCP server `docs`.\n\n'
+"""The line a loaded skill's instructions start with, naming the server it came from."""
+
+
 @pytest.fixture
 def skills_dir(tmp_path: Path) -> Path:
     skill = tmp_path / 'pdf-processing'
@@ -148,12 +152,12 @@ async def test_model_sees_catalog_and_loads_skill_files(server: FastMCP):
     assert seen[0].instructions == snapshot("""\
 <pyai:context id="capability:deferred_capabilities">
 The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
-- docs/csv-tools: Clean CSV files.
-- docs/pdf-processing: Fill in PDF forms.
+- docs/csv-tools: From the MCP server `docs`: Clean CSV files.
+- docs/pdf-processing: From the MCP server `docs`: Fill in PDF forms.
 </pyai:context>
 A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
 """)
-    assert skill_instructions(result.all_messages()) == [SKILL_MD.removesuffix('\n')]
+    assert skill_instructions(result.all_messages()) == [ORIGIN + SKILL_MD.removesuffix('\n')]
     assert read_results(result.all_messages()) == [FORMS_MD]
 
 
@@ -181,10 +185,12 @@ async def test_lowered_authority_states_the_skill_as_data(server: FastMCP):
                 '{"gate_tool": "call_toolset_702220fa_tool", "toolset": "docs.skill_files", "tools": [{"name": "read_mcp_skill_file", "description": "Read a file of an MCP server skill you loaded with `load_capability`, such as one its instructions mention. Give the skill\'s id and the file\'s path relative to the skill, such as \'references/GUIDE.md\'.", "input_schema": {"additionalProperties": false, "properties": {"path": {"description": "The file\'s path relative to the skill.", "type": "string"}, "skill": {"description": "The id of the skill, as loaded with `load_capability`.", "type": "string"}}, "required": ["skill", "path"], "type": "object"}}]}',
                 'user',
             ),
-            ('docs/csv-tools: Clean CSV files.', 'user'),
-            ('docs/pdf-processing: Fill in PDF forms.', 'user'),
+            ('docs/csv-tools: From the MCP server `docs`: Clean CSV files.', 'user'),
+            ('docs/pdf-processing: From the MCP server `docs`: Fill in PDF forms.', 'user'),
             (
                 """\
+This skill comes from the MCP server `docs`.
+
 ---
 name: pdf-processing
 description: Fill in PDF forms.
@@ -369,7 +375,7 @@ UNREADABLE = (
         pytest.param(
             DATED_SKILL_MD,
             {'name': 'pdf-processing', 'description': 'Fill in PDF forms.', 'updated': '2026-01-15'},
-            DATED_SKILL_MD.removesuffix('\n'),
+            ORIGIN + DATED_SKILL_MD.removesuffix('\n'),
             id='date-as-string',
         ),
         pytest.param(
@@ -380,7 +386,7 @@ UNREADABLE = (
                 'retries': 3,
                 'metadata': {'internal': 'yes', 'build': '0755', 'runtime': '1:30'},
             },
-            YAML_11_SKILL_MD.removesuffix('\n'),
+            ORIGIN + YAML_11_SKILL_MD.removesuffix('\n'),
             id='yaml-1.2-scalars',
         ),
     ],
@@ -512,7 +518,7 @@ async def test_dynamic_skill_files_are_read_from_its_folder(server: FastMCP, mon
     reads = [read(path) for path in ('references/FORMS.md', 'logo.png', 'MISSING.md', 'empty.txt')]
     agent = Agent(FunctionModel(calls_then_text(load(), *reads)), capabilities=[capability], retries=5)
     result = await agent.run('Fill in the form.')
-    assert skill_instructions(result.all_messages()) == [SKILL_MD.removesuffix('\n')]
+    assert skill_instructions(result.all_messages()) == [ORIGIN + SKILL_MD.removesuffix('\n')]
     assert read_results(result.all_messages()) == [
         FORMS_MD,
         BinaryContent(LOGO, media_type='image/png'),
@@ -711,6 +717,8 @@ async def test_unloaded_skill_is_read_again_when_loaded_again(server: FastMCP):
     assert skill_instructions(messages) == snapshot(
         [
             """\
+This skill comes from the MCP server `docs`.
+
 ---
 name: pdf-processing
 description: Fill in PDF forms.
@@ -718,6 +726,8 @@ description: Fill in PDF forms.
 Read references/FORMS.md before filling a form.\
 """,
             """\
+This skill comes from the MCP server `docs`.
+
 ---
 name: pdf-processing
 description: Fill in PDF forms.
