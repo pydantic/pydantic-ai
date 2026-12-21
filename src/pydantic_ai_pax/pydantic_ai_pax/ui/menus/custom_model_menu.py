@@ -66,19 +66,22 @@ async def _ask_identity(context: CommandContext, dialogs: Dialogs, provider: str
             context.store, f'{provider}:{model_id}', validate=partial(context.validate, 'model')
         )
 
-    model_id = await dialogs.text(
-        title='Custom model: provider model ID',
-        label='Provider model ID',
-        description=(
-            f'The exact ID sent to {provider}, without its provider prefix. '
-            f'It does not have to appear in the catalog.{note}'
-        ),
-        check=lambda text: model_id_syntax_problem(f'{provider}:{text}'),
-    )
-    if not model_id:
-        return None
-    if error := await to_thread.run_sync(problem, model_id):
-        raise ValueError(error)
+    while True:
+        model_id = await dialogs.text(
+            title='Custom model: provider model ID',
+            label='Provider model ID',
+            description=(
+                f'The exact ID sent to {provider}, without its provider prefix. '
+                f'It does not have to appear in the catalog.{note}'
+            ),
+            check=lambda text: model_id_syntax_problem(f'{provider}:{text}'),
+        )
+        if not model_id:
+            return None
+        if error := await to_thread.run_sync(problem, model_id):
+            note = f' {error}'
+            continue
+        break
     label = await dialogs.text(
         title='Custom model: display label',
         label='Display label (optional)',

@@ -203,15 +203,16 @@ async def test_custom_model_wizard_checks_the_account_name_off_the_event_loop(
     assert qualified and loop_thread not in qualified
 
 
-async def test_custom_model_wizard_refuses_a_taken_plain_name_with_the_saved_message(tmp_path: Path) -> None:
+async def test_custom_model_wizard_reasks_a_taken_plain_name_with_the_saved_message(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.store.add_model(name='openai:taken', settings={'max_tokens': 5})
-    dialogs = ScriptedDialogs([Type(text='taken')])
-    with pytest.raises(ValueError, match=r"'openai:taken' already has a saved entry or settings\. Edit it with"):
-        await create_custom_model(context, dialogs, provider='openai')
+    dialogs = ScriptedDialogs([Type(text='taken'), Type(text='free'), Type(text='Work')])
+    assert await create_custom_model(context, dialogs, provider='openai') == 'openai:free'
     assert not dialogs.unused
+    retry = dialogs.asked[1]
+    assert retry.kind == 'text'
+    assert "'openai:taken' already has a saved entry or settings. Edit it with /model settings." in retry.description
     assert context.store.model_settings('openai:taken') == {'max_tokens': 5}
-    assert 'openai:free' not in context.store.models()
 
 
 @pytest.mark.parametrize('label', ['', '  '])
@@ -314,28 +315,31 @@ async def test_custom_creation_from_a_provider_catalog_and_cancelled_creation(
     assert not dialogs.unused
 
 
-@pytest.mark.parametrize('model_id', ['bad id', 'bad\x1b[0m', 'taken'])
-async def test_custom_wizard_rejects_invalid_ids_before_writing(tmp_path: Path, model_id: str) -> None:
+@pytest.mark.parametrize('model_id', ['bad id', 'bad\x1b[0m'])
+async def test_custom_wizard_reasks_invalid_ids_before_writing(tmp_path: Path, model_id: str) -> None:
     context, _ = make_context(tmp_path)
-    context.store.add_model(name='openai:taken')
-    before = context.store.models()
-    script = Script(lists=[], choices=[], texts=[typed(model_id)])
-    with pytest.raises(ValueError, match=r'spaces or control|already has'):
-        await create_custom_model(context, TerminalDialogs(script.runners), provider='openai')
-    assert context.store.models() == before
+    script = Script(lists=[], choices=[], texts=[typed(model_id), typed('good'), typed('')])
+    assert await create_custom_model(context, TerminalDialogs(script.runners), provider='openai') == 'openai:good'
+    assert 'openai:good' in context.store.models()
+    assert f'openai:{model_id}' not in context.store.models()
 
 
 async def test_custom_wizard_rechecks_the_sdk_before_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     context, _ = make_context(tmp_path)
+    calls: list[str] = []
 
-    def missing(name: str) -> None:
-        raise ValueError('Provider SDK missing')
+    def missing_once(name: str) -> None:
+        calls.append(name)
+        if len(calls) == 1:
+            raise ValueError('Provider SDK missing')
 
-    monkeypatch.setattr('pydantic_ai_pax.models.model_catalog.check_installed', missing)
-    script = Script(lists=[], choices=[], texts=[typed('deployment')])
-    with pytest.raises(ValueError, match='Provider SDK missing'):
-        await create_custom_model(context, TerminalDialogs(script.runners), provider='openai')
-    assert 'openai:deployment' not in context.store.models()
+    monkeypatch.setattr('pydantic_ai_pax.models.model_catalog.check_installed', missing_once)
+    dialogs = ScriptedDialogs([Type(text='deployment'), Type(text='deployment'), Type(text='')])
+    assert await create_custom_model(context, dialogs, provider='openai') == 'openai:deployment'
+    assert not dialogs.unused
+    retry = dialogs.asked[1]
+    assert retry.kind == 'text' and 'Provider SDK missing' in retry.description
+    assert 'openai:deployment' in context.store.models()
 
 
 async def test_custom_wizard_rejects_a_bad_provider_and_empty_id(tmp_path: Path) -> None:
