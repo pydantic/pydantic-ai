@@ -111,9 +111,10 @@ KEEP_TRANSCRIPTS_HEADER = 'x-pydantic-ai-claude-agent-keep-transcripts'
 """Carries `claude_agent_keep_transcripts` from `ClaudeAgentModel` to the transport, like the above."""
 
 MIDTURN_SYSTEM_TEXT_HEADER = 'x-pydantic-ai-claude-agent-midturn-system-text'
-"""Carries the exact count of wrapped `SystemPromptPart` text blocks beside tool returns in the trailing request(s),
-so the session queues only those blocks mid-turn without escalating user or tool text to system authority. Never leaves
-the process."""
+"""Carries the exact count of system-voice text blocks (`_SystemTextPart` and framework-added `UserPromptPart`s)
+beside tool returns in the trailing request(s), so the session attaches only those blocks via `PostToolUse` /
+`PostToolUseFailure` `additionalContext` without escalating user or tool text to system authority. Never leaves the
+process."""
 
 BETAS_HEADER = 'x-pydantic-ai-claude-agent-betas'
 """Carries `anthropic_betas`, comma-separated, from `ClaudeAgentModel` to the transport, like the above."""
@@ -598,6 +599,8 @@ class _Session:
     """The configured names of the user's own MCP servers the session offers."""
     pending_results: list[ToolResultBlock] = field(default_factory=list[ToolResultBlock])
     """Results of Claude Code's own tool calls that came after the response with the call had ended."""
+    pending_additional_context: str | None = None
+    """`<system>`-framed mid-turn text to attach via the next `PostToolUse` / `PostToolUseFailure` hook."""
     system_prompt_file: str = field(init=False)
     """The file Claude Code reads the system prompt from, which is removed when the session closes."""
 
@@ -615,6 +618,26 @@ class _Session:
         key = _claim_key(input_data['tool_name'], input_data['tool_input'])
         self.claims.setdefault(key, []).append(tool_use_id)
         return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'allow'}}
+
+    async def post_tool_use(
+        self, input_data: HookInput, tool_use_id: str | None, context: HookContext
+    ) -> HookJSONOutput:
+        """Attach pending `<system>`-framed mid-turn text to the running turn via `additionalContext`.
+
+        Claude Code (`PostToolUse` / `PostToolUseFailure` hooks,
+        https://code.claude.com/docs/en/hooks#posttooluse) sends `additionalContext` in a `role: "system"` message
+        right after the batch's `tool_result` blocks (`"PostToolUse:<tool> hook additional context: ..."`, verified
+        against Claude Code 2.1.328), keeping the live session and prompt cache prefix intact without attributing the
+        text to the user.
+        """
+        hook_event = input_data['hook_event_name']
+        assert hook_event in ('PostToolUse', 'PostToolUseFailure')
+        if (additional := self.pending_additional_context) is None:
+            return {}
+        self.pending_additional_context = None
+        if hook_event == 'PostToolUse':
+            return {'hookSpecificOutput': {'hookEventName': 'PostToolUse', 'additionalContext': additional}}
+        return {'hookSpecificOutput': {'hookEventName': 'PostToolUseFailure', 'additionalContext': additional}}
 
     async def pre_external_tool_use(
         self, input_data: HookInput, tool_use_id: str | None, context: HookContext
@@ -701,10 +724,11 @@ class _Session:
                     extra.append(block)
                 case _:
                     # Only Pydantic AI's own `<system>`-framed text blocks (counted by `MIDTURN_SYSTEM_TEXT_HEADER`)
-                    # may be queued mid-turn: Claude Code surfaces queued mid-turn frames in a `role: "system"`
-                    # message, so user prompts and tool-controlled `ToolReturn.content` text must replay into a new
-                    # session to preserve user voice and prevent prompt-injection escalation, and non-text blocks
-                    # (`document`, `image`) are dropped from mid-turn frames (verified against the bundled CLI).
+                    # may be attached via `PostToolUse` / `PostToolUseFailure` `additionalContext`: Claude Code
+                    # delivers hook `additionalContext` in a `role: "system"` message (verified against Claude Code
+                    # 2.1.328), so user prompts and tool-controlled `ToolReturn.content` text must replay into a new
+                    # session to stay on the user channel and prevent prompt-injection escalation, and non-text blocks
+                    # (`document`, `image`) cannot be carried by `additionalContext`.
                     return False
         if (
             len(results) + len(extra) != len(blocks)
@@ -717,12 +741,7 @@ class _Session:
             if (content := _mcp_content(block.get('content', ''))) is None:  # pragma: no cover
                 return False
             mcp_results[tool_use_id] = {'content': content, 'is_error': bool(block.get('is_error'))}
-        if extra:
-            # Queue mid-turn `<system>`-framed blocks (such as `InstructionDeltaPart` from `on_change='append'` or
-            # lookalike notes) on stdin before resolving the MCP tool calls so Claude Code delivers them within the
-            # running turn alongside the tool results rather than restarting the session
-            # (https://code.claude.com/docs/en/agent-sdk/streaming-vs-single-mode#send-more-than-one-message-to-a-session).
-            await self.client.query(_one_frame(_frame('user', extra)))
+        self.pending_additional_context = '\n'.join(str(block.get('text', '')) for block in extra) if extra else None
         for tool_use_id, mcp_result in mcp_results.items():
             self.result(tool_use_id).set_result(mcp_result)
         self.awaiting_results = []
@@ -922,6 +941,7 @@ class ClaudeCodeSessions:
         hooks = [HookMatcher(matcher=f'^{_TOOL_PREFIX}', hooks=[session.pre_tool_use])]
         if request.inherited_servers:
             hooks.append(HookMatcher(matcher=f'^{MCP_PREFIX}', hooks=[session.pre_external_tool_use]))
+        post_hooks = [HookMatcher(matcher=f'^{_TOOL_PREFIX}', hooks=[session.post_tool_use])]
         return ClaudeAgentOptions(
             model=config.model,
             system_prompt=system_prompt,
@@ -936,7 +956,7 @@ class ClaudeCodeSessions:
             skills=[],
             verbatim_prompts=True,
             include_partial_messages=True,
-            hooks={'PreToolUse': hooks},
+            hooks={'PreToolUse': hooks, 'PostToolUse': post_hooks, 'PostToolUseFailure': post_hooks},
             thinking=request.thinking,
             effort=config.effort,
             task_budget={'total': config.task_budget} if config.task_budget is not None else None,

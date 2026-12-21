@@ -350,7 +350,7 @@ class ClaudeAgentModel(AnthropicModel):
 
 @dataclass(repr=False)
 class _SystemTextPart(UserPromptPart):
-    """A wrapped mid-conversation `SystemPromptPart` or framework note beside tool returns."""
+    """A plain wrapped mid-conversation `SystemPromptPart` beside tool returns (framework notes keep `_FrameworkAdded`)."""
 
 
 def _trailing_request_parts(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
@@ -371,8 +371,7 @@ def _unprepared_trailing_is_tool_returns_and_system(messages: Sequence[ModelMess
     """Whether the unprepared trailing `ModelRequest`(s) contain only tool returns and application-voice parts."""
     parts = _trailing_request_parts(messages)
     return any(isinstance(part, ToolReturnPart) for part in parts) and all(
-        isinstance(part, ToolReturnPart | SystemPromptPart | InstructionDeltaPart | _SystemTextPart)
-        or (isinstance(part, UserPromptPart) and _is_framework_added(part))
+        isinstance(part, ToolReturnPart | SystemPromptPart | InstructionDeltaPart) or _is_system_text_part(part)
         for part in parts
     )
 

@@ -151,8 +151,8 @@ class FakeSession(Transport):
         self.session_id = session_id
         self.frames: list[dict[str, Any]] = []
         """The user and assistant frames the SDK sent, history replay included."""
-        self.midturn_frames: list[dict[str, Any]] = []
-        """User frames queued while a turn waited on tool results and consumed before its next response."""
+        self.post_tool_context: list[tuple[str, str]] = []
+        """`(hook_event_name, additionalContext)` returned by `PostToolUse` / `PostToolUseFailure` hooks."""
         self.tool_results: list[dict[str, Any]] = []
         self.tool_names: list[str] = []
         """The tools the SDK's MCP server offered when the last turn started."""
@@ -167,14 +167,12 @@ class FakeSession(Transport):
         """Writing to the process fails with this error, as when it fails between requests."""
         self._outbox: asyncio.Queue[dict[str, Any] | BaseException | None] = asyncio.Queue()
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self._hooks: list[tuple[str, list[str]]] = []
-        """Each `PreToolUse` matcher the SDK registered, with its callback IDs."""
+        self._hooks: dict[str, list[tuple[str, list[str]]]] = {}
+        """Each hook event's matchers the SDK registered, with their callback IDs."""
         self.status_polls = 0
         """How many times the SDK asked for the MCP servers' status."""
         self._counter = 0
         self._tasks: set[asyncio.Task[None]] = set()
-        self._awaiting_tools = False
-        self._queued: list[dict[str, Any]] = []
 
     @property
     def keeps_transcript(self) -> bool:
@@ -235,8 +233,11 @@ class FakeSession(Transport):
                 else:
                     assert request['subtype'] == 'initialize'
                     hooks: dict[str, list[dict[str, Any]]] = request.get('hooks') or {}
-                    for matcher in hooks.get('PreToolUse', []):
-                        self._hooks.append((matcher['matcher'], matcher['hookCallbackIds']))
+                    for event_name, matchers in hooks.items():
+                        for matcher in matchers:
+                            self._hooks.setdefault(event_name, []).append(
+                                (matcher['matcher'], matcher['hookCallbackIds'])
+                            )
                 self._send({'type': 'control_response', 'response': self._success(message['request_id'], response)})
             case 'control_response':
                 response = message['response']
@@ -251,10 +252,6 @@ class FakeSession(Transport):
                             return
                         self._send(self._init())
                         self._send(self._result(num_turns=0))
-                    elif self._awaiting_tools:
-                        # Claude Code queues a user frame sent while a turn awaits tool results and delivers it before
-                        # the turn's next API response.
-                        self._queued.append(message)
                     else:
                         task = asyncio.create_task(self._turn())
                         self._tasks.add(task)
@@ -358,16 +355,10 @@ class FakeSession(Transport):
             if response.stop_reason != 'tool_use':
                 self._send(self._result(num_turns=1))
                 return
-            self._awaiting_tools = True
-            try:
-                for block in calls:
-                    # Alongside other calls, Claude Code answers its own `StructuredOutput` itself and continues the turn.
-                    if block is not answer and block['id'] not in run:
-                        await self._call_tool(block)
-            finally:
-                self._awaiting_tools = False
-            self.midturn_frames.extend(self._queued)
-            self._queued.clear()
+            for block in calls:
+                # Alongside other calls, Claude Code answers its own `StructuredOutput` itself and continues the turn.
+                if block is not answer and block['id'] not in run:
+                    await self._call_tool(block)
 
     def _report_error(self, response: FakeResponse) -> None:
         if response.rate_limit_rejected or response.rate_limit_resets_at is not None:
@@ -501,7 +492,7 @@ class FakeSession(Transport):
             'tool_use_id': block['id'],
         }
         decisions: list[str] = []
-        for matcher, callback_ids in self._hooks:
+        for matcher, callback_ids in self._hooks.get('PreToolUse', []):
             if not re.search(matcher, block['name']):
                 continue
             for callback_id in callback_ids:
@@ -535,7 +526,29 @@ class FakeSession(Transport):
         assert decisions == ['allow']
         name = block['name'].removeprefix('mcp__pydantic_ai__')
         result = await self._mcp('tools/call', {'name': name, 'arguments': block['input']})
-        self.tool_results.append({'tool_use_id': block['id'], **result['result']})
+        tool_result = {'tool_use_id': block['id'], **result['result']}
+        self.tool_results.append(tool_result)
+        post_event = 'PostToolUseFailure' if tool_result.get('isError') else 'PostToolUse'
+        post_input: dict[str, Any] = {
+            **hook_input,
+            'hook_event_name': post_event,
+            **({'error': 'tool error'} if post_event == 'PostToolUseFailure' else {'tool_response': tool_result}),
+        }
+        for matcher, callback_ids in self._hooks.get(post_event, []):
+            if re.search(matcher, block['name']):  # pragma: no branch
+                for callback_id in callback_ids:
+                    output = await self._request(
+                        {
+                            'subtype': 'hook_callback',
+                            'callback_id': callback_id,
+                            'input': post_input,
+                            'tool_use_id': block['id'],
+                        }
+                    )
+                    if (specific := output.get('hookSpecificOutput')) and (
+                        additional := specific.get('additionalContext')
+                    ):
+                        self.post_tool_context.append((specific['hookEventName'], additional))
 
 
 def frame_shape(session: FakeSession) -> list[tuple[str, list[str], bool]]:
