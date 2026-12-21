@@ -23,7 +23,7 @@ from pydantic_ai._enqueue import (
     says_the_same,
     snapshot_messages,
 )
-from pydantic_ai._held_edit import HeldEdit, held_edit
+from pydantic_ai._held_edit import HeldEdit, commit_edit, held_edit, open_edit
 from pydantic_ai._history_mirroring import HistoryMirroringMessages, keep_mirroring
 from pydantic_ai._instructions import (
     AgentInstruction,
@@ -989,14 +989,14 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                     continue
                 held = _held_to_ceiling(cap_ctx, 'on_node_run_error')
                 # What it appends to the run's history stays there, whether it recovers or raises.
-                history = _RunHistory.held_by(cap_ctx, held)
+                edit = open_edit(cap_ctx, held)
                 try:
                     recovered = await capability.on_node_run_error(cap_ctx, node=node, error=error)
                 except Exception as new_error:
-                    _hold_added_to(history)
+                    commit_edit(edit)
                     error = new_error
                     continue
-                _hold_added_to(history)
+                commit_edit(edit)
                 return recovered
             raise error
         finally:
@@ -1120,7 +1120,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 said = _what_it_says(error, copy=True) if held is not None else None
                 # What it appends to the run's history stays there when it raises: a retry starts from it, and a run
                 # driven by `iter` keeps it.
-                history = _RunHistory.held_by(cap_ctx, held)
+                edit = open_edit(cap_ctx, held)
                 try:
                     recovered = await capability.on_model_request_error(
                         cap_ctx, request_context=request_context, error=error
@@ -1129,14 +1129,14 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                     # Control flow, not a replacement error: a capability asking for another attempt has
                     # answered for the whole chain. Handing it to the next capability as `error` would let
                     # an outer one recover from — or re-wrap — the request for another attempt.
-                    _hold_added_to(history)
+                    commit_edit(edit)
                     raise
                 except Exception as new_error:
-                    _hold_added_to(history)
+                    commit_edit(edit)
                     _hold_raised_from_error_hook(held, new_error, handed=error, said=said)
                     error = new_error
                     continue
-                _hold_added_to(history)
+                commit_edit(edit)
                 if held is not None:
                     raise _writes_model_turn(held, 'return a response from `on_model_request_error`')
                 return recovered
@@ -2098,11 +2098,6 @@ class _RunHistory:
             snapshot = snapshot_messages(history)
         return cls(history, snapshot, held)
 
-    @classmethod
-    def held_by(cls, cap_ctx: RunContext[Any], held: tuple[str, Authority] | None) -> _RunHistory | None:
-        """`cap_ctx`'s history, for a hook of a capability `held` below `'operator'`, or `None` at `'operator'`."""
-        return None if held is None else cls.of(cap_ctx, held)
-
     def hold_added(self, checked: Sequence[ModelMessage] = ()) -> None:
         """Hold what the hook added to the history or changed in it in place, but in `checked`, the request's messages.
 
@@ -2150,12 +2145,6 @@ def _overrides_hook(capability: AbstractCapability[Any], hook: _HeldHook) -> boo
         own = getattr(type(capability), hook) is not getattr(WrapperCapability, hook)
         return own or _overrides_hook(capability.wrapped, hook)
     return getattr(type(capability), hook) is not getattr(AbstractCapability, hook)
-
-
-def _hold_added_to(history: _RunHistory | None) -> None:
-    """Hold what an error hook added to the run's history, when it's held: `history` is `None` at `'operator'`."""
-    if history is not None:
-        history.hold_added()
 
 
 async def _request_hook_held(
