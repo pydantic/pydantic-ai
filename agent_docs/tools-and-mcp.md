@@ -136,7 +136,7 @@ Bugs cluster in these classes, and some of those listed are still open. A PR in 
 - Definitions durable engines depend on: `scripts/durable_exec_contract.json`, checked by `tests/durable_exec/test_durable_exec_contract_manifest.py`.
 - URL guard: `tests/test_ssrf.py`, including `test_matches_iana_special_purpose_registries`.
 
-No test checks that a wrapper forwards every `AbstractToolset` method or that `docs/native-tools.md` matches the adapters. Review covers those. Tool names against a provider's character limits are checked in `tests/models/test_tool_name_characters.py` (#17155).
+No test checks that a wrapper forwards every `AbstractToolset` method, that `docs/native-tools.md` matches the adapters, or that tool names fit a provider's limits. Review covers those.
 
 ## This check
 

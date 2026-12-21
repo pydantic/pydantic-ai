@@ -805,15 +805,6 @@ def _strip_builtin_tools(profile: ModelProfile | None) -> ModelProfile:
     return merge_profile(profile, ModelProfile(supported_native_tools=frozenset()))
 
 
-def _converse_tool_name_profile() -> ModelProfile:
-    # The Converse API's `ToolName` shape allows only `[a-zA-Z0-9_-]+` (botocore's bedrock-runtime service
-    # model; the Converse API reference documents `ToolSpecification`:
-    # https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html), and Converse
-    # rejects a dotted name live on Claude and Nova models alike:
-    # https://github.com/pydantic/pydantic-ai/issues/17155#issuecomment-7807200702
-    return ModelProfile(restricts_tool_name_characters=True)
-
-
 class BedrockProvider(Provider[BaseClient]):
     """Provider for AWS Bedrock."""
 
@@ -893,7 +884,7 @@ class BedrockProvider(Provider[BaseClient]):
             profile = provider_to_profile[provider](model_name)
             if provider == 'amazon':
                 # `amazon_model_profile` reports video for the Nova models that take it.
-                return merge_profile(profile, _converse_tool_name_profile())
+                return profile
             # Converse takes the `video` content block only on Amazon Nova, whatever the family's own profile
             # says, so a video becomes a note rather than being rejected. Verified live (2026-10, us-east-1 and
             # us-west-2): Claude, Llama 4 Maverick, Pixtral Large and the natively video-capable Qwen3-VL
@@ -901,11 +892,9 @@ class BedrockProvider(Provider[BaseClient]):
             # Nemotron Nano 12B v2 VL (`nvidia.nemotron-nano-12b-v2`) all answer "This model doesn't support the
             # video content block", while Nova Lite describes the video. A family added to the table above gets
             # this too.
-            return merge_profile(profile, ModelProfile(supports_video_input=False), _converse_tool_name_profile())
+            return merge_profile(profile, ModelProfile(supports_video_input=False))
 
-        # A family the table omits still goes through Converse, whose `ToolName` shape limits tool name
-        # characters whatever the family, so the flag applies without a family profile.
-        return _converse_tool_name_profile()
+        return None
 
     @overload
     def __init__(self, *, bedrock_client: BaseClient) -> None: ...

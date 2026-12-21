@@ -393,13 +393,11 @@ def test_bedrock_provider_model_profile(env: TestEnv, mocker: MockerFixture):
     assert amazon_profile.get('json_schema_transformer', None) == InlineDefsJsonSchemaTransformer
     assert amazon_profile.get('supported_native_tools', SUPPORTED_NATIVE_TOOLS) == frozenset()
 
-    # An unlisted family still goes through Converse, whose `ToolName` shape limits tool name characters
-    # whatever the family, so it gets the tool-name profile without a family profile.
     unknown_model = provider.model_profile('unknown-model')
-    assert unknown_model == {'restricts_tool_name_characters': True}
+    assert unknown_model is None
 
     unknown_model = provider.model_profile('unknown.unknown-model')
-    assert unknown_model == {'restricts_tool_name_characters': True}
+    assert unknown_model is None
 
 
 @pytest.mark.parametrize(
@@ -464,8 +462,7 @@ def test_bedrock_provider_model_profile_with_unknown_geo_prefix(env: TestEnv):
 
     model_name = 'narnia.anthropic.claude-sonnet-4-5-20250929-v1:0'
     profile = provider.model_profile(model_name)
-    # An unknown prefix is an unlisted family: the Converse tool-name profile, and nothing else.
-    assert profile == {'restricts_tool_name_characters': True}, f'model_profile returned {profile} for {model_name}'
+    assert profile is None, f'model_profile returned {profile} for {model_name}'
 
 
 # Prefixes from the automatic-caching list whose Claude models Bedrock doesn't grant the 1-hour cache TTL, each with

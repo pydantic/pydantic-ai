@@ -2230,7 +2230,6 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             )
         # Checked once tools are resolved: a deferred tool that's withheld or sent through history isn't in `tools`.
         _check_profile_supports_tools(self.model_name, self.profile, params)
-        _check_tool_name_characters(self.model_name, self.profile, params)
 
         return model_settings, params
 
@@ -3340,7 +3339,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
 
         Resolution order (later layers override earlier ones):
           1. `DEFAULT_PROFILE` — base values for every key in `ModelProfile` but the image, audio and video media-type sets
-             and `restricts_tool_call_id_characters` and `restricts_tool_name_characters`, which stay unset unless a later layer sets them.
+             and `restricts_tool_call_id_characters`, which stay unset unless a later layer sets them.
           2. The provider's `model_profile(model_name)` result — provider-specific defaults
              for this model — or what `_provider_model_profile()` returns in its place.
           3. A best-effort `context_window` value from
@@ -6473,41 +6472,6 @@ def _check_profile_supports_tools(model_name: str, profile: ModelProfile, params
     """Raise when the resolved request sends function tools and the profile says the model lacks them."""
     if params.declared_function_tools and not profile.get('supports_tools', True):
         raise ModelFeatureUnsupportedError(model_name, 'function_tools', 'Tools are not supported by this model.')
-
-
-_TOOL_NAME_CHARACTERS = re.compile(r'[a-zA-Z0-9_-]+')
-"""The characters `ModelProfile.restricts_tool_name_characters` limits tool names to."""
-
-
-def _check_tool_name_characters(model_name: str, profile: ModelProfile, params: ModelRequestParameters) -> None:
-    """Raise when the profile restricts tool name characters and a sent tool's name uses another character.
-
-    OpenAI and Anthropic answer such a request with a 400 that names neither the tool nor where it came from
-    (#17155); Bedrock's 400 quotes the name but still leaves the toolset unnamed. The failure is raised here
-    instead, naming the tool (and its toolset, when one is set) and how to rename it.
-    `ModelFeatureUnsupportedError`, not a plain `UserError`, so a `FallbackModel` still falls back to a model
-    that accepts the name, as it did when the provider's 400 fell back.
-    """
-    if not profile.get('restricts_tool_name_characters', False):
-        return
-    for tool in params.declared_function_tools:
-        if not _TOOL_NAME_CHARACTERS.fullmatch(tool.name):
-            renamed = f'`renamed({{{_utils.sanitize_tool_name(tool.name)!r}: {tool.name!r}}})` on its toolset'
-            if tool.toolset_id:
-                fix = f'Rename the tool with {renamed}, or use an `mcpServers` key made of those characters.'
-                provenance = f' from toolset {tool.toolset_id!r}'
-            else:
-                fix = (
-                    f'Rename the tool by setting its `name=`, with {renamed}, '
-                    'or with an `mcpServers` key made of those characters.'
-                )
-                provenance = ''
-            raise ModelFeatureUnsupportedError(
-                model_name,
-                'function_tools',
-                f'Tool {tool.name!r}{provenance} cannot be sent to this model: tool names may only contain '
-                f'`a-z`, `A-Z`, `0-9`, `_` and `-`. {fix}',
-            )
 
 
 def _render_append_blocks(params: ModelRequestParameters) -> ModelRequestParameters:

@@ -48,7 +48,6 @@ If the ECS container or EC2 instance metadata endpoint doesn't answer, or a `cre
 
 [`BedrockModelName`][pydantic_ai.models.bedrock.BedrockModelName] lists the latest Bedrock models for autocomplete, one id per model, including models from Anthropic, Amazon, Meta, Mistral and OpenAI. Any other model id Bedrock accepts works too.
 
-The Converse API accepts only `a-z`, `A-Z`, `0-9`, `_` and `-` in a tool name, for every model it serves, so a name with any other character (a dot from an MCP server, say) fails before the request is sent, naming the tool. [`BedrockProvider`][pydantic_ai.providers.bedrock.BedrockProvider] sets [`restricts_tool_name_characters`][pydantic_ai.profiles.ModelProfile.restricts_tool_name_characters] for this.
 
 ### Data retention
 
