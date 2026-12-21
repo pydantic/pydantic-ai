@@ -706,6 +706,36 @@ async def test_expired_background_web_search_sent_without_id(allow_model_request
     )
 
 
+async def test_expired_background_web_search_without_return_sent_without_id(allow_model_requests: None):
+    """Past 5 minutes with no recorded return, a web search call keeps the default completed status."""
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
+    history = _history_with_empty_thinking(
+        [
+            _empty_thinking_part(),
+            NativeToolCallPart(
+                tool_name='web_search',
+                args={'type': 'search', 'query': 'Quito population'},
+                tool_call_id='ws_1',
+                id='ws_1',
+                provider_name='openai',
+            ),
+        ],
+        completed_at=datetime.now(UTC) - timedelta(minutes=6),
+    )
+
+    await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
+
+    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
+    assert _reasoning_inputs(sent_input) == snapshot([])
+    web_search_items: list[Any] = [
+        i for i in sent_input if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'web_search_call'
+    ]
+    assert web_search_items == snapshot(
+        [{'action': {'type': 'search', 'query': 'Quito population'}, 'status': 'completed', 'type': 'web_search_call'}]
+    )
+
+
 async def test_expired_code_interpreter_sent_as_function_call(allow_model_requests: None):
     """Past 5 minutes, a code interpreter call replays as a function call plus its output."""
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
