@@ -340,6 +340,7 @@ def reject_acceptance_receipt(task: str, *, has_task_control: bool, owner: Deleg
         return
     matched = sum(len(''.join(match.group(0).split())) for match in matches)
     total = len(''.join(task.split()))
+    # Two thirds of the non-whitespace text: a receipt quoted inside real instructions still runs.
     if matched * 3 >= total * 2:
         receipt_id = matches[0].group('task_id')
         record = owner.records.get(receipt_id) if owner is not None else None
@@ -349,15 +350,10 @@ def reject_acceptance_receipt(task: str, *, has_task_control: bool, owner: Deleg
             actions.append('inspect it with `check_task`')
         if resumable:
             actions.append(f'resume it with `resume={receipt_id!r}` and new instructions once it settles')
-        if len(actions) == 1:
-            next_steps = f'{actions[0]}.'
-        elif len(actions) == 2:
-            next_steps = f'{actions[0]}, or {actions[1]}.'
-        else:
-            next_steps = f'{actions[0]}, {actions[1]}, or {actions[2]}.'
+        next_steps = actions[0] if len(actions) == 1 else f'{", ".join(actions[:-1])}, or {actions[-1]}'
         raise ModelRetry(
             f'Refused: `task` is an acceptance receipt for background task {receipt_id!r}, not its result or '
-            f'new task instructions. {next_steps}'
+            f'new task instructions. {next_steps}.'
         )
 
 

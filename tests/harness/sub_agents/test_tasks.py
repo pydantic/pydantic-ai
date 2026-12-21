@@ -2680,19 +2680,20 @@ async def test_one_shot_background_receipt_and_refusal_omit_resume_hint() -> Non
             agent: Agent[object, str] = Agent(FunctionModel(parent_fn), capabilities=[capability])
             result = await agent.run('go', conversation_id='parent')
 
-    assert len(receipts) == 1
-    assert 'This is an acceptance receipt, not a result.' in receipts[0]
-    assert 'resume=' not in receipts[0]
     retries = [
         str(part.content)
         for message in result.all_messages()
         for part in message.parts
         if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
     ]
-    assert len(retries) == 1
-    assert 'resume=' not in retries[0]
-    assert 'check_task' not in retries[0]
-    assert 'Wait for task' in retries[0]
+    (task_id,) = owner.records
+    assert [receipts, retries] == [[IsStr()], [IsStr()]]
+    assert receipts[0].replace(task_id, 'ID') == snapshot(
+        'Task ID is running in the background. This is an acceptance receipt, not a result. Do not claim completion or invent findings. A task report will be delivered after it settles.'
+    )
+    assert retries[0].replace(task_id, 'ID') == snapshot(
+        "Refused: `task` is an acceptance receipt for background task 'ID', not its result or new task instructions. Wait for task 'ID' to report."
+    )
 
 
 async def test_delegating_a_real_instruction_that_quotes_a_receipt_still_runs() -> None:
