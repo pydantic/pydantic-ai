@@ -41,6 +41,7 @@ _record_numbers = count()
 _owner: tuple[pytest.Config, str] | None = None
 """The run that created the records directory, and the directory: the controller, or a run without `pytest-xdist`."""
 
+
 class CreatesBuiltins(Protocol):
     """What `install` patches: the `_imp` module, or a stand-in for it in the probe's own tests."""
 
@@ -51,9 +52,7 @@ _installed: tuple[CreatesBuiltins, Callable[[ModuleSpec], ModuleType]] | None = 
 """Where the wrapper is installed and the `create_builtin` it replaced, while it's installed."""
 
 
-def recording(
-    create_builtin: Callable[[ModuleSpec], ModuleType], directory: str
-) -> Callable[[ModuleSpec], ModuleType]:
+def recording(create_builtin: Callable[[ModuleSpec], ModuleType], directory: str) -> Callable[[ModuleSpec], ModuleType]:
     """Wrap `_imp.create_builtin` to write a record to `directory` whenever it creates `_io`."""
 
     def recording_create_builtin(spec: ModuleSpec, /) -> ModuleType:
