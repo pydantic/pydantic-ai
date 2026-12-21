@@ -158,10 +158,15 @@ class _CallableOrTemplateCap(AbstractCapability[Any]):
     """Test capability whose `from_spec` takes a template or a callable for the same parameter."""
 
     prompt: TemplateStr[Any] | str | Callable[..., str] = ''
+    lines: list[TemplateStr[Any] | str] | Callable[..., str] = field(default_factory=list[TemplateStr[Any] | str])
 
     @classmethod
-    def from_spec(cls, prompt: TemplateStr[Any] | str | Callable[..., str] = '') -> _CallableOrTemplateCap:
-        return cls(prompt=prompt)
+    def from_spec(
+        cls,
+        prompt: TemplateStr[Any] | str | Callable[..., str] = '',
+        lines: list[TemplateStr[Any] | str] | Callable[..., str] | None = None,
+    ) -> _CallableOrTemplateCap:
+        return cls(prompt=prompt, lines=lines or [])
 
 
 CapT = TypeVar('CapT', bound=AbstractCapability[Any])
@@ -179,8 +184,11 @@ def _load_with_deps(cls: type[CapT], arguments: dict[str, Any]) -> CapT:
 class TestTemplatesInSpecArguments:
     def test_resolves_template_beside_a_callable(self) -> None:
         """A `Callable` member keeps other values as given, but a string is still compiled into a template."""
-        capability = _load_with_deps(_CallableOrTemplateCap, {'prompt': 'Hello {{name}}'})
+        capability = _load_with_deps(_CallableOrTemplateCap, {'prompt': 'Hello {{name}}', 'lines': ['Hello {{name}}']})
         assert isinstance(capability.prompt, TemplateStr)
+        # Also when the template is inside a container that shares the hint with the `Callable`.
+        assert isinstance(capability.lines, list)
+        assert isinstance(capability.lines[0], TemplateStr)
 
     def test_resolves_templates_in_abstract_containers(self) -> None:
         """A `Sequence` or `Mapping` of templates gets its strings compiled, as a `list` or `dict` of them does."""

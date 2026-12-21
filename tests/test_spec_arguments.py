@@ -109,6 +109,22 @@ class _Choice(AbstractCapability[Any]):
 
 
 @dataclass
+class _FactoryBase(AbstractCapability[Any]):
+    mode: str = ''
+
+    @classmethod
+    def from_spec(cls, mode: str = '') -> '_FactoryBase':
+        return cls(mode=mode)
+
+
+@dataclass
+class _InheritsTheFactory(_FactoryBase):
+    """Inherits `from_spec`, so a spec's arguments go to `mode: str`, not this dataclass's `enabled: bool`."""
+
+    enabled: bool = False
+
+
+@dataclass
 class _Unresolved(AbstractCapability[Any]):
     received: Any = None
 
@@ -288,6 +304,14 @@ def test_literal_choices_alone_are_left_to_the_capability() -> None:
     # Not one of the declared choices: that's the capability's to check.
     mode: Any = _load(_Choice, {'mode': 'c'}).mode
     assert mode == 'c'
+
+
+def test_an_inherited_from_spec_is_what_arguments_are_checked_against() -> None:
+    """The loader calls the `from_spec` a superclass overrides, so its parameters are the ones checked."""
+    assert _load(_InheritsTheFactory, 'on').mode == 'on'
+    assert _load(_InheritsTheFactory, {'mode': 'on'}).mode == 'on'
+    with pytest.raises(ValueError, match='invalid value for `mode`'):
+        _load(_InheritsTheFactory, {'mode': 1})
 
 
 def test_unresolved_hints_pass_arguments_on_as_given() -> None:

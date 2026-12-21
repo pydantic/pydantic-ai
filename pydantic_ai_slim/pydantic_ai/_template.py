@@ -5,8 +5,8 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import types
-from collections.abc import Mapping, Sequence, Set as AbstractSet
-from typing import Annotated, Any, Literal, Union, get_args, get_origin
+from collections.abc import Collection, Mapping, Sequence, Set as AbstractSet
+from typing import Annotated, Any, Literal, Union, cast, get_args, get_origin
 
 from pydantic import (
     BaseModel,
@@ -60,10 +60,11 @@ def validate_from_spec_args(
 
     A spec's arguments arrive typed `Any`, so until a capability's `from_spec` or `__init__` checked them itself, a
     value of the wrong type got through: a quoted `'false'` reached a `bool` parameter as a truthy string (#17839).
-    Each argument is validated with Pydantic against the hint the published schema uses, from the `from_spec` the
-    class defines or else its `__init__`. `bool`, `int` and `float` are strict, as the schema is, so `'false'` or `1`
-    for a `bool` and `'3'` or `True` for an `int` are refused, while `3.0` still loads as the `int` `3`. Strings are
-    compiled into `TemplateStr` where the hint allows one, using the deps_type/deps_schema from `validation_context`.
+    Each argument is validated with Pydantic against the hint of the parameter it's passed to: the class's `from_spec`,
+    its own or inherited, or else, for the default `from_spec`, its `__init__`, as the published schema does. `bool`,
+    `int` and `float` are strict, as the schema is, so `'false'` or `1` for a `bool` and `'3'` or `True` for an `int`
+    are refused, while `3.0` still loads as the `int` `3`. Strings are compiled into `TemplateStr` where the hint allows
+    one, using the deps_type/deps_schema from `validation_context`, also inside a container.
 
     Only a value whose hint is made of scalars, `TemplateStr`, `Literal`s and containers of those is replaced by its
     validated form. Any other value, such as one for a `BaseModel` or dataclass parameter, is passed on as given, since
@@ -79,8 +80,11 @@ def validate_from_spec_args(
     from pydantic_ai.agent.spec import (
         _capability_schema_target,  # pyright: ignore[reportPrivateUsage]
     )
+    from pydantic_ai.capabilities.abstract import AbstractCapability
 
-    target = _capability_schema_target(cls)
+    # A `from_spec` a superclass overrides is the one the loader calls, so its parameters are the ones checked.
+    overridden = getattr(cls.from_spec, '__func__', None) is not AbstractCapability.from_spec.__func__
+    target = cls.from_spec if overridden else _capability_schema_target(cls)
     parameters = list(inspect.signature(target).parameters.values())
     # `__init__` takes the instance first, whatever the parameter's name.
     receiver = parameters.pop(0).name if target is cls.__init__ else None
@@ -124,16 +128,22 @@ def _validate_argument(name: str, hint: Any, value: Any, validation_context: dic
         return value
     else:
         # A compiled template is kept even beside a type whose value is passed on as given, such as a `Callable`.
-        return validated if _passes_validated(hint) or _is_template(validated) else value
+        return validated if _passes_validated(hint) or _contains_template(validated) else value
     if not _raises_on_mismatch(hint, value):
         # The capability converts such data itself, and its `from_spec` explains a bad value in its own terms.
         return value
     raise ValueError(f'invalid value for `{name}`: {mismatch}')
 
 
-def _is_template(value: Any) -> bool:
-    """Whether `value` is a compiled template, without narrowing it for the caller as `isinstance` would."""
-    return isinstance(value, TemplateStr)
+def _contains_template(value: Any) -> bool:
+    """Whether `value` is a compiled template, or a list, tuple, set or mapping with one in it at any depth."""
+    if isinstance(value, TemplateStr):
+        return True
+    if isinstance(value, Mapping):
+        return any(_contains_template(item) for item in cast(Mapping[Any, Any], value).values())
+    if isinstance(value, list | tuple | set | frozenset):
+        return any(_contains_template(item) for item in cast(Collection[Any], value))
+    return False
 
 
 def _raises_on_mismatch(hint: Any, value: Any) -> bool:
