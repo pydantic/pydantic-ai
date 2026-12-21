@@ -3369,6 +3369,7 @@ class TestClearToolResults:
         cap = ClearToolResults(keep_pairs=0, min_clear_fraction=0.25)
         messages: list[ModelMessage] = [
             _user('x' * 40_000),
+            _assistant('ok'),
             ModelRequest(parts=[CompactionPart(content='Earlier summary.')]),
             *_pair('fn', 'tc1', 'y ' * 2_000),
         ]
