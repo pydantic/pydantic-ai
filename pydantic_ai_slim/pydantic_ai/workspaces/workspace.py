@@ -27,7 +27,14 @@ from pydantic_ai._telemetry import core_span_records_content, open_core_span, tr
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority, BinaryContent
 
-from ._authority_paths import AuthorityLayer, is_within, layer_authority, lowest_authority, merge_path_authority
+from ._authority_paths import (
+    AuthorityLayer,
+    is_within,
+    is_within_any_spelling,
+    layer_authority,
+    lowest_authority,
+    merge_path_authority,
+)
 from .protocol import (
     CommandResult,
     FileEntry,
@@ -544,7 +551,9 @@ class _ShellFilesystem(SupportsFilesystem):
         root = await cast(WorkspaceBackend, self._backend).working_dir()
         # Refuse an ancestor before invoking `rm -rf`; never let removal of `.` destroy the environment.
         target = posixpath.join(await self.realpath(posixpath.dirname(path)), posixpath.basename(path))
-        if root == target or root.startswith(target.rstrip('/') + '/'):
+        # Case-folded: a filesystem that ignores case (the macOS default) also names the root `<base>/WS` as
+        # `<base>/ws`. On a case-sensitive one this also refuses a distinct directory that differs only in case.
+        if is_within(root.casefold(), target.casefold()):
             raise ValueError('cannot remove the workspace root or its ancestor')
         quoted_path = shlex.quote(path)
         result = await self._backend.run(
@@ -680,7 +689,7 @@ class Workspace(WorkspaceBackend):
                     other: other_level for other, other_level in written.items() if other != key
                 }
                 sep = self.paths.sep
-                in_workspace = any(is_within(key, zone, sep=sep) for zone in (root, *others))
+                in_workspace = any(is_within_any_spelling(key, zone, sep=sep) for zone in (root, *others))
                 cap = layer_authority(key, (level, others), sep=sep) if in_workspace else key_level
                 resolved.append((real_key, lowest_authority((key_level, cap))))
         return merge_path_authority(resolved)
@@ -730,7 +739,8 @@ class Workspace(WorkspaceBackend):
             for part in rest.split(paths.sep)[1:]:
                 location = paths.join(parent, part)
                 parent = await self.realpath(location)
-                if parent != location and any(is_within(location, zone, sep=paths.sep) for zone in zones):
+                # Any spelling of a zone counts, so a link written in another one is still seen.
+                if parent != location and any(is_within_any_spelling(location, zone, sep=paths.sep) for zone in zones):
                     locations.append(location)
         return lowest_authority(
             layer_authority(location, layer, sep=paths.sep) for location in locations for layer in layers
@@ -1091,8 +1101,11 @@ class Workspace(WorkspaceBackend):
         # Resolve the parents, not the entries, as `remove` does: a symlink at `src` is checked where it is.
         real_source = paths.join(await self.realpath(paths.dirname(source)), paths.basename(source))
         real_destination = paths.join(await self.realpath(paths.dirname(destination)), paths.basename(destination))
-        # `normcase` folds case on Windows, whose filesystems ignore it, so no other spelling of the root gets past.
-        if is_within(paths.normcase(await self.working_dir()), paths.normcase(real_source), sep=paths.sep):
+        # Case-folded, not only `normcase`d (which folds on Windows alone): the macOS default filesystem ignores case
+        # too, so no other spelling of the root gets past. On a case-sensitive one this also refuses a distinct
+        # directory that differs only in case, as `_is_onto_or_into` accepts.
+        root = paths.normcase(await self.working_dir()).casefold()
+        if is_within(root, paths.normcase(real_source).casefold(), sep=paths.sep):
             raise ValueError(f'cannot {verb} the workspace root or its ancestor')
         if self._is_onto_or_into(real_destination, real_source):
             raise ValueError(f'cannot {verb} {source!r} onto or into itself')

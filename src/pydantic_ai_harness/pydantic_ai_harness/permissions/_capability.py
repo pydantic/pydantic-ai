@@ -89,18 +89,22 @@ annotated `ToolAnnotations(read_only=False)`."""
 
 _WHAT: dict[PermissionAction, str] = {'command': 'command', 'write': 'file write', 'tool': 'tool call'}
 
+_PROGRAM_END = r"""(\.(exe|cmd|bat))?["']?"""
+"""What may follow a program's name before its arguments: a Windows suffix such as `.exe`, and a closing quote."""
+
 DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
-    r'\brm\s+(-\S*[rRf]|--recursive\b|--force\b)',
-    r'\bgit\s+push\b',
-    r'\bgit\s+(reset\s+--hard|clean)\b',
+    rf'\brm{_PROGRAM_END}\s+(-\S*[rRf]|--recursive\b|--force\b)',
+    rf'\bgit{_PROGRAM_END}\s+push\b',
+    rf'\bgit{_PROGRAM_END}\s+(reset\s+--hard|clean)\b',
     r'\bsudo\b',
     r'\b(curl|wget|ssh|scp|sftp|rsync|ftp|telnet|nc|ncat)\b',
-    r'\b(pip3?|npm|pnpm|yarn|gem|cargo|brew|apt|apt-get)\s+(install|add)\b',
-    r'\buv\s+(add|pip\s+install|tool\s+install)\b',
+    rf'\b(pip3?|npm|pnpm|yarn|gem|cargo|brew|apt|apt-get){_PROGRAM_END}\s+(install|add)\b',
+    rf'\buv{_PROGRAM_END}\s+(add|pip\s+install|tool\s+install)\b',
     r'\b(mkfs|dd)\b',
 )
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and
-history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command."""
+history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command,
+ignoring case. A program's name may end in a Windows suffix such as `.exe`, or be quoted, as in `git.exe push`."""
 
 _REVIEW_REASON = 'Auto mode asks about this command: no rule allows it, and no review cleared it.'
 _TOOL_REVIEW_REASON = 'Auto mode asks about this tool call: no rule allows it, and no review cleared it.'
@@ -317,7 +321,11 @@ class Permissions(AbstractCapability[AgentDepsT]):
 
     ask_commands: Sequence[str] = DEFAULT_ASK_COMMANDS
     """Regular expressions for the commands and IPython cells `'auto'` asks about, searched for anywhere in the command
-    or in the cell's whole code, Python included, so a name such as `dd` matches too."""
+    or in the cell's whole code, Python included, so a name such as `dd` matches too.
+
+    Each is searched for as written and ignoring case, as macOS and Windows find programs by default, so `GIT push`
+    asks like `git push`.
+    """
 
     review: Callable[[RunContext[AgentDepsT], ToolCallPart], Awaitable[bool]] | None = field(
         default=None, repr=False, compare=False
@@ -369,7 +377,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
         """Compile `ask_commands` and `protected_commands`, so a bad one fails when the capability is built."""
         warn_deferred_control('Permissions', self.defer_loading)
         try:
-            self._patterns = tuple(re.compile(pattern) for pattern in self.ask_commands)
+            # Both, since ignoring case can drop a match: `(?!cat PUBLIC)` excludes `cat public` only then.
+            self._patterns = tuple(
+                re.compile(pattern, flags) for pattern in self.ask_commands for flags in (0, re.IGNORECASE)
+            )
         except re.error as error:
             raise UserError(f'Permissions.ask_commands has an invalid pattern: {error}') from error
         self._protected_rules = tuple(PermissionRule[AgentDepsT]('ask', command=c) for c in self.protected_commands)
@@ -583,7 +594,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         """Whether the rules, protected paths, or mode allow, ask about, or deny this call, before approvals and memory."""
         command = shell_command(tool_def, args)
         posix = ctx.workspace.platform != 'windows'
-        sent = call.args_as_dict()
+        sent = _with_defaults(call.args_as_dict(), tool_def, args)
         # A managed deny inside quotes stays a deny: the person it restricts mustn't approve their way past it.
         managed = await _decided(
             ctx, self.managed_rules, tool_def=tool_def, args=args, sent=sent, command=command, posix=posix, strict=True
@@ -801,6 +812,25 @@ async def _decided(
         posix=posix,
         strict=strict,
     )
+
+
+def _with_defaults(sent: dict[str, Any], tool_def: ToolDefinition, args: dict[str, Any]) -> dict[str, Any]:
+    """`sent` plus the schema default of each argument `tool_def` declares that neither `sent` nor `args` holds.
+
+    Some tools get their arguments only parsed, not validated, before they run, such as a dynamic tool under durable
+    execution or an MCP tool, so `args` lacks the defaults filled in when the tool runs. An ask or deny rule has to
+    match the value the tool runs with. An allow rule reads only `args`, so a default never makes one match.
+    """
+    properties = tool_def.parameters_json_schema.get('properties')
+    # An external schema, such as an MCP server's, may hold anything here.
+    if not is_str_keyed_dict(properties):
+        return sent
+    defaults: dict[str, Any] = {
+        name: schema['default']
+        for name, schema in properties.items()
+        if name not in sent and name not in args and is_str_keyed_dict(schema) and 'default' in schema
+    }
+    return {**defaults, **sent}
 
 
 def _declares(tool_def: ToolDefinition, name: str) -> bool:
