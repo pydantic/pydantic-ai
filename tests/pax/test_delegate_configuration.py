@@ -782,6 +782,8 @@ def test_delegate_model_credentials_follow_pooling_and_plugin_logins(tmp_path: P
     assert not model_has_credentials(store, 'claude-code@work:sonnet')
     store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
     assert model_has_credentials(store, 'claude-code@work:sonnet')
+    store.add_account(StoredAccount(provider='openai-codex', profile='plugin', plugin_login='codex'))
+    assert model_has_credentials(store, 'openai-codex@plugin:gpt-x')
 
 
 async def _async_value(value: str | None) -> str | None:

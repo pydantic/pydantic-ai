@@ -179,9 +179,11 @@ def _account_has_credentials(
     if ref.profile in (None, DEFAULT):
         return _default_account_has_credentials(ref, has_override_key=has_override_key, keys=keys, checked=checked)
     acct = account(ref.provider, ref.profile)
-    if ref.provider in LOGINS:
-        return has_credentials(account=acct)
-    stored = has_credentials(account=acct) if has_override_key else _credential_usable(acct, keys=keys, checked=checked)
+    stored = (
+        has_credentials(account=acct)
+        if has_override_key or ref.provider in LOGINS
+        else _credential_usable(acct, keys=keys, checked=checked)
+    )
     return stored or any(
         row.provider == ref.provider and row.profile == ref.profile and row.plugin_login is not None
         for row in store.accounts()
