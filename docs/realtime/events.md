@@ -79,11 +79,11 @@ cut their reply off for it (see [Gemini](gemini.md#provider-specific-quirks)).
 A response the user cuts off by speaking ends the exchange, as does a response the provider started on its own
 (server-side voice activity detection). The user's transcript can still finish after it.
 
-A [tool that raises](tools.md#function-tools) doesn't end the exchange: the model is told the call failed, and the
-event comes once it has answered that. An exchange that fails also ends with the event, once: when a tool's result
-would pass a [usage limit](../agent.md#usage-limits), or a tool's result, whether it returned or failed, can't be sent,
-the model never gets what it needs to reply. The event follows the exception in the event stream, or comes as the response still under
-way ends.
+A [tool that raises](tools.md#function-tools) doesn't end the exchange: the model is told the call failed, and the event
+comes once it has answered that. An exchange that fails also ends with the event, once: when a tool's result would pass
+a [usage limit](../agent.md#usage-limits), or a tool's result, whether it returned or failed, can't be sent, the model
+never gets what it needs to reply. The event follows the exception in the event stream, or comes as the response still
+under way ends.
 
 ## Reading raw audio events
 
