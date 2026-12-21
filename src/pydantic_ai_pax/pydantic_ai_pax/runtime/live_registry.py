@@ -49,6 +49,56 @@ class LiveEntry:
     status: LiveStatus
     waiting_for: str | None = None
     status_since: datetime | None = None
+    queued: int | None = None
+    """How many inputs wait for the running turn or command to end; `None` from a build that does not report it."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class SessionStatusEntry:
+    """One session in `pax sessions --json`; kept apart from `LiveEntry` so the control frame can change freely."""
+
+    id: str
+    name: str
+    conversation_id: str
+    title: str
+    workspace: str
+    model: str
+    status: LiveStatus
+    waiting_for: str | None
+    status_since: datetime | None
+    queued: int | None
+
+    @classmethod
+    def from_live(cls, entry: LiveEntry) -> 'SessionStatusEntry':
+        """The public fields of one live entry."""
+        return cls(
+            id=entry.id,
+            name=entry.name,
+            conversation_id=entry.conversation_id,
+            title=entry.title,
+            workspace=entry.workspace,
+            model=entry.model,
+            status=entry.status,
+            waiting_for=entry.waiting_for,
+            status_since=entry.status_since,
+            queued=entry.queued,
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class SessionsStatus:
+    """What `pax sessions --json` prints: every live session this user can reach, read without a terminal."""
+
+    version: Literal[1] = 1
+    """Raised only when a field is removed or changes meaning; new fields keep it."""
+    sessions: list[SessionStatusEntry]
+
+    def dump_json(self) -> str:
+        """The record as one line of JSON."""
+        return _STATUS.dump_json(self).decode()
+
+
+_STATUS = TypeAdapter(SessionsStatus)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -419,6 +469,7 @@ class LiveRegistry:
                     status=status,
                     status_since=since,
                     waiting_for=session.waiting_for,
+                    queued=session.queued,
                 )
             )
         return Hello(op='hello_reply', instance=self.instance, sessions=entries)
