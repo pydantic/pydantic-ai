@@ -7,7 +7,6 @@ import os
 import random
 import re
 import tempfile
-import warnings
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import date
@@ -85,7 +84,6 @@ from pydantic_ai.exceptions import (
     ModelRetry,
     OutputTokenLimitExceeded,
     UnexpectedModelBehavior,
-    UnsupportedSettingWarning,
     UserError,
 )
 from pydantic_ai.messages import (
@@ -7993,17 +7991,15 @@ async def test_google_non_json_response_body_raises_model_api_error(
     ],
 )
 async def test_google_sampling_params_omitted_on_documented_models(
-    allow_model_requests: None, model_name: str, sent: bool
+    allow_model_requests: None, model_name: str, sent: bool, request_capture: RequestCapture
 ):
     """`temperature`, `top_p` and `top_k` reach the wire only when the model doesn't ignore them.
 
-    A mock transport stands in for a cassette, since replay matches by method and URL only and would
-    not show what the request omitted.
+    No recording was made for these models, so a mock transport answers the request and
+    `request_capture` records what the live code built.
     """
-    bodies: list[dict[str, Any]] = []
 
     async def handler(request: HTTPX2Request) -> HTTPX2Response:
-        bodies.append(cast(dict[str, Any], json.loads(request.content)))
         return HTTPX2Response(
             200,
             json={
@@ -8012,16 +8008,17 @@ async def test_google_sampling_params_omitted_on_documented_models(
             },
         )
 
-    async with HTTPX2AsyncClient(transport=HTTPX2MockTransport(handler)) as http_client:
-        model = GoogleModel(
-            model_name,
-            provider=GoogleProvider(api_key='test-key', http_client=http_client, base_url='http://localhost'),
-        )
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore', UnsupportedSettingWarning)
-            await Agent(model, model_settings={'temperature': 0.5, 'top_p': 0.9, 'top_k': 40}).run('Hello')
+    model = GoogleModel(
+        model_name,
+        provider=GoogleProvider(
+            api_key='test-key',
+            http_client=request_capture.http_client(transport=HTTPX2MockTransport(handler)),
+            base_url='http://localhost',
+        ),
+    )
+    await Agent(model, model_settings={'temperature': 0.5, 'top_p': 0.9, 'top_k': 40}).run('Hello')
 
-    generation_config = bodies[0]['generationConfig']
+    generation_config = cast(dict[str, Any], request_capture.body(':generateContent')['generationConfig'])
     if sent:
         assert generation_config['temperature'] == 0.5
         assert generation_config['topP'] == 0.9
