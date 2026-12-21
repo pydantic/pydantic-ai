@@ -223,6 +223,9 @@ async def temporal_env() -> AsyncIterator[WorkflowEnvironment]:
     async with await WorkflowEnvironment.start_local(  # pyright: ignore[reportUnknownMemberType]
         port=TEMPORAL_PORT,
         ui=True,
+        # `temporalio` 1.24.0's default dev server is Temporal CLI v1.11.0 (released 2026-12-17),
+        # and these tests hang against it: https://github.com/pydantic/pydantic-ai/issues/19309
+        dev_server_download_version='v1.10.4',
         dev_server_extra_args=['--dynamic-config-value', 'frontend.enableServerVersionCheck=false'],
     ) as env:
         yield env
