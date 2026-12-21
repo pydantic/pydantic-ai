@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import logging
+import sqlite3
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from pydantic_ai.exceptions import ModelQuotaExceededError
@@ -17,7 +20,11 @@ _DEFAULT_QUOTA_COOLDOWN_SECONDS = 900.0
 
 
 class ModelCooldowns:
-    """Track models that hit a provider quota limit until their reported reset time."""
+    """Track models that hit a provider quota limit until their reported reset time.
+
+    Reads never touch the store: expired entries are dropped from memory, and from the store when it next loads.
+    A store that can't be written is logged and skipped, so cooldown bookkeeping never fails a request.
+    """
 
     def __init__(self, *, store: SettingsStore | None = None, clock: Callable[[], float] = time.time) -> None:
         self._store = store
@@ -53,26 +60,33 @@ class ModelCooldowns:
         updated = max(self._resets_at.get(model_id, 0.0), resets_at)
         self._resets_at[model_id] = updated
         if self._store is not None:
-            self._store.save_model_cooldown(model_id, updated)
+            self._persist(self._store.save_model_cooldown, model_id, updated)
         return updated
 
     def clear(self, model_id: str | None) -> None:
         """Clear any recorded quota cooldown for `model_id` (e.g. after a successful response)."""
         if model_id and self._resets_at.pop(model_id, None) is not None and self._store is not None:
-            self._store.clear_model_cooldown(model_id)
+            self._persist(self._store.clear_model_cooldown, model_id)
+
+    @staticmethod
+    def _persist(write: Callable[..., None], model_id: str, *args: float) -> None:
+        try:
+            write(model_id, *args)
+        except sqlite3.Error as error:
+            logging.getLogger(__name__).warning('Could not save the quota cooldown for %s: %s', model_id, error)
+
+    def resets_at(self, model_id: str) -> float | None:
+        """When `model_id`'s quota cooldown ends, or `None` when it is not exhausted."""
+        resets_at = self._resets_at.get(model_id)
+        if resets_at is None or resets_at <= self._clock():
+            self._resets_at.pop(model_id, None)
+            return None
+        return resets_at
 
     def remaining(self, model_id: str) -> float | None:
-        """Seconds remaining in `model_id`'s quota cooldown, pruning expired entries."""
-        resets_at = self._resets_at.get(model_id)
-        if resets_at is None:
-            return None
-        left = resets_at - self._clock()
-        if left <= 0:
-            self._resets_at.pop(model_id, None)
-            if self._store is not None:
-                self._store.clear_model_cooldown(model_id)
-            return None
-        return left
+        """Seconds remaining in `model_id`'s quota cooldown."""
+        resets_at = self.resets_at(model_id)
+        return None if resets_at is None else resets_at - self._clock()
 
     def status_label(self, model_id: str) -> str | None:
         """Human-readable cooldown suffix for UI and prompts, or `None` when not exhausted."""
@@ -81,12 +95,15 @@ class ModelCooldowns:
             return None
         return f'quota exhausted, resets in {format_reset_duration(left)}'
 
+    def notice_label(self, model_id: str) -> str | None:
+        """Cooldown suffix naming the absolute reset time, stable for the whole cooldown, for model-facing text."""
+        resets_at = self.resets_at(model_id)
+        if resets_at is None:
+            return None
+        return f'quota exhausted until {datetime.fromtimestamp(resets_at, UTC):%Y-%m-%d %H:%M} UTC'
+
     def active(self) -> dict[str, float]:
         """All models currently in quota cooldown, mapped to remaining seconds."""
         now = self._clock()
-        expired = [name for name, resets_at in self._resets_at.items() if resets_at <= now]
-        for name in expired:
-            self._resets_at.pop(name, None)
-            if self._store is not None:
-                self._store.clear_model_cooldown(name)
+        self._resets_at = {name: resets_at for name, resets_at in self._resets_at.items() if resets_at > now}
         return {name: resets_at - now for name, resets_at in self._resets_at.items()}

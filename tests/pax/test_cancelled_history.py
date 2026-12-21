@@ -479,7 +479,7 @@ async def test_failed_parent_turn_persists_framework_failure_notice_and_reaches_
         'The previous turn failed.\n'
         'Usage limit reached on openai-codex:gpt-5.4 (resets in 1 hour).\n'
         'Action: Quota is exhausted for openai-codex:gpt-5.4 (resets in 1 hour); do not retry on it. '
-        'Delegate on another available model or handle the work directly.'
+        'Use another model if one is available, or handle the work directly.'
     )
     assert 'SECRET_RAW_BODY' not in str(failure_parts[0].content)
     assert 'INJECTED_MODEL_NAME' not in str(failure_parts[0].content)

@@ -886,6 +886,12 @@ async def test_failed_task_shows_error_summary_in_sidebar_and_details() -> None:
     assert 'Action: Delegate on another available model.' in screen
     assert 'Details: ModelQuotaExceededError: 429' in screen
 
+    unclassified = task('u', agent='researcher', outcome='failed')
+    unclassified.output = 'RuntimeError: private child text'
+    screen = Driver(unclassified).screen()
+    lines = screen.splitlines()
+    assert 'private child text' not in lines[lines.index(marked(screen)) + 1]
+
 
 async def test_task_view_highlights_and_selects_undelivered_background_reports() -> None:
     """Opening `/tasks` selects an undelivered background report and marks it, and an orphan's, in the sidebar."""

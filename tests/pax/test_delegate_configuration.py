@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import sqlite3
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
@@ -959,6 +960,27 @@ async def test_saved_models_expands_signed_in_provider_profiles_and_skips_signed
     assert 'claude-code@expired:claude-opus-5-5' not in enum_values
 
 
+def test_cooldowns_keep_working_when_the_settings_database_is_locked(tmp_path: Path) -> None:
+    """A locked `config.db` is logged and skipped: recording and clearing a cooldown never raise.
+
+    Not a VCR test: exercises `ModelCooldowns` against a `SettingsStore` whose writes fail.
+    """
+
+    class LockedStore(SettingsStore):
+        def save_model_cooldown(self, model: str, resets_at: float) -> None:
+            raise sqlite3.OperationalError('database is locked')
+
+        def clear_model_cooldown(self, model: str) -> None:
+            raise sqlite3.OperationalError('database is locked')
+
+    cooldowns = ModelCooldowns(store=LockedStore(tmp_path / 'config.db'), clock=lambda: 1_000.0)
+    exc = ModelQuotaExceededError('a:m', 'limit', body={'resets_in_seconds': 60})
+    assert cooldowns.record_error('a:m', exc) == pytest.approx(1_060.0)
+    assert cooldowns.notice_label('a:m') == 'quota exhausted until 1970-01-01 00:17 UTC'
+    cooldowns.clear('a:m')
+    assert cooldowns.remaining('a:m') is None
+
+
 async def test_quota_cooldown_marks_picker_rejects_exhausted_aliases_and_persists_across_reload(
     tmp_path: Path,
 ) -> None:
@@ -1054,19 +1076,23 @@ async def test_quota_cooldown_marks_picker_rejects_exhausted_aliases_and_persist
         with owner.bind():
             result = await agent.run('go', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
     assert result.output == 'done'
-    assert any('- `fast` (quota exhausted, resets in 2 hours)' in instr for instr in seen_instructions)
+    notices = {instr for instr in seen_instructions if '- `fast` (quota exhausted until ' in instr}
+    assert len(notices) == 1
+    assert 'resets in' not in next(iter(notices))
     assert any(
         "Model 'openai-codex:gpt-5.4' is unavailable" in msg and 'Try one of: safe.' in msg for msg in tool_outputs
     )
     assert resolved == ['anthropic:claude-opus-5-5']
 
-    # Once the clock advances past `resets_at`, both `remaining()` and `active()` prune expired rows from the store.
+    # Past `resets_at`, reads drop expired entries from memory without writing; the next load prunes the store.
     reloaded_cooldowns.record_error(
         'extra:model', ModelQuotaExceededError('extra:model', 'limit', body={'resets_in_seconds': 100})
     )
     now[0] = 20_000.0
     assert reloaded_cooldowns.remaining('extra:model') is None
     assert reloaded_cooldowns.active() == {}
+    assert set(store.model_cooldowns()) == {'extra:model', 'openai-codex:gpt-5.4'}
+    ModelCooldowns(store=store, clock=lambda: now[0])
     assert store.model_cooldowns() == {}
     # Also exercise `active()` with a non-expired model remaining in memory.
     reloaded_cooldowns.record_error(

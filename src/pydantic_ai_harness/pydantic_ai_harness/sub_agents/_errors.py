@@ -90,14 +90,14 @@ def _classify_limit_error(exc: BaseException, *, target: str, retry_after: float
             summary=f'Usage limit reached on {target}{reset}.',
             action=(
                 f'Quota is exhausted for {target}{reset}; do not retry on it. '
-                'Delegate on another available model or handle the work directly.'
+                'Use another model if one is available, or handle the work directly.'
             ),
         )
     if isinstance(exc, ModelRateLimitError):
         wait = f' (retry in {format_reset_duration(retry_after)})' if retry_after is not None else ''
         return ClassifiedError(
             summary=f'Rate limit reached on {target}{wait}.',
-            action=f'Wait before retrying on {target}{wait}, or delegate on another available model.',
+            action=f'Wait before retrying on {target}{wait}, or use another model if one is available.',
         )
     return None
 
@@ -106,27 +106,27 @@ def _classify_request_error(exc: BaseException, *, target: str) -> ClassifiedErr
     if isinstance(exc, ModelContextWindowExceededError):
         return ClassifiedError(
             summary=f'Context window exceeded on {target}.',
-            action='Split the task into smaller pieces, pass less context, or delegate to a model with a larger context window.',
+            action='Split the task into smaller pieces, pass less context, or use a model with a larger context window.',
         )
     if isinstance(exc, ModelAuthenticationError):
         return ClassifiedError(
             summary=f'Authentication failed on {target}.',
-            action='Credentials for this model are missing or invalid; delegate on another available model.',
+            action='Credentials for this model are missing or invalid; use another model if one is available.',
         )
     if isinstance(exc, ModelNotFoundError):
         return ClassifiedError(
             summary=f'Model not found: {target}.',
-            action='This model is unavailable on the current account; delegate on another available model.',
+            action='This model is unavailable on the current account; use another model if one is available.',
         )
     if isinstance(exc, ContentFilterError):
         return ClassifiedError(
             summary=f'Content filtered by {target}.',
-            action='The provider blocked the response; rephrase the prompt or delegate on another model.',
+            action='The provider blocked the response; rephrase the prompt or use another model.',
         )
     if isinstance(exc, (ModelFeatureUnsupportedError, ModelSchemaTooComplexError)):
         return ClassifiedError(
             summary=f'Request rejected by {target} (unsupported feature or schema).',
-            action='Delegate on another available model that supports these parameters.',
+            action='Use another model that supports these parameters, if one is available.',
         )
     return None
 
@@ -135,12 +135,12 @@ def _classify_transient_error(exc: BaseException, *, target: str) -> ClassifiedE
     if isinstance(exc, (ModelOverloadedError, ModelUnavailableError, ModelServerError)):
         return ClassifiedError(
             summary=f'Provider temporarily unavailable on {target}.',
-            action='Retry shortly or delegate on another available model.',
+            action='Retry shortly or use another model if one is available.',
         )
     if isinstance(exc, (ModelTimeoutError, ModelRequestTimeout, ModelConnectionError)):
         return ClassifiedError(
             summary=f'Request timed out or lost connection on {target}.',
-            action='Retry the task or delegate on another available model.',
+            action='Retry the task or use another model if one is available.',
         )
     return None
 

@@ -980,7 +980,7 @@ class _CooldownNotice(AbstractCapability[DepsT]):
             unavailable = [
                 f'- `{key}` ({label})'
                 for key, target in self.offered
-                if (label := cooldowns.status_label(target)) is not None
+                if (label := cooldowns.notice_label(target)) is not None
             ]
             if not unavailable:
                 return InstructionPart(name='delegate_model_cooldowns', content='', on_change='append')
