@@ -1240,6 +1240,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     A wake-up a failed run leaves, like a timer's it did not deliver, wakes the session again straight away.
     """
+    _wakes_held_by_interrupt: bool = field(default=False, init=False, repr=False)
+    """Whether automated wake-ups wait for the user after an interrupted turn."""
+    _held_wake: bool = field(default=False, init=False, repr=False)
+    """Whether a plugin wake-up was held while `_wakes_held_by_interrupt` was active."""
     turning: bool = field(default=False, init=False)
     """Whether a turn runs: from its `TurnStart` until its run ends, before plugins hear `TurnEnd`."""
     _handling: bool = field(default=False, init=False, repr=False)
@@ -1842,12 +1846,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if not (accepts and self.session.reads_peer_input):
             raise RuntimeError(NO_MESSAGES)
         running = self.turning
+        held = self._wakes_held_by_interrupt
         self.session.peer_input.put(peer_message(text, sender=sender, recipient=self.live_session.id), steer=steer)
         if not running:
             self._peer_wake_requested = True
             self.wake()
         self.live_session.changed()
-        return 'started' if not running else 'steered' if steer else 'queued'
+        return 'started' if not running and not held else 'steered' if running and steer else 'queued'
 
     @property
     def can_wake(self) -> bool:
@@ -1994,6 +1999,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         # Question focus never outlives the screen it was taken on: a key read later must not answer unseen.
         self.questions.focused = self.questions.routing = False
         if self.editor is not None and editor is None:
+            self.editor.on_empty_enter = None
             # Prompts queued for this session, and its wakeup, stay its own while the terminal shows another.
             queued, woken = self.editor.hand_off()
             for entry in queued:
@@ -2012,6 +2018,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     def _attach_editor(self, editor: LivePrompt) -> None:
         editor.questions = self.questions
+        editor.on_empty_enter = self._continue_held_wakes
         if not self._redrawing:
             self._editor_bound.set()
         # Input a plugin entered while the editor read for another session, or did not exist yet.
@@ -2302,12 +2309,65 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             await self.session.dismiss_pending_deferred()
         return 'exit' if exiting else None
 
+    def _continue_held_wakes(self) -> bool:
+        if not self._wakes_held_by_interrupt or not self._waiting_wake_summary():
+            return False
+        self._wakes_held_by_interrupt = False
+        if self._held_wake:
+            self._held_wake = False
+            self._wake_requested = True
+        return True
+
+    def _waiting_wake_summary(self) -> str:
+        cid = self.session.summary.id
+        parts: list[str] = []
+        if self._held_wake:
+            parts.append('automated wake-up')
+        if self.tasks.waiting(cid):
+            count = len(self.tasks.owner.reports(conversation_id=cid)) + len(
+                self.tasks.owner.questions(conversation_id=cid)
+            )
+            parts.append('1 task report' if count <= 1 else f'{count} task reports')
+        if self.shell_jobs.waiting(cid):
+            parts.append('background shell output')
+        if self.session.peer_input.pending:
+            parts.append('peer message')
+        return ', '.join(parts)
+
+    def _show_held_wakes(self) -> None:
+        if not (summary := self._waiting_wake_summary()):
+            return
+        message = f'Waiting while paused: {summary}. Enter continues.'
+        if self.editor is not None:
+            self.editor.notice = message
+            self.editor.paint()
+        else:
+            _report_muted(message, self.console)
+
+    def _hold_wakes_after_interrupt(self) -> None:
+        self._wakes_held_by_interrupt = True
+        cid = self.session.summary.id
+        running: list[str] = []
+        bg_tasks = sum(1 for r in self.tasks.records() if r.background and r.status == 'running')
+        if bg_tasks:
+            running.append('1 background task (/tasks)' if bg_tasks == 1 else f'{bg_tasks} background tasks (/tasks)')
+        if self.shell_jobs.busy(cid) and not self.shell_jobs.waiting(cid):
+            running.append('background shell jobs')
+        if running:
+            _report_muted(f'Still running in background: {", ".join(running)}.', self.console)
+        self._show_held_wakes()
+
     async def _automated_turn(self) -> SessionEndReason | None:
         """Run an automated turn for a waiting task report, shell job, or plugin wake-up; `'exit'` ends the session."""
         wake_requested = self._wake_requested
         self._wake_requested = False
         peer_wake_requested = self._peer_wake_requested
         self._peer_wake_requested = False
+        if self._wakes_held_by_interrupt:
+            if wake_requested and not peer_wake_requested:
+                self._held_wake = True
+            self._show_held_wakes()
+            return None
         # A new peer message is new input, which may not fail the same way; its sender was told it started.
         if self._wakes_held and not peer_wake_requested:
             return None
@@ -2493,6 +2553,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         except ValueError as exc:
             self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
             return False
+        self._wakes_held_by_interrupt = False
+        self._held_wake = False
         try:
             async with self.forks.busy():
                 return await self._turn(resolved_text, images, batch=batch and self.prompt is None)
@@ -2621,10 +2683,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.console.print()
         await self.interrupts.run(self.loader.fire(ended or TurnEnd(text=start.text, outcome='cancelled')))
         self._run_ended = False
-        self._batch_after_interrupt = (
-            not completed and not self.interrupts.exit_requested and bool(self._runnable_queued())
-        )
+        self._finish_interrupted(completed=completed)
         return self.interrupts.exit_requested
+
+    def _finish_interrupted(self, *, completed: bool) -> None:
+        interrupted = not completed and not self.interrupts.exit_requested
+        self._batch_after_interrupt = interrupted and bool(self._runnable_queued())
+        if interrupted and not self._batch_after_interrupt:
+            self._hold_wakes_after_interrupt()
 
     def _count_failure(self, ended: TurnEnd | None) -> None:
         """Hold wake-ups once turns keep failing, so a failure that will repeat doesn't start turn after turn."""
