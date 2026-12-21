@@ -100,6 +100,7 @@ from pydantic_ai.messages import (
     ERROR_OUTCOMES,
     RETURN_VALUE_KEY,
     InstructionPart,
+    _document_format,  # pyright: ignore[reportPrivateUsage]
     _tool_result_provenance_tags,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import (
@@ -955,11 +956,15 @@ class BedrockConverseModel(Model[BaseClient]):
     _supported_media_types = {
         'image': KNOWN_IMAGE_MEDIA_TYPES,
         'video': KNOWN_VIDEO_MEDIA_TYPES,
-        # Converse has no PowerPoint document format: `DocumentBlock.format` has no `pptx` (`DocumentFormatType` in
-        # `mypy_boto3_bedrock_runtime.literals`, and `DocumentFormat` here), and the file-format probe in
-        # `tests/models/test_file_format_support.py` recorded the refusal.
-        'document': KNOWN_DOCUMENT_MEDIA_TYPES
-        - {'application/vnd.openxmlformats-officedocument.presentationml.presentation'},
+        # The documents `_make_document_block` sends: Converse's `DocumentBlock.format` has no `pptx`
+        # (`DocumentFormatType` in `mypy_boto3_bedrock_runtime.literals`), and the file-format probe in
+        # `tests/models/test_file_format_support.py` recorded the refusal. Derived from the adapter's own formats, so a
+        # new `DocumentMediaType` member isn't claimed until Converse takes it.
+        'document': frozenset(
+            media_type
+            for media_type in KNOWN_DOCUMENT_MEDIA_TYPES
+            if _document_format(media_type) in _SUPPORTED_DOCUMENT_FORMATS
+        ),
     }
     # A tool's files that a tool result can't carry here go on the user channel, framed.
     _relocates_tool_files = True
