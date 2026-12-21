@@ -326,7 +326,7 @@ def test_a_change_an_empty_json_patch_cant_express_is_stated_in_full():
     """Values Python compares equal but whose texts differ get no change: an empty patch would tell the model nothing.
 
     A unit test, like `test_default_change_output_is_pinned`: the claim is `default_change`'s return value, with no model
-    request involved, and the reordered-keys case has no visible effect end to end to pin.
+    request involved. `test_a_state_change_an_empty_json_patch_cant_express_is_sent_in_full` covers both end to end.
     """
     previous = StatePart(key='acct', content=StructuredContent(value={'balance': 0.0}), source=UserSource())
     assert default_change(previous, StructuredContent(value={'balance': -0.0})) is None
@@ -4273,11 +4273,22 @@ async def test_saving_a_stated_conversation_after_a_run_creates_no_branch():
     assert len(records(stored.messages, 'cart')) == 2
 
 
-async def test_a_state_value_changing_from_zero_to_negative_zero_is_sent_in_full():
-    """`0.0` to `-0.0` is a change the texts show and a JSON Patch can't express, so the full value is sent."""
+@pytest.mark.parametrize(
+    ('before', 'after'),
+    [
+        pytest.param({'balance': 0.0, 'owner': 'ada' * 100}, {'balance': -0.0, 'owner': 'ada' * 100}, id='negative zero'),
+        pytest.param({'owner': 'ada' * 100, 'balance': 1}, {'balance': 1, 'owner': 'ada' * 100}, id='reordered keys'),
+    ],
+)
+async def test_a_state_change_an_empty_json_patch_cant_express_is_sent_in_full(
+    before: dict[str, Any], after: dict[str, Any]
+):
+    """A change whose texts differ but that Python compares equal is sent as the full value, not an empty patch.
+
+    The values are long enough that a change is shorter than the value, so one would otherwise be sent.
+    """
     received = Received()
-    # Long enough that a change is shorter than the value, so it would be sent as one.
-    values = iter([{'balance': 0.0, 'owner': 'ada' * 100}, {'balance': -0.0, 'owner': 'ada' * 100}])
+    values = iter([before, after])
     agent = Agent(
         FunctionModel(
             lambda messages, info: received.messages.append(messages) or ModelResponse(parts=[TextPart('ok')]),
@@ -4289,7 +4300,4 @@ async def test_a_state_value_changing_from_zero_to_negative_zero_is_sent_in_full
     await agent.run('two', message_history=first.all_messages())
 
     sent = [text for text in received.texts() if text.startswith('<pyai:data ')]
-    assert (
-        sent[-1]
-        == f'<pyai:data kind="pydantic_ai.state" key="acct">{{"balance":-0.0,"owner":"{"ada" * 100}"}}</pyai:data>'
-    )
+    assert sent[-1] == f'<pyai:data kind="pydantic_ai.state" key="acct">{json_text(after)}</pyai:data>'
