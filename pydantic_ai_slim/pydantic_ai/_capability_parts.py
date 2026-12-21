@@ -31,6 +31,7 @@ from ._framing import (
     neutralize_lookalike_frames,
     resembles_frame,
 )
+from ._system_voice import system_voice
 from .exceptions import UserError
 from .messages import (
     _FRAME_PLACEHOLDER,  # pyright: ignore[reportPrivateUsage]
@@ -208,9 +209,9 @@ def render_capability_part(
     content = part.model_content()
     authority = effective_authority(part)
     if authority == 'operator':
-        # An instruction part, whose content was checked to be a string when it was created.
+        # An instruction part, whose content was checked to be a string when it was created, at operator authority.
         assert isinstance(content, str)
-        system = SystemPromptPart(content, timestamp=part.timestamp, scope=part.scope)
+        system = system_voice(OperatorText(content), timestamp=part.timestamp, scope=part.scope)
         return RenderedCapabilityPart(parts=[system], body=None, note=None, lookalikes=[], naming=LookalikeNaming())
     # A downgraded instruction part is data like any other: `kind` says what it is.
     tag = CAPABILITY_DATA_TAG
@@ -273,7 +274,8 @@ def _framed(
     lookalikes = _body_lookalikes(part, items, inlines_text_file=inlines_text_file, file_texts=file_texts(body))
     naming = _lookalike_naming(part.source)
     text = note_for(open_tag if isinstance(part, StatePart) else _note_frame(tag, attrs, open_tag))
-    note = None if text is None else SystemPromptPart(text, timestamp=part.timestamp)
+    # The framework's own note, naming a frame whose tag and attributes `capability_frame_tags` checked.
+    note = None if text is None else system_voice(OperatorText(text), timestamp=part.timestamp)
     parts: list[SystemPromptPart | UserPromptPart] = [body] if note is None else [note, body]
     return RenderedCapabilityPart(parts=parts, body=body, note=note, lookalikes=lookalikes, naming=naming)
 
@@ -298,8 +300,9 @@ def _render_state_part(part: StatePart, *, inline_system: bool) -> RenderedCapab
     authority = effective_authority(part)
     withdrawn = part.withdrawn
     if authority == 'operator':
-        system = SystemPromptPart(
-            _operator_state_text(part, form, inline_system=inline_system), timestamp=part.timestamp
+        # A statement at operator authority.
+        system = system_voice(
+            OperatorText(_operator_state_text(part, form, inline_system=inline_system)), timestamp=part.timestamp
         )
         return RenderedCapabilityPart(parts=[system], body=None, note=None, lookalikes=[], naming=LookalikeNaming())
     attrs = _data_frame_attributes(part)
@@ -440,7 +443,8 @@ def lowered_instruction_statement(
             attrs = _capability_instructions_attributes(instructions)
             frame, _ = capability_frame_tags(CAPABILITY_DATA_TAG, attrs=attrs)
             note = f'What {author} said earlier is replaced by the accompanying {frame}.'
-        parts.append(SystemPromptPart(note, timestamp=timestamp))
+        # The framework's wording, naming the author `_author_phrase` describes and a checked frame.
+        parts.append(system_voice(OperatorText(note), timestamp=timestamp))
     if instructions is not None:
         parts.append(instructions)
     return parts
