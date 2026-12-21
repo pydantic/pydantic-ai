@@ -7,6 +7,7 @@ import os
 import shutil
 import stat
 import sys
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -96,7 +97,7 @@ from pydantic_ai_harness import (
     SummarizingCompaction,
 )
 from pydantic_ai_harness.compaction import PinnedPart
-from pydantic_ai_harness.freehand import DEFAULT_MAX_OUTPUT_CHARS
+from pydantic_ai_harness.freehand import DEFAULT_MAX_OUTPUT_CHARS, _transcript
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 from tests.harness._recording_durability import RecordingDurability
 from tests.restart_replay import assert_restart_reproduces_every_request, record_reference, restart_at
@@ -789,6 +790,36 @@ class TestFreehandEditableTranscript:
 
         rejected = _finished_spans(capfire, 'freehand transcript edit rejected')
         assert [dict(s.attributes or {})['pydantic_ai.freehand.reason'] for s in rejected] == ['invalid_structure']
+
+    async def test_edited_transcript_parses_off_the_event_loop(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        parse = getattr(_transcript, '_parse_edited_messages')
+        threads: list[int] = []
+
+        def recording_parse(
+            raw: bytes, trusted_prefix: Sequence[ModelMessage]
+        ) -> tuple[list[ModelMessage] | None, str | None, str | None]:
+            threads.append(threading.get_ident())
+            return parse(raw, trusted_prefix)
+
+        monkeypatch.setattr(_transcript, '_parse_edited_messages', recording_parse)
+        step = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                (tmp_path / 'transcript.json').write_text('not json', encoding='utf-8')
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo edited'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='transcript.json', meter=False)],
+        )
+        assert (await agent.run('parse off loop')).output == 'done'
+        assert threads and threading.get_ident() not in threads
 
     @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
     async def test_rejected_edit_restores_disk_before_following_tool_turn(self, tmp_path: Path) -> None:

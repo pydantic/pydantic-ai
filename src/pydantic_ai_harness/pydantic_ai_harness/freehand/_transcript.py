@@ -12,6 +12,7 @@ from dataclasses import KW_ONLY, dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 
+import anyio.to_thread
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, ValidatedToolArgs, durable_operation
@@ -1005,7 +1006,9 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
         trusted_prefix, tail = _extract_tail(messages, state.turn_tool_call_ids, state.saved_len, anchor=anchor)
         if parsed is None:
-            edited, reason, detail = _parse_edited_messages(raw, trusted_prefix)
+            edited, reason, detail = await anyio.to_thread.run_sync(
+                _parse_edited_messages, raw, trusted_prefix, abandon_on_cancel=True
+            )
             if edited is None:
                 assert reason is not None and detail is not None
                 return await self._reject_edit(ctx, state, messages, display_path, reason, detail)
@@ -1092,7 +1095,9 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         state.workspace_path = candidate_path
         state.saved_len = len(prefix)
         state.saved_bytes = len(prefix_bytes)
-        on_disk, reason, detail = _parse_edited_messages(raw, messages)
+        on_disk, reason, detail = await anyio.to_thread.run_sync(
+            _parse_edited_messages, raw, messages, abandon_on_cancel=True
+        )
         if on_disk is None:
             assert reason is not None and detail is not None
             display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
