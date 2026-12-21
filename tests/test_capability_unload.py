@@ -3106,6 +3106,7 @@ async def test_loading_an_unloaded_capability_again_states_its_state_again() -> 
     current = StatePart.current(result.all_messages(), 'refund_case')
     assert current is not None and current.content == 'open'
 
+
 async def test_unloading_a_deferred_group_withdraws_its_members_state() -> None:
     """The keys a member of a deferred group stated are withdrawn with the group, which is what's unloaded."""
     member = Capability[object](id='case')
