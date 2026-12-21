@@ -5,6 +5,7 @@ import functools
 import json
 import shutil
 import sys
+import warnings
 from collections.abc import Generator, Sequence
 from contextlib import AsyncExitStack, ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
@@ -15,8 +16,9 @@ from typing import Any
 import anyio
 from pydantic import ImportString, TypeAdapter, ValidationError
 
-from .. import __version__, _display, models, usage as _usage
+from .. import __version__, _display, _version_check, models, usage as _usage
 from .._run_context import AgentDepsT
+from .._warnings import PydanticAIDeprecationWarning
 from ..agent import AbstractAgent, Agent
 from ..exceptions import UserError
 from ..messages import AgentStreamEvent, FunctionToolCallEvent, FunctionToolResultEvent, ModelMessage, ModelResponse
@@ -37,6 +39,7 @@ try:
     from rich.console import Console, ConsoleOptions, RenderResult
     from rich.live import Live
     from rich.markdown import CodeBlock, Heading, Markdown
+    from rich.markup import escape
     from rich.status import Status
     from rich.style import Style
     from rich.syntax import Syntax
@@ -110,7 +113,7 @@ def load_agent(agent_path: str) -> Agent[Any, Any] | None:
         Agent instance or None if loading fails.
     """
     path = Path(agent_path)
-    if path.suffix in ('.yaml', '.yml', '.json'):  # pragma: no cover
+    if path.suffix in ('.yaml', '.yml', '.json'):
         if not path.is_file():
             return None
         return Agent.from_file(path)
@@ -136,8 +139,14 @@ The current date and time is {datetime.now()} {tzname}.
 The user is running {sys.platform}."""
 
 
-def cli_exit(prog_name: str = 'clai'):  # pragma: no cover
-    """Run the CLI and exit."""
+def cli_exit(prog_name: str = 'clai'):
+    """Run the CLI and exit, after warning that `clai` is deprecated in favour of Pax."""
+    warnings.warn(
+        '`clai` (and `pai`) is deprecated in favour of Pax and will be removed in Pydantic AI v3: '
+        'install it with `uv tool install pydantic-ai-pax` and run `pax`.',
+        PydanticAIDeprecationWarning,
+        stacklevel=2,
+    )
     sys.exit(cli(prog_name=prog_name))
 
 
@@ -170,6 +179,7 @@ def _print_intro(
     details = agent._startup_banner_details(model, toolsets)  # pyright: ignore[reportPrivateUsage]
 
     try:
+        cache = _version_check.read_cache()
         banner = _display.render_banner(
             # A loaded agent doesn't always name itself, so fall back to how the user asked for it.
             name=agent.name or agent_path,
@@ -177,6 +187,8 @@ def _print_intro(
             output_type=agent.output_type,
             tools=details.tools,
             capabilities=details.capabilities,
+            updates=_version_check.cached_updates(cache),
+            announce_version_check=_version_check.announcing(cache),
             observability=not details.instrumented,
             logfire_cli_available=shutil.which('uvx') is not None,
             # The console already knows how wide the terminal is, `COLUMNS` and all, and re-asks it
@@ -191,6 +203,8 @@ def _print_intro(
             # rather than re-highlighting or re-wrapping it; `list[str]` as an output type isn't markup.
             console.print(Text.from_ansi(banner), soft_wrap=True)
         console.file.write(capture.get())
+        # Guards itself: does nothing when the check is turned off or not yet due.
+        _version_check.start_version_check(cache)
     except Exception:
         # Laying the banner out is inside the guard as well as writing it, the way the plain path
         # has it: `render_banner` reads an output type's own `repr` and the console's width, neither
@@ -372,7 +386,7 @@ def _load_mcp_toolsets_for_cli(config_path: str, console: Console) -> Sequence[A
     # `OSError` rather than `FileNotFoundError`: a path that exists but can't be read as a file
     # (a directory, or one without read permission) raises a sibling `OSError` subclass.
     except (OSError, ValidationError, ValueError) as e:
-        console.print(f'[red]Error: Could not load MCP config from {config_path}:\n{e}[/red]')
+        console.print(f'[red]Error: Could not load MCP config from {escape(config_path)}:\n{escape(str(e))}[/red]')
         return None
 
 
@@ -384,7 +398,7 @@ def _run_chat_command(
     if args.agent:
         loaded = load_agent(args.agent)
         if loaded is None:
-            console.print(f'[red]Error: Could not load agent from {args.agent}[/red]')
+            console.print(f'[red]Error: Could not load agent from {escape(args.agent)}[/red]')
             return 1
         agent = loaded
 
@@ -399,7 +413,9 @@ def _run_chat_command(
         try:
             agent.model = infer_model(args.model or default_model)
         except UserError as e:
-            console.print(f'Error initializing [magenta]{args.model}[/magenta]:\n[red]{e}[/red]')
+            console.print(
+                f'Error initializing [magenta]{escape(str(args.model))}[/magenta]:\n[red]{escape(str(e))}[/red]'
+            )
             return 1
 
     model_name = agent.model if isinstance(agent.model, str) else agent.model.model_id
@@ -443,13 +459,13 @@ def _print_clai_intro(
         _print_intro(console, agent, agent_path=agent_path, toolsets=toolsets)
     elif agent_path and model_arg_set:
         console.print(
-            f'{name_version} using custom agent [magenta]{agent_path}[/magenta] with [magenta]{model_name}[/magenta]',
+            f'{name_version} using custom agent [magenta]{escape(agent_path)}[/magenta] with [magenta]{escape(model_name)}[/magenta]',
             highlight=False,
         )
     elif agent_path:
-        console.print(f'{name_version} using custom agent [magenta]{agent_path}[/magenta]', highlight=False)
+        console.print(f'{name_version} using custom agent [magenta]{escape(agent_path)}[/magenta]', highlight=False)
     else:
-        console.print(f'{name_version} with [magenta]{model_name}[/magenta]', highlight=False)
+        console.print(f'{name_version} with [magenta]{escape(model_name)}[/magenta]', highlight=False)
 
 
 async def run_chat(
@@ -541,9 +557,9 @@ def _report_turn_errors(console: Console) -> Generator[None]:
         console.print('[dim]Interrupted[/dim]')  # pragma: no cover
     except Exception as e:
         cause = getattr(e, '__cause__', None)
-        console.print(f'\n[red]{type(e).__name__}:[/red] {e}')
+        console.print(f'\n[red]{type(e).__name__}:[/red] {escape(str(e))}')
         if cause:
-            console.print(f'[dim]Caused by: {cause}[/dim]')
+            console.print(f'[dim]Caused by: {escape(str(cause))}[/dim]')
 
 
 async def ask_agent(
@@ -582,6 +598,7 @@ async def ask_agent(
                     usage_limits=usage_limits,
                     toolsets=toolsets,
                     usage=turn_usage,
+                    infer_name=False,
                 )
             content = str(result.output)
             console.print(Markdown(content, code_theme=code_theme))
@@ -750,9 +767,9 @@ def handle_slash_command(
                 # `soft_wrap` keeps the JSON on a single line for piping; the text has no markup to render.
                 console.print(format_usage(usage or _usage.RunUsage(), turns, as_json=option == 'json'), soft_wrap=True)
             else:
-                console.print(f'[red]Unknown `/usage` option[/red] [magenta]`{ident_prompt}`[/magenta]')
+                console.print(f'[red]Unknown `/usage` option[/red] [magenta]`{escape(ident_prompt)}`[/magenta]')
         case _:
-            console.print(f'[red]Unknown command[/red] [magenta]`{ident_prompt}`[/magenta]')
+            console.print(f'[red]Unknown command[/red] [magenta]`{escape(ident_prompt)}`[/magenta]')
     return None, multiline
 
 

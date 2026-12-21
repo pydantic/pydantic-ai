@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from weakref import WeakKeyDictionary
 
 import anyio
-from hatchet_sdk import DurableContext, Hatchet, NonRetryableError, Standalone
+from hatchet_sdk import DurableContext, Hatchet, NonDeterminismError, NonRetryableError, Standalone
 from pydantic import JsonValue, TypeAdapter
 from pydantic_core import to_json
 
@@ -55,10 +55,12 @@ from pydantic_ai.toolsets.function import FunctionToolsetTool
 
 from ._clock import advance_durable_clock, durable_clock
 from ._event_stream import HatchetAgentRunEvents, HatchetEventStream, publish_event, task_event_stream_handler
+from ._external_events import HatchetExternalEventWaiter, event_key_task
 from ._operation_backend import (
     HatchetOperationBackend,
     HatchetTaskConfig,
     TaskOutput,
+    run_task,
     validate_task_config,
 )
 from ._run_context import HatchetRunContext, deserialize_run_context
@@ -85,6 +87,28 @@ _published_event_counts: WeakKeyDictionary[DurableContext, dict[str | None, int]
 
 _run_start_times: WeakKeyDictionary[DurableContext, dict[str | None, datetime]] = WeakKeyDictionary()
 """The start time `get_run_start_time` recorded for each run, which `wrap_run` starts the run's durable clock at."""
+
+_patch_answers: WeakKeyDictionary[DurableContext, dict[str, bool]] = WeakKeyDictionary()
+"""What `_patched` answered for each patch ID in each durable task, so only its first ask records a marker."""
+
+_PATCHES_TAKEN_BEFORE_VERSIONING = frozenset(
+    {
+        'pydantic_ai.in_flight.no_drain_after_durable_wait',
+        'pydantic_ai:compacted_size',
+        'pydantic_ai:model_fallback_judges_streamed_responses',
+        'pydantic_ai_harness.coder.bundled_skills',
+        'pydantic_ai_harness.code_mode.async_sequential_tools',
+    }
+)
+"""Patch IDs that runs recorded before `_patched` recorded markers took without one, which keep answering `True`.
+
+A run recorded then took them with no marker, so a marker check would send its replay down the old path.
+"""
+
+
+async def _take_patch(marker: str) -> dict[str, bool]:
+    # A dict: the SDK reads every recorded memo payload as a JSON object.
+    return {'taken': True}
 
 
 @dataclass(init=False, kw_only=True)
@@ -123,6 +147,8 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
     """
 
     engine_spec = HATCHET_ENGINE_SPEC
+    # A replay checks each child task's input against the one it recorded, a `ModelResponseRejectedEvent` included.
+    _times_streamed_responses = True
 
     hatchet: Hatchet
     """The Hatchet client the capability registers its tasks on."""
@@ -213,6 +239,7 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
             for toolset_id, config in (toolset_task_config or {}).items()
         }
         self._operation_backend: HatchetOperationBackend | None = None
+        self._event_key_task: Standalone[TaskInput, TaskOutput] | None = None
         self._deps_adapter: TypeAdapter[Any] | None = None
         # Shared with the bound copies `for_agent()` makes, so `workflows` on the instance the user holds lists
         # the tasks of every agent it's attached to.
@@ -276,6 +303,8 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
             non_retryable_model_errors=non_retryable_model_errors,
         )
         self._operation_backend = backend
+        self._event_key_task = event_key_task(self.hatchet, self.name, self._task_config)
+        self._register_task(self._event_key_task)
         # Bind events first, as the durable model and toolset wrappers capture this operation.
         if self._event_stream_handler is not None:
             self._bound_event_operation = self._bind_event_operation(backend)
@@ -423,6 +452,39 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
         durable_ctx = self._durable_context()
         await durable_ctx.aio_sleep_for(timedelta(seconds=seconds))
         advance_durable_clock(await durable_ctx.aio_now())
+
+    async def _patched(self, patch_id: str) -> bool:
+        """Whether this durable task takes the patch, from a marker memo recorded at the point it's first asked.
+
+        Hatchet numbers its event log entries by position and on replay checks each against the one recorded there.
+        A task recorded past this point without the patch has another entry here, so the engine refuses the marker
+        with a `NonDeterminismError`, writes nothing and keeps the position for that entry: the task keeps its old
+        path. A task with the marker here, or nothing recorded yet, takes the patch.
+        """
+        if patch_id in _PATCHES_TAKEN_BEFORE_VERSIONING:
+            return True
+        durable_ctx = self._durable_context()
+        answers = _patch_answers.setdefault(durable_ctx, {})
+        if (answer := answers.get(patch_id)) is None:
+            # Private SDK API, which the public `aio_now` is built on: Hatchet has no public versioning yet.
+            memo = durable_ctx._aio_memo  # pyright: ignore[reportPrivateUsage]
+            try:
+                await memo(_take_patch, dict[str, bool], f'pydantic-ai-patch:{patch_id}')
+            except NonDeterminismError:
+                answer = False
+            else:
+                answer = True
+            answers[patch_id] = answer
+        return answer
+
+    def external_event_waiter(self) -> HatchetExternalEventWaiter:
+        """Wait for external events durably, with a Hatchet event the durable task waits for."""
+        return HatchetExternalEventWaiter(self._durable_context, self._draw_event_key)
+
+    async def _draw_event_key(self) -> TaskOutput:
+        task = self._event_key_task
+        assert task is not None, 'a run waits only once the capability is attached to its agent'
+        return await run_task(task, TaskInput(params=None, deps=None), self._task_config, agent_name=self.name)
 
     @contextmanager
     def _tool_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT]]:

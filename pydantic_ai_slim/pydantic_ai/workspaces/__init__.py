@@ -1,12 +1,15 @@
 """Workspace API, backend protocols, and implementations."""
 
+from ._host import host_realpath
 from .authority import AuthorityWorkspace
 from .local import LocalWorkspaceBackend
 from .protocol import (
     CommandResult,
     FileEntry,
     SupportsCommands,
+    SupportsCopy,
     SupportsFilesystem,
+    SupportsMove,
     SupportsPlatform,
     SupportsRealpath,
     SupportsRunInDirectory,
@@ -45,10 +48,13 @@ __all__ = (
     'WorkspaceTimeoutError',
     'WorkspaceUnavailableError',
     'SupportsCommands',
+    'SupportsCopy',
     'SupportsFilesystem',
+    'SupportsMove',
     'SupportsPlatform',
     'SupportsRealpath',
     'SupportsRunInDirectory',
     'UnavailableWorkspace',
+    'host_realpath',
     'lowest_authority_under',
 )

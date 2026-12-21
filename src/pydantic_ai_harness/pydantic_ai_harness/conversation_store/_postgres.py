@@ -57,8 +57,12 @@ class PostgresConversationStore(ConversationStore):
 
     A save writes its new entries and the record in one transaction. Deleting a conversation also
     deletes the entries and messages no other conversation's history or branch uses; externalized
-    media stays. A save that continues from an entry a concurrent delete
+    media stays. A save, branch or fork that continues from an entry a concurrent delete
     is removing raises `ConversationConflict`; a message the delete is removing is written again.
+
+    On a pool, each write sets `READ COMMITTED` itself: its revision checks re-read a row a concurrent
+    write changed, which a stricter pool default would refuse with a serialization error instead.
+    On a `connection=`, the caller's transaction sets the isolation level.
 
     On a `connection=`, every call runs in the transaction the caller has open, if any, so what the
     store writes is committed or rolled back with the caller's own writes. A save or delete runs in a
@@ -192,6 +196,13 @@ class PostgresConversationStore(ConversationStore):
             rows = await connection.fetch(query, *args)
         return [load_record(*row) for row in rows]
 
+    @asynccontextmanager
+    async def _write_transaction(self) -> AsyncGenerator[PostgresConnection]:
+        async with self._pool.acquire() as connection, connection.transaction():
+            if not self._on_caller_connection:
+                await connection.execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
+            yield connection
+
     async def write_record(
         self,
         record: ConversationRecord,
@@ -204,7 +215,7 @@ class PostgresConversationStore(ConversationStore):
             new_entries, media_store=self._media_store, threshold_bytes=self._media_threshold_bytes
         )
         try:
-            async with self._pool.acquire() as connection, connection.transaction():
+            async with self._write_transaction() as connection:
                 await self._write_record(connection, record, new_entries, messages, expected_revision)
         except Exception as error:
             # A concurrent delete released an entry this save points at: its parent, or a fork's head.
@@ -316,7 +327,7 @@ class PostgresConversationStore(ConversationStore):
             f' AND {column} IS NOT DISTINCT FROM ${i}' for i, column in enumerate(checks, start=len(columns) + 3)
         )
         await self._ensure_schema()
-        async with self._pool.acquire() as connection:
+        async with self._write_transaction() as connection:
             row = await connection.fetchrow(
                 f'UPDATE {self._records} SET {sets} WHERE conversation_id = $1 AND revision = $2{conditions} '
                 'RETURNING record, title, metadata',
@@ -331,7 +342,7 @@ class PostgresConversationStore(ConversationStore):
 
     async def delete_record(self, conversation_id: str, *, expected_revision: str) -> None:
         await self._ensure_schema()
-        async with self._pool.acquire() as connection, connection.transaction():
+        async with self._write_transaction() as connection:
             row = await connection.fetchrow(
                 f'SELECT head_id FROM {self._records} WHERE conversation_id = $1 AND revision = $2',
                 conversation_id,

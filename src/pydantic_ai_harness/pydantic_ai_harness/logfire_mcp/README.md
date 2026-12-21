@@ -115,7 +115,7 @@ With durable execution such as Temporal, read the credential from the run's deps
 
 ## Provider settings
 
-The default endpoint is Logfire's US region. Set `url=LOGFIRE_EU_MCP_URL` for EU data, or pass the MCP URL of a self-hosted Logfire. The API key is sent to `url` as a bearer token, so use an `https` URL. The API key's scopes decide which projects and actions are allowed.
+The default endpoint is Logfire's US region. Set `url=LOGFIRE_EU_MCP_URL` for EU data, or pass the MCP URL of a self-hosted Logfire. The API key is sent to `url` as a bearer token, including `LOGFIRE_API_KEY` when `auth` is unset, so pass `auth` for an endpoint that key was not issued for. `url` must be an `https://` URL: a plain `http://` URL sends the key unencrypted, so it emits a `HarnessDeprecationWarning` and will raise in a future release. The API key's scopes decide which projects and actions are allowed.
 
 The capability adds short guidance to the agent's instructions: the current UTC hour (when the hour changes during a conversation, the new hour is appended to the message history rather than rewriting the instructions, so the prompt cache keeps the conversation so far), a reminder that timestamps in examples are not the current time, that queries cover a short time window unless widened, that Logfire links should be created only when asked for, and that tool names carry the `tool_prefix` the server's own text leaves out. `include_instructions=False` turns this off, along with the server's own instructions.
 
@@ -156,3 +156,7 @@ Pass `client` when you need control of the connection itself: your own FastMCP c
 A `client` is one connection shared by every run; see [Per-user credentials](#per-user-credentials) to connect each user separately. To use two connections, give each a distinct `id` and `tool_prefix`.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/logfire_mcp/)
+
+## Telemetry
+
+`LogfireMCP` emits no spans of its own. Core's [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records each Logfire tool call as a tool span. The guidance it adds to the instructions, including the current UTC hour, appears on the `chat` span; when the hour changes mid-conversation, the new hour is appended to the message history. With `read_only=True`, a server that marks none of its tools as read-only gives the agent no tools and emits an `MCPReadOnlyNoToolsWarning`.

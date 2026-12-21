@@ -67,7 +67,7 @@ result = agent.run_sync('Clone https://github.com/pydantic/pydantic-ai and summa
 - The first use can take several minutes while Modal builds or pulls the image.
 - Commands run as `root` in `/root`. Pass `working_dir='/root/project'` to keep the project out of the home directory. It is created on a new sandbox.
 - The default image has Python 3.12, `git` and `rg`, but not your project's dependencies. Bake them into a custom `image`, or install them [before the run](#prepare-a-sandbox-before-the-run).
-- It can reach the internet. For network restrictions such as Modal's `block_network`, create the `modal.Sandbox` yourself and [pass it to the run](#continue-in-the-same-sandbox). The model can read every `env` value you pass.
+- It can reach the internet. Pass `allow_internet_access=False` to block it (Modal's `block_network`); that applies to new sandboxes only, not one a run attaches to or resumes. The model can read every `env` value you pass.
 
 ## Continue in the same sandbox
 
@@ -232,7 +232,7 @@ agent = Agent('anthropic:claude-opus-5-5', deps_type=User, capabilities=[UsersMo
 
 - Building a Modal client opens a connection, so build it before the run, not in `get_workspace`, which must not do I/O.
 - Destroy a user's sandbox with that user's client: `await ModalSandbox(client=user.modal_client).destroy(ref)`. With another account's client, the sandbox isn't found and `destroy` returns without an error, so the sandbox keeps billing.
-- Under [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/), `deps` are stored in the workflow's history and a client can't be on them. Put a user ID there, and look the client up in `get_workspace` on the worker.
+- Under [Temporal](https://pydantic.dev/docs/ai/harness/temporal/), `deps` are stored in the workflow's history and a client can't be on them. Put a user ID there, and look the client up in `get_workspace` on the worker.
 
 ## Configuration
 
@@ -243,15 +243,16 @@ agent = Agent('anthropic:claude-opus-5-5', deps_type=User, capabilities=[UsersMo
 | `create_app_if_missing` | Create that app if it doesn't exist. Default: `True`. |
 | `sandbox_timeout` | Seconds a new sandbox lives before Modal stops it, from 10 to 86,400. Default: `86_400`. |
 | `idle_timeout` | Seconds without activity before Modal stops a new sandbox. Default: `None`, no idle limit. |
+| `allow_internet_access` | Network access for newly created sandboxes. `False` sets Modal's `block_network` but doesn't change an existing sandbox, including one a run resumes from message history or a deprecated `sandbox_id=` pins. To continue a conversation in a new sandbox with networking off, remove any `sandbox_id=` and pass `workspace='new'` to the run. Default: `True`. |
 | `working_dir` | Absolute directory commands start in and relative paths resolve against. Default: `/root` on the default image, otherwise the image's own. Created on a new sandbox. On an attached one, it must already exist. |
 | `env` | Environment variables every command gets. Default: `None`. Nothing from your machine reaches the sandbox. The agent's commands can read these, so leave out secrets it shouldn't see. |
 | `client` | A `modal.Client`, such as one from `modal.Client.from_credentials`. Default: `None`, Modal's client from the environment or config. |
 | `desktop` | Give the sandbox a graphical display for [`ComputerUse`](../computer_use/): `True` for 1280x800, or its `(width, height)`. The size applies when the display first starts. Default: `False`. |
 | `warn_if_no_tools` | Warn when the agent has no `Shell` or `FileSystem` tool (or, with `desktop`, the `computer` tool). Default: `True`. |
-| `authority` | Who wrote the sandbox's files. A capability that puts a file's text in the prompt gives it no more [authority](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority) than this. Default: `'operator'`, your own files. Use `'user'` for the user's files, and `'none'` for files nobody on your side wrote, such as a cloned third-party repository. |
-| `path_authority` | Levels for some directories and files, overriding `authority` under them. The longest matching path wins. Paths are in the sandbox, relative to the working directory or absolute, and `~` isn't expanded. Default: `None`. |
+| `authority` | Who wrote the sandbox's files. A capability that puts a file's text in the prompt gives it no more [authority](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority) than this. Default: `'operator'`, your own files. Use `'user'` for the user's files, and `'none'` for files nobody on your side wrote, such as a cloned third-party repository. A mapping gives directories and files their own levels, such as `{'.': 'none', 'AGENTS.md': 'operator'}`: `'.'` is the working directory (`'operator'` when left out), and the most specific path wins. Paths are in the sandbox, relative to the working directory or absolute, and `~` isn't expanded. |
+| `path_authority` | Deprecated: put these paths in the `authority` mapping instead. Default: `None`. |
 
-`client`, `working_dir`, `env`, `authority` and `path_authority` also apply when you reattach, and `destroy` uses `client`. `warn_if_no_tools` only controls the warning. The other options only shape a new sandbox.
+`client`, `working_dir`, `env` and `authority` also apply when you reattach, and `destroy` uses `client`. `warn_if_no_tools` only controls the warning. The other options only shape a new sandbox.
 
 ## Limits
 
@@ -269,7 +270,7 @@ Add `TemporalDurability()` next to `ModalSandbox()` and install the `temporal` e
 
 ## Telemetry
 
-`ModalSandbox` emits no spans of its own. Core's [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation runs inside its tool call's span.
+`ModalSandbox` records creating its sandbox, or attaching to the one `ref` names, as a `workspace create` or `workspace attach` span, under the call that needed it ([workspace spans](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans)), with `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`. A failure sets `error.type` and an error status. Core's [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation is a [`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans) under its tool call's span.
 
 ## Upgrading from the previous `ModalSandbox`
 

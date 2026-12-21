@@ -61,6 +61,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_provider,
     check_timeout,
     command_argv,
+    lifecycle_span,
 )
 
 if TYPE_CHECKING:
@@ -179,7 +180,8 @@ class SmolvmCliBackend(WorkspaceBackend, SupportsCommands):
         # Concurrent first uses wait here, so they boot one VM.
         async with self._lock:
             if not self._ready:
-                await self._boot()
+                with lifecycle_span(self, 'smol', attach=self._ref is not None):
+                    await self._boot()
                 self._ready = True
         assert self._ref is not None
         return self._ref.id

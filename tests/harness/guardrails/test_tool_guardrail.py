@@ -40,6 +40,7 @@ from pydantic_ai_harness.guardrails import (
     ToolGuardrail,
     ToolResultInfo,
 )
+from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 
@@ -55,15 +56,18 @@ def _run_ctx(
     trace_include_content: bool = False,
     tracer: Tracer | None = None,
     tool_call_approved: bool = False,
+    capability: AbstractCapability[object] | None = None,
 ) -> RunContext[object]:
-    return RunContext(
+    ctx = RunContext(
         deps=None,
         model=TestModel(),
         usage=RunUsage(),
         trace_include_content=trace_include_content,
         tracer=tracer if tracer is not None else NoOpTracer(),
         tool_call_approved=tool_call_approved,
-    )
+    ).with_capability_state()  # The run's capability state, which the hooks keep what they observe in.
+    # A guardrail records its decisions as the capability whose hook is running.
+    return ctx if capability is None else ctx.attributed_to(capability)
 
 
 def _only_span(exporter: InMemorySpanExporter) -> ReadableSpan:
@@ -88,7 +92,8 @@ async def _guard_args(
     ctx: RunContext[object] | None = None,
 ) -> dict[str, Any]:
     return await guard.before_tool_execute(
-        ctx if ctx is not None else _run_ctx(),
+        # A context passed in is already the guard's, as a hook's context is.
+        ctx if ctx is not None else _run_ctx(capability=guard),
         call=_call(tool_name),
         tool_def=_tool_def(tool_name),
         args=args,
@@ -103,7 +108,8 @@ async def _guard_result(
     ctx: RunContext[object] | None = None,
 ) -> Any:
     return await guard.after_tool_execute(
-        ctx if ctx is not None else _run_ctx(),
+        # A context passed in is already the guard's, as a hook's context is.
+        ctx if ctx is not None else _run_ctx(capability=guard),
         call=_call(tool_name),
         tool_def=_tool_def(tool_name),
         args={},
@@ -317,7 +323,7 @@ class TestHumanInTheLoop:
             return GuardrailResult.block('the window closed while you were deciding')
 
         guard = ToolGuardrail[object](guard=policy)
-        ctx = _run_ctx(tool_call_approved=True)
+        ctx = _run_ctx(tool_call_approved=True, capability=guard)
 
         with pytest.raises(SkipToolExecution) as exc_info:
             await _guard_args(guard, {}, ctx=ctx)
@@ -601,6 +607,89 @@ class TestResultGuardOnAFailedTool:
         assert '[redacted]' in result.output
 
     @pytest.mark.parametrize('error', [ModelRetry('boom'), ToolFailed('boom')])
+    async def test_a_failure_inside_code_mode_is_screened_once_per_registration(self, error: Exception):
+        """Each registration of one guardrail keeps its own running window, so the inner one closing it doesn't skip the outer."""
+        seen: list[object] = []
+
+        def result_guard(info: ToolResultInfo) -> GuardrailResult:
+            seen.append(info.result)
+            return GuardrailResult.allow()
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[TextPart(content='done')])
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'await lookup(query="key")'})])
+
+        guard = ToolGuardrail[None](result_guard=result_guard, tools=['lookup'])
+        agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[CodeMode[None](), guard, guard])
+
+        @agent.tool_plain
+        def lookup(query: str) -> str:
+            raise error
+
+        await agent.run('hi')
+
+        assert seen == ['boom', 'boom']
+
+    async def test_a_failure_inside_code_mode_is_screened_across_a_durable_recovery(self):
+        """A recovery replays the journaled tool call, and the running window its hooks open again screens its failure.
+
+        `CodeMode` asks core for raw errors, so the guard knows the replayed failure is the tool's own only by the
+        window `before_tool_execute` opened in the run's state. The run is cut off after the tool call, so the
+        recovered run screens the failure the journal returns, without running the tool again.
+        """
+        journal: dict[tuple[str, int], object] = {}
+        tool_runs: list[str] = []
+
+        def scrub(info: ToolResultInfo) -> GuardrailResult:
+            cleaned = str(info.result).replace('sk-live-000', '[redacted]')
+            return GuardrailResult.replace(cleaned) if cleaned != str(info.result) else GuardrailResult.allow()
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returned = [
+                str(part.content)
+                for message in messages
+                for part in message.parts
+                if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
+            ]
+            if returned:
+                return ModelResponse(parts=[TextPart(content=' | '.join(returned))])
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'await lookup(query="key")'})])
+
+        async def run() -> str:
+            agent = Agent(
+                FunctionModel(respond),
+                name='durable_tool_guardrail',
+                deps_type=type(None),
+                capabilities=[
+                    CodeMode[None](),
+                    ToolGuardrail[None](result_guard=scrub, tools=['lookup'], id='tool_guardrail'),
+                    JournalDurability(journal),
+                ],
+            )
+
+            @agent.tool_plain
+            def lookup(query: str) -> str:
+                tool_runs.append(query)
+                raise ModelRetry('the key is sk-live-000')
+
+            return (await agent.run('hi')).output
+
+        first = await run()
+        assert 'sk-live-000' not in first
+        assert '[redacted]' in first
+        assert tool_runs == ['key']
+
+        # Lose everything journaled after the tool call, as a worker that crashed right after it would.
+        keys = list(journal)
+        [lookup_call] = [key for key in keys if key[0].endswith('call_tool:lookup')]
+        for key in keys[keys.index(lookup_call) + 1 :]:
+            del journal[key]
+
+        assert await run() == first
+        assert tool_runs == ['key']
+
+    @pytest.mark.parametrize('error', [ModelRetry('boom'), ToolFailed('boom')])
     async def test_an_unwrapped_failure_the_guard_allows_is_reraised_unchanged(self, error: Exception):
         seen: list[object] = []
 
@@ -609,7 +698,7 @@ class TestResultGuardOnAFailedTool:
             return GuardrailResult.allow()
 
         guard = ToolGuardrail[object](result_guard=result_guard)
-        ctx, call = _run_ctx(), _call()
+        ctx, call = _run_ctx(capability=guard), _call()
 
         async def handler(args: dict[str, Any]) -> NoReturn:
             args = await guard.before_tool_execute(ctx, call=call, tool_def=_tool_def(), args=args)
@@ -636,7 +725,9 @@ class TestResultGuardOnAFailedTool:
             raise error
 
         with pytest.raises(type(error)) as raised:
-            await guard.wrap_tool_execute(_run_ctx(), call=_call(), tool_def=_tool_def(), args={}, handler=handler)
+            await guard.wrap_tool_execute(
+                _run_ctx(capability=guard), call=_call(), tool_def=_tool_def(), args={}, handler=handler
+            )
 
         assert raised.value is error
         assert seen == []
@@ -1159,98 +1250,117 @@ class TestHardFailure:
         assert error.reason is None
 
 
+def _deny(value: object) -> GuardrailResult:
+    return GuardrailResult.block('denied')
+
+
+def _ask_approval(call: object) -> GuardrailResult:
+    return GuardrailResult.approve()
+
+
 class TestTracing:
     """Non-`allow` verdicts are recorded as spans, content only when opted in."""
 
     async def test_block_span_carries_the_message_when_content_is_included(self):
         tracer, exporter = _recording_tracer()
-        guard = ToolGuardrail[object](guard=lambda call: GuardrailResult.block('denied'))
+        guard = ToolGuardrail[object](guard=_deny)
 
         with pytest.raises(SkipToolExecution):
-            await _guard_args(guard, {}, ctx=_run_ctx(trace_include_content=True, tracer=tracer))
+            await _guard_args(guard, {}, ctx=_run_ctx(capability=guard, trace_include_content=True, tracer=tracer))
 
         span = _only_span(exporter)
         assert span.name == 'guardrail blocked tool args'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'tool args',
-            'guardrail.action': 'block',
-            'guardrail.tool': 'lookup',
-            'guardrail.message': 'denied',
+            'pydantic_ai.capability.namespace': 'guardrail',
+            'pydantic_ai.guardrail.direction': 'tool args',
+            'pydantic_ai.guardrail.action': 'block',
+            'pydantic_ai.guardrail.guard': '_deny',
+            'gen_ai.tool.name': 'lookup',
+            'pydantic_ai.guardrail.message': 'denied',
         }
 
     async def test_block_span_omits_the_message_by_default(self):
         tracer, exporter = _recording_tracer()
-        guard = ToolGuardrail[object](result_guard=lambda info: GuardrailResult.block('denied'))
+        guard = ToolGuardrail[object](result_guard=_deny)
 
-        await _guard_result(guard, 'x', ctx=_run_ctx(tracer=tracer))
+        await _guard_result(guard, 'x', ctx=_run_ctx(capability=guard, tracer=tracer))
 
         span = _only_span(exporter)
         assert span.name == 'guardrail blocked tool result'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'tool result',
-            'guardrail.action': 'block',
-            'guardrail.tool': 'lookup',
+            'pydantic_ai.capability.namespace': 'guardrail',
+            'pydantic_ai.guardrail.direction': 'tool result',
+            'pydantic_ai.guardrail.action': 'block',
+            'pydantic_ai.guardrail.guard': '_deny',
+            'gen_ai.tool.name': 'lookup',
         }
 
     async def test_redaction_span_carries_only_the_replacement_when_content_is_included(self):
         tracer, exporter = _recording_tracer()
         guard = ToolGuardrail[object](result_guard=lambda info: GuardrailResult.replace('clean'))
 
-        await _guard_result(guard, 'dirty', ctx=_run_ctx(trace_include_content=True, tracer=tracer))
+        await _guard_result(guard, 'dirty', ctx=_run_ctx(capability=guard, trace_include_content=True, tracer=tracer))
 
         span = _only_span(exporter)
         assert span.name == 'guardrail redacted tool result'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'tool result',
-            'guardrail.action': 'replace',
-            'guardrail.tool': 'lookup',
-            'guardrail.replacement': 'clean',
+            'pydantic_ai.capability.namespace': 'guardrail',
+            'pydantic_ai.guardrail.direction': 'tool result',
+            'pydantic_ai.guardrail.action': 'replace',
+            'gen_ai.tool.name': 'lookup',
+            'pydantic_ai.guardrail.replacement': 'clean',
         }
 
     async def test_redaction_span_omits_values_by_default(self):
         tracer, exporter = _recording_tracer()
-        guard = ToolGuardrail[object](guard=lambda call: GuardrailResult.replace({'query': 'clean'}))
+        guard = ToolGuardrail[object](guard=lambda _: GuardrailResult.replace({'query': 'clean'}))
 
-        await _guard_args(guard, {'query': 'dirty'}, ctx=_run_ctx(tracer=tracer))
+        await _guard_args(guard, {'query': 'dirty'}, ctx=_run_ctx(capability=guard, tracer=tracer))
 
         span = _only_span(exporter)
         assert span.name == 'guardrail redacted tool args'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'tool args',
-            'guardrail.action': 'replace',
-            'guardrail.tool': 'lookup',
+            'pydantic_ai.capability.namespace': 'guardrail',
+            'pydantic_ai.guardrail.direction': 'tool args',
+            'pydantic_ai.guardrail.action': 'replace',
+            'gen_ai.tool.name': 'lookup',
         }
 
-    async def test_the_approval_span_is_the_only_record_of_the_call(self):
-        """Deferring means the tool never runs, so no `execute_tool` span carries the arguments."""
+    async def test_the_approval_span_names_the_guard_and_carries_the_arguments(self):
         tracer, exporter = _recording_tracer()
-        guard = ToolGuardrail[object](guard=lambda call: GuardrailResult.approve())
+        guard = ToolGuardrail[object](guard=_ask_approval)
 
         with pytest.raises(ApprovalRequired):
-            await _guard_args(guard, {'q': 'x'}, ctx=_run_ctx(trace_include_content=True, tracer=tracer))
+            await _guard_args(
+                guard, {'q': 'x'}, ctx=_run_ctx(capability=guard, trace_include_content=True, tracer=tracer)
+            )
 
         span = _only_span(exporter)
         assert span.name == 'guardrail deferred tool args'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'tool args',
-            'guardrail.action': 'approve',
-            'guardrail.tool': 'lookup',
-            'guardrail.tool_call_id': 'call-1',
-            'guardrail.arguments': "{'q': 'x'}",
+            'pydantic_ai.capability.namespace': 'guardrail',
+            'pydantic_ai.guardrail.direction': 'tool args',
+            'pydantic_ai.guardrail.action': 'approve',
+            'pydantic_ai.guardrail.guard': '_ask_approval',
+            'gen_ai.tool.name': 'lookup',
+            'gen_ai.tool.call.id': 'call-1',
+            'pydantic_ai.guardrail.arguments': '{"q":"x"}',
         }
 
     async def test_the_approval_span_omits_the_arguments_by_default(self):
         tracer, exporter = _recording_tracer()
-        guard = ToolGuardrail[object](guard=lambda call: GuardrailResult.approve())
+        guard = ToolGuardrail[object](guard=_ask_approval)
 
         with pytest.raises(ApprovalRequired):
-            await _guard_args(guard, {'q': 'x'}, ctx=_run_ctx(tracer=tracer))
+            await _guard_args(guard, {'q': 'x'}, ctx=_run_ctx(capability=guard, tracer=tracer))
 
         assert dict(_only_span(exporter).attributes or {}) == {
-            'guardrail.direction': 'tool args',
-            'guardrail.action': 'approve',
-            'guardrail.tool': 'lookup',
-            'guardrail.tool_call_id': 'call-1',
+            'pydantic_ai.capability.namespace': 'guardrail',
+            'pydantic_ai.guardrail.direction': 'tool args',
+            'pydantic_ai.guardrail.action': 'approve',
+            'pydantic_ai.guardrail.guard': '_ask_approval',
+            'gen_ai.tool.name': 'lookup',
+            'gen_ai.tool.call.id': 'call-1',
         }
 
 

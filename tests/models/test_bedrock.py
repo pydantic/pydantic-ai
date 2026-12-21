@@ -5,7 +5,7 @@ import json
 import os
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from itertools import count
@@ -18,7 +18,8 @@ import anyio
 import anyio.from_thread
 import anyio.to_thread
 import pytest
-from pydantic import BaseModel, ConfigDict, Field
+from _pytest.mark import ParameterSet
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pytest_mock import MockerFixture
 from typing_extensions import TypedDict
 
@@ -82,7 +83,7 @@ from pydantic_ai.messages import (
     UploadedFile,
     UserContent,
 )
-from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import CodeExecutionTool
@@ -111,6 +112,7 @@ with try_import() as imports_successful:
         CredentialRetrievalError,
         EndpointConnectionError,
         EventStreamError,
+        MetadataRetrievalError,
         NoCredentialsError,
         ParamValidationError,
         PartialCredentialsError,
@@ -124,6 +126,7 @@ with try_import() as imports_successful:
     from cassetter import Cassette
     from mypy_boto3_bedrock_runtime import BedrockRuntimeClient
     from mypy_boto3_bedrock_runtime.type_defs import MessageUnionTypeDef, SystemContentBlockTypeDef, ToolTypeDef
+    from openai import OpenAIError
     from urllib3 import HTTPConnectionPool, HTTPResponse
     from urllib3.exceptions import ProtocolError as Urllib3ProtocolError, ReadTimeoutError as Urllib3ReadTimeoutError
 
@@ -133,9 +136,17 @@ with try_import() as imports_successful:
         BedrockModelSettings,
         _support_tool_forcing,  # pyright: ignore[reportPrivateUsage]
     )
+    from pydantic_ai.models.bedrock_mantle import BedrockMantleChatModel, BedrockMantleResponsesModel
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
     from pydantic_ai.providers.bedrock import BedrockModelProfile, BedrockProvider
+    from pydantic_ai.providers.bedrock_mantle import BedrockMantleProvider
     from pydantic_ai.providers.openai import OpenAIProvider
+
+with try_import() as anthropic_imports_successful:
+    from anthropic import AsyncAnthropicBedrock, AsyncAnthropicBedrockMantle
+
+    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.providers.anthropic import AnthropicProvider
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='bedrock not installed'),
@@ -844,20 +855,75 @@ async def test_bedrock_request_client_side_error_not_wrapped(
     assert exc_info.value is error
 
 
-@pytest.mark.parametrize('stream', [False, True])
-async def test_bedrock_credential_refresh_error_falls_back(
-    allow_model_requests: None, env: TestEnv, mocker: MockerFixture, stream: bool
-):
-    """botocore refreshes expired credentials while it signs the request, so a failed refresh surfaces from the API call.
+_needs_anthropic = pytest.mark.skipif(not anthropic_imports_successful(), reason='anthropic not installed')
 
-    botocore's message, which can hold a credential command's stderr, stays out of the failed attempt in the history.
 
-    Not a VCR test: the refresh fails before a request is sent.
-    """
+@dataclass(frozen=True)
+class SigV4Route:
+    """A way to reach Bedrock that signs requests with botocore."""
+
+    make_model: Callable[[], Model]
+    sdk_wraps_botocore_errors: bool = False
+    """Whether the SDK raises botocore's error as an `OpenAIError` from it, as the OpenAI SDK's Bedrock client does."""
+
+
+SIGV4_ROUTES: list[ParameterSet] = [
+    pytest.param(
+        SigV4Route(
+            lambda: BedrockConverseModel('us.amazon.nova-micro-v1:0', provider=BedrockProvider(region_name='us-east-1'))
+        ),
+        id='converse',
+    ),
+    pytest.param(
+        SigV4Route(
+            lambda: AnthropicModel(
+                'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+                provider=AnthropicProvider(anthropic_client=AsyncAnthropicBedrock(aws_region='us-east-1')),
+            )
+        ),
+        id='anthropic-bedrock',
+        marks=_needs_anthropic,
+    ),
+    pytest.param(
+        SigV4Route(
+            lambda: AnthropicModel(
+                'anthropic.claude-sonnet-4-5',
+                provider=AnthropicProvider(anthropic_client=AsyncAnthropicBedrockMantle(aws_region='us-east-1')),
+            )
+        ),
+        id='anthropic-bedrock-mantle',
+        marks=_needs_anthropic,
+    ),
+    pytest.param(
+        SigV4Route(
+            lambda: BedrockMantleResponsesModel(
+                'openai.gpt-5.4', provider=BedrockMantleProvider(region_name='us-east-1')
+            ),
+            sdk_wraps_botocore_errors=True,
+        ),
+        id='mantle-responses',
+    ),
+]
+"""Every way to reach Bedrock that signs requests with botocore and counts tokens ahead of a request."""
+
+MANTLE_CHAT_ROUTE = pytest.param(
+    SigV4Route(
+        lambda: BedrockMantleChatModel(
+            'openai.gpt-oss-safeguard-120b', provider=BedrockMantleProvider(region_name='us-east-1')
+        ),
+        sdk_wraps_botocore_errors=True,
+    ),
+    id='mantle-chat',
+)
+
+
+def _expire_aws_credentials(env: TestEnv, mocker: MockerFixture, error: Exception) -> None:
+    """Make botocore's credential chain return expired credentials whose refresh raises `error`."""
     env.remove('AWS_BEARER_TOKEN_BEDROCK')
+    env.remove('ANTHROPIC_AWS_API_KEY')
 
     def refresh() -> dict[str, str]:
-        raise CredentialRetrievalError(provider='custom-process', error_msg='stderr of the credential command')
+        raise error
 
     credentials = RefreshableCredentials(
         access_key='test-access-key',
@@ -868,8 +934,33 @@ async def test_bedrock_credential_refresh_error_falls_back(
         method='custom-process',
     )
     mocker.patch.object(BotocoreSession, 'get_credentials', return_value=credentials)
-    model = BedrockConverseModel('us.amazon.nova-micro-v1:0', provider=BedrockProvider(region_name='us-east-1'))
-    agent = Agent(FallbackModel(model, TestModel(custom_output_text='from fallback')))
+
+
+def _assert_raised_by_sdk(route: SigV4Route, raised: BaseException | None, error: Exception) -> None:
+    """Assert `raised` is what the route's SDK raises when botocore raises `error` as it signs a request."""
+    if route.sdk_wraps_botocore_errors:
+        assert type(raised) is OpenAIError and raised.__cause__ is error
+    else:
+        assert raised is error
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('route', [*SIGV4_ROUTES, MANTLE_CHAT_ROUTE])
+async def test_bedrock_credential_refresh_error_falls_back(
+    allow_model_requests: None, env: TestEnv, mocker: MockerFixture, route: SigV4Route, stream: bool
+):
+    """botocore refreshes expired credentials while it signs the request, so a failed refresh surfaces from the call.
+
+    The Anthropic SDK's Bedrock clients raise botocore's error as it is, and the OpenAI SDK's Bedrock client raises an
+    `OpenAIError` from it. botocore's message, which can hold a credential command's stderr, stays out of the failed
+    attempt in the history.
+
+    Not a VCR test: the refresh fails before a request is sent.
+    """
+    _expire_aws_credentials(
+        env, mocker, CredentialRetrievalError(provider='custom-process', error_msg='stderr of the credential command')
+    )
+    agent = Agent(FallbackModel(route.make_model(), TestModel(custom_output_text='from fallback')))
 
     if stream:
         async with agent.run_stream('hi') as result:
@@ -882,6 +973,43 @@ async def test_bedrock_credential_refresh_error_falls_back(
     assert [attempt.error for attempt in result.response.failed_attempts or []] == snapshot(
         ['ModelConnectionError: Failed to retrieve AWS credentials (`CredentialRetrievalError`)']
     )
+
+
+@pytest.mark.parametrize('route', SIGV4_ROUTES)
+async def test_bedrock_credential_refresh_error_on_count_tokens(
+    allow_model_requests: None, env: TestEnv, mocker: MockerFixture, route: SigV4Route
+):
+    """Counting tokens signs its request too, so it raises the same `ModelConnectionError`.
+
+    Not a VCR test: the refresh fails before a request is sent.
+    """
+    error = MetadataRetrievalError(error_msg='response body of the metadata endpoint')
+    _expire_aws_credentials(env, mocker, error)
+
+    with pytest.raises(ModelConnectionError) as exc_info:
+        await route.make_model().count_tokens([ModelRequest.user_text_prompt('hi')], None, ModelRequestParameters())
+
+    assert exc_info.value.message == snapshot('Failed to retrieve AWS credentials (`MetadataRetrievalError`)')
+    _assert_raised_by_sdk(route, exc_info.value.__cause__, error)
+
+
+@pytest.mark.parametrize('route', [*SIGV4_ROUTES, MANTLE_CHAT_ROUTE])
+async def test_bedrock_sso_token_refresh_error_not_wrapped(
+    allow_model_requests: None, env: TestEnv, mocker: MockerFixture, route: SigV4Route
+):
+    """An expired SSO login surfaces as the SDK raises it, as on Converse.
+
+    botocore does not tell an expired SSO login from a transient failure.
+
+    Not a VCR test: the refresh fails before a request is sent.
+    """
+    error = TokenRetrievalError(provider='sso', error_msg='Token has expired and refresh failed')
+    _expire_aws_credentials(env, mocker, error)
+
+    with pytest.raises((TokenRetrievalError, OpenAIError)) as exc_info:
+        await route.make_model().request([ModelRequest.user_text_prompt('hi')], None, ModelRequestParameters())
+
+    _assert_raised_by_sdk(route, exc_info.value, error)
 
 
 def _bedrock_arn(resource: str) -> str:
@@ -1433,6 +1561,10 @@ async def test_bedrock_model_other_parameters(allow_model_requests: None, bedroc
     assert result.output == snapshot(
         'The capital of France is Paris. Paris is not only the capital city but also the most populous city in France, known for its significant cultural, political, and economic influence both within the country and globally. It is famous for landmarks such as the Eiffel Tower, the Louvre Museum, and the Notre-Dame Cathedral, among many other historical and architectural treasures.'
     )
+    assert result.response.provider_details == {
+        'finish_reason': 'max_tokens',
+        'additional_model_response_fields': 'test',
+    }
 
 
 async def test_bedrock_unified_service_tier(
@@ -4171,11 +4303,99 @@ async def test_bedrock_empty_list_tool_result_uses_non_empty_content_block(bedro
             {
                 'role': 'user',
                 'content': [
-                    {'toolResult': {'toolUseId': 'id1', 'content': [{'json': []}], 'status': 'success'}},
+                    {
+                        'toolResult': {
+                            'toolUseId': 'id1',
+                            'content': [{'json': {'return_value': []}}],
+                            'status': 'success',
+                        }
+                    },
                 ],
             },
         ]
     )
+
+
+@pytest.mark.parametrize(
+    ('content', 'outcome', 'expected'),
+    [
+        pytest.param([21, 23], 'success', [{'json': {'return_value': 21}}, {'json': {'return_value': 23}}], id='list'),
+        pytest.param(7, 'success', [{'json': {'return_value': 7}}], id='number'),
+        pytest.param(True, 'success', [{'json': {'return_value': True}}], id='bool'),
+        pytest.param({'foo': 'bar'}, 'success', [{'json': {'foo': 'bar'}}], id='object-unchanged'),
+        pytest.param(None, 'success', [{'json': None}], id='null-unchanged'),
+        pytest.param(
+            [{'type': 'missing', 'loc': ['country']}],
+            'retried',
+            [{'json': {'return_value': [{'type': 'missing', 'loc': ['country']}]}}],
+            id='retried',
+        ),
+    ],
+)
+async def test_bedrock_mistral_tool_result_json_block_is_an_object_or_null(
+    bedrock_provider: BedrockProvider, content: Any, outcome: Literal['success', 'retried'], expected: list[Any]
+):
+    """Converse takes only an object, or `null`, in a `toolResult` `json` block, so other values are wrapped.
+
+    A unit test so each kind of value is pinned without a recording per case.
+    """
+    req = [
+        ModelRequest(
+            parts=[ToolReturnPart(tool_name='lookup', content=content, tool_call_id='id1', outcome=outcome)],
+            timestamp=IsDatetime(),
+        ),
+    ]
+    model = BedrockConverseModel('mistral.mistral-large-3-675b-instruct', provider=bedrock_provider)
+    _, bedrock_messages = await model._map_messages(req, ModelRequestParameters(), BedrockModelSettings())  # type: ignore[reportPrivateUsage]
+
+    assert bedrock_messages[0]['content'][0]['toolResult']['content'] == expected  # pyright: ignore[reportTypedDictNotRequiredAccess]
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_bedrock_mistral_tool_returning_list(allow_model_requests: None, bedrock_provider: BedrockProvider):
+    """A tool returning a list reaches Mistral as a `toolResult` `json` object, which Converse accepts.
+
+    The body is part of the match, so the replay fails when the request stops carrying the recorded object.
+    """
+    model = BedrockConverseModel('mistral.mistral-large-3-675b-instruct', provider=bedrock_provider)
+    agent = Agent(model, model_settings={'temperature': 0.0})
+
+    @agent.tool_plain
+    def get_temperatures() -> list[int]:
+        """Get the temperatures."""
+        return [21, 23]
+
+    result = await agent.run('Get the temperatures and report them.')
+    assert result.output == snapshot(
+        "The current temperatures are **21°C** and **23°C**. Is there anything else you'd like to know or do?"
+    )
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_bedrock_mistral_output_validation_retry(allow_model_requests: None, bedrock_provider: BedrockProvider):
+    """The validation errors of a retried output tool call reach Mistral as a `toolResult` `json` object.
+
+    The body is part of the match, so the replay fails when the request stops carrying the recorded object.
+    """
+    model = BedrockConverseModel('mistral.mistral-large-3-675b-instruct', provider=bedrock_provider)
+    attempts = 0
+
+    class City(BaseModel):
+        name: str
+
+        @field_validator('name')
+        @classmethod
+        def reject_first_attempt(cls, value: str) -> str:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ValueError('try again')
+            return value
+
+    agent = Agent(model, output_type=City, model_settings={'temperature': 0.0})
+    result = await agent.run('What is the capital of France?')
+    assert attempts == 2
+    assert result.output == snapshot(City(name='The capital of France is Paris.'))
 
 
 async def test_bedrock_no_tool_choice(bedrock_provider: BedrockProvider):
@@ -9975,6 +10195,27 @@ def test_bedrock_drops_stop_sequences_where_converse_rejects_them(
             {'max_tokens': 64},
             [f'The `stop_sequences` setting is not supported by model {model.model_id!r} and will be ignored.'],
         )
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'cites'),
+    [
+        ('us.anthropic.claude-haiku-5-5', True),
+        ('amazon.nova-pro-v1:0', False),
+        ('meta.llama3-70b-instruct-v1:0', False),
+    ],
+)
+def test_bedrock_declares_citations_on_models_that_never_cite(
+    bedrock_provider: BedrockProvider, model_name: str, cites: bool
+):
+    """Only the models with `bedrock_supports_citations` cite, so the others declare `citations` unsupported.
+
+    Not a VCR test: the declaration is computed from the model profile and changes no request and emits no warning, so
+    no recorded exchange can show it.
+    """
+    model = BedrockConverseModel(model_name, provider=bedrock_provider)
+
+    assert ('citations' in model._unsupported_settings()) is not cites  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_bedrock_stop_sequences_dropped_where_converse_rejects_them(

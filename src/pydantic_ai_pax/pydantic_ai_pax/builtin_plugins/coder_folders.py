@@ -359,4 +359,4 @@ class FolderMenu(Generic[DepsT]):
 
 async def edit_agent_folders(source: CoderSource[DepsT], dialogs: Dialogs) -> list[str]:
     """The **Agent folders** row's action: the folder list for the directory the session works in."""
-    return await FolderMenu(source, project=source.host.workspace).run(dialogs)
+    return await FolderMenu(source, project=source.host.directory).run(dialogs)

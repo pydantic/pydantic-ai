@@ -8,7 +8,7 @@ Append-only record of decisions made during this PR's lifecycle that weren't obv
 ## YYYY-MM-DD · <short title> · iter <N or "-">
 - Decision: <one line>
 - Why: <one line>
-- Source: <link to comment/thread/issue/commit — mandatory>
+- Source: <link to comment/thread/issue/commit, or relay:<sender>@<YYYY-MM-DDTHH:MMZ> — mandatory>
 - Session: <harness session id — written by the script when the harness sets one>
 - Supersedes: <earlier entry title, if applicable>
 ```

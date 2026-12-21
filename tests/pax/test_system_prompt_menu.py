@@ -1,4 +1,4 @@
-"""`/system_prompt`: your instructions persist, follow the built-in and plugin ones, and reach the next request."""
+"""`/system-prompt`: your instructions persist, follow the built-in and plugin ones, and reach the next request."""
 
 import shlex
 import sys
@@ -20,6 +20,7 @@ from pydantic_ai.capabilities import Capability
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
+    CapabilitySource,
     CompactionPart,
     InstructionBaselinePart,
     InstructionDeltaPart,
@@ -105,11 +106,15 @@ async def test_saved_instructions_follow_plugin_instructions_and_reach_the_next_
         project=ProjectSettings(),
         headless=True,
     )
-    assert shell.commands.runs_during_turn('/system_prompt')
-    assert '/system_prompt: View the system prompt' in shell.commands.help([])
+    assert shell.commands.runs_during_turn('/system-prompt') and shell.commands.runs_during_turn('/system_prompt')
+    assert '/system-prompt: View the system prompt' in shell.commands.help([])
+    assert '/system_prompt: Deprecated: use /system-prompt' in shell.commands.help([])
     declared = shell.commands.get('system_prompt')
     assert declared is not None and declared.menu is not None
     assert declared.menu().source.title == 'System prompt', 'the web UI shows the same menu'
+    for name in ('/system-prompt', '/system_prompt'):
+        with pytest.raises(ValueError, match='Usage: /system-prompt'):
+            await shell.commands.execute_async(f'{name} show')
 
     async def turn(text: str) -> str:
         ended = await shell.run_turn(TurnStart(text=text), headless=True)
@@ -158,7 +163,7 @@ async def test_a_stock_agent_without_plugins_sends_them_from_its_first_request()
 
 async def test_arguments_are_refused(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
-    with pytest.raises(ValueError, match='Usage: /system_prompt'):
+    with pytest.raises(ValueError, match='Usage: /system-prompt'):
         await system_prompt_command(context, ['show'], history=lambda: ())
 
 
@@ -218,6 +223,59 @@ def test_the_full_prompt_is_what_the_latest_answered_request_sent(tmp_path: Path
     )
 
 
+def test_the_full_prompt_keeps_only_the_system_prompts_the_latest_request_received(tmp_path: Path) -> None:
+    """Which system prompt parts the latest request was sent, on a hand-built history.
+
+    No single provider run holds pre- and post-compaction, no-op and encrypted compactions, request-scoped and unsent
+    system prompt parts together.
+    """
+    context, _ = make_context(tmp_path)
+    done = ModelResponse(parts=[TextPart('done')])
+    change = InstructionDeltaPart(id=InstructionId(CapabilityInstructionSource('repo_context')), content='Rule two.')
+    history: list[ModelMessage] = [
+        # Opening requests are sent as one, so their leading system prompt parts are one standing prompt;
+        # a request-scoped one ends it.
+        ModelRequest(parts=[SystemPromptPart('Standing.')]),
+        ModelRequest(
+            parts=[
+                SystemPromptPart('Standing too.'),
+                SystemPromptPart('Opening budget.', scope='request'),
+                UserPromptPart('first'),
+                SystemPromptPart('Earlier.'),
+            ]
+        ),
+        done,
+        ModelRequest(parts=[UserPromptPart('second'), SystemPromptPart('Budget 2.', scope='request')]),
+        ModelResponse(parts=[CompactionPart(content='Summary.'), TextPart('done')]),
+        # A request-scoped part of an earlier request is no longer shown.
+        ModelRequest(
+            parts=[
+                UserPromptPart('kept'),
+                SystemPromptPart('Kept.'),
+                SystemPromptPart('Budget 3.', scope='request'),
+                change,
+            ]
+        ),
+        # A compaction without a summary is a no-op.
+        ModelResponse(parts=[CompactionPart(content=''), TextPart('done')]),
+        # Adjacent requests are sent as one.
+        ModelRequest(parts=[SystemPromptPart('Budget 0.', scope='request')]),
+        ModelRequest(
+            parts=[UserPromptPart('third'), SystemPromptPart('Later.'), SystemPromptPart('Budget 1.', scope='request')]
+        ),
+        done,
+        ModelRequest(parts=[SystemPromptPart('Unsent.')]),
+    ]
+    full = SystemPromptSource(context, history=lambda: history).full_prompt
+    sent = 'Standing.\n\nStanding too.\n\nKept.\n\nBudget 0.\n\nLater.\n\nBudget 1.'
+    assert full() == f'{sent}\n\n{change.render()}', 'a no-op compaction keeps the instruction change too'
+    # An encrypted-only compaction took effect.
+    history[6] = ModelResponse(
+        parts=[CompactionPart(encrypted_content='opaque', provider_name='openai'), TextPart('done')]
+    )
+    assert full() == 'Standing.\n\nStanding too.\n\nBudget 0.\n\nLater.\n\nBudget 1.'
+
+
 def test_the_full_prompt_adds_the_instruction_changes_sent_since(tmp_path: Path) -> None:
     """Which appended changes the latest request was sent, on a hand-built history.
 
@@ -246,7 +304,9 @@ def test_the_full_prompt_adds_the_instruction_changes_sent_since(tmp_path: Path)
                 rule_two,
                 # Below operator authority, a change reaches the model as data, not instructions.
                 InstructionDeltaPart(
-                    id=InstructionId(CapabilityInstructionSource('mcp')), content='Data.', authority='none'
+                    id=InstructionId(CapabilityInstructionSource('mcp')),
+                    content='Data.',
+                    source=CapabilitySource(capability_id='mcp', authority='none'),
                 ),
             ],
             instructions='Built-in.\n\nRule one.',

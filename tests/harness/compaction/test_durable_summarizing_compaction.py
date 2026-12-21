@@ -13,7 +13,8 @@ try:
 except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, ModelSettings
+from pydantic_ai.capabilities import CompactionThreshold
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
@@ -69,13 +70,13 @@ async def _respond(messages: list[ModelMessage], info: AgentInfo) -> ModelRespon
 
 
 _compaction: SummarizingCompaction[None] = SummarizingCompaction(
-    max_messages=1, keep_messages=1, preserve_first_user_message=False
+    keep_messages=1,
 )
 _agent: Agent[None, str] = Agent(
     FunctionModel(_respond),
     name='durable_summary',
     deps_type=type(None),
-    capabilities=[_compaction, DBOSDurability[None]()],
+    capabilities=[CompactionThreshold(tokens=1), _compaction, DBOSDurability[None]()],
 )
 
 
@@ -90,13 +91,14 @@ async def _workflow() -> tuple[str, int]:
 
 
 _custom_compaction: SummarizingCompaction[None] = SummarizingCompaction(
-    id='custom_summary', max_messages=1, keep_messages=1, preserve_first_user_message=False
+    id='custom_summary',
+    keep_messages=1,
 )
 _custom_agent: Agent[None, str] = Agent(
     FunctionModel(_respond),
     name='durable_custom_summary',
     deps_type=type(None),
-    capabilities=[_custom_compaction, DBOSDurability[None]()],
+    capabilities=[CompactionThreshold(tokens=1), _custom_compaction, DBOSDurability[None]()],
 )
 
 
@@ -138,7 +140,7 @@ async def test_dbos_uses_custom_id_for_durable_summary(dbos: DBOS) -> None:
 
 
 def _long_history() -> list[ModelMessage]:
-    """Twelve turns, too many for one request to `_chunking_agent`'s 2,000-token summarizer window."""
+    """Twelve turns, too many for one request to `_chunking_agent`'s 2,300-token summarizer window."""
     history: list[ModelMessage] = []
     for index in range(12):
         history += [
@@ -149,11 +151,12 @@ def _long_history() -> list[ModelMessage]:
 
 
 _chunking_agent: Agent[None, str] = Agent(
-    FunctionModel(_respond, profile=ModelProfile(context_window=2_000)),
+    FunctionModel(_respond, profile=ModelProfile(context_window=2_300)),
     name='durable_chunked_summary',
     deps_type=type(None),
     capabilities=[
-        SummarizingCompaction(max_messages=1, keep_messages=1, preserve_first_user_message=False),
+        CompactionThreshold(tokens=1),
+        SummarizingCompaction(keep_messages=1),
         DBOSDurability[None](),
     ],
 )
@@ -162,6 +165,58 @@ _chunking_agent: Agent[None, str] = Agent(
 @DBOS.workflow(name='durable_chunked_summary')
 async def _chunking_workflow() -> str:
     return (await _chunking_agent.run('continue', message_history=_long_history())).output
+
+
+_settings_observed: list[ModelSettings | None] = []
+
+
+async def _respond_recording_settings(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _settings_observed.append(info.model_settings)
+    if any(
+        isinstance(part, UserPromptPart) and isinstance(part.content, str) and '<messages>' in part.content
+        for message in messages
+        for part in message.parts
+    ):
+        return ModelResponse(parts=[TextPart('summary with settings')])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+_settings_agent: Agent[None, str] = Agent(
+    FunctionModel(_respond_recording_settings),
+    name='durable_summary_settings',
+    deps_type=type(None),
+    capabilities=[
+        CompactionThreshold(tokens=1),
+        SummarizingCompaction(keep_messages=1),
+        DBOSDurability[None](),
+    ],
+)
+
+
+@DBOS.workflow(name='durable_summary_settings')
+async def _settings_workflow() -> str:
+    return (
+        await _settings_agent.run(
+            'continue',
+            message_history=_history(),
+            model_settings=ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none', temperature=1.0),
+        )
+    ).output
+
+
+async def test_dbos_summary_inherits_allowlisted_run_settings(dbos: DBOS) -> None:
+    _settings_observed.clear()
+    workflow_id = str(uuid.uuid4())
+
+    with SetWorkflowID(workflow_id):
+        assert await _settings_workflow() == 'done'
+    with SetWorkflowID(workflow_id):
+        assert await _settings_workflow() == 'done'
+
+    assert _settings_observed == [
+        ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none'),
+        ModelSettings(extra_headers={'x-tenant': 'acme'}, tool_choice='none', temperature=1.0),
+    ]
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
