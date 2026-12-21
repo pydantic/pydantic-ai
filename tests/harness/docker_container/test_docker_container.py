@@ -86,6 +86,15 @@ async def test_env_values_stay_off_the_docker_command_line(docker: FakeDocker, c
     assert not any('secret' in call for call in docker.calls)
 
 
+async def test_a_name_the_shell_keeps_read_only_reaches_the_command(docker: FakeDocker, container_dir: Path) -> None:
+    """The values go through `env`, not shell assignments, which bash refuses for its read-only `UID`."""
+    backend = DockerContainerBackend(image='image', working_dir=str(container_dir))
+
+    result = await backend.run(['sh', '-c', 'env | grep -E "^(UID|__PYDANTIC)" | sort'], env={'UID': '1000'})
+
+    assert (result.exit_code, result.stdout) == (0, 'UID=1000\n')
+
+
 async def test_new_containers_keep_dockers_default_network(docker: FakeDocker, container_dir: Path) -> None:
     backend = DockerContainerBackend(image='image', working_dir=str(container_dir))
 

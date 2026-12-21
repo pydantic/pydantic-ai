@@ -93,7 +93,8 @@ async def test_commands_run_in_bwrap_on_the_wrapped_host(tools: FakeRemoteTools,
     assert (argv.exit_code, argv.stdout, shell.stdout) == (0, 'a b', 'hi')
     # The value reaches the sandbox through `bwrap`'s environment, not its command line, which `ps` shows every user.
     renames = (
-        'sh -c GREETING=$__PYDANTIC_AI_BWRAP_ENV_0; export GREETING; unset __PYDANTIC_AI_BWRAP_ENV_0; exec "$@" sh'
+        'sh -c __pydantic_ai_value_0=$__PYDANTIC_AI_BWRAP_ENV_0; unset __PYDANTIC_AI_BWRAP_ENV_0; '
+        'exec env "GREETING=$__pydantic_ai_value_0" "$@" sh'
     )
     assert tools.bwrap_calls == [
         f'{_sandbox_args(working_dir)} --tmpfs /secrets --chdir {working_dir} -- '
@@ -189,6 +190,15 @@ async def test_the_call_env_reaches_only_the_sandboxed_command(tools: FakeRemote
     assert not (impostor / 'escaped').exists()
     assert len(tools.bwrap_calls) == 1
     assert str(impostor) not in tools.bwrap_calls[0]
+
+
+async def test_a_name_the_shell_keeps_read_only_reaches_the_command(tools: FakeRemoteTools, tmp_path: Path) -> None:
+    """The values go through `env`, not shell assignments, which bash refuses for its read-only `UID`."""
+    workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+
+    result = await workspace.run(['sh', '-c', 'env | grep -E "^(UID|__PYDANTIC)" | sort'], env={'UID': '1000'})
+
+    assert (result.exit_code, result.stdout) == (0, 'UID=1000\n')
 
 
 async def test_clearenv_is_refused_with_a_call_env(tools: FakeRemoteTools, tmp_path: Path) -> None:

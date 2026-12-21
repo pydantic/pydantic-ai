@@ -209,6 +209,21 @@ def _checked_env(env: Mapping[str, str]) -> dict[str, str]:
     return dict(env)
 
 
+def _setting_env(names: Sequence[str], carried: Sequence[str]) -> str:
+    """A `sh -c` script that runs `"$@"` with each of `names` set to what the matching `carried` variable holds.
+
+    The values reach the command through `env`, not shell assignments: a shell refuses to assign a name it keeps
+    read-only, such as `UID` in bash, and a non-interactive POSIX shell exits on that. The carried variables are unset
+    first, so the command doesn't see them.
+    """
+    copies = ''.join(
+        f'__pydantic_ai_value_{index}=${carried_name}; unset {carried_name}; '
+        for index, carried_name in enumerate(carried)
+    )
+    settings = ' '.join(f'"{name}=$__pydantic_ai_value_{index}"' for index, name in enumerate(names))
+    return f'{copies}exec env {settings} "$@"'
+
+
 def _runner() -> LocalWorkspaceBackend:
     """A local subprocess runner: it owns timeouts, output limits and killing `docker` on cancellation."""
     return LocalWorkspaceBackend('/', env={name: os.environ[name] for name in _CLIENT_ENV if name in os.environ})
@@ -497,14 +512,12 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay
         # and get their real names inside the container.
         carried = {f'{_CARRIED_ENV_PREFIX}{index}': value for index, value in enumerate(env.values())}
         env_args = [arg for name in carried for arg in ('--env', name)]
-        renames = ''.join(
-            f'{name}=${carried_name}; export {name}; unset {carried_name}; ' for name, carried_name in zip(env, carried)
-        )
+        setting = ['sh', '-c', _setting_env(list(env), list(carried)), 'sh'] if carried else []
         workdir_args = [] if workdir is None else ['--workdir', workdir]
         docker = [self._executable, 'exec', *workdir_args, *env_args, self._name]
         try:
             result = await self._runner.run(
-                [*docker, 'sh', '-c', renames + _WRAPPER, 'sh', tag, *argv], env=carried, timeout=timeout
+                [*docker, *setting, 'sh', '-c', _WRAPPER, 'sh', tag, *argv], env=carried, timeout=timeout
             )
         except anyio.get_cancelled_exc_class():
             await self._stop(tag)
