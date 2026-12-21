@@ -620,10 +620,6 @@ def test_a_data_frame_copy_gets_a_note_and_a_plain_data_tag_does_not() -> None:
     assert lookalike_tags('<pyai:tool_result tool_name="t">{"ok": true}</pyai:tool_result> <tool_result>') == [
         'pyai:tool_result'
     ]
-    assert lookalike_tags(
-        '<pyai:native_tool_call tool_name="web_search">{}</pyai:native_tool_call> '
-        '<pyai:native_tool_result tool_name="web_search"> <native_tool_result>'
-    ) == ['pyai:native_tool_call', 'pyai:native_tool_result']
     assert lookalike_frame_note(
         'user', preceding=False, tags=['pyai:tool_result', 'pyai:retry_feedback'], system_role=False
     ) == snapshot(

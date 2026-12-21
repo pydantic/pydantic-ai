@@ -21,7 +21,7 @@ from __future__ import annotations as _annotations
 import json
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from typing import Any, Final, TypeAlias
 
 from ._framing import neutralize_lookalike_frames
@@ -214,14 +214,19 @@ _RESULT_SHAPES: Final[Mapping[str, _ResultShape]] = {
 """Per native tool kind, where the readable fields of its results are."""
 
 
-@dataclass(repr=False)
+@dataclass(repr=False, eq=False)
 class HistoryToolCallPart(ToolCallPart):
     """A call `native_tool_parts_as_tool_calls` made from another provider's native tool call, for one request.
 
-    A private subclass made fresh on every request and never stored, which lowers exactly like its base type. It tells
-    an adapter whose API rejects tool calls in history without a declared tool which names to declare a stub for (see
-    `Model._with_history_tool_stubs`).
+    A private subclass made fresh on every request and never stored, which lowers exactly like its base type, and
+    compares equal to a `ToolCallPart` with the same fields. It tells an adapter whose API rejects tool calls in
+    history without a declared tool which names to declare a stub for (see `Model._with_history_tool_stubs`).
     """
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, ToolCallPart):
+            return NotImplemented
+        return all(getattr(self, f.name) == getattr(other, f.name) for f in fields(ToolCallPart) if f.compare)
 
 
 Converts: TypeAlias = Callable[[ModelResponse, NativeToolPart], bool]
