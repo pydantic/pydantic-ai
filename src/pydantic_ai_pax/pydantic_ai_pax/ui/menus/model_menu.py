@@ -304,12 +304,11 @@ class ModelMenu:
 
     def items(self) -> list[MenuItem]:
         """One row per model, marking the current one; a provider with no catalog models says so below the custom row."""
-        labels = {name: display_label(self.store, name) for name in self.store.models()}
         return [
             MenuItem('Custom model...', value=_AddModel.CUSTOM),
             *[
                 MenuItem(
-                    f'{labels.get(model.name, model.name)}{" (current)" if model.name == self.current else ""}',
+                    f'{display_label(self.store, model.name)}{" (current)" if model.name == self.current else ""}',
                     value=model.name,
                 )
                 for model in self.models

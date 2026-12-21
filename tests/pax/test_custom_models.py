@@ -13,10 +13,12 @@ from pydantic import BaseModel, JsonValue
 from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
-from pydantic_ai_pax.config import api_keys
+from pydantic_ai_pax.config import Settings, api_keys
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
+from pydantic_ai_pax.config.credential_store import save_credentials
 from pydantic_ai_pax.config.model_references import model_references
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.model_catalog import CatalogModel
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.ui.menus import model_menu
 from pydantic_ai_pax.ui.menus.custom_model_menu import create_custom_model
@@ -66,6 +68,29 @@ async def test_custom_model_label_is_stripped_before_saving(tmp_path: Path, labe
     assert not dialogs.unused
     assert name == 'openai:my-deployment'
     assert context.store.model_settings(name) == stored
+
+
+async def test_custom_model_asks_which_account_when_the_provider_has_several(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context, _ = make_context(tmp_path)
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-test')
+    save_credentials(account='openai@team', value='{}')
+    context.settings = Settings.model_validate({'accounts': [{'account': 'openai'}, {'account': 'openai@team'}]})
+    dialogs = ScriptedDialogs([Type(text='my-deployment'), Type(text='Work'), Pick(value='openai@team:my-deployment')])
+    assert await create_custom_model(context, dialogs, provider='openai') == 'openai@team:my-deployment'
+    assert not dialogs.unused
+    assert [asked.kind for asked in dialogs.asked] == ['text', 'text', 'choose']
+    assert context.store.model_settings('openai@team:my-deployment') == {'display_name': 'Work'}
+
+
+def test_menu_items_label_a_settings_only_model(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.save_model_settings('openai:my-deployment', {'display_name': 'Work'})
+    discovered = [CatalogModel(name='openai:my-deployment', provider='openai', label='My Deployment')]
+    menu = model_menu.ModelMenu(context, discovered=discovered)
+    labels = {item.value: item.label for item in menu.items()}
+    assert labels['openai:my-deployment'] == 'Work (openai:my-deployment)'
 
 
 @pytest.mark.parametrize('step', [0, 1, 2])
