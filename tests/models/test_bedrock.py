@@ -834,6 +834,51 @@ async def test_bedrock_tool_name_hint_only_names_tools_sent_after_tool_choice_fi
     assert 'other.dotted.tool' not in exc_info.value.hint
 
 
+@pytest.mark.parametrize('has_tool_blocks', [False, True], ids=['no-tool-blocks', 'tool-blocks'])
+async def test_bedrock_tool_name_hint_with_tool_choice_none(allow_model_requests: None, has_tool_blocks: bool):
+    """`tool_choice='none'` sends no tools unless history has tool blocks, and the hint follows what was sent."""
+    error = ClientError(
+        {
+            'Error': {
+                'Code': 'ValidationException',
+                'Message': "1 validation error detected: Value 'admin.tools.list' at 'toolConfig.tools.0.member.toolSpec.name' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_-]+",
+            },
+            'ResponseMetadata': {
+                'RequestId': 'test-request-id',
+                'HostId': '',
+                'HTTPStatusCode': 400,
+                'HTTPHeaders': {},
+                'RetryAttempts': 0,
+            },
+        },
+        'converse',
+    )
+    model = _bedrock_model_with_error(error)
+    params = ModelRequestParameters(
+        output_mode='text',
+        function_tools=[ToolDefinition(name='admin.tools.list'), ToolDefinition(name='ok_tool')],
+    )
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('hello')])]
+    if has_tool_blocks:
+        messages += [
+            ModelResponse(parts=[ToolCallPart(tool_name='ok_tool', args={}, tool_call_id='call_1')]),
+            ModelRequest(parts=[ToolReturnPart(tool_name='ok_tool', tool_call_id='call_1', content='result')]),
+        ]
+
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await model.request(
+            messages,
+            model_request_parameters=params,
+            model_settings=BedrockModelSettings(tool_choice='none'),
+        )
+
+    if has_tool_blocks:
+        assert exc_info.value.hint is not None
+        assert "'admin.tools.list'" in exc_info.value.hint
+    else:
+        assert exc_info.value.hint is None
+
+
 async def test_bedrock_request_non_http_error(allow_model_requests: None):
     error = ClientError({'Error': {'Code': 'TestException', 'Message': 'broken connection'}}, 'converse')
     model = _bedrock_model_with_error(error)

@@ -39,7 +39,7 @@ from pydantic_ai import (
 from pydantic_ai._model_errors import aws_credential_retrieval_errors, invalid_tool_name_hint
 from pydantic_ai.capabilities import ModelFallback
 from pydantic_ai.exceptions import UnsupportedSettingWarning
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import ToolDefinition
@@ -3817,6 +3817,63 @@ async def test_tool_name_rejection_no_hint_without_offending_tool(allow_model_re
         await agent.run('hello')
 
     assert exc_info.value.hint is None
+
+
+async def test_openai_chat_tool_name_hint_only_names_sent_tools(allow_model_requests: None):
+    """A withheld tool is not sent, so the hint names only the dotted tool the request actually carried."""
+    body: dict[str, Any] = {
+        'error': {
+            'message': "Invalid 'tools[0].function.name': string does not match pattern. "
+            "Expected a string that matches the pattern '^[a-zA-Z0-9_-]+$'.",
+            'type': 'invalid_request_error',
+            'code': 'invalid_value',
+            'param': 'tools[0].function.name',
+        }
+    }
+    params = ModelRequestParameters(
+        output_mode='text',
+        function_tools=[
+            ToolDefinition(name='sent.dotted.tool'),
+            ToolDefinition(name='withheld.dotted.tool', defer_loading=True),
+        ],
+    )
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await _openai(_json(400, body)).request(
+            [ModelRequest(parts=[UserPromptPart('hello')])], model_request_parameters=params, model_settings=None
+        )
+
+    assert exc_info.value.hint is not None
+    assert "'sent.dotted.tool'" in exc_info.value.hint
+    assert 'withheld.dotted.tool' not in exc_info.value.hint
+
+
+async def test_anthropic_tool_name_hint_only_names_sent_tools(allow_model_requests: None):
+    """A `tool_choice` subset is what the API is sent, so the hint names only those tools, not every tool."""
+    body: dict[str, Any] = {
+        'type': 'error',
+        'error': {
+            'type': 'invalid_request_error',
+            'message': "tools.0.custom.name: String should match pattern '^[a-zA-Z0-9_-]{1,128}$'",
+        },
+    }
+    params = ModelRequestParameters(
+        output_mode='text',
+        function_tools=[
+            ToolDefinition(name='sent.dotted.tool'),
+            ToolDefinition(name='other.dotted.tool'),
+            ToolDefinition(name='ok_tool'),
+        ],
+    )
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await _anthropic(_json(400, body)).request(
+            [ModelRequest(parts=[UserPromptPart('hello')])],
+            model_request_parameters=params,
+            model_settings={'tool_choice': ['sent.dotted.tool', 'ok_tool']},
+        )
+
+    assert exc_info.value.hint is not None
+    assert "'sent.dotted.tool'" in exc_info.value.hint
+    assert 'other.dotted.tool' not in exc_info.value.hint
 
 
 def test_bedrock_tool_name_rejection_hint():

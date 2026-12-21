@@ -637,7 +637,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 self.model_name,
                 self._provider.model_id_namespace,
                 forced_tool_choice=forced_tool_choice,
-                tool_defs=model_request_parameters.tool_defs,
+                tool_defs=self._sent_tool_defs(model_settings, model_request_parameters),
             ),
             map_decode_errors(self.model_name),
         ):
@@ -1005,6 +1005,25 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         if self.profile.get('openai_chat_completion_tokens_omit_reasoning', False):
             add_reasoning_tokens_omitted_from_completion_tokens(request_usage, response.usage)
         return request_usage
+
+    def _sent_tool_defs(
+        self, model_settings: OpenAIChatModelSettings, model_request_parameters: ModelRequestParameters
+    ) -> dict[str, ToolDefinition]:
+        """The definitions `_get_tool_choice` actually sent, after any `tool_choice` filter.
+
+        Mirrors the restriction in `_get_tool_choice`/`_map_tool_choice_restriction`, so a tool-name rejection
+        hints only at tools in this request.
+        """
+        tool_defs = model_request_parameters.declared_tool_defs
+        if isinstance(resolved_tool_choice := resolve_tool_choice(model_settings, model_request_parameters), tuple):
+            tool_choice_mode, tool_names = resolved_tool_choice
+            if not (
+                tool_choice_mode == 'required'
+                and len(tool_names) == 1
+                and self._supports_tool_forcing(model_settings, model_request_parameters)
+            ) and not self.profile.get('openai_chat_supports_allowed_tools', False):
+                tool_defs = {k: v for k, v in tool_defs.items() if k in tool_names}
+        return tool_defs
 
     def _get_tool_choice(
         self,
