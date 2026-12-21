@@ -61,6 +61,9 @@ def _bedrock_provider() -> BedrockProvider:
 
 
 def _restrictive_models() -> Iterator[tuple[str, Model]]:
+    if not imports_successful():
+        # The `parametrize` decorators below evaluate this at collection time, before the module skip applies.
+        return
     yield 'openai-chat', OpenAIChatModel('gpt-5-mini', provider=OpenAIProvider(api_key='sk-test'))
     yield 'openai-responses', OpenAIResponsesModel('gpt-5-mini', provider=OpenAIProvider(api_key='sk-test'))
     yield 'anthropic', AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(api_key='sk-test'))
