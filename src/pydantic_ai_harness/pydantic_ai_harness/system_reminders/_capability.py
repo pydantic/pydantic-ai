@@ -966,7 +966,7 @@ def _original_goal(window: Sequence[ModelMessage], run_id: str | None = None) ->
     that `run_id`, or the slice holds no goal (a continuation run that opened with no prompt of its
     own), the whole window is used as before.
     """
-    if isinstance(run_id, str):
+    if run_id is not None:
         for index, message in enumerate(window):
             if message.run_id == run_id:
                 if (goal := _goal_from(window[index:])) is not None:
