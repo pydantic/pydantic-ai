@@ -6376,7 +6376,21 @@ async def test_run_stream_captured_and_after_run_histories_include_output_tool_r
     class Out(BaseModel):
         x: int
 
-    agent = Agent(TestModel(), output_type=Out, capabilities=[hooks])
+    seen_by_model: list[ModelMessage] = []
+
+    def function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_by_model[:] = messages
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name='final_result', args={'x': 1}, tool_call_id='call_continued')]
+        )
+
+    async def stream_function(_messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        assert info.output_tools is not None and len(info.output_tools) == 1
+        yield {0: DeltaToolCall(info.output_tools[0].name, '{"x": 1}')}
+
+    agent = Agent(
+        FunctionModel(function=function, stream_function=stream_function), output_type=Out, capabilities=[hooks]
+    )
 
     with capture_run_messages() as captured:
         async with agent.run_stream('hi') as result:
@@ -6392,16 +6406,15 @@ async def test_run_stream_captured_and_after_run_histories_include_output_tool_r
                 parts=[
                     ToolCallPart(
                         tool_name='final_result',
-                        args={'x': 0},
-                        tool_call_id='pyd_ai_tool_call_id__final_result',
+                        args='{"x": 1}',
+                        tool_call_id=IsStr(),
                         tool_kind='output',
                     )
                 ],
-                usage=RequestUsage(input_tokens=51, output_tokens=4),
-                model_name='test',
-                model_id='test:test',
+                usage=RequestUsage(input_tokens=50, output_tokens=3),
+                model_name='function:function:stream_function',
+                model_id='function:function:function:stream_function',
                 timestamp=IsDatetime(),
-                provider_name='test',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
             ),
@@ -6410,7 +6423,7 @@ async def test_run_stream_captured_and_after_run_histories_include_output_tool_r
                     ToolReturnPart(
                         tool_name='final_result',
                         content='Final result processed.',
-                        tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_call_id=IsStr(),
                         tool_kind='output',
                         timestamp=IsDatetime(),
                     )
@@ -6424,6 +6437,8 @@ async def test_run_stream_captured_and_after_run_histories_include_output_tool_r
 
     continued = await agent.run('again', message_history=list(captured))
     assert continued.output == output
+    sent_parts = [part for message in seen_by_model for part in message.parts]
+    assert any(isinstance(part, ToolReturnPart) and part.content == 'Final result processed.' for part in sent_parts)
 
 
 async def test_run_stream_captured_and_after_run_histories_include_function_tool_return():
@@ -6441,7 +6456,10 @@ async def test_run_stream_captured_and_after_run_histories_include_function_tool
         yield 'some text'
         yield {0: DeltaToolCall('get_weather', '{"city": "London"}')}
 
-    def function(_messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+    seen_by_model: list[ModelMessage] = []
+
+    def function(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        seen_by_model[:] = messages
         return ModelResponse(parts=[TextPart(content='second answer')])
 
     agent = Agent(FunctionModel(function=function, stream_function=stream_function), capabilities=[hooks])
@@ -6496,6 +6514,8 @@ async def test_run_stream_captured_and_after_run_histories_include_function_tool
 
     continued = await agent.run('again', message_history=list(captured))
     assert continued.output == 'second answer'
+    sent_parts = [part for message in seen_by_model for part in message.parts]
+    assert any(isinstance(part, ToolReturnPart) and part.content == 'sunny in London' for part in sent_parts)
 
 
 async def test_run_stream_captured_history_includes_output_tool_return_when_consumer_raises():
