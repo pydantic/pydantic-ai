@@ -1754,12 +1754,12 @@ async def test_remote_turns_bind_a_tool_passed_as_a_value(client: Client, workfl
     The stored session also carries an alias bound in an earlier snippet into a later snippet's turns.
     """
     code = (
-        "async def apply(fn, value):\n    return await fn(value=value)\nawait apply(echo, value='hi')"
+        "async def apply(fn, value):\n    return await fn(value=value)\nh = await apply(echo, value='hi')"
         f'{NEXT_SNIPPET}f = echo{NEXT_SNIPPET}'
-        "await f(value='bye')"
+        "[h, await f(value='bye')]"
     )
     output = await _run(client, workflow_id, snippet_agents['default'], code)
-    assert output == 'bye'
+    assert output == "['hi', 'bye']"
 
 
 _CUT = '[the rest is not shown: a turn returns at most {} bytes]'

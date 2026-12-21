@@ -158,6 +158,7 @@ _SANDBOX_LIMIT_MARKERS = {
 
 _DURABLE_TURNS_PATCH = 'pydantic_ai_harness.code_mode.durable_turns'
 _ASYNC_SEQUENTIAL_PATCH = 'pydantic_ai_harness.code_mode.async_sequential_tools'
+_TOOL_AS_VALUE_PATCH = 'pydantic_ai_harness.code_mode.tool_as_value'
 
 
 def monty_sandbox_from_url(
@@ -1695,6 +1696,19 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             run_state.async_sequential = await replay_patched(ctx, _ASYNC_SEQUENTIAL_PATCH)
         return run_state.async_sequential
 
+    async def _binds_tool_values(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether a tool name used as a value binds, which a durable run recorded before that keeps undefined.
+
+        Asked at the first feed, so a run that never executes code records nothing for it, and fixed from
+        then on: a replayed run that recorded the `NameError` for such a snippet finds its recorded retry.
+        """
+        run_state = self._run_state
+        if run_state is None:
+            return True
+        if run_state.binds_tool_values is None:
+            run_state.binds_tool_values = await replay_patched(ctx, _TOOL_AS_VALUE_PATCH)
+        return run_state.binds_tool_values
+
     @staticmethod
     def _add_output_functions(ctx: RunContext[AgentDepsT], callable_defs: dict[str, ToolDefinition]) -> dict[str, str]:
         """Add a sandbox function per output the run can submit, returning their sandbox names mapped to the output's.
@@ -2057,6 +2071,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             MontyExecutor,
             dispatch=partial(self._dispatch_tool_call, ctx, execution, tool_manager, tool),
             valid_names=callable_defs,
+            bind_tool_values=await self._binds_tool_values(ctx),
             sequential_names=sequential_tools,
             inline_names=set(tool.inline_names),
             global_sequential=global_sequential,

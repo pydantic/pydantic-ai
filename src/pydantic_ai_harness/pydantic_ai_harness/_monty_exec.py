@@ -333,6 +333,8 @@ class MontyRunState:
     has_executed_feed: bool = False
     async_sequential: bool | None = None
     """Whether `sequential` tools are `async def` for this run, decided at its first step (see `CodeModeToolset`)."""
+    binds_tool_values: bool | None = None
+    """Whether a tool name used as a value binds for this run, decided at its first feed (see `CodeModeToolset`)."""
     stored_state: str | None = None
     """The server's record of the session when each turn runs as a durable operation (see `TurnFeed`)."""
     stores_sessions: bool = True
@@ -693,6 +695,8 @@ class MontyExecutor:
 
     dispatch: DispatchFn
     valid_names: Container[str]
+    # Whether a name in `valid_names` used as a value binds as that callable; off keeps it undefined.
+    bind_tool_values: bool = True
     sequential_names: set[str] = field(default_factory=set[str])
     global_sequential: bool = False
     # Functions resolved inline like sync module functions: a call returns at once instead of a future.
@@ -750,7 +754,11 @@ class MontyExecutor:
             state = await call_monty(self.portal, feed_start)
             while not isinstance(state, MontyComplete | TurnComplete):
                 if isinstance(state, AsyncNameLookupSnapshot):
-                    if (value := bound_tool_value(state.variable_name, state.object_id, self.valid_names)) is not None:
+                    if (
+                        self.bind_tool_values
+                        and (value := bound_tool_value(state.variable_name, state.object_id, self.valid_names))
+                        is not None
+                    ):
                         # Bind a tool name used as a value, so a call through it suspends as a direct call.
                         state = await call_monty(self.portal, partial(state.resume, value=value))
                     else:

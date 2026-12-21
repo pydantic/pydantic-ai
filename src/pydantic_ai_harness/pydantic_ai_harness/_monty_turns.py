@@ -672,9 +672,9 @@ async def _answer_in_turn(
 
     A name lookup for one of the session's tools binds that tool as a callable value, so a call
     through it pauses as a direct call does; any other name lookup is left undefined, so the sandbox
-    raises `NameError`. An OS call other than a sleep
-    is answered from the mounts, as CodeMode does without an `os_access` handler, which this path
-    never has. Its arguments, such as a `PurePosixPath`, need not then cross the activity boundary.
+    raises `NameError`. An OS call other than a sleep is answered from the mounts, as CodeMode does
+    without an `os_access` handler, which this path never has. Its arguments, such as a
+    `PurePosixPath`, need not then cross the activity boundary.
     A call whose arguments `to_wire` cannot encode, or that take more than half of what a turn may
     return, cannot reach the tool, so it raises `TypeError` at the call site.
     """
