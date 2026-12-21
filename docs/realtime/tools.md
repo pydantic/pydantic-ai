@@ -27,12 +27,15 @@ the session goes on receiving: a consumer that catches it and iterates again kee
 asked for afterwards is answered as usual. Otherwise the session stops receiving, the audio and transcript views
 end, and the exception is raised when the session closes. If the receive side has already ended, an outbound session
 method raises the failure instead; it is delivered only once.
-A [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] sends nothing, as the result would ask for
-another request: the model never gets it, so the exchange the call was part of ends with a
-`RealtimeTurnCompleteEvent` after the exception (see [the turn boundary](events.md#the-turn-boundary)), as it does
-when the failure can't be sent.
-The failed call is recorded with `outcome='failed'`, so the settled history can be passed to
+A tool that raised is recorded with `outcome='failed'`, so the settled history can be passed to
 [`Agent.run(message_history=...)`][pydantic_ai.agent.AbstractAgent.run].
+
+A tool that returned is recorded with what it returned, and gets its `FunctionToolResultEvent`, even when its result
+can't be delivered: the link drops as the result, or what goes out ahead of it, is sent, or the result would ask for
+a request past a [usage limit](../agent.md#usage-limits), in which case nothing is sent. No failure is sent in its
+place, the exception is raised to you, and as the model never gets the result, the exchange the call was part of ends
+with a `RealtimeTurnCompleteEvent` after the exception (see [the turn boundary](events.md#the-turn-boundary)), as it
+does when a failed tool's result can't be sent.
 To give the model something better to go on than the generic failure, raise `ToolFailed` from the tool, or use the
 general [`on_tool_execute_error`][pydantic_ai.capabilities.AbstractCapability.on_tool_execute_error] capability hook,
 which also applies in realtime and can turn an exception into a replacement result or `ModelRetry`.
