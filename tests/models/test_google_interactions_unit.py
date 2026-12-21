@@ -11,7 +11,6 @@ import httpx2
 import pytest
 from pydantic import JsonValue, TypeAdapter
 
-from pydantic_ai import Agent
 from pydantic_ai._context_size import context_input_tokens
 from pydantic_ai._http import DEFAULT_HTTP_TIMEOUT
 from pydantic_ai.direct import model_request, model_request_stream
@@ -65,7 +64,7 @@ from pydantic_ai.models import ModelRequestParameters, get_user_agent, infer_mod
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.native_tools import FileSearchTool, ImageGenerationTool, MCPServerTool, MemoryTool
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.settings import ModelSettings, ThinkingEffort
+from pydantic_ai.settings import ThinkingEffort
 from pydantic_ai.tools import ToolDefinition
 
 from .._inline_snapshot import snapshot
@@ -2707,43 +2706,3 @@ async def test_shared_google_thinking_uses_profile_on_wire(
         if thinking is False
         else snapshot({'thinking_level': 'LOW', 'include_thoughts': True})
     )
-
-
-async def test_thinking_summary_maps_to_thinking_summaries(
-    allow_model_requests: None, mock_model: GoogleInteractionsModel, mock_google: MockGoogle
-) -> None:
-    """The unified `thinking_summary` maps onto the Interactions generation config.
-
-    Not a VCR test: a cassette matcher does not compare this field, so only a direct assertion on the
-    outgoing body pins it against drift.
-    """
-    agent: Agent[None, str] = Agent(mock_model)
-    await agent.run('hello', model_settings=ModelSettings(thinking='medium', thinking_summary=False))
-    assert mock_google.requests[-1]['generation_config'] == {'thinking_summaries': 'none', 'thinking_level': 'medium'}
-
-    await agent.run('hello', model_settings=ModelSettings(thinking='medium', thinking_summary=True))
-    assert mock_google.requests[-1]['generation_config'] == {'thinking_summaries': 'auto', 'thinking_level': 'medium'}
-
-    await agent.run('hello', model_settings=ModelSettings(thinking='medium'))
-    assert mock_google.requests[-1]['generation_config'] == {'thinking_summaries': 'auto', 'thinking_level': 'medium'}
-
-    # `thinking=False` still thinks at the lowest level here, so an explicit `True` asks for summaries.
-    await agent.run('hello', model_settings=ModelSettings(thinking=False, thinking_summary=True))
-    assert mock_google.requests[-1]['generation_config'] == {'thinking_summaries': 'auto', 'thinking_level': 'low'}
-
-
-async def test_native_thinking_summaries_setting_takes_precedence(
-    allow_model_requests: None, mock_model: GoogleInteractionsModel, mock_google: MockGoogle
-) -> None:
-    """The native thinking-summaries setting beats the unified one when `thinking` is set.
-
-    Not a VCR test: cassette matching does not compare this field, and the cross-scope cases leave
-    `thinking` unset, so only this pins which value wins on the wire.
-    """
-    settings: GoogleInteractionsModelSettings = {
-        'thinking': 'medium',
-        'thinking_summary': True,
-        'google_interactions_thinking_summaries': 'none',
-    }
-    await model_request(mock_model, [ModelRequest.user_text_prompt('hello')], model_settings=settings)
-    assert mock_google.requests[-1]['generation_config'] == {'thinking_summaries': 'none', 'thinking_level': 'medium'}

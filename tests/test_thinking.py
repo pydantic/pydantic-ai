@@ -1059,6 +1059,41 @@ async def test_google_interactions_thinking(allow_model_requests: None, request_
     )
 
 
+@pytest.mark.skipif(not google_imports(), reason='google-genai not installed')
+async def test_google_interactions_thinking_summary(allow_model_requests: None, request_capture: RequestCapture):
+    """The unified `thinking_summary` on the wire, and the native setting that beats it when `thinking` is set.
+
+    Not a VCR test for the reason `_rejecting_client` gives. The cross-scope cases leave `thinking` unset, so
+    the native-precedence case here is what pins which value wins on the wire.
+    """
+    provider = GoogleProvider(api_key='key', http_client=_rejecting_client(request_capture))
+    model = GoogleInteractionsModel('gemini-3.8-flash', provider=provider)
+    cases: dict[str, GoogleInteractionsModelSettings] = {
+        "'medium', summary=False": {'thinking': 'medium', 'thinking_summary': False},
+        "'medium', summary=True": {'thinking': 'medium', 'thinking_summary': True},
+        "'medium', summary unset": {'thinking': 'medium'},
+        # `thinking=False` still thinks at the lowest level here, so an explicit `True` asks for summaries.
+        'False, summary=True': {'thinking': False, 'thinking_summary': True},
+        'native summaries': {
+            'thinking': 'medium',
+            'thinking_summary': True,
+            'google_interactions_thinking_summaries': 'none',
+        },
+    }
+    sent: dict[str, JsonValue] = {}
+    for label, settings in cases.items():
+        sent[label] = (await _sent(request_capture, model, settings))['generation_config']
+    assert sent == snapshot(
+        {
+            "'medium', summary=False": {'thinking_summaries': 'none', 'thinking_level': 'medium'},
+            "'medium', summary=True": {'thinking_summaries': 'auto', 'thinking_level': 'medium'},
+            "'medium', summary unset": {'thinking_summaries': 'auto', 'thinking_level': 'medium'},
+            'False, summary=True': {'thinking_summaries': 'auto', 'thinking_level': 'low'},
+            'native summaries': {'thinking_summaries': 'none', 'thinking_level': 'medium'},
+        }
+    )
+
+
 @pytest.mark.skipif(not groq_imports(), reason='groq not installed')
 async def test_groq_reasoning_fields(allow_model_requests: None):
     """The `reasoning_format` and `reasoning_effort` each Groq model sends.
