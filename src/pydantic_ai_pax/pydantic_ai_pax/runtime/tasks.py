@@ -86,7 +86,7 @@ REVIEW_AGENT_NAME = 'Review'
 """The isolated, opt-in specialist allowed to select another working directory."""
 
 TOOL_HINT_DELAY = 1.5
-"""Seconds a foreground tool call runs before the live panel shows the `Ctrl+B` background hint."""
+"""Seconds a foreground tool call runs before the live panel shows its row and the `Ctrl+B` background hint."""
 
 
 def specialists() -> dict[str, SubAgent[object]]:
