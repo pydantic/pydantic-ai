@@ -386,7 +386,7 @@ orchestrator = Agent(
 
 | Tool | Purpose |
 |---|---|
-| `delegate_task(agent_name, task, background=False, resume=None)` | Start a task, or resume a finished one by its task ID. `background=True` returns a receipt right away. |
+| `delegate_task(agent_name, task, background=False, resume=None)` | Start a task, or resume a finished one by its task ID. `background=True` returns a receipt right away (naming `resume=<task_id>` as the next step for resumable tasks); passing a prompt consisting mostly of that receipt is refused with a retry before the child starts or `max_calls` is charged. |
 | `list_tasks()` | The tasks this run started and the tasks they started, with status and IDs (the 50 most relevant). |
 | `check_task(task_id)` | What one of those tasks is doing now, without waiting for it: elapsed time, the model requests, last five tool calls and latest text of its current run, and any question it waits on. A finished task shows only its outcome. |
 | `message_task(task_id, message)` | Steer a running task; it reads the message at its next model request, as the delegating agent's message like its task. A finished task resumes with the message as its prompt, in the background if it ran there, through a `delegate_task(resume=...)` call that the delegate tool's hooks and approvals see and that counts as a second tool call. |
@@ -555,7 +555,8 @@ async def converse():
 ### Opening, depth, and restoring
 
 - `opened()` cancels and drains workers on exit. If a child hasn't released its resources within ten seconds, `opened()` raises `RuntimeError`, or only logs it when an error is already closing the owner, so that error isn't masked. Keep workspace and plugin resources alive outside that scope.
-- A task still running when its process exited loads as cancelled when the owner next opens; if it was waiting for an answer, its output names the question, so the parent can resume it with the answer.
+- A task still running when its process exited loads as cancelled and is saved to disk when the owner next opens; if it was waiting for an answer, its output names the question, so the parent can resume it with the answer.
+- `await reconcile(conversation_id=...)` rescans `directory` while the owner is already open and settles, persists, and returns any saved `running` tasks whose owning process has exited (filtering by `conversation_id` when given, or scanning all conversations when omitted), notifying the observer and queuing reports on any active receiver. Use it in a long-lived owner sharing `directory` with other processes; it returns `[]` while the owner is closed or has no `directory`.
 - `directory` is on the machine running the agent, not in the workspace. Without it, tasks are kept in memory only.
 - A running task records the process running it. An owner opening the same `directory` in another process while that process still runs leaves the task out of `records` and never saves over it; once that process is gone, the next owner to open loads it as cancelled. As with saved sessions, this is a check on the local machine, not a lock: don't share `directory` between hosts.
 - Detached execution is refused for run-owned non-local workspaces; foreground delegation still works.
@@ -569,7 +570,7 @@ async def converse():
 - A user stop blocks model-requested resume until the application calls `await allow_resume(task_id)`.
 - `one_shot` names never resume. `SubAgent(resumable=False)` does the same for one delegate, also with the owner `SubAgents(task_control=...)` opens: use `one_shot` when the application binds the owner and decides by agent name, and `resumable` where the delegate is declared. Either makes the task one-shot.
 - A resume uses the same child ID and its own history, a new run ID, and the current direct parent.
-- A top-level run of the application lists its tasks in `ctx.in_flight` as `'detach'` work, which outlives the run. A child waits for its own descendants and consumes their reports before its final output settles. Reports go to the direct parent; an idle parent receives pending reports on its next explicitly started run. Delivery is acknowledged only when core emits `EnqueuedMessagesEvent`, and acknowledgements are persisted.
+- A top-level run of the application lists its tasks in `ctx.in_flight` as `'detach'` work, which outlives the run. A child waits for its own descendants and consumes their reports before its final output settles. Reports go to the direct parent; an idle parent receives pending reports on its next explicitly started run. Reports of tasks the model started in the same response arrive in the order it started them: a task that finishes first waits for the ones started before it. Delivery is acknowledged only when core emits `EnqueuedMessagesEvent`, and acknowledgements are persisted.
 - With task control, a child's `ask_parent` question is routed the same way: `questions(conversation_id=...)` lists the children whose question awaits delivery, and the observer is notified when one starts waiting, so an application can start its idle parent's next run to answer it.
 - `steer(task_id, text)` sends a running child a user message on its own run's queue with `priority='asap'`: the child reads it at its next model request, and one about to finish goes on with it instead. It returns `False` when the child is not running, so an application can offer to resume it. A message sent before the child's run starts waits for it; one sent as the child's final response settles may arrive too late.
 
