@@ -48,6 +48,7 @@ from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.prompt.prompt_queue import PromptInbox, QueuedPrompt, is_plain_followup
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_live_prompt import editor
+from tests.pax.test_tasks import task
 
 
 def _shell(
@@ -2278,4 +2279,51 @@ async def test_cleanup_after_the_run_still_shows_interrupting(tmp_path: Path, mo
                 live.submit(EOFError())
     finally:
         _TURN_HOOK_PAUSE.clear()
+    await shell.close('eof')
+
+
+async def test_stopping_foreground_tasks_shows_their_stage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """While an interrupted turn waits on a foreground task's cancellation, the status and a repeat Esc name the stage.
+
+    Not a VCR test: a local `FunctionModel` turn, with the task record and its slow cancel set up in place.
+    """
+    streaming = anyio.Event()
+    stopping = anyio.Event()
+    release = anyio.Event()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'first '
+        streaming.set()
+        await anyio.sleep_forever()
+
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, StringIO())
+
+    async def slow_cancel(task_id: str, *, user: bool = True) -> None:
+        stopping.set()
+        await release.wait()
+
+    monkeypatch.setattr(shell.tasks.owner, 'cancel', slow_cancel)
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await streaming.wait()
+            child = task(task_id='c' * 32, conversation_id=shell.session.summary.id)
+            child.outcome = 'cancelled'
+            shell.tasks.owner.records[child.id] = child
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await stopping.wait()
+            try:
+                assert shell.status.activity == 'interrupting: stopping tasks'
+                live.feed('escape')
+                assert live.notice == 'Still interrupting (stopping tasks)...'
+            finally:
+                release.set()  # The cancel is shielded: a failed check must still let it end.
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                while shell.interrupts.interrupting:  # pragma: lax no cover
+                    await anyio.lowlevel.checkpoint()
+            await _turn_settled(shell)
+            live.submit(EOFError())
     await shell.close('eof')
