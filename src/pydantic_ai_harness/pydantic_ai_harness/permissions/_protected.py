@@ -451,11 +451,11 @@ def _steps(a: Sequence[_Char], b: Sequence[_Char], i: int, j: int, leading: bool
     return steps
 
 
-_LOCAL_DRIVE = re.compile(r'([\\/]{2}[?.][\\/])?([a-z]:|volume\{[0-9a-f-]+\})?', re.IGNORECASE)
-"""A Windows drive on the machine itself: a letter or volume, maybe with the extended-length prefix, or none.
+_NETWORK_SHARE = re.compile(r'[\\/]{2}([?.][\\/]unc[\\/])?(?![?.][\\/])', re.IGNORECASE)
+r"""A Windows network share's drive: `\\host\share`, or `\\?\UNC\host\share` with the extended-length prefix.
 
-Keep it in step with `_LOCAL_DRIVE` in `pydantic_ai.workspaces._host`, which `host_realpath` uses, so the two agree on
-what counts as a local drive.
+Any other drive, such as `C:` or a device path like `\\?\GLOBALROOT\Device\HarddiskVolume3` that can name a local
+volume, is looked up as before.
 """
 
 
@@ -483,14 +483,14 @@ async def _on_another_share(workspace: Workspace, path: str) -> bool:
     """Whether the Windows `path` is on a network share the working directory isn't on, which is already connected."""
     paths = workspace.paths
     share = paths.splitdrive(path)[0]
-    if _LOCAL_DRIVE.fullmatch(share):
+    if not _NETWORK_SHARE.match(share):
         return False
     root = await working_dir(workspace)
     return root is None or _share_name(paths, paths.splitdrive(root)[0]) != _share_name(paths, share)
 
 
 def _share_name(paths: WorkspacePaths, drive: str) -> str:
-    """A Windows share's drive in one spelling, so `\\\\?\\UNC\\host\\share` is the same share as `\\\\host\\share`."""
+    r"""A Windows share's drive in one spelling, so `\\?\UNC\host\share` is the same share as `\\host\share`."""
     return re.sub(r'^\\\\[?.]\\unc\\', r'\\\\', paths.normcase(drive))
 
 

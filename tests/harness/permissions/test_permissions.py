@@ -1886,6 +1886,7 @@ class TestProtectedPaths:
             ('C:\\project', '\\\\?\\UNC\\attacker.example\\share\\x', False),
             ('C:\\project', 'C:\\project\\notes.md', True),
             ('C:\\project', '\\\\?\\C:\\project\\notes.md', True),
+            ('C:\\project', '\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\project\\x', True),
             ('\\\\fileserver\\share\\project', '\\\\attacker.example\\share\\x', False),
             ('\\\\fileserver\\share\\project', '\\\\FileServer\\Share\\project\\alias\\x', True),
             ('\\\\fileserver\\share\\project', '\\\\?\\UNC\\fileserver\\share\\project\\alias\\x', True),
