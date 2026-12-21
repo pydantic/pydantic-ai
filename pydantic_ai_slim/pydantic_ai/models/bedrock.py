@@ -955,7 +955,9 @@ class BedrockConverseModel(Model[BaseClient]):
     _supported_media_types = {
         'image': KNOWN_IMAGE_MEDIA_TYPES,
         'video': KNOWN_VIDEO_MEDIA_TYPES,
-        # Converse has no PowerPoint document format.
+        # Converse has no PowerPoint document format: `DocumentBlock.format` has no `pptx` (`DocumentFormatType` in
+        # `mypy_boto3_bedrock_runtime.literals`, and `DocumentFormat` here), and the file-format probe in
+        # `tests/models/test_file_format_support.py` recorded the refusal.
         'document': KNOWN_DOCUMENT_MEDIA_TYPES
         - {'application/vnd.openxmlformats-officedocument.presentationml.presentation'},
     }
