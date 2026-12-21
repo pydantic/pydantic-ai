@@ -155,6 +155,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
 )
 from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs, WriteDiff, WriteDiffs
 from pydantic_ai_pax.ui import telemetry
+from pydantic_ai_pax.ui.prompt.interrupts import CancelStage
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 DepsT = TypeVar('DepsT')
@@ -1833,6 +1834,8 @@ class Session(Generic[DepsT, OutputT]):
         """Reserves a conversation for `resume`, raising `ValueError` when another live session holds it."""
         self.on_resumed: Callable[[], Awaitable[None]] | None = None
         """Shows the restored history after a recorded `resume`; the shell's `Sessions` sets it."""
+        self.on_cancel_stage: Callable[[CancelStage], None] | None = None
+        """Told what shielded cleanup step a cancelled turn is waiting on."""
         self._published = (self.conversation_id, self.title)
         self.step_store: StepStore | None = step_store(conversations) if conversations else None
         self.auxiliary_store: AuxiliaryUsageStore | None = (
@@ -3325,6 +3328,7 @@ class Session(Generic[DepsT, OutputT]):
         effective_text = text if text is not None else (extra_prompts[0][0] if extra_prompts else None)
         self.typed_prompt = content
         self._running = self._in_turn = True
+        cancelled = False
         try:
             if model is not None:
                 _refuse_override_if_group(self.plugins, stock=isinstance(self._base_agent, StockAgent))
@@ -3349,6 +3353,9 @@ class Session(Generic[DepsT, OutputT]):
                     pending=pending,
                     deferred_results=deferred_results,
                 )
+        except get_cancelled_exc_class():
+            cancelled = True
+            raise
         finally:
             # The teardown owner: `_running` clears only here, together with the models settle, so a
             # second prompt cannot enter its models while this turn's stack is still closing. Held
@@ -3360,6 +3367,8 @@ class Session(Generic[DepsT, OutputT]):
             self._steering_ids.clear()
             self._running = False
             self.typed_prompt = None
+            if cancelled and self.on_cancel_stage is not None:
+                self.on_cancel_stage('closing model')
             await self._end_turn_models()
             # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
             release_freed_memory_soon()
@@ -3472,6 +3481,8 @@ class Session(Generic[DepsT, OutputT]):
         self._close_steering()
         self._messages = messages
         self._mark_interrupted()
+        if self.on_cancel_stage is not None:
+            self.on_cancel_stage('saving turn')
         try:
             with move_on_after(5, shield=True):
                 self._messages, self.unknown_outcome_calls = await self._close_stopped_calls(

@@ -4,7 +4,7 @@ import asyncio
 import copy
 import logging
 import time
-from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Generator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Generator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -549,6 +549,20 @@ class BackgroundToolReports(AbstractCapability[object]):
             return await handler()
 
 
+_RECENT_FINISHED_SECONDS = 30.0
+"""Seconds a settled task stays in the live panel before hiding (and before an undelivered root report warns)."""
+
+
+def is_undelivered_report(record: DelegationTask, records: Mapping[str, DelegationTask]) -> bool:
+    """Whether `record` is a finished background report awaiting delivery (root-level or orphaned child)."""
+    if not (record.background and record.status == 'finished' and not record.delivered):
+        return False
+    if record.parent_id is None:
+        return True
+    parent = records.get(record.parent_id)
+    return parent is None or parent.status != 'running'
+
+
 class Tasks:
     """One session's view of the process's tasks, and the `TaskCatalog` plugins reach as `host.tasks`.
 
@@ -818,8 +832,8 @@ class Tasks:
         if fire is not None:
             assert progress is not None
             await fire(progress)
-        if record.parent_id is None and self.wake is not None and self._for_main_run(record):
-            self.wake()
+        if record.parent_id is None and self._for_main_run(record):
+            self._wake_parent()
         if isinstance(event, TaskQuestionAskedEvent) and event.task_id != record.id:
             # The copy in a parent task's stream: it shows once, as the asking task's own event.
             return
@@ -1061,6 +1075,16 @@ class Tasks:
                 return 'Background picker already opening.'
         return self.background_all(self.background_candidates())
 
+    def _stuck_reports(self, records: Sequence[DelegationTask], now: float) -> int:
+        """How many root background reports have awaited delivery past the recent-finish window."""
+        by_id = {record.id: record for record in records}
+        return sum(
+            record.parent_id is None
+            and is_undelivered_report(record, by_id)
+            and (record.finished_at is None or now - record.finished_at >= _RECENT_FINISHED_SECONDS)
+            for record in records
+        )
+
     def _task_rows(self, glyph: str) -> tuple[list[str], bool]:
         now = time.time()
         rows: list[str] = []
@@ -1068,12 +1092,15 @@ class Tasks:
         records = self.records()
         for depth, record in task_tree(records):
             if record.status == 'finished':
-                if record.finished_at is None or now - record.finished_at > 30:
+                if record.finished_at is None or now - record.finished_at > _RECENT_FINISHED_SECONDS:
                     continue
                 recent = True
                 if record.outcome == 'ok':
                     continue
             rows.append(self._panel_row(record, records, depth=depth, now=now, glyph=glyph))
+        if count := self._stuck_reports(records, now):
+            noun = 'report' if count == 1 else 'reports'
+            rows.append(f'{theme.sgr(theme.WARNING)}! {count} undelivered task {noun}\x1b[0m')
         return rows, bool(rows or recent)
 
     def rows(self, glyph: str) -> tuple[str, ...]:
