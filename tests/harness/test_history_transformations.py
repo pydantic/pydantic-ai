@@ -845,6 +845,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
     **dict.fromkeys(
         [
             'pydantic_ai.conversation_store.ConversationStore._sent_as_cleaned.<locals>.cleaned_from',
+            'pydantic_ai_harness.conversation_search._fts._StoredRecords._decode',
             'pydantic_ai_harness.conversation_search._source._without_held_parts',
             'pydantic_ai_harness.conversation_search._source.without_compaction_artifacts',
         ],
@@ -927,6 +928,17 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.capabilities.wrapper.WrapperCapability.process_history',
         ],
         'PENDING: `history_processor` never reaches it: the run calls its `ProcessHistory` directly',
+    ),
+    **dict.fromkeys(
+        [
+            'pydantic_ai_harness.freehand._transcript._EditableTranscript._adopt_edit',
+            'pydantic_ai_harness.freehand._transcript._EditableTranscript._reject_edit',
+            'pydantic_ai_harness.freehand._transcript._EditableTranscript._try_adopt_pending_edit_on_resume',
+            'pydantic_ai_harness.freehand._transcript._EditableTranscript.process_history',
+            'pydantic_ai_harness.freehand._transcript._strip_request_scoped_parts',
+            'pydantic_ai_harness.freehand._transcript._with_revert_note',
+        ],
+        _PENDING,
     ),
 }
 """Each function that returns a history without being a registered transformation, with why.
