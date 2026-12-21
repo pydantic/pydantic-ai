@@ -294,6 +294,11 @@ def test_panel_surfaces_stuck_undelivered_reports_without_flashing_normal_ones()
     running_parent.status, running_parent.outcome, running_parent.delivered = 'finished', 'ok', True
     running_parent.finished_at = time.time() - 120
     assert any('1 undelivered task report' in row for row in ui.rows('*'))
+    stuck = task(task_id='4' * 32)
+    stuck.background, stuck.status, stuck.outcome = True, 'finished', 'ok'
+    stuck.finished_at = time.time() - 120
+    ui.owner.records[stuck.id] = stuck
+    assert any('2 undelivered task reports' in row for row in ui.rows('*'))
 
-    fresh.delivered = True
+    fresh.delivered = stuck.delivered = True
     assert ui.rows('*') == ()
