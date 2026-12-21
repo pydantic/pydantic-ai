@@ -132,9 +132,11 @@ with try_import() as imports_successful:
 
     # A server that registers no `logging/setLevel` handler: the SDK's own high-level server, whose name differs per generation.
     if _mcp_compat.MCP_SDK_V2:
-        from mcp.server.mcpserver import MCPServer
+        from mcp.server.mcpserver import Context as MCPServerContext, MCPServer
     else:  # pragma: lax no cover
         from mcp.server.fastmcp import FastMCP as MCPServer  # pyright: ignore[reportAttributeAccessIssue, reportUnknownVariableType]
+
+        MCPServerContext = Context
     from pydantic_ai.mcp import (
         _ENV_VAR_PATTERN,  # pyright: ignore[reportPrivateUsage]
         MCPError,
@@ -1733,9 +1735,9 @@ class TestMCPToolsetIntegration:
         assert [tool.name for tool in first] == [tool.name for tool in second]
 
     async def test_listen_success_starts_background_watcher(self, monkeypatch: pytest.MonkeyPatch):
+        """A successful `listen()` starts a background watcher that disables caching when the stream ends."""
         if not MCP_SDK_V2:
             pytest.skip('`subscriptions/listen` needs MCP SDK v2')
-        """A successful `listen()` starts a background watcher that disables caching when the stream ends."""
         from contextlib import asynccontextmanager
 
         from mcp.client import subscriptions
@@ -1781,9 +1783,9 @@ class TestMCPToolsetIntegration:
         assert [tool.name for tool in tools] == ['ping']
 
     async def test_listen_honoring_no_requested_lists_disables_caching(self, monkeypatch: pytest.MonkeyPatch):
+        """A listen ack that declines the requested tools notification leaves tools uncached for the session."""
         if not MCP_SDK_V2:
             pytest.skip('`subscriptions/listen` needs MCP SDK v2')
-        """A listen ack that declines the requested tools notification leaves tools uncached for the session."""
         from contextlib import asynccontextmanager
 
         from mcp.client import subscriptions
@@ -1834,7 +1836,9 @@ class TestMCPToolsetIntegration:
             assert toolset._cached_tools is None  # pyright: ignore[reportPrivateUsage]
         assert [tool.name for tool in tools] == ['ping']
 
-    async def test_listen_not_opened_on_legacy_session(self, monkeypatch: pytest.MonkeyPatch):
+    async def test_listen_not_opened_on_legacy_session(
+        self, monkeypatch: pytest.MonkeyPatch, as_legacy_mcp_session: None
+    ):
         """A legacy (handshake-era) session never opens `subscriptions/listen` and never warns about it."""
         if not MCP_SDK_V2:
             pytest.skip('`subscriptions/listen` needs MCP SDK v2')
@@ -1848,7 +1852,7 @@ class TestMCPToolsetIntegration:
         async def ping() -> str:
             return 'pong'
 
-        toolset = MCPToolset(make_legacy_client(server))
+        toolset = MCPToolset(server)
         original_metadata = toolset._server_metadata  # pyright: ignore[reportPrivateUsage]
 
         def advertise_list_changes(init_result: mcp_types.InitializeResult | None):
@@ -1955,6 +1959,46 @@ class TestMCPToolsetIntegration:
         assert toolset._subscription_cache_tools is True  # pyright: ignore[reportPrivateUsage]
         assert toolset._subscription_cache_resources is False  # pyright: ignore[reportPrivateUsage]
         assert toolset._subscription_cache_prompts is False  # pyright: ignore[reportPrivateUsage]
+
+    async def test_listen_end_to_end_invalidates_cache_on_server_change(self):
+        """A live `MCPServer` change between requests invalidates the cached tools via the listen stream.
+
+        Exiting the toolset afterwards warns about nothing (the suite turns warnings into errors)
+        and leaves no tasks behind.
+        """
+        if not MCP_SDK_V2:
+            pytest.skip('`subscriptions/listen` needs MCP SDK v2')
+        server = MCPServer('listen_e2e')  # pyright: ignore[reportUnknownVariableType]
+
+        def late_tool() -> str:
+            return 'late'
+
+        @server.tool()  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+        async def add_tool(ctx: MCPServerContext) -> str:  # pyright: ignore[reportInvalidTypeForm, reportUnknownParameterType]
+            server.add_tool(late_tool)  # pyright: ignore[reportUnknownMemberType]
+            await ctx.notify_tools_changed()  # pyright: ignore[reportUnknownMemberType]
+            return 'added'
+
+        @server.tool()  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+        def ping() -> str:
+            return 'pong'
+
+        list_changed = anyio.Event()
+
+        async def record_list_changed(message: Any) -> None:
+            notification = getattr(message, 'root', message)
+            if isinstance(notification, mcp_types.ToolListChangedNotification):
+                list_changed.set()
+
+        toolset = MCPToolset(server, message_handler=record_list_changed)  # pyright: ignore[reportUnknownArgumentType]
+        tasks_before = asyncio.all_tasks()
+        async with toolset:
+            assert {tool.name for tool in await toolset.list_tools()} == {'add_tool', 'ping'}
+            assert await toolset.direct_call_tool('add_tool', {}) == 'added'
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await list_changed.wait()
+            assert {tool.name for tool in await toolset.list_tools()} == {'add_tool', 'ping', 'late_tool'}
+        assert asyncio.all_tasks() <= tasks_before
 
     async def test_tools_list_changed_during_list_tools_is_not_lost(self):
         """A tools `list_changed` notification that arrives while `tools/list` is in flight isn't lost.

@@ -1016,6 +1016,11 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     # Same guard for the resource and prompt listings, bumped by their matching `list_changed` notifications.
     _resources_cache_generation: int = 0
     _prompts_cache_generation: int = 0
+    # Whether each cached list may still be cached under an open listen stream, for the same
+    # class-level-default reason as `_client_source` above.
+    _subscription_cache_tools: bool = True
+    _subscription_cache_resources: bool = True
+    _subscription_cache_prompts: bool = True
     # The tool list given as `tools=`: `get_tools` builds from it without connecting, and the session opens at
     # the first request that needs it. Defaulted at class level for the same reason as `_client_source`.
     _kept_tools: list[mcp_types.Tool] | None = None
