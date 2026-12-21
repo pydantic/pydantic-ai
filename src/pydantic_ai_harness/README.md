@@ -219,6 +219,7 @@ Complete agent stacks as regular combined capabilities: one import gives you a w
 | Harness | Package | What it provides |
 |---|---|---|
 | [Coder](pydantic_ai_harness/coder/) | Harness | Six coding tools, persistent shell commands, delegation to itself, autonomous guidance, and context controls |
+| [Freehand](pydantic_ai_harness/freehand/) | Harness | Minimal coding harness: one `shell` tool, a short descriptive prompt, self-managed `transcript.json`, and a per-turn status meter |
 | [Researcher](pydantic_ai_harness/researcher/) | Harness | A complete web-research stack: search, page fetching, a delegated sub-researcher, and bounded tool output |
 
 ### Workspaces
