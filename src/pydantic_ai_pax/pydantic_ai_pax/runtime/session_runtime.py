@@ -672,6 +672,7 @@ def create_shell(
     async def on_conversation_switch() -> None:
         shell.plan_mode.reset()
         shell.shell_jobs.wake_if_waiting()
+        await shell.tasks.reconcile()
         shell.tasks.wake_if_waiting()
         await shell.speculation.close()
 
@@ -1248,6 +1249,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Cancelled to read again from where input comes now, as when the terminal starts or stops showing it."""
     _batch_after_interrupt: bool = field(default=False, init=False, repr=False)
     """Whether the next read may batch consecutive plain queued follow-ups after an interrupted turn."""
+    _unsaved_prompts: list[tuple[str, Sequence[BinaryContent]]] = field(
+        default_factory=list[tuple[str, Sequence[BinaryContent]]], init=False, repr=False
+    )
+    """Prompts popped for the active turn until `Session.prompt()` takes ownership of saving them."""
 
     @property
     def prompt(self) -> PromptSession[str] | None:
@@ -1944,8 +1949,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                         self.session.delegations = owner
                     self.session.shell_jobs = self.shell_jobs
                     # Reports a task left while no Pax ran are known once the owner opened.
-                    if self.editor is not None and self.tasks.waiting(self.session.summary.id):
-                        self.editor.wake()
+                    self.tasks.wake_if_waiting()
                     # The first window lookup imports the model's provider SDK, a fifth of a second for OpenAI's.
                     # Done here on a worker thread, keys typed at the new prompt echo meanwhile.
                     if (profiled := self._window_model()) is not None:
@@ -1994,6 +1998,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         # Question focus never outlives the screen it was taken on: a key read later must not answer unseen.
         self.questions.focused = self.questions.routing = False
         if self.editor is not None and editor is None:
+            self.editor.clear_escape_guard()
             # Prompts queued for this session, and its wakeup, stay its own while the terminal shows another.
             queued, woken = self.editor.hand_off()
             for entry in queued:
@@ -2480,6 +2485,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 break
             print_prompt(self.console, raw_text)
             extra.append(accepted)
+            self._unsaved_prompts.append(accepted)
         return tuple(extra)
 
     async def _prompt(self, text: str, *, batch: bool = False) -> bool:
@@ -2571,6 +2577,40 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.console.print()
         return completed
 
+    def _report_interrupted(self) -> None:
+        _report_unknown_outcomes(self.session, self.console)
+        queued = () if self.interrupts.exit_requested else self._plain_followups()
+        if queued:
+            noun = 'message' if len(queued) == 1 else 'messages'
+            _report_muted(f'Interrupted. Sending {len(queued)} queued {noun}...', self.console)
+        else:
+            _report_muted('Interrupted. Type what to do instead.', self.console)
+
+    async def _run_interruptible_turn(self, run_turn: Callable[[], Awaitable[None]], *, batch: bool) -> bool:
+        editor = self.editor
+        if batch and editor is not None:
+            editor.guard_queued_escape(count=1 + len(self._plain_followups()))
+        try:
+            return await self.interrupts.run(run_turn())
+        finally:
+            # The terminal shares its editor across sessions: leave a guard another one set alone.
+            if editor is not None and self.editor is editor:
+                editor.clear_escape_guard()
+
+    async def _cleanup_interrupted_turn(self, previous_tasks: set[tuple[str, int]]) -> None:
+        if self._unsaved_prompts:
+            await self.session.save_cancelled_prompts(self._unsaved_prompts)
+            self._unsaved_prompts.clear()
+        # An interrupt is the final answer to a waiting approval or question; closing the session is not.
+        await self.session.settle_pending_checkpoint()
+        for record in self.tasks.records():
+            if (
+                (record.id, record.generation) not in previous_tasks
+                and not record.background
+                and record.outcome == 'cancelled'
+            ):
+                await self.tasks.owner.cancel(record.id)
+
     async def _turn(
         self,
         text: str | None,
@@ -2586,6 +2626,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         automated = text is None
         start = TurnStart(text=text or '', automated=automated)
         ended: TurnEnd | None = None
+        self._unsaved_prompts = [(text, images)] if text is not None else []
 
         async def run_turn() -> None:
             nonlocal ended
@@ -2593,23 +2634,15 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
         previous_tasks = {(record.id, record.generation) for record in self.tasks.records()}
         started = time.monotonic()
-        completed = await self.interrupts.run(run_turn())
+        completed = await self._run_interruptible_turn(run_turn, batch=batch)
         if not completed:
-            # An interrupt is the final answer to a waiting approval or question; closing the session is not.
-            await self.session.settle_pending_checkpoint()
-            for record in self.tasks.records():
-                if (
-                    (record.id, record.generation) not in previous_tasks
-                    and not record.background
-                    and record.outcome == 'cancelled'
-                ):
-                    await self.tasks.owner.cancel(record.id)
+            await self._cleanup_interrupted_turn(previous_tasks)
+        self._unsaved_prompts.clear()
         self.sessions.namer.submit(self.session.summary.id, client=self.sessions.naming)
         if self.editor is not None:
             await self.editor.output.drain()
         if not completed:
-            _report_unknown_outcomes(self.session, self.console)
-            _report_muted('Interrupted. Type what to do instead.', self.console)
+            self._report_interrupted()
         elif ended is not None and ended.outcome == 'completed':
             _report_muted(f'Done in {format_duration(time.monotonic() - started)}', self.console)
         self._count_failure(ended)
@@ -2642,6 +2675,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if isinstance(ended.error, UserError) or self._failed_turns >= _FAILED_TURNS_BEFORE_HOLDING_WAKES:
             self._wakes_held = True
             _report_muted(_WAKES_HELD, self.console)
+
+    def _update_unsaved_primary(self, text: str, images: Sequence[BinaryContent]) -> None:
+        if self._unsaved_prompts:
+            self._unsaved_prompts[0] = (text, images)
 
     async def run_turn(
         self,
@@ -2682,6 +2719,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
             self.console.print()
             return TurnEnd(text=start.text, outcome='failed', error=exc)
+        except get_cancelled_exc_class():
+            # Keep what the hooks that already ran made of the prompt, or nothing if one cancelled it.
+            if start.cancelled:
+                self._unsaved_prompts.clear()
+            else:
+                self._update_unsaved_primary(start.text, images)
+            raise
         if start.cancelled:
             self.console.print(
                 f'Turn cancelled by a plugin: {start.cancel_reason or "no reason given"}',
@@ -2689,6 +2733,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             )
             self.console.print()
             return TurnEnd(text=start.text, outcome='cancelled')
+        self._update_unsaved_primary(start.text, images)
         await self.speculation.close_unused()
         self.session.plugins = self.run_plugins()
         session_model = self.session.model or _model_label(self.agent)
@@ -2696,6 +2741,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if isinstance(prepared, TurnEnd):
             return prepared
         override_settings, override = prepared
+        self._update_unsaved_primary(override.text, images)
         if headless:
             return await self._run_headless_turn(
                 start,
@@ -2711,6 +2757,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             if batch and not override.active and (override.text.strip() or images)
             else ()
         )
+        self._unsaved_prompts.clear()
         return await self._run_interactive_turn(
             start,
             override,
