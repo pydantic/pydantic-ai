@@ -566,7 +566,7 @@ closes the menu and installs. `/update now` installs without the menu.
 
 Installing runs `uv tool install --force --compile-bytecode`, shows uv's output, then
 restarts Pax as the new build with the same launch options, resuming the current
-conversation. Bytecode compiles during installation, so the restart skips it. Switching
+conversation. A model you switched to with `/model` replaces the `--model` it was launched with. Bytecode compiles during installation, so the restart skips it. Switching
 back to `stable` offers the latest release. Run from a source checkout, it installs
 Pax as a `uv tool` the same way and restarts into that.
 
@@ -1068,6 +1068,10 @@ The currently configured model is kept in the list when upgrading.
 
 `/add_model`, `/model_settings`, and `/chain` still work as deprecated spellings of
 `/model add`, `/model settings`, and `/model chains`.
+
+A model whose provider quota ran out shows `quota exhausted, resets in ...` in `/model` until
+the reset time the provider reported, or for 15 minutes when it reported none. Pax keeps this
+in the settings database, so a restart remembers it, and clears it once the model answers.
 
 Press `/` to search the `/model` lists; Esc clears the search. In `/model` and a
 provider's model list, Enter keeps the matches so Tab and the Ctrl keys act on them;
@@ -3570,6 +3574,12 @@ restart or `/resume`) automatically wakes and continues the parent. No extra use
 is needed, and your unfinished draft and queued input are preserved. Reports
 arriving during a turn use that run's queue; completed reports are not replayed.
 Nested children join their descendants and receive their reports before settling.
+
+`delegate_task` offers your saved models, their variants on signed-in named profiles
+(`claude-code@work:...`), and the active model. A model in quota cooldown is listed as
+unavailable until its reset and refused if the model picks it. A failed task's row,
+`/tasks` and `check_task` give the classified reason, such as
+`Usage limit reached on MODEL (resets in 3 days)`, with what to do next.
 
 The model also manages its tasks: `list_tasks` lists them, `check_task` shows what a
 running one is doing, `message_task` steers a running one or resumes a finished one, and `cancel_task` stops
