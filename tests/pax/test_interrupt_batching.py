@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
-from typing import TypeGuard, TypeVar
+from typing import TypeGuard
 
 import anyio
 import pytest
@@ -54,8 +54,6 @@ from pydantic_ai_pax.ui.prompt.prompt_queue import PromptInbox, QueuedPrompt, is
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_live_prompt import editor
 from tests.pax.test_tasks import task
-
-_OutputT = TypeVar('_OutputT')
 
 
 def _shell(
@@ -1205,7 +1203,7 @@ async def test_batched_prompt_over_pending_deferred_requests_screened_by_input_g
     assert model_called is parallel
 
 
-def _blocks_after_the_stream(output_type: type[_OutputT]) -> Agent[None, _OutputT]:
+def _blocks_after_the_stream() -> Agent[None, str]:
     """An agent whose parallel input guard blocks only once its stream handler has received the whole response.
 
     The run then raises the guard's refusal instead of ending with it, as the handler may have acted on the
@@ -1236,7 +1234,6 @@ def _blocks_after_the_stream(output_type: type[_OutputT]) -> Agent[None, _Output
     agent = Agent(
         FunctionModel(stream_function=stream),
         deps_type=type(None),
-        output_type=output_type,
         capabilities=[InputGuardrail(guard=guard, parallel=True), ReleaseAtStreamEnd()],
     )
 
@@ -1248,46 +1245,51 @@ def _blocks_after_the_stream(output_type: type[_OutputT]) -> Agent[None, _Output
 
 
 @pytest.mark.parametrize('pending', [False, True], ids=['plain', 'over-pending-deferred'])
-async def test_a_parallel_input_guardrail_block_after_the_response_streamed_ends_the_turn_with_its_refusal(
+async def test_a_parallel_input_guardrail_block_after_the_response_streamed_keeps_its_refusal(
     tmp_path: Path, pending: bool
 ) -> None:
-    """The turn returns and keeps the refusal, as when the block comes first, instead of failing with it."""
-    agent = _blocks_after_the_stream(str)
+    """The turn fails with the refusal, and its history ends with it, as when the block comes first."""
+    agent = _blocks_after_the_stream()
     if pending:
         session = await _session_with_pending_deferred(tmp_path, agent)
     else:
         store = SqliteSessionStore(database=tmp_path / 'sessions.db')
         session = Session(agent, deps=None, conversations=store, workspace=tmp_path)
 
-    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        result = await session.prompt('FORBIDDEN')
-
-    assert result.output == 'blocked after the stream'
-    assert result.all_messages() == session.messages
-    # The response the refusal took the place of was streamed in full, and its tokens billed.
-    assert result.usage.output_tokens > 0
-    last = session.messages[-1]
-    assert isinstance(last, ModelResponse)
-    assert last.text == 'blocked after the stream'
-    assert 'should not answer' not in repr(session.messages)
-    assert session.summary.outcome == 'completed'
-
-
-async def test_a_parallel_input_guardrail_block_after_the_response_streamed_fails_a_structured_output_turn(
-    tmp_path: Path,
-) -> None:
-    """A refusal can't be a structured output, so that turn still fails with it."""
-
-    class Answer(BaseModel):
-        text: str
-
-    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
-    session = Session(_blocks_after_the_stream(Answer), deps=None, conversations=store, workspace=tmp_path)
-
     with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(SkipModelRequest):
         await session.prompt('FORBIDDEN')
 
+    request, last = session.messages[-2:]
+    assert isinstance(request, ModelRequest)
+    assert 'FORBIDDEN' in repr(request.parts)
+    assert isinstance(last, ModelResponse)
+    assert last.text == 'blocked after the stream'
+    assert 'should not answer' not in repr(session.messages)
     assert session.summary.outcome == 'failed'
+    assert session.conversations is not None
+    saved = await session.conversations.get(conversation_id=session.summary.id)
+    assert isinstance(saved_last := saved.messages[-1], ModelResponse)
+    assert saved_last.text == 'blocked after the stream'
+
+
+async def test_a_parallel_input_guardrail_block_after_the_response_streamed_shows_its_refusal(tmp_path: Path) -> None:
+    """The shell replaces the answer it streamed with the refusal the history keeps, not a bare exception name."""
+    transcript = StringIO()
+    shell = _shell(_blocks_after_the_stream(), tmp_path, transcript)
+
+    async with shell.process:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            ended = await shell.run_turn(TurnStart(text='FORBIDDEN'))
+
+    assert ended.outcome == 'failed'
+    assert isinstance(ended.error, SkipModelRequest)
+    output = transcript.getvalue()
+    assert 'Refused: blocked after the stream' in output
+    assert 'The streamed response above was discarded; the conversation keeps this refusal instead.' in output
+    assert 'GuardedInputRefusal' not in output
+    last = shell.session.messages[-1]
+    assert isinstance(last, ModelResponse)
+    assert last.text == 'blocked after the stream'
 
 
 async def test_session_prompt_with_none_text_and_extra_prompts_delivers_and_screens_all_entries() -> None:
