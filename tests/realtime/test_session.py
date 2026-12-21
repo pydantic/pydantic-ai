@@ -13206,7 +13206,9 @@ async def test_a_tool_result_lost_to_a_dropped_link_is_recorded_as_returned() ->
     class _DropsOnResult(BlockingRealtimeConnection):
         transport_errors = (ConnectionResetError,)
 
-        unanswered: list[str] = []
+        def __init__(self, events: list[RealtimeCodecEvent]) -> None:
+            super().__init__(events)
+            self.unanswered: list[str] = []
 
         async def send_input(self, content: RealtimeInput) -> None:
             # The tool's result is the only input this session sends.
