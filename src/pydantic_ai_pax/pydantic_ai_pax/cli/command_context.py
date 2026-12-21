@@ -28,6 +28,7 @@ from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 if TYPE_CHECKING:
+    from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
     from pydantic_ai_pax.runtime.session import FamilyDefaults
 
 
@@ -67,6 +68,8 @@ class CommandContext:
     """Told the key `/set` saved or reset, once applied here, so the process's other live sessions can follow."""
     managed: LoadedManaged | None = field(default_factory=load_managed_settings)
     """The managed settings file, read when the session starts; its locked keys cannot be set or reset here."""
+    cooldowns: 'ModelCooldowns | None' = None
+    """In-memory quota cooldowns by model ID, shown beside exhausted models in `/model`."""
 
     def __post_init__(self) -> None:
         """Keep the configured model selectable, including preferences saved before the model list existed."""

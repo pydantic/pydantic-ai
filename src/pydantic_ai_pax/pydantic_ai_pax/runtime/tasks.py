@@ -65,16 +65,20 @@ from pydantic_ai_harness.sub_agents import (
     SubAgents,
     TaskQuestionAskedEvent,
 )
+from pydantic_ai_harness.sub_agents._errors import classified_error_summary
 from pydantic_ai_pax.plugins import TaskInfo, TaskProgress, TaskRenderer
 from pydantic_ai_pax.runtime.memory import release_freed_memory
+from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
 from pydantic_ai_pax.runtime.session import folder_lowered_paths
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
+from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
+from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.status import Status
-from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+from pydantic_ai_pax.ui.rendering.tool_output import color_system, render_to_ansi, terminal_text
 from pydantic_graph import End
 
 PromptTask = Callable[[DelegationTask, str], Coroutine[object, object, object]]
@@ -179,11 +183,33 @@ def task_row(
     if isinstance(event, TaskQuestionAskedEvent):
         return question_row(event)
     if isinstance(event, DelegationFinishedEvent) and event.outcome != 'ok':
+        duration = format_duration(event.duration_ms / 1000, started_at=started_at)
+        reason = classified_error_summary(terminal_text(event.output, keep='\n')) if event.output else ''
+        detail = f'{event.outcome}: {reason}' if reason else event.outcome
         return Text(
-            f'  └ {event.outcome} · {format_duration(event.duration_ms / 1000, started_at=started_at)} · /tasks to inspect',
+            f'  └ {detail} · {duration} · /tasks to inspect',
             style=theme.color(theme.WARNING),
         )
     return None
+
+
+@dataclass
+class _FailureBurst:
+    """Consecutive sub-agent failures sharing one summary line, updated in place on a live terminal."""
+
+    reason: str
+    count: int = 1
+    block: MarkdownBlock | None = None
+    surface: PromptSurface | None = None
+
+
+def _burst_row_text(count: int, reason: str, *, fallback: Text) -> Text:
+    if count <= 1:
+        return fallback
+    return Text(
+        f'  └ {count} sub-agents failed: {reason} · /tasks to inspect',
+        style=theme.color(theme.WARNING),
+    )
 
 
 def question_row(event: AgentStreamEvent) -> Text | None:
@@ -560,6 +586,7 @@ class Tasks:
         router: TaskRouter | None = None,
         directory: Path | None = None,
         step_store: StepStore | None = None,
+        cooldowns: ModelCooldowns | None = None,
         fire: Callable[[TaskProgress], Awaitable[None]] | None = None,
         listening: Callable[[], bool] = lambda: True,
         send_input: Callable[[str], None] | None = None,
@@ -583,6 +610,7 @@ class Tasks:
         self.presentation = TaskPresentation()
         self.console = console
         self.conversation_id = conversation_id
+        self.cooldowns = cooldowns
         self.router = router or TaskRouter(directory=directory, step_store=step_store)
         self.join()
         self.fire = fire
@@ -620,6 +648,7 @@ class Tasks:
         self.sink: Callable[[AgentStreamEvent], Awaitable[None]] | None = None
         self.render_sink: Callable[[RenderableType], Awaitable[None]] | None = None
         self.wake: Callable[[], None] | None = None
+        self._failure_burst: _FailureBurst | None = None
 
     def join(self) -> None:
         """Be one of the router's views; again once a closed session is live again, as after a failed `/reload`."""
@@ -845,9 +874,56 @@ class Tasks:
 
     async def _show_row(self, event: DelegationStartedEvent | DelegationFinishedEvent | TaskQuestionAskedEvent) -> None:
         if self.sink is not None:
+            self._failure_burst = None
             await self.sink(event)
-        elif (row := self.row(event)) is not None:
+            return
+        if isinstance(event, DelegationFinishedEvent) and event.outcome != 'ok':
+            reason = classified_error_summary(terminal_text(event.output, keep='\n')) if event.output else ''
+            if reason and self._show_failure_burst(event, reason):
+                return
+        self._failure_burst = None
+        if (row := self.row(event)) is not None:
             self.console.print(row)
+
+    def _show_failure_burst(self, event: DelegationFinishedEvent, reason: str) -> bool:
+        row = self.row(event)
+        if row is None:
+            return False
+        surface = (
+            self.console.file if self.console.is_terminal and isinstance(self.console.file, PromptSurface) else None
+        )
+        burst = self._failure_burst
+        if burst is not None and burst.reason == reason and burst.surface is surface:
+            burst.count += 1
+            if surface is not None and burst.block is not None:
+                text = _burst_row_text(burst.count, reason, fallback=row)
+                colors = color_system(self.console)
+                rendered = render_to_ansi(lambda c: c.print(text), width=self.console.width, colors=colors, height=4)
+                burst.block.clear()
+                burst.block.write(rendered)
+            return True
+        if surface is not None:
+            colors = color_system(self.console)
+            burst_state = _FailureBurst(reason=reason, count=1, surface=surface)
+            rendered = render_to_ansi(lambda c: c.print(row), width=self.console.width, colors=colors, height=4)
+
+            def _render_burst(*, source: str, width: int) -> str:
+                del source
+                return render_to_ansi(
+                    lambda c: c.print(_burst_row_text(burst_state.count, reason, fallback=row)),
+                    width=width,
+                    colors=colors,
+                    height=4,
+                )
+
+            block = surface.markdown(render=_render_burst, width=self.console.width)
+            block.write(rendered)
+            burst_state.block = block
+            self._failure_burst = burst_state
+            return True
+        self._failure_burst = _FailureBurst(reason=reason, count=1)
+        self.console.print(row)
+        return True
 
     def row(self, event: AgentStreamEvent) -> Text | None:
         """Render a lifecycle row with the child's observed model, when available."""

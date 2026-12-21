@@ -119,6 +119,7 @@ from pydantic_ai_harness.sub_agents._deferred import (
     deferral_metadata,
     resume_state,
 )
+from pydantic_ai_harness.sub_agents._errors import format_task_error
 from pydantic_ai_harness.sub_agents._events import (
     AgentCreatedEvent,
     DelegationFinishedEvent,
@@ -762,11 +763,12 @@ def _task_line(owner: DelegationTasks, record: DelegationTask) -> str:
     return line
 
 
-def _snapshot_text(snapshot: DelegationSnapshot, *, background: bool) -> str:
+def _snapshot_text(snapshot: DelegationSnapshot, *, background: bool, error: str | None = None) -> str:
     task, elapsed = f'Task {snapshot.task_id} ({snapshot.agent_name})', f'{snapshot.elapsed_seconds:.0f}s'
     if snapshot.status != 'running':
         result = 'Its report is delivered separately.' if background else 'Its result went to the call that started it.'
-        return f'{task} finished ({snapshot.outcome}) after {elapsed}. {result}'
+        header = f'{task} finished ({snapshot.outcome}) after {elapsed}. {result}'
+        return f'{header}\n{error}' if error else header
     if snapshot.usage is None:
         lines = [
             f'{task} has been running for {elapsed}. No activity is visible: '
@@ -1667,7 +1669,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """
         owner = self._owner()
         record = self._visible(ctx, owner, task_id)
-        return _snapshot_text(owner.snapshot(record.id), background=record.background)
+        error = record.output if record.status != 'running' and record.outcome != 'ok' and record.output else None
+        return _snapshot_text(owner.snapshot(record.id), background=record.background, error=error)
 
     async def message_task(self, ctx: RunContext[AgentDepsT], task_id: str, message: str) -> object:
         """Send a message to a task you started, to steer it.
@@ -1969,7 +1972,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                         DelegationFinishedEvent(
                             agent_name=agent_name,
                             outcome=outcome,
-                            output=str(exc),
+                            output=format_task_error(exc, model_name=model),
                             truncated=False,
                             usage=child_usage,
                             duration_ms=_elapsed_ms(started),

@@ -440,6 +440,7 @@ class Relaunch(SystemExit):
         launch_plugins: Sequence[str] = (),
         only_plugins: Collection[str] | None = None,
         workspace: str | None = None,
+        model: str | None = None,
     ) -> None:
         """Resume `session_id` when set, or else start the new conversation under `new_session_id`; serve `web` again.
 
@@ -456,6 +457,7 @@ class Relaunch(SystemExit):
         self.launch_plugins = tuple(launch_plugins)
         self.only_plugins = None if only_plugins is None else frozenset(only_plugins)
         self.workspace = workspace
+        self.model = model
 
 
 async def _tool_dir(uv: str, *options: str) -> Path | None:

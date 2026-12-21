@@ -61,10 +61,13 @@ from pydantic_ai.messages import (
     BinaryContent,
     CompactionReason,
     EnqueuedMessagesEvent,
+    InstructionCapabilityPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
+    OperatorSource,
+    OperatorText,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -106,6 +109,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
     ensure_inactive,
 )
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTask, DelegationTasks
+from pydantic_ai_harness.sub_agents._errors import format_task_error
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax.config import DEFAULT_UNTRUSTED_PATHS
 from pydantic_ai_pax.config.project_settings import repository_directories
@@ -123,6 +127,7 @@ from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raise
 from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.imported_history import with_imported_parts
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
+from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell, MontyCellNotes, MontyCellPart
 from pydantic_ai_pax.runtime.peer_input import PeerInput
 from pydantic_ai_pax.runtime.pending_deferred import (
@@ -153,6 +158,26 @@ from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 DepsT = TypeVar('DepsT')
+
+
+@dataclass(kw_only=True)
+class TurnFailurePart(InstructionCapabilityPart, namespace='pax', name='turn_failure'):
+    """Record why the preceding turn failed so the model sees it after a failure, model switch, or restart."""
+
+
+def _append_turn_failure(
+    messages: list[ModelMessage], exc: Exception, *, model_name: str | None, run_id: str
+) -> list[ModelMessage]:
+    """Attach a model-visible failure notice to the failed turn without adding a new user turn."""
+    detail = format_task_error(exc, model_name=model_name)
+    text = f'The previous turn failed.\n{detail}'
+    part = TurnFailurePart(content=OperatorText(text), source=OperatorSource())
+    if messages and isinstance(messages[-1], ModelRequest):
+        last = messages[-1]
+        return [*messages[:-1], replace(last, parts=[*last.parts, part])]
+    return [*messages, ModelRequest(parts=[part], run_id=run_id)]
+
+
 OutputT = TypeVar('OutputT')
 
 STEERING = 'pax_steering'
@@ -1703,6 +1728,7 @@ class Session(Generic[DepsT, OutputT]):
         summary: ConversationSummary | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
+        self.model_cooldowns: ModelCooldowns | None = None
         self.shell_jobs: ShellJobWatcher | None = None
         self.running_calls: Callable[[], RunningCalls | None] = lambda: None
         self.tool_reports: Callable[[], AbstractCapability[object]] = lambda: CombinedCapability([])
@@ -3332,6 +3358,8 @@ class Session(Generic[DepsT, OutputT]):
                     )
                     self._close_steering()
                     self._messages = result.all_messages()
+                    if self.model_cooldowns is not None:
+                        self.model_cooldowns.clear(run_model or self.model)
                     await self._save_completed_turn()
                     await self._checkpoint.clear()
                     return result
@@ -3372,6 +3400,8 @@ class Session(Generic[DepsT, OutputT]):
         """Report a failed turn's setup errors, keep what it produced, and save it as `failed` in a stored session."""
         self._close_steering()
         self._report_setup_errors(exc)
+        if self.model_cooldowns is not None:
+            self.model_cooldowns.record_error(self.model, exc)
         await self._checkpoint.clear()
         # A stored session keeps every failed turn. Without a store, keep one only once the model answered
         # (any tool it ran follows an answer), so a request that fails outright (a 400, an auth error) is
@@ -3385,6 +3415,7 @@ class Session(Generic[DepsT, OutputT]):
             self._messages, self.unknown_outcome_calls = await self._close_stopped_calls(
                 self._messages, run_id=run_id, response_ran=False
             )
+            self._messages = _append_turn_failure(self._messages, exc, model_name=self.model, run_id=run_id)
         if self.conversations is not None:
             await self._save_turn(outcome='failed')
 

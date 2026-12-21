@@ -481,6 +481,7 @@ def create_shell(
     session.agent_folder = agent_folder
     session.model = settings.model
     session.model_chosen = 'model' in settings.model_fields_set
+    session.model_cooldowns = process.model_cooldowns
     session.tool_retries = settings.tool_retries
     session.instructions = settings.instructions
     models = ModelResolver(
@@ -511,6 +512,7 @@ def create_shell(
         project=project,
         settings_for=settings_for,
         workspace=lambda: Path(session.workspace),
+        cooldowns=process.model_cooldowns,
     )
     session.project_instructions = lambda: ProjectInstructions[DepsT].pending(context.project)
     session.saved_model_settings = context.live_model_overrides
@@ -1459,6 +1461,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             only_plugins=self.process.plugins.only,
             # A terminal session moves into a resumed Claude Code or Codex session's directory, and stays there.
             workspace=self.session.workspace if self.sessions.follow_imports is not None else None,
+            model=self.context.settings.model,
         )
 
     @property
@@ -1500,6 +1503,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             console=self.console,
             conversation_id=lambda: self.session.summary.id,
             router=self.process.tasks,
+            cooldowns=self.process.model_cooldowns,
             fire=self.loader.fire,
             listening=lambda: self.loader.handles(TaskProgress),
             send_input=self.send_input,

@@ -47,6 +47,7 @@ from pydantic_ai_harness._report_delivery import enqueue_while_open, unregister_
 from pydantic_ai_harness._task_report import TaskOutputPart, TaskQuestionPart, make_task_output, make_task_question
 from pydantic_ai_harness.step_persistence import StepPersistence, StepStore
 from pydantic_ai_harness.step_persistence.conversations import process_running
+from pydantic_ai_harness.sub_agents._errors import format_task_error
 from pydantic_ai_harness.sub_agents._events import DelegationOutcome, bounded_text
 from pydantic_ai_harness.sub_agents._parent_message import TaskAuthority
 
@@ -1145,7 +1146,7 @@ class DelegationTasks:
             record.outcome, record.output = 'cancelled', STOPPED_OUTPUT
         except Exception as exc:
             record.outcome = record.outcome or 'failed'
-            record.output = f'{type(exc).__name__}: {exc}'
+            record.output = format_task_error(exc, model_name=record.model)
             if (tracked := self._tracked.get(record.id)) is not None:
                 tracked.error = exc
         finally:

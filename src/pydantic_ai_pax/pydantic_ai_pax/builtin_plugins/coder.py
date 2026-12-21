@@ -27,7 +27,7 @@ from pydantic import (
 )
 from rich.console import RenderableType
 
-from pydantic_ai import Agent, AgentStreamEvent
+from pydantic_ai import Agent, AgentStreamEvent, ModelRetry
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
@@ -35,7 +35,8 @@ from pydantic_ai.capabilities import (
     WrapperCapability,
 )
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.models import Model, ModelResolutionContext
+from pydantic_ai.messages import InstructionPart, ModelResponse
+from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness.coder import MAX_IMAGE_SIDE, Coder
@@ -56,6 +57,7 @@ from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import INSTRUCTION_FILENAMES
 from pydantic_ai_pax.config.project_settings import repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.accounts import Account, accounts as configured_accounts
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
@@ -68,6 +70,7 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
 )
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
+from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
 from pydantic_ai_pax.runtime.session import (
     ClampOversizedParts,
     LocalBackend,
@@ -636,14 +639,27 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         database = self.host.settings_database
         if self.settings.sub_agent_models or not self.settings.sub_agents or database is None:
             return ()
-        names = await anyio.to_thread.run_sync(SettingsStore(database).models)
-        names = [name for name in names if _is_clean_name(name)]
+        store = SettingsStore(database)
+        names = [name for name in await anyio.to_thread.run_sync(store.models) if _is_clean_name(name)]
+        signed_in_profiles = [
+            acct
+            for acct in await anyio.to_thread.run_sync(configured_accounts, store)
+            if acct.profile and acct.signed_in
+        ]
+        expanded = _expand_profile_models(names, signed_in_profiles)
         try:
             configured = self.host.setting('model')
         except KeyError:
             configured = None
         active = configured if isinstance(configured, str) else await self.host.default_model_name()
-        return tuple(names) if any(name != active for name in names) else ()
+        if active and _is_clean_name(active) and active not in expanded:
+            expanded.append(active)
+        return tuple(expanded) if any(name != active for name in expanded) else ()
+
+    def _cooldowns(self) -> ModelCooldowns | None:
+        tasks = self.host.tasks
+        cooldowns = getattr(tasks, 'cooldowns', None)
+        return cooldowns if isinstance(cooldowns, ModelCooldowns) else None
 
     def _sub_agents(self) -> SubAgents[DepsT] | None:
         settings = self.settings
@@ -688,6 +704,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             if has_options
             else []
         )
+        shared.append(_DelegateCooldownTracker[DepsT](self._cooldowns))
         shared.append(ClampOversizedParts[DepsT]())
         if self._cache_monitor is not None:
             shared.append(self._cache_monitor)
@@ -715,6 +732,10 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             detect_loops=False,
         )
         capabilities: list[AgentCapability[DepsT]] = [coder]
+        if sub_agents is not None:
+            offered = tuple(settings.sub_agent_models) if settings.sub_agent_models else self._saved_models
+            if offered:
+                capabilities.append(_CooldownNotice[DepsT](self._cooldowns, offered, id='pax.delegate_model_cooldowns'))
         if self._cache_monitor is not None:
             capabilities.append(self._cache_monitor)
         if settings.require_verification:
@@ -739,6 +760,13 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         return capabilities
 
     async def _resolve_delegate_model(self, ctx: ModelResolutionContext[DepsT], name: str) -> Model | None:
+        if (cooldowns := self._cooldowns()) is not None and (label := cooldowns.status_label(name)) is not None:
+            offered = tuple(self.settings.sub_agent_models) if self.settings.sub_agent_models else self._saved_models
+            alternatives = [m for m in offered if m != name and cooldowns.remaining(m) is None]
+            alt_text = (
+                f' Try one of: {", ".join(alternatives)}.' if alternatives else ' Omit `model` or handle directly.'
+            )
+            raise ModelRetry(f'Model {name!r} is unavailable ({label}).{alt_text}')
         return await resolve_model_name(self.host.resolve_model, name)
 
     def get_commands(self) -> Sequence[Command]:
@@ -828,3 +856,77 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                 'instructions': source.edit_instructions,
             },
         )
+
+
+def _expand_profile_models(names: Sequence[str], profiles: Sequence[Account]) -> list[str]:
+    """Return `names` plus signed-in named profile variants for bare saved models."""
+    expanded = list(names)
+    seen = set(expanded)
+    by_provider: dict[str, list[Account]] = {}
+    for acct in profiles:
+        by_provider.setdefault(acct.provider, []).append(acct)
+    for name in names:
+        ref = parse_model(name)
+        if not ref.provider or ref.profile is not None:
+            continue
+        for acct in by_provider.get(ref.provider, ()):
+            qualified = acct.model(ref.name)
+            if _is_clean_name(qualified) and qualified not in seen:
+                seen.add(qualified)
+                expanded.append(qualified)
+    return expanded
+
+
+@dataclass
+class _DelegateCooldownTracker(AbstractCapability[DepsT]):
+    """Record `ModelQuotaExceededError` cooldowns from sub-agents and clear them on success."""
+
+    get_cooldowns: Callable[[], ModelCooldowns | None]
+
+    async def after_model_request(
+        self,
+        ctx: RunContext[DepsT],
+        *,
+        request_context: ModelRequestContext,
+        response: ModelResponse,
+    ) -> ModelResponse:
+        if (cooldowns := self.get_cooldowns()) is not None:
+            cooldowns.clear(ctx.model_id or response.model_name)
+        return response
+
+    async def on_model_request_error(
+        self,
+        ctx: RunContext[DepsT],
+        *,
+        request_context: ModelRequestContext,
+        error: Exception,
+    ) -> ModelResponse:
+        if (cooldowns := self.get_cooldowns()) is not None:
+            cooldowns.record_error(ctx.model_id or ctx.model.model_id, error)
+        raise error
+
+
+@dataclass
+class _CooldownNotice(AbstractCapability[DepsT]):
+    """Append a dynamic notice naming offered delegation models currently in quota cooldown."""
+
+    get_cooldowns: Callable[[], ModelCooldowns | None]
+    offered: tuple[str, ...]
+
+    def get_instructions(self) -> Callable[[RunContext[DepsT]], InstructionPart]:
+        def _instructions(ctx: RunContext[DepsT]) -> InstructionPart:
+            del ctx
+            cooldowns = self.get_cooldowns()
+            if cooldowns is None:
+                return InstructionPart(name='delegate_model_cooldowns', content='', on_change='append')
+            unavailable = [
+                f'- `{name}` ({label})' for name in self.offered if (label := cooldowns.status_label(name)) is not None
+            ]
+            if not unavailable:
+                return InstructionPart(name='delegate_model_cooldowns', content='', on_change='append')
+            body = 'Currently quota-exhausted delegation models (do not delegate to these until reset):\n' + '\n'.join(
+                unavailable
+            )
+            return InstructionPart(name='delegate_model_cooldowns', content=body, on_change='append')
+
+        return _instructions
