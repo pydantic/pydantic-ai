@@ -30,8 +30,23 @@ from .messages import (
 
 if TYPE_CHECKING:
     from ._run_context import RunContext
+    from .capabilities.abstract import AbstractCapability
     from .messages import ModelMessage, ModelRequestPart, ModelResponsePart
     from .tools import ToolDefinition
+
+
+LOAD_APPROVAL_CATALOG_SUFFIX = " (needs the user's approval to load)"
+"""Ends the catalog line of a capability with `defer_loading='require_approval'`."""
+
+
+def is_deferred(capability: AbstractCapability[Any]) -> bool:
+    """Whether `capability` stays hidden until loaded: `defer_loading` is `True` or `'require_approval'`."""
+    return capability.defer_loading is True or capability.defer_loading == 'require_approval'
+
+
+def requires_load_approval(capability: AbstractCapability[Any]) -> bool:
+    """Whether the model's `load_capability` call for `capability` needs the user's approval."""
+    return capability.defer_loading == 'require_approval'
 
 
 @pydantic.with_config(extra='allow')

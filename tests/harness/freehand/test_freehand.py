@@ -34,6 +34,7 @@ from pydantic_ai import (
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionThreshold,
+    DeferLoading,
     Instrumentation,
     LocalWorkspace,
     ProcessHistory,
@@ -2054,7 +2055,7 @@ class TestFreehandEditableTranscript:
         @dataclass
         class _SecretCap(AbstractCapability[object]):
             id: str | None = 'secret_cap'
-            defer_loading: bool = True
+            defer_loading: DeferLoading = True
 
             def get_toolset(self) -> FunctionToolset[object]:
                 toolset: FunctionToolset[object] = FunctionToolset()
@@ -2209,7 +2210,7 @@ class TestFreehandEditableTranscript:
         @dataclass
         class _AllowedCap(AbstractCapability[object]):
             id: str | None = 'allowed_cap'
-            defer_loading: bool = True
+            defer_loading: DeferLoading = True
 
             def get_toolset(self) -> FunctionToolset[object]:
                 toolset: FunctionToolset[object] = FunctionToolset()

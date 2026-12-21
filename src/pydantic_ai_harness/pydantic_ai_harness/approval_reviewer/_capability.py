@@ -13,6 +13,7 @@ from pydantic_ai.capabilities import (
     HandleDeferredToolCalls,
     durable_operation,
 )
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.messages import ToolCallPart
@@ -231,7 +232,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         timeout: float | None = None,
         id: str | None = None,
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
     ) -> ApprovalReviewer[AgentDepsT]:
         """Build the serializable configuration, excluding live models and callbacks."""
         return cls(

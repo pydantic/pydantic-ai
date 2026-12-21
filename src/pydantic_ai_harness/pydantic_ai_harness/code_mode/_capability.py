@@ -17,6 +17,7 @@ from pydantic_ai.capabilities import (
     ToolSearch as _ToolSearch,
     durable_operation,
 )
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -371,7 +372,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         *,
         id: str | None = 'code_mode',
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         max_tool_calls: int = 100,
         resource_limits: CodeModeResourceLimits | Literal['unlimited'] | None = None,
         eager: bool = False,

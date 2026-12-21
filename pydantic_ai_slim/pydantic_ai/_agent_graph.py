@@ -40,6 +40,7 @@ from opentelemetry.trace import Tracer
 from pydantic import ValidationError
 from typing_extensions import TypeVar
 
+from pydantic_ai._deferred_capabilities import is_deferred, requires_load_approval
 from pydantic_ai._fallback import AttemptLog, has_no_actionable_output
 from pydantic_ai._history_processor import HistoryProcessor
 from pydantic_ai._instrumentation import (
@@ -152,6 +153,7 @@ from ._context_size import (
 )
 from ._conversation_marks import stored_boundary
 from ._deferred_capabilities import (
+    LOAD_APPROVAL_CATALOG_SUFFIX,
     _parse_loaded_capabilities,  # pyright: ignore[reportPrivateUsage]
     code_unloaded_capability_ids,
     code_unloaded_prepared_tools,
@@ -2607,7 +2609,7 @@ async def _get_loaded_instructions(
     resolved: dict[str, list[_messages.InstructionPart]] = {}
     for capability_id in capability_ids:
         capability = run_context.capabilities.get(capability_id)
-        if capability is not None and capability.defer_loading is True:
+        if capability is not None and is_deferred(capability):
             resolved[capability_id] = await resolve_loaded_capability_instructions(
                 capability_id, ctx.deps.tool_manager.toolset, run_context
             )
@@ -2710,7 +2712,7 @@ async def _add_gate_catalogs(
     for group, catalog, authority in await gate_catalogs(ctx.deps.tool_manager.toolset, run_context):
         owner = group.owner
         if (
-            owner is not None and owner.defer_loading is True and owner._effective_authority != 'operator'  # pyright: ignore[reportPrivateUsage]
+            owner is not None and is_deferred(owner) and owner._effective_authority != 'operator'  # pyright: ignore[reportPrivateUsage]
         ):
             # Its own block is delivered when it loads, below `'operator'`, and carries its catalog, so the block is
             # stated no higher than the catalog's definitions.
@@ -2719,7 +2721,7 @@ async def _add_gate_catalogs(
             )
             continue
         # A deferred capability's own block key is its loaded block's, so its catalog is named for the gate instead.
-        if owner is not None and owner.defer_loading is not True:
+        if owner is not None and not is_deferred(owner):
             block_id = lowered_block_id(owner)
         else:
             block_id = f':toolset.{group.namespace}'
@@ -2789,7 +2791,8 @@ async def _add_lowered_catalog_entries(
     """State each deferred capability below `'operator'` (its id and description) as a block of data at its authority.
 
     The catalog in the instruction prefix leaves such a capability out, since its id and description are text a
-    lower authority wrote. With `only`, just those blocks are resolved, but the authorities are still added for all.
+    lower authority wrote. A block for one whose load needs the user's approval ends with the same static suffix as
+    its catalog line would. With `only`, just those blocks are resolved, but the authorities are still added for all.
     """
     if (loader := _deferred_capability_loader(run_context)) is None:
         return
@@ -2799,9 +2802,12 @@ async def _add_lowered_catalog_entries(
         authorities[block_id] = authority
         if only is not None and block_id not in only:
             continue  # Not held back by a deferred group, so a hook's edits to it stand.
+        content = f'{capability_id}: {description}' if description else capability_id
+        if requires_load_approval(run_context.capabilities[capability_id]):
+            content += LOAD_APPROVAL_CATALOG_SUFFIX
         parts[block_id] = [
             _messages.InstructionPart(
-                content=f'{capability_id}: {description}' if description else capability_id,
+                content=content,
                 dynamic=True,
                 name='description',
                 id=_messages.InstructionId(_messages.CapabilityInstructionSource(block_id), name='description'),
@@ -3004,9 +3010,7 @@ async def _prepare_request_parameters(
     native_tools = await _resolve_native_tools(ctx, run_context, function_tools, native_tool_factories)
 
     deferred_capability_ids = {
-        capability_id
-        for capability_id, capability in run_context.capabilities.items()
-        if capability.defer_loading is True
+        capability_id for capability_id, capability in run_context.capabilities.items() if is_deferred(capability)
     }
 
     return models.ModelRequestParameters(
@@ -6032,7 +6036,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             keep_without_parts={
                 capability_id
                 for capability_id, capability in ctx.deps.capabilities.items()
-                if capability.defer_loading is not True
+                if not is_deferred(capability)
             },
             authorities=self._loaded_block_authorities(ctx),
         )
@@ -8233,7 +8237,7 @@ def _refresh_loaded_capability_ids(ctx: GraphRunContext[GraphAgentState, GraphAg
     # unconditional.)
     # A per-step `DynamicCapability` can also remove the last one, whose load then stops counting.
     if not ctx.deps.loaded_capability_ids and not any(
-        capability.defer_loading is True for capability in ctx.deps.capabilities.values()
+        is_deferred(capability) for capability in ctx.deps.capabilities.values()
     ):
         return
 

@@ -22,6 +22,7 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
     CombinedCapability,
+    DeferLoading,
     DynamicCapability,
     PrefixTools,
     PrepareOutputTools,
@@ -528,7 +529,7 @@ class DocsCapability(AbstractCapability[None]):
     """A deferred capability whose toolset builds its definitions from a source below `'operator'`."""
 
     id: str | None = 'docs'
-    defer_loading: bool = True
+    defer_loading: DeferLoading = True
     description: str | None = 'Docs.'
 
     def get_instructions(self) -> str:

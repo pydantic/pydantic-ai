@@ -4,7 +4,13 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 
-from pydantic_ai._deferred_capabilities import DEFERRED_CAPABILITY_CATALOG_ID, code_unloaded_capability_ids
+from pydantic_ai._deferred_capabilities import (
+    DEFERRED_CAPABILITY_CATALOG_ID,
+    LOAD_APPROVAL_CATALOG_SUFFIX,
+    code_unloaded_capability_ids,
+    is_deferred,
+    requires_load_approval,
+)
 from pydantic_ai._instructions import AgentInstructions, SourcedInstruction, append_on_change_by_default
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._system_prompt import SystemPromptRunner
@@ -34,6 +40,14 @@ DEFERRED_CAPABILITY_CATALOG_PREFIX_WITH_SEARCH = (
 )
 
 
+def _catalog_line(ctx: RunContext[AgentDepsT], entry: DeferredCapabilityEntry) -> str:
+    line = f'- {entry.id}: {entry.description}' if entry.description else f'- {entry.id}'
+    capability = ctx.capabilities.get(entry.id)
+    if capability is not None and requires_load_approval(capability):
+        line += LOAD_APPROVAL_CATALOG_SUFFIX
+    return line
+
+
 LOWERED_CATALOG_ENTRIES_LINE = (
     '- More deferred capabilities are listed in separate blocks of data, one per capability, each starting with its id. '
     'Load them by that id with `load_capability` the same way.'
@@ -60,9 +74,13 @@ async def _render_deferred_capability_catalog(
     # instructions and tools it can already see, and if it does, the loader tool answers the
     # redundant call with an "already active" no-op return. One occasional wasted call is
     # far cheaper than busting the prefix cache on every load.
+    #
+    # A capability whose load needs the user's approval says so on its line, so the model can tell the user
+    # before asking. The suffix is static, so it keeps the prefix stable too.
+    #
     # Only entries from `'operator'` authority are in the operator's voice: the id and description of a lower
     # authority's capability are text it wrote, and are stated as framed data instead (`catalog` leaves them out).
-    lines = [f'- {entry.id}: {entry.description}' if entry.description else f'- {entry.id}' for entry in catalog]
+    lines = [_catalog_line(ctx, entry) for entry in catalog]
     if has_lowered_entries:
         lines.append(LOWERED_CATALOG_ENTRIES_LINE)
     entries = '\n'.join(lines)
@@ -161,7 +179,7 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
         catalog: list[DeferredCapabilityEntry] = []
         lowered: dict[str, tuple[str | None, Authority]] = {}
         for capability_id, capability in ctx.capabilities.items():
-            if capability.defer_loading is not True or capability_id in unloaded:
+            if not is_deferred(capability) or capability_id in unloaded:
                 continue
             description = capability.get_description()
             if description is not None and not isinstance(description, str):

@@ -17,6 +17,7 @@ from pydantic_ai.toolsets import AbstractToolset
 
 from ._deprecated_fallback_model import check_deprecated_fallback_model
 from ._native_restrictions import NativeRestriction
+from .abstract import DeferLoading
 from .native_or_local import NativeOrLocalTool
 
 if TYPE_CHECKING:
@@ -113,7 +114,7 @@ class XSearch(NativeOrLocalTool[AgentDepsT]):
         include_output: bool | None = None,
         id: str | None = 'x_search',
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         # TODO(v3): remove `fallback_model`, the deprecated spelling of `fallback_subagent_model`.
         fallback_model: Model
         | KnownModelName

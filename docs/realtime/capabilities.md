@@ -243,6 +243,12 @@ so the tool returns them as its result, which works on every provider. When a se
 [seeded](history.md#seeding-a-session) with the history of a regular run that loaded a capability, the
 session's instructions include that capability's instructions instead.
 
+A session can't pause for an approval, so the model's load of a capability with
+[`defer_loading='require_approval'`](../capabilities/on-demand.md#requiring-approval-to-load) only
+goes through when a [`HandleDeferredToolCalls`](tools.md#deferred-and-approval-required-tools) handler
+approves it inline. Without one, the load fails with an error result that says it requires approval,
+and the capability stays unloaded.
+
 An [on-demand capability](../capabilities/on-demand.md) below `'operator'` isn't listed in a session's catalog: a
 regular run sends its catalog entry as a block of framed data, which a session has no channel for, so the model there
 only loads it by an `id` it learns elsewhere (see [lowered capabilities](../capabilities/custom.md) and the

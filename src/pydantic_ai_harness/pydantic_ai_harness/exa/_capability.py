@@ -8,6 +8,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING
 
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.native_tools import AbstractNativeTool
 from pydantic_ai.tools import AgentDepsT, Tool
@@ -274,7 +275,7 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
         native: bool = False,
         id: str | None = 'exa_search',
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         num_results: int | None = None,
         include_deep_search: bool | None = None,
     ) -> ExaSearch[AgentDepsT]:

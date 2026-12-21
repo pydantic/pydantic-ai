@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from genai_prices.types import PriceCalculation
 
     from pydantic_ai._run_context import RunContext
-    from pydantic_ai.capabilities.abstract import AbstractCapability
+    from pydantic_ai.capabilities.abstract import AbstractCapability, DeferLoading
     from pydantic_ai.messages import (
         InstructionPart,
         ModelMessage,
@@ -760,7 +760,7 @@ class ToolsetRecord(_ComponentRecord, total=False):
 class CapabilityRecord(_ComponentRecord, total=False):
     """A capability in the `pydantic_ai.capabilities` agent run span attribute, listed under its class."""
 
-    defer_loading: bool
+    defer_loading: DeferLoading
     active: bool
     members: dict[str, list[CapabilityRecord]]
     """For a bundle of capabilities, like Harness `Coder`: the capabilities it's made of, by class."""
@@ -950,7 +950,7 @@ class _CapabilityRecorder:
         record = _component_record(cls, capability_id if recorded else None, include_content=self.include_content)
         return {
             **record,
-            'defer_loading': capability.defer_loading is True,
+            'defer_loading': capability.defer_loading,
             'active': capability_id in self.active_ids,
         }
 
@@ -964,7 +964,7 @@ class _CapabilityRecorder:
         owner_id = owner.id if recorded else None
         return {
             **_component_record(type(owner), owner_id, include_content=self.include_content),
-            'defer_loading': owner.defer_loading is True,
+            'defer_loading': owner.defer_loading,
             'active': False,
         }
 

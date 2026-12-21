@@ -14,6 +14,7 @@ from opentelemetry.util.types import AttributeValue
 from pydantic_core import to_jsonable_python
 
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import TextContent, ToolCallPart, ToolReturn
 from pydantic_ai.run import AgentRunResult
@@ -238,7 +239,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         *,
         id: str | None = None,
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         block_high_risk: bool | None = None,
         semantic_detection: bool = False,
         tools: SerializableToolSelector = 'all',

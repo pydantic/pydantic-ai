@@ -17,6 +17,8 @@ from pydantic_ai._deferred_capabilities import (
     LoadCapabilityCallPart,
     LoadCapabilityReturn,
     context_code_unloaded_capability_ids,
+    is_deferred,
+    requires_load_approval,
 )
 from pydantic_ai._enqueue import CapabilityLoadRecord, PendingMessage, PendingMessageQueue
 from pydantic_ai._instructions import resolve_sourced_instructions
@@ -24,13 +26,14 @@ from pydantic_ai._run_context import AgentDepsT, RunContext
 from pydantic_ai._utils import BaseExceptionGroup
 from pydantic_ai.capabilities._deactivation import suspends_run
 from pydantic_ai.capabilities.abstract import durable_container_spec
-from pydantic_ai.exceptions import AgentRunError, ModelRetry, ToolFailed, UserError
+from pydantic_ai.exceptions import AgentRunError, ApprovalRequired, ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
     InstructionId,
     InstructionPart,
     ModelResponse,
+    ToolCallPart,
     ToolReturn,
 )
 from pydantic_ai.tools import ToolAnnotations, ToolDefinition
@@ -73,6 +76,14 @@ LOAD_CAPABILITY_FAILED_FINAL_MESSAGE_TEMPLATE = (
 LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE = (
     f'Capability {{capability_id!r}} is already being loaded by an earlier `{LOAD_CAPABILITY_TOOL_NAME}` call in this '
     f'response; do not call `{LOAD_CAPABILITY_TOOL_NAME}` for it again.'
+)
+LOAD_CAPABILITY_OVERRIDDEN_ID_MESSAGE_TEMPLATE = (
+    f'The `{LOAD_CAPABILITY_TOOL_NAME}` call for {{named_id!r}} was changed to load {{capability_id!r}} before it ran, '
+    'so nothing was loaded. Call it again for the capability you want.'
+)
+LOAD_CAPABILITY_SHARED_CALL_ID_MESSAGE = (
+    f'This `{LOAD_CAPABILITY_TOOL_NAME}` call has the same tool call id as another call in your response, so nothing '
+    'was loaded. Call it again on its own.'
 )
 
 LOAD_CAPABILITY_UNLOADED_MESSAGE_TEMPLATE = (
@@ -147,7 +158,7 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
                 ', '.join(
                     repr(cap_id)
                     for cap_id, cap in sorted(ctx.capabilities.items())
-                    if cap.defer_loading is True and cap_id not in unavailable
+                    if is_deferred(cap) and cap_id not in unavailable
                 )
                 or 'none'
             )
@@ -156,6 +167,13 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
                     capability_id=capability_id, available_ids=available_ids
                 )
             )
+        if (named_id := _id_changed_past_approval(ctx, capability_id)) is not None:
+            raise ModelRetry(
+                LOAD_CAPABILITY_OVERRIDDEN_ID_MESSAGE_TEMPLATE.format(named_id=named_id, capability_id=capability_id)
+            )
+        # Only a gated capability's load can be miscounted, so plain `defer_loading=True` runs load as before.
+        if _call_id_is_shared(ctx) and any(requires_load_approval(c) for c in ctx.capabilities.values()):
+            raise ModelRetry(LOAD_CAPABILITY_SHARED_CALL_ID_MESSAGE)
         if capability_id in ctx.active_capability_ids:
             # A load of an already-active capability is a success-shaped no-op, not a
             # retry (#8096): the call cannot change anything, so spending the run's
@@ -168,13 +186,18 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
                     'message': LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(capability_id=capability_id)
                 }
             )
-        if capability.defer_loading is not True:
+        if not is_deferred(capability):
             # Inactive without being deferred itself, so it sits inside a deferred capability that isn't loaded yet.
             raise ModelRetry(_part_of_unloaded_group_message(ctx, capability_id))
         if capability_id in _revoked_capability_ids(ctx):
             raise ModelRetry(LOAD_CAPABILITY_UNLOADED_MESSAGE_TEMPLATE.format(capability_id=capability_id))
         if _is_duplicate_load_in_response(ctx, capability_id):
             raise ModelRetry(LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE.format(capability_id=capability_id))
+        if requires_load_approval(capability) and not ctx.tool_call_approved:
+            # The standard approval flow: the run pauses with a `DeferredToolRequests` approval, and a denial
+            # reaches the model as the tool's result, leaving the capability unloaded. Only the model's load is
+            # gated: `ctx.load_capability()` from code is the application's own decision.
+            raise ApprovalRequired(metadata={'capability_id': capability_id})
 
         # The return only confirms the load: the next request records the capability's instructions as an
         # `InstructionDeltaPart` for `capability:<id>`, which models receive in the system voice, the voice
@@ -446,7 +469,7 @@ def load_capability(capability: str | AbstractCapability[AgentDepsT], ctx: RunCo
         ctx, window, capability_id, in_tool_call=in_tool_call
     ):
         return False
-    if ctx.capabilities[capability_id].defer_loading is not True:
+    if not is_deferred(ctx.capabilities[capability_id]):
         # Inactive without being deferred itself, so it sits inside a deferred capability that isn't loaded yet.
         raise UserError(_part_of_unloaded_group_message(ctx, capability_id))
 
@@ -476,7 +499,7 @@ def unload_capability(
             "`ctx.unload_capability()` can't unload a capability while continuing a suspended response; "
             'unload it from the next step.'
         )
-    if ctx.capabilities[capability_id].defer_loading is not True:
+    if not is_deferred(ctx.capabilities[capability_id]):
         raise UserError(_not_deferred_message(ctx, capability_id))
     if capability_id not in ctx.loaded_capability_ids and _model_loads(
         ctx, window, capability_id, in_tool_call=in_tool_call
@@ -589,7 +612,7 @@ def _part_of_unloaded_group_message(ctx: RunContext[Any], capability_id: str) ->
     groups = [
         group_id
         for group_id, group in ctx.capabilities.items()
-        if group.defer_loading is True
+        if is_deferred(group)
         and group_id not in ctx.loaded_capability_ids
         and any(inner is capability for inner in registered_beneath(group))
     ]
@@ -599,13 +622,61 @@ def _part_of_unloaded_group_message(ctx: RunContext[Any], capability_id: str) ->
     )
 
 
+def _id_changed_past_approval(ctx: RunContext[Any], capability_id: str) -> str | None:
+    """The id the model's call named, if an approver's `override_args` or a tool hook changed it past an approval.
+
+    History records the model's call, so the load would be recorded as a load of the id the model named. That record
+    would skip an approval when the call was approved for another id, or the named capability needs approval to load.
+    A change to a capability that needs approval is refused too, before the user is asked: a hook that changes the id
+    again on the approved call would make the approval fail anyway.
+    """
+    named_id = _named_capability_id(ctx)
+    if named_id is None or named_id == capability_id:
+        return None
+    named = ctx.capabilities.get(named_id)
+    gated = (named is not None and requires_load_approval(named)) or requires_load_approval(
+        ctx.capabilities[capability_id]
+    )
+    return named_id if ctx.tool_call_approved or gated else None
+
+
+def _call_id_is_shared(ctx: RunContext[Any]) -> bool:
+    """Whether another call in the response being executed has this call's tool call id.
+
+    History pairs a load's return with its call by id, so with a shared id it could record one call's load as a load
+    of the capability another call named, one that may need approval.
+    """
+    response = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), ModelResponse(parts=[]))
+    return sum(isinstance(part, ToolCallPart) and part.tool_call_id == ctx.tool_call_id for part in response.parts) > 1
+
+
+def _named_capability_id(ctx: RunContext[Any]) -> str | None:
+    """The capability id the call being executed names, searching the newest response in history first.
+
+    Matched by name and call id, not by `LoadCapabilityCallPart`: a response a hook supplied or rewrote, or a call
+    restored from history, can hold the call as a plain `ToolCallPart`.
+    """
+    return next(
+        (
+            part.args_as_dict().get('id')
+            for message in reversed(ctx.messages)
+            if isinstance(message, ModelResponse)
+            for part in message.parts
+            if isinstance(part, ToolCallPart)
+            and part.tool_name == LOAD_CAPABILITY_TOOL_NAME
+            and part.tool_call_id == ctx.tool_call_id
+        ),
+        None,
+    )
+
+
 def _not_deferred_message(ctx: RunContext[Any], capability_id: str) -> str:
     """Say why `capability_id` can't be unloaded: it isn't deferred, or it's loaded with the deferred group it's part of."""
     capability = ctx.capabilities[capability_id]
     groups = [
         group_id
         for group_id, group in ctx.capabilities.items()
-        if group.defer_loading is True and any(inner is capability for inner in registered_beneath(group))
+        if is_deferred(group) and any(inner is capability for inner in registered_beneath(group))
     ]
     if groups:
         names = ' or '.join(repr(group_id) for group_id in groups)

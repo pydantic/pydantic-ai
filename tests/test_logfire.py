@@ -40,6 +40,7 @@ from pydantic_ai._utils import get_traceparent
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    Capability,
     HandleDeferredToolCalls,
     Hooks,
     ProcessHistory,
@@ -1578,6 +1579,27 @@ def test_instrument_all():
 
     Agent.instrument_all(False)
     assert resolve() is None
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_capability_needing_approval_to_load_is_recorded_as_deferred(capfire: CaptureLogfire) -> None:
+    """A `defer_loading='require_approval'` capability records `'require_approval'` on the run span's capability record.
+
+    This is not a VCR test: it checks which attributes the run's spans carry, which no provider response changes.
+    """
+    browser = Capability[object](id='browser', description='A browser.', defer_loading='require_approval')
+    agent = Agent(
+        model=FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])),
+        capabilities=[browser, Instrumentation(settings=InstrumentationSettings())],
+    )
+
+    await agent.run('Hello')
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    agent_run_span = next(s for s in spans if s['name'] == 'invoke_agent agent')
+    assert agent_run_span['attributes']['pydantic_ai.capabilities']['pydantic_ai.capabilities.Capability'] == [
+        {'id': 'browser', 'defer_loading': 'require_approval', 'active': False}
+    ]
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')

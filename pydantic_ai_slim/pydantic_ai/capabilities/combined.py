@@ -13,7 +13,7 @@ import anyio
 from pydantic import ValidationError
 from typing_extensions import TypeIs
 
-from pydantic_ai._deferred_capabilities import context_code_unloaded_capability_ids
+from pydantic_ai._deferred_capabilities import context_code_unloaded_capability_ids, is_deferred
 from pydantic_ai._enqueue import (
     MessagesSnapshot,
     PendingMessageQueue,
@@ -259,7 +259,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
 
     def apply(self, visitor: Callable[[AbstractCapability[AgentDepsT]], None]) -> None:
         # Like a wrapper, a deferred group is registered itself, ahead of its children.
-        if self.defer_loading is True:
+        if is_deferred(self):
             visitor(self)
         for cap in self.capabilities:
             cap.apply(visitor)
@@ -274,7 +274,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         [`AbstractCapability.visit_and_replace`][pydantic_ai.capabilities.AbstractCapability.visit_and_replace]
         for the tree-walking contract.
         """
-        if self.defer_loading is True and (replacement := visitor(self)) is not self:
+        if is_deferred(self) and (replacement := visitor(self)) is not self:
             # Replacing or removing it takes its children with it, as for a wrapper.
             return replacement
         new_caps: list[AbstractCapability[AgentDepsT]] = []
@@ -387,18 +387,18 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
 
     @property
     def _can_supply_model(self) -> bool:
-        return any(c.defer_loading is not True and c._can_supply_model for c in self._dispatch)
+        return any(not is_deferred(c) and c._can_supply_model for c in self._dispatch)
 
     @property
     def _can_wrap_model(self) -> bool:
         return type(self).get_wrapper_model is not CombinedCapability.get_wrapper_model or any(
-            c.defer_loading is not True and c._can_wrap_model for c in self._dispatch
+            not is_deferred(c) and c._can_wrap_model for c in self._dispatch
         )
 
     @property
     def _can_wrap_toolset(self) -> bool:
         return type(self).get_wrapper_toolset is not CombinedCapability.get_wrapper_toolset or any(
-            c.defer_loading is not True and c._can_wrap_toolset for c in self._dispatch
+            not is_deferred(c) and c._can_wrap_toolset for c in self._dispatch
         )
 
     @property
@@ -559,7 +559,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         lowered = {id(source.capability) for source in self._lowered_instruction_sources()}
         for capability in self._ordered_instruction_sources():
             # A capability below operator authority states its instructions in history instead.
-            if capability.defer_loading is not True and id(capability) not in lowered:
+            if not is_deferred(capability) and id(capability) not in lowered:
                 instructions.extend(capability._collect_instructions())
         return instructions
 
@@ -578,7 +578,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             sources = children
         else:
             sources = [*super()._lowered_instruction_sources(), *self._replace_lowered_instructions(children)]
-        if self.defer_loading is True:
+        if is_deferred(self):
             # A deferred group's members stay classified as lowered, so loading the group never promotes their text to
             # the group's authority, but each states its block only once the group is loaded.
             return [replace(source, gate=self) for source in sources]
@@ -625,7 +625,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         model: AgentModel[AgentDepsT] | None = None
         default: AgentModel[AgentDepsT] | None = None
         for capability in self._dispatch:
-            if capability.defer_loading is not True and (capability_model := capability.get_model()) is not None:
+            if not is_deferred(capability) and (capability_model := capability.get_model()) is not None:
                 if capability._model_is_default():
                     default = capability_model
                 else:
@@ -634,9 +634,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
 
     @property
     def has_resolve_model_id(self) -> bool:
-        return any(
-            capability.defer_loading is not True and capability.has_resolve_model_id for capability in self._dispatch
-        )
+        return any(not is_deferred(capability) and capability.has_resolve_model_id for capability in self._dispatch)
 
     async def resolve_model_id(
         self,
@@ -645,7 +643,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         model_id: KnownModelName | str,
     ) -> Model | None:
         for capability in self._dispatch:
-            if capability.defer_loading is True:
+            if is_deferred(capability):
                 continue
             if (model := await capability.resolve_model_id(ctx, model_id=model_id)) is not None:
                 return model
@@ -659,7 +657,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> ModelSettings | None:
         settings: ModelSettings | None = None
         for capability in self._dispatch:
-            if capability.defer_loading is True:
+            if is_deferred(capability):
                 continue
             settings = merge_request_settings(settings, await capability.resolve_model_settings(ctx, model=model))
         return settings
@@ -693,7 +691,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         native_tools: list[AgentNativeTool[AgentDepsT]] = []
         for capability in self._dispatch:
             cap_native_tools = capability.get_native_tools() or []
-            if capability.defer_loading is not True:
+            if not is_deferred(capability):
                 native_tools.extend(cap_native_tools)
                 continue
 
@@ -723,7 +721,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         wrapped = toolset
         any_wrapped = False
         for capability in reversed(self._dispatch):
-            if capability.defer_loading is True and _gates_deferred_wrappers.get():
+            if is_deferred(capability) and _gates_deferred_wrappers.get():
                 # Unlike a wrapper model, a deferred capability's wrapper keeps applying before it loads: one that
                 # hides or guards the agent's tools must not stop doing so. The gate keeps the tools it adds hidden
                 # until the load, or skips a wrapper that only moves the agent's tools behind its own.
@@ -746,7 +744,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     def get_wrapper_model(self, model: Model) -> Model | None:
         wrapped = model
         for capability in reversed(self._dispatch):
-            if capability.defer_loading is not True and (result := capability.get_wrapper_model(wrapped)) is not None:
+            if not is_deferred(capability) and (result := capability.get_wrapper_model(wrapped)) is not None:
                 wrapped = result
         return wrapped if wrapped is not model else None
 
@@ -1714,7 +1712,7 @@ def is_deferred_group(capability: AbstractCapability[Any]) -> TypeIs[CombinedCap
     `id` is kept too, so the run rejects the missing `id` rather than silently merging its children
     in, undeferred.
     """
-    return isinstance(capability, CombinedCapability) and capability.defer_loading is True
+    return isinstance(capability, CombinedCapability) and is_deferred(capability)
 
 
 _gates_deferred_wrappers: ContextVar[bool] = ContextVar(
@@ -1746,7 +1744,7 @@ def _wraps_toolset_while_deferred(capability: AbstractCapability[Any]) -> bool:
     if isinstance(capability, WrapperCapability):
         return _wraps_toolset_while_deferred(capability.wrapped)
     return isinstance(capability, CombinedCapability) and any(
-        (child.defer_loading is True and child._can_wrap_toolset) or _wraps_toolset_while_deferred(child)  # pyright: ignore[reportPrivateUsage]
+        (is_deferred(child) and child._can_wrap_toolset) or _wraps_toolset_while_deferred(child)  # pyright: ignore[reportPrivateUsage]
         for child in capability._dispatch  # pyright: ignore[reportPrivateUsage]
     )
 
@@ -1777,7 +1775,7 @@ def _settings_entry(
     cap_settings: ModelSettings | Callable[[RunContext[AgentDepsT]], ModelSettings],
 ) -> ModelSettings | Callable[[RunContext[AgentDepsT]], ModelSettings]:
     """A child's settings as an entry in the merge chain, evaluated against the child's own context."""
-    if capability.defer_loading is True:
+    if is_deferred(capability):
         # Request-only settings can be lazy without changing prompt/tool schemas.
         # Keep them in place so loaded capabilities preserve merge order.
         def deferred_settings(ctx: RunContext[AgentDepsT]) -> ModelSettings:
@@ -1926,7 +1924,7 @@ def _ctx_for_active_cap(
     capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]
 ) -> RunContext[AgentDepsT] | None:
     capability_active = _capability_active(capability, ctx)
-    if capability.defer_loading is True and not capability_active:
+    if is_deferred(capability) and not capability_active:
         return None
     return _replace_capability_context(ctx, capability=capability, capability_active=capability_active)
 
@@ -2001,7 +1999,7 @@ def _capability_active(capability: AbstractCapability[AgentDepsT], ctx: RunConte
     authorizes the call from. Reading the narrower `active_capability_ids` here would let a tool the
     gate admits on anchored evidence execute without its owner's `prepare_tools` ever running.
     """
-    if capability.defer_loading is not True:
+    if not is_deferred(capability):
         return True
 
     # Deferred capabilities are required to have an explicit `id` (enforced in

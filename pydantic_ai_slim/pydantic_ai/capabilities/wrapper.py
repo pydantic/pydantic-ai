@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Self
 
 from pydantic import ValidationError
 
+from pydantic_ai._deferred_capabilities import is_deferred, requires_load_approval
 from pydantic_ai._instructions import AgentInstructions, SourcedInstruction, normalize_instructions
 from pydantic_ai._utils import aclose_all, await_maybe, replace_no_init
 from pydantic_ai.exceptions import ModelRetry
@@ -120,10 +121,11 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
             self._adopted_wrapped_id = True
             self.id = self.wrapped.id
             self.defer_loading = self.wrapped.defer_loading
-        elif self.wrapped.defer_loading is True:
+        elif is_deferred(self.wrapped) and not requires_load_approval(self):
             # An `id` of its own makes the wrapper its own capability, but its tools are still the
-            # wrapped capability's, so it carries the deferral over rather than revealing them early.
-            self.defer_loading = True
+            # wrapped capability's, so it carries the deferral over rather than revealing them early,
+            # and the approval its load needs with it: `'require_approval'` is the stricter value.
+            self.defer_loading = self.wrapped.defer_loading
 
     def _derived_id_source(self) -> str | None:
         # A wrapper that adopted the wrapped capability's `id` is that capability under the same
@@ -188,7 +190,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         deferred too, whether it adopted the group's `id` or carried its deferral over to its own, so
         only the wrapper is registered for the pair.
         """
-        return capability is self.wrapped and capability.defer_loading is True and self.defer_loading is True
+        return capability is self.wrapped and is_deferred(capability) and is_deferred(self)
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
@@ -419,7 +421,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         # container's children, which the relay leaves out, each state their own. One that took `get_instructions` over
         # decides what they say instead, but not what their toolsets say, which is still stated.
         if not wrappers_relay and (
-            self.defer_loading is True or (self._authority_ceiling is None and self._effective_authority != 'operator')
+            is_deferred(self) or (self._authority_ceiling is None and self._effective_authority != 'operator')
         ):
             # Before it relayed them, a wrapper below operator authority stated only its own block, and a deferred one
             # nothing, not even once loaded and whatever lowered it, so a run recorded then left out what the wrapped
@@ -433,7 +435,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         if type(self).get_instructions is not WrapperCapability.get_instructions:
             sources = self._replace_lowered_instructions(sources)
         sources = [*super()._lowered_instruction_sources(), *sources]
-        if self.defer_loading is True:
+        if is_deferred(self):
             # Like a deferred group's members, the wrapped tree's lowered capabilities stay classified as lowered, so
             # loading the wrapper never promotes their text to its authority, but each states its block only once
             # the wrapper is loaded.

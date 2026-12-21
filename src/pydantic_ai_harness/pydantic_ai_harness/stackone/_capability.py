@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
@@ -160,7 +161,7 @@ class StackOne(AbstractCapability[AgentDepsT]):
         *,
         id: str | None = None,
         description: str | None = _DEFAULT_DESCRIPTION,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         api_key: str | None = None,
         base_url: str = STACKONE_BASE_URL,
         actions: str | Sequence[str] = (),

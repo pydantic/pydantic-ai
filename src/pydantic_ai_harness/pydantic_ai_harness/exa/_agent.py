@@ -16,6 +16,7 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.exceptions import CallDeferred, ModelRetry
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, DeferredToolResults, RunContext
@@ -510,7 +511,7 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
         guidance: str | None = None,
         id: str | None = 'exa_agent',
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         timeout_ms: int | None = None,
     ) -> ExaAgent[AgentDepsT]:
         """Construct the capability from serializable spec options.

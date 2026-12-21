@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel
 
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness.browser_use._model import ChatModelInput, resolve_chat_model
 from pydantic_ai_harness.browser_use._settings import BrowserAgentSettings
@@ -402,7 +403,7 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
         browser_use_telemetry: bool = False,
         id: str | None = None,
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
     ) -> BrowserUse[AgentDepsT]:
         """Construct the capability from serializable spec options.
 

@@ -11,6 +11,7 @@ from typing_extensions import TypeIs, deprecated
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.tools import AgentDepsT
 
+from .abstract import DeferLoading
 from .deferred_tool_handler import (
     HandleDeferredToolCalls,
     _Handler,  # pyright: ignore[reportPrivateUsage]
@@ -39,7 +40,7 @@ class RequestInput(HandleDeferredToolCalls[AgentDepsT]):
         name: str = 'deferred_tool_calls',
         id: str | None = None,
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
     ) -> None:
         super().__init__(ask, timeout=timeout, name=name, id=id, description=description, defer_loading=defer_loading)
 

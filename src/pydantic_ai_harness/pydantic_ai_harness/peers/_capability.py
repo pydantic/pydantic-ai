@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Self, overload
 from weakref import ReferenceType, WeakKeyDictionary, ref
 
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler, on_event
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import EnqueuedMessagesEvent, ModelResponse
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -79,7 +80,7 @@ class Peers(AbstractCapability[AgentDepsT]):
             max_listed: int = 30,
             id: str | None = 'peers',
             description: str | None = None,
-            defer_loading: bool = False,
+            defer_loading: DeferLoading = False,
         ) -> None: ...
 
         @overload
@@ -93,7 +94,7 @@ class Peers(AbstractCapability[AgentDepsT]):
             max_listed: int = 30,
             id: str | None = 'peers',
             description: str | None = None,
-            defer_loading: bool = False,
+            defer_loading: DeferLoading = False,
         ) -> None: ...
 
         def __init__(
@@ -107,7 +108,7 @@ class Peers(AbstractCapability[AgentDepsT]):
             max_listed: int = 30,
             id: str | None = 'peers',
             description: str | None = None,
-            defer_loading: bool = False,
+            defer_loading: DeferLoading = False,
         ) -> None: ...
 
     def __post_init__(self) -> None:

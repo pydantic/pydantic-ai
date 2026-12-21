@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic_ai import AbstractToolset
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, ToolSearch
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.tools import AgentDepsT, ToolSelector
 from pydantic_ai_harness._code_tools import check_native_capabilities
 from pydantic_ai_harness._from_spec import use_default_from_spec
@@ -101,7 +102,7 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
         *,
         id: str | None = None,
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         native_capabilities: tuple[()] = (),
         max_tool_calls: int = 100,
         timeout: float | None = 60.0,

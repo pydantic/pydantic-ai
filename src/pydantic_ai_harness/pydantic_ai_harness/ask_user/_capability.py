@@ -20,6 +20,7 @@ from pydantic_ai.capabilities import (
     HandleDeferredToolCalls,
     durable_operation,
 )
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.external_events import ExternalEventError, wait_for_external_event
 from pydantic_ai.messages import ToolCallPart
@@ -138,7 +139,7 @@ class AskUser(AbstractCapability[AgentDepsT]):
             timeout: float | None = None,
             id: str | None = 'ask_user',
             description: str | None = None,
-            defer_loading: bool = False,
+            defer_loading: DeferLoading = False,
         ) -> None: ...
 
         @overload
@@ -149,7 +150,7 @@ class AskUser(AbstractCapability[AgentDepsT]):
             timeout: float | None = None,
             id: str | None = 'ask_user',
             description: str | None = None,
-            defer_loading: bool = False,
+            defer_loading: DeferLoading = False,
         ) -> None: ...
 
         def __init__(
@@ -159,7 +160,7 @@ class AskUser(AbstractCapability[AgentDepsT]):
             timeout: float | None = None,
             id: str | None = 'ask_user',
             description: str | None = None,
-            defer_loading: bool = False,
+            defer_loading: DeferLoading = False,
         ) -> None: ...
 
     # Core reads this signature to generate the spec's JSON schema. Inherited, core reads `__init__`, and generating
@@ -173,7 +174,7 @@ class AskUser(AbstractCapability[AgentDepsT]):
         timeout: None = None,
         id: str | None = 'ask_user',
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
     ) -> AskUser[AgentDepsT]:
         """Build from an agent spec, where `answerer` and `timeout` can only be `None`, which defers every call."""
         return cls(answerer=answerer, timeout=timeout, id=id, description=description, defer_loading=defer_loading)

@@ -43,6 +43,7 @@ from .abstract import (
     AbstractCapability,
     AgentNode,
     CapabilityOrdering,
+    DeferLoading,
     NodeResult,
     RawOutput,
     RawToolArgs,
@@ -898,7 +899,7 @@ class Hooks(AbstractCapability[AgentDepsT]):
         ordering: CapabilityOrdering | None = None,
         id: str | None = None,
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
     ):
         self.id = id
         self.description = description

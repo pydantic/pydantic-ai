@@ -552,7 +552,7 @@ def is_a(kind: type[AbstractCapability[None]]) -> Callable[[AbstractCapability[N
 
 def on_demand_docs(leaf: AbstractCapability[None]) -> bool:
     """The on-demand `docs` server's own deferred `MCP`, not `MCPPlugin`'s static one."""
-    return isinstance(leaf, MCP) and leaf.id == 'mcp_docs' and leaf.defer_loading
+    return isinstance(leaf, MCP) and leaf.id == 'mcp_docs' and leaf.defer_loading is not False
 
 
 def mount(granted: Sequence[AgentCapability[None]]) -> str | None:
