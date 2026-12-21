@@ -555,7 +555,10 @@ Gotchas:
   `id` and `tools=[]`, so its deferred handler doesn't approve the commands held for the person.
 - `mode` may be a function of the run context, read on every call. `PermissionDecision(remember=True)`
   skips asking about the same tool and command, path, or `read_only=False` call arguments for the rest of the conversation, via the caller-ownable
-  `remembered` set; inside durable execution it is kept in the message history instead.
+  `remembered` set; inside durable execution it is kept in the message history instead. It holds only in the
+  workspace it was given in; in-process, a file write's also holds only for the file it reached, symlinks followed.
+- An `'ask'` or `'deny'` rule's `args={'path': ...}` glob on a `FileSystem` tool also matches the resolved file
+  (working directory joined, symlinks followed); an `'allow'` glob matches only the path as given.
 - Delegates are only checked when `Permissions` reaches them: pass it in `SubAgents(shared_capabilities=[...])`.
 - Each decision is recorded on core's `execute_tool` span as `pydantic_ai.permissions.decision`, `.source`
   (`rule`, `protected`, `mode`, `approved`, `remembered`, `reviewed`) and `.mode`; `.reason` only with

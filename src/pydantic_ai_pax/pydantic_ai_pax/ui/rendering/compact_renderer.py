@@ -146,6 +146,7 @@ class CompactStreamRenderer(StreamRenderer):
 
     async def _stream_part(self, index: int, part: TextPart | ThinkingPart) -> None:
         """Start streaming a text part or fold a thinking part into the compact process block."""
+        self._compaction.cancel()
         self._end_compact_thinking()
         await self._drain()
         self.stop_loading()
@@ -191,6 +192,7 @@ class CompactStreamRenderer(StreamRenderer):
         return await super()._render_sandbox_call(event)
 
     async def _render_tool(self, event: FunctionToolCallEvent | FunctionToolResultEvent) -> None:
+        self._compaction.cancel()
         self._end_compact_thinking()
         self.stop_loading()
         if isinstance(event, FunctionToolResultEvent):
@@ -212,6 +214,7 @@ class CompactStreamRenderer(StreamRenderer):
 
     async def print_renderable(self, renderable: RenderableType) -> None:
         """Flush the current compact segment and print a standalone renderable followed by a blank line."""
+        self._compaction.cancel()
         await self._prepare_standalone_block()
         self.stop_loading()
         self.console.print(renderable)
@@ -262,6 +265,7 @@ class CompactStreamRenderer(StreamRenderer):
 
     async def finish(self) -> None:
         """Finalize the open turn's compact process block and flush the final reply."""
+        self._compaction.cancel()
         self._end_compact_thinking()
         await self._drain()
         self._flush_compact_segment(break_only=False)
@@ -272,6 +276,7 @@ class CompactStreamRenderer(StreamRenderer):
 
     async def abort(self) -> None:
         """Freeze partial output on cancellation and flush the compact process block and any buffered reply."""
+        self._compaction.cancel()
         self._end_compact_thinking()
         if self._block is not None:
             self._block.abort()
