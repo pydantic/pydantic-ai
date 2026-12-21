@@ -790,6 +790,50 @@ async def test_bedrock_data_retention_error_hint(allow_model_requests: None, str
     assert exc.hint is not None and str(exc).endswith(f'. {exc.hint}')
 
 
+async def test_bedrock_tool_name_hint_only_names_tools_sent_after_tool_choice_filter(allow_model_requests: None):
+    """A `tool_choice` subset is what Converse is sent, so the hint names only those tools, not every tool."""
+    error = ClientError(
+        {
+            'Error': {
+                'Code': 'ValidationException',
+                'Message': "1 validation error detected: Value 'admin.tools.list' at 'toolConfig.tools.0.member.toolSpec.name' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_-]+",
+            },
+            'ResponseMetadata': {
+                'RequestId': 'test-request-id',
+                'HostId': '',
+                'HTTPStatusCode': 400,
+                'HTTPHeaders': {},
+                'RetryAttempts': 0,
+            },
+        },
+        'converse',
+    )
+    model = BedrockConverseModel(
+        'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+        provider=_StubBedrockProvider(_StubBedrockClient(error)),
+        profile=BedrockModelProfile(bedrock_supports_tool_choice=True),
+    )
+    params = ModelRequestParameters(
+        output_mode='text',
+        function_tools=[
+            ToolDefinition(name='admin.tools.list'),
+            ToolDefinition(name='other.dotted.tool'),
+            ToolDefinition(name='ok_tool'),
+        ],
+    )
+
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await model.request(
+            [ModelRequest(parts=[UserPromptPart('hello')])],
+            model_request_parameters=params,
+            model_settings=BedrockModelSettings(tool_choice=['admin.tools.list', 'ok_tool']),
+        )
+
+    assert exc_info.value.hint is not None
+    assert "'admin.tools.list'" in exc_info.value.hint
+    assert 'other.dotted.tool' not in exc_info.value.hint
+
+
 async def test_bedrock_request_non_http_error(allow_model_requests: None):
     error = ClientError({'Error': {'Code': 'TestException', 'Message': 'broken connection'}}, 'converse')
     model = _bedrock_model_with_error(error)
