@@ -899,7 +899,7 @@ _(This example is complete, it can be run "as is")_
     history sends field names for it. One shape
     reloads untyped: a typed tool kind whose
     content model has a field whose serialization alias isn't a name it validates by (a
-    `serialization_alias` alone, say) comes back as a plain `ToolReturnPart` whose `typed_content` is
+    `serialization_alias` alone, say) comes back as a plain [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart] whose `typed_content` is
     the stored mapping rather than the validated model; the text sent to the model is unchanged. Add the
     serialization alias to the names the field validates by to keep it typed, next to the ones it
     already has:

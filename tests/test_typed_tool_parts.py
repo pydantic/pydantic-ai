@@ -12,6 +12,7 @@ import textwrap
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import KW_ONLY, dataclass, replace
+from datetime import date
 from typing import Any, ClassVar, Generic, Literal, NamedTuple, NotRequired, TypeVar, cast
 
 import pytest
@@ -775,6 +776,12 @@ class _AliasedDataclass:
     inner_id: int = Field(default=0, serialization_alias='innerId', validation_alias='innerId')
 
 
+@pydantic_dataclass
+class _CoercedDataclass:
+    day_count: int = Field(default=0, serialization_alias='dayCount', validation_alias='dayCount')
+    start: date = Field(default=date(2026, 1, 1), serialization_alias='startDate', validation_alias='startDate')
+
+
 class _SerOnlyWrapTD(TypedDict):
     inner: _DataclassSerOnlyInner
 
@@ -831,6 +838,58 @@ def test_pydantic_dataclass_aliased_content_reloads_stored_values() -> None:
     )
     assert isinstance(part, DataclassPart)
     assert part.typed_content == _AliasedDataclass(**{'innerId': 5})
+
+
+def test_pydantic_dataclass_coerced_field_types_reload_stored_values() -> None:
+    """Alias-keyed dataclass content whose stored spellings need coercion (numeric string,
+    ISO date) reloads typed with the coerced values: consumption compares coerced values,
+    not raw stored spellings.
+    """
+    kind = ToolKind('test', 'pydantic-dataclass-coerced', content=_CoercedDataclass)
+
+    class DataclassPart(ToolReturnPart[_CoercedDataclass], kind=kind):
+        pass
+
+    part = ToolReturnPart.narrow_type(
+        ToolReturnPart(
+            'get_outer',
+            {'dayCount': '5', 'startDate': '2026-03-04'},
+            tool_call_id='c1',
+            tool_kind='test.pydantic-dataclass-coerced',
+        )
+    )
+    assert isinstance(part, DataclassPart)
+    typed_dc = cast(_CoercedDataclass, part.typed_content)
+    assert typed_dc.day_count == 5
+    assert typed_dc.start == date(2026, 3, 4)
+
+
+def test_cyclic_content_reload_terminates() -> None:
+    """Self-referential mapping content does not hang alias detection or the consumption
+    walk: both walks track visited nodes and terminate.
+    """
+
+    class CycleOrder(BaseModel):
+        order_id: int = Field(default=0, serialization_alias='orderId', validation_alias='orderId')
+        payload: dict[str, Any] = Field(
+            default_factory=dict, serialization_alias='payloadAlias', validation_alias='payloadAlias'
+        )
+
+    kind = ToolKind('test', 'cyclic-content', content=CycleOrder)
+
+    class CyclePart(ToolReturnPart[CycleOrder], kind=kind):
+        pass
+
+    inner: dict[str, Any] = {}
+    inner['loop'] = inner
+    part = ToolReturnPart.narrow_type(
+        ToolReturnPart(
+            'get_outer', {'orderId': 1, 'payloadAlias': inner}, tool_call_id='c1', tool_kind='test.cyclic-content'
+        )
+    )
+    # The point is termination; the cyclic payload cannot validate into the shape.
+    _ = CyclePart  # the subclass registration is what narrow_type resolves through
+    assert isinstance(part, ToolReturnPart)
 
 
 def test_typeddict_wrapped_seronly_content_reloads_untyped() -> None:

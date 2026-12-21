@@ -135,6 +135,11 @@ with try_import() as openai_import_successful:
     from pydantic_ai.providers.openai import OpenAIProvider
 
 
+def _pydantic_at_least_2_13() -> bool:
+    """Whether the installed pydantic forwards nested serialization flags (2.13+)."""
+    return tuple(int(part) for part in pydantic.VERSION.split('.')[:2]) >= (2, 13)
+
+
 def test_image_url():
     image_url = ImageUrl(url='https://example.com/image.jpg')
     assert image_url.media_type == 'image/jpeg'
@@ -5091,7 +5096,7 @@ def test_tool_return_json_dump_forwards_dump_settings():
     # On pydantic 2.12 a wrap serializer's info doesn't carry these flags into a nested field,
     # so the forwarded dump can't see them there; they forward from 2.13 on.
 
-    if tuple(int(part) for part in pydantic.VERSION.split('.')[:2]) >= (2, 13):
+    if _pydantic_at_least_2_13():
         assert 'displayName' not in part_content_of(exclude_computed_fields=True)
         assert 'displayName' not in part_content_of(round_trip=True)
         assert part_content_of(polymorphic_serialization=True)['pet'] == {'name': 'Tom', 'lives': 9}
@@ -5415,7 +5420,7 @@ def test_conversation_json_round_trip_preserves_alias_text():
     assert part.model_response_str() == '{"orderId":1,"customerName":"Ann"}'
     assert ConversationTypeAdapter.dump_json(reloaded) == dumped
 
-    if tuple(int(part_) for part_ in pydantic.VERSION.split('.')[:2]) >= (2, 13):
+    if _pydantic_at_least_2_13():
 
         class Animal(BaseModel):
             name: str
