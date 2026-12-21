@@ -23,10 +23,13 @@ from opentelemetry import baggage, trace
 from opentelemetry.context import Context
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 
-try:
-    from opentelemetry.logs import LogRecord, SeverityNumber, get_logger
-except ImportError:  # opentelemetry-api < 1.46
+if TYPE_CHECKING:
     from opentelemetry._logs import LogRecord, SeverityNumber, get_logger
+else:
+    try:
+        from opentelemetry.logs import LogRecord, SeverityNumber, get_logger
+    except ImportError:  # `opentelemetry-api` < 1.46
+        from opentelemetry._logs import LogRecord, SeverityNumber, get_logger
 
 from .evaluators.evaluator import EvaluationResult, EvaluatorFailure
 from .evaluators.spec import EvaluatorSpec
