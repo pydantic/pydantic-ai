@@ -62,7 +62,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import AgentStreamEvent
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import DeferredToolResults, ToolDefinition
 from pydantic_graph import End
 
 from ._inline_snapshot import snapshot
@@ -652,6 +652,52 @@ async def test_inline_approved_tool_runs_out_of_output_retries():
     async def assemble(ctx: RunContext) -> str:
         await ctx.submit_output('submit_invoice', {'order_id': 'ord_1', 'total': 'lots'})
         return 'assembled'  # pragma: no cover
+
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(0\)') as exc_info:
+        await agent.run('go')
+
+    assert (exc_info.value.tool_name, exc_info.value.max_retries) == ('submit_invoice', 0)
+
+
+async def test_inline_approved_tool_runs_out_of_output_retries_with_calls_still_deferred():
+    """An exhausted inline submission raises instead of pausing on the calls still deferred.
+
+    The handler approves only the submitting tool, so another approval stays pending and the step's
+    provisional final result is the `DeferredToolRequests` pause. That pause is not a winning output,
+    so the submission's exhaustion ends the run. No provider can be made to send this on demand, so
+    this is a unit test driven by `FunctionModel`, not a VCR test.
+    """
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('assemble', {}, tool_call_id='call-a'),
+                    ToolCallPart('other', {}, tool_call_id='call-b'),
+                ]
+            )
+        return ModelResponse(  # pragma: no cover
+            parts=[ToolCallPart('submit_invoice', {'order_id': 'ord_1', 'total': 1}, tool_call_id='call-2')]
+        )
+
+    def approve_first(ctx: RunContext, requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(approvals={requests.approvals[0].tool_call_id: True})
+
+    agent = Agent(
+        FunctionModel(model),
+        output_type=[ToolOutput(Invoice, name='submit_invoice'), DeferredToolRequests],
+        retries={'output': 0},
+        capabilities=[HandleDeferredToolCalls(handler=approve_first)],
+    )
+
+    @agent.tool(requires_approval=True)
+    async def assemble(ctx: RunContext) -> str:
+        await ctx.submit_output('submit_invoice', {'order_id': 'ord_1', 'total': 'lots'})
+        return 'assembled'  # pragma: no cover
+
+    @agent.tool_plain(requires_approval=True)
+    def other() -> str:  # pragma: no cover
+        return 'other'
 
     with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(0\)') as exc_info:
         await agent.run('go')

@@ -117,6 +117,7 @@ A reviewer of a PR that touches the area verifies:
 
 - New public run surface: a run method, a `run()` / `iter()` keyword argument, a field on `AgentRun`, `AgentRunResult`, `StreamedRunResult` or `RunContext`, a new exception class, or a new `end_strategy`.
 - A change to a default: `end_strategy`, retry counts, `UsageLimits`, output mode resolution.
+- Per-tool output exhaustion ordering under `'early'`/`'graceful'` against a valid sibling output in the same response ([#19007](https://github.com/pydantic/pydantic-ai/issues/19007)): don't build on how it interacts today until decided.
 - A new way to end a run (another pause type) or a new kind of retry.
 - Any change to what counts as a request or to how usage is attributed.
 - A new run-boundary engine (a durable runtime, a realtime session) that drives the graph itself.

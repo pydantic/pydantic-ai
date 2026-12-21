@@ -717,7 +717,8 @@ class OutputRetriesExceeded(UnexpectedModelBehavior):
     the model made up: it is text written by the model.
     """
     max_retries: int
-    """The retry limit that was exceeded: the output tool's own limit, or the agent's output retries otherwise."""
+    """The limit that ran out: the output tool's `max_retries` for a per-tool exhaustion, or the run's
+    output budget when the shared budget ran out first."""
     last_cause: ToolRetryCause | RetryFeedbackCause
     """Why the last output had to be retried, as the `cause` of its [`RetryInfo`][pydantic_ai.messages.RetryInfo]:
     for example `'no_output'` when the response had no output, `'validation_error'` or `'model_retry'`."""

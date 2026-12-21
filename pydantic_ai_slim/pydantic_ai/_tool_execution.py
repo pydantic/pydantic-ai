@@ -961,6 +961,14 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 self._apply_retry_wins()
             # Deferred-call handlers may have counted output retries by submitting output.
             self._commit_output_retry_increments()
+            if (
+                self.submission_exhausted is not None
+                and self.final_result is not None
+                and isinstance(self.final_result.output, DeferredToolRequests)
+            ):
+                # A pause for the calls still deferred is not a winning output: an exhausted
+                # submission from a handler-approved call ends the run instead of pausing.
+                raise self.submission_exhausted
             self._raise_if_submission_exhausted()
             # After the deferred calls are resolved, so a tool a handler approved inline that submitted is covered.
             for part, refusal in self.refused_submissions:
