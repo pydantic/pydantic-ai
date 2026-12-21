@@ -153,6 +153,12 @@ def main() -> None:
 
     model_name_literals, growing_collections = load_allowlist(args.allowlist)
     waivers = load_waivers(args.waivers)
+    # One read of the baseline's waiver directory decides every older waiver below, accepted or unused.
+    released_waivers = (
+        released_waiver_files(args.against, args.waivers)
+        if any(release_version(waiver.against) < release_version(args.against) for waiver in waivers.values())
+        else set()
+    )
     used_waivers: set[str] = set()
     failed = False
     for package, search_path in PACKAGES.items():
@@ -194,10 +200,8 @@ def main() -> None:
             # A waiver against an older release that the `--against` release doesn't hold is new since that release, as
             # when its PR waited in the merge queue across it. One the release holds shipped with its change, so the
             # finding firing again is a new change that needs a new waiver.
-            unreleased = (
-                waiver is not None
-                and release_version(waiver.against) < release_version(args.against)
-                and not is_released(args.against, path)
+            unreleased = waiver is not None and is_unreleased_waiver(
+                waiver, args.against, finding.fingerprint, released_waivers
             )
             if waiver is None or (waiver.against != args.against and not unreleased):
                 failed = True
@@ -220,7 +224,11 @@ def main() -> None:
                     f'{finding.message} Allowed by {waiver.pull_request}: {waiver.reason}',
                 )
 
-    current_waivers = {fingerprint for fingerprint, waiver in waivers.items() if waiver.against == args.against}
+    current_waivers = {
+        fingerprint
+        for fingerprint, waiver in waivers.items()
+        if waiver.against == args.against or is_unreleased_waiver(waiver, args.against, fingerprint, released_waivers)
+    }
     for fingerprint in sorted(current_waivers - used_waivers):
         failed = True
         print(f'::error::Unused API compatibility waiver for {args.against}: {fingerprint}')
@@ -241,6 +249,33 @@ def is_released(against: str, path: PurePath) -> bool:
     if result.returncode != 0:
         raise SystemExit(f'`git ls-tree {against}` failed: {result.stderr.strip()}')
     return bool(result.stdout)
+
+
+def released_waiver_files(against: str, directory: PurePath) -> set[str]:
+    """The waiver file names the `against` release holds in `directory`, from one `git ls-tree` of it.
+
+    Reading the directory once serves every older waiver, instead of one `ls-tree` per waiver. A release Git
+    can't read fails the check, as in `is_released`.
+    """
+    result = subprocess.run(
+        ['git', 'ls-tree', '-r', '--name-only', against, '--', directory.as_posix()],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise SystemExit(f'`git ls-tree {against}` failed: {result.stderr.strip()}')
+    return {PurePath(line).name for line in result.stdout.splitlines()}
+
+
+def is_unreleased_waiver(waiver: Waiver, against: str, fingerprint: str, released: set[str]) -> bool:
+    """Whether `waiver` approves a change the `against` release does not hold yet.
+
+    True only for a waiver pinned to an older release whose file that release does not hold: its change has
+    not shipped, so the approval still describes the same pending change. One the release holds shipped with
+    its change. `released` holds the waiver file names of `against`, from `released_waiver_files`.
+    """
+    return release_version(waiver.against) < release_version(against) and f'{fingerprint}.json' not in released
 
 
 def release_version(tag: str) -> tuple[int, ...]:

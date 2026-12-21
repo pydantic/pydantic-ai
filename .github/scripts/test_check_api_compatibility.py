@@ -567,18 +567,32 @@ def test_main_scopes_pax_to_public_plugin_and_app_modules(
 def test_main_rejects_unused_waiver_for_current_baseline(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):
-    # A waiver against an older release is kept but not required.
-    config = _config(
-        tmp_path, waivers={f'{"0" * 64}.json': WAIVER, f'{"1" * 64}.json': {**WAIVER, 'against': 'v2.31.0'}}
-    )
+    # An older waiver the baseline release already holds shipped with its change, so it is kept but not
+    # required. The other two were written after the release: unused current-baseline and unused older
+    # unreleased waivers both fail.
+    allowlist = _write_allowlist(tmp_path)
+    _write_waivers(tmp_path, {f'{"2" * 64}.json': {**WAIVER, 'against': 'v2.31.0'}})
+    _release(tmp_path, 'v2.32.1')
+    for name, waiver in {
+        f'{"0" * 64}.json': WAIVER,
+        f'{"1" * 64}.json': {**WAIVER, 'against': 'v2.31.0'},
+    }.items():
+        (tmp_path / 'waivers' / name).write_text(json.dumps(waiver), encoding='utf-8')
+    monkeypatch.chdir(tmp_path)
 
     monkeypatch.setattr(check_api_compatibility, 'PACKAGES', {})
-    monkeypatch.setattr('sys.argv', ['check_api_compatibility.py', '--against', 'v2.32.1', *config])
+    monkeypatch.setattr(
+        'sys.argv',
+        ['check_api_compatibility.py', '--against', 'v2.32.1', '--allowlist', str(allowlist), '--waivers', 'waivers'],
+    )
 
     with pytest.raises(SystemExit, match='1'):
         check_api_compatibility.main()
 
-    assert '::error::Unused API compatibility waiver for v2.32.1' in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert f'::error::Unused API compatibility waiver for v2.32.1: {"0" * 64}' in output
+    assert f'::error::Unused API compatibility waiver for v2.32.1: {"1" * 64}' in output
+    assert f'{"2" * 64}' not in output
 
 
 _FINGERPRINT = 'a' * 64
