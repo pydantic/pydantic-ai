@@ -1053,7 +1053,6 @@ async def test_quota_cooldown_marks_picker_rejects_exhausted_aliases_and_persist
         settings_database=store.path,
         resolve_model=resolve,
         default_model_name=lambda: _async_value('anthropic:claude-opus-5-5'),
-        model_cooldowns=reloaded_cooldowns,
     )
 
     seen_instructions: list[str] = []

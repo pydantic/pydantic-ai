@@ -590,7 +590,6 @@ def create_shell(
         default_model_name=partial(_default_model_name, store=store, fallback=agent.model),
         resolve_model=models.resolve,
         model_settings=context.model_settings,
-        model_cooldowns=process.model_cooldowns,
         composer=ask_in_composer,
         append_to_draft=lambda text: shell.append_to_draft(text),
         transcript_blocks=lambda: shell.transcript_blocks(),

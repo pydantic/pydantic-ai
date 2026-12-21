@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
+import weakref
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pydantic_ai.exceptions import ModelQuotaExceededError
@@ -17,6 +19,15 @@ if TYPE_CHECKING:
 
 _DEFAULT_QUOTA_COOLDOWN_SECONDS = 900.0
 """Fallback cooldown (15 minutes) when a `ModelQuotaExceededError` omits a reset time."""
+
+
+_BY_DATABASE: weakref.WeakValueDictionary[Path, ModelCooldowns] = weakref.WeakValueDictionary()
+"""The cooldowns bound to each settings database, which the built-in `coder` plugin reads by its host's database."""
+
+
+def cooldowns_for(database: Path) -> ModelCooldowns | None:
+    """The cooldowns the process keeps for the settings database at `database`, or `None` when none is bound."""
+    return _BY_DATABASE.get(database)
 
 
 class ModelCooldowns:
@@ -31,13 +42,17 @@ class ModelCooldowns:
         self._clock = clock
         self._resets_at: dict[str, float] = {}
         if store is not None:
-            self._load(store)
+            self._attach(store)
 
     def bind_store(self, store: SettingsStore) -> None:
         """Attach `store` when constructed without one, loading any persisted active cooldowns."""
         if self._store is None:
-            self._store = store
-            self._load(store)
+            self._attach(store)
+
+    def _attach(self, store: SettingsStore) -> None:
+        self._store = store
+        _BY_DATABASE[store.path] = self
+        self._load(store)
 
     def _load(self, store: SettingsStore) -> None:
         now = self._clock()

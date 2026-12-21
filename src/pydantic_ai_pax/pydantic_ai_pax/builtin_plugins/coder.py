@@ -70,7 +70,7 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
 )
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
-from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
+from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns, cooldowns_for
 from pydantic_ai_pax.runtime.session import (
     ClampOversizedParts,
     InheritedSelectionFallback,
@@ -673,7 +673,8 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         return tuple(names) if any(name != active for name in names) else ()
 
     def _cooldowns(self) -> ModelCooldowns | None:
-        return self.host.model_cooldowns
+        database = self.host.settings_database
+        return None if database is None else cooldowns_for(database)
 
     def _offered_model_targets(self) -> tuple[tuple[str, str], ...]:
         if self.settings.sub_agent_models:
