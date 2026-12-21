@@ -3150,6 +3150,12 @@ can be asked in denies them. Commands are matched by their words, so one that bu
 `cd .pax && ...` or a script the agent wrote, or a relative path after an approved `cd` into such a folder, is not caught: like the command patterns, this is a convenience, not
 a sandbox. `full` lets these run too.
 
+The question says what held the call: Pax's own settings or session records, a repository's Git config, hooks or
+remotes, the web orchestrator's state, or the folders `pax sessions` finds running sessions through, which a
+command naming the folder that holds them, as `cd` into it does, matches too. A command held without a known
+file, such as one too long to check or one naming a variable, says that it may change a protected file Pax can't
+show.
+
 The commands `auto` runs without asking reach the whole machine unless something wraps them, so the status row
 says `auto mode (no sandbox)` until a [`/workspace`](#sandboxes-workspace) conversation or, on Linux,
 [`/workspace bubblewrap`](#bubblewrap-workspace-bubblewrap) does. To add your own pre-action check alongside
