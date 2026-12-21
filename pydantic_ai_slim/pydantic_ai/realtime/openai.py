@@ -1576,6 +1576,22 @@ class OpenAIRealtimeConnection(RealtimeConnection):
         self._reconnects_used += 1
         return True
 
+    def _defer_request_in_flight(self, withdrawn: tuple[int, ...] | None) -> None:
+        """Queue the request a provider response overtook to be asked for again on the new socket, if it should be.
+
+        Neither refused nor started on the old socket, it's asked for again like one deferred, unless the user barged in
+        on the response that overtook it (then their speech took the turn, and it is lost), or its caller gave up on it
+        (`withdrawn`, see `_solicit_response`).
+        """
+        if (in_flight := self._request_in_flight) is None:
+            return
+        self._request_in_flight = None
+        if not self._in_flight_cut_off and in_flight[0] != withdrawn:
+            self._pending_response = True
+            self._deferred_response_inputs[:0] = in_flight[0]
+            self._deferred_response_answers[:0] = in_flight[1]
+        self._in_flight_cut_off = False
+
     async def _attempt_reconnect(self) -> bool:
         assert self._dial is not None
         # What the old socket hadn't acknowledged it never will; the new one acknowledges only its own sends.
@@ -1597,15 +1613,7 @@ class OpenAIRealtimeConnection(RealtimeConnection):
             # the frame reaches it, which has to consume an attempt like any other failed reconnect.
             # A request whose caller gave up on it as it went out isn't asked for again (see `_solicit_response`).
             withdrawn, self._withdrawn_request = self._withdrawn_request, None
-            if (in_flight := self._request_in_flight) is not None:
-                # Neither refused nor started on the old socket: asked for again like one deferred, unless the user
-                # barged in on the response that overtook it (then their speech took the turn, and it is lost).
-                self._request_in_flight = None
-                if not self._in_flight_cut_off and in_flight[0] != withdrawn:
-                    self._pending_response = True
-                    self._deferred_response_inputs[:0] = in_flight[0]
-                    self._deferred_response_answers[:0] = in_flight[1]
-                self._in_flight_cut_off = False
+            self._defer_request_in_flight(withdrawn)
             unstarted = (
                 self._response_active and not self._response_started and self._response_request_inputs != withdrawn
             )
