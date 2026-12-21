@@ -39,7 +39,7 @@ class ToolCallActivity:
     name: str = ''
     argument: str = ''
     has_command: bool = False
-    nested: dict[str, ToolCallActivity] = field(default_factory=dict['str', 'ToolCallActivity'])
+    nested: dict[str, ToolCallActivity] = field(default_factory=dict[str, 'ToolCallActivity'])
     line_count: int = 0
     last_line: str = ''
     lines: ShellLineBuffer = field(default_factory=ShellLineBuffer)
