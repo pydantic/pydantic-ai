@@ -8297,6 +8297,7 @@ async def test_prefect_mcp_server_keeps_one_session_per_flow(blockbuster_enabled
     assert counts == snapshot({'handshake': 1, 'tools/list': 1, 'tools/call': 2})
     # The run closed the session it held; nothing keeps the server connected between runs.
     assert not toolset.is_running
+    assert not toolset.client.is_connected()
 
 
 @pytest.mark.parametrize('blockbuster_enabled', [False])

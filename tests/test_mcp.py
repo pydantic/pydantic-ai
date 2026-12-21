@@ -1082,6 +1082,40 @@ class TestMCPToolsetIntegration:
                 assert not toolset.client.is_connected()
                 del entry, holders
 
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 has no holder task')
+    async def test_entry_cancelled_by_anyio_scope_alone_leaves_no_task_behind(self):
+        started = asyncio.Event()
+        shutdown_finished: list[bool] = []
+
+        @asynccontextmanager
+        async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+            started.set()
+            yield {}
+            await asyncio.sleep(0)
+            shutdown_finished.append(True)
+
+        toolset = MCPToolset(FastMCP('server', lifespan=lifespan))
+        scope = anyio.CancelScope()
+
+        async def enter_in_scope() -> None:
+            with scope:
+                await toolset.__aenter__()
+
+        with no_leaked_tasks():
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                entry = asyncio.create_task(enter_in_scope())
+                await started.wait()
+                holders = [t for t in asyncio.all_tasks() if t.get_name() == 'mcp-client-holder']
+                assert len(holders) == 1
+                scope.cancel()
+                await asyncio.wait((entry,))
+                assert entry.done()
+                assert shutdown_finished == [True]
+                assert holders[0].done()
+                assert not toolset.is_running
+                assert not toolset.client.is_connected()
+                del entry, holders
+
     async def test_closed_session_releases_the_run_that_opened_it(self):
         class Deps:
             pass
