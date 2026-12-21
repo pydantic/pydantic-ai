@@ -480,8 +480,17 @@ async def test_large_stdout_and_stderr_are_drained_concurrently(
         stderr = stderr[:100] + marker
     output_part = _split_parts(parts)
     assert output_part.content == f'Exit code 0\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}'
-    assert output.getvalue().count('stdout\n') == 20000
-    assert output.getvalue().count('stderr\n') == 20000
+    shown = output.getvalue()
+    if max_output_chars == 100:
+        # Everything still shows, with a line where the model's copy of each stream ends: 100 characters
+        # is 14 lines and `st`, so the marker splits the 15th line. The streams interleave around it.
+        for stream in ('stdout', 'stderr'):
+            assert f'st\n[{stream} past 100 characters is shown, not sent to the model]\n{stream[2:]}\n' in shown
+            assert shown.count(f'{stream}\n') == 19999
+    else:
+        assert 'is shown, not sent to the model' not in shown
+        assert shown.count('stdout\n') == 20000
+        assert shown.count('stderr\n') == 20000
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='uses POSIX shell syntax')

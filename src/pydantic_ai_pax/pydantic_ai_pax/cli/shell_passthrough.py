@@ -57,6 +57,10 @@ _OUTPUT_DRAIN_GRACE = 0.1
 _MAX_OUTPUT_CHARS = 100_000
 
 
+# What a captured `!` line sends, shown under its command so the transcript says what the model gets.
+_SENT = f'Exit status included; stdout and stderr cut at {_MAX_OUTPUT_CHARS:,} characters each'
+
+
 def _shell_output(command: str, *, exit_code: int | None, content: str) -> list[ModelRequestPart]:
     """A `!` line as untrusted data, its command and exit code named in the frame."""
     return [
@@ -107,6 +111,28 @@ class _ShellOutput(asyncio.SubprocessProtocol):
         if text and self.line is not None:
             self.line.output(text)
         if text and (self.line is None or self.line.echo):
+            if 0 <= remaining < len(text):
+                self._echo_cut(fd, text, remaining)
+            else:
+                self._echo(text)
+
+    def _echo_cut(self, fd: int, text: str, cut: int) -> None:
+        """Show `text` with a line where the model's copy of its stream ends, at `cut`; the rest still shows."""
+        self._echo(text[:cut])
+        if self.needs_newline:
+            self.console.print()
+        stream = 'stdout' if fd == 1 else 'stderr'
+        self.console.print(
+            f'[{stream} past {_MAX_OUTPUT_CHARS:,} characters is shown, not sent to the model]',
+            style=theme.color(theme.MUTED),
+            markup=False,
+            highlight=False,
+        )
+        self.needs_newline = False
+        self._echo(text[cut:])
+
+    def _echo(self, text: str) -> None:
+        if text:
             # A printed file may hold terminal controls; none reach the terminal live.
             self.console.print(
                 terminal_text(text, keep='\n\t\r'), end='', markup=False, highlight=False, soft_wrap=True
@@ -304,6 +330,7 @@ def _header(console: Console, command: str, line: BangLine | None, note: str) ->
     if line is None or line.echo:
         console.print(Text.assemble(('$ ', theme.color(theme.ACCENT)), command))
         console.print(note, style=theme.color(theme.MUTED))
+        console.print(_SENT, style=theme.color(theme.MUTED), highlight=False)
 
 
 def _footer(console: Console, command: str, line: BangLine | None) -> None:
@@ -313,6 +340,7 @@ def _footer(console: Console, command: str, line: BangLine | None) -> None:
         console.print(
             'Ran in the background; command and output saved for the next prompt', style=theme.color(theme.MUTED)
         )
+        console.print(_SENT, style=theme.color(theme.MUTED), highlight=False)
 
 
 async def _terminal_on_demand(

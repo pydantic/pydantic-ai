@@ -1129,7 +1129,10 @@ async def test_shell_lines_run_in_the_sandbox(checkout: Path, provider: FakeProv
     assert await shell.run() == 'exit'
 
     text = output.getvalue()
-    assert f'Runs in the Fake sandbox; command and output saved for the next prompt\n{folder}\nDone (' in text
+    assert (
+        'Runs in the Fake sandbox; command and output saved for the next prompt\n'
+        f'Exit status included; stdout and stderr cut at 100,000 characters each\n{folder}\nDone ('
+    ) in text
     assert str(checkout.resolve()) not in text
     assert '!! needs this terminal, which the Fake sandbox does not have. Nothing ran.' in text
     cut = f'{"x" * 100_000}\n[Output truncated after 100000 characters]\n'
