@@ -30,11 +30,10 @@ _MAX_ARG_CHARS = 60
 class ToolCallActivity:
     """In-flight per-call activity details attached to a foreground tool row rendered by `Tasks.rows`."""
 
+    name: str = ''
     argument: str = ''
     has_command: bool = False
-    nested_name: str = ''
-    nested_argument: str = ''
-    nested_call_id: str | None = None
+    nested: dict[str, ToolCallActivity] = field(default_factory=dict['str', 'ToolCallActivity'])
     line_count: int = 0
     last_line: str = ''
     lines: ShellLineBuffer = field(default_factory=ShellLineBuffer)
@@ -148,18 +147,21 @@ class ToolActivityTracker:
     ) -> str:
         """Format one ready foreground tool call's live-panel row using elapsed time from `Tasks`."""
         activity = self._calls.get(call_id)
+        active_nested = next(reversed(activity.nested.values())) if activity is not None and activity.nested else None
         accent, info, muted = theme.sgr(theme.ACCENT), theme.sgr(theme.INFO), theme.sgr(theme.MUTED)
         head = f'{accent}{glyph} {info}{terminal_text(tool_name, keep="")}'
-        if activity is not None and activity.argument and not activity.nested_name:
+        if activity is not None and activity.argument and active_nested is None:
             head += f' {muted}{activity.argument}'
         details = [format_duration(max(0.0, elapsed))]
-        if activity is not None:
-            if activity.nested_name:
-                nested = f'{activity.nested_name} {activity.nested_argument}'.rstrip()
-                details.append(nested)
-            if activity.has_command:
-                if status := _shell_status(activity, now=now, quiet_after=self.quiet_after):
-                    details.append(status)
+        if active_nested is not None:
+            details.append(f'{active_nested.name} {active_nested.argument}'.rstrip())
+            if active_nested.has_command and (
+                status := _shell_status(active_nested, now=now, quiet_after=self.quiet_after)
+            ):
+                details.append(status)
+        elif activity is not None and activity.has_command:
+            if status := _shell_status(activity, now=now, quiet_after=self.quiet_after):
+                details.append(status)
         row = f'{head} {muted}· {" · ".join(details)}'
         if inline_hint:
             row += f' · {accent}Ctrl+B{muted} background'
@@ -176,29 +178,23 @@ class ToolActivityTracker:
             return
         # Retain early nested state even if the parent's `FunctionToolCallEvent` arrives later.
         parent = self._calls.setdefault(parent_id, ToolCallActivity())
-        parent.nested_call_id = event.call.tool_call_id
-        parent.nested_name = one_line(event.call.tool_name)
-        parent.nested_argument = _argument_preview(FunctionToolCallEvent(event.call))
-        parent.has_command = False
-        parent.reset_shell()
+        parent.nested[event.call.tool_call_id] = ToolCallActivity(
+            name=one_line(event.call.tool_name),
+            argument=_argument_preview(FunctionToolCallEvent(event.call)),
+        )
 
     def _finish_nested(self, event: SandboxCallFinishedEvent) -> None:
         parent_id = event.result.tool_call_id.rpartition('__')[0]
         parent = self._calls.get(parent_id)
-        if parent is None or parent.nested_call_id != event.result.tool_call_id:
-            return
-        parent.nested_call_id = None
-        parent.nested_name = ''
-        parent.nested_argument = ''
-        parent.has_command = False
-        parent.reset_shell()
+        if parent is not None:
+            parent.nested.pop(event.result.tool_call_id, None)
 
     def _resolve_shell_target(self, tool_call_id: str | None) -> ToolCallActivity | None:
         if tool_call_id is not None:
             if (direct := self._calls.get(tool_call_id)) is not None:
                 return direct
-            if parent_id := tool_call_id.rpartition('__')[0]:
-                return self._calls.get(parent_id)
+            if (parent_id := tool_call_id.rpartition('__')[0]) and (parent := self._calls.get(parent_id)) is not None:
+                return parent.nested.get(tool_call_id)
             return None
         command_calls = [call for call in self._calls.values() if call.has_command]
         if len(command_calls) == 1:
@@ -209,21 +205,15 @@ class ToolActivityTracker:
         now = self.clock()
         command = _first_non_empty(event.command)
         call_id = event.tool_call_id
-        if call_id is None:
-            if (target := self._resolve_shell_target(None)) is not None:
-                target.has_command = True
-                target.argument = command or target.argument
-                target.reset_shell(now=now)
-            return
-        if parent_id := call_id.rpartition('__')[0]:
-            parent = self._calls.setdefault(parent_id, ToolCallActivity())
-            parent.nested_call_id = call_id
-            parent.nested_name = parent.nested_name or 'shell'
-            parent.nested_argument = command or parent.nested_argument
-            parent.has_command = True
-            parent.reset_shell(now=now)
-            return
-        target = self._calls.setdefault(call_id, ToolCallActivity())
+        target = self._resolve_shell_target(call_id)
+        if target is None:
+            if call_id is None:
+                return
+            if parent_id := call_id.rpartition('__')[0]:
+                parent = self._calls.setdefault(parent_id, ToolCallActivity())
+                target = parent.nested.setdefault(call_id, ToolCallActivity(name='shell'))
+            else:
+                target = self._calls.setdefault(call_id, ToolCallActivity())
         target.has_command = True
         target.argument = command or target.argument
         target.reset_shell(now=now)
@@ -233,7 +223,16 @@ class ToolActivityTracker:
             _feed_shell_output(target, event.text, now=self.clock())
 
     def _command_finished(self, event: CommandFinishedEvent) -> None:
-        if (target := self._resolve_shell_target(event.tool_call_id)) is not None and target.lines.pending:
+        target = self._resolve_shell_target(event.tool_call_id)
+        if target is None:
+            return
+        flushed = False
+        if target.lines.pending:
             if cleaned := _clip(target.lines.pending, _MAX_TAIL_CHARS):
                 target.last_line = cleaned
             target.lines.pending = ''
+            flushed = True
+        if event.line_count:
+            target.line_count = event.line_count
+        elif flushed:
+            target.line_count += 1

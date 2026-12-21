@@ -103,7 +103,7 @@ def test_shell_activity_strips_sgr_prefers_live_cr_tail_tracks_quiet_and_renamed
         == '⠦ run_bash make test · 2m 59s · quiet 45s · 7 lines'
     )
 
-    # `CommandFinishedEvent` flushes any partial line, and `FunctionToolResultEvent` clears the call.
+    # `CommandFinishedEvent` flushes any partial line, counting it when `line_count` is None and adopting authoritative `line_count` when set.
     now[0] = 235.0
     tracker.observe(CommandOutputEvent(tool_call_id='c1', text='final chunk'))
     tracker.observe(
@@ -113,18 +113,34 @@ def test_shell_activity_strips_sgr_prefers_live_cr_tail_tracks_quiet_and_renamed
     )
     assert (
         Text.from_ansi(tracker.format_foreground_row('c1', 'run_bash', glyph='⠦', elapsed=135.0, now=now[0])).plain
-        == '⠦ run_bash make test · 2m 15s · final chunk · 7 lines'
+        == '⠦ run_bash make test · 2m 15s · final chunk · 8 lines'
     )
-    # Whitespace-only pending line on `CommandFinishedEvent` does not overwrite `last_line`.
+    # Authoritative `line_count` replaces the local count; whitespace pending does not overwrite `last_line`.
     tracker.observe(CommandOutputEvent(tool_call_id='c1', text='   '))
+    tracker.observe(
+        CommandFinishedEvent(
+            tool_call_id='c1',
+            pid=10,
+            exit_code=0,
+            output_path='/tmp/out',
+            status_path='/tmp/status',
+            truncated=False,
+            line_count=12,
+        )
+    )
+    assert (
+        Text.from_ansi(tracker.format_foreground_row('c1', 'run_bash', glyph='⠦', elapsed=135.0, now=now[0])).plain
+        == '⠦ run_bash make test · 2m 15s · final chunk · 12 lines'
+    )
+    # `CommandFinishedEvent` with no pending line and `line_count=None` leaves the count unchanged.
     tracker.observe(
         CommandFinishedEvent(
             tool_call_id='c1', pid=10, exit_code=0, output_path='/tmp/out', status_path='/tmp/status', truncated=False
         )
     )
     assert (
-        'final chunk'
-        in Text.from_ansi(tracker.format_foreground_row('c1', 'run_bash', glyph='⠦', elapsed=135.0, now=now[0])).plain
+        Text.from_ansi(tracker.format_foreground_row('c1', 'run_bash', glyph='⠦', elapsed=135.0, now=now[0])).plain
+        == '⠦ run_bash make test · 2m 15s · final chunk · 12 lines'
     )
 
     tracker.observe(FunctionToolResultEvent(part=ToolReturnPart('run_bash', 'ok', tool_call_id='c1')))
@@ -167,14 +183,51 @@ def test_run_code_nested_calls_and_eager_nested_reconciliation() -> None:
         Text.from_ansi(tracker.format_foreground_row('rc1', 'run_code', glyph='⠦', elapsed=397.0, now=now[0])).plain
         == '⠦ run_code · 6m 37s · read_file src/app.py'
     )
-    # Unrelated finish / malformed IDs without `__` are ignored cleanly.
+    # Unrelated finish / malformed IDs without `__` or unknown parent are ignored cleanly.
     tracker.observe(SandboxCallStartedEvent(call=ToolCallPart('read_file', {}, tool_call_id='no_parent')))
+    tracker.observe(SandboxCallFinishedEvent(result=ToolReturnPart('read_file', 'ok', tool_call_id='missing__1')))
     tracker.observe(SandboxCallFinishedEvent(result=ToolReturnPart('read_file', 'ok', tool_call_id='rc1__wrong')))
     tracker.observe(SandboxCallFinishedEvent(result=ToolReturnPart('read_file', 'ok', tool_call_id='rc1__2')))
     assert (
         Text.from_ansi(tracker.format_foreground_row('rc1', 'run_code', glyph='⠦', elapsed=397.0, now=now[0])).plain
         == '⠦ run_code · 6m 37s'
     )
+
+    # Concurrent nested shell calls keep isolated output buffers; finishing the newer one reveals the still-running earlier one.
+    tracker.observe(SandboxCallStartedEvent(call=ToolCallPart('shell', {'command': 'pytest a'}, tool_call_id='rc1__a')))
+    tracker.observe(CommandStartedEvent(tool_call_id='rc1__a', command='pytest a', pid=101))
+    tracker.observe(CommandOutputEvent(tool_call_id='rc1__a', text='a line 1\n'))
+    tracker.observe(CommandStartedEvent(tool_call_id='rc1__b', command='pytest b', pid=102))
+    tracker.observe(CommandOutputEvent(tool_call_id='rc1__b', text='b line 1\n'))
+    tracker.observe(CommandOutputEvent(tool_call_id='rc1__a', text='a line 2\n'))
+    assert (
+        Text.from_ansi(tracker.format_foreground_row('rc1', 'run_code', glyph='⠦', elapsed=397.0, now=now[0])).plain
+        == '⠦ run_code · 6m 37s · shell pytest b · b line 1 · 1 line'
+    )
+    tracker.observe(SandboxCallFinishedEvent(result=ToolReturnPart('shell', 'ok', tool_call_id='rc1__b')))
+    assert (
+        Text.from_ansi(tracker.format_foreground_row('rc1', 'run_code', glyph='⠦', elapsed=397.0, now=now[0])).plain
+        == '⠦ run_code · 6m 37s · shell pytest a · a line 2 · 2 lines'
+    )
+    tracker.observe(SandboxCallFinishedEvent(result=ToolReturnPart('shell', 'ok', tool_call_id='rc1__a')))
+
+    # A top-level provider-assigned call ID containing `__` attaches directly to that call, not a synthetic parent.
+    tracker.observe(FunctionToolCallEvent(part=ToolCallPart('shell', {}, tool_call_id='prov__top')))
+    tracker.observe(CommandStartedEvent(tool_call_id='prov__top', command='make build', pid=200))
+    tracker.observe(CommandOutputEvent(tool_call_id='prov__top', text='compiling\n'))
+    assert (
+        Text.from_ansi(tracker.format_foreground_row('prov__top', 'shell', glyph='⠦', elapsed=4.0, now=now[0])).plain
+        == '⠦ shell make build · 4s · compiling · 1 line'
+    )
+    tracker.observe(FunctionToolResultEvent(part=ToolReturnPart('shell', 'ok', tool_call_id='prov__top')))
+
+    # Standalone `CommandStartedEvent` without prior `FunctionToolCallEvent` creates a direct entry.
+    tracker.observe(CommandStartedEvent(tool_call_id='direct_sh', command='echo direct', pid=201))
+    assert (
+        Text.from_ansi(tracker.format_foreground_row('direct_sh', 'shell', glyph='⠦', elapsed=2.0, now=now[0])).plain
+        == '⠦ shell echo direct · 2s'
+    )
+    tracker.observe(FunctionToolResultEvent(part=ToolReturnPart('shell', 'ok', tool_call_id='direct_sh')))
 
     # `tool_call_id=None` shell events attach to the sole active call, and unknown explicit IDs do not bleed across calls.
     tracker.observe(FunctionToolResultEvent(part=ToolReturnPart('run_code', 'ok', tool_call_id='rc1')))
