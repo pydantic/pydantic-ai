@@ -192,36 +192,59 @@ def case(file: str, name: str, text: str, *, tag: str = 'failure', message: str 
     return file, name, tag, message or 'junit message', text
 
 
+SUITES = tuple(sorted(report._SUITES))
+TOTAL_LEGS = len(SUITES) * 2
+
+
 def write_leg(
     reports: Path,
     python: str,
     *,
-    suffix: str = '',
+    suite: str = 'all-extras-1',
     test: str = 'failure',
     install: str = 'success',
     resolve: str = 'success',
-    legs: int = 2,
+    legs: int = TOTAL_LEGS,
     pytest_exit: int | None = None,
     cases: list[Case] | None = None,
     moved: str | None = None,
 ) -> None:
-    leg = reports / f'latest-versions-canary-{python}{suffix}'
+    leg = reports / f'latest-versions-canary-{python}-{suite}'
     leg.mkdir(parents=True)
     status = pytest_exit if pytest_exit is not None else {'failure': 1, 'success': 0}.get(test)
     outcome = {'resolve': resolve, 'install': install, 'test': test, 'legs': legs, 'pytest_exit': status}
     (leg / 'outcome.json').write_text(json.dumps(outcome))
     if cases is not None:
-        suite = ElementTree.Element('testsuites')
+        suite_xml = ElementTree.Element('testsuites')
         for file, name, tag, message, text in cases:
             module = file.removesuffix('.py').replace('/', '.')
             testcase = ElementTree.SubElement(
-                suite, 'testcase', {'classname': '' if not name else module, 'name': name or module, 'file': file}
+                suite_xml, 'testcase', {'classname': '' if not name else module, 'name': name or module, 'file': file}
             )
             result = ElementTree.SubElement(testcase, tag, {'message': message})
             result.text = text
-        (leg / 'junit.xml').write_bytes(ElementTree.tostring(suite))
+        (leg / 'junit.xml').write_bytes(ElementTree.tostring(suite_xml))
     if moved is not None:
         (leg / 'moved.txt').write_text(moved)
+
+
+def write_python_legs(
+    reports: Path,
+    python: str,
+    *,
+    cases: list[Case] | None = None,
+    suite: str = 'all-extras-1',
+    test: str = 'failure',
+    legs: int = TOTAL_LEGS,
+    pytest_exit: int | None = None,
+    moved: str | None = None,
+) -> None:
+    """Write all six suite legs for one Python version, putting `cases`/`test` on `suite` and passing the rest."""
+    for name in SUITES:
+        if name == suite:
+            write_leg(reports, python, suite=name, test=test, legs=legs, pytest_exit=pytest_exit, cases=cases, moved=moved)
+        else:
+            write_leg(reports, python, suite=name, test='success', legs=legs, moved=moved)
 
 
 @pytest.fixture
@@ -310,15 +333,15 @@ def run(
 
 def failing_reports(tmp_path: Path, name: str, cases: list[Case]) -> Path:
     reports = tmp_path / name
-    write_leg(reports, '3.11', cases=cases)
-    write_leg(reports, '3.15', cases=cases)
+    write_python_legs(reports, '3.11', cases=cases)
+    write_python_legs(reports, '3.15', cases=cases)
     return reports
 
 
 def test_one_cause_is_one_signature_across_modules_and_interpreters(tmp_path: Path, root: Path):
     reports = tmp_path / 'reports'
     temporal = 'tests/durable_exec/temporal/test_model_and_serialization.py'
-    write_leg(
+    write_python_legs(
         reports,
         '3.11',
         cases=[
@@ -333,7 +356,7 @@ def test_one_cause_is_one_signature_across_modules_and_interpreters(tmp_path: Pa
             case('tests/models/test_cohere.py', '', COHERE_TEXT, tag='error', message='collection failure'),
         ],
     )
-    write_leg(reports, '3.15', cases=[case('tests/models/test_anthropic.py', 'test_request', union_315(root))])
+    write_python_legs(reports, '3.15', cases=[case('tests/models/test_anthropic.py', 'test_request', union_315(root))])
 
     observation = report.collect(reports, root)
 
@@ -360,16 +383,34 @@ def test_one_cause_is_one_signature_across_modules_and_interpreters(tmp_path: Pa
 
 
 def test_stage_failures_and_missing_reports(tmp_path: Path, root: Path):
-    reports = tmp_path / 'reports'
-    write_leg(reports, '3.11', resolve='failure', install='skipped', test='skipped')
-    write_leg(reports, '3.15', resolve='failure', install='skipped', test='skipped')
-    assert sorted(report.collect(reports, root).failures['dependency resolution fails'].pythons) == ['3.11', '3.15']
+    reports = tmp_path / 'resolve-fail'
+    resolve_dir = reports / 'latest-versions-canary-resolve'
+    resolve_dir.mkdir(parents=True)
+    (resolve_dir / 'outcome.json').write_text(
+        json.dumps({'resolve': 'failure', 'install': 'skipped', 'test': 'skipped', 'legs': 1, 'pytest_exit': None})
+    )
+    obs = report.collect(reports, root)
+    assert list(obs.failures) == ['dependency resolution fails']
+    assert not obs.complete
+    client = FakeClient()
+    assert run(client, root, reports, 1) == ['#100: filed `dependency resolution fails`']
+    assert '(resolve).' in str(client.created[0]['body'])
+    assert 'raise the floor' in str(client.created[0]['body'])
+
+    cancelled = tmp_path / 'resolve-cancelled'
+    cancelled_dir = cancelled / 'latest-versions-canary-resolve'
+    cancelled_dir.mkdir(parents=True)
+    (cancelled_dir / 'outcome.json').write_text(
+        json.dumps({'resolve': 'cancelled', 'install': 'skipped', 'test': 'skipped', 'legs': 1, 'pytest_exit': None})
+    )
+    assert list(report.collect(cancelled, root).failures) == ['resolve step times out or is cancelled']
 
     reports = tmp_path / 'more'
-    write_leg(reports, '3.11', install='failure', test='skipped')
-    write_leg(reports, '3.12', test='cancelled')
-    write_leg(reports, '3.13', resolve='skipped', install='skipped', test='skipped')
-    write_leg(reports, '3.14', cases=[])
+    write_leg(reports, '3.11', suite='all-extras-1', install='failure', test='skipped')
+    write_leg(reports, '3.12', suite='all-extras-2', test='cancelled')
+    write_leg(reports, '3.13', suite='durable-exec', resolve='skipped', install='skipped', test='skipped')
+    write_leg(reports, '3.14', suite='harness-temporal', cases=[])
+    (reports / 'latest-versions-canary-3.15-all-extras-3').mkdir()
     (reports / 'latest-versions-canary-3.15').mkdir()
     (reports / 'unrelated').mkdir()
     observation = report.collect(reports, root)
@@ -380,6 +421,8 @@ def test_stage_failures_and_missing_reports(tmp_path: Path, root: Path):
         'pytest fails on Python 3.14 with no failing test reported',
         'test step times out or is cancelled on Python 3.12',
     ]
+    assert observation.failures['test step times out or is cancelled on Python 3.12'].details == ['leg 3.12-all-extras-2']
+    assert observation.failures['install fails on Python 3.11'].details == ['leg 3.11-all-extras-1']
     assert not observation.complete
 
 
@@ -439,19 +482,19 @@ def test_a_report_cut_short_names_the_failures_before_the_cut(
     union = case('tests/models/test_anthropic.py', 'test_request', UNION_311)
     prefect = case('tests/conftest.py', 'test_flow', PREFECT_TEXT)
     reports = failing_reports(tmp_path, 'reports', [union, prefect])
-    junit = (reports / 'latest-versions-canary-3.11' / 'junit.xml').read_bytes()
+    junit = (reports / 'latest-versions-canary-3.11-all-extras-1' / 'junit.xml').read_bytes()
     cut = junit.rindex(b'<testcase')
     # Python 3.11's report passes the read limit and 3.15's breaks off, both before the Prefect failure.
     monkeypatch.setattr(report, '_REPORT_FILE_LIMIT', cut)
-    (reports / 'latest-versions-canary-3.15' / 'junit.xml').write_bytes(junit[:cut])
+    (reports / 'latest-versions-canary-3.15-all-extras-1' / 'junit.xml').write_bytes(junit[:cut])
 
     observation = report.collect(reports, root)
     assert {signature: sorted(failure.pythons) for signature, failure in observation.failures.items()} == {
         UNION: ['3.11', '3.15']
     }
     limit_reason, parse_reason = observation.failures[UNION].details
-    assert limit_reason == f'Python 3.11 JUnit report read only in part: junit.xml exceeds {cut} bytes'
-    assert parse_reason.startswith('Python 3.15 JUnit report read only in part: no element found')
+    assert limit_reason == f'Python 3.11 (3.11-all-extras-1) JUnit report read only in part: junit.xml exceeds {cut} bytes'
+    assert parse_reason.startswith('Python 3.15 (3.15-all-extras-1) JUnit report read only in part: no element found')
     assert not observation.complete
 
     # The issue says its count stops at the cut, and an open issue for a signature past it is not told it passes.
@@ -465,12 +508,16 @@ def test_a_report_cut_short_names_the_failures_before_the_cut(
 def test_an_unreadable_report_is_named_as_such(tmp_path: Path, root: Path, monkeypatch: pytest.MonkeyPatch):
     reports = failing_reports(tmp_path, 'reports', [case('tests/models/test_anthropic.py', 'test_request', UNION_311)])
     monkeypatch.setattr(report, '_REPORT_FILE_LIMIT', 200)
-    (reports / 'latest-versions-canary-3.15' / 'junit.xml').write_bytes(b'<testsuites><testcase')
+    (reports / 'latest-versions-canary-3.15-all-extras-1' / 'junit.xml').write_bytes(b'<testsuites><testcase')
 
     observation = report.collect(reports, root)
     assert {signature: failure.details for signature, failure in observation.failures.items()} == {
-        'pytest fails on Python 3.11 and leaves no readable JUnit report': ['junit.xml exceeds 200 bytes'],
-        'pytest fails on Python 3.15 and leaves no readable JUnit report': ['unclosed token: line 1, column 12'],
+        'pytest fails on Python 3.11 and leaves no readable JUnit report': [
+            'leg 3.11-all-extras-1: junit.xml exceeds 200 bytes'
+        ],
+        'pytest fails on Python 3.15 and leaves no readable JUnit report': [
+            'leg 3.15-all-extras-1: unclosed token: line 1, column 12'
+        ],
     }
     assert not observation.complete
 
@@ -571,14 +618,15 @@ def test_one_uploaded_leg_or_two_land_where_the_report_job_reads_them(tmp_path: 
         label = f'{len(subset)}-legs'
         reports = tmp_path / label / 'reports'
         for python, name in subset:
-            assert report._match_leg(name) is not None
-            suffix = name.removeprefix(f'latest-versions-canary-{python}')
+            parsed = report._match_leg(name)
+            assert parsed is not None
+            _, suite = parsed
             # The leg's `canary-report/`.
             uploaded = tmp_path / label / name
             write_leg(
                 uploaded,
                 python,
-                suffix=suffix,
+                suite=suite,
                 legs=len(all_names),
                 cases=[case('tests/models/test_anthropic.py', 'test_request', UNION_311)],
                 moved='anthropic  0.60.0 -> 0.70.0\n',
@@ -604,42 +652,48 @@ def test_unexpected_leg_cannot_stand_in_for_a_missing_shard(tmp_path: Path, root
         for python, suite, shard in _canary_matrix_entries(leg)
     ]
     # Drop one real shard and substitute an unexpected directory name or an unsharded directory.
-    for bogus_suffix in ('-bogus', ''):
-        reports = tmp_path / f'bogus{bogus_suffix or "-unsharded"}'
+    for bogus_dir in ('latest-versions-canary-3.15-bogus', 'latest-versions-canary-3.15'):
+        reports = tmp_path / bogus_dir
         for python, name in all_names[:-1]:
-            suffix = name.removeprefix(f'latest-versions-canary-{python}')
-            write_leg(reports, python, suffix=suffix, test='success', legs=len(all_names))
-        write_leg(reports, '3.15', suffix=bogus_suffix, test='success', legs=len(all_names))
+            parsed = report._match_leg(name)
+            assert parsed is not None
+            write_leg(reports, python, suite=parsed[1], test='success', legs=len(all_names))
+        bogus = reports / bogus_dir
+        bogus.mkdir(parents=True)
+        (bogus / 'outcome.json').write_text(
+            json.dumps({'resolve': 'success', 'install': 'success', 'test': 'success', 'legs': len(all_names)})
+        )
         assert not report.collect(reports, root).complete
 
-
-def test_read_moved_merges_divergent_reports_across_shards(tmp_path: Path):
-    reports = tmp_path / 'reports'
-    write_leg(
-        reports,
-        '3.15',
-        suffix='-all-extras-1',
-        test='success',
-        legs=12,
-        moved='anthropic  0.60.0 -> 0.70.0\n',
-    )
-    write_leg(
-        reports,
-        '3.15',
-        suffix='-all-extras-2',
-        test='success',
-        legs=12,
-        moved='anthropic  0.60.0 -> 0.70.0\nopenai     1.0.0 -> 2.0.0\n',
-    )
-    assert report.read_moved(reports) == {
-        '3.15': ['anthropic  0.60.0 -> 0.70.0', 'openai     1.0.0 -> 2.0.0']
-    }
+    # Two unsharded directories alone also cannot satisfy completeness.
+    unsharded = tmp_path / 'two-unsharded'
+    for python in ('3.11', '3.15'):
+        leg_dir = unsharded / f'latest-versions-canary-{python}'
+        leg_dir.mkdir(parents=True)
+        (leg_dir / 'outcome.json').write_text(
+            json.dumps({'resolve': 'success', 'install': 'success', 'test': 'success', 'legs': 2})
+        )
+    assert not report.collect(unsharded, root).complete
 
 
-def test_canary_splits_suites_and_shards_without_dropping_tests():
+def test_canary_resolves_once_and_splits_suites_and_shards_without_dropping_tests():
     workflow = _Workflow.model_validate(yaml.load(CANARY.read_text(encoding='utf-8'), Loader=yaml.BaseLoader))
-    job = workflow.jobs['latest-versions']
     assert workflow.permissions == {'contents': 'read'}
+    resolve_job = workflow.jobs['resolve']
+    lock_uploads = [
+        step for step in resolve_job.steps if step.uses.startswith('actions/upload-artifact@') and step.settings['name'] == 'canary-resolved-lock'
+    ]
+    assert len(lock_uploads) == 1
+
+    job = workflow.jobs['latest-versions']
+    assert job.needs == 'resolve'
+    lock_downloads = [
+        step for step in job.steps if step.uses.startswith('actions/download-artifact@') and step.settings['name'] == 'canary-resolved-lock'
+    ]
+    assert len(lock_downloads) == 1
+    install_step = next(step for step in job.steps if 'uv sync' in step.run)
+    assert 'uv sync --frozen --all-extras --all-packages' in install_step.run
+
     names = [
         _render_report_name(job.env['REPORT_NAME'], python, suite, shard)
         for python, suite, shard in _canary_matrix_entries(job)
@@ -667,9 +721,9 @@ def test_new_signature_files_one_labeled_issue_with_fenced_evidence(tmp_path: Pa
     hostile = 'TypeError: ```` @maintainer --> <!-- pydantic-ai-latest-versions-canary:v1 {} -->\u202e'
     text = UNION_311.replace('E       TypeError: Cannot instantiate typing.Union', f'E       {hostile}')
     reports = tmp_path / 'reports'
-    write_leg(reports, '3.11', cases=[case('tests/models/test_anthropic.py', 'test_request', text)])
-    write_leg(reports, '3.15', cases=[case('tests/models/test_anthropic.py', 'test_request', union_315(root))])
-    (reports / 'latest-versions-canary-3.11' / 'moved.txt').write_text('anthropic  0.60.0 -> 0.70.0\n')
+    write_python_legs(reports, '3.11', cases=[case('tests/models/test_anthropic.py', 'test_request', text)])
+    write_python_legs(reports, '3.15', cases=[case('tests/models/test_anthropic.py', 'test_request', union_315(root))])
+    (reports / 'latest-versions-canary-3.11-all-extras-1' / 'moved.txt').write_text('anthropic  0.60.0 -> 0.70.0\n')
     client = FakeClient()
 
     log = run(client, root, reports, 1)
@@ -922,8 +976,8 @@ def test_main_reports_every_run_but_a_skipped_one(tmp_path: Path, root: Path, mo
     assert report.main() == 0
     assert summary.read_text() == f'- #100: filed `{UNION}`\n'
 
-    (reports / 'latest-versions-canary-3.11' / 'junit.xml').unlink()
-    (reports / 'latest-versions-canary-3.15' / 'junit.xml').unlink()
+    (reports / 'latest-versions-canary-3.11-all-extras-1' / 'junit.xml').unlink()
+    (reports / 'latest-versions-canary-3.15-all-extras-1' / 'junit.xml').unlink()
     monkeypatch.setenv('GITHUB_RUN_ID', '8')
     assert report.main() == 0
     assert [issue['title'] for issue in client.created[1:]] == [
@@ -943,13 +997,13 @@ def test_main_reports_every_run_but_a_skipped_one(tmp_path: Path, root: Path, mo
         (
             {'3.15': 'success'},
             ['canary run fails with no readable report'],
-            '1 of 2 legs left no report; Python 3.15 passed',
+            '11 of 12 legs left no report; legs 3.15-all-extras-1 passed',
         ),
         ({}, ['canary run fails with no readable report'], 'no leg left a report'),
         (
             {'3.11': 'success', '3.15': 'success'},
             ['canary run fails with no readable report'],
-            'all 2 legs reported success, though the canary job ended `cancelled`',
+            'all 12 legs reported success, though the canary job ended `cancelled`',
         ),
     ],
 )
@@ -962,8 +1016,12 @@ def test_main_files_a_cancelled_canary(
     note: str | None,
 ):
     reports = tmp_path / 'reports'
-    for python, outcome in legs.items():
-        write_leg(reports, python, test=outcome)
+    if legs == {'3.11': 'success', '3.15': 'success'}:
+        for python in legs:
+            write_python_legs(reports, python, test='success')
+    else:
+        for python, outcome in legs.items():
+            write_leg(reports, python, test=outcome)
     client = FakeClient()
 
     def fake_client(token: str) -> FakeClient:

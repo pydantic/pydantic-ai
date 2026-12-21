@@ -66,7 +66,8 @@ _OPEN_PAGE_LIMIT = 10
 _CLOSED_SEARCH_LIMIT = 30
 # A maintainer decided these closes; the canary neither refiles them nor reports their passes.
 _SETTLED_CLOSES = frozenset({'not_planned', 'duplicate'})
-_LEG = re.compile(r'latest-versions-canary-(3\.\d{1,2})(?:-([a-z0-9-]+))?')
+_RESOLVE_LEG = 'latest-versions-canary-resolve'
+_LEG = re.compile(r'latest-versions-canary-(3\.\d{1,2})-([a-z0-9-]+)')
 _SUITES = frozenset({
     'all-extras-1',
     'all-extras-2',
@@ -218,22 +219,44 @@ class Tracked:
         return [*markers, (self.body, self.issue.created_at)]
 
 
-def _match_leg(name: str) -> tuple[str, str | None] | None:
+def _match_leg(name: str) -> tuple[str, str] | None:
     """Return `(python, suite)` if `name` is a recognized canary leg directory."""
     if not (match := _LEG.fullmatch(name)):
         return None
     python, suite = match.group(1), match.group(2)
-    if suite is not None and suite not in _SUITES:
+    if suite not in _SUITES:
         return None
     return python, suite
 
 
+def _resolve_failures(leg: Path) -> list[tuple[str, str, str]]:
+    try:
+        outcome = LegOutcome.model_validate_json(_read(leg / 'outcome.json'))
+    except (OSError, ValidationError):
+        return [('canary resolve job left no readable report', '', '')]
+    if outcome.resolve == 'cancelled':
+        return [('resolve step times out or is cancelled', '', '')]
+    if outcome.resolve == 'skipped':
+        return [('canary resolve job fails before its resolve step', '', '')]
+    if outcome.resolve == 'failure':
+        return [('dependency resolution fails', '', '')]
+    return []
+
+
 def collect(reports: Path, root: Path) -> Observation:
     """Reduce every leg's uploaded report to failure signatures."""
-    legs = [(parsed[0], parsed[1], leg) for leg in _children(reports) if (parsed := _match_leg(leg.name)) is not None]
+    children = _children(reports)
     failures: dict[str, Failure] = {}
+    resolve_leg = next((leg for leg in children if leg.name == _RESOLVE_LEG), None)
+    if resolve_leg is not None:
+        for signature, _, message in _resolve_failures(resolve_leg):
+            failure = failures.setdefault(signature, Failure())
+            if message and message not in failure.details:
+                failure.details.append(message)
+        return Observation(failures=failures, complete=False, reported=[], expected=1)
+    legs = [(parsed[0], parsed[1], leg) for leg in children if (parsed := _match_leg(leg.name)) is not None]
     totals: set[int] = set()
-    suites_by_python: dict[str, set[str | None]] = {}
+    suites_by_python: dict[str, set[str]] = {}
     complete = bool(legs)
     for python, suite, leg in legs:
         suites_by_python.setdefault(python, set()).add(suite)
@@ -241,7 +264,8 @@ def collect(reports: Path, root: Path) -> Observation:
             outcome = LegOutcome.model_validate_json(_read(leg / 'outcome.json'))
         except (OSError, ValidationError):
             outcome = None
-        found = _leg_failures(leg, python, outcome, root)
+        label = f'{python}-{suite}'
+        found = _leg_failures(leg, python, label, outcome, root)
         # A failed session counts only if it finished: an interrupted, internally failed or worker-starved
         # one writes JUnit for just the tests it reached, and the absent rest must not read as passes.
         # Failures not tied to a test, xdist's included, carry no test ID, as does the reason a report was
@@ -262,13 +286,12 @@ def collect(reports: Path, root: Path) -> Observation:
         failures,
         key=lambda signature: (bool(failures[signature].tests), -len(failures[signature].tests), signature),
     )
-    # Every Python version must report either the full sharded suite set or a single unsharded leg;
-    # mixing shapes or substituting an unexpected directory cannot satisfy completeness.
+    # Every Python version must report the full sharded suite set; a missing shard or an unexpected
+    # directory cannot satisfy completeness.
     all_sharded = bool(suites_by_python) and all(suites == _SUITES for suites in suites_by_python.values())
-    all_unsharded = bool(suites_by_python) and all(suites == {None} for suites in suites_by_python.values())
     return Observation(
         failures={signature: failures[signature] for signature in ranked},
-        complete=complete and totals == {len(legs)} and (all_sharded or all_unsharded),
+        complete=complete and totals == {len(legs)} and all_sharded,
         reported=[leg.name.removeprefix('latest-versions-canary-') for _, _, leg in legs],
         expected=max(totals, default=0),
     )
@@ -278,21 +301,21 @@ def _children(directory: Path) -> list[Path]:
     return sorted(directory.iterdir()) if directory.is_dir() else []
 
 
-def _leg_failures(leg: Path, python: str, outcome: LegOutcome | None, root: Path) -> list[tuple[str, str, str]]:
+def _leg_failures(leg: Path, python: str, label: str, outcome: LegOutcome | None, root: Path) -> list[tuple[str, str, str]]:
     if outcome is None:
-        return [(f'canary job on Python {python} left no readable report', '', '')]
+        return [(f'canary job on Python {python} left no readable report', '', f'leg {label}')]
     for stage, result in (('resolve', outcome.resolve), ('install', outcome.install), ('test', outcome.test)):
         if result == 'success':
             continue
         if result == 'skipped':
-            return [(f'canary job on Python {python} fails before its {stage} step', '', '')]
+            return [(f'canary job on Python {python} fails before its {stage} step', '', f'leg {label}')]
         if result == 'cancelled':
-            return [(f'{stage} step times out or is cancelled on Python {python}', '', '')]
+            return [(f'{stage} step times out or is cancelled on Python {python}', '', f'leg {label}')]
         if stage == 'resolve':
             # One universal resolution serves every interpreter, so its failure has no version.
-            return [('dependency resolution fails', '', '')]
+            return [('dependency resolution fails', '', f'leg {label}')]
         if stage == 'install':
-            return [(f'install fails on Python {python}', '', '')]
+            return [(f'install fails on Python {python}', '', f'leg {label}')]
         tests: list[tuple[str, str, str]] = []
         try:
             for failure in _test_failures(leg / 'junit.xml', root):
@@ -300,12 +323,12 @@ def _leg_failures(leg: Path, python: str, outcome: LegOutcome | None, root: Path
         except (OSError, ElementTree.ParseError) as error:
             reason = _first_line(str(error))
             if not tests:
-                return [(f'pytest fails on Python {python} and leaves no readable JUnit report', '', reason)]
+                return [(f'pytest fails on Python {python} and leaves no readable JUnit report', '', f'leg {label}: {reason}')]
             # A report past the read limit, as one with every test failing can be, or broken partway still
             # names the failures before that point. Each of their issues says its count stops there.
-            cut = f'Python {python} JUnit report read only in part: {reason}'
+            cut = f'Python {python} ({label}) JUnit report read only in part: {reason}'
             return [*tests, *((signature, '', cut) for signature in dict.fromkeys(name for name, _, _ in tests))]
-        return tests or [(f'pytest fails on Python {python} with no failing test reported', '', '')]
+        return tests or [(f'pytest fails on Python {python} with no failing test reported', '', f'leg {label}')]
     return []
 
 
@@ -428,22 +451,18 @@ def _fenced(lines: list[str]) -> str:
 
 def read_moved(reports: Path) -> dict[str, list[str]]:
     """Each Python version's report of the dependencies that moved past `uv.lock`."""
-    seen: dict[str, dict[str, None]] = {}
+    moved: dict[str, list[str]] = {}
     for leg in _children(reports):
         if (parsed := _match_leg(leg.name)) is None:
             continue
         python = parsed[0]
+        if python in moved:
+            continue
         try:
             lines = _read(leg / 'moved.txt').decode(errors='replace').splitlines()
         except OSError:
             continue
-        bucket = seen.setdefault(python, {})
-        for line in lines:
-            bucket.setdefault(_first_line(line), None)
-    moved: dict[str, list[str]] = {}
-    for python, bucket in seen.items():
-        lines = list(bucket)
-        kept = lines[:_MOVED_LINE_LIMIT]
+        kept = [_first_line(line) for line in lines[:_MOVED_LINE_LIMIT]]
         if len(lines) > _MOVED_LINE_LIMIT:
             kept.append(f'... and {len(lines) - _MOVED_LINE_LIMIT} more')
         moved[python] = kept
@@ -471,6 +490,8 @@ def _by_bot(item: Issue | Comment) -> bool:
 def _counts(failure: Failure) -> str:
     if failure.note:
         return failure.note
+    if not failure.pythons:
+        return 'resolve'
     pythons = ', '.join(sorted(failure.pythons))
     count = len(failure.tests)
     tests = f'; {count} failing test{"" if count == 1 else "s"}' if count else ''
@@ -680,7 +701,7 @@ def main() -> int:
         if not reported:
             note = 'no leg left a report'
         elif (missing := observation.expected - len(reported)) > 0:
-            note = f'{missing} of {observation.expected} legs left no report; Python {", ".join(reported)} passed'
+            note = f'{missing} of {observation.expected} legs left no report; legs {", ".join(reported)} passed'
         else:
             note = f'all {len(reported)} legs reported success, though the canary job ended `{result}`'
         failure = Failure(note=note)

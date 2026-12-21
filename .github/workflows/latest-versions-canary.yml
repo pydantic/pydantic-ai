@@ -36,10 +36,17 @@ name: Latest Versions Canary
 # invisible to a single-interpreter run, because `uv sync` and `pytest` only ever exercise the
 # marker branches the running interpreter selects — resolving every branch in `uv lock` does
 # not run them. The interior versions are left to `ci.yml`, which covers all five at the
-# bottom of the range; two here is the compromise between that coverage and the runner time
-# every tag spends on it.
+# bottom of the range.
 #
-# Each leg uploads a report: its step outcomes, its JUnit results and the dependencies that moved.
+# To keep every leg well under the 45-minute timeout and out of runner OOMs (#17628), the
+# workflow resolves once in `resolve` and then fans out to 12 test legs (2 Python endpoints ×
+# 6 suite/shard legs: `durable-exec`, `harness-temporal`, and `all-extras` across 4 shards).
+# Every leg runs a cache-less `uv sync --frozen --all-extras --all-packages` from the shared
+# lock, trading roughly 6x the install cost per tag and nightly run for bounded test runtime
+# and identical dependency versions across every shard.
+#
+# Each leg uploads a report: its step outcomes, its JUnit results and the dependencies that
+# moved (and `resolve` uploads a report of its own if resolution fails or cancels).
 # The daily run comes from `latest-versions-canary-nightly.yml`, whose report job files new
 # failures as issues. That job lives there because its callers grant this workflow only
 # `contents: read`, and a called workflow cannot request more than its caller grants.
@@ -72,9 +79,141 @@ env:
   UV_PYTHON_PREFERENCE: only-managed
 
 jobs:
+  # Resolve once for all 12 test legs so every shard tests the exact same dependency versions
+  # and produces identical `moved.txt` reports per Python version.
+  resolve:
+    name: resolve latest allowed versions
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    env:
+      REPORT_NAME: latest-versions-canary-resolve
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.7"
+          enable-cache: false
+
+      - name: Keep the committed lock to compare against
+        run: |
+          mkdir -p "${RUNNER_TEMP}/canary-lock"
+          cp uv.lock "${RUNNER_TEMP}/canary-lock/uv.lock.committed"
+
+      # Users get neither the workspace's recency quarantine nor its per-package cutoffs, so
+      # neither may bound this resolution. `UV_EXCLUDE_NEWER` and `--exclude-newer` are not a
+      # way out: both set the *global* cutoff, and a `[tool.uv.exclude-newer-package]` entry
+      # outranks it. Editing the file is also what keeps `uv lock` and `uv sync` agreeing --
+      # uv records the cutoffs in the lock and re-resolves when they differ, so a flag passed
+      # to one and not the other silently undoes the upgrade.
+      #
+      # Version *constraints* stay: the question is what the top of the range we declare
+      # looks like, not what happens with nothing declared at all.
+      - name: Drop the `exclude-newer` cutoffs
+        run: |
+          python3 - <<'PY'
+          import re
+          import tomllib
+          from pathlib import Path
+
+          pyproject = Path('pyproject.toml')
+          text = pyproject.read_text()
+          before = tomllib.loads(text)['tool']['uv']
+
+          text, globals_dropped = re.subn(r'(?m)^exclude-newer = .*\n', '', text)
+          text, tables_dropped = re.subn(r'(?ms)^\[tool\.uv\.exclude-newer-package\]\n.*?(?=^\[|\Z)', '', text)
+          pyproject.write_text(text)
+
+          # Assert on the re-parsed file rather than on the substitution counts: a cutoff that
+          # moved somewhere the patterns above don't match would otherwise leave this job
+          # resolving the same bottom-of-range that `ci.yml` already covers, and reporting green.
+          survivors = [key for key in ('exclude-newer', 'exclude-newer-package') if key in tomllib.loads(text)['tool']['uv']]
+          if survivors:
+              raise SystemExit(f'`exclude-newer` settings survived neutralization: {survivors}')
+
+          print(f'dropped exclude-newer = {before.get("exclude-newer", "<absent>")} ({globals_dropped} occurrence(s))')
+          print(f'dropped {len(before.get("exclude-newer-package", {}))} exclude-newer-package entries ({tables_dropped} table(s))')
+          PY
+          cp pyproject.toml "${RUNNER_TEMP}/canary-lock/pyproject.toml"
+
+      # `--upgrade-package` per declared dependency rather than a blanket `--upgrade`, which
+      # would also move the test tooling and red this job over findings no user can hit (see
+      # the scope note at the top). The names come from the lock's own record of each
+      # workspace member's `requires-dist`, so they cannot drift from what we publish, and no
+      # install is needed to read them.
+      - name: Resolve at the latest allowed versions
+        id: resolve
+        env:
+          UPGRADE_ARGS: ${{ runner.temp }}/upgrade-args
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          with open('uv.lock', 'rb') as f:
+              packages = tomllib.load(f)['package']
+
+          def canonical(name: str) -> str:
+              return re.sub(r'[-_.]+', '-', name).lower()
+
+          # Every workspace member is a published distribution, so its `requires-dist` — base
+          # dependencies plus every extra — is exactly the set a user can install from us.
+          members = {canonical(package['name']) for package in packages if 'editable' in (package.get('source') or {})}
+
+          declared: set[str] = set()
+          for package in packages:
+              if canonical(package['name']) not in members:
+                  continue
+              for requirement in package.get('metadata', {}).get('requires-dist', []):
+                  name = canonical(requirement['name'])
+                  if name not in members:
+                      declared.add(name)
+
+          # An empty list would turn the `uv lock` below into a plain re-resolution that
+          # upgrades nothing, and report green having asked no question at all.
+          if not declared:
+              raise SystemExit('derived no declared dependencies from the workspace members in uv.lock')
+
+          Path(os.environ['UPGRADE_ARGS']).write_text(''.join(f'--upgrade-package\n{name}\n' for name in sorted(declared)))
+          print(f'upgrading {len(declared)} declared dependencies: {" ".join(sorted(declared))}')
+          PY
+          xargs uv lock < "${UPGRADE_ARGS}"
+          cp uv.lock "${RUNNER_TEMP}/canary-lock/uv.lock"
+
+      # Named outside `latest-versions-canary-*` so `latest-versions-canary-nightly.yml`'s
+      # report download pattern never fetches the lock artifact.
+      - name: Upload the resolved lock
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: canary-resolved-lock
+          path: ${{ runner.temp }}/canary-lock/
+          retention-days: 1
+
+      - name: Record resolution failure
+        if: failure() || cancelled()
+        env:
+          RESOLVE: ${{ steps.resolve.outcome }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/canary-report/${REPORT_NAME}"
+          printf '{"resolve": "%s", "install": "skipped", "test": "skipped", "legs": 1, "pytest_exit": null}\n' \
+            "$RESOLVE" > "${RUNNER_TEMP}/canary-report/${REPORT_NAME}/outcome.json"
+
+      - name: Upload resolution failure report
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.REPORT_NAME }}
+          path: ${{ runner.temp }}/canary-report/
+          retention-days: 7
+
   latest-versions:
+    needs: resolve
     name: >-
-      resolve and test at latest versions (${{ matrix.python-version }}, ${{ matrix.suite }}${{
+      test at latest versions (${{ matrix.python-version }}, ${{ matrix.suite }}${{
         matrix.suite == 'all-extras' && format(', shard {0}/4', matrix.shard) || ''
       }})
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
@@ -129,101 +268,29 @@ jobs:
           python-version: ${{ matrix.python-version }}
           enable-cache: false
 
-      - name: Keep the committed lock to compare against
-        run: cp uv.lock "${RUNNER_TEMP}/uv.lock.committed"
+      - name: Download the resolved lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: canary-resolved-lock
+          path: ${{ runner.temp }}/canary-lock
 
-      # Users get neither the workspace's recency quarantine nor its per-package cutoffs, so
-      # neither may bound this resolution. `UV_EXCLUDE_NEWER` and `--exclude-newer` are not a
-      # way out: both set the *global* cutoff, and a `[tool.uv.exclude-newer-package]` entry
-      # outranks it. Editing the file is also what keeps `uv lock` and `uv sync` agreeing --
-      # uv records the cutoffs in the lock and re-resolves when they differ, so a flag passed
-      # to one and not the other silently undoes the upgrade.
-      #
-      # Version *constraints* stay: the question is what the top of the range we declare
-      # looks like, not what happens with nothing declared at all.
-      - name: Drop the `exclude-newer` cutoffs
+      - name: Apply the resolved lock
         run: |
-          python3 - <<'PY'
-          import re
-          import tomllib
-          from pathlib import Path
+          cp "${RUNNER_TEMP}/canary-lock/pyproject.toml" pyproject.toml
+          cp "${RUNNER_TEMP}/canary-lock/uv.lock" uv.lock
 
-          pyproject = Path('pyproject.toml')
-          text = pyproject.read_text()
-          before = tomllib.loads(text)['tool']['uv']
-
-          text, globals_dropped = re.subn(r'(?m)^exclude-newer = .*\n', '', text)
-          text, tables_dropped = re.subn(r'(?ms)^\[tool\.uv\.exclude-newer-package\]\n.*?(?=^\[|\Z)', '', text)
-          pyproject.write_text(text)
-
-          # Assert on the re-parsed file rather than on the substitution counts: a cutoff that
-          # moved somewhere the patterns above don't match would otherwise leave this job
-          # resolving the same bottom-of-range that `ci.yml` already covers, and reporting green.
-          survivors = [key for key in ('exclude-newer', 'exclude-newer-package') if key in tomllib.loads(text)['tool']['uv']]
-          if survivors:
-              raise SystemExit(f'`exclude-newer` settings survived neutralization: {survivors}')
-
-          print(f'dropped exclude-newer = {before.get("exclude-newer", "<absent>")} ({globals_dropped} occurrence(s))')
-          print(f'dropped {len(before.get("exclude-newer-package", {}))} exclude-newer-package entries ({tables_dropped} table(s))')
-          PY
-
-      # `--upgrade-package` per declared dependency rather than a blanket `--upgrade`, which
-      # would also move the test tooling and red this job over findings no user can hit (see
-      # the scope note at the top). The names come from the lock's own record of each
-      # workspace member's `requires-dist`, so they cannot drift from what we publish, and no
-      # install is needed to read them.
-      - name: Resolve at the latest allowed versions
-        id: resolve
-        env:
-          UPGRADE_ARGS: ${{ runner.temp }}/upgrade-args
-        run: |
-          python3 - <<'PY'
-          import os
-          import re
-          import tomllib
-          from pathlib import Path
-
-          with open('uv.lock', 'rb') as f:
-              packages = tomllib.load(f)['package']
-
-          def canonical(name: str) -> str:
-              return re.sub(r'[-_.]+', '-', name).lower()
-
-          # Every workspace member is a published distribution, so its `requires-dist` — base
-          # dependencies plus every extra — is exactly the set a user can install from us.
-          members = {canonical(package['name']) for package in packages if 'editable' in (package.get('source') or {})}
-
-          declared: set[str] = set()
-          for package in packages:
-              if canonical(package['name']) not in members:
-                  continue
-              for requirement in package.get('metadata', {}).get('requires-dist', []):
-                  name = canonical(requirement['name'])
-                  if name not in members:
-                      declared.add(name)
-
-          # An empty list would turn the `uv lock` below into a plain re-resolution that
-          # upgrades nothing, and report green having asked no question at all.
-          if not declared:
-              raise SystemExit('derived no declared dependencies from the workspace members in uv.lock')
-
-          Path(os.environ['UPGRADE_ARGS']).write_text(''.join(f'--upgrade-package\n{name}\n' for name in sorted(declared)))
-          print(f'upgrading {len(declared)} declared dependencies: {" ".join(sorted(declared))}')
-          PY
-          xargs uv lock < "${UPGRADE_ARGS}"
-
-      # `make install` without `--frozen`, and without the `pydantic-ai-harness` pin it adds
-      # for pyright: nothing here typechecks.
+      # `--frozen` installs the exact resolution produced by the `resolve` job above without
+      # re-locking, and without the `pydantic-ai-harness` pin `make install` adds for pyright.
       - name: Install
         id: install
-        run: uv sync --all-extras --all-packages
+        run: uv sync --frozen --all-extras --all-packages
 
       # So a red run's log answers "which upgrade did this" without a bisect. The package list
       # is read off the installed metadata for `pydantic-ai-slim`, base requirements and extras
       # alike, so it tracks what we declare rather than a copy of it that goes stale.
       - name: Report which dependencies moved
         env:
-          LOCKED_BEFORE: ${{ runner.temp }}/uv.lock.committed
+          LOCKED_BEFORE: ${{ runner.temp }}/canary-lock/uv.lock.committed
           MOVED_REPORT: ${{ runner.temp }}/canary-report/${{ env.REPORT_NAME }}/moved.txt
         run: |
           python3 - <<'PY'
@@ -365,7 +432,7 @@ jobs:
       - name: Record each stage's outcome
         if: always()
         env:
-          RESOLVE: ${{ steps.resolve.outcome }}
+          RESOLVE: success
           INSTALL: ${{ steps.install.outcome }}
           TEST: ${{ steps.test.outcome }}
           LEGS: ${{ strategy.job-total }}
