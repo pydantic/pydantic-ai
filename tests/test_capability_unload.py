@@ -2920,6 +2920,29 @@ async def test_a_compaction_keeps_an_unloaded_capability_s_tool_withdrawn(close:
     assert keep_loaded_state(original, kept, kept_from=1, deferred_ids={'refunds'}) == kept
 
 
+def test_a_compaction_leaves_a_removal_a_later_reveal_ended() -> None:
+    """A removal ahead of a compaction isn't recorded again when a reveal after the compaction has ended it.
+
+    Not a VCR test: it pins the records over a hand-built history with a compaction inside a model request, which a
+    recorded provider run can't be made to produce.
+    """
+    original: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Was I refunded?')]),
+        ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['refund_status'])]),
+        ModelRequest(parts=[_REMOVED]),
+    ]
+    history = [
+        *original,
+        ModelResponse(parts=[CompactionPart(content='Summary.')]),
+        ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['refund_status'])]),
+    ]
+
+    kept = keep_loaded_state(original, history, kept_from=len(history), deferred_ids=None)
+
+    assert kept == history
+    assert removed_tool_names(kept) == set()
+
+
 def test_a_compaction_that_keeps_the_load_gets_the_revocation_back_after_it() -> None:
     """Compaction records a lost revocation after the last load of the capability it kept, not ahead of it.
 

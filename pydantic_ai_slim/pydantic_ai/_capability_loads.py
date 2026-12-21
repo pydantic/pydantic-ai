@@ -40,6 +40,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     ModelResponsePart,
     ToolAvailabilityDeltaPart,
+    _names_client_tools,  # pyright: ignore[reportPrivateUsage]
     post_compaction_window,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -199,6 +200,21 @@ def _load_reveals(messages: Sequence[ModelMessage]) -> set[str]:
     return {name for load in _loads(messages).values() for name in load.tools or ()}
 
 
+def _revealed_in_window(messages: Sequence[ModelMessage]) -> set[str]:
+    """The tools a reveal in *messages*' post-compaction window names, which ends an earlier removal of them.
+
+    A reveal in a message `sanitize_messages` marked as the client's doesn't count, as in `removed_tool_names`.
+    """
+    return {
+        name
+        for message in post_compaction_window(messages)
+        if not _names_client_tools(message)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+        for name in part.tools_added
+    }
+
+
 def _reveal_again(original: Sequence[ModelMessage], lost: list[str]) -> ToolAvailabilityDeltaPart:
     """A reveal of the *lost* tools, keeping which of them *original*'s reveals recorded as `'private'`."""
     private = {
@@ -223,14 +239,15 @@ def keep_tool_discoveries(
     to that load: it is recorded with it, or unloaded with it. A lost tool an earlier reveal recorded as `'private'`
     is recorded so again, so no client is sent its name. A removal is lost the same way, as when an unload from code
     keeps its capability's reveal counted as discovered: it is recorded again in a part after the reveal, so the tool
-    stays withdrawn. A no-op when nothing was lost, including on its own result.
+    stays withdrawn, unless a reveal *compacted* kept has ended it since. A no-op when nothing was lost, including on
+    its own result.
     """
     # Every reveal counts, a plain tool's cache-safe addition included: each records what the model was shown.
     # Tools the run no longer registers aren't filtered out, as adapters drop names a request doesn't declare.
     after = parse_discovered_tools(compacted)
     by_loads = _load_reveals(original)
     lost = [name for name in discovered_tool_names_in_order(original) if name not in after and name not in by_loads]
-    removals = sorted(removed_tool_names(original) - removed_tool_names(compacted))
+    removals = sorted(removed_tool_names(original) - removed_tool_names(compacted) - _revealed_in_window(compacted))
     parts: list[ModelRequestPart] = [_reveal_again(original, lost)] if lost else []
     if removals:
         # A part of its own: a removal and a reveal of the same tool in one part leave it revealed.
