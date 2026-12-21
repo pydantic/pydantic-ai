@@ -27,6 +27,7 @@ from pydantic_ai_pax.ui.rendering.explored_group import GATHERING_NOUNS, GATHERI
 from pydantic_ai_pax.ui.rendering.grep_output import grep_argument
 from pydantic_ai_pax.ui.rendering.native_tool_calls import NativeMCPToolCallEvent, NativeToolResultEvent
 from pydantic_ai_pax.ui.rendering.tool_output import (
+    BACKGROUND_HANDOFF_TEXT,
     EXPAND_HINT,
     ColorSystemName,
     FileChangeTracker,
@@ -116,6 +117,7 @@ class _ToolEntry:
     file_path: str = ''
     file_op: Literal['edit', 'write'] | None = None
     done: bool = False
+    backgrounded: bool = False
     failed: bool = False
     failure_reason: str = ''
     native_summary: str = ''
@@ -327,18 +329,24 @@ def _render_collapsed_row(row: _CollapsedRow) -> Text:
         return _render_collapsed_thinking(row.entry)
     muted = theme.color(theme.MUTED)
     calls = row.calls
+    backgrounded = sum(call.backgrounded for call in calls)
     if any(call.failed for call in calls):
-        dot_style = theme.color(theme.ERROR)
+        glyph, dot_style = '● ', theme.color(theme.ERROR)
+    elif backgrounded:
+        glyph, dot_style = '◐ ', theme.color(theme.INFO)
     elif all(call.done for call in calls):
-        dot_style = theme.color(theme.SUCCESS)
+        glyph, dot_style = '● ', theme.color(theme.SUCCESS)
     else:
-        dot_style = muted
+        glyph, dot_style = '● ', muted
     verb, count = _group_verb_and_count(row)
-    text = Text.assemble(('● ', dot_style), (verb, theme.color(theme.ACCENT)), f' {count}')
+    text = Text.assemble((glyph, dot_style), (verb, theme.color(theme.ACCENT)), f' {count}')
     if failed := sum(call.failed for call in calls):
         text.append(f' · {failed} failed', style=theme.color(theme.ERROR))
     if preview := _group_preview(row):
         text.append(f' ({preview})', style=muted)
+    if backgrounded:
+        bg_label = 'in background' if backgrounded == len(calls) else f'{backgrounded} in background'
+        text.append(f' · {bg_label}', style=theme.color(theme.INFO))
     return text
 
 
@@ -444,6 +452,9 @@ def _render_collapsed(
 
 def _render_expanded_shell(console: Console, entry: _ToolEntry, *, shell_lines: int) -> None:
     print_shell_header(console, entry.argument)
+    if entry.backgrounded:
+        draw_result_row(console, text=BACKGROUND_HANDOFF_TEXT, role=theme.MUTED)
+        return
     if entry.shell_finished:
         failed = entry.shell_exit_code not in (None, 0)
         parts = [f'exit {entry.shell_exit_code}' if entry.shell_exit_code is not None else 'running in background']
@@ -462,6 +473,9 @@ def _render_expanded_tool(console: Console, entry: _ToolEntry, *, shell_lines: i
         _render_expanded_shell(console, entry, shell_lines=shell_lines)
         return
     console.print(tool_header(name=entry.tool_name, argument=entry.argument or entry.file_path))
+    if entry.backgrounded:
+        draw_result_row(console, text=BACKGROUND_HANDOFF_TEXT, role=theme.MUTED)
+        return
     if entry.kind == 'file_change' and (entry.diff or entry.diff_truncated):
         print_diff(console, entry.diff, truncated=entry.diff_truncated)
     if entry.failure_reason:
@@ -479,7 +493,7 @@ def _render_expanded_entry(
     shell_lines: int,
 ) -> str:
     key: _RenderCacheKey = (width, theme.render_key(), colors)
-    cacheable = isinstance(entry, _NoteEntry) or entry.done
+    cacheable = isinstance(entry, _NoteEntry) or entry.done or (isinstance(entry, _ToolEntry) and entry.backgrounded)
     if cacheable and entry.rendered_cache is not None and entry.rendered_cache[0] == key:
         return entry.rendered_cache[1]
     if isinstance(entry, _ThinkingEntry):
@@ -566,6 +580,7 @@ class CompactTranscript:
         render_markdown: RenderMarkdown,
         max_expanded_chars: int = _MAX_EXPANDED_CHARS,
         max_entries: int = _MAX_ENTRIES,
+        is_background_handoff: Callable[[str], bool] | None = None,
     ) -> None:
         """Track compact process entries for `console`, timing thinking only when `measure_thinking` is true."""
         self.console = console
@@ -576,6 +591,7 @@ class CompactTranscript:
         self._render_markdown = render_markdown
         self._max_expanded_chars = max_expanded_chars
         self._max_entries = max_entries
+        self._is_background_handoff = is_background_handoff
         self._state = _ProcessState()
         self._block: MarkdownBlock | None = None
         self._surface: PromptSurface | None = None
@@ -726,8 +742,14 @@ class CompactTranscript:
 
     def _apply_tool_result(self, tracked: _TrackedCall, event: FunctionToolResultEvent, *, reason: str) -> None:
         entry = tracked.entry
-        entry.done = True
         entry.rendered_cache = None
+        if self._is_background_handoff is not None and self._is_background_handoff(event.part.tool_call_id):
+            entry.backgrounded = True
+            self._touch_block(tracked.state)
+            if tracked.state is not self._state:
+                self._by_id.pop(event.part.tool_call_id, None)
+            return
+        entry.done = True
         if entry.shell_pid is not None and isinstance(event.part.content, str):
             entry.shell_output = self._bound_text(
                 tracked.state, command_output(event.part.content, pid=entry.shell_pid)
@@ -782,7 +804,11 @@ class CompactTranscript:
         """Close the current visual block while keeping in-flight call correlation intact."""
         self.end_thinking()
         self._flush_visual(trailing_blank=trailing_blank)
-        self._by_id = {call_id: tracked for call_id, tracked in self._by_id.items() if not tracked.entry.done}
+        self._by_id = {
+            call_id: tracked
+            for call_id, tracked in self._by_id.items()
+            if not tracked.entry.done and not tracked.entry.backgrounded
+        }
         self._state = _ProcessState()
         self._block = None
         self._surface = None

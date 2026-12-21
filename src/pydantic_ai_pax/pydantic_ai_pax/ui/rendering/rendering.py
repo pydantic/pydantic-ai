@@ -46,6 +46,7 @@ from pydantic_ai import (
     ThinkingPart,
     ThinkingPartDelta,
 )
+from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.peers import PeerMessagePart
 from pydantic_ai_pax.config import ToolCallDisplay
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent, SandboxCallOrder
@@ -59,6 +60,7 @@ from pydantic_ai_pax.ui.rendering.markdown_table import table_lines
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_stream_event
 from pydantic_ai_pax.ui.rendering.tool_group import ToolCallGroup
 from pydantic_ai_pax.ui.rendering.tool_output import (
+    BackgroundCompletionInfo,
     ColorSystemName,
     ToolOutput,
     color_system,
@@ -490,6 +492,8 @@ class StreamRenderer:
         tool_calls: ToolCallDisplay = 'detailed',
         renderers: Sequence[Callable[[AgentStreamEvent], RenderableType | None]] = (),
         smooth: bool = True,
+        is_background_handoff: Callable[[str], bool] | None = None,
+        background_completion: Callable[[str, BackgroundToolResultPart], BackgroundCompletionInfo | None] | None = None,
     ) -> None:
         """`smooth=False` writes each part at once, for history that has already streamed."""
         self.console = console
@@ -498,8 +502,14 @@ class StreamRenderer:
         self._sandbox_calls = SandboxCallOrder()
         self.show_tool_output = show_tool_output
         self.tool_arg_chars = tool_arg_chars
+        self._is_background_handoff = is_background_handoff
+        self._background_completion = background_completion
         self._tool_output = ToolOutput(
-            console, shell_lines=shell_lines, show_output=show_tool_output, tool_calls=tool_calls
+            console,
+            shell_lines=shell_lines,
+            show_output=show_tool_output,
+            tool_calls=tool_calls,
+            is_background_handoff=is_background_handoff,
         )
         self._grep_output = GrepOutput(self._tool_output, lines=grep_lines, show_output=show_tool_output)
         self._group = ToolCallGroup(console, colors=color_system(console)) if tool_calls == 'grouped' else None
@@ -570,12 +580,25 @@ class StreamRenderer:
             case _:
                 pass
 
+    async def _prepare_standalone_output(self) -> None:
+        """Finish open output before printing a standalone row (peer message or background tool completion)."""
+        await self.finish()
+        self.stop_loading()
+
     async def _render_peer_messages(self, event: EnqueuedMessagesEvent) -> None:
-        """Print a row for each peer message `event` delivered."""
+        """Print a row for each peer message or settled background tool result `event` delivered."""
         for message in event.messages:
             for part in message.parts:
                 if isinstance(part, PeerMessagePart):
                     await self.print_renderable(peer_message_row(part))
+                elif isinstance(part, BackgroundToolResultPart):
+                    await self._prepare_standalone_output()
+                    info = (
+                        self._background_completion(event.enqueue_id, part)
+                        if self._background_completion is not None
+                        else None
+                    )
+                    self._tool_output.render_background_completion(part, info)
 
     def _open_plugin_rendered_part(self, event: AgentStreamEvent) -> None:
         """Open a text or thinking part a plugin rendered the start of, so the rest of it streams as usual."""
@@ -648,6 +671,8 @@ class StreamRenderer:
             self._explored.close()
         if self._group is None and not delegated and not self._grep_output.render(event):
             self._tool_output.render_result(event)
+        elif self._is_background_handoff is not None:
+            self._is_background_handoff(event.part.tool_call_id)
         self._tool_output.discard_call(event.part.tool_call_id)
 
     def _render_call(self, event: FunctionToolCallEvent) -> None:

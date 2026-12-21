@@ -23,13 +23,14 @@ from pydantic_ai import (
     ThinkingPart,
     ThinkingPartDelta,
 )
+from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_pax.config import ToolCallDisplay
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock
 from pydantic_ai_pax.ui.rendering.compact_transcript import CompactTranscript
 from pydantic_ai_pax.ui.rendering.rendering import MarkdownPipeline, StreamRenderer, render_markdown
-from pydantic_ai_pax.ui.rendering.tool_output import color_system
+from pydantic_ai_pax.ui.rendering.tool_output import BackgroundCompletionInfo, color_system
 
 _MAX_PROVISIONAL_CHARS = 4_000_000
 """Per-segment cap on non-live buffered compact reply text, matching `TranscriptBuffer.max_chars`."""
@@ -72,6 +73,8 @@ class CompactStreamRenderer(StreamRenderer):
         renderers: Sequence[Callable[[AgentStreamEvent], RenderableType | None]] = (),
         smooth: bool = True,
         clock: Callable[[], float] = time.monotonic,
+        is_background_handoff: Callable[[str], bool] | None = None,
+        background_completion: Callable[[str, BackgroundToolResultPart], BackgroundCompletionInfo | None] | None = None,
     ) -> None:
         """Configure compact turn layout for `console`; `clock` times thinking steps when `smooth` is true."""
         super().__init__(
@@ -86,6 +89,8 @@ class CompactStreamRenderer(StreamRenderer):
             tool_calls=tool_calls,
             renderers=renderers,
             smooth=smooth,
+            is_background_handoff=is_background_handoff,
+            background_completion=background_completion,
         )
         self._compact = CompactTranscript(
             console,
@@ -94,6 +99,7 @@ class CompactStreamRenderer(StreamRenderer):
             measure_thinking=smooth,
             clock=clock,
             render_markdown=render_markdown,
+            is_background_handoff=is_background_handoff,
         )
         self._compact_thinking_index: int | None = None
         self._steered_thinking: int | None = None
@@ -199,12 +205,15 @@ class CompactStreamRenderer(StreamRenderer):
             await self._fold_provisional_text()
             self._compact.add_tool_call(event)
 
-    async def print_renderable(self, renderable: RenderableType) -> None:
-        """Flush the current compact segment and print a standalone renderable followed by a blank line."""
+    async def _prepare_standalone_output(self) -> None:
         self._end_compact_thinking()
         await self._drain()
         self._flush_compact_segment(break_only=True)
         self.stop_loading()
+
+    async def print_renderable(self, renderable: RenderableType) -> None:
+        """Flush the current compact segment and print a standalone renderable followed by a blank line."""
+        await self._prepare_standalone_output()
         self.console.print(renderable)
         self.console.print()
 

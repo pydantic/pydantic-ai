@@ -53,6 +53,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
+from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.plan_mode import plan_approval_ask
 from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
@@ -217,7 +218,12 @@ from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, linkify_text, print_prompt
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, Spinners
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLine
-from pydantic_ai_pax.ui.rendering.tool_output import one_line, terminal_plain_text, terminal_text
+from pydantic_ai_pax.ui.rendering.tool_output import (
+    BackgroundCompletionInfo,
+    one_line,
+    terminal_plain_text,
+    terminal_text,
+)
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 
@@ -2887,6 +2893,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                             steering=(steering_send, steering_receive),
                             run_ended=self._end_run,
                             tasks=self.tasks if self.session.delegations is not None else None,
+                            tool_tasks=self.tasks,
                         )
                     finally:
                         self._end_run()
@@ -2966,7 +2973,13 @@ def _model_label(agent: AbstractAgent[DepsT, OutputT]) -> str:
 
 
 def _stream_renderer(
-    console: Console, *, settings: Settings, renderers: Sequence[Renderer], smooth: bool = True
+    console: Console,
+    *,
+    settings: Settings,
+    renderers: Sequence[Renderer],
+    smooth: bool = True,
+    is_background_handoff: Callable[[str], bool] | None = None,
+    background_completion: Callable[[str, BackgroundToolResultPart], BackgroundCompletionInfo | None] | None = None,
 ) -> StreamRenderer:
     """The renderer for a turn's events, configured by the display settings."""
     renderer_cls = CompactStreamRenderer if settings.transcript == 'compact' else StreamRenderer
@@ -2982,6 +2995,8 @@ def _stream_renderer(
         tool_calls=settings.tool_calls,
         renderers=renderers,
         smooth=smooth,
+        is_background_handoff=is_background_handoff,
+        background_completion=background_completion,
     )
 
 
@@ -3093,11 +3108,17 @@ async def _run_prompt(
     images: Sequence[BinaryContent] = (),
     extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
     tasks: Tasks | None = None,
+    tool_tasks: Tasks | None = None,
     turn_text: str | None = None,
 ) -> TurnEnd:
+    tracker = tool_tasks or tasks
     # Without the tasks' feed, a task-control run of a custom agent still shows its tasks' questions.
     renderer = _stream_renderer(
-        console, settings=settings, renderers=[*renderers, tasks.row if tasks is not None else question_row]
+        console,
+        settings=settings,
+        renderers=[*renderers, tasks.row if tasks is not None else question_row],
+        is_background_handoff=tracker.consume_background_handoff if tracker is not None else None,
+        background_completion=tracker.consume_completion_info if tracker is not None else None,
     )
     status.streamed_chars = 0
     status.output_tokens = None
@@ -3107,6 +3128,8 @@ async def _run_prompt(
 
     async def observe(event: AgentStreamEvent) -> None:
         async with render_lock:
+            if tracker is not None:
+                tracker.note_tool_call(event)
             status.observe(event)
             await renderer.on_stream_event(event)
 
@@ -3179,5 +3202,7 @@ async def _run_prompt(
             if tasks is not None:
                 tasks.sink = None
                 tasks.render_sink = None
+            if tracker is not None:
+                tracker.clear_turn_tracking()
             status.activity = 'ready'
             await renderer.finish()

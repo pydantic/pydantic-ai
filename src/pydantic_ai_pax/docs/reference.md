@@ -3552,10 +3552,16 @@ you cancel waits for your next prompt.
 - **Ctrl+B** moves a running foreground tool call (such as a slow shell command)
   or foreground delegated children of the main run to the background without
   restarting them, letting the current turn finish so queued prompts run right
-  away while the backgrounded call keeps running. When the call finishes (or is
-  cancelled via `/tasks`), its result is delivered automatically as a follow-up
-  message (waking an idle session just like delegated tasks and watched shell
-  jobs). Closing the session, or clearing, forking, or switching conversations,
+  away while the backgrounded call keeps running. In the transcript, a
+  backgrounded tool call is marked as moved to the background (`◐ … · in
+  background` in compact mode, or `moved to background · /tasks to inspect` in
+  detailed mode) instead of finished, and its live panel row tracks elapsed
+  time. When the call finishes (or is
+  cancelled via `/tasks`), Pax prints a completion row with the outcome,
+  elapsed time, and expandable Ctrl+O output, and delivers its result
+  automatically as a follow-up message (waking an idle session just like
+  delegated tasks and watched shell jobs). Closing the session, or clearing,
+  forking, or switching conversations,
   cancels any backgrounded tool calls still running and writes their cancelled
   outcomes and any undelivered results into the saved history so a resumed
   conversation sees them resolved. When only delegated tasks qualify, Ctrl+B
