@@ -149,7 +149,7 @@ class CloudflareClairicModelSettings(ModelSettings, total=False):
     """Request-wide Clairic options, merged with ordinary model settings."""
 
     cloudflare_clairic_reference_date: date | str
-    """ISO date anchoring dates written without a year; a datetime uses its date component."""
+    """ISO date anchoring dates written without a year; a datetime or ISO datetime string uses its date component."""
     cloudflare_clairic_include_quantiles: bool
     """Request 99 percentiles on estimates and each forecast step. Defaults to false."""
     cloudflare_clairic_return_state_text: bool
@@ -450,6 +450,22 @@ def _check_duration_unit(
         )
 
 
+def _reference_date_text(reference_date: date | str) -> str:
+    if isinstance(reference_date, datetime):
+        return reference_date.date().isoformat()
+    if isinstance(reference_date, date):
+        return reference_date.isoformat()
+    try:
+        return _date_adapter.validate_python(reference_date).isoformat()
+    except ValidationError:
+        try:
+            return _datetime_adapter.validate_python(reference_date).date().isoformat()
+        except ValidationError as e:
+            raise UserError(
+                f'`cloudflare_clairic_reference_date` must be an ISO date or datetime: {reference_date!r}.'
+            ) from e
+
+
 def _request_body(
     model_name: str,
     settings: CloudflareClairicModelSettings,
@@ -475,17 +491,7 @@ def _request_body(
     if documents:
         body['documents'] = documents
     if (reference_date := settings.get('cloudflare_clairic_reference_date')) is not None:
-        reference_date_text: str
-        if isinstance(reference_date, datetime):
-            reference_date_text = reference_date.date().isoformat()
-        elif isinstance(reference_date, date):
-            reference_date_text = reference_date.isoformat()
-        else:
-            try:
-                reference_date_text = _date_adapter.validate_python(reference_date).isoformat()
-            except ValidationError as e:
-                raise UserError(f'`cloudflare_clairic_reference_date` must be an ISO date: {reference_date!r}.') from e
-        body['reference_date'] = reference_date_text
+        body['reference_date'] = _reference_date_text(reference_date)
     if (extra_body := settings.get('extra_body')) is not None:
         try:
             overrides = validate_extra_body(extra_body)
@@ -972,3 +978,4 @@ def _clairic_field(schema: dict[str, JsonValue], name: str) -> dict[str, JsonVal
 
 _schema_adapter = TypeAdapter(dict[str, JsonValue])
 _date_adapter = TypeAdapter(date)
+_datetime_adapter = TypeAdapter(datetime)

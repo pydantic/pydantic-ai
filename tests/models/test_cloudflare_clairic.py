@@ -1322,7 +1322,14 @@ async def test_duplicate_field_markers():
 
 @pytest.mark.parametrize(
     'reference_date',
-    [date(2026, 10, 19), datetime(2026, 10, 19, 12), datetime(2026, 10, 19, 12, tzinfo=UTC), '2026-10-19'],
+    [
+        date(2026, 10, 19),
+        datetime(2026, 10, 19, 12),
+        datetime(2026, 10, 19, 12, tzinfo=UTC),
+        '2026-10-19',
+        '2026-10-19T12:00:00',
+        '2026-10-19T12:00:00Z',
+    ],
 )
 async def test_request_settings_override_model_defaults(reference_date: date | str):
     class Output(BaseModel):
@@ -1348,12 +1355,43 @@ async def test_request_settings_override_model_defaults(reference_date: date | s
     assert body['options'] == {'include_quantiles': False, 'return_state_text': False}
 
 
-async def test_invalid_reference_date_string_is_refused_before_http():
+@pytest.mark.parametrize(
+    'reference_date',
+    [datetime(2026, 10, 19, 12), datetime(2026, 10, 19, 12, tzinfo=UTC)],
+)
+async def test_reference_date_survives_temporal_converter(reference_date: datetime):
+    from temporalio.contrib.pydantic import pydantic_data_converter
+
+    from pydantic_ai.durable_exec.temporal._transports import _RequestParams
+
+    class Output(BaseModel):
+        x: str
+
+    captured = mock_model({'x': {'type': 'text', 'value': 'state'}})
+    wire = _RequestParams(
+        messages=[],
+        model_settings={'cloudflare_clairic_reference_date': reference_date},
+        model_request_parameters=params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
+        serialized_run_context=None,
+    )
+    payloads = await pydantic_data_converter.encode([wire])
+    (decoded,) = await pydantic_data_converter.decode(payloads, [_RequestParams])
+    assert decoded.model_settings is not None
+    crossed = decoded.model_settings['cloudflare_clairic_reference_date']
+    assert isinstance(crossed, str) and crossed.startswith('2026-10-19T12:00:00')
+    settings = CloudflareClairicModelSettings(cloudflare_clairic_reference_date=crossed)
+    await Agent(captured.model, output_type=Output).run('state', model_settings=settings)
+    body = json.loads(captured.requests[0].content)
+    assert body['reference_date'] == '2026-10-19'
+
+
+@pytest.mark.parametrize('reference_date', ['not-a-date', '2026-10-19T25:00:00'])
+async def test_invalid_reference_date_string_is_refused_before_http(reference_date: str):
     captured = mock_model({})
     with pytest.raises(UserError, match='must be an ISO date'):
         await captured.model.request(
             [ModelRequest.user_text_prompt('state')],
-            CloudflareClairicModelSettings(cloudflare_clairic_reference_date='not-a-date'),
+            CloudflareClairicModelSettings(cloudflare_clairic_reference_date=reference_date),
             params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
         )
     assert captured.requests == []
