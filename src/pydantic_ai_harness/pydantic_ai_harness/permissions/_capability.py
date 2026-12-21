@@ -680,8 +680,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
     ) -> tuple[ProtectedMatch, ...] | None:
         """The `protected_paths` a protected file write or command matched, `None` when it isn't protected.
 
-        Empty for one of `protected_commands`, a command that can't be checked and so counts as protected, or one
-        naming a variable, whose value, maybe a secret, the request's metadata would otherwise hold.
+        Empty for one of `protected_commands`, a command that can't be checked and so counts as protected, one
+        naming a variable, whose value, maybe a secret, the request's metadata would otherwise hold, or a file write
+        whose location can't be checked without connecting to a Windows network share.
         """
         action, text = subject
         if not (self.protected_paths or self.protected_commands):

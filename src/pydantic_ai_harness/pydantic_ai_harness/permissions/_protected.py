@@ -495,12 +495,24 @@ async def _elsewhere(workspace: Workspace, path: str) -> bool:
     if _LOCAL_DRIVE.fullmatch(share):
         return False
     root = await working_dir(workspace)
-    return root is None or _share_name(paths, paths.splitdrive(root)[0]) != _share_name(paths, share)
+    if root is None:
+        return True
+    # Only a drive that names its host and share, as `\\host\share` does, is the working directory's own share: a
+    # device prefix such as `\\?\GLOBALROOT` is the drive of every path behind it, whatever host that names.
+    root_share = _share_name(paths, paths.splitdrive(root)[0])
+    return not _UNC_SHARE.fullmatch(root_share) or root_share != _share_name(paths, share)
+
+
+_EXTENDED_UNC = re.compile(r'^\\\\[?.]\\unc\\', re.IGNORECASE)
+r"""The extended-length or device prefix of a share's drive, `\\?\UNC\` or `\\.\UNC\`."""
+
+_UNC_SHARE = re.compile(r'\\\\(?![?.]\\)[^\\]+\\[^\\]+')
+r"""A share's drive in its plain spelling, `\\host\share`."""
 
 
 def _share_name(paths: WorkspacePaths, drive: str) -> str:
     r"""A Windows share's drive in one spelling, so `\\?\UNC\host\share` is the same share as `\\host\share`."""
-    return re.sub(r'^\\\\[?.]\\unc\\', r'\\\\', paths.normcase(drive))
+    return _EXTENDED_UNC.sub(r'\\\\', paths.normcase(drive), count=1)
 
 
 async def working_dir(workspace: Workspace) -> str | None:

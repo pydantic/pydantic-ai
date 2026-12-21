@@ -1891,6 +1891,8 @@ class TestProtectedPaths:
             ('\\\\fileserver\\share\\project', '\\\\attacker.example\\share\\x', False),
             ('\\\\fileserver\\share\\project', '\\\\FileServer\\Share\\project\\alias\\x', True),
             ('\\\\fileserver\\share\\project', '\\\\?\\UNC\\fileserver\\share\\project\\alias\\x', True),
+            ('\\\\.\\UNC\\fileserver\\share\\project', '\\\\.\\UNC\\attacker.example\\share\\x', False),
+            ('\\\\?\\GLOBALROOT\\Device\\Mup\\fs\\share', '\\\\?\\GLOBALROOT\\Device\\Mup\\attacker.example\\s\\x', False),
             (None, '\\\\fileserver\\share\\project\\x', False),
         ],
     )
