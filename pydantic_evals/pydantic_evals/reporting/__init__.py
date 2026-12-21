@@ -292,15 +292,15 @@ class ReportCaseAggregate(BaseModel):
         )
 
 
-def _average_by_original_case(cases: list[ReportCase]) -> ReportCaseAggregate:
+def _average_by_original_case(cases: list[ReportCase]) -> ReportCaseAggregate | None:
     """Average a case list the way `EvaluationReport.averages` averages a whole report.
 
     Building a report from just these (possibly filtered) cases applies the summary aggregation to exactly
     this list: repeated runs are grouped by their original case and each original case weighs the same
     however many runs or assertions it has, while a list with no repeated runs keeps the flat average.
+    Returns `None` for an empty list, like `averages()` itself.
     """
-    averages = EvaluationReport(cases=cases, name='Averages').averages()
-    return averages if averages is not None else ReportCaseAggregate.average(cases)
+    return EvaluationReport(cases=cases, name='Averages').averages()
 
 
 def _scores_averages(scores_by_name: list[dict[str, int | float | bool]]) -> dict[str, float]:
@@ -1707,8 +1707,8 @@ class EvaluationRenderer:
             # so a report compared with itself shows its summary averages. baseline_cases holds only the
             # runs matching the report's case names unless include_removed_cases is set; weighting both
             # lists the same way keeps the comparison symmetric.
-            report_average = _average_by_original_case(report_cases) if report_cases else None
-            baseline_average = _average_by_original_case(baseline_cases) if baseline_cases else None
+            report_average = _average_by_original_case(report_cases)
+            baseline_average = _average_by_original_case(baseline_cases)
             if report_average and baseline_average:  # pragma: no branch
                 table.add_row(*case_renderer.build_diff_aggregate_row(report_average, baseline_average))
 
