@@ -888,6 +888,22 @@ _(This example is complete, it can be run "as is")_
     sent to it as that string from the first run. Return a [`BinaryContent`][pydantic_ai.messages.BinaryContent]
     for binary data and it round-trips exactly, in this adapter and in any model of your own.
 
+    A tool return value with no JSON-native form is not the only case where the text can change:
+    a tool that returns a Pydantic model with serialization aliases, such as one with
+    `alias_generator=to_camel`, is sent to the model under those aliases (`orderId`), as its return schema
+    says. `ModelMessagesTypeAdapter`, `ConversationTypeAdapter` and `all_messages_json()` store the model's
+    field names (`order_id`) unless the model asks for its aliases, so once the history is stored and loaded,
+    the model is sent that result with field names: the text of an earlier message changes, and the prompt
+    cache misses from there on. To keep the aliases, set `serialize_by_alias=True` in the model's
+    `model_config`, which changes every dump of that model, not only Pydantic AI's. Let each field validate
+    by its name and its alias too (`validate_by_name=True`, plus
+    `validation_alias=AliasChoices('order_id', 'orderId')` for a field with only a `serialization_alias`), so
+    `typed_content` reads the stored values. For a model you can't change, store the history with
+    `ModelMessagesTypeAdapter.dump_json(messages, by_alias=True)`: the text stays the same, but a field that
+    doesn't validate by its alias reloads into `typed_content` with its default instead of the stored value.
+    The same setting keeps the aliases in the [AG-UI adapter](ui/overview.md)'s tool results, and lets a
+    metadata model reload into `typed_metadata`.
+
     Citations are saved with the messages, and some are sent back to the provider that produced them. See
     [citations in message history](citations.md#citations-in-message-history).
 

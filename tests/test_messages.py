@@ -19,7 +19,8 @@ from types import FrameType
 from typing import Annotated, Any, Literal, cast, get_args, get_origin, overload
 
 import pytest
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic.alias_generators import to_camel
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
 
 from pydantic_ai import (
@@ -70,6 +71,7 @@ from pydantic_ai import (
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolDenied,
+    ToolKind,
     ToolReturn,
     ToolReturnPart,
     UploadedFile,
@@ -81,6 +83,7 @@ from pydantic_ai import (
     _media_types,
 )
 from pydantic_ai._parts_manager import ModelResponsePartsManager
+from pydantic_ai.conversation import Conversation, ConversationTypeAdapter
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     _FILE_ITEM_KEYS,  # pyright: ignore[reportPrivateUsage]
@@ -2225,6 +2228,47 @@ def test_tool_return_file_shaped_mappings_stay_mappings(content: dict[str, Any],
     assert message_part(loaded, ToolReturnPart).content == expected
     assert json.loads(ModelMessagesTypeAdapter.dump_json(loaded))[0]['parts'][0]['content'] == expected_dump
     assert ModelMessagesTypeAdapter.dump_python(loaded)[0]['parts'][0]['content'] == expected_dump
+
+
+def test_tool_return_aliased_model_keeps_aliases_through_stored_history():
+    """A `serialize_by_alias=True` model keeps its aliases in stored history and reloads typed.
+
+    Pins the recipe documented in [message history](../docs/message-history.md): the model-facing text is
+    the same before and after a round trip through `ModelMessagesTypeAdapter` and `ConversationTypeAdapter`,
+    `typed_content` and `typed_metadata` read the stored values back, and the AG-UI adapter dumps the
+    aliases too.
+    """
+    from pydantic_ai.ui.ag_ui._utils import dump_tool_return_content
+
+    class AliasedResult(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True, serialize_by_alias=True)
+
+        order_id: int
+
+    kind = ToolKind('probe', 'aliased', content=AliasedResult, metadata=AliasedResult)
+
+    class AliasedReturnPart(ToolReturnPart[AliasedResult, AliasedResult], kind=kind):
+        pass
+
+    content = AliasedResult(order_id=7)
+    part = AliasedReturnPart(tool_name='t', content=content, tool_call_id='c', metadata=AliasedResult(order_id=7))
+    messages: list[ModelMessage] = [ModelRequest(parts=[part])]
+
+    assert dump_tool_return_content(content) == '{"orderId":7}'
+
+    loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
+    reloaded = message_part(loaded, ToolReturnPart)
+    assert reloaded.model_response_str() == part.model_response_str() == '{"orderId":7}'
+    assert reloaded.typed_content == content
+    assert reloaded.typed_metadata == content
+
+    conversation = ConversationTypeAdapter.validate_json(
+        ConversationTypeAdapter.dump_json(Conversation(messages=messages))
+    )
+    carried = message_part(conversation.messages, ToolReturnPart)
+    assert carried.model_response_str() == '{"orderId":7}'
+    assert carried.typed_content == content
+    assert carried.typed_metadata == content
 
 
 def _dumped_file(item: FileUrl | UploadedFile) -> dict[str, Any]:
