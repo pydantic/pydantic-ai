@@ -6362,6 +6362,80 @@ async def test_run_stream_usage_includes_tools_run_after_final_result(
     assert result.usage == usage == snapshot(RunUsage(requests=2, input_tokens=101, output_tokens=9, tool_calls=1))
 
 
+async def test_run_stream_captured_and_after_run_histories_include_output_tool_return():
+    """The processed output tool's return request reaches `capture_run_messages()` and `after_run`, as it does `run()`."""
+    seen: list[ModelMessage] = []
+
+    hooks = Hooks()
+
+    @hooks.on.after_run
+    async def record_after_run(ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        seen[:] = result.all_messages()
+        return result
+
+    class Out(BaseModel):
+        x: int
+
+    agent = Agent(TestModel(), output_type=Out, capabilities=[hooks])
+
+    with capture_run_messages() as captured:
+        async with agent.run_stream('hi') as result:
+            output = await result.get_output()
+        streamed_messages = result.all_messages()
+
+    assert isinstance(streamed_messages[-1].parts[0], ToolReturnPart)
+    assert captured == streamed_messages
+    assert seen == streamed_messages
+
+    continued = await agent.run('again', message_history=list(captured))
+    assert continued.output == output
+
+
+async def test_run_stream_captured_and_after_run_histories_include_function_tool_return():
+    """Text plus a function tool call under the default `end_strategy`: the tool's return request reaches every view."""
+    seen: list[ModelMessage] = []
+    calls = 0
+
+    hooks = Hooks()
+
+    @hooks.on.after_run
+    async def record_after_run(ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        seen[:] = result.all_messages()
+        return result
+
+    async def stream_function(_messages: list[ModelMessage], _: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield 'some text'
+            yield {0: DeltaToolCall('get_weather', '{"city": "London"}')}
+        else:
+            yield 'second answer'
+
+    def function(_messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content='second answer')])
+
+    agent = Agent(FunctionModel(function=function, stream_function=stream_function), capabilities=[hooks])
+
+    @agent.tool_plain
+    async def get_weather(city: str) -> str:
+        return f'sunny in {city}'
+
+    with capture_run_messages() as captured:
+        async with agent.run_stream('hi') as result:
+            assert await result.get_output() == 'some text'
+        streamed_messages = result.all_messages()
+
+    last = streamed_messages[-1]
+    assert isinstance(last, ModelRequest)
+    assert len(last.parts) == 1 and isinstance(last.parts[0], ToolReturnPart)
+    assert captured == streamed_messages
+    assert seen == streamed_messages
+
+    continued = await agent.run('again', message_history=list(captured))
+    assert continued.output == 'second answer'
+
+
 async def test_event_stream_handler_propagates_tool_error():
     """When a tool raises during streaming with event_stream_handler and the error
     is suppressed by the handler, the _stream_error re-raise path in run() should

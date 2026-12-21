@@ -1328,6 +1328,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         event_stream_handler = event_stream_handler or self.event_stream_handler
 
         yielded = False
+        # The request `_complete_streamed_run` builds from the processed tool calls, appended to the live
+        # history below once the streamed response has been committed to it.
+        final_requests: list[_messages.ModelMessage] = []
         async with (
             self.iter(
                 user_prompt,
@@ -1418,6 +1421,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                                     messages,
                                     final_result,
                                     event_stream_handler,
+                                    final_requests,
                                 ),
                                 compactions=graph_ctx.state.compactions,
                             )
@@ -1466,6 +1470,11 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                         node = next_node
                     case _:  # pragma: lax no cover
                         raise exceptions.AgentRunError('Should have produced a StreamedRunResult before getting here')
+
+            # The streamed response reached the live history when `node.stream()` exited above, so the
+            # processed tool calls' request can follow it there now, before `iter()` exits and `after_run`
+            # reads the history. Appending it in `_complete_streamed_run` would put it before the response.
+            self._append_final_requests(agent_run.ctx.state, final_requests)
 
             # A model request hook (e.g. `after_model_request`) runs once the consumer is done with the
             # stream, so its `ModelRetry` can only be seen here, after the response was already streamed.
@@ -2373,11 +2382,14 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         messages: list[_messages.ModelMessage],
         final_result: FinalResult[Any],
         event_stream_handler: EventStreamHandler[Any] | None,
+        final_requests: list[_messages.ModelMessage],
     ) -> None:
         """Called when the stream `run_stream()` yielded has completed.
 
         The model response will have been added to messages by now
-        by `StreamedRunResult._marked_completed`.
+        by `StreamedRunResult._marked_completed`. The request built from the processed tool calls goes to
+        `final_requests` as well as `messages`, so `run_stream()` can append it to the live history once the
+        response has been committed there.
         """
         final_result = FinalResult(await stream.get_output(), final_result.tool_name, final_result.tool_call_id)
 
@@ -2417,7 +2429,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         # To allow this message history to be used in a future run without dangling tool calls,
         # append a new ModelRequest using the tool returns and retries
         if parts:
-            messages.append(_agent_graph.final_tool_results_request(parts, graph_ctx.state, final_result.output))
+            final_request = _agent_graph.final_tool_results_request(parts, graph_ctx.state, final_result.output)
+            messages.append(final_request)
+            final_requests.append(final_request)
 
         # Like `next()`, but events emitted as the run ends also reach `event_stream_handler`.
         # Content queued at a deferred pause is recorded as the run ends, after `messages`
@@ -2437,6 +2451,14 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         # after the stream snapshotted it. The final response itself is only recorded once
         # this node finishes, so the stream still adds it on top of the refreshed snapshot.
         stream._refresh_initial_run_ctx_usage()  # pyright: ignore[reportPrivateUsage]
+
+    @staticmethod
+    def _append_final_requests(
+        state: _agent_graph.GraphAgentState, final_requests: list[_messages.ModelMessage]
+    ) -> None:
+        """Append the requests built from a streamed run's processed tool calls to the run's live history."""
+        if final_requests:
+            state.appended_messages.append(state.message_history, *final_requests)
 
     def _retried_after_streaming(self, node: _agent_graph.AgentNode[Any, Any]) -> bool:
         """Whether a model request hook rejected the response `run_stream()` streamed with `ModelRetry`."""
