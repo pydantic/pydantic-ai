@@ -7,7 +7,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from pydantic_ai import AgentStreamEvent, FunctionToolCallEvent, FunctionToolResultEvent, ToolCallPart
-from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
+from pydantic_ai_harness.shell import (
+    CommandFinishedEvent,
+    CommandOutputEvent,
+    CommandProgressEvent,
+    CommandStartedEvent,
+)
 from pydantic_ai_pax.runtime.sandbox_calls import (
     DelegationCallStartedEvent,
     DelegationToolCallEvent,
@@ -38,9 +43,12 @@ class ToolCallActivity:
     last_line: str = ''
     lines: ShellLineBuffer = field(default_factory=ShellLineBuffer)
     last_output_at: float | None = None
+    paused: bool = False
+    """Whether the harness stopped streaming the output, so only `CommandProgressEvent`s say the log still grows."""
 
     def reset_shell(self, *, now: float | None = None) -> None:
         self.line_count = 0
+        self.paused = False
         self.last_line = ''
         self.lines = ShellLineBuffer()
         self.last_output_at = now
@@ -82,17 +90,19 @@ def _feed_shell_output(call: ToolCallActivity, text: str, *, now: float) -> None
 
 
 def _shell_status(call: ToolCallActivity, *, now: float, quiet_after: float) -> str:
-    """The live tail line (preferring an active partial/CR line) or `quiet <duration>` plus line count."""
+    """The live tail line (preferring an active partial/CR line), `output paused` or `quiet <duration>`, and line count."""
     parts: list[str] = []
     if call.last_output_at is not None and (quiet := now - call.last_output_at) >= quiet_after:
         parts.append(f'quiet {format_duration(quiet)}')
+    elif call.paused:
+        parts.append('output paused')
     else:
         tail = _clip(call.lines.pending, _MAX_TAIL_CHARS) or call.last_line
         if tail:
             parts.append(tail)
     if call.line_count:
         noun = 'line' if call.line_count == 1 else 'lines'
-        parts.append(f'{call.line_count:,} {noun}')
+        parts.append(f'{call.line_count:,}{"+" if call.paused else ""} {noun}')
     return ' · '.join(parts)
 
 
@@ -126,6 +136,8 @@ class ToolActivityTracker:
                 self._command_started(event)
             case CommandOutputEvent():
                 self._command_output(event)
+            case CommandProgressEvent():
+                self._command_progress(event)
             case CommandFinishedEvent():
                 self._command_finished(event)
             case _:
@@ -222,6 +234,11 @@ class ToolActivityTracker:
         if (target := self._resolve_shell_target(event.tool_call_id)) is not None:
             _feed_shell_output(target, event.text, now=self.clock())
 
+    def _command_progress(self, event: CommandProgressEvent) -> None:
+        if (target := self._resolve_shell_target(event.tool_call_id)) is not None:
+            target.paused = True
+            target.last_output_at = self.clock()
+
     def _command_finished(self, event: CommandFinishedEvent) -> None:
         target = self._resolve_shell_target(event.tool_call_id)
         if target is None:
@@ -234,5 +251,6 @@ class ToolActivityTracker:
             flushed = True
         if event.line_count:
             target.line_count = event.line_count
+            target.paused = False
         elif flushed:
             target.line_count += 1

@@ -455,12 +455,13 @@ command ends or the wait does (see [Telemetry](#telemetry)):
 |---|---|---|
 | `CommandStartedEvent` | stream | `command`, `pid` |
 | `CommandOutputEvent` | stream | `text`: a chunk of the combined log, decoded incrementally |
+| `CommandProgressEvent` | stream | `log_bytes`: the log's size, each time it grows once the output events' budget is spent |
 | `CommandFinishedEvent` | stream | `pid`, `output_path`, `status_path`, `exit_code`, `truncated`, `line_count` |
 | `CommandBackgroundedEvent` | stream | `job_id`, `command`, `pid`, `launch_tool`, `output_path`, `status_path` (plus in-process `job` handle) |
 | `CommandCollectedEvent` | stream | `job_id` |
 
 Output events are emitted only while a foreground call waits, and cover the
-start of the log; a background call emits only the started and finished events.
+start of the log; after that, progress events say the log is still growing; a background call emits only the started and finished events.
 `CommandFinishedEvent` means the tool stopped waiting, not that the command
 exited: `exit_code` is `None` until the command has exited, `truncated` says the
 log held more than the events showed, and `line_count` is `None` for very large

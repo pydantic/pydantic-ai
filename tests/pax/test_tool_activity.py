@@ -27,7 +27,12 @@ from pydantic_ai import (
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_harness.background_tools import RunningCalls
-from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
+from pydantic_ai_harness.shell import (
+    CommandFinishedEvent,
+    CommandOutputEvent,
+    CommandProgressEvent,
+    CommandStartedEvent,
+)
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -148,6 +153,32 @@ def test_shell_activity_strips_sgr_prefers_live_cr_tail_tracks_quiet_and_renamed
         Text.from_ansi(tracker.format_foreground_row('c1', 'run_bash', glyph='⠦', elapsed=135.0, now=now[0])).plain
         == '⠦ run_bash · 2m 15s'
     )
+
+
+def test_progress_past_the_output_budget_keeps_a_busy_command_from_reading_quiet() -> None:
+    now = [0.0]
+    tracker = ToolActivityTracker(clock=lambda: now[0])
+    tracker.observe(FunctionToolCallEvent(part=ToolCallPart('shell', {'command': 'make test'}, tool_call_id='c1')))
+    tracker.observe(CommandStartedEvent(tool_call_id='c1', command='make test', pid=10))
+    tracker.observe(CommandOutputEvent(tool_call_id='c1', text='ok 1\nok 2\n'))
+
+    def row() -> str:
+        return Text.from_ansi(tracker.format_foreground_row('c1', 'shell', glyph='⠦', elapsed=now[0], now=now[0])).plain
+
+    # Past the harness's event budget only progress arrives: the frozen tail gives way and the count is a floor.
+    now[0] = QUIET_AFTER * 3
+    tracker.observe(CommandProgressEvent(tool_call_id='c1', log_bytes=40_000))
+    assert row() == '⠦ shell make test · 45s · output paused · 2+ lines'
+    # Once the log stops growing, `quiet` still flags a stalled command.
+    now[0] += QUIET_AFTER
+    assert row() == '⠦ shell make test · 1m · quiet 15s · 2+ lines'
+    # The authoritative count at the end replaces the floor.
+    tracker.observe(
+        CommandFinishedEvent(
+            tool_call_id='c1', pid=10, exit_code=0, output_path='/o', status_path='/s', truncated=True, line_count=900
+        )
+    )
+    assert row() == '⠦ shell make test · 1m · quiet 15s · 900 lines'
 
 
 def test_run_code_nested_calls_and_eager_nested_reconciliation() -> None:

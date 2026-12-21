@@ -28,6 +28,7 @@ from pydantic_ai_harness.shell._events import (
     CommandBackgroundedEvent,
     CommandFinishedEvent,
     CommandOutputEvent,
+    CommandProgressEvent,
     CommandStartedEvent,
     ShellJobHandle,
     ShellLaunchTool,
@@ -132,6 +133,8 @@ class _CommandOutput(Generic[AgentDepsT]):
         self.redact = redact
         self.held = ''
         """Decoded text not yet emitted: its end may be the start of a secret the next chunk completes."""
+        self.reported = 0
+        """The log size the last `CommandProgressEvent` named."""
 
     def _masked(self, text: str, *, final: bool) -> str:
         """The part of `held + text` safe to emit, masked; the rest is held for the next chunk."""
@@ -154,8 +157,13 @@ class _CommandOutput(Generic[AgentDepsT]):
         )
 
     async def emit(self) -> bool:
-        """Emit the next chunk of the log, returning whether there was one."""
-        if self.ctx is None or self.emitted >= _OUTPUT_TAIL_BYTES:
+        """Emit the next chunk of the log, returning whether there was one; past the budget, report its growth."""
+        if self.ctx is None:
+            return False
+        if self.emitted >= _OUTPUT_TAIL_BYTES:
+            if (size := await self.job.size(self.job.output_path)) != self.reported:
+                self.reported = size
+                await self.ctx.emit(CommandProgressEvent(log_bytes=size))
             return False
         chunk = await self._read()
         # Checked after the read: a chunk read since a clear began may come from the emptied log, at the
