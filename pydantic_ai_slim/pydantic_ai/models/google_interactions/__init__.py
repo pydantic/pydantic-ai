@@ -60,8 +60,8 @@ from ...native_tools import (
 )
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ...profiles.google import (
+    _GOOGLE_CLOUD_SAMPLING_PARAM_SENDING_PREFIXES,  # pyright: ignore[reportPrivateUsage]
     GoogleModelProfile,
-    _sends_sampling_params_on_google_cloud,  # pyright: ignore[reportPrivateUsage]
     google_interactions_model_profile,
 )
 from ...providers import Provider, infer_provider
@@ -274,7 +274,7 @@ class GoogleInteractionsModel(Model[Client]):
                 profile,
                 GoogleModelProfile(google_supports_computer_use=False, supports_system_prompts_before_user_turn=False),
             )
-            if _sends_sampling_params_on_google_cloud(self.model_name.rsplit('/', 1)[-1]):
+            if self.model_name.rsplit('/', 1)[-1].startswith(_GOOGLE_CLOUD_SAMPLING_PARAM_SENDING_PREFIXES):
                 profile = merge_profile(profile, GoogleModelProfile(google_ignores_sampling_params=False))
         return _google_common.with_deprecation(self.model_name, profile, google_cloud=google_cloud)
 

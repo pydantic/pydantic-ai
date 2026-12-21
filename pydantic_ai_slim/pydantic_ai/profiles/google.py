@@ -438,11 +438,6 @@ default belongs in each model's `_instance_profile_defaults`, where a user's `pr
 """
 
 
-def _sends_sampling_params_on_google_cloud(model_name: str) -> bool:
-    """Whether Google Cloud still sends sampling parameters for this model (see the prefixes above)."""
-    return model_name.startswith(_GOOGLE_CLOUD_SAMPLING_PARAM_SENDING_PREFIXES)
-
-
 def _thinks_by_default(
     model_name: str, *, supports_thinking: bool, thinking_always_enabled: bool, is_gemma: bool, is_image_model: bool
 ) -> bool:

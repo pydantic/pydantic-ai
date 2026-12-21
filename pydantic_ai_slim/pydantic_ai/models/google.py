@@ -75,8 +75,8 @@ from ..native_tools import (
 from ..output import OutputObjectDefinition
 from ..profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ..profiles.google import (
+    _GOOGLE_CLOUD_SAMPLING_PARAM_SENDING_PREFIXES,  # pyright: ignore[reportPrivateUsage]
     GoogleModelProfile,
-    _sends_sampling_params_on_google_cloud,  # pyright: ignore[reportPrivateUsage]
     _with_google_cloud_media_types,  # pyright: ignore[reportPrivateUsage]
 )
 from ..providers import Provider, infer_provider
@@ -780,7 +780,7 @@ class GoogleModel(Model[Client]):
             profile = merge_profile(
                 profile, GoogleModelProfile(google_supports_batch_api=False, google_supports_computer_use=False)
             )
-            if _sends_sampling_params_on_google_cloud(self._model_name.rsplit('/', 1)[-1]):
+            if self._model_name.rsplit('/', 1)[-1].startswith(_GOOGLE_CLOUD_SAMPLING_PARAM_SENDING_PREFIXES):
                 profile = merge_profile(profile, GoogleModelProfile(google_ignores_sampling_params=False))
             return _with_google_cloud_media_types(profile)
         profile = merge_profile(
