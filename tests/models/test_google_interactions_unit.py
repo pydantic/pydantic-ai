@@ -2709,7 +2709,7 @@ async def test_shared_google_thinking_uses_profile_on_wire(
     )
 
 
-async def test_thinking_summary_false_sends_no_summaries(
+async def test_thinking_summary_maps_to_thinking_summaries(
     allow_model_requests: None, mock_model: GoogleInteractionsModel, mock_google: MockGoogle
 ) -> None:
     """The unified `thinking_summary` maps onto the Interactions generation config.
@@ -2729,8 +2729,24 @@ async def test_thinking_summary_false_sends_no_summaries(
 
     # `thinking=False` still thinks at the lowest level here, so an explicit `True` asks for summaries.
     await agent.run('hello', model_settings=ModelSettings(thinking=False, thinking_summary=True))
-    disabled_config = TypeAdapter(dict[str, JsonValue]).validate_python(mock_google.requests[-1]['generation_config'])
-    assert disabled_config['thinking_summaries'] == 'auto'
+    assert mock_google.requests[-1]['generation_config'] == {'thinking_summaries': 'auto', 'thinking_level': 'low'}
+
+
+async def test_native_thinking_summaries_setting_takes_precedence(
+    allow_model_requests: None, mock_model: GoogleInteractionsModel, mock_google: MockGoogle
+) -> None:
+    """The native thinking-summaries setting beats the unified one when `thinking` is set.
+
+    Not a VCR test: cassette matching does not compare this field, and the cross-scope cases leave
+    `thinking` unset, so only this pins which value wins on the wire.
+    """
+    settings: GoogleInteractionsModelSettings = {
+        'thinking': 'medium',
+        'thinking_summary': True,
+        'google_interactions_thinking_summaries': 'none',
+    }
+    await model_request(mock_model, [ModelRequest.user_text_prompt('hello')], model_settings=settings)
+    assert mock_google.requests[-1]['generation_config'] == {'thinking_summaries': 'none', 'thinking_level': 'medium'}
 
 
 def test_generation_config_without_thinking_summaries_overrides_nothing(
