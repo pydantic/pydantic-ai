@@ -389,7 +389,8 @@ async def test_recall_scans_when_sqlite_lacks_fts5(tmp_path: Path, monkeypatch: 
     await plugin.on_session_end(SessionEnd(reason='exit'))
 
 
-async def test_conversation_scope_uses_the_index_once_built(tmp_path: Path) -> None:
+async def test_conversation_scope_finds_the_same_matches_before_and_after_the_build(tmp_path: Path) -> None:
+    """A conversation-scoped search answers from the index, so the build finishing changes nothing it finds."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = _indexed_steps(store)
     await _save(store, steps, 'here', tmp_path)

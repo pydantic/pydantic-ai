@@ -29,9 +29,9 @@ class SearchIndex:
 
     Building it reads every stored message once, which takes minutes on a large database, so a search of every
     conversation scans its fallback until it is `ready`; a search of one conversation asks `source` right away, which
-    indexes that conversation's changed runs first. The index commits each run as it goes, so a build that is cut short resumes, and a
-    lock file beside the database lets one Pax process build it while the others wait for it. Every session in the
-    process shares the build, so it runs until the last session that started it stops it.
+    indexes that conversation's changed runs first. The index commits each run as it goes, so a build that is cut
+    short resumes, and a lock file beside the database lets one Pax process build it while the others wait for it.
+    Every session in the process shares the build, so it runs until the last session that started it stops it.
     """
 
     def __init__(self, database: Path) -> None:
