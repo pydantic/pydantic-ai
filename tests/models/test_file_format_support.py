@@ -348,7 +348,7 @@ def test_profile_agrees_with_probe(
                 continue
             file: SendableFile = _file(fmt)
             judged_unreadable = unsupported_file_input(file, profile) is not None
-            if judged_unreadable != (outcome != 'read'):
+            if judged_unreadable != (outcome != 'read'):  # pragma: no cover - only on a new disagreement
                 disagreements[fmt.file] = f'{path}: probe {outcome}, profile says unreadable={judged_unreadable}'
     assert set(disagreements) == KNOWN_DISAGREEMENTS.get(provider, set()), disagreements
 
