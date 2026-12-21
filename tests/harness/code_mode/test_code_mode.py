@@ -4921,6 +4921,26 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
         returns = [p.content for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
         assert returns == [[1, 2], [1, 2, 3]]
 
+    async def test_tool_alias_bound_in_one_snippet_calls_in_a_later_one(self) -> None:
+        """An alias bound to a tool in one feed still calls the tool in a later feed (#19083)."""
+        snippets = ['f = list_items', 'await f(cursor=None)']
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            done = sum(isinstance(p, ToolReturnPart) for m in messages for p in m.parts)
+            if done < len(snippets):
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': snippets[done]})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent: Agent[None, str] = Agent(FunctionModel(model), capabilities=[CodeMode()])
+
+        @agent.tool_plain
+        def list_items(cursor: str | None = None) -> dict[str, object]:
+            return {'items': [7], 'next_cursor': None}
+
+        result = await agent.run('go')
+        returns = [p.content for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+        assert returns[-1] == {'items': [7], 'next_cursor': None}
+
     async def test_sequential_tool_passed_as_value_to_a_helper(self) -> None:
         """A `sequential=True` tool passed as a value is settled per call, as a direct call is."""
 

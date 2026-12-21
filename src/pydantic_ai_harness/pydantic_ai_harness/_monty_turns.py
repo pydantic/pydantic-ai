@@ -18,13 +18,14 @@ import base64
 import io
 import math
 import pickle
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Container, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from functools import cache
 from types import EllipsisType, NotImplementedType
 from typing import Literal, assert_never, get_args
+from uuid import UUID
 
 from pydantic_core import PydanticSerializationError, to_json
 from pydantic_monty import (
@@ -641,6 +642,19 @@ def tool_value(name: str) -> Callable[..., object]:
     return placeholder
 
 
+def bound_tool_value(
+    variable_name: str, object_id: UUID | None, tool_names: Container[str]
+) -> Callable[..., object] | None:
+    """The value a name lookup resumes with when the name is one of the session's tools, else `None`.
+
+    Only a plain undefined-name lookup binds: a lazy attribute lookup on a host-backed object
+    (`object_id` set) and any name that is not a tool stay undefined, so the sandbox raises.
+    """
+    if object_id is None and variable_name in tool_names:
+        return tool_value(variable_name)
+    return None
+
+
 def _shown(value: object) -> str:
     """`value` as the model would read it: a string as itself, anything else as its `repr`."""
     if isinstance(value, str):
@@ -666,8 +680,8 @@ async def _answer_in_turn(
     """
     while True:
         if isinstance(snapshot, AsyncNameLookupSnapshot):
-            if snapshot.object_id is None and snapshot.variable_name in tool_names:
-                snapshot = pauses.seen(await snapshot.resume(value=tool_value(snapshot.variable_name)))
+            if (value := bound_tool_value(snapshot.variable_name, snapshot.object_id, tool_names)) is not None:
+                snapshot = pauses.seen(await snapshot.resume(value=value))
             else:
                 snapshot = pauses.seen(await snapshot.resume())
         elif not isinstance(snapshot, AsyncFunctionSnapshot):

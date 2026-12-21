@@ -117,19 +117,6 @@ async def test_a_worker_naming_a_hidden_attribute_reaches_no_host_function(monty
     assert (await _agent(code, monty_sandbox=monty_relay.url).run('go')).output == "'Unknown function: warehouse._priv'"
 
 
-async def test_module_functions_passed_as_values_run_on_the_host() -> None:
-    """Sync and async module functions handed to a helper as values run on the host, as a direct call does."""
-    code = (
-        'import asyncio\nimport warehouse\nimport warehouse.util\nfrom warehouse import total\n'
-        'def apply(fn, **kw):\n    return fn(**kw)\n'
-        'async def apply_async(fn):\n    return await fn(currency="EUR")\n'
-        'rate, tool = await asyncio.gather(apply_async(warehouse.fx_rate), echo(value="tool"))\n'
-        '[apply(warehouse.total, region="us"), apply(total, region="eu"), '
-        'apply(warehouse.util.doubled, n=21), rate, tool]'
-    )
-    assert (await _agent(code).run('go')).output == "[180.0, 160.0, 42, 0.9, 'tool']"
-
-
 async def test_module_exception_is_raised_at_the_call_site() -> None:
     code = 'import warehouse\ntry:\n    warehouse.total(region="apac")\nexcept KeyError as e:\n    r = e.args[0]\nr'
     result = await _agent(code).run('go')

@@ -10,10 +10,10 @@ from collections.abc import (
     AsyncGenerator,
     Awaitable,
     Callable,
+    Collection,
     Container,
     Coroutine,
     Generator,
-    Iterable,
     Mapping,
     Sequence,
 )
@@ -1884,7 +1884,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         type_check_stubs: str | None,
         limits: ResourceLimits,
         blocks_thread_wakeups: bool,
-        valid_names: Iterable[str],
+        valid_names: Collection[str],
     ) -> tuple[Callable[[], Awaitable[Snapshot]], BlockingPortal | None]:
         """How to start feeding `code`, and the portal to call Monty through: in turns, or on the live session."""
         read_only_mounts = requires_read_only_mounts(tuple(ctx.capabilities.values()), ctx)
