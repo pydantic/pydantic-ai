@@ -224,19 +224,17 @@ from pydantic_ai.models.cloudflare_clairic import ClairicField
 
 
 class Invoice(BaseModel):
-    """Values read or computed from an invoice."""
+    """Values read from an invoice."""
 
     invoice_number: str | None
-    total: Annotated[float, ClairicField(unit='USD', decimals=2)] = Field(
-        description='Amount due including shipping'
-    )
-    due_date: date | None = Field(description='Issue date plus the net payment days')
+    total: Annotated[float, ClairicField(unit='USD', decimals=2)] = Field(description='Total stated in the invoice')
+    due_date: date | None = Field(description='Due date stated in the invoice')
     purchase_order: str | None
 
 
 agent = Agent('cloudflare-clairic:@cf/cloudflare/clairic', output_type=Invoice)
 result = agent.run_sync(
-    'Invoice INV-2291, issued 2026-09-02, net 30. Four pallets at $250 each; shipping $80.'
+    'Invoice INV-2291, issued 2026-09-02, total $1,080 including shipping, payment due 2026-10-02.'
 )
 print(result.output)
 print(result.response.provider_details)

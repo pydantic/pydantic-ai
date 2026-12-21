@@ -709,8 +709,7 @@ def _output_properties(output: OutputObjectDefinition) -> tuple[dict[str, JsonVa
 
 def _wire_field_names(properties: dict[str, JsonValue]) -> dict[str, str]:
     """Each wire field ID and the output name it answers: the names themselves unless one is not a valid ID."""
-    # The pattern is the input schema's for `fields` keys: https://developers.cloudflare.com/workers-ai/models/clairic/schema-input.json
-    if any(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]{0,63}', name) is None for name in properties):
+    if any(_FIELD_ID.fullmatch(name) is None for name in properties):
         return {f'f{index}': name for index, name in enumerate(properties)}
     return {name: name for name in properties}
 
@@ -973,5 +972,7 @@ def _clairic_field(schema: dict[str, JsonValue], name: str) -> dict[str, JsonVal
     return spec
 
 
+# The pattern is the input schema's for `fields` keys: https://developers.cloudflare.com/workers-ai/models/clairic/schema-input.json
+_FIELD_ID = re.compile(r'[A-Za-z_][A-Za-z0-9_.-]{0,63}')
 _schema_adapter = TypeAdapter(dict[str, JsonValue])
 _date_adapter = TypeAdapter(date)

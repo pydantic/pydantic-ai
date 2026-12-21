@@ -4523,14 +4523,7 @@ _DecisionsKind = Literal[
 _DECISIONS_KINDS: tuple[_DecisionsKind, ...] = get_args(_DecisionsKind)
 
 
-_StructuredKind = _DecisionsKind | Literal['cloudflare-clairic']
-_STRUCTURED_KINDS: tuple[_StructuredKind, ...] = (*_DECISIONS_KINDS, 'cloudflare-clairic')
-
-
-def _structured_model(model_kind: _StructuredKind, model_name: str, provider: Provider[object]) -> Model:
-    """The model for an endpoint that answers structured output only: a decisions endpoint, or Clairic."""
-    if model_kind != 'cloudflare-clairic':
-        return _decisions_model(model_kind, model_name, provider)
+def _cloudflare_clairic_model(model_name: str, provider: Provider[object]) -> Model:
     from ..providers.cloudflare import CloudflareProvider
     from .cloudflare_clairic import CloudflareClairicModel
 
@@ -4711,8 +4704,10 @@ def infer_model(  # noqa: C901
             if not isinstance(provider, CloudflareProvider):
                 raise UserError('Cloudflare models require a `CloudflareProvider`.')
             return CloudflareChatModel(model_name, provider=provider)
-        case _ if model_kind in _STRUCTURED_KINDS:
-            return _structured_model(model_kind, model_name, provider)
+        case 'cloudflare-clairic':
+            return _cloudflare_clairic_model(model_name, provider)
+        case _ if model_kind in _DECISIONS_KINDS:
+            return _decisions_model(model_kind, model_name, provider)
         case 'anthropic':
             from .anthropic import AnthropicModel
 

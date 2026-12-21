@@ -57,6 +57,8 @@ with try_import() as imports_successful:
         ('claude-agent', ClaudeAgentProvider, None),
         ('cohere', CohereProvider, 'CO_API_KEY'),
         ('cloudflare', CloudflareProvider, 'CLOUDFLARE_API_TOKEN'),
+        ('cloudflare-decisions', CloudflareProvider, 'CLOUDFLARE_API_TOKEN'),
+        ('cloudflare-clairic', CloudflareProvider, 'CLOUDFLARE_API_TOKEN'),
         ('deepgram', DeepgramProvider, 'DEEPGRAM_API_KEY'),
         ('deepseek', DeepSeekProvider, 'DEEPSEEK_API_KEY'),
         ('elevenlabs', ElevenLabsProvider, 'ELEVENLABS_API_KEY'),

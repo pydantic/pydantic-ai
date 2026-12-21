@@ -67,6 +67,11 @@ from .conftest import mock_downloads
 with try_import() as openai_imports_successful:
     from pydantic_ai.models.cloudflare import CloudflareChatModel
 
+with try_import() as temporal_imports_successful:
+    from temporalio.contrib.pydantic import pydantic_data_converter
+
+    from pydantic_ai.durable_exec.temporal._transports import _RequestParams
+
 # The `test_live_*` tests record the public `Agent.run` path against Cloudflare. The `MockTransport` tests that remain
 # cover what a recording cannot: guards that fail before any HTTP request, error mapping for statuses and bodies the
 # live API does not return on demand, and responses built to hit one branch of the parser.
@@ -1357,17 +1362,12 @@ async def test_request_settings_override_model_defaults(reference_date: date | s
     assert body['options'] == {'include_quantiles': False, 'return_state_text': False}
 
 
+@pytest.mark.skipif(not temporal_imports_successful(), reason='temporal not installed')
 @pytest.mark.parametrize(
     'reference_date',
     [datetime(2026, 10, 19, 12), datetime(2026, 10, 19, 12, tzinfo=UTC)],
 )
 async def test_reference_date_survives_temporal_converter(reference_date: datetime):
-    pytest.importorskip('temporalio')
-
-    from temporalio.contrib.pydantic import pydantic_data_converter
-
-    from pydantic_ai.durable_exec.temporal._transports import _RequestParams
-
     class Output(BaseModel):
         x: str
 
