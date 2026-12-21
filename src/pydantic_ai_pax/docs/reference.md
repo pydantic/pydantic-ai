@@ -139,6 +139,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `run.speculative_code_mode` | `false` | Also start read-only calls in run_code before the model reaches them. Turns on code mode for its runs. Ctrl+X Ctrl+S toggles it. |
 | `run.permissions` | `"auto"` | What runs without asking: full runs everything; auto has a reviewer model check commands and asks only about those it flags as destructive or that delete, push, install, or reach the network, always asks before changes to Pax's own settings or the web orchestrator's state, and gives run_code the workspace read-only; read-only asks before every file write and command. /permissions sets it. |
 | `run.instructions` | `""` | Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. /system-prompt edits them. |
+| `run.interrupt_note` | `""` | What Pax tells the model after you interrupt a turn; empty uses Pax's own note. |
 | `accounts.pool` | `false` | A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone. |
 | `accounts.list` | `[]` | JSON list of accounts, each `{"account": "PROVIDER[@PROFILE]"}` with an optional `label` and `settings`. See [Accounts and chains in settings](#accounts-and-chains-in-settings). |
 | `models.chains` | `{}` | JSON object of fallback chains, each `NAME` to its models in order, run as `chain:NAME`. See [Accounts and chains in settings](#accounts-and-chains-in-settings). |
@@ -2149,10 +2150,11 @@ editing instead of interrupting. Ctrl+C interrupts and ends the edit as Esc does
 the message goes back to its place unchanged, since only Enter saves an edit, or is
 removed if you cleared it. Up finds your edit in history, and the draft you had
 before pressing Up comes back.
-Tool cleanup finishes before the next queued message starts. The next request then
-tells the model, in Pax's own words, that you interrupted its previous turn, not to
-continue that work unless you ask, and to check the effects of tool calls that were
-running before it retries any. Esc does not request
+Tool cleanup finishes before the next queued message starts. Whatever runs next, a
+prompt, a queued message or a wake-up, even after a restart, first gets a note in Pax's
+own words: you interrupted the previous turn, the model should not continue that work
+unless you ask, and it should check the effects of tool calls that were running before
+it retries any. `run.interrupt_note` replaces the wording. Esc does not request
 exit, even when pressed repeatedly. Arrow keys and Alt+key shortcuts keep their
 editing behavior. The active full-screen interface retains control of Esc rather
 than passing it to the agent turn; its behavior depends on that interface.

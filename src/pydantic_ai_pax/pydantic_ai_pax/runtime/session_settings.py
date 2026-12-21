@@ -63,6 +63,8 @@ class SessionSettings(Generic[DepsT, OutputT]):
             self.session.tool_retries = updated.tool_retries
         elif key == 'run.instructions':
             self.session.instructions = updated.instructions
+        elif key == 'run.interrupt_note':
+            self.session.interrupt_note = updated.interrupt_note
         else:
             self.session.usage_limits = replace(
                 self.session.usage_limits or UsageLimits(), request_limit=updated.request_limit

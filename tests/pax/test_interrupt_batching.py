@@ -38,11 +38,12 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, TurnEnd, TurnStart
-from pydantic_ai_pax.runtime.imported_parts import INTERRUPT_NOTE, InterruptNotePart
+from pydantic_ai_pax.runtime.interrupt_note import INTERRUPT_NOTE
 from pydantic_ai_pax.runtime.pending_deferred import PendingDeferredStore
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
+from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.prompt.prompt_queue import PromptInbox, QueuedPrompt, is_plain_followup
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -1611,9 +1612,15 @@ async def test_batched_entry_mutated_while_turn_start_awaits_emits_cancelled_tur
         ]
 
 
+def _notes(messages: Sequence[ModelMessage]) -> list[int]:
+    """Where the interrupt note sits among the request parts the model is sent, as it renders them."""
+    parts = [part for message in messages if isinstance(message, ModelRequest) for part in message.parts]
+    return [i for i, part in enumerate(parts) if isinstance(part, UserPromptPart) and not _typed(part)]
+
+
 @pytest.mark.parametrize('tool_call', [False, True])
 async def test_user_interrupt_tells_the_model_on_the_next_request(tmp_path: Path, tool_call: bool) -> None:
-    """After Esc, the next request carries one note that the user stopped the turn, and the store keeps it."""
+    """After Esc, the history the next run sends holds one note that the user stopped the turn, before the new prompt."""
     streaming = anyio.Event()
     done = anyio.Event()
     seen: list[list[ModelMessage]] = []
@@ -1630,9 +1637,6 @@ async def test_user_interrupt_tells_the_model_on_the_next_request(tmp_path: Path
         yield 'ok'
         done.set()
 
-    def parts(messages: Sequence[ModelMessage]) -> list[object]:
-        return [part for message in messages if isinstance(message, ModelRequest) for part in message.parts]
-
     shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, StringIO())
     async with _bound_editor(shell) as live:
         async with anyio.create_task_group() as tasks:
@@ -1647,12 +1651,57 @@ async def test_user_interrupt_tells_the_model_on_the_next_request(tmp_path: Path
             live.submit(EOFError())
     await shell.close('eof')
 
-    sent = [part for part in parts(seen[-1]) if isinstance(part, UserPromptPart) and not _typed(part)]
-    assert len(sent) == 1
     assert len(seen) == (3 if tool_call else 2)
-    assert _last_user_parts(seen[1])[0].content == 'next'
-    assert shell.session.conversations is not None
-    reopened = await shell.session.conversations.get(conversation_id=shell.session.summary.id)
-    assert [part.content for part in parts(reopened.messages) if isinstance(part, InterruptNotePart)] == [
-        INTERRUPT_NOTE
-    ]
+    assert _notes(seen[0]) == []
+    assert all(len(_notes(request)) == 1 for request in seen[1:])
+    parts = [part for message in seen[1] if isinstance(message, ModelRequest) for part in message.parts]
+    typed = [i for i, part in enumerate(parts) if _typed(part) and part.content == 'next']
+    assert _notes(seen[1])[0] < typed[0]
+
+
+async def test_interrupt_note_follows_the_stored_history_after_a_restart(tmp_path: Path) -> None:
+    """A turn cancelled in one Pax is still announced, in the set wording, by the next prompt after resuming it."""
+    streaming = anyio.Event()
+    seen: list[list[ModelMessage]] = []
+
+    async def hang(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'working '
+        streaming.set()
+        await anyio.sleep_forever()
+
+    async def answer(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(list(messages))
+        yield 'ok'
+
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    first = Session(Agent(FunctionModel(stream_function=hang)), deps=None, conversations=store, workspace=tmp_path)
+    interrupts = Interrupts(signals=False)
+
+    async def start() -> None:
+        await first.prompt('start')
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(interrupts.run, start())
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await streaming.wait()
+        assert interrupts.cancel(exit_on_repeat=False)
+
+    second = Session(Agent(FunctionModel(stream_function=answer)), deps=None, conversations=store, workspace=tmp_path)
+    second.interrupt_note = 'Stopped on purpose.'
+    await second.resume(first.summary.id, unattended=True)
+    await second.prompt('next')
+    await second.prompt('again')
+
+    def texts(messages: Sequence[ModelMessage]) -> list[str]:
+        return [
+            str(p.content)
+            for m in messages
+            if isinstance(m, ModelRequest)
+            for p in m.parts
+            if isinstance(p, UserPromptPart)
+        ]
+
+    first_run = texts(seen[0])
+    note = next(i for i, text in enumerate(first_run) if 'Stopped on purpose.' in text)
+    assert note < first_run.index('next')
+    assert sum('Stopped on purpose.' in text for text in texts(seen[1])) == 1
