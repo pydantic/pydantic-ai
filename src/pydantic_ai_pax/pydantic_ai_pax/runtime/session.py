@@ -199,10 +199,11 @@ _TASK_MODELS: ContextVar[AsyncExitStack | None] = ContextVar('pax_task_models', 
 """The models a task prompt resolves, closed once it and the tasks running when it ends have settled."""
 _SUPPRESSED_FALLBACK: ContextVar[frozenset[object]] = ContextVar('pax_suppressed_fallback', default=frozenset())
 """The `_reselect` tokens of session `SelectionFallback`s to keep off for one override run (core runs a per-run
-copy, which shares the token). Delegated tasks run under a child id and keep the session fallback.
+copy, which shares the token). Delegated tasks run under a child id and keep the session fallback, unless the turn
+hands them its own through `_ACTIVE_FALLBACK`.
 """
 _ACTIVE_FALLBACK: ContextVar['SelectionFallback[object] | None'] = ContextVar('pax_active_fallback', default=None)
-"""The active turn's `SelectionFallback`, inherited by non-`self` delegates via `InheritedSelectionFallback`."""
+"""The active turn's `SelectionFallback`, inherited by delegates via `InheritedSelectionFallback`."""
 
 
 @contextmanager
@@ -996,6 +997,11 @@ class SelectionFallback(ModelFallback[DepsT]):
         model = _unwrapped(model)
         return next((name for ref, name in self._ran_as if ref() is model), None)
 
+    def _kept_in_child(self) -> bool:
+        """Whether a delegated task keeps this suppressed fallback: yes, unless the turn hands it another one."""
+        active = _ACTIVE_FALLBACK.get()
+        return DelegationTasks.child_id() is not None and (active is None or active.token is self._reselect)
+
     async def prepare_model_request(
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
@@ -1004,7 +1010,7 @@ class SelectionFallback(ModelFallback[DepsT]):
         if self._judged_step != ctx.run_step:
             self._judged_step = ctx.run_step
             self._on_selection = name in self.selection and (
-                self._reselect not in _SUPPRESSED_FALLBACK.get() or DelegationTasks.child_id() is not None
+                self._reselect not in _SUPPRESSED_FALLBACK.get() or self._kept_in_child()
             )
         if known is None and name is not None:
             # Recorded even off-selection: a delegated task inherits this instance and is named by it.

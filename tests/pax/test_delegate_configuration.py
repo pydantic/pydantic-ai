@@ -11,9 +11,10 @@ from pydantic import JsonValue, ValidationError
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import ModelFallback
 from pydantic_ai.exceptions import ModelQuotaExceededError, ModelRetry, UserError
 from pydantic_ai.messages import Authority, ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
@@ -37,7 +38,13 @@ from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
 from pydantic_ai_pax.models.chains import settings_model
 from pydantic_ai_pax.models.resolver import ModelResolver, model_has_credentials
 from pydantic_ai_pax.plugins import ModelProvider, PluginHost
-from pydantic_ai_pax.runtime.session import ClampOversizedParts, Session
+from pydantic_ai_pax.runtime.session import (
+    ClampOversizedParts,
+    InheritedSelectionFallback,
+    ModelDefaults,
+    Session,
+    SessionModels,
+)
 from pydantic_ai_pax.runtime.tasks import review_workspace, specialists
 from tests.pax.pretend_windows import pretend_windows
 
@@ -771,10 +778,16 @@ async def _async_value(value: str | None) -> str | None:
 
 @pytest.mark.parametrize(
     ('agent_name', 'with_options', 'override'),
-    [('Explore', False, False), ('Explore', True, False), ('self', False, False), ('Explore', False, True)],
+    [
+        ('Explore', False, False),
+        ('Explore', True, False),
+        ('self', False, False),
+        ('Explore', False, True),
+        ('self', False, True),
+    ],
 )
 async def test_specialist_delegates_inherit_parent_fallback_chain_on_quota_error(
-    tmp_path: Path, agent_name: str, with_options: bool, override: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_name: str, with_options: bool, override: bool
 ) -> None:
     """When the parent runs on a fallback chain, delegates inheriting its model fall back on quota errors.
 
@@ -846,9 +859,22 @@ async def test_specialist_delegates_inherit_parent_fallback_chain_on_quota_error
     session.model = 'chain:primary-then-other' if override else 'chain:primary-then-backup'
     session.resolve_model = resolve_model
     session.expand_model = lambda name: chains.get(name, [name])
+    # The fallbacks that act in the delegated task: only the turn's chain, never the session's beside it.
+    in_child: set[tuple[object, ...]] = set()
+    prepare = ModelFallback.prepare_model_request
+
+    async def record(
+        self: ModelFallback[object], ctx: RunContext[object], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if DelegationTasks.child_id() is not None:
+            in_child.add(tuple(self.models))
+        return await prepare(self, ctx, request_context)
+
+    monkeypatch.setattr(ModelFallback, 'prepare_model_request', record)
     async with DelegationTasks(agents=specialists()).opened() as owner:
         session.delegations = owner
         result = await session.prompt('delegate now', model='chain:primary-then-backup' if override else None)
+    assert in_child == {('fixture:primary', 'fixture:backup')}
 
     assert result.output == 'parent finished'
     assert primary_calls == 3
@@ -866,8 +892,6 @@ async def test_delegate_without_options_or_fallback_keeps_model_defaults_off(tmp
 
     Not a VCR test: inspects capability wiring on a local `CoderPlugin` with no provider requests.
     """
-    from pydantic_ai_pax.runtime.session import InheritedSelectionFallback, ModelDefaults, SessionModels
-
     host = PluginHost[None](
         name='coder',
         console=Console(file=io.StringIO()),
