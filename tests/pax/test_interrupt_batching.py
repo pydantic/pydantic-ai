@@ -1743,9 +1743,13 @@ async def test_cancel_during_turn_start_hook_preserves_popped_prompt(tmp_path: P
             ('request', 'complete', ['start']),
             ('response', 'interrupted', []),
             ('request', 'interrupted', ['NOTE']),
-            ('request', 'interrupted', ['queued-head']),
+            ('request', 'interrupted', ['queued-head', 'NOTE']),
         ]
     )
+    # Cut off before any answer, the prompt and the note share a request, so the note speaks of the turn above.
+    note = shell.session.messages[-1].parts[-1]
+    assert isinstance(note, InterruptNotePart) and note.content == INTERRUPT_NOTE
+    assert INTERRUPT_NOTE.startswith('The user interrupted the turn above')
 
 
 async def test_cancel_after_turn_start_rewrite_saves_rewritten_prompt(tmp_path: Path) -> None:
@@ -1808,7 +1812,7 @@ async def test_cancel_after_turn_start_rewrite_saves_rewritten_prompt(tmp_path: 
         ('request', 'complete', ['start']),
         ('response', 'interrupted', []),
         ('request', 'interrupted', ['NOTE']),
-        ('request', 'interrupted', ['rewritten secret-head', 'second']),
+        ('request', 'interrupted', ['rewritten secret-head', 'second', 'NOTE']),
     ]
     assert _message_summary(shell.session.messages) == expected
     assert shell.session.conversations is not None
@@ -1852,7 +1856,7 @@ async def test_cancel_while_model_override_resolves_keeps_prompt(tmp_path: Path)
         ('request', 'complete', ['start']),
         ('response', 'interrupted', []),
         ('request', 'interrupted', ['NOTE']),
-        ('request', 'interrupted', ['$custom:alt hi']),
+        ('request', 'interrupted', ['$custom:alt hi', 'NOTE']),
     ]
     assert _message_summary(shell.session.messages) == expected
     assert shell.session.conversations is not None
@@ -1924,7 +1928,7 @@ async def test_cancel_during_later_turn_start_hook_keeps_earlier_hook_outcome(
         ('request', 'complete', ['start']),
         ('response', 'interrupted', []),
         ('request', 'interrupted', ['NOTE']),
-        *([('request', 'interrupted', list[object](saved))] if saved else []),
+        *([('request', 'interrupted', [*saved, 'NOTE'])] if saved else []),
     ]
     assert _message_summary(shell.session.messages) == expected
     assert shell.session.conversations is not None
@@ -1999,7 +2003,7 @@ async def test_save_cancelled_prompts_keeps_history_when_store_fails(
             ('request', 'complete', ['start']),
             ('response', 'interrupted', []),
             ('request', 'interrupted', ['NOTE']),
-            ('request', 'interrupted', ['locked-prompt']),
+            ('request', 'interrupted', ['locked-prompt', 'NOTE']),
         ]
     )
 
@@ -2319,7 +2323,7 @@ async def test_interrupt_note_follows_the_stored_history_after_a_restart(tmp_pat
 
 
 async def test_interrupt_note_survives_a_shell_line_before_the_next_prompt(tmp_path: Path) -> None:
-    """Esc, then a `!` line to check what the stopped turn did, then a prompt: the model still hears of the interrupt."""
+    """Esc, then a `!` line, then a prompt: the model still hears of the interrupt, in the saved `run.interrupt_note`."""
     streaming = anyio.Event()
     done = anyio.Event()
     seen: list[list[ModelMessage]] = []
@@ -2333,7 +2337,17 @@ async def test_interrupt_note_survives_a_shell_line_before_the_next_prompt(tmp_p
         yield 'ok'
         done.set()
 
-    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, StringIO())
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO(), force_terminal=True, width=120),
+        settings=Settings(model=None, permissions='full', interrupt_note='Stopped on purpose.'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+    )
     async with _bound_editor(shell) as live:
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(shell.loop)
@@ -2354,4 +2368,5 @@ async def test_interrupt_note_survives_a_shell_line_before_the_next_prompt(tmp_p
             live.submit(EOFError())
     await shell.close('eof')
 
-    assert len(_notes(seen[1])) == 1
+    sent = [p for m in seen[1] if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, UserPromptPart)]
+    assert sum('Stopped on purpose.' in str(p.content) for p in sent) == 1

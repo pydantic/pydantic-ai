@@ -285,7 +285,7 @@ class Settings(BaseModel):
     )
     interrupt_note: str = Field(
         default='',
-        description="What Pax tells the model after you interrupt a turn; empty uses Pax's own note.",
+        description="User-only: what Pax tells the model after you interrupt a turn; empty uses Pax's own note.",
     )
     repo_context_walk_up_roots: list[_UserPath] = Field(
         default=['~'],

@@ -3373,9 +3373,10 @@ class Session(Generic[DepsT, OutputT]):
             )
 
     async def save_cancelled_prompts(self, prompts: Sequence[tuple[str, Sequence[BinaryContent]]]) -> None:
-        """Record prompts popped for a turn cancelled before `prompt()` ran its own save."""
+        """Record prompts popped for a turn cancelled before `prompt()` ran its own save, with the interrupt note."""
         parts: list[ModelRequestPart] = [UserPromptPart(_prompt_content(text, images)) for text, images in prompts]
-        self._messages = [*self._messages, ModelRequest(parts=parts, state='interrupted')]
+        request = ModelRequest(parts=parts, state='interrupted')
+        self._messages = with_interrupt_note([*self._messages, request], self.interrupt_note)
         try:
             with move_on_after(5, shield=True):
                 await self._save_turn(outcome='cancelled')
@@ -3394,7 +3395,9 @@ class Session(Generic[DepsT, OutputT]):
                 self._messages, self.unknown_outcome_calls = await self._close_stopped_calls(
                     self._messages, run_id=run_id, response_ran=False
                 )
-                # In the history, so every later commit, run and restart carries it.
+                # In the history, so every later commit, run and restart carries it. Every cancel comes from the
+                # user or a supervisor today (Esc, Ctrl+C, `host.interrupt`, closing Pax): a new source that
+                # isn't, such as a timeout, should skip the note.
                 self._messages = with_interrupt_note(self._messages, self.interrupt_note)
                 await self._save_turn(outcome='cancelled')
         except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.

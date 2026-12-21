@@ -7,8 +7,8 @@ from datetime import UTC, datetime
 from pydantic_ai.messages import InstructionCapabilityPart, ModelMessage, ModelRequest, OperatorSource, OperatorText
 
 INTERRUPT_NOTE = (
-    'The user interrupted your previous turn. Do not continue that work unless they ask you to. Tool calls that were '
-    'running may have partly run: check their effects before retrying any of them.'
+    'The user interrupted the turn above before it finished. Do not continue that work unless they ask you to. Tool '
+    'calls that were running may have partly run: check their effects before retrying any of them.'
 )
 """Pax's own note, which the `run.interrupt_note` setting replaces."""
 
