@@ -431,11 +431,6 @@ class _DetachedToolQueue:
     def waiting(self, conversation_id: str) -> bool:
         return bool(self._pending.get(conversation_id))
 
-    def wake_if_waiting(self) -> None:
-        cid = self._conversation_id()
-        if self._pending.get(cid):
-            self._wake_if_active(cid)
-
     def clear(self, *, conversation_id: str | None = None) -> None:
         if conversation_id is None:
             self._pending.clear()
