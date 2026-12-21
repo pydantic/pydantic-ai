@@ -454,8 +454,8 @@ async def test_the_paste_prompt_keeps_going_while_claude_code_works(tmp_path, mo
     async def read_line(prompt: str, *, console: Console, hidden: bool = False) -> str:
         if answers:
             return answers.pop(0)
-        await asyncio.sleep(0.3)  # The process has finished by the time the next prompt returns.
-        return ''
+        await asyncio.Event().wait()  # The process ends while the prompt is open, closing it.
+        return ''  # pragma: no cover
 
     monkeypatch.setattr(claude_code.line_input, 'read_line', read_line)
     message = await claude_code.login(console=Console(file=io.StringIO()))
