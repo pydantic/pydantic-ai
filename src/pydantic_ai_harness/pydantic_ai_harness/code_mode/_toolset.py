@@ -991,6 +991,9 @@ class _RunCodeTool(ToolsetTool[AgentDepsT]):
     inline_names: frozenset[str] = frozenset()
     """The sandbox functions rendered as `def` and resolved inline: output functions, and `sequential` tools in a durable run recorded before they were `async def`."""
 
+    value_names: frozenset[str] = frozenset()
+    """The session tools a lookup may bind as callable values; empty when the run predates the gate."""
+
 
 @dataclass
 class RunCodeExecution:
@@ -1609,7 +1612,10 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
         output_names = self._add_output_functions(ctx, callable_defs) if self.allow_final_output else {}
         inline_names = set(output_names)
-        await self._binds_tool_values(ctx)
+        # Output functions are submitted, not called as tools, so only session tools bind as values.
+        value_names: frozenset[str] = (
+            frozenset(callable_defs) - frozenset(output_names) if await self._binds_tool_values(ctx) else frozenset()
+        )
         sequential = {name for name, tool_def in callable_defs.items() if tool_def.sequential}
         if sequential and not await self._renders_sequential_async(ctx):
             inline_names |= sequential
@@ -1681,6 +1687,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             wrapped_tools=wrapped_tools,
             output_names=output_names,
             inline_names=frozenset(inline_names),
+            value_names=value_names,
         )
         return result
 
@@ -2068,15 +2075,11 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             fresh_repl = type_check = False
         # Set after any restore, which can reset the session and with it the record.
         execution.file_digests = run_state.file_digests
-        # Output functions are submitted, not called as tools, so only session tools bind as values.
-        value_names: set[str] = (
-            {name for name in callable_defs if name not in tool.output_names} if run_state.binds_tool_values else set()
-        )
         executor = partial(
             MontyExecutor,
             dispatch=partial(self._dispatch_tool_call, ctx, execution, tool_manager, tool),
             valid_names=callable_defs,
-            value_names=value_names,
+            value_names=tool.value_names,
             sequential_names=sequential_tools,
             inline_names=set(tool.inline_names),
             global_sequential=global_sequential,
@@ -2099,7 +2102,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 type_check_stubs=type_check_stubs if type_check else None,
                 limits=limits,
                 blocks_thread_wakeups=blocks_thread_wakeups,
-                value_names=value_names,
+                value_names=tool.value_names,
             )
             return await self._feed(executor(portal=portal), start, run_state, execution, fresh_repl=fresh_repl)
 

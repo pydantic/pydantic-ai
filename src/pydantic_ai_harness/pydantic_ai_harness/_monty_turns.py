@@ -628,31 +628,27 @@ def _longest(texts: dict[str, str]) -> str:
     return max(texts, key=lambda key: len(texts[key]))
 
 
-def tool_value(name: str) -> Callable[..., object]:
-    """A value that binds `name` in the sandbox as that external function.
-
-    Resuming a name lookup with it makes later calls through the bound name suspend as calls to
-    `name`, exactly as a direct call does; the placeholder itself is never called on the host.
-    """
-
-    def placeholder(*args: object, **kwargs: object) -> object:
-        raise AssertionError(f'sandbox tool placeholder {name!r} was called on the host')  # pragma: no cover
-
-    placeholder.__name__ = name
-    placeholder.__qualname__ = name
-    return placeholder
-
-
 def bound_tool_value(
     variable_name: str, object_id: UUID | None, value_names: Container[str]
 ) -> Callable[..., object] | None:
     """The value a name lookup resumes with when the name is one of the session's tools, else `None`.
 
     Only a plain undefined-name lookup binds: a lazy attribute lookup on a host-backed object
-    (`object_id` set) and any name that is not a tool stay undefined, so the sandbox raises.
+    (`object_id` set) and any name that is not a tool stay undefined, so the sandbox raises. The
+    placeholder binds `variable_name` in the sandbox as that external function, so a call through
+    the bound name suspends as a call to `variable_name`, exactly as a direct call does; the
+    placeholder itself is never called on the host.
     """
     if object_id is None and variable_name in value_names:
-        return tool_value(variable_name)
+
+        def placeholder(*args: object, **kwargs: object) -> object:
+            raise AssertionError(
+                f'sandbox tool placeholder {variable_name!r} was called on the host'
+            )  # pragma: no cover
+
+        placeholder.__name__ = variable_name
+        placeholder.__qualname__ = variable_name
+        return placeholder
     return None
 
 

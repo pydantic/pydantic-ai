@@ -13,7 +13,7 @@ import re
 import sys
 import threading
 import warnings as _warnings
-from collections.abc import AsyncIterator, Awaitable, Callable, Generator
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace as dc_replace
 from datetime import datetime
@@ -4890,7 +4890,13 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
 
     async def test_tool_passed_as_value_to_a_helper(self) -> None:
         """A tool bound as a callable value runs through the helper as a direct call does (#19083)."""
-        snippets = [
+
+        def list_items(cursor: str | None = None) -> dict[str, object]:
+            if cursor is None:
+                return {'items': [1, 2], 'next_cursor': 'p2'}
+            return {'items': [3], 'next_cursor': None}
+
+        returns, _ = await _run_snippets(
             "r = await list_items(cursor=None)\nr['items']",
             'async def all_pages(fn):\n'
             '    out = []; cursor = None\n'
@@ -4901,88 +4907,57 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
             '            return out\n'
             "        cursor = r['next_cursor']\n"
             'await all_pages(list_items)',
-        ]
-
-        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            done = sum(isinstance(p, ToolReturnPart) for m in messages for p in m.parts)
-            if done < len(snippets):
-                return ModelResponse(parts=[ToolCallPart('run_code', {'code': snippets[done]})])
-            return ModelResponse(parts=[TextPart('done')])
-
-        agent: Agent[None, str] = Agent(FunctionModel(model), capabilities=[CodeMode()])
-
-        @agent.tool_plain
-        def list_items(cursor: str | None = None) -> dict[str, object]:
-            if cursor is None:
-                return {'items': [1, 2], 'next_cursor': 'p2'}
-            return {'items': [3], 'next_cursor': None}
-
-        result = await agent.run('go')
-        returns = [p.content for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+            tools=[Tool(list_items)],
+        )
         assert returns == [[1, 2], [1, 2, 3]]
 
     async def test_tool_alias_bound_in_one_snippet_calls_in_a_later_one(self) -> None:
         """An alias bound to a tool in one feed still calls the tool in a later feed (#19083)."""
-        snippets = ['f = list_items', 'await f(cursor=None)']
 
-        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            done = sum(isinstance(p, ToolReturnPart) for m in messages for p in m.parts)
-            if done < len(snippets):
-                return ModelResponse(parts=[ToolCallPart('run_code', {'code': snippets[done]})])
-            return ModelResponse(parts=[TextPart('done')])
-
-        agent: Agent[None, str] = Agent(FunctionModel(model), capabilities=[CodeMode()])
-
-        @agent.tool_plain
         def list_items(cursor: str | None = None) -> dict[str, object]:
             return {'items': [7], 'next_cursor': None}
 
-        result = await agent.run('go')
-        returns = [p.content for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+        returns, _ = await _run_snippets('f = list_items', 'await f(cursor=None)', tools=[Tool(list_items)])
         assert returns[-1] == {'items': [7], 'next_cursor': None}
 
     async def test_sequential_tool_passed_as_value_to_a_helper(self) -> None:
         """A `sequential=True` tool passed as a value is settled per call, as a direct call is."""
 
-        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            done = sum(isinstance(p, ToolReturnPart) for m in messages for p in m.parts)
-            if done == 0:
-                code = 'async def call_it(fn):\n    return await fn(cursor=None)\nawait call_it(list_items)'
-                return ModelResponse(parts=[ToolCallPart('run_code', {'code': code})])
-            return ModelResponse(parts=[TextPart('done')])
-
-        agent: Agent[None, str] = Agent(FunctionModel(model), capabilities=[CodeMode()])
-
-        @agent.tool_plain(sequential=True)
         def list_items(cursor: str | None = None) -> dict[str, object]:
             return {'items': [1, 2], 'next_cursor': None}
 
-        result = await agent.run('go')
-        returns = [p.content for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+        returns, _ = await _run_snippets(
+            'async def call_it(fn):\n    return await fn(cursor=None)\nawait call_it(list_items)',
+            tools=[Tool(list_items, sequential=True)],
+        )
         assert returns == [{'items': [1, 2], 'next_cursor': None}]
 
     async def test_tool_passed_as_value_still_rejects_positional_args(self) -> None:
         """Calling a tool through a value with positional args raises the direct call's `TypeError`."""
-
-        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            done = sum(isinstance(p, ToolReturnPart) for m in messages for p in m.parts)
-            if done == 0:
-                code = (
-                    'async def call_it(fn):\n'
-                    '    try:\n'
-                    '        await fn(1)\n'
-                    '    except TypeError as e:\n'
-                    '        return str(e)\n'
-                    'await call_it(add)'
-                )
-                return ModelResponse(parts=[ToolCallPart('run_code', {'code': code})])
-            return ModelResponse(parts=[TextPart('done')])
-
-        agent: Agent[None, str] = Agent(FunctionModel(model), tools=[add], capabilities=[CodeMode()])
-
-        result = await agent.run('go')
-        returns = [p.content for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+        returns, _ = await _run_snippets(
+            'async def call_it(fn):\n'
+            '    try:\n'
+            '        await fn(1)\n'
+            '    except TypeError as e:\n'
+            '        return str(e)\n'
+            'await call_it(add)',
+            tools=[Tool(add)],
+        )
         assert returns == ['add() does not accept positional arguments; use keyword arguments']
+
+    async def test_bound_tool_as_result_and_argument_renders_as_its_name(self) -> None:
+        """Returning a bound tool, or passing one to another tool, gives the model its name (#19083)."""
+
+        def list_items(cursor: str | None = None) -> dict[str, object]:
+            return {'items': [7], 'next_cursor': None}
+
+        def describe(what: object) -> str:
+            return f'described {type(what).__name__}: {what!r}'
+
+        returns, _ = await _run_snippets(
+            'list_items', 'await describe(what=list_items)', tools=[Tool(list_items), Tool(describe)]
+        )
+        assert returns == ['list_items', "described str: 'list_items'"]
 
     async def test_print_output_preserved_in_runtime_error(self) -> None:
         """When sandbox code prints before crashing, the print output is included
@@ -7454,7 +7429,9 @@ def _dumped(item: object) -> dict[str, object]:
     return TypeAdapter(ToolReturnContent).dump_python(item)
 
 
-async def _run_snippets(*codes: str, data: object = None) -> tuple[list[object], list[ModelMessage]]:
+async def _run_snippets(
+    *codes: str, data: object = None, tools: Sequence[Tool[None]] = ()
+) -> tuple[list[object], list[ModelMessage]]:
     """Run each snippet in its own `run_code` call; return what each call returned and what the model saw last."""
     seen: list[ModelMessage] = []
 
@@ -7465,7 +7442,9 @@ async def _run_snippets(*codes: str, data: object = None) -> tuple[list[object],
         seen.extend(messages)
         return ModelResponse(parts=[TextPart('done')])
 
-    agent = Agent(FunctionModel(model_fn), capabilities=[CodeMode()])
+    agent: Agent[None, str] = Agent(
+        FunctionModel(model_fn), deps_type=type(None), tools=list(tools), capabilities=[CodeMode()]
+    )
 
     @agent.tool_plain
     def record() -> object:

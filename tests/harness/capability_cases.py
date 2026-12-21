@@ -2280,8 +2280,8 @@ CASES: dict[str, CapabilityCase] = {
         ),
         calls=CALLS['CodeMode'],
         # Runs non-eager, as every durable engine turns eager execution off, so #14498 isn't measured here.
-        # Compatibility note: every run now records the `tool_as_value` patch marker at catalog render;
-        # a run recorded before it answers False and records nothing, which is the gate's replay path.
+        # CodeMode asks its `tool_as_value` patch at the first catalog render, so engines that record a
+        # patch answer as a step list that marker first.
         durable_steps=DurableSteps(
             dbos=('DBOS.patch-pydantic_ai_harness.code_mode.tool_as_value',),
             temporal=('toolset__echo__call_tool',),
