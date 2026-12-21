@@ -44,7 +44,7 @@ from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.agent.abstract import AgentMetadata
 from pydantic_ai.capabilities import AbstractCapability, DurableTraits, ReinjectSystemPrompt
-from pydantic_ai.capabilities._post_resolution import PostResolutionGuard
+from pydantic_ai.capabilities._post_resolution import _PostResolutionGuard  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import ConversationConflict, ConversationEntry, ConversationStore
 from pydantic_ai.exceptions import UserError
@@ -973,7 +973,7 @@ def warn_dropped_tool_results(dropped: int, *, stacklevel: int) -> None:
 
 
 @dataclass
-class _RejectLoadApprovalsOnClientHeldHistory(PostResolutionGuard[AgentDepsT]):
+class _RejectLoadApprovalsOnClientHeldHistory(_PostResolutionGuard, AbstractCapability[AgentDepsT]):
     """Refuses to start a run on client-held history when a capability's load needs the user's approval.
 
     A client holding the history could send a `load_capability` exchange the server never ran, which loads the
@@ -1049,7 +1049,7 @@ def _strip_blocked_tool_results(messages: list[ModelMessage], *, start: int, blo
 
 
 @dataclass
-class _GuardServerHeldLoadApprovals(PostResolutionGuard[AgentDepsT]):
+class _GuardServerHeldLoadApprovals(_PostResolutionGuard, AbstractCapability[AgentDepsT]):
     """Enforces `'require_approval'` on client-submitted `load_capability` results once capabilities resolve.
 
     Checked right after `for_run` resolves all capabilities, before `loaded_capability_ids` is seeded or any

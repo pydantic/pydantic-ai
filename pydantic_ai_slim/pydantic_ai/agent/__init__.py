@@ -47,7 +47,7 @@ from pydantic_ai._instrumentation import (
 )
 from pydantic_ai._spec import load_from_registry
 from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
-from pydantic_ai.capabilities._post_resolution import PostResolutionGuard
+from pydantic_ai.capabilities._post_resolution import run_post_resolution_checks
 
 from .. import (
     _agent_graph,
@@ -849,23 +849,6 @@ def _validate_static_tool_choice(
                     f"return a callable from a capability's `get_model_settings()` to vary `tool_choice` per "
                     f'step, or use `pydantic_ai.direct.model_request` for single-shot model calls.'
                 )
-
-
-def _run_post_resolution_checks(
-    capabilities: dict[str, AbstractCapability[Any]],
-    state_messages: list[_messages.ModelMessage],
-    message_history: Sequence[_messages.ModelMessage] | None,
-) -> Sequence[_messages.ModelMessage] | None:
-    """Run internal `PostResolutionGuard` capabilities once `for_run` has settled `capabilities`, before active state or lifecycle hooks.
-
-    Returns an independent snapshot of `state_messages` only when a guard actually stripped parts from it;
-    otherwise returns `message_history` unchanged so runs with no stripped parts keep their exact snapshot.
-    """
-    stripped = False
-    for capability in capabilities.values():
-        if isinstance(capability, PostResolutionGuard):
-            stripped = capability.check_resolved(capabilities, state_messages) or stripped
-    return list(state_messages) if stripped else message_history
 
 
 def _select_pre_run_workspace(
@@ -2520,7 +2503,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         instrumentation_settings = _run_instrumentation_settings([run_capability])
         _set_run_context_instrumentation(initial_ctx, instrumentation_settings)
         capabilities_dict = resolved_caps.capabilities
-        message_history = _run_post_resolution_checks(capabilities_dict, state.message_history, message_history)
+        message_history = run_post_resolution_checks(capabilities_dict, state.message_history, message_history)
         cap_instructions = resolved_caps.instructions
         cap_native_tools = resolved_caps.native_tools
         cap_model_settings = resolved_caps.model_settings

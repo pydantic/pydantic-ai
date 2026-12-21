@@ -9,6 +9,7 @@ import httpx2
 from pydantic import JsonValue
 
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
@@ -89,7 +90,7 @@ class Agent37Sandbox(AbstractCapability[AgentDepsT]):
         *,
         id: str | None = None,
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         working_dir: str | None = None,
         metadata: Mapping[str, JsonValue] | None = None,
         auto_sleep: bool = False,

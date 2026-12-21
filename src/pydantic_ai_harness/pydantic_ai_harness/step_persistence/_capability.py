@@ -17,7 +17,13 @@ from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import CallToolsNode, ModelRequestNode
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
-from pydantic_ai.capabilities.abstract import AgentNode, NodeResult, WrapRunHandler, WrapToolExecuteHandler
+from pydantic_ai.capabilities.abstract import (
+    AgentNode,
+    DeferLoading,
+    NodeResult,
+    WrapRunHandler,
+    WrapToolExecuteHandler,
+)
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, ToolFailedError, ToolRetryError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, ToolCallPart
 from pydantic_ai.models import ModelRequestContext
@@ -239,7 +245,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         capture_frontier: bool = False,
         id: str | None = 'step_persistence',
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         **kwargs: Any,
     ) -> StepPersistence[Any]:
         """Construct from a serialised spec.
