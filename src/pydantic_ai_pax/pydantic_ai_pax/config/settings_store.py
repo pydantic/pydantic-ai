@@ -379,7 +379,7 @@ class SettingsStore:
         source: str,
         name: str,
         live_models: Iterable[str],
-        refuses_key: Callable[[str], bool] = lambda name: False,
+        refuses_key: Callable[[str], bool],
     ) -> None:
         """Copy `source`'s saved settings to `name`, carrying inherited connection bindings.
 
