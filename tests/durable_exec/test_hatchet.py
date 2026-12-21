@@ -21,6 +21,7 @@ import anyio
 import pytest
 from pydantic import BaseModel, ConfigDict, Json, SecretStr, Tag, ValidationError, computed_field
 
+import pydantic_ai._function_schema as fs
 from pydantic_ai import (
     Agent,
     AgentRunResultEvent,
@@ -79,6 +80,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import GenerateToolJsonSchema
 from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import (
@@ -1553,11 +1555,7 @@ async def test_labelled_union_secret_replay_of_run_recorded_before_the_patch(app
     fresh run, which records its marker ahead of the model request even with two labelled calls in one
     response. An agent with no such tool records no marker. Not a VCR test: the model is a `FunctionModel`.
     """
-    import pydantic_ai._function_schema as fs
-    from pydantic_ai.tools import GenerateToolJsonSchema
-
     scenario = app.labelled_secret_replay
-    assert scenario.agent is not None and scenario.tool_fn is not None
     tool = scenario.agent._function_toolset.tools['use_key']  # pyright: ignore[reportPrivateUsage]
     schema = tool.function_schema
 
@@ -2719,8 +2717,6 @@ def _build_labelled_secret_replay(hatchet: Hatchet) -> LabelledSecretScenario:
     with it hands the tool the mask and asks no patch. Its model sends two labelled-secret calls in one
     response, which is where a patch first asked at a tool call could race; the run-start ask cannot.
     """
-    import pydantic_ai._function_schema as fs
-
     calls: list[str] = []
 
     async def use_key(choice: Annotated[LabelledKeyA, Tag('a')] | Annotated[LabelledKeyB, Tag('b')]) -> str:

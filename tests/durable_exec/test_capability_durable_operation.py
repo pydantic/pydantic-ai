@@ -4480,6 +4480,13 @@ class AddsGatedWrapperTool(AddsWrapperTool):
         return CombinedToolset([toolset, self._held_toolset])
 
 
+class CustomPatchDurability(CheckingPatchDurability):
+    """A durability declaring a patch of its own beside the labelled-secrets one."""
+
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(replay_patches=(*super().durable_traits().replay_patches, 'custom:durable_test'))
+
+
 class RelocatesAgentTools(AbstractCapability[None]):
     """Moves the agent's tools behind a tool of its own, as code mode and a tool bridge do."""
 
@@ -4607,6 +4614,22 @@ async def test_labelled_union_secrets_patch_not_asked_without_a_gated_tool_or_ch
     )
     await unchecked.run('go')
     assert not any(unit.startswith('patch:') for unit in _units(unchecked, PatchRecordingDurability))
+
+
+async def test_a_durability_subclass_patch_is_asked_without_a_gated_tool() -> None:
+    """A durability subclass's own patch is asked at run start even where no tool takes labelled secrets.
+
+    The labelled-secrets condition gates only the labelled-secrets patch; every other patch a durability
+    declares keeps the default answer. Not a VCR test: it observes the patches an engine is asked in-process,
+    with no provider exchange to record.
+    """
+    agent = _wrapper_tool_agent(CustomPatchDurability())
+
+    await agent.run('go')
+
+    units = _units(agent, CustomPatchDurability)
+    assert 'patch:custom:durable_test' in units
+    assert 'patch:pydantic_ai:labelled_union_secrets' not in units
 
 
 @pytest.mark.parametrize(

@@ -46,10 +46,9 @@ def dump_function_call_args(
     """
     if type(transports).prepare_function_call is ParameterTransports.prepare_function_call:
         return tool_args
-    function_schema = _validating_function_schema(toolset, tool)
-    if function_schema is None:
-        return tool_args
-    return function_schema.dump_json_parameters(
+    return dump_json_function_args(
+        toolset,
+        tool,
         tool_args,
         by_alias=transports._function_args_by_alias,  # pyright: ignore[reportPrivateUsage]
         round_trip=transports._function_args_round_trip,  # pyright: ignore[reportPrivateUsage]
@@ -104,6 +103,7 @@ def dump_json_function_args(
     *,
     by_alias: bool | None,
     round_trip: bool = False,
+    reveals_labelled_secrets: bool = True,
 ) -> dict[str, Any]:
     """Prepare a function tool's validated arguments to cross a durable boundary as JSON.
 
@@ -123,12 +123,16 @@ def dump_json_function_args(
 
     Pass the `by_alias` the engine dumps the arguments with, so the rest of the argument dumps as it
     did. Every other argument is returned as it is, so what the engine journals for it doesn't change.
+    `reveals_labelled_secrets` is whether a secret inside a labelled-union choice may be revealed: it
+    defaults to revealing, as every caller that does not gate the dump wants.
     """
     function_schema = _validating_function_schema(toolset, tool)
     return (
         tool_args
         if function_schema is None
-        else function_schema.dump_json_parameters(tool_args, by_alias=by_alias, round_trip=round_trip)
+        else function_schema.dump_json_parameters(
+            tool_args, by_alias=by_alias, round_trip=round_trip, reveals_labelled_secrets=reveals_labelled_secrets
+        )
     )
 
 

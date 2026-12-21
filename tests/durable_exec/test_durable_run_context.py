@@ -30,6 +30,7 @@ from pydantic import (
     Secret,
     SecretBytes,
     SecretStr,
+    SerializationInfo,
     SerializerFunctionWrapHandler,
     Tag,
     TypeAdapter,
@@ -1083,6 +1084,21 @@ async def test_dump_json_function_args_leaves_a_labelled_union_value_without_a_s
     assert dumped == validated
 
 
+class PythonModeRaising(BaseModel):
+    kind: Literal['pmr'] = 'pmr'
+    key: SecretStr
+
+    @model_serializer(mode='wrap')
+    def dump_model(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo) -> Any:
+        if info.mode == 'python':
+            raise RuntimeError('python mode')
+        return handler(self)
+
+
+def python_mode_choice(choice: Annotated[PythonModeRaising, Tag('pmr')] | Annotated[LabelledSecretB, Tag('b')]) -> str:
+    return 'ok'  # pragma: no cover
+
+
 @pytest.mark.parametrize('round_trip', [False, True])
 async def test_dump_json_function_args_gate_off_keeps_labelled_secret_masked_and_reveals_the_plain_one(
     round_trip: bool,
@@ -1117,6 +1133,23 @@ async def test_dump_json_function_args_gate_off_keeps_labelled_secret_masked_and
     assert gated_json['holder']['payload'] == '{"a":1}'
     assert gated_json['holder']['choice']['key'] == '**********'
 
+    kwargs_toolset = FunctionToolset[None]([labelled_in_kwargs])
+    kwargs_tool = (await kwargs_toolset.get_tools(ctx))['labelled_in_kwargs']
+    kwargs_validated = kwargs_tool.args_validator.validate_python({'x': {'kind': 'a', 'key': 'dummy-kw'}})
+    gated_kwargs = kwargs_toolset.tools['labelled_in_kwargs'].function_schema.dump_json_parameters(
+        kwargs_validated, by_alias=True, round_trip=round_trip, reveals_labelled_secrets=False
+    )
+    assert gated_kwargs['x'] is kwargs_validated['x']
+
+    # A choice whose model serializer raises in Python mode dumps gated off without running it, as main did.
+    pmr_toolset = FunctionToolset[None]([python_mode_choice])
+    pmr_tool = (await pmr_toolset.get_tools(ctx))['python_mode_choice']
+    pmr_validated = pmr_tool.args_validator.validate_python({'choice': {'kind': 'pmr', 'key': 'dummy-pmr'}})
+    gated_pmr = pmr_toolset.tools['python_mode_choice'].function_schema.dump_json_parameters(
+        pmr_validated, by_alias=True, round_trip=round_trip, reveals_labelled_secrets=False
+    )
+    assert gated_pmr['choice'] is pmr_validated['choice']
+
 
 class Base64LabelledChoice(BaseModel):
     model_config = ConfigDict(val_json_bytes='base64')
@@ -1138,6 +1171,12 @@ class Utf8LabelledChoice(BaseModel):
 
 def base64_labelled_choice(
     choice: Annotated[Base64LabelledChoice, Tag('b64')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def base64_labelled_kwargs(
+    **choices: Annotated[Base64LabelledChoice, Tag('b64')] | Annotated[LabelledSecretB, Tag('b')],
 ) -> str:
     return 'ok'  # pragma: no cover
 
@@ -1170,6 +1209,13 @@ def disagreeing_labelled_choices(
             False,
             id='utf8-disagreeing',
         ),
+        pytest.param(
+            base64_labelled_kwargs,
+            {'x': {'kind': 'b64', 'key': 'ZHVtbXk='}},
+            '`x.key`',
+            True,
+            id='base64-kwargs',
+        ),
     ],
 )
 async def test_dump_json_function_args_keeps_labelled_secret_bytes_masked_where_a_config_reads_them_encoded(
@@ -1189,9 +1235,10 @@ async def test_dump_json_function_args_keeps_labelled_secret_bytes_masked_where_
     with pytest.warns(UserWarning, match=re.escape(path)):
         dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
 
-    assert dumped['choice']['key'] == '**********'
-    if 'label' in dumped['choice']:
-        assert dumped['choice']['label'] == 'dummy-label'
+    choice_dumped = dumped['choice'] if 'choice' in dumped else dumped['x']
+    assert choice_dumped['key'] == '**********'
+    if 'label' in choice_dumped:
+        assert choice_dumped['label'] == 'dummy-label'
     shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
     params = ToolsetCallToolParams(function.__name__, tool_args=shipped, ctx=ctx, tool=tool)
     if raises:

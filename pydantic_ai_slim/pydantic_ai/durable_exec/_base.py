@@ -1424,6 +1424,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         return DurableTraits(replay_patches=(LABELLED_UNION_SECRETS_PATCH,))
 
     def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
+        if patch_id != LABELLED_UNION_SECRETS_PATCH:
+            return super()._needs_replay_patch(ctx, patch_id)
         # Asked at the start of a run rather than first at a tool call, which races the calls beside it.
         transports = self.get_durable_operation_backend().parameter_transports
         return transports._function_args_checked_on_replay and any(  # pyright: ignore[reportPrivateUsage]

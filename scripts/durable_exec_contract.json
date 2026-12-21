@@ -634,7 +634,6 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_engine_support.py::dump_function_call_args",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_engine_support.py::dump_json_function_args"
       ]
     },
@@ -3954,6 +3953,7 @@
         "durable_exec"
       ],
       "kinds": [
+        "attribute_read",
         "override"
       ],
       "sites": [

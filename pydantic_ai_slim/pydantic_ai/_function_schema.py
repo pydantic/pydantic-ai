@@ -298,15 +298,13 @@ class FunctionSchema:
             json_serializer, secret_serializer = self.json_kwargs_serializer, self.secret_kwargs_serializer
             computed_serializer = self.computed_kwargs_serializer
             moves_secrets = self.secret_moving_kwargs
-        kept: Any = None
-        if secret_serializer is not None:
-            # Not `round_trip`: Pydantic can't dump a secret inside a `Json` value that way. A `Json` value is a
-            # JSON string in `dumped`, so the secrets inside one stay masked. Computed fields are left out, so a secret
-            # one returns stays masked: the durable unit computes it again.
-            kept = secret_serializer.to_python(value, by_alias=by_alias, exclude_computed_fields=True, warnings=False)
-            if labelled_secret and not (reveals_labelled_secrets and _holds_secret(kept)):
-                # Dumped as it was before a labelled choice's secret was revealed: every other value is unchanged.
-                secret_serializer = None
+        kept, secret_serializer = _kept_after_gate(
+            secret_serializer,
+            value,
+            by_alias=by_alias,
+            labelled_secret=labelled_secret,
+            reveals_labelled_secrets=reveals_labelled_secrets,
+        )
         serializer = json_serializer or secret_serializer or (computed_serializer if round_trip else None)
         if serializer is None:
             return value
@@ -786,6 +784,30 @@ def _holds_secret(kept: Any) -> bool:
     return isinstance(kept, list | tuple | set | frozenset) and any(
         _holds_secret(item) for item in cast(Collection[Any], kept)
     )
+
+
+def _kept_after_gate(
+    secret_serializer: SchemaSerializer | None,
+    value: Any,
+    *,
+    by_alias: bool | None,
+    labelled_secret: bool,
+    reveals_labelled_secrets: bool,
+) -> tuple[Any, SchemaSerializer | None]:
+    """The Python-mode dump of `value` and the secret serializer `_dump_json_argument` may still use.
+
+    A labelled parameter where the gate is off made no Python-mode dump before labelled secrets were
+    revealed, so none is made now and the serializer is dropped: every other value is unchanged, and no
+    serializer of the caller's runs in Python mode for it. Otherwise the dump is `round_trip`-free:
+    Pydantic can't dump a secret inside a `Json` value that way, computed fields stay out so a secret one
+    returns stays masked, and a labelled value holding no secret drops the serializer likewise.
+    """
+    if secret_serializer is None or (labelled_secret and not reveals_labelled_secrets):
+        return None, None
+    kept = secret_serializer.to_python(value, by_alias=by_alias, exclude_computed_fields=True, warnings=False)
+    if labelled_secret and not _holds_secret(kept):
+        return kept, None
+    return kept, secret_serializer
 
 
 def _paired_values(dumped: dict[str, Any], kept: dict[Any, Any]) -> list[Any] | None:
