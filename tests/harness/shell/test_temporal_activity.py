@@ -50,8 +50,13 @@ class LaunchWatch(LocalWorkspaceBackend):
 
     async def job_started(self) -> None:
         # real-wait: a real subprocess writes the handle, which sets no event
-        while not list(self.root.glob('.pydantic-ai-harness/shell/*/handle')):
+        while not self._handle_written():
             await anyio.sleep(0.01)
+
+    def _handle_written(self) -> bool:
+        # The launcher's `echo ... > handle` creates the file before it writes the PID, so the file existing is not
+        # enough: a cancellation in between kills the launcher and leaves the handle empty.
+        return any(len(h.read_text().split()) == 2 for h in self.root.glob('.pydantic-ai-harness/shell/*/handle'))
 
 
 class SlowReads(LocalWorkspaceBackend):
