@@ -30,6 +30,7 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, User
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.compaction import SummarizingCompaction
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
+    RESULT_CHARS,
     CompactionDone,
     CompactionSkipped,
     EventTranslator,
@@ -277,6 +278,16 @@ async def test_compact_renderer_live_auto_compaction_flushes_segment() -> None:
     explored = [i for i, row in enumerate(rows) if 'Explored 1 file' in row]
     assert len(explored) == 2 and explored[0] < marker < explored[1]
     assert rows[-1] == 'Done.'
+
+
+def test_web_compaction_summaries_are_capped_like_task_reports() -> None:
+    long = 'x' * (RESULT_CHARS + 50)
+    [entry] = [
+        e for e in history_entries([ModelRequest(parts=[CompactionPart(content=long)])]) if e.kind == 'compaction'
+    ]
+    assert entry.text.startswith('x' * RESULT_CHARS) and entry.text.endswith('\n… 50 more characters')
+    [done] = EventTranslator().translate(PartEndEvent(index=0, part=CompactionPart(content=long)))
+    assert isinstance(done, ItemAdded) and done.item.text == entry.text
 
 
 def test_web_event_translator_and_item_log_handle_compaction_lifecycle() -> None:

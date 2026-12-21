@@ -1313,7 +1313,13 @@ def _end_turn(history: _HistoryEntriesContext) -> None:
 
 def _compaction_item(part: CompactionPart, *, id: str) -> Item:
     """A saved or streamed `CompactionPart` as a collapsible transcript item."""
-    return Item(id=id, kind='compaction', name=compaction_part_label(part), text=compaction_summary(part), state='done')
+    return Item(
+        id=id,
+        kind='compaction',
+        name=compaction_part_label(part),
+        text=_display_text(compaction_summary(part)),
+        state='done',
+    )
 
 
 def _task_report_item(part: TaskOutputPart, *, id: str) -> Item:
@@ -1481,6 +1487,7 @@ class EventTranslator:
         return [CompactionSkipped(id=item_id)]
 
     def _finish_compaction(self, *, label: str, summary: str) -> list[ItemMessage]:
+        summary = _display_text(summary)
         if self._compaction_id is not None:
             item_id, self._compaction_id = self._compaction_id, None
             return [CompactionDone(id=item_id, name=label, text=summary)]
