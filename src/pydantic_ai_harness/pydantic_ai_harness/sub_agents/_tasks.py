@@ -316,18 +316,24 @@ def _question_part(record: DelegationTask, question: _Question) -> TaskQuestionP
 
 _ADAPTER = TypeAdapter(DelegationTask)
 _SAFE_ID = re.compile(r'[0-9a-f]{32}\Z')
+_RECEIPT_NOT_A_RESULT = 'This is an acceptance receipt, not a result.'
+_RECEIPT_NO_CLAIM = 'Do not claim completion or invent findings.'
+_RECEIPT_DELIVERY = 'A task report will be delivered after it settles.'
+_RECEIPT_RESUME_PREFIX = 'To continue it after that, call the delegate tool with `resume='
+_RECEIPT_RESUME_SUFFIX = '`.'
 _ACCEPTANCE_RECEIPT = re.compile(
     r'Task\s+(?P<task_id>\S+)\s+is running in the background\.\s*'
-    r'This is an acceptance receipt,\s*not a result\.'
-    r'(?:\s*Do not claim completion or invent findings\.)?'
-    r'(?:\s*A task report will be delivered after it settles'
-    r'(?:,\s*or resume it with `?resume=[^\s`]+`? once it settles)?\.)?'
-    r'(?:\s*Use `?check_task`? to check on it,\s*or resume it with `?resume=[^\s`]+`? once it settles\.)?',
+    + re.escape(_RECEIPT_NOT_A_RESULT)
+    # Pre-change receipts ended after `_RECEIPT_DELIVERY` and can still appear in saved conversation histories,
+    # so keep the trailing sentences optional.
+    + rf'(?:\s*{re.escape(_RECEIPT_NO_CLAIM)})?'
+    + rf'(?:\s*{re.escape(_RECEIPT_DELIVERY)})?'
+    + rf'(?:\s*{re.escape(_RECEIPT_RESUME_PREFIX)}[^\s`]+{re.escape(_RECEIPT_RESUME_SUFFIX)})?',
     re.IGNORECASE,
 )
 
 
-def reject_acceptance_receipt(task: str, *, has_task_control: bool = False) -> None:
+def reject_acceptance_receipt(task: str, *, has_task_control: bool) -> None:
     """Raise `ModelRetry` when `task` is, or consists mostly of, a background acceptance receipt."""
     matches = list(_ACCEPTANCE_RECEIPT.finditer(task))
     if not matches:
@@ -1203,9 +1209,9 @@ class DelegationTasks:
     @staticmethod
     def _receipt(record: DelegationTask) -> str:
         return (
-            f'Task {record.id} is running in the background. This is an acceptance receipt, not a result. '
-            'Do not claim completion or invent findings. A task report will be delivered after it settles, '
-            f'or resume it with `resume={record.id!r}` once it settles.'
+            f'Task {record.id} is running in the background. {_RECEIPT_NOT_A_RESULT} '
+            f'{_RECEIPT_NO_CLAIM} {_RECEIPT_DELIVERY} '
+            f'{_RECEIPT_RESUME_PREFIX}{record.id!r}{_RECEIPT_RESUME_SUFFIX}'
         )
 
     def background(self, task_id: str) -> None:

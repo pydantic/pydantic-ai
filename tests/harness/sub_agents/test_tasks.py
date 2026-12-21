@@ -2322,7 +2322,8 @@ async def test_settled_tasks_leave_only_their_records(tmp_path: Path) -> None:
 
 RECEIPT_REST = (
     'This is an acceptance receipt, not a result. Do not claim completion or invent findings. '
-    'A task report will be delivered after it settles, or resume it with `resume={task_id!r}` once it settles.'
+    'A task report will be delivered after it settles. '
+    'To continue it after that, call the delegate tool with `resume={task_id!r}`.'
 )
 
 
@@ -2614,10 +2615,20 @@ async def test_delegating_an_acceptance_receipt_is_refused_without_starting_or_c
         for part in message.parts
         if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
     ]
-    assert len(retries) == 1
-    assert prior_id in retries[0]
-    assert ('check_task' in retries[0]) is task_control
-    assert f'resume={prior_id!r}' in retries[0]
+    expected = {
+        False: snapshot(
+            "Refused: `task` is an acceptance receipt for background task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', "
+            "not its result or new task instructions. Wait for task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' to report, "
+            "or resume it with `resume='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'` once it settles."
+        ),
+        True: snapshot(
+            "Refused: `task` is an acceptance receipt for background task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', "
+            "not its result or new task instructions. Wait for task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' to report, "
+            "inspect it with `check_task`, or resume it with `resume='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'` once it "
+            'settles.'
+        ),
+    }
+    assert retries == [expected[task_control]]
     assert child_calls == 1
     assert len(owner.records) == 1
     assert next(iter(owner.records.values())).prompt == 'Inspect the module.'
