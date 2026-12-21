@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "`RepoContext` now walks up to the repository root by default (`walk_up='repo_root'`), as `Coder`, Pax and clai2 already configure it (#12986). Ruled by Douwe in #12986; `walk_up=None` restores the old behaviour.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16799"
+}

@@ -74,3 +74,9 @@ rules:
       - pydantic-ai-roundtrip-sweep.lock.yml
       - pydantic-ai-stale-issues-finder.lock.yml
       - pydantic-ai-streaming-resilience-sweep.lock.yml
+
+  # A privileged job runs local actions only from the default branch, so it checks out `main` and
+  # calls them as `./`; `$/` would run the pull request's copy. Only an unprivileged job calls `$/`
+  # (see `.github/workflows/AGENTS.md`). The audit's `$/` suggestion applies to the second kind only.
+  self-repository:
+    disable: true

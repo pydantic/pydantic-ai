@@ -328,6 +328,24 @@ OpenAI is replacing the `user` field, which [`openai_user`][pydantic_ai.models.o
 
 The features below are specific to the Responses API and only available on [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] (the default). For background on how the Responses API differs from Chat Completions, see the [OpenAI API docs](https://platform.openai.com/docs/guides/migrate-to-responses).
 
+### Persistent reasoning
+
+For a long task on GPT-6.3 Astra, set [`openai_reasoning_deadline`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_reasoning_deadline] to `'24h'` to use [persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning). It's experimental on OpenAI's side (the `reasoning.experimental` field) and may change. The deadline replaces the reasoning effort, so it can't be combined with [`openai_reasoning_effort`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_reasoning_effort], and it overrides the unified [`thinking`](../capabilities/thinking.md) setting. Pydantic AI adds OpenAI's hosted clock tool, which needs no handler of yours.
+
+```python {run_agent="agent"}
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+
+model = OpenAIResponsesModel('gpt-6.3-astra')
+settings = OpenAIResponsesModelSettings(openai_reasoning_deadline='24h', openai_background=True)
+agent = Agent(model, model_settings=settings)
+...
+```
+
+- **Continuing a turn:** keep `openai_reasoning_deadline` set on every continuation (the model adds the hosted `clock` tool itself), and either continue a stored response with [`openai_previous_response_id='auto'`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_previous_response_id] or keep the full message history with [`openai_store=False`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_store]. The timing items OpenAI sends are kept in each part's `provider_details['timing_item']` and sent back in order. The deadline is per turn: each new user turn starts a fresh 24 hours. Renewing it within a turn isn't supported yet ([#17878](https://github.com/pydantic/pydantic-ai/issues/17878)).
+- **Long turns:** use [background mode](#background-mode): a long foreground request runs into the HTTP client's or a proxy's timeout, and time spent queued or running tools counts toward the deadline.
+- **Expiry:** the response's [`finish_reason`][pydantic_ai.messages.ModelResponse.finish_reason] is `'length'` and `provider_details['finish_reason']` is `'reasoning_deadline_exceeded'`. An agent run doesn't stop at a turn that expired before any output yet ([#18195](https://github.com/pydantic/pydantic-ai/issues/18195)): it re-prompts the model and ends with [`OutputRetriesExceeded`][pydantic_ai.exceptions.OutputRetriesExceeded], and the expired response with its timing items stays in the messages [`capture_run_messages`][pydantic_ai.capture_run_messages] returns.
+
 ### Reasoning mode
 
 The GPT-5.6 and GPT-6 families, except `gpt-6.3-astra`, can use OpenAI's [`standard` and `pro` reasoning modes](https://developers.openai.com/api/docs/guides/reasoning#reasoning-mode). `standard` is the default; `pro` performs more model work to improve reliability on difficult tasks, at the cost of higher latency and token usage. The mode is independent of the reasoning effort: any combination of mode and effort is valid, and the unified [`thinking`](../capabilities/thinking.md) setting only ever influences the effort, so `pro` is used only when you set it explicitly.
@@ -496,7 +514,7 @@ print(result.output)
 #> We planned the Q3 launch and agreed to ship the beta first.
 ```
 
-When a response belongs to a conversation, Pydantic AI stores the returned ID in `ModelResponse.provider_details['conversation_id']`. Setting `openai_conversation_id='auto'` uses the most recent same-provider conversation ID from the message history and sends only the new input items after that response. OpenAI keeps the conversation itself, so it can't be rewritten from the client: changes to the messages before that response, by a [history processor](../message-history.md#processing-message-history) or [compaction](../capabilities/compaction.md) for instance, don't reach the model. Unlike [`openai_previous_response_id`](#referencing-earlier-responses), which falls back to sending the full history, there is no conversation to fall back to without duplicating its items.
+When a response belongs to a conversation, Pydantic AI stores the returned ID in `ModelResponse.provider_details['conversation_id']`. Setting `openai_conversation_id='auto'` uses the most recent same-provider conversation ID from the message history and sends only the new input items after that response. OpenAI keeps the conversation itself, so it can't be rewritten from the client: changes to the messages before that response, by a [history processor](../message-history.md#processing-message-history) or [compaction](../capabilities/compaction.md) for instance, don't reach the model. Unlike [`openai_previous_response_id`](#referencing-earlier-responses), which falls back to sending the full history, there is no conversation to fall back to without duplicating its items. The same goes for a [state](../capabilities/custom.md#state) key with `on_change='rewrite'`: an earlier statement OpenAI has stored stays in the conversation, and a withdrawn key isn't withdrawn there, so use `on_change='append'` with a conversation.
 
 OpenAI adds a response to its conversation only once the response completes. If a response's stream drops, is cancelled, or ends before OpenAI reports that the response finished, the next request first lists the conversation's newest 100 items and looks for the response's output items there, to check whether OpenAI completed that response anyway. If they're found, only the input after that response is sent. If the listed items are the whole conversation and none of them is the response's, the response is sent again, with the messages since the last response the conversation holds, so a tool call it made reaches the conversation together with its result.
 
@@ -717,7 +735,7 @@ In WebSocket mode, these requests use HTTP instead. The warning column refers to
 | When a request uses HTTP | Warns? |
 | --- | --- |
 | No agent run, `async with agent:` or `async with model:` keeps a socket open, as with a direct [`model.request()`][pydantic_ai.models.Model.request]. | No |
-| A [durable execution](../durable_execution/overview.md) activity, step or task has no explicit model or agent context that outlives the unit on its event loop. See [worker-owned Temporal connections](../durable_execution/temporal.md#responses-websocket-connections). | No |
+| A [durable execution](../durable_execution/overview.md) activity, step or task has no explicit model or agent context that outlives the unit on its event loop. See [worker-owned Temporal connections](../harness/temporal.md#responses-websocket-connections). | No |
 | The request uses [background mode](#background-mode) or resumes a suspended response. | No |
 | No lane is free, or 16 responses are already running on the socket. | No |
 | The model settings' [`extra_headers`][pydantic_ai.settings.ModelSettings.extra_headers] or SDK client's default headers differ from the socket's handshake headers. | No |
@@ -739,7 +757,7 @@ To try a socket on Azure or the gateway with static credentials, pass `profile=O
 !!! note "Continuing from a socket's responses"
     Responses in WebSocket mode, including HTTP fallback, echo [`openai_store`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_store], which defaults to `True` on OpenAI's side. The model records boolean echoes in [`provider_details`][pydantic_ai.messages.ModelResponse.provider_details] as `store`; socket responses also record `transport='websocket'`.
 
-    - **Stored responses:** automatic continuation works on another socket or over HTTP when the target endpoint shares the original endpoint's server state. Different base URLs replay history unless the provider overrides [`shares_server_state_with()`][pydantic_ai.providers.Provider.shares_server_state_with] for an alias.
+    - **Stored responses:** automatic continuation works on another socket or over HTTP when the target endpoint shares the original endpoint's server state. Different base URLs, not counting user info, replay history unless the provider overrides [`shares_server_state_with()`][pydantic_ai.providers.Provider.shares_server_state_with] for an alias.
     - **`openai_store=False` or Zero Data Retention:** a response lives only in its socket's cache and continues only while it is the latest response on its lane. Elsewhere, history is replayed. A socket request with `openai_store=False` likewise replays any history outside its lane, including HTTP responses that OpenAI may never have stored. Keep the full message history so a new socket or HTTP request can replay it. With Zero Data Retention, also set `openai_store=False` to replay earlier HTTP history instead of continuing from an unstored response.
     - **A concrete [`openai_previous_response_id`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_previous_response_id]:** as over HTTP, the ID is sent as given when no automatic continuation or history boundary supersedes it. Choose an ID stored at the receiving endpoint.
     - **Edited history or expired request-scoped prompts:** the [history validation rules](#referencing-earlier-responses) apply on the socket and replay the history.
@@ -776,9 +794,11 @@ Five [`ModelSettings`][pydantic_ai.settings.ModelSettings] fields reach OpenAI o
 
 ### Audio input {#audio-input}
 
-On Chat Completions, only OpenAI's audio models take audio input, such as `gpt-audio` and `gpt-4o-audio-preview`: the OpenAI models with `audio` in their name. With another OpenAI model, audio in the prompt raises an error, and audio a tool returns is replaced by a note saying the model can't read it. The Responses API takes no audio input. The rule applies to `OpenAIProvider`. OpenAI-compatible providers, including Azure, report audio input for every model, since their model names don't say which models take it. If you point `OpenAIProvider(base_url=...)` at another server that serves an audio model, such as vLLM with Voxtral, use [`OpenAICompatibleProvider`](compatible-apis.md#other-endpoints) for it, or pass `profile=OpenAIModelProfile(supports_audio_file_input=True)` to the model.
+On Chat Completions, only OpenAI's audio models take audio input, such as `gpt-audio` and `gpt-4o-audio-preview`: the OpenAI models with `audio` in their name. With another OpenAI model, audio in the prompt raises an error, and audio a tool returns is replaced by a note saying the model can't read it. The rule applies to `OpenAIProvider`. OpenAI-compatible providers, including Azure, report audio input for every model, since their model names don't say which models take it. If you point `OpenAIProvider(base_url=...)` at another server that serves an audio model, such as vLLM with Voxtral, use [`OpenAICompatibleProvider`](compatible-apis.md#other-endpoints) for it, or pass `profile=OpenAIModelProfile(supports_audio_file_input=True)` to the model.
 
 Chat Completions takes WAV and MP3 audio only (`audio/wav`, `audio/mpeg`, and the `audio/x-wav` and `audio/mp3` spellings). Audio of another format in the prompt raises a `UserError` naming its media type, before an `AudioUrl` is downloaded, and audio of another format that a tool returns is replaced by a note.
+
+On the Responses API, only `gpt-6.3-astra` takes audio, in the prompt or in a tool result, without a separate transcription step ([audio understanding](https://developers.openai.com/api/docs/guides/audio-understanding)). It reads WAV, MP3, M4A (`audio/mp4`), WebM and Ogg. An `AudioUrl` is always downloaded and sent inline, since the API takes no remote audio URLs, and an [`UploadedFile`][pydantic_ai.messages.UploadedFile] with an `audio/*` media type is sent by its file ID. Other models, and other formats, are handled as on Chat Completions. On an OpenAI-compatible Responses endpoint that serves an audio model, pass `profile=OpenAIModelProfile(supports_audio_file_input=True)`.
 
 ## Decisions API {#decisions-api}
 
@@ -830,6 +850,8 @@ The model can decline a question, such as one asking it to infer a customer's ra
 ## OpenAI-compatible Models
 
 Many other services serve OpenAI-compatible APIs. See [Other compatible APIs](compatible-apis.md) for the ones Pydantic AI has a provider for, and for connecting to any other OpenAI-compatible endpoint.
+
+[`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] sends a [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts) as a `system` message, which OpenAI's API accepts at any position on Chat Completions and Responses. gpt-oss is the exception: it gets a `<system>` block on every host, as [Mid-conversation system prompts](../message-history.md#mid-conversation-system-prompts) explains. See [Mid-conversation system messages](compatible-apis.md#mid-conversation-system-messages) for how other OpenAI-compatible servers get it and what to do if yours rejects it.
 
 ### Repairing non-conforming responses {#repairing-responses}
 

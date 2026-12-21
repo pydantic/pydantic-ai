@@ -57,6 +57,8 @@ def _heroku_kimi_model_profile(model_name: str) -> ModelProfile | None:
 class HerokuProvider(_OpenAISDKProvider):
     """Provider for Heroku API."""
 
+    credential_env_vars = ('HEROKU_INFERENCE_KEY',)
+
     @property
     def name(self) -> str:
         return 'heroku'
@@ -136,7 +138,7 @@ class HerokuProvider(_OpenAISDKProvider):
             assert api_key is None, 'Cannot provide both `openai_client` and `api_key`'
             self._client = openai_client
         else:
-            api_key = api_key or os.getenv('HEROKU_INFERENCE_KEY')
+            api_key = api_key or self.credential_from_env()
             if not api_key:
                 raise UserError(
                     'Set the `HEROKU_INFERENCE_KEY` environment variable or pass it via `HerokuProvider(api_key=...)`'

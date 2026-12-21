@@ -91,7 +91,7 @@ where it can't run commands, they walk its files instead, as `find_files` and
 |---|---|
 | `read_file` | Read a text file with line numbers and a content hash. `offset` (the 1-indexed line to start from) and `limit` page through it, up to `max_read_lines` lines and `max_read_chars` characters per call, and the continuation hint names the next line to read. Images, PDFs, and videos up to `max_media_bytes` (5 MB by default) are returned as files (see [Security model](#security-model)); other binary files are described. A file over 64 MiB is described by its size, not read. A line longer than `max_line_chars` is cut ([Long lines and match counts](#long-lines-and-match-counts)). |
 | `write_file` | Create or overwrite a file. Optional `expected_hash` rejects stale writes (optimistic concurrency). |
-| `edit_file` | Exact-string replacement: one `old_text`/`new_text` pair, or a `replacements` batch applied in order. Each `old_text` must match exactly once; a batch is checked in memory and written only if every replacement matches. Optional `expected_hash`. |
+| `edit_file` | Exact-string replacement: one `old_text`/`new_text` pair, or a `replacements` batch applied in order. Each `old_text` must match exactly once; a batch is checked in memory and written only if every replacement matches. Optional `expected_hash`. Refuses a file over 64 MiB. |
 | `list_directory` | List a directory's entries with type indicators and sizes. |
 | `search_files` | Regex search over file contents, optionally narrowed by an `include_glob`; skips files over 10 MiB or unreadable files and reports skipped paths. Starts with a count of matching lines and files. |
 | `find_files` | Glob search over file names (e.g. `*.py`, `**/*.json`). The pattern is relative to `path`; absolute patterns are rejected. |
@@ -119,7 +119,7 @@ Recursive file walks visit each real directory once, so aliases to a directory d
 ### Tool selection and the ripgrep tools
 
 `tools` names the tools to register, from `FILE_SYSTEM_TOOL_NAMES`. The default,
-`DEFAULT_TOOL_NAMES`, is the eight tools that need only the workspace's
+`DEFAULT_TOOL_NAMES` (`FILE_SYSTEM_DEFAULT_TOOL_NAMES` at the root), is the eight tools that need only the workspace's
 filesystem. `list_files` and `grep` run the `rg` executable inside the
 workspace when it is on its `PATH`, so they are opt-in by name. The
 `coder` extra installs `rg` for a local workspace. Without `rg`, both use an in-workspace POSIX command. The fallback lacks ripgrep `file_type` support and some ignore-file rules. On a read-only or filesystem-only workspace, both walk the files instead, without ignore files or `file_type`.
@@ -198,7 +198,10 @@ must contain the working directory. To work in a subdirectory, set it on the
 workspace instead (`LocalWorkspace('./repo')`).
 
 The instructions name the working directory through [`AnnounceWorkingDirectory`](announce-working-directory.md), which states it once however
-many capabilities bring it, and starts a sandbox that isn't running to ask for it.
+many capabilities bring it, and starts a sandbox that isn't running to ask for it. With `defer_loading=True`, the
+working directory is named in the capability's own instructions when the model loads it instead, so the sandbox starts
+at the load rather than at the start of the run (unless an always-on `AnnounceWorkingDirectory` states it already).
+Under durable execution, the workspace is started at the start of the run anyway.
 
 [`PrefixTools`](../capabilities/prefix-tools.md) renames the tools so the model can tell two
 `FileSystem`s apart (`FileSystem().prefix_tools('wiki')` offers `wiki_read_file`), but it
@@ -280,7 +283,7 @@ directory.
 
 ## Telemetry
 
-`FileSystem` emits no spans of its own. Each operation is a tool call, and core's tool span records it and its result. The typed events below carry what a trace would not, such as the diff of a change, and `FileChangeRequestedEvent` lets a listener veto a change before it is applied. Reads, searches, and writes run through the run's workspace, so they are not traced separately.
+`FileSystem` emits no spans of its own. Each operation is a tool call, and core's tool span records it and its result. The typed events below carry what a trace would not, such as the diff of a change, and `FileChangeRequestedEvent` lets a listener veto a change before it is applied. Each workspace call a tool makes, such as a read or a write, is a [`workspace {operation}` span](../logfire.md#workspace-spans) under the tool span.
 
 ### Events
 
@@ -317,6 +320,8 @@ lands, without parsing tool arguments:
   what it is without a listener for readable targets. For a target the
   workspace cannot read, an approved write has no content guard; passing
   `expected_hash` instead refuses the write before announcement.
+  A `write_file` target over 64 MiB is treated the same way: it is announced
+  without its content and written with no content guard.
 - **Cancel or raise**: a listener that calls `cancel(reason)` stops the change
   before it touches the disk, and the model gets the reason as the tool result.
   A listener that raises instead aborts the run, as any raising event listener
@@ -380,6 +385,10 @@ or that the filesystem cannot encode, an over-long path name, a symlink loop,
 and a FIFO or other special file. Failures the model can do nothing about, such
 as a full disk or a workspace that is gone, still abort.
 
+Each tool's retries count until that tool next succeeds, so misses add up across
+calls to other tools. Raise `max_retries` for long runs, or use [Coder](coder.md), which
+reports a tool's last error to the model once its retries run out.
+
 When an OS error supplies a filename, `FileSystem` reports it relative to
 `root_dir`; paths outside `root_dir` become `<outside-workspace>`. `file_info`
 applies the same rule to absolute symlink targets.
@@ -432,7 +441,8 @@ applies the same rule to absolute symlink targets.
   described by size, media type, and their first 64 bytes in hex.
 - **Optimistic concurrency.** `write_file`/`edit_file` accept an
   `expected_hash` so an agent operating on a stale read is told to re-read
-  rather than overwriting newer content.
+  rather than overwriting newer content. No tool reports a hash for a file over
+  64 MiB, so an `expected_hash` for one is refused.
 - **Ordered changes.** `write_file`, `edit_file` and `create_directory` are
   [sequential tools](../tools-advanced.md#parallel-tool-calls-concurrency): when a
   model sends several tool calls in one response, each change runs after the calls
@@ -445,8 +455,9 @@ applies the same rule to absolute symlink targets.
 - **Write targets.** `write_file` won't overwrite a directory. A FIFO, socket,
   or device is refused as not a regular file.
 - **Bounded reads.** `read_file` and `file_info` read a file whole, for its line
-  count and hash, so a file over 64 MiB is described by its size instead. A workspace that
-  doesn't report sizes still reads such a file before describing it.
+  count and hash, so a file over 64 MiB is described by its size instead.
+  `edit_file` refuses such a file, and `write_file` replaces it without reading
+  it. A workspace that doesn't report sizes still reads such a file.
 
 ### Custom storage
 
@@ -538,7 +549,7 @@ reject them.
 ## Configuration
 
 ```python {names="defined"}
-from pydantic_ai_harness.file_system import DEFAULT_TOOL_NAMES, FileSystem
+from pydantic_ai_harness import FILE_SYSTEM_DEFAULT_TOOL_NAMES, FileSystem
 
 FileSystem(
     root_dir=None,                 # str | Path: containment boundary (None = the working directory; '/' = no checks)
@@ -555,7 +566,7 @@ FileSystem(
     max_find_results=1000,         # cap for find_files and list_files
     read_only=False,               # keep only READ_ONLY_TOOL_NAMES
     content_hashes=True,           # report hashes and accept expected_hash
-    tools=DEFAULT_TOOL_NAMES,      # which tools to register (add 'list_files', 'grep')
+    tools=FILE_SYSTEM_DEFAULT_TOOL_NAMES,  # which tools to register (add 'list_files', 'grep')
     max_retries=None,              # consecutive retries per tool before the run fails (None = the agent's budget)
 )
 ```
@@ -590,7 +601,7 @@ or a workspace capability in Python).
 
 ## Durable execution
 
-`FileSystem` works under Temporal, DBOS, Prefect, [Azure Durable Task](azure-durable-task.md), and [Render Workflows](render-workflows.md); the [workspace guide](../workspace.md#durable-execution) shows what works on each engine. On Temporal only file-change requests and write events reach listeners live; see [live events on Temporal](../durable_execution/temporal.md#harness-workspace-capabilities).
+`FileSystem` works under Temporal, DBOS, Prefect, [Azure Durable Task](azure-durable-task.md), and [Render Workflows](render-workflows.md); the [workspace guide](../workspace.md#durable-execution) shows what works on each engine. On Temporal only file-change requests and write events reach listeners live; see [live events on Temporal](temporal.md#harness-workspace-capabilities).
 
 On Azure Durable Task and Render, `write_file`, `edit_file` and `create_directory` run in the orchestrator or parent task, so file-change requests and write events reach listeners live. On Azure, events from the other tools are dropped, and listeners run in orchestrator code: they re-run on every replay, so keep them deterministic and idempotent, and they can't do I/O, so interactive approval of file changes through a UI or external service isn't supported on Azure yet. On Render, listeners run in the parent task, and events from the other tools are carried back to the run.
 

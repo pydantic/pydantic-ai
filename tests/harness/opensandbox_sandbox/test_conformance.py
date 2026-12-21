@@ -16,12 +16,13 @@ from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from pydantic_ai_harness.opensandbox_sandbox import OpenSandbox, OpenSandboxBackend
 
+from .._startup_spans import StartupSpanCases
 from .fake_opensandbox import FakeOpenSandbox
 from .test_opensandbox_live import LIVE_IMAGE, live_capability
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
-class TestFakeOpenSandboxBackend(WorkspaceBackendSuite):
+class TestFakeOpenSandboxBackend(WorkspaceBackendSuite, StartupSpanCases):
     @pytest.fixture
     def fresh_backend(self, server: FakeOpenSandbox, working_dir: str) -> Callable[[], WorkspaceBackend]:
         return lambda: OpenSandboxBackend(image='fake-image', connection=server.connection, working_dir=working_dir)

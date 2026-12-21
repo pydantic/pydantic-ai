@@ -7,9 +7,11 @@ import ntpath
 import posixpath
 import re
 import shlex
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
+from enum import Enum
 from fnmatch import fnmatchcase
+from pathlib import PurePath
 from typing import Any, Generic, Literal, NamedTuple, Required
 
 from typing_extensions import TypedDict, TypeIs
@@ -33,11 +35,14 @@ _LITERAL = re.compile(r'[^*?\[\]]')
 _OPTIONS = re.compile(r'-[A-Za-z]+')
 _ABSOLUTE = re.compile(r'[/~]|[A-Za-z]:')
 _REDIRECTION = re.compile(r'(?<!\d)\d*[<>]+&?\s*[^\s;&|<>()]*')
+_POWERSHELL_COMPUTED_CALL = re.compile(r'(?<![^\s;|&(){}=])[&.]\s*@?[({\'"\u2018-\u201e]')
+"""PowerShell's call operator `&` or dot-sourcing `.` before an expression, script block, string or here-string."""
 _GLOB_LIMIT = 4096
 """Longer argument values aren't globbed, which could take quadratic time: ask and deny rules match them."""
 COMMAND_LIMIT = 65536
 """Longer commands aren't parsed: no rule allows them, and they ask when an ask or deny command rule applies."""
 _HARMLESS_REDIRECTS = frozenset({('>', '/dev/null'), *(('>&', str(fd)) for fd in range(10))})
+_PROGRAM_SUFFIXES = frozenset({'.exe', '.cmd', '.bat'})
 
 
 @dataclass(frozen=True)
@@ -64,19 +69,31 @@ class PermissionRule(Generic[AgentDepsT]):
     words and has no redirection other than to `/dev/null` or a file descriptor.
 
     An `'ask'` or `'deny'` rule matches a simple command that contains its first word followed by the others in order,
-    other words allowed in between, so `sudo git -C x push` matches `'git push'`. A short-option cluster such as `-rf`
-    matches those options in any grouping, the first word also matches a path ending in it, such as `/bin/rm`, and a
-    pattern such as `r[m]` matches the words it could expand to. Quoted text that matches may only be data, so there a
-    deny rule asks instead.
+    other words allowed in between, so `sudo git -C x push` matches `'git push'`. Words are compared ignoring case, a
+    short-option cluster such as `-rf` matches those options in any grouping, the first word also matches a path
+    ending in it, such as `/bin/rm` or `C:\\tools\\rm.exe`, and a pattern such as `r[m]` matches the words it could
+    expand to. Quoted text that matches may only be data, so there a deny rule asks instead.
     """
 
     args: Mapping[str, str] = field(default_factory=dict[str, str])
-    """Globs for string arguments by name, such as `{'path': 'docs/*'}`; a missing or non-string argument doesn't match.
+    """Globs for string arguments by name, such as `{'path': 'docs/*'}`; see below for missing and non-string ones.
+
+    A function tool's arguments are matched by their Python names, and only a string matches an `'allow'` rule. An
+    `'ask'` or `'deny'` rule also matches the text the model sent, which covers a parameter's alias and a value
+    validation turns into another type, such as a URL or a `Path`, and matches a path or an enum member by its string.
+
+    An `'ask'` or `'deny'` rule whose `tools` is a list of names raises `UserError` when the agent prepares its tools
+    if one of those tools is offered and its schema types one of these arguments as something other than a string,
+    since it would match none of that tool's calls. On a call to one of those tools, an argument no glob can match
+    and none of those tools declares counts as matching: a misspelled name, or an aliased parameter named by its
+    Python name whose value isn't text or `None`. A tool declares the names in its schema's `properties`, and any
+    name when its schema sets `additionalProperties` to anything but `false`; a named tool the step doesn't offer
+    declares any.
 
     An `'allow'` rule that globs a shell tool's command argument never matches: use `command` to allow commands.
 
     Each value is matched as given and as a normalized path: an `'allow'` rule needs both to match, others either,
-    and also match the end of a longer path, so `'secrets/*'` covers `/project/secrets/key`.
+    ignoring case, and also match the end of a longer path, so `'secrets/*'` covers `/project/SECRETS/key`.
     """
 
     reason: str | None = None
@@ -113,14 +130,20 @@ def _words(command: str) -> list[str]:
         return []
 
 
-def _chars(command: str) -> Iterator[tuple[str, str]]:
-    """Each character of `command` other than quoting syntax, with how it is quoted: `''`, a quote, or a backslash."""
+def _chars(command: str) -> Generator[tuple[str, str], None, bool]:
+    """Each character of `command` other than quoting syntax, with how it is quoted: `''`, a quote, or a backslash.
+
+    Returns whether every quote outside a comment is closed.
+    """
     quote = ''
     escaped = comment = False
-    previous = ' '
+    # A `#` starts a comment only where it starts a word: after an unquoted, unescaped space or operator.
+    boundary = True
     for char in command:
+        separates = False
         if comment:
             comment = char != '\n'
+            separates = not comment
         elif escaped:
             escaped = False
             yield char, '\\'
@@ -130,11 +153,23 @@ def _chars(command: str) -> Iterator[tuple[str, str]]:
             quote = ''
         elif not quote and char in '\'"':
             quote = char
-        elif not quote and char == '#' and (previous.isspace() or previous in _OPERATOR_CHARS):
+        elif not quote and char == '#' and boundary:
             comment = True  # the shell ignores the rest of the line, quotes included
         else:
+            separates = not quote and (char.isspace() or char in _OPERATOR_CHARS)
             yield char, quote
-        previous = char
+        boundary = separates
+    return not quote
+
+
+def _balanced(command: str) -> bool:
+    """Whether `command` closes every quote outside a comment, so which of its words are quoted is clear."""
+    chars = _chars(command)
+    while True:
+        try:
+            next(chars)
+        except StopIteration as stop:
+            return stop.value
 
 
 def _quotes_an_operator(command: str) -> bool:
@@ -216,6 +251,14 @@ def _readings(words: list[str], *, assigned: bool) -> tuple[list[str], ...]:
 
 
 def _matches_word(word: str, expected: str) -> bool:
+    """Whether `word` is `expected` as written or ignoring case, as macOS and Windows find programs by default.
+
+    Both are compared, so folding case can't drop a match: `cur[!L]` expands to `curl` but `cur[!l]` doesn't.
+    """
+    return _matches_case(word, expected) or _matches_case(word.lower(), expected.lower())
+
+
+def _matches_case(word: str, expected: str) -> bool:
     """Whether `word` is `expected`, or a pattern with a literal character that could expand into it, such as `r[m]`.
 
     A bare wildcard such as `*` stands for any file, not for the program or flag a rule names.
@@ -244,21 +287,26 @@ def _shortest(pattern: str) -> int:
     return count
 
 
+def _runs(word: str, program: str) -> bool:
+    """Whether `word` runs `program`: names it, or a path ending in it, with or without a suffix such as `.exe`."""
+    name = posixpath.basename(word)
+    stem, suffix = posixpath.splitext(name)
+    return (
+        _matches_word(word, program)
+        or _matches_word(name, program)
+        or (suffix.lower() in _PROGRAM_SUFFIXES and _matches_word(stem, program))
+    )
+
+
 def _contains(words: Sequence[str], rule: Sequence[str]) -> bool:
     """Whether `rule`'s first word is in `words`, followed by the rest in order, other words allowed in between.
 
-    The first word also matches a path ending in it. A short-option cluster such as `-rf` matches when the options
-    after the first word include its letters in any grouping or case, as in `-fr`, `-Rf`, or `-r -f`.
+    Words are compared ignoring case, as macOS and Windows find programs by default. The first word also matches a
+    path ending in it, with or without a Windows suffix such as `.exe`. A short-option cluster such as `-rf` matches
+    when the options after the first word include its letters in any grouping or case, as in `-fr`, `-Rf`, or `-r -f`.
     """
     head, rest = rule[0], rule[1:]
-    start = next(
-        (
-            i
-            for i, word in enumerate(words)
-            if _matches_word(word, head) or _matches_word(posixpath.basename(word), head)
-        ),
-        None,
-    )
+    start = next((i for i, word in enumerate(words) if _runs(word, head)), None)
     if start is None:
         return False
     following = words[start + 1 :]
@@ -278,12 +326,17 @@ class _CommandRule(NamedTuple):
     loose: list[str]
 
 
-def _as_data(rule: PermissionRule[Any] | None) -> PermissionRule[Any] | None:
-    """`rule` for a match inside quoted text, which may only be data such as a commit message: a deny asks instead."""
-    return replace(rule, verdict='ask') if rule is not None and rule.verdict == 'deny' else rule
+def _as_data(rule: PermissionRule[Any] | None, *, strict: bool) -> PermissionRule[Any] | None:
+    """`rule` for a match inside quoted text, which may only be data such as a commit message: a deny asks instead.
+
+    A `strict` deny stays a deny, so that no approval can run what it refuses.
+    """
+    return replace(rule, verdict='ask') if rule is not None and rule.verdict == 'deny' and not strict else rule
 
 
-def _segment_rule(rules: Sequence[_CommandRule], segment: _Segment, *, assigned: bool) -> PermissionRule[Any] | None:
+def _segment_rule(
+    rules: Sequence[_CommandRule], segment: _Segment, *, assigned: bool, strict: bool
+) -> PermissionRule[Any] | None:
     """The strictest rule matching one simple command: allow rules by prefix, others in its words or a quoted one.
 
     With `assigned`, also in its words with each `name=value` split, as `_assigned` does.
@@ -293,12 +346,12 @@ def _segment_rule(rules: Sequence[_CommandRule], segment: _Segment, *, assigned:
     quoted = [_loose([word]) for word in segment.words if _LOOSE_SPLIT.search(word)]
     if assigned and any('=' in word for word in segment.words):
         quoted.append(_assigned(segment.words))
-    matched = (_match(parsed, segment, readings, quoted) for parsed in rules)
+    matched = (_match(parsed, segment, readings, quoted, strict=strict) for parsed in rules)
     return _strictest(rule for rule in matched if rule is not None)
 
 
 def _match(
-    parsed: _CommandRule, segment: _Segment, readings: Iterable[list[str]], quoted: Iterable[list[str]]
+    parsed: _CommandRule, segment: _Segment, readings: Iterable[list[str]], quoted: Iterable[list[str]], *, strict: bool
 ) -> PermissionRule[Any] | None:
     """What `parsed` makes of one simple command: its rule, the rule as for data, or `None`."""
     if parsed.rule.verdict == 'allow':
@@ -307,7 +360,7 @@ def _match(
     if any(_contains(reading, parsed.words) for reading in readings):
         return parsed.rule
     if any(_contains(parts, parsed.loose) for parts in quoted):
-        return _as_data(parsed.rule)
+        return _as_data(parsed.rule, strict=strict)
     return None
 
 
@@ -339,66 +392,205 @@ def _globbed_name(segments: Iterable[_Segment]) -> bool:
 
 
 def _unsplittable_rule(
-    rules: Sequence[PermissionRule[Any]], command: str, *, expands: bool, assigned: bool, posix: bool = True
+    rules: Sequence[PermissionRule[Any]],
+    command: str,
+    *,
+    expands: bool,
+    assigned: bool,
+    strict: bool,
+    posix: bool = True,
 ) -> PermissionRule[Any] | None:
     """Match a command too complex to split word by word, quotes removed; no rule allows it.
 
     When the shell `expands` part of it, a rule's words could be hidden, so an ask or deny rule makes it ask.
-    PowerShell names are case-insensitive, so without `posix` words are compared ignoring case.
+    Without `posix`, the command, and the rules too, are also read with a backslash separating folders, as in
+    PowerShell, rather than escaping: every reading is matched, so none can drop a match.
     """
     if not _restricts(rules):
         return None
-    fold = str if posix else str.lower
-    restrictive = [(rule, _loose(_words(fold(rule.command or '')))) for rule in rules if rule.verdict != 'allow']
+    restrictive = [rule for rule in rules if rule.verdict != 'allow']
+    # Whether the rules' backslashes, and the command's, separate folders.
+    spellings = [(False, False)] if posix else [(False, False), (False, True), (True, False), (True, True)]
+    found = _strictest(
+        rule
+        for rules_slashed, command_slashed in spellings
+        if (
+            rule := _loose_rule(
+                restrictive,
+                command,
+                rules_slashed=rules_slashed,
+                command_slashed=command_slashed,
+                assigned=assigned,
+                strict=strict,
+            )
+        )
+        is not None
+    )
+    return found or (_UNSPLITTABLE_RULE if expands else None)
+
+
+def _slashed(text: str, slashed: bool) -> str:
+    return text.replace('\\', '/') if slashed else text
+
+
+def _loose_rule(
+    rules: Sequence[PermissionRule[Any]],
+    command: str,
+    *,
+    rules_slashed: bool,
+    command_slashed: bool,
+    assigned: bool,
+    strict: bool,
+) -> PermissionRule[Any] | None:
+    """The strictest of `rules` found in `command`'s loosely split words, quotes removed.
+
+    `rules_slashed` and `command_slashed` read a backslash in the rules or the command as `/`.
+    """
+    # A rule's escaped quote, as in `echo \"`, leaves an unclosed quote when slashed, and nothing to match.
+    restrictive = [
+        (rule, rule_words)
+        for rule in rules
+        if (rule_words := _loose(_words(_slashed(rule.command or '', rules_slashed))))
+    ]
+    command = _slashed(command, command_slashed)
 
     def strictest_in(text: str) -> PermissionRule[Any] | None:
-        words = _loose([fold(_REDIRECTION.sub(' ', text))])
+        words = _loose([_REDIRECTION.sub(' ', text)])
         readings = _readings(words, assigned=assigned)
         return _strictest(
             rule for rule, rule_words in restrictive if any(_contains(reading, rule_words) for reading in readings)
         )
 
-    everywhere = _as_data(strictest_in(re.sub(r'[\'"\\]', '', command)))
-    found = _strictest(rule for rule in (strictest_in(_unquoted(command)), everywhere) if rule is not None)
-    return found or (_UNSPLITTABLE_RULE if expands else None)
+    everywhere = _as_data(strictest_in(re.sub(r'[\'"\\]', '', command)), strict=strict)
+    return _strictest(rule for rule in (strictest_in(_unquoted(command)), everywhere) if rule is not None)
+
+
+def _hides(command: str, *, posix: bool) -> bool:
+    """Whether a rule's words could be hidden in `command`, as the shell expands or computes part of it.
+
+    Unbalanced quotes leave unclear which words are quoted. On Windows they don't count, but as PowerShell quotes
+    and comments differently, a `$` or backtick anywhere could expand, even where `sh` would see it quoted. A program
+    called as an expression, script block or string, as in `& ('cu'+'rl')`, could be named by text no rule matches,
+    and a `<# #>` comment can stand between `&` and what it calls.
+    """
+    if not posix:
+        return (
+            '$' in command
+            or '`' in command
+            or '<#' in command
+            or _POWERSHELL_COMPUTED_CALL.search(command) is not None
+            or _expands(command)
+        )
+    return _expands(command) or not _balanced(command)
+
+
+_OVERSIZED_DENY_RULE = PermissionRule[Any](
+    'deny', reason='The command is too long to check against the managed deny rules; shorter commands can be checked.'
+)
+
+
+def _oversized_rule(rules: Sequence[PermissionRule[Any]], *, strict: bool) -> PermissionRule[Any] | None:
+    """The rule deciding a command too long to split: it asks under ask or deny rules, and a `strict` deny refuses.
+
+    A person asked about it might not see the denied program, so no approval can run what a `strict` deny names.
+    """
+    if not _restricts(rules):
+        return None
+    if strict and any(rule.verdict == 'deny' for rule in rules):
+        return _OVERSIZED_DENY_RULE
+    return _UNSPLITTABLE_RULE
 
 
 def _command_rule(
-    rules: Sequence[PermissionRule[Any]], command: str, *, posix: bool, assigned: bool = False
+    rules: Sequence[PermissionRule[Any]], command: str, *, posix: bool, assigned: bool = False, strict: bool = False
 ) -> PermissionRule[Any] | None:
-    """The rule deciding a shell command: the strictest any simple command matches, `'allow'` only if all do."""
+    """The rule deciding a shell command: the strictest any simple command matches, `'allow'` only if all do.
+
+    With `strict`, a deny matched only inside quoted text stays a deny instead of asking.
+    """
     if len(command) > COMMAND_LIMIT:
-        return _UNSPLITTABLE_RULE if _restricts(rules) else None
+        return _oversized_rule(rules, strict=strict)
     segments = _segments(command) if posix else None
     if segments is None:
-        return _unsplittable_rule(rules, command, expands=_expands(command), assigned=assigned, posix=posix)
+        return _unsplittable_rule(
+            rules, command, expands=_hides(command, posix=posix), assigned=assigned, strict=strict, posix=posix
+        )
     if _globbed_name(segments):
-        return _unsplittable_rule(rules, command, expands=True, assigned=assigned)
+        return _unsplittable_rule(rules, command, expands=True, assigned=assigned, strict=strict)
     parsed = [_CommandRule(rule, words := _words(rule.command or ''), _loose(words)) for rule in rules]
-    deciders = [_segment_rule(parsed, segment, assigned=assigned) for segment in segments]
+    deciders = [_segment_rule(parsed, segment, assigned=assigned, strict=strict) for segment in segments]
     restrictive = _strictest(rule for rule in deciders if rule is not None and rule.verdict != 'allow')
     if restrictive is not None or None in deciders:
         return restrictive
     return deciders[0] if deciders else None
 
 
+def tool_names(rule: PermissionRule[Any]) -> Sequence[str] | None:
+    """The names `rule` selects its tools by, or `None` when it selects them by `'all'`, metadata or a predicate."""
+    tools = rule.tools
+    if tools == 'all' or callable(tools) or isinstance(tools, dict):
+        return None
+    return [tools] if isinstance(tools, str) else list(tools)
+
+
+def _text(rule: PermissionRule[Any], value: object) -> str | None:
+    """The string an argument is globbed as: a path's or a string enum's too for `'ask'` and `'deny'`, else `None`."""
+    if isinstance(value, str):
+        return value
+    if rule.verdict == 'allow':
+        return None
+    if isinstance(value, PurePath):
+        return str(value)
+    if isinstance(value, Enum) and isinstance(value.value, str):
+        return value.value
+    return None
+
+
 def _arg_matches(rule: PermissionRule[Any], value: object, glob: str, *, posix: bool) -> bool:
     """Whether a string argument matches `glob` as given and as a normalized path: both for `'allow'`, else either.
 
-    For `'ask'` and `'deny'` the glob also matches the end of a longer path, such as an absolute one. On Windows
-    paths are compared case-insensitively, with `/` for separators.
+    For `'ask'` and `'deny'` the glob also matches the end of a longer path, such as an absolute one, and a path or
+    string enum argument is matched by its string. Case is ignored, as macOS and Windows file systems do by default:
+    both are compared as written and folded, so folding can't drop a match, as `[!A]*` matches `api` but `[!a]*`
+    doesn't. On Windows `'allow'` globs are compared case-insensitively too, and every verdict uses `/` for
+    separators.
     """
-    if not isinstance(value, str):
+    value = _text(rule, value)
+    if value is None:
         return False
     if len(value) > _GLOB_LIMIT:
         return rule.verdict != 'allow'
     forms = [value, posixpath.normpath(value)]
     if not posix:
-        forms = [form.replace('\\', '/').lower() for form in (value, ntpath.normpath(value))]
-        glob = glob.lower()
+        forms = [form.replace('\\', '/') for form in (value, ntpath.normpath(value))]
+        glob = glob.replace('\\', '/')
     if rule.verdict == 'allow':
+        if not posix:
+            forms, glob = [form.lower() for form in forms], glob.lower()
         return all(fnmatchcase(form, glob) for form in forms)
-    return any(fnmatchcase(form, glob) or fnmatchcase(form, f'*/{glob}') for form in forms)
+    pairs = [*((form, glob) for form in forms), *((form.lower(), glob.lower()) for form in forms)]
+    return any(fnmatchcase(form, pattern) or fnmatchcase(form, f'*/{pattern}') for form, pattern in pairs)
+
+
+def _arg_holds(
+    rule: PermissionRule[Any],
+    name: str,
+    glob: str,
+    *,
+    args: Mapping[str, Any],
+    sent: Mapping[str, Any],
+    posix: bool,
+    takes: Callable[[PermissionRule[Any], str], bool],
+) -> bool:
+    """Whether a call's argument `name` matches `rule`'s `glob`; see `decide` for `sent` and `takes`."""
+    value = args.get(name)
+    if rule.verdict == 'allow':
+        return _arg_matches(rule, value, glob, posix=posix)
+    if _arg_matches(rule, value, glob, posix=posix) or _arg_matches(rule, sent.get(name), glob, posix=posix):
+        return True
+    # No glob can match this argument, so the rule could never fire on this tool; a parameter left at `None` still can.
+    unmatchable = name not in sent and _text(rule, value) is None and (name not in args or value is not None)
+    return unmatchable and tool_names(rule) is not None and not takes(rule, name)
 
 
 def decide(
@@ -408,8 +600,18 @@ def decide(
     command_arg: str | None,
     args: Mapping[str, Any],
     posix: bool,
+    sent: Mapping[str, Any],
+    takes: Callable[[PermissionRule[Any], str], bool],
+    strict: bool = False,
 ) -> PermissionRule[Any] | None:
     """The rule deciding a call to a tool `rules` all apply to, or `None` when no rule does.
+
+    With `strict`, as for managed rules, a deny matched only inside quoted text in `command` stays a deny.
+
+    An ask or deny rule also globs the value the model `sent`, which is the text of one validation turned into
+    another type, such as a URL, and holds a function tool parameter by its alias. One that names its tools also
+    matches on an argument no glob could match, missing or not text, that the model didn't send and that `takes`
+    says no tool the rule names declares: a misspelled name, or an aliased parameter named by its Python name.
 
     An allow rule that globs the shell command argument (`command_arg`) is skipped: only `command` splits a command.
     With `posix=False`, for a Windows workspace, a command is never split, since PowerShell quotes differently.
@@ -418,12 +620,15 @@ def decide(
         rule
         for rule in rules
         if not (rule.verdict == 'allow' and command_arg in rule.args)
-        and all(_arg_matches(rule, args.get(name), glob, posix=posix) for name, glob in rule.args.items())
+        and all(
+            _arg_holds(rule, name, glob, args=args, sent=sent, posix=posix, takes=takes)
+            for name, glob in rule.args.items()
+        )
     ]
     found = [rule for rule in applicable if rule.command is None]
     command_rules = [rule for rule in applicable if rule.command is not None]
     if command is not None and command_rules:
-        decided = _command_rule(command_rules, command, posix=posix)
+        decided = _command_rule(command_rules, command, posix=posix, strict=strict)
         if decided is not None:
             found.append(decided)
     return _strictest(found)

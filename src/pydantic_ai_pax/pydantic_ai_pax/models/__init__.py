@@ -2,12 +2,14 @@
 
 from collections.abc import Iterable
 
-CLAI_PROVIDERS = frozenset(
+PAX_PROVIDERS = frozenset(
     {
+        'anthropic-compatible',
         'chain',
         'deepinfra',
         'github-copilot',
         'openai-codex',
+        'openai-compatible',
         'openrouter',
         'orcarouter',
         'refuseless',
@@ -16,6 +18,15 @@ CLAI_PROVIDERS = frozenset(
     }
 )
 """Prefixes Pax's own model resolver handles before Pydantic AI sees the name."""
+
+COMPATIBLE = ('openai-compatible', 'anthropic-compatible')
+"""Connections to any server with that API: a base URL, an optional key, and the models its `/v1/models` lists."""
+
+DEPRECATED_CONNECTIONS = {'vllm': 'openai-compatible'}
+"""Earlier connection names that still run their saved connections, as the connection they became."""
+
+CONNECTIONS = ('openrouter', *COMPATIBLE, *DEPRECATED_CONNECTIONS)
+"""Providers whose account is a saved connection; the default one is what `/model add` connects."""
 
 LOGINS = ('openai-codex', 'github-copilot')
 """`/login NAME` sign-ins Pax ships, named after the model prefix each one unlocks."""
