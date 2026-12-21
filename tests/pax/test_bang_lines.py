@@ -264,11 +264,14 @@ async def test_workspace_resolution_shows_in_the_panel(tmp_path: Path) -> None:
                 await anyio.wait_all_tasks_blocked()
         assert runtime.session.messages == []
         group.start_soon(runtime._dispatch_input, '!echo hi')  # pyright: ignore[reportPrivateUsage]
-        await anyio.wait_all_tasks_blocked()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            # Started, not just scheduled: under load the dispatch may still be on its way to the line.
+            while not runtime.bang_lines.busy():
+                await anyio.wait_all_tasks_blocked()
+        [line] = runtime.bang_lines.lines
         attach.set()
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            while runtime.bang_lines.busy():
-                await anyio.wait_all_tasks_blocked()
+            await line.done.wait()
         assert 'hi' in await saved(runtime)
 
 
