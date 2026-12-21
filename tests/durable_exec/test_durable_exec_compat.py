@@ -12,7 +12,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, cast
 
 import pytest
-from pydantic import Discriminator, JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Discriminator, JsonValue, TypeAdapter, ValidationError
+from pydantic.alias_generators import to_camel
 
 from pydantic_ai import (
     Agent,
@@ -69,6 +70,8 @@ from pydantic_ai.durable_exec._toolset import (
     _ToolContentResult,  # pyright: ignore[reportPrivateUsage]
     _ToolFailed,  # pyright: ignore[reportPrivateUsage]
     _ToolReturn,  # pyright: ignore[reportPrivateUsage]
+    _ToolReturnWithRawContent,  # pyright: ignore[reportPrivateUsage]
+    _ToolReturnWithRawContentResult,  # pyright: ignore[reportPrivateUsage]
     _ValidationError,  # pyright: ignore[reportPrivateUsage]
     _ValidationErrorDetail,  # pyright: ignore[reportPrivateUsage]
     run_args_validator,
@@ -1997,6 +2000,37 @@ def test_agent_run_result_from_before_state_fields():
     assert legacy.conversation_id == legacy.conversation.conversation_id
     assert TypeAdapter(AgentRunResult[str]).validate_json(TypeAdapter(AgentRunResult[str]).dump_json(legacy)).output
     assert pickle.loads(pickle.dumps(legacy)).conversation.messages == result.all_messages()
+
+
+def test_json_codec_tool_return_alias_keys_round_trip():
+    """An aliased model tool return journals alias keys through `JSON_CODEC` in both result
+    shapes and reloads with alias text; a pre-fix field-name payload still loads.
+    """
+
+    class Order(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
+        order_id: int
+        customer_name: str
+
+    order = Order(order_id=1, customer_name='Ann')
+    expected_text = '{"orderId":1,"customerName":"Ann"}'
+
+    dumped = JSON_CODEC.dump(_ToolReturn, _ToolReturn(order))
+    assert dumped['result'] == {'orderId': 1, 'customerName': 'Ann'}
+    reloaded = JSON_CODEC.load(_ToolReturn, dumped)
+    part = ToolReturnPart('get_order', reloaded.result, tool_call_id='c1')
+    assert part.model_response_str() == expected_text
+
+    raw = _ToolReturnWithRawContent(_ToolReturnWithRawContentResult(order, content=[]))
+    raw_dumped = JSON_CODEC.dump(_ToolReturnWithRawContent, raw)
+    assert raw_dumped['result']['return_value'] == {'orderId': 1, 'customerName': 'Ann'}
+    raw_reloaded = JSON_CODEC.load(_ToolReturnWithRawContent, raw_dumped)
+    raw_part = ToolReturnPart('get_order', raw_reloaded.result.return_value, tool_call_id='c1')
+    assert raw_part.model_response_str() == expected_text
+
+    legacy = {'result': {'order_id': 1, 'customer_name': 'Ann'}, 'kind': 'tool_return'}
+    legacy_reloaded = JSON_CODEC.load(_ToolReturn, legacy)
+    assert legacy_reloaded.result == {'order_id': 1, 'customer_name': 'Ann'}
 
 
 def test_deferred_tools_from_before_kinds_and_answered_by():

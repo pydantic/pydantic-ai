@@ -12,7 +12,7 @@ import textwrap
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import fields, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from types import FrameType
@@ -112,9 +112,10 @@ from pydantic_ai.messages import (
     ToolReturnContent,
     UserSource,
     _compaction_part_is_wire_boundary,  # pyright: ignore[reportPrivateUsage]
-    _contains_bytes,  # pyright: ignore[reportPrivateUsage]
     _file_digest,  # pyright: ignore[reportPrivateUsage]
     _forward_selection,  # pyright: ignore[reportPrivateUsage]
+    _has_callable_selection,  # pyright: ignore[reportPrivateUsage]
+    _needs_handler_form,  # pyright: ignore[reportPrivateUsage]
     is_multi_modal_content,
     narrow_message_parts,
     post_compaction_window,
@@ -4988,7 +4989,7 @@ def test_tool_return_json_dump_honours_exclude_and_context():
             ]
         )
     ]
-    content_exclude = {'__all__': {'parts': {'__all__': {'content': {'customer_name'}}}}}
+    content_exclude: dict[str, Any] = {'__all__': {'parts': {'__all__': {'content': {'customer_name'}}}}}
 
     excluded = ModelMessagesTypeAdapter.dump_python(messages, mode='json', exclude=content_exclude)
     assert excluded[0]['parts'][0]['content'] == {'apiKey': 'sk-1'}
@@ -5061,6 +5062,9 @@ def test_tool_return_json_dump_forwards_dump_settings():
         assert 'displayName' not in part_content_of(round_trip=True)
         assert part_content_of(polymorphic_serialization=True)['pet'] == {'name': 'Tom', 'lives': 9}
     assert content_of(serialize_as_any=True)['pet'] == {'name': 'Tom', 'lives': 9}
+    # An explicit `by_alias=False` does not change the stored form: a JSON history always
+    # stores tool-return content under serialization aliases.
+    assert content_of(by_alias=False) == content_of()
 
     # A dump-load-dump cycle is stable for aliased content.
     once = ModelMessagesTypeAdapter.dump_json(messages)
@@ -5123,6 +5127,13 @@ def test_tool_return_json_dump_forwards_false_and_empty_leaves():
     dumped_callable = TypeAdapter(ToolReturnPart).dump_python(callable_part, mode='json', include=callable_include)
     assert dumped_callable['content'] == {'a': 1, 'b': 2}
 
+    # A callable inside a set selection takes the same handler fallback.
+    callable_selection: Any = {'content': {'a', select_a}}
+    assert _has_callable_selection(callable_selection) is True
+    callable_set_include: Any = {'content': {'a', select_a}}
+    dumped_set = TypeAdapter(ToolReturnPart).dump_python(callable_part, mode='json', include=callable_set_include)
+    assert dumped_set['content'] == {'a': 1}
+
 
 def test_tool_return_bytes_content_keeps_handler_bytes_form():
     """Bytes content keeps the handler's form through a JSON history dump: the adapter's base64
@@ -5157,6 +5168,36 @@ def test_tool_return_bytes_content_keeps_handler_bytes_form():
     assert part.content == {'data': '_w=='}
 
 
+def test_tool_return_timedelta_content_keeps_outer_adapter_spelling():
+    """Content holding a `timedelta` keeps the handler form, so the outer adapter's
+    `ser_json_timedelta` config spells it, as it does for sibling fields.
+    """
+
+    class Timed(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
+        wait_time: timedelta
+
+    timed_messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[ToolReturnPart(tool_name='t', content=Timed(wait_time=timedelta(seconds=90)), tool_call_id='c1')]
+        )
+    ]
+    custom = TypeAdapter(list[ModelMessage], config=ConfigDict(ser_json_timedelta='float'))
+    dumped = custom.dump_python(timed_messages, mode='json')
+    assert dumped[0]['parts'][0]['content'] == {'wait_time': 'PT1M30S'}
+    dumped_default = ModelMessagesTypeAdapter.dump_python(timed_messages, mode='json')
+    assert dumped_default[0]['parts'][0]['content'] == {'wait_time': 'PT1M30S'}
+
+    # For mapping content the handler does reach the outer adapter's config.
+    dict_messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[ToolReturnPart(tool_name='t', content={'wait_time': timedelta(seconds=90)}, tool_call_id='c1')]
+        )
+    ]
+    dumped_dict = custom.dump_python(dict_messages, mode='json')
+    assert dumped_dict[0]['parts'][0]['content'] == {'wait_time': 90.0}
+
+
 def test_forward_selection_converter_leaves():
     """Unit test of the private selection converter: mixed int/str selections at one level are
     not reachable through the typed public `dump_python` include signatures, so the converter's
@@ -5174,9 +5215,9 @@ def test_forward_selection_converter_leaves():
     assert _forward_selection(None) is None
 
 
-def test_contains_bytes_edge_shapes():
-    """`_contains_bytes` reads a single-string `__slots__` as one slot name, and a node whose
-    children can't be read counts as holding bytes, so its dump keeps the handler form.
+def test_needs_handler_form_edge_shapes():
+    """`_needs_handler_form` reads a single-string `__slots__` as one slot name, and a node whose
+    children can't be read counts as needing the handler, so its dump keeps the handler form.
     """
 
     class SingleSlot:
@@ -5185,7 +5226,7 @@ def test_contains_bytes_edge_shapes():
         def __init__(self) -> None:
             self.blob = b'x'
 
-    assert _contains_bytes(SingleSlot()) is True
+    assert _needs_handler_form(SingleSlot()) is True
 
     class BadValues(dict[str, Any]):
         def values(self) -> Any:
@@ -5196,7 +5237,11 @@ def test_contains_bytes_edge_shapes():
 
     bad = BadHolder()
     bad.__dict__ = BadValues()
-    assert _contains_bytes(bad) is True
+    assert _needs_handler_form(bad) is True
+
+    assert _needs_handler_form({'wait': timedelta(seconds=90)}) is True
+    assert _needs_handler_form({'value': float('inf')}) is True
+    assert _needs_handler_form({'value': 1.5}) is False
 
 
 CREDENTIAL_URL = 'https://user:s3cret@proxy.example/v1/?key=abc'

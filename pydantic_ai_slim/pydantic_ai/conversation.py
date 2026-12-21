@@ -25,6 +25,8 @@ def _dump_messages_json(messages: list[_messages.ModelMessage], info: pydantic.S
     # passed on: without `include`/`exclude`, `exclude={'messages': {'__all__': {'metadata'}}}` would
     # dump the metadata it was asked to redact, and without `context` a context-aware serializer in
     # that metadata couldn't redact itself. `info` carries this field's own share of a nested spec.
+    # Selections pass through unconverted here: the adapter-level dump accepts `IncExCall` as-is,
+    # unlike the field-level content dump in `messages.py`, which converts via `_forward_selection`.
     return _messages.ModelMessagesTypeAdapter.dump_python(
         messages,
         mode='json',

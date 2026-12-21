@@ -888,9 +888,10 @@ _(This example is complete, it can be run "as is")_
     sent to it as that string from the first run. Return a [`BinaryContent`][pydantic_ai.messages.BinaryContent]
     for binary data and it round-trips exactly, in this adapter and in any model of your own. In JSON, a tool
     return that's a model with serialization aliases is stored under those aliases, so a reloaded history
-    sends the model the same keys it saw in the original run; a JSON history stored before that was fixed
-    keeps the field-name keys it was written with. Content holding `bytes` anywhere inside it is the
-    exception: it keeps field-name keys, so a reloaded history sends field names for it. One shape
+    sends the model the same keys it saw in the original run — an explicit `by_alias=False` on the dump
+    does not change that — and a JSON history stored before that was fixed keeps the field-name keys it
+    was written with. Content holding `bytes`, a `timedelta`, a `Decimal` or a non-finite float anywhere
+    inside it is the exception: it keeps field-name keys, so a reloaded history sends field names for it. One shape
     reloads untyped: a typed tool kind whose
     content model has a field whose serialization alias isn't a name it validates by (a
     `serialization_alias` alone, say) comes back as a plain `ToolReturnPart` whose `typed_content` is
