@@ -109,6 +109,12 @@ class OpenAIProvider(_OpenAISDKProvider):
                 # WebP (checked live with `gpt-5-mini` on Chat Completions and Responses, 2026-11-04). Set here
                 # rather than in `openai_model_profile`, which OpenAI-compatible servers that read more types share.
                 supported_image_media_types=KNOWN_IMAGE_MEDIA_TYPES,
+                # OpenAI's APIs reject a tool name outside `[a-zA-Z0-9_-]` with a 400 naming neither the tool nor
+                # its server (Chat Completions and Responses, checked live; the Chat SDK type states the same
+                # character set with a 64-character maximum). Set here rather than in `openai_model_profile`,
+                # which OpenAI-compatible servers share and whose names may use other characters.
+                # https://github.com/pydantic/pydantic-ai/issues/17155
+                restricts_tool_name_characters=True,
                 # A `system` message after a tool result is accepted and followed on Chat Completions and Responses
                 # (checked live with `gpt-4.1-mini` and `gpt-6.1-terra`, 2026-11-23). Set here rather than in
                 # `openai_model_profile`, which OpenAI-compatible endpoints share, and strict ones reject a

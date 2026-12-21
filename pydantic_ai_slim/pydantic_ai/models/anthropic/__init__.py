@@ -1170,6 +1170,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         is verified, and off for every other client, its subclasses included, unless the provider's profile already
         sets it.
 
+        `restricts_tool_name_characters` is on for the `AsyncAnthropic` client itself, where a tool name outside
+        `[a-zA-Z0-9_-]` was verified to fail the request, and off for every other client, its subclasses included,
+        unless the provider's profile already sets it.
+
         `deprecation` is dropped for the Bedrock, Bedrock Mantle and Vertex AI clients, whose platforms retire Claude
         models on their own schedules.
 
@@ -1257,6 +1261,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 profile, AnthropicModelProfile(json_schema_transformer=_ClaudeAPIJsonSchemaTransformer)
             )
 
+        return self._restrict_characters_for_plain_client(profile)
+
+    def _restrict_characters_for_plain_client(self, profile: ModelProfile) -> ModelProfile:
+        """Default the `restricts_*_characters` fields for the plain `AsyncAnthropic` client, unless set already."""
+        client = self._provider.client
         if 'restricts_tool_call_id_characters' not in profile:
             profile = merge_profile(
                 profile,
@@ -1265,6 +1274,15 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 # directly and through the Gateway, and not on the other clients:
                 # https://github.com/pydantic/pydantic-ai/issues/14062
                 AnthropicModelProfile(restricts_tool_call_id_characters=type(client) is AsyncAnthropic),
+            )
+        if 'restricts_tool_name_characters' not in profile:
+            profile = merge_profile(
+                profile,
+                # Absent from `DEFAULT_PROFILE` on purpose, as above. A tool name outside
+                # `^[a-zA-Z0-9_-]{1,128}$` was rejected by the Claude API, directly and through the Gateway,
+                # and not checked on the other clients:
+                # https://github.com/pydantic/pydantic-ai/issues/17155
+                AnthropicModelProfile(restricts_tool_name_characters=type(client) is AsyncAnthropic),
             )
         return profile
 

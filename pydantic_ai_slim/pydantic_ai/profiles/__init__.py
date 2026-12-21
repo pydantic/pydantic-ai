@@ -657,6 +657,20 @@ class ModelProfile(TypedDict, total=False):
     Only the outgoing copy changes: stored message history keeps the original IDs.
     """
 
+    restricts_tool_name_characters: bool
+    """Whether the model only accepts tool names made of `a-z`, `A-Z`, `0-9`, `_` and `-`. Default: `False`.
+
+    Such a model rejects a whole request whose tools include any other character in a name, like the dots an MCP
+    server may use (`admin.tools.list`) or a `(work)` an `mcpServers` key may carry into every prefixed tool name.
+    When set, `Model.prepare_request` raises [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError]
+    naming the offending tool before the request is sent, so a `FallbackModel` can still fall back to a model that
+    accepts the name. Set by [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] and
+    [`BedrockProvider`][pydantic_ai.providers.bedrock.BedrockProvider], and by
+    [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel] for the plain `AsyncAnthropic` client. A model
+    whose API accepts other characters (Google's accepts dots, for instance) leaves it unset, and its names keep
+    working as they did.
+    """
+
     restricts_tool_call_id_characters: bool
     """Whether the model only accepts tool call IDs made of `a-z`, `A-Z`, `0-9`, `_` and `-`. Default: `False`.
 

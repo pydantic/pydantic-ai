@@ -487,6 +487,7 @@ def test_openai_gpt_5_4():
             'reinterprets_malformed_inputs': True,
             'omits_handoff_evidence': True,
             'ignores_stated_runtime_constraints': True,
+            'restricts_tool_name_characters': True,
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'openai_supports_phase': True,
             'tool_addition_mode': 'with_definitions',
@@ -570,6 +571,7 @@ def test_openai_gpt_5_6():
             'reinterprets_malformed_inputs': True,
             'omits_handoff_evidence': True,
             'ignores_stated_runtime_constraints': True,
+            'restricts_tool_name_characters': True,
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'openai_responses_supports_max_reasoning_effort': True,
             'openai_supports_prompt_cache_breakpoints': True,
@@ -636,6 +638,7 @@ def test_openai_gpt_6_astra():
             'reinterprets_malformed_inputs': True,
             'omits_handoff_evidence': True,
             'ignores_stated_runtime_constraints': True,
+            'restricts_tool_name_characters': True,
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'openai_supports_prompt_cache_breakpoints': True,
             'openai_reasoning_efforts': frozenset({'high', 'low', 'max', 'medium', 'xhigh'}),
@@ -968,6 +971,7 @@ def test_openai_gpt_4o():
             'reinterprets_malformed_inputs': True,
             'omits_handoff_evidence': True,
             'ignores_stated_runtime_constraints': True,
+            'restricts_tool_name_characters': True,
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
@@ -1009,6 +1013,7 @@ def test_openai_o3_mini():
             'openai_supports_minimal_reasoning_effort': False,
             'openai_responses_supports_max_reasoning_effort': False,
             'openai_supports_reasoning': True,
+            'restricts_tool_name_characters': True,
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'openai_reasoning_efforts': frozenset({'high', 'low', 'medium'}),
             'tool_addition_mode': 'with_definitions',
@@ -1059,6 +1064,7 @@ def test_openai_codex_gpt_5_6():
             'reinterprets_malformed_inputs': True,
             'omits_handoff_evidence': True,
             'ignores_stated_runtime_constraints': True,
+            'restricts_tool_name_characters': True,
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'openai_responses_supports_max_reasoning_effort': False,
             'supported_native_tools': frozenset(
@@ -1422,6 +1428,7 @@ def test_gateway_gpt_oss_inline_defs():
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
+            'restricts_tool_name_characters': True,
             'tool_addition_mode': 'with_definitions',
             'tool_deferral_mode': 'with_tool_search',
             'supports_cache': False,
@@ -1699,6 +1706,7 @@ def test_bedrock_anthropic_claude_sonnet_4_5():
             'supports_video_input': False,
             'anthropic_enforces_strict_schema_limits': True,
             'bedrock_supports_strict_tool_definition': True,
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -1783,6 +1791,7 @@ def test_bedrock_anthropic_with_geo_prefix():
             'supports_video_input': False,
             'anthropic_enforces_strict_schema_limits': True,
             'bedrock_supports_strict_tool_definition': True,
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -1830,6 +1839,7 @@ def test_bedrock_anthropic_legacy_claude_3():
             'supports_video_input': False,
             'anthropic_enforces_strict_schema_limits': True,
             'bedrock_supports_strict_tool_definition': False,
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -1848,6 +1858,7 @@ def test_bedrock_mistral_large():
             'bedrock_supports_leading_assistant_message': False,
             'bedrock_supported_media_kinds_in_tool_returns': frozenset({'document'}),
             'supports_video_input': False,
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -1868,6 +1879,7 @@ def test_bedrock_mistral_large_3():
             'bedrock_supports_leading_assistant_message': True,
             'bedrock_supported_media_kinds_in_tool_returns': frozenset({'document'}),
             'supports_video_input': False,
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -1888,6 +1900,7 @@ def test_bedrock_ministral_3():
             'bedrock_supports_leading_assistant_message': True,
             'bedrock_supported_media_kinds_in_tool_returns': frozenset({'document'}),
             'supports_video_input': False,
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -1906,6 +1919,7 @@ def test_bedrock_mistral_pixtral_large():
             'bedrock_supports_leading_assistant_message': False,
             'bedrock_supported_media_kinds_in_tool_returns': frozenset({'document'}),
             'supports_video_input': False,
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -1923,6 +1937,7 @@ def test_bedrock_amazon_nova_pro():
             'supports_cache': True,
             'supported_cache_retentions': ('5m',),
             'bedrock_top_k_variant': 'nova',
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -1941,6 +1956,7 @@ def test_bedrock_amazon_nova_2_lite():
             'supports_cache': True,
             'supported_cache_retentions': ('5m',),
             'bedrock_top_k_variant': 'nova',
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -1959,6 +1975,7 @@ def test_bedrock_amazon_nova_micro():
             'supports_cache': True,
             'supported_cache_retentions': ('5m',),
             'bedrock_top_k_variant': 'nova',
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -1972,6 +1989,7 @@ def test_bedrock_amazon_titan():
             'json_schema_transformer': InlineDefsJsonSchemaTransformer,
             'supports_video_input': False,
             'supported_native_tools': frozenset(),
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -1979,7 +1997,9 @@ def test_bedrock_amazon_titan():
 @pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed')
 def test_bedrock_cohere_command():
     profile = BedrockProvider.model_profile('cohere.command-r-plus-v1:0')
-    assert _normalize(profile) == snapshot({'supported_native_tools': frozenset(), 'supports_video_input': False})
+    assert _normalize(profile) == snapshot(
+        {'supported_native_tools': frozenset(), 'supports_video_input': False, 'restricts_tool_name_characters': True}
+    )
 
 
 @pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed')
@@ -1992,6 +2012,7 @@ def test_bedrock_meta_llama3():
             'bedrock_tool_result_colocatable_content': frozenset(),
             'bedrock_supported_media_kinds_in_tool_returns': frozenset({'image', 'document'}),
             'supports_video_input': False,
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -2008,6 +2029,7 @@ def test_bedrock_deepseek_r1():
             'supported_native_tools': frozenset(),
             'bedrock_send_back_thinking_parts': True,
             'supports_video_input': False,
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -2025,6 +2047,7 @@ def test_bedrock_openai():
             'thinking_always_enabled': True,
             'default_framing_announcement': 'always',
             'supports_video_input': False,
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -2046,6 +2069,7 @@ def test_bedrock_openai_gpt_converse():
             'supports_video_input': False,
             'bedrock_supported_media_kinds_in_tool_returns': frozenset(),
             'supports_document_input': False,
+            'restricts_tool_name_characters': True,
         }
     )
     assert {
@@ -2095,6 +2119,7 @@ def test_bedrock_qwen_qwq():
             'bedrock_supports_strict_tool_definition': False,
             'bedrock_supported_media_kinds_in_tool_returns': frozenset(),
             'supports_video_input': False,
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -2116,6 +2141,7 @@ def test_bedrock_zai_glm():
             'bedrock_supports_strict_tool_definition': True,
             'bedrock_thinking_variant': 'zai',
             'supports_video_input': False,
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -2139,6 +2165,7 @@ def test_bedrock_zai_glm_5_3():
             'bedrock_supports_strict_tool_definition': True,
             'bedrock_thinking_variant': 'zai_effort',
             'supports_video_input': False,
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -2159,6 +2186,7 @@ def test_bedrock_minimax():
             'supports_json_schema_output': True,
             'bedrock_supports_strict_tool_definition': True,
             'supports_video_input': False,
+            'restricts_tool_name_characters': True,
         }
     )
     # An id the family profile doesn't describe keeps Bedrock's own transformer.
@@ -2169,6 +2197,7 @@ def test_bedrock_minimax():
             'json_schema_transformer': BedrockJsonSchemaTransformer,
             'bedrock_supports_strict_tool_definition': False,
             'supports_video_input': False,
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -2188,6 +2217,7 @@ def test_bedrock_deepseek_v3_2():
             'bedrock_supports_stop_sequences': False,
             'supported_native_tools': frozenset(),
             'supports_video_input': False,
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -2209,6 +2239,7 @@ def test_bedrock_moonshotai_kimi():
             'bedrock_supports_strict_tool_definition': True,
             'bedrock_supported_media_kinds_in_tool_returns': frozenset(),
             'supports_video_input': False,
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -2224,6 +2255,7 @@ def test_bedrock_writer_palmyra():
             'bedrock_tool_result_colocatable_content': frozenset(),
             'bedrock_supports_tool_result_status': False,
             'supports_video_input': False,
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -2258,6 +2290,7 @@ def test_bedrock_xai_grok(region: str):
                 'bedrock_disallows_sampling_settings': True,
                 'bedrock_supports_stop_sequences': False,
                 'supports_video_input': False,
+                'restricts_tool_name_characters': True,
             },
             '4.7': {
                 'supported_image_media_types': frozenset(
@@ -2276,6 +2309,7 @@ def test_bedrock_xai_grok(region: str):
                 'bedrock_disallows_sampling_settings': True,
                 'bedrock_supports_stop_sequences': False,
                 'supports_video_input': False,
+                'restricts_tool_name_characters': True,
             },
         }
     )
@@ -4624,6 +4658,7 @@ def test_bedrock_qwen3_next():
             'bedrock_supports_strict_tool_definition': True,
             'bedrock_supported_media_kinds_in_tool_returns': frozenset(),
             'supports_video_input': False,
+            'restricts_tool_name_characters': True,
         }
     )
 
@@ -4760,6 +4795,7 @@ def test_openai_provider_muse_route():
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
+            'restricts_tool_name_characters': True,
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'tool_addition_mode': 'with_definitions',
             'tool_deferral_mode': 'with_tool_search',
