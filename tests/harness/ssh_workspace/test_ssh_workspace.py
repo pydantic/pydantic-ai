@@ -6,7 +6,7 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +23,7 @@ from pydantic_ai.workspaces import (
     WorkspaceOutputLimitError,
     WorkspaceRef,
     WorkspaceTimeoutError,
+    WorkspaceCommand,
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace
@@ -97,9 +98,15 @@ async def test_env_values_stay_off_the_local_command_line(
     run = runner.run
     argvs: list[str] = []
 
-    async def recording_run(command: Any, **kwargs: Any) -> CommandResult:
-        argvs.append(' '.join(command))
-        return await run(command, **kwargs)
+    async def recording_run(
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        argvs.append(command if isinstance(command, str) else ' '.join(command))
+        return await run(command, shell=shell, env=env, timeout=timeout)
 
     monkeypatch.setattr(runner, 'run', recording_run)
     key = 'call-secret-' + 'k' * size
