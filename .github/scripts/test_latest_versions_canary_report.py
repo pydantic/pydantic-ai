@@ -542,7 +542,7 @@ def _render_report_name(template: str, python: str, suite: str, shard: str) -> s
     rendered = template.strip()
     rendered = rendered.replace('${{ matrix.python-version }}', python)
     rendered = rendered.replace('${{ matrix.suite }}', suite)
-    shard_expr = re.compile(r"\$\{\{\s*matrix\.suite == 'all-extras' && format\('-?\{0\}', matrix\.shard\) \|\| ''\s*\}\}")
+    shard_expr = re.compile(r"\$\{\{\s*matrix\.suite == 'all-extras' && format\('-\{0\}', matrix\.shard\) \|\| ''\s*\}\}")
     rendered, count = shard_expr.subn(f'-{shard}' if suite == 'all-extras' else '', rendered)
     assert count == 1, f'unexpected REPORT_NAME template: {template!r}'
     assert '${{' not in rendered, f'unresolved expression in REPORT_NAME: {rendered!r}'
@@ -658,8 +658,8 @@ def test_canary_splits_suites_and_shards_without_dropping_tests():
     ]
     test_step = next(step for step in job.steps if 'junit-xml' in step.run)
     assert '--ignore=tests/durable_exec -m "not temporal"' in test_step.run
-    assert 'tests/durable_exec' in test_step.run
-    assert '-m temporal' in test_step.run
+    assert '-o junit_family=xunit1 tests/durable_exec' in test_step.run
+    assert '-o junit_family=xunit1 -m temporal' in test_step.run
     assert 'shard_durations.py select' in test_step.run
 
 
