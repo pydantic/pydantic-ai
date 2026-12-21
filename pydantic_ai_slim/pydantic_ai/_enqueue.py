@@ -44,7 +44,6 @@ from .messages import (
     ModelResponse,
     ModelSettingsDeltaPart,
     OperatorSource,
-    OperatorText,
     PendingMessagePlacement,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
@@ -58,10 +57,10 @@ from .messages import (
     ToolSearchReturnPart,
     UserPromptPart,
     _CapabilityContentPart,  # pyright: ignore[reportPrivateUsage]
-    _CapabilityInstructionPart,  # pyright: ignore[reportPrivateUsage]
     _is_unsourced,  # pyright: ignore[reportPrivateUsage]
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_text,  # pyright: ignore[reportPrivateUsage]
+    _system_prompt_as_instruction,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
 )
 
@@ -276,13 +275,9 @@ def within_ceiling(part: ModelRequestPart, capability_id: str, ceiling: Authorit
         case CapabilityPart() | RetryPromptPart():  # pyright: ignore[reportDeprecated]
             return part
         case SystemPromptPart():
-            return _CapabilityInstructionPart(
-                content=OperatorText(part.content),
-                source=source,
-                scope=part.scope,
-                metadata=part.metadata,
-                timestamp=part.timestamp,
-            )
+            # One a capability with less authority still built keeps its own source: lowering never raises.
+            lowest = part.source if _lower_authority(part.source.authority, ceiling) != ceiling else source
+            return _system_prompt_as_instruction(part, lowest)
         case UserPromptPart():
             if ceiling == 'none':
                 return _CapabilityContentPart(content=part.content, source=source, timestamp=part.timestamp)

@@ -17,6 +17,7 @@ from pydantic_ai import _utils
 from pydantic_ai._capability_loads import deferred_capability_ids, keep_revocations_after_processing
 from pydantic_ai._enqueue import hold_added_messages, snapshot_messages
 from pydantic_ai._history_mirroring import keep_mirroring
+from pydantic_ai._run_context import running_capability_code
 from pydantic_ai._instructions import (
     AgentInstruction,
     AgentInstructions,
@@ -368,14 +369,7 @@ def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _ModelRequestHook) -> tuple
     `None` for a capability at `'operator'`, and for an app-facing callback capability such as `Hooks`, whose
     functions are the application's own, unless a wrapper around it overrides `hook` with code of its own.
     """
-    capability = cap_ctx._capability  # pyright: ignore[reportPrivateUsage]
-    if capability is None or capability._runs_app_callbacks(hook):  # pyright: ignore[reportPrivateUsage]
-        return None
-    ceiling = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
-    if ceiling == 'operator':
-        return None
-    capability_id = cap_ctx._calling_capability_id() or type(capability).__name__  # pyright: ignore[reportPrivateUsage]
-    return capability_id, ceiling
+    return cap_ctx._held_ceiling(hook)  # pyright: ignore[reportPrivateUsage]
 
 
 async def _process_history_held(
@@ -388,9 +382,11 @@ async def _process_history_held(
     """
     held = _held_to_ceiling(ctx, 'process_history')
     if held is None:
-        return await capability.process_history(ctx, messages)
+        with running_capability_code(ctx, 'process_history'):
+            return await capability.process_history(ctx, messages)
     snapshot = snapshot_messages(messages)
-    processed = await capability.process_history(ctx, messages)
+    with running_capability_code(ctx, 'process_history'):
+        processed = await capability.process_history(ctx, messages)
     hold_added_messages(processed, snapshot, *held)
     return processed
 
@@ -530,8 +526,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return False
 
-    def _runs_app_callbacks(self, hook: _ModelRequestHook) -> bool:
-        """Whether this capability's model request `hook` runs only the application's own functions, as `Hooks` does.
+    def _runs_app_callbacks(self, hook: str) -> bool:
+        """Whether this capability's `hook` runs only the application's own functions, as `Hooks` does.
 
         Those aren't held to the capability's authority. A wrapper's own override of `hook` is the wrapper's code.
         """
@@ -1074,7 +1070,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         `for_run` gets a context attributed to this capability, so what it enqueues is held to the same authority.
         """
-        resolved = await self.for_run(ctx._attributed_to(self))  # pyright: ignore[reportPrivateUsage]
+        attributed = ctx._attributed_to(self)  # pyright: ignore[reportPrivateUsage]
+        with running_capability_code(attributed):
+            resolved = await self.for_run(attributed)
         kept = self._keep_authority(resolved)
         if (run_state := ctx._run_state) is not None:  # pyright: ignore[reportPrivateUsage]
             # The instance the agent was built with, which a toolset it built may hold, reads the copy's state.

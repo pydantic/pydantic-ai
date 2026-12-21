@@ -90,7 +90,8 @@ def effective_authority(part: ModelRequestPart) -> Authority:
     - A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]: the lower of its source's and the one its kind asks
       for. An instruction kind asks for `'operator'`, a data kind for `'none'`, and a
       [`StatePart`][pydantic_ai.messages.StatePart] for `'operator'`. It only ever downgrades.
-    - Any other part: its `source`'s authority. A system prompt and the framework's records of the run's state are the
+    - Any other part: its `source`'s authority. A system prompt is the operator's unless a capability below `'operator'`
+      built it, when its stored source is that capability's, the framework's records of the run's state are the
       operator's, a user prompt and the user's speech the user's, and tool output, retry feedback and a compaction
       summary have none, except `'no_output'` feedback whose text is one the agent loop writes, which is the
       framework's own and `'operator'`.

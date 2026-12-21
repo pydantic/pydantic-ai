@@ -52,6 +52,7 @@ from typing_extensions import TypeAliasType, TypedDict, TypeVar, deprecated
 from pydantic_ai._genai_prices import calculate_price_for_usage
 
 from . import _otel_messages, _state, _utils
+from ._capability_code import running_capability
 from ._event_registry import (
     RESERVED_EVENT_TAGS as _RESERVED_EVENT_TAGS,
     EventRegistry as _EventRegistry,
@@ -200,6 +201,26 @@ ProviderDetailsDelta: TypeAlias = Annotated[
 """Type for provider_details input: can be a static dict, a callback to update existing details, or None."""
 
 
+_ContentAuthor: TypeAlias = Literal['user', 'tool', 'file', 'model', 'imported', 'application']
+"""Who wrote content from a `CapabilityPartSource`, as the lookalike note names them: the application writes its own."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class OperatorSource:
+    """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose content the application's own code or the operator's configuration wrote."""
+
+    source_kind: Literal['operator'] = 'operator'
+    """Source type identifier, used as a discriminator."""
+
+    _author: ClassVar[_ContentAuthor] = 'application'
+    """Who wrote content from this source, for the lookalike note."""
+
+    @property
+    def authority(self) -> Authority:
+        """Always `'operator'`: the operator speaks for itself."""
+        return 'operator'
+
+
 @dataclass(repr=False)
 class SystemPromptPart:
     """A system prompt, generally written by the application developer.
@@ -254,16 +275,31 @@ class SystemPromptPart:
     one a capability added. See [identifying system prompts](../message-history.md#identifying-system-prompts).
     """
 
+    source: Annotated[
+        CapabilityPartSource, pydantic.Field(exclude_if=lambda source: isinstance(source, OperatorSource))
+    ] = OperatorSource()
+    """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+    An [`OperatorSource`][pydantic_ai.messages.OperatorSource] by default: the application's own text, which has
+    operator authority. A system prompt built while the code of a capability whose
+    [`authority`][pydantic_ai.capabilities.AbstractCapability.authority] is below `'operator'` runs (one of its hooks,
+    tools or instruction functions, or a task it started) gets a
+    [`CapabilitySource`][pydantic_ai.messages.CapabilitySource] naming that capability and its authority instead,
+    whatever source it was given, unless that source has less authority still. Below `'operator'`, the part reaches
+    the model as framed data at that authority, the way a system prompt that capability
+    [enqueues](../capabilities/custom.md#where-the-content-came-from) does, never as a system message. Left out of the
+    serialized form when it's an `OperatorSource`, so a history stored before this field existed loads unchanged.
+    """
+
     part_kind: Literal['system-prompt'] = 'system-prompt'
     """Part type identifier, this is available on all parts as a discriminator."""
 
-    @property
-    def source(self) -> CapabilityPartSource:
-        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
-
-        The application's own text, which has operator authority.
-        """
-        return OperatorSource()
+    def __post_init__(self) -> None:
+        # Built by a capability below `'operator'`: it speaks with no more than that capability's authority.
+        if (running := running_capability()) is not None:
+            capability_id, ceiling = running
+            if _lower_authority(self.source.authority, ceiling) != self.source.authority:
+                self.source = CapabilitySource(capability_id, authority=ceiling)
 
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         return [_otel_messages.text_part(self.content, include_content=settings.include_content)]
@@ -5568,26 +5604,6 @@ class OperatorText(str):
         return text
 
 
-_ContentAuthor: TypeAlias = Literal['user', 'tool', 'file', 'model', 'imported', 'application']
-"""Who wrote content from a `CapabilityPartSource`, as the lookalike note names them: the application writes its own."""
-
-
-@dataclass(frozen=True, kw_only=True)
-class OperatorSource:
-    """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose content the application's own code or the operator's configuration wrote."""
-
-    source_kind: Literal['operator'] = 'operator'
-    """Source type identifier, used as a discriminator."""
-
-    _author: ClassVar[_ContentAuthor] = 'application'
-    """Who wrote content from this source, for the lookalike note."""
-
-    @property
-    def authority(self) -> Authority:
-        """Always `'operator'`: the operator speaks for itself."""
-        return 'operator'
-
-
 @dataclass(frozen=True, init=False)
 class WorkspaceSource:
     """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose content was read from a file in a workspace.
@@ -6562,6 +6578,8 @@ def _lowered_system_prompt(
     `forwarded` marks another agent's prompt that a handoff forwarded (see `_CapabilityInstructionPart.forwarded`).
     """
     assert max_authority != 'operator'
+    # A prompt a lowered capability built is stored with less authority still, which lowering never raises.
+    max_authority = _lower_authority(max_authority, part.source.authority)
     source: CapabilityPartSource = UserSource() if max_authority == 'user' else ModelSource(_STORED_CONVERSATION)
     # Derived from where the prompt sits and what lowered it, never from its text: sanitizing the same history twice, in
     # a workflow replay say, gives equal parts, and a redaction of the text leaves nothing of it in the id.
@@ -6574,6 +6592,23 @@ def _lowered_system_prompt(
         timestamp=part.timestamp,
         record_id=f'{digest[:8]}-{digest[8:12]}-{digest[12:16]}-{digest[16:20]}-{digest[20:32]}',
         forwarded=forwarded,
+    )
+
+
+def _system_prompt_as_instruction(part: SystemPromptPart, source: CapabilityPartSource) -> _CapabilityInstructionPart:
+    """`part`, a system prompt below `'operator'`, as the instruction part from `source` it reaches the model as.
+
+    That renders as framed data at `source`'s authority, never as a system message. What it keeps of `part` is its text,
+    `scope`, `metadata` and timestamp; its `context_id`, which would let it replace the application's own context,
+    doesn't survive.
+    """
+    return _CapabilityInstructionPart(
+        # Safe for text the operator didn't write: the source is below operator authority, so it renders as data.
+        content=OperatorText(part.content),
+        source=source,
+        scope=part.scope,
+        metadata=part.metadata,
+        timestamp=part.timestamp,
     )
 
 

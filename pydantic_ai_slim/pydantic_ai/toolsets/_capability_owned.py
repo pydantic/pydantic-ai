@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, Any, Generic, Self
 
 import anyio
 
-from .._run_context import AgentDepsT, RunContext
+from .._capability_code import capability_code
+from .._run_context import AgentDepsT, RunContext, running_capability_code
 from ..messages import InstructionPart
 from ._definition_authority import DefinitionAuthorityToolset
 from ._definition_gate import _gets_gate  # pyright: ignore[reportPrivateUsage]
@@ -71,17 +72,22 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
         if self.capability.defer_loading is not True:
-            return await super().for_run(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
+            attributed = ctx._attributed_to(self.capability)  # pyright: ignore[reportPrivateUsage]
+            with running_capability_code(attributed):
+                return await super().for_run(attributed)
         # Prepared at activation instead, so a factory in it doesn't run for a capability that never loads.
         return replace(self, _gate=_ActivationGate())
 
     async def for_run_step(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
         gate = self._gate
+        attributed = ctx._attributed_to(self.capability)  # pyright: ignore[reportPrivateUsage]
         if gate is None:
-            return await super().for_run_step(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
+            with running_capability_code(attributed):
+                return await super().for_run_step(attributed)
         if self._is_active(ctx) and not await self._activate(ctx):
             assert gate.toolset is not None
-            gate.toolset = await gate.toolset.for_run_step(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
+            with running_capability_code(attributed):
+                gate.toolset = await gate.toolset.for_run_step(attributed)
         return self
 
     async def __aenter__(self) -> Self:
@@ -116,10 +122,12 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
             if gate.toolset is not None:
                 return False
             attributed = ctx._attributed_to(self.capability)  # pyright: ignore[reportPrivateUsage]
-            toolset = await self.wrapped.for_run(attributed)
-            await toolset.__aenter__()
+            with running_capability_code(attributed):
+                toolset = await self.wrapped.for_run(attributed)
+                await toolset.__aenter__()
             try:
-                gate.toolset = await toolset.for_run_step(attributed)
+                with running_capability_code(attributed):
+                    gate.toolset = await toolset.for_run_step(attributed)
             except BaseException:
                 await toolset.__aexit__(*sys.exc_info())
                 raise
@@ -248,7 +256,9 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
         return await self.list_tools(ctx)
 
     async def list_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        tools = await self.live.get_tools(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
+        attributed = ctx._attributed_to(self.capability)  # pyright: ignore[reportPrivateUsage]
+        with running_capability_code(attributed):
+            tools = await self.live.get_tools(attributed)
         capability_id = resolve_capability_id(ctx, self.capability)
         defer_loading = self.capability.defer_loading is True
         if self._gate is not None:
@@ -272,7 +282,12 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
     ) -> Any:
-        return await self.live.call_tool(name, tool_args, ctx, tool)
+        # The tool is the capability's code. Its call's context isn't copied to say so: inside a durable unit, the
+        # context may not carry the fields a copy reads.
+        authority = self.capability._effective_authority  # pyright: ignore[reportPrivateUsage]
+        running = None if authority == 'operator' else (self.capability.id or type(self.capability).__name__, authority)
+        with capability_code(running):
+            return await self.live.call_tool(name, tool_args, ctx, tool)
 
     async def get_instructions(
         self, ctx: RunContext[AgentDepsT]
@@ -281,7 +296,9 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
         # are stated in history (see `LoweredInstructions`): neither enters the prefix.
         if self.capability.defer_loading is True or self.capability._effective_authority != 'operator':  # pyright: ignore[reportPrivateUsage]
             return None
-        return await super().get_instructions(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
+        attributed = ctx._attributed_to(self.capability)  # pyright: ignore[reportPrivateUsage]
+        with running_capability_code(attributed):
+            return await super().get_instructions(attributed)
 
     def apply(self, visitor: Callable[[AbstractToolset[AgentDepsT]], None]) -> None:
         visitor(self)

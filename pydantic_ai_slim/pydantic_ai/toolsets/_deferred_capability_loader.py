@@ -20,7 +20,7 @@ from pydantic_ai._deferred_capabilities import (
 )
 from pydantic_ai._enqueue import CapabilityLoadRecord, PendingMessage, PendingMessageQueue
 from pydantic_ai._instructions import resolve_sourced_instructions
-from pydantic_ai._run_context import AgentDepsT, RunContext
+from pydantic_ai._run_context import AgentDepsT, RunContext, running_capability_code
 from pydantic_ai._utils import BaseExceptionGroup
 from pydantic_ai.capabilities._deactivation import suspends_run
 from pydantic_ai.capabilities.abstract import durable_container_spec
@@ -383,7 +383,9 @@ async def resolve_capability_block_instructions(
     for ts in owned_toolsets(toolset, capability):
         # Attributed to the capability, as `CapabilityOwnedToolset.get_instructions` would: what the toolset enqueues
         # while resolving them is held to the capability's authority.
-        parts.extend(await collect_toolset_instructions(ts.live, ctx._attributed_to(capability)))  # pyright: ignore[reportPrivateUsage]
+        attributed = ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
+        with running_capability_code(attributed):
+            parts.extend(await collect_toolset_instructions(ts.live, attributed))
 
     # What a gate tool of the capability's calls, below `'operator'`: its catalog, with the rest of a block that is
     # itself below `'operator'`. An operator block never carries it: the catalog is stated at its own authority.

@@ -50,7 +50,6 @@ from .abstract import (
     WrapToolExecuteHandler,
     WrapToolValidateHandler,
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
-    _ModelRequestHook,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
     _state_context,  # pyright: ignore[reportPrivateUsage]
     _StateSource,  # pyright: ignore[reportPrivateUsage]
@@ -300,7 +299,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         # `CustomEvent`s.
         return self.wrapped._emits_app_events
 
-    def _runs_app_callbacks(self, hook: _ModelRequestHook) -> bool:
+    def _runs_app_callbacks(self, hook: str) -> bool:
         # Only a hook the wrapper hands on runs the application's functions: an override of its own is its code, held to
         # its authority, even around `Hooks`.
         return getattr(type(self), hook) is getattr(WrapperCapability, hook) and self.wrapped._runs_app_callbacks(hook)

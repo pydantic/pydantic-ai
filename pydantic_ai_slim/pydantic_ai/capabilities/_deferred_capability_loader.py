@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 from pydantic_ai._deferred_capabilities import DEFERRED_CAPABILITY_CATALOG_ID, code_unloaded_capability_ids
 from pydantic_ai._instructions import AgentInstructions, SourcedInstruction, append_on_change_by_default
-from pydantic_ai._run_context import RunContext
+from pydantic_ai._run_context import RunContext, running_capability_code
 from pydantic_ai._system_prompt import SystemPromptRunner
 from pydantic_ai.messages import (
     _LOWERED_CATALOG_BLOCK_PREFIX,  # pyright: ignore[reportPrivateUsage]
@@ -166,9 +166,9 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
             description = capability.get_description()
             if description is not None and not isinstance(description, str):
                 # The description function is the capability's code, held to its authority if it enqueues.
-                description = await SystemPromptRunner[AgentDepsT](description).run(
-                    ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
-                )
+                attributed = ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
+                with running_capability_code(attributed):
+                    description = await SystemPromptRunner[AgentDepsT](description).run(attributed)
             authority = capability._effective_authority
             if authority != 'operator':
                 # What a lower authority wrote, its id included, is never in the operator's prefix.

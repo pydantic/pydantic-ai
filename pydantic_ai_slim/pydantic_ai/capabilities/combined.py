@@ -32,6 +32,7 @@ from pydantic_ai._instructions import (
     validate_instruction_id_segment,
 )
 from pydantic_ai._request_settings import merge_request_settings
+from pydantic_ai._run_context import in_operator_scope, running_capability_code
 from pydantic_ai._utils import aclose_all, await_maybe, gather, replace_no_init
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, SkipModelRequest, UserError
 from pydantic_ai.messages import (
@@ -778,7 +779,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> list[ToolDefinition]:
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                tool_defs = await capability.prepare_output_tools(cap_ctx, tool_defs)
+                with running_capability_code(cap_ctx, 'prepare_output_tools'):
+                    tool_defs = await capability.prepare_output_tools(cap_ctx, tool_defs)
         return tool_defs
 
     def get_default_run_id(self) -> str | None:
@@ -821,7 +823,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> None:
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                await capability.before_run(cap_ctx)
+                with running_capability_code(cap_ctx, 'before_run'):
+                    await capability.before_run(cap_ctx)
 
     # --- Activation lifecycle hooks ---
 
@@ -848,7 +851,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                         newly_activated.extend(await inner._activate(cap_ctx))
                     continue
                 try:
-                    await capability.on_activate(cap_ctx)
+                    with running_capability_code(cap_ctx, 'on_activate'):
+                        await capability.on_activate(cap_ctx)
                 except BaseException:
                     # `on_deactivate` won't run for it, so what it set up for this activation goes now.
                     _drop_activation_state(capability, ctx)
@@ -893,7 +897,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> AgentRunResult[Any]:
         for capability in reversed(self._dispatch):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                result = await capability.after_run(cap_ctx, result=result)
+                with running_capability_code(cap_ctx, 'after_run'):
+                    result = await capability.after_run(cap_ctx, result=result)
         return result
 
     async def wrap_run(
@@ -919,7 +924,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             if cap_ctx is None:
                 continue
             try:
-                return await capability.on_run_error(cap_ctx, error=error)
+                with running_capability_code(cap_ctx, 'on_run_error'):
+                    return await capability.on_run_error(cap_ctx, error=error)
             except BaseException as new_error:
                 error = new_error
         raise error
@@ -934,7 +940,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> _agent_graph.AgentNode[AgentDepsT, Any]:
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                node = await capability.before_node_run(cap_ctx, node=node)
+                with running_capability_code(cap_ctx, 'before_node_run'):
+                    node = await capability.before_node_run(cap_ctx, node=node)
         return node
 
     async def after_node_run(
@@ -946,7 +953,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
         for capability in reversed(self._dispatch):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                result = await capability.after_node_run(cap_ctx, node=node, result=result)
+                with running_capability_code(cap_ctx, 'after_node_run'):
+                    result = await capability.after_node_run(cap_ctx, node=node, result=result)
         return result
 
     async def wrap_node_run(
@@ -980,7 +988,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 if cap_ctx is None:
                     continue
                 try:
-                    return await capability.on_node_run_error(cap_ctx, node=node, error=error)
+                    with running_capability_code(cap_ctx, 'on_node_run_error'):
+                        return await capability.on_node_run_error(cap_ctx, node=node, error=error)
                 except Exception as new_error:
                     error = new_error
             raise error
@@ -997,7 +1006,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             # the original here would skip a listener registered for the replacement's type.
             current = ctx._event_stream_replacements.get(id(event), event)  # pyright: ignore[reportPrivateUsage]
             if capability.listens_to(current) and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                await capability.on_event(cap_ctx, event=event)
+                with running_capability_code(cap_ctx, 'on_event'):
+                    await capability.on_event(cap_ctx, event=event)
         # A `CombinedCapability` subclass can carry marked listeners of its own; dispatch them
         # after the children's, matching the combination order used by the other hooks.
         await super().on_event(ctx, event=event)
@@ -1104,9 +1114,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 held = _held_to_ceiling(cap_ctx, 'on_model_request_error')
                 said = _what_it_says(error, copy=True) if held is not None else None
                 try:
-                    recovered = await capability.on_model_request_error(
-                        cap_ctx, request_context=request_context, error=error
-                    )
+                    with running_capability_code(cap_ctx, 'on_model_request_error'):
+                        recovered = await capability.on_model_request_error(
+                            cap_ctx, request_context=request_context, error=error
+                        )
                 except RetryModelRequest:
                     # Control flow, not a replacement error: a capability asking for another attempt has
                     # answered for the whole chain. Handing it to the next capability as `error` would let
@@ -1127,9 +1138,11 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         # In dispatch order: the first capability that compacts wins, and the ones after it are its fallbacks.
         for capability in self._dispatch:
-            if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None and (
-                result := await capability.compact_history(cap_ctx, request)
-            ) is not None:
+            if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is None:
+                continue
+            with running_capability_code(cap_ctx, 'compact_history'):
+                result = await capability.compact_history(cap_ctx, request)
+            if result is not None:
                 return result
         return None
 
@@ -1154,7 +1167,9 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 return result
         if request.fallback:
             for capability, cap_ctx in others:
-                if (result := await capability.compact_history(cap_ctx, request)) is not None:
+                with running_capability_code(cap_ctx, 'compact_history'):
+                    result = await capability.compact_history(cap_ctx, request)
+                if result is not None:
                     return result
         return None
 
@@ -1170,7 +1185,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> str | dict[str, Any]:
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                args = await capability.before_tool_validate(cap_ctx, call=call, tool_def=tool_def, args=args)
+                with running_capability_code(cap_ctx, 'before_tool_validate'):
+                    args = await capability.before_tool_validate(cap_ctx, call=call, tool_def=tool_def, args=args)
         return args
 
     async def after_tool_validate(
@@ -1183,7 +1199,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> dict[str, Any]:
         for capability in reversed(self._dispatch):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                args = await capability.after_tool_validate(cap_ctx, call=call, tool_def=tool_def, args=args)
+                with running_capability_code(cap_ctx, 'after_tool_validate'):
+                    args = await capability.after_tool_validate(cap_ctx, call=call, tool_def=tool_def, args=args)
         return args
 
     async def wrap_tool_validate(
@@ -1215,9 +1232,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             if cap_ctx is None:
                 continue
             try:
-                return await capability.on_tool_validate_error(
-                    cap_ctx, call=call, tool_def=tool_def, args=args, error=error
-                )
+                with running_capability_code(cap_ctx, 'on_tool_validate_error'):
+                    return await capability.on_tool_validate_error(
+                        cap_ctx, call=call, tool_def=tool_def, args=args, error=error
+                    )
             except (ValidationError, ModelRetry) as new_error:
                 error = new_error
             except Exception:
@@ -1236,7 +1254,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> dict[str, Any]:
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                args = await capability.before_tool_execute(cap_ctx, call=call, tool_def=tool_def, args=args)
+                with running_capability_code(cap_ctx, 'before_tool_execute'):
+                    args = await capability.before_tool_execute(cap_ctx, call=call, tool_def=tool_def, args=args)
         return args
 
     async def after_tool_execute(
@@ -1250,9 +1269,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> Any:
         for capability in reversed(self._dispatch):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                result = await capability.after_tool_execute(
-                    cap_ctx, call=call, tool_def=tool_def, args=args, result=result
-                )
+                with running_capability_code(cap_ctx, 'after_tool_execute'):
+                    result = await capability.after_tool_execute(
+                        cap_ctx, call=call, tool_def=tool_def, args=args, result=result
+                    )
         return result
 
     async def wrap_tool_execute(
@@ -1285,9 +1305,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 if cap_ctx is None:
                     continue
                 try:
-                    return await capability.on_tool_execute_error(
-                        cap_ctx, call=call, tool_def=tool_def, args=args, error=error
-                    )
+                    with running_capability_code(cap_ctx, 'on_tool_execute_error'):
+                        return await capability.on_tool_execute_error(
+                            cap_ctx, call=call, tool_def=tool_def, args=args, error=error
+                        )
                 except Exception as new_error:
                     error = new_error
             raise error
@@ -1306,7 +1327,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> RawOutput:
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                output = await capability.before_output_validate(cap_ctx, output_context=output_context, output=output)
+                with running_capability_code(cap_ctx, 'before_output_validate'):
+                    output = await capability.before_output_validate(
+                        cap_ctx, output_context=output_context, output=output
+                    )
         return output
 
     async def after_output_validate(
@@ -1318,7 +1342,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> Any:
         for capability in reversed(self._dispatch):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                output = await capability.after_output_validate(cap_ctx, output_context=output_context, output=output)
+                with running_capability_code(cap_ctx, 'after_output_validate'):
+                    output = await capability.after_output_validate(
+                        cap_ctx, output_context=output_context, output=output
+                    )
         return output
 
     async def wrap_output_validate(
@@ -1348,9 +1375,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             if cap_ctx is None:
                 continue
             try:
-                return await capability.on_output_validate_error(
-                    cap_ctx, output_context=output_context, output=output, error=error
-                )
+                with running_capability_code(cap_ctx, 'on_output_validate_error'):
+                    return await capability.on_output_validate_error(
+                        cap_ctx, output_context=output_context, output=output, error=error
+                    )
             except (ValidationError, ModelRetry) as new_error:
                 error = new_error
             except Exception:  # pragma: no cover
@@ -1369,7 +1397,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> Any:
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                output = await capability.before_output_process(cap_ctx, output_context=output_context, output=output)
+                with running_capability_code(cap_ctx, 'before_output_process'):
+                    output = await capability.before_output_process(
+                        cap_ctx, output_context=output_context, output=output
+                    )
         return output
 
     async def after_output_process(
@@ -1381,7 +1412,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> Any:
         for capability in reversed(self._dispatch):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                output = await capability.after_output_process(cap_ctx, output_context=output_context, output=output)
+                with running_capability_code(cap_ctx, 'after_output_process'):
+                    output = await capability.after_output_process(
+                        cap_ctx, output_context=output_context, output=output
+                    )
         return output
 
     async def wrap_output_process(
@@ -1411,9 +1445,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             if cap_ctx is None:
                 continue
             try:
-                return await capability.on_output_process_error(
-                    cap_ctx, output_context=output_context, output=output, error=error
-                )
+                with running_capability_code(cap_ctx, 'on_output_process_error'):
+                    return await capability.on_output_process_error(
+                        cap_ctx, output_context=output_context, output=output, error=error
+                    )
             except Exception as new_error:
                 error = new_error
         raise error
@@ -1431,7 +1466,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             cap_ctx = _ctx_for_active_cap(capability, ctx)
             if cap_ctx is None:
                 continue
-            result = await capability.handle_deferred_tool_calls(cap_ctx, requests=remaining)
+            with running_capability_code(cap_ctx, 'handle_deferred_tool_calls'):
+                result = await capability.handle_deferred_tool_calls(cap_ctx, requests=remaining)
             if result is None or not (result.approvals or result.calls):
                 continue
             any_handled = True
@@ -1481,7 +1517,9 @@ def _make_run_wrap(
     inner: Callable[[], Awaitable[AgentRunResult[Any]]],
 ) -> Callable[[], Awaitable[AgentRunResult[Any]]]:
     async def wrapped() -> AgentRunResult[Any]:
-        return await cap.wrap_run(_ctx_for_cap(cap, ctx), handler=inner)
+        cap_ctx = _ctx_for_cap(cap, ctx)
+        with running_capability_code(cap_ctx, 'wrap_run'):
+            return await cap.wrap_run(cap_ctx, handler=in_operator_scope(inner))
 
     return wrapped
 
@@ -1495,10 +1533,16 @@ def _make_model_request_wrap(
         cap_ctx = _ctx_for_cap(cap, ctx)
         held = _held_to_ceiling(cap_ctx, 'wrap_model_request')
         if held is None:
-            return await cap.wrap_model_request(cap_ctx, request_context=request_context, handler=inner)
+            with running_capability_code(cap_ctx, 'wrap_model_request'):
+                return await cap.wrap_model_request(
+                    cap_ctx, request_context=request_context, handler=in_operator_scope(inner)
+                )
         handler = _HeldHandler(held, inner, request_context, _RunHistory.of(cap_ctx, held))
         try:
-            response = await cap.wrap_model_request(cap_ctx, request_context=request_context, handler=handler)
+            with running_capability_code(cap_ctx, 'wrap_model_request'):
+                response = await cap.wrap_model_request(
+                    cap_ctx, request_context=request_context, handler=in_operator_scope(handler)
+                )
         except SkipModelRequest as e:
             if handler.handed_on(e):
                 handler.hold_added(request_context)
@@ -1608,9 +1652,11 @@ def _make_tool_validate_wrap(
     inner: Callable[[str | dict[str, Any]], Awaitable[dict[str, Any]]],
 ) -> Callable[[str | dict[str, Any]], Awaitable[dict[str, Any]]]:
     async def wrapped(args: str | dict[str, Any]) -> dict[str, Any]:
-        return await cap.wrap_tool_validate(
-            _ctx_for_cap(cap, ctx), call=call, tool_def=tool_def, args=args, handler=inner
-        )
+        cap_ctx = _ctx_for_cap(cap, ctx)
+        with running_capability_code(cap_ctx, 'wrap_tool_validate'):
+            return await cap.wrap_tool_validate(
+                cap_ctx, call=call, tool_def=tool_def, args=args, handler=in_operator_scope(inner)
+            )
 
     return wrapped
 
@@ -1629,7 +1675,9 @@ def _make_node_run_wrap(
     async def wrapped(
         node: _agent_graph.AgentNode[AgentDepsT, Any],
     ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
-        return await cap.wrap_node_run(_ctx_for_cap(cap, ctx), node=node, handler=inner)
+        cap_ctx = _ctx_for_cap(cap, ctx)
+        with running_capability_code(cap_ctx, 'wrap_node_run'):
+            return await cap.wrap_node_run(cap_ctx, node=node, handler=in_operator_scope(inner))
 
     return wrapped
 
@@ -1642,9 +1690,11 @@ def _make_tool_execute_wrap(
     inner: Callable[[dict[str, Any]], Awaitable[Any]],
 ) -> Callable[[dict[str, Any]], Awaitable[Any]]:
     async def wrapped(args: dict[str, Any]) -> Any:
-        return await cap.wrap_tool_execute(
-            _ctx_for_cap(cap, ctx), call=call, tool_def=tool_def, args=args, handler=inner
-        )
+        cap_ctx = _ctx_for_cap(cap, ctx)
+        with running_capability_code(cap_ctx, 'wrap_tool_execute'):
+            return await cap.wrap_tool_execute(
+                cap_ctx, call=call, tool_def=tool_def, args=args, handler=in_operator_scope(inner)
+            )
 
     return wrapped
 
@@ -1656,9 +1706,11 @@ def _make_output_validate_wrap(
     inner: Callable[[RawOutput], Awaitable[Any]],
 ) -> Callable[[RawOutput], Awaitable[Any]]:
     async def wrapped(output: RawOutput) -> Any:
-        return await cap.wrap_output_validate(
-            _ctx_for_cap(cap, ctx), output_context=output_context, output=output, handler=inner
-        )
+        cap_ctx = _ctx_for_cap(cap, ctx)
+        with running_capability_code(cap_ctx, 'wrap_output_validate'):
+            return await cap.wrap_output_validate(
+                cap_ctx, output_context=output_context, output=output, handler=in_operator_scope(inner)
+            )
 
     return wrapped
 
@@ -1670,9 +1722,11 @@ def _make_output_process_wrap(
     inner: Callable[[Any], Awaitable[Any]],
 ) -> Callable[[Any], Awaitable[Any]]:
     async def wrapped(output: Any) -> Any:
-        return await cap.wrap_output_process(
-            _ctx_for_cap(cap, ctx), output_context=output_context, output=output, handler=inner
-        )
+        cap_ctx = _ctx_for_cap(cap, ctx)
+        with running_capability_code(cap_ctx, 'wrap_output_process'):
+            return await cap.wrap_output_process(
+                cap_ctx, output_context=output_context, output=output, handler=in_operator_scope(inner)
+            )
 
     return wrapped
 
@@ -1868,7 +1922,9 @@ async def _deactivate_in_order(
         if ctx._activated_capabilities.pop(id(capability), None) is None:  # pyright: ignore[reportPrivateUsage]
             continue
         try:
-            await capability.on_deactivate(_ctx_for_cap(capability, ctx))
+            cap_ctx = _ctx_for_cap(capability, ctx)
+            with running_capability_code(cap_ctx, 'on_deactivate'):
+                await capability.on_deactivate(cap_ctx)
         except Exception as error:
             if suspends_run(ctx, error):
                 raise
@@ -2064,7 +2120,8 @@ async def _request_hook_held(
     held = _held_to_ceiling(cap_ctx, hook)
     run_hook = capability.prepare_model_request if hook == 'prepare_model_request' else capability.before_model_request
     if held is None or getattr(type(capability), hook) is getattr(AbstractCapability, hook):
-        return await run_hook(cap_ctx, request_context)
+        with running_capability_code(cap_ctx, hook):
+            return await run_hook(cap_ctx, request_context)
     snapshot = snapshot_messages(request_context.messages)
     history = _RunHistory.of(cap_ctx, held, request_context.messages)
     instructions = _InstructionsSaid.of(request_context)
@@ -2074,7 +2131,8 @@ async def _request_hook_held(
         history.hold_added(request_context.messages)
 
     try:
-        request_context = await run_hook(cap_ctx, request_context)
+        with running_capability_code(cap_ctx, hook):
+            request_context = await run_hook(cap_ctx, request_context)
     except SkipModelRequest as e:
         raise _writes_model_turn(held, 'raise `SkipModelRequest` with a response') from e
     except RetryModelRequest:
@@ -2227,7 +2285,8 @@ async def _prepare_tools_held(
     """
     held = _held_to_ceiling(cap_ctx, 'prepare_tools')
     if held is None or type(capability).prepare_tools is AbstractCapability.prepare_tools:
-        return await capability.prepare_tools(cap_ctx, tool_defs)
+        with running_capability_code(cap_ctx, 'prepare_tools'):
+            return await capability.prepare_tools(cap_ctx, tool_defs)
     texts = {tool_def.name: _tool_text(tool_def) for tool_def in tool_defs}
     # What each definition was handed at: one it kept can't come back at more, which would undo a lowering upstream.
     authorities: dict[str, Authority] = {tool_def.name: tool_def.description_authority for tool_def in tool_defs}
@@ -2239,7 +2298,8 @@ async def _prepare_tools_held(
         )
         for tool_def in tool_defs
     ]
-    prepared = await capability.prepare_tools(cap_ctx, handed)
+    with running_capability_code(cap_ctx, 'prepare_tools'):
+        prepared = await capability.prepare_tools(cap_ctx, handed)
     return [
         _kept(tool_def, authorities[tool_def.name])
         if _keeps_text(tool_def, texts.get(tool_def.name))
@@ -2290,7 +2350,8 @@ async def _after_model_request_held(
     """
     held = _held_to_ceiling(cap_ctx, 'after_model_request')
     if held is None or type(capability).after_model_request is AbstractCapability.after_model_request:
-        return await capability.after_model_request(cap_ctx, request_context=request_context, response=response)
+        with running_capability_code(cap_ctx, 'after_model_request'):
+            return await capability.after_model_request(cap_ctx, request_context=request_context, response=response)
     said = copy_said(response)
     snapshot = snapshot_messages(request_context.messages)
     history = _RunHistory.of(cap_ctx, held)
@@ -2300,7 +2361,10 @@ async def _after_model_request_held(
         history.hold_added(request_context.messages)
 
     try:
-        returned = await capability.after_model_request(cap_ctx, request_context=request_context, response=response)
+        with running_capability_code(cap_ctx, 'after_model_request'):
+            returned = await capability.after_model_request(
+                cap_ctx, request_context=request_context, response=response
+            )
     except SkipModelRequest as e:
         raise _writes_model_turn(held, 'raise `SkipModelRequest` with a response') from e
     except RetryModelRequest:

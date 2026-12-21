@@ -7,7 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeAlias
 
-from pydantic_ai._run_context import AgentDepsT, RunContext
+from pydantic_ai._run_context import AgentDepsT, RunContext, running_capability_code
 from pydantic_ai.durable_exec._capability_operation import collect_capability_operations
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.settings import ModelSettings
@@ -149,9 +149,11 @@ class DynamicCapability(AbstractCapability[AgentDepsT]):
     async def _call_factory(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
         """Call the factory, without binding what it returns to the agent."""
         # The factory is this capability's code, so what it enqueues is held to this capability's authority.
-        capability = self.capability_func(ctx._attributed_to(self))  # pyright: ignore[reportPrivateUsage]
-        if inspect.isawaitable(capability):
-            capability = await capability
+        attributed = ctx._attributed_to(self)  # pyright: ignore[reportPrivateUsage]
+        with running_capability_code(attributed):
+            capability = self.capability_func(attributed)
+            if inspect.isawaitable(capability):
+                capability = await capability
         return capability
 
     async def _call(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:

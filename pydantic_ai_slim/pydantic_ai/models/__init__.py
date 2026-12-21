@@ -212,6 +212,7 @@ from ..messages import (
     _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_text,  # pyright: ignore[reportPrivateUsage]
     _StatelessArtifactPredicate,  # pyright: ignore[reportPrivateUsage]
+    _system_prompt_as_instruction,  # pyright: ignore[reportPrivateUsage]
     _tagged_append_parts,  # pyright: ignore[reportPrivateUsage]
     _tool_results_first_sort_key,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
@@ -2375,6 +2376,11 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         lookalike pass, from the part's own fields, so an override that runs before calling this sees the typed parts,
         and the result holds none.
 
+        Renders a `SystemPromptPart` whose [`source`][pydantic_ai.messages.SystemPromptPart.source] is below
+        `'operator'`, one a capability below `'operator'` built, as that capability's downgraded instruction part:
+        framed data on the user channel behind a note naming it, never a system message, whichever way it reached the
+        history.
+
         Renders [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart]s as
         `SystemPromptPart`s for this model's delivery path, dropping deltas from before the latest
         instruction baseline or compaction. A change to a loaded deferred capability's block is kept
@@ -2426,6 +2432,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 Framework callers pass it.
         """
         authored_history = messages
+        # Ahead of every pass that reads system prompts, so one below `'operator'` is an instruction part to them all.
+        messages = _system_prompts_below_operator_as_data(messages)
         inline_system = self.profile.get('supports_inline_system_prompts', False)
         messages = self._restate_instructions_after_compaction(messages, model_request_parameters)
         if _has_instruction_state(messages):
@@ -6188,6 +6196,35 @@ def _with_plain_state_statements(messages: list[ModelMessage]) -> list[ModelMess
                 SystemPromptPart(content=part.content, timestamp=part.timestamp)
                 if isinstance(part, _RenderedStateStatement)
                 else part
+                for part in m.parts
+            ],
+        )
+        if isinstance(m, ModelRequest)
+        else m
+        for m in messages
+    ]
+
+
+def _is_lowered_system_prompt_part(part: ModelRequestPart) -> TypeGuard[SystemPromptPart]:
+    return isinstance(part, SystemPromptPart) and part.source.authority != 'operator'
+
+
+def _system_prompts_below_operator_as_data(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """`messages` with each `SystemPromptPart` below `'operator'` as the instruction part it stands for.
+
+    That's a `SystemPromptPart` a capability below `'operator'` built (see `SystemPromptPart.source`), whichever way it
+    reached the history: it renders by the rules for a downgraded instruction part at that authority, framed data on
+    the user channel behind a note naming the capability, as one that capability enqueues does, request scope included.
+    The backstop behind the checks on each way a capability adds to the history, so a way added later can't put such a
+    part in the application's voice. A pure function of the stored parts, so the same history renders the same bytes.
+    """
+    if not any(isinstance(m, ModelRequest) and any(map(_is_lowered_system_prompt_part, m.parts)) for m in messages):
+        return messages
+    return [
+        replace(
+            m,
+            parts=[
+                _system_prompt_as_instruction(part, part.source) if _is_lowered_system_prompt_part(part) else part
                 for part in m.parts
             ],
         )

@@ -105,6 +105,7 @@ from .._run_context import (
     entered_in_run_step,
     find_durability,
     run_step_scope,
+    running_capability_code,
     set_current_run_context,
 )
 from .._run_conversation import failed_run_conversation
@@ -4581,7 +4582,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         async def resolve(cap: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
             if retained is not None and cap is base_capability and isinstance(cap, CombinedCapability):
-                resolved = await cap._resolve_children(ctx._attributed_to(cap), retained)  # pyright: ignore[reportPrivateUsage]
+                attributed = ctx._attributed_to(cap)  # pyright: ignore[reportPrivateUsage]
+                with running_capability_code(attributed):
+                    resolved = await cap._resolve_children(attributed, retained)  # pyright: ignore[reportPrivateUsage]
                 return cap._keep_authority(resolved)  # pyright: ignore[reportPrivateUsage]
             return await cap._for_run_keeping_authority(ctx)  # pyright: ignore[reportPrivateUsage]
 

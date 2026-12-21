@@ -21,7 +21,7 @@ from copy import copy
 from dataclasses import field, replace
 from datetime import datetime
 from functools import wraps
-from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeAlias, overload
+from typing import TYPE_CHECKING, Any, Generic, ParamSpec, Protocol, TypeAlias, overload
 
 import anyio
 from opentelemetry.trace import NoOpTracer, Tracer
@@ -32,6 +32,7 @@ from pydantic_ai._instrumentation import DEFAULT_INSTRUMENTATION_VERSION
 from . import _utils, messages as _messages
 from ._appended_messages import AppendedMessages
 from ._cancel import current_run_clock
+from ._capability_code import capability_code, operator_scope
 from ._capability_state import CapabilityStateValues
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._context_size import context_tokens
@@ -87,6 +88,8 @@ RunContextAgentDepsT = TypeVar('RunContextAgentDepsT', default=object, covariant
 CustomEventT = TypeVar('CustomEventT', bound=_messages.CustomEvent)
 CapabilityEventT = TypeVar('CapabilityEventT', bound=_messages.CapabilityEvent)
 _EnteredT = TypeVar('_EnteredT')
+_HandlerP = ParamSpec('_HandlerP')
+_HandlerT = TypeVar('_HandlerT')
 
 
 class OutputSubmitter(Protocol):
@@ -1474,6 +1477,21 @@ class RunContext(Generic[RunContextAgentDepsT]):
             return tool_capability_id
         return None
 
+    def _held_ceiling(self, hook: str | None = None) -> tuple[str, _messages.Authority] | None:
+        """The capability this context is attributed to and its authority, when that's below `'operator'`.
+
+        `None` for a capability at `'operator'`, and, for its hook `hook`, for an app-facing callback capability such as
+        `Hooks`, whose functions are the application's own, unless a wrapper around it overrides `hook` with code of
+        its own.
+        """
+        capability = self._own_capability()
+        if capability is None or (hook is not None and capability._runs_app_callbacks(hook)):  # pyright: ignore[reportPrivateUsage]
+            return None
+        ceiling = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
+        if ceiling == 'operator':
+            return None
+        return self._calling_capability_id() or type(capability).__name__, ceiling
+
     def _tool_owner_unresolved(self) -> bool:
         """Whether this context's tool may belong to a capability it can't name, so `attributed_to` must fail closed."""
         return False
@@ -2347,7 +2365,9 @@ def run_step_scope(run_context: RunContext[Any] | None, context_values: ContextV
     )
     entered = [(var, _value_before(var), var.set(value)) for var, value in values]
     try:
-        yield
+        # A run's steps are the framework's code, also in a run a capability's tool or hook started.
+        with operator_scope():
+            yield
     finally:
         # Only where the context still holds this run's values: not in another `Context` the step was closed in.
         if (run_values := RUN_STEP_VALUES_VAR.get()) is not None and run_values is context_values:
@@ -2382,6 +2402,27 @@ def _restore_context_var(var: ContextVar[Any], before: Any, token: Token[Any]) -
         # default can't be unset, so it keeps the step's.
         if before is not _NO_VALUE:
             var.set(before)
+
+
+@contextmanager
+def running_capability_code(ctx: RunContext[Any], hook: str | None = None) -> Generator[None]:
+    """Run what's inside as the code of the capability `ctx` is attributed to: its hook `hook`, or other code it runs.
+
+    Below `'operator'`, a `SystemPromptPart` built inside, or in a task started inside, carries the capability's id and
+    authority as its `source` (see `_capability_code`). Anywhere else, what's inside runs as the operator's code.
+    """
+    with capability_code(ctx._held_ceiling(hook)):  # pyright: ignore[reportPrivateUsage]
+        yield
+
+
+def in_operator_scope(handler: Callable[_HandlerP, Awaitable[_HandlerT]]) -> Callable[_HandlerP, Awaitable[_HandlerT]]:
+    """`handler`, which a capability's `wrap_*` hook calls, run as the framework's code rather than the capability's."""
+
+    async def call(*args: _HandlerP.args, **kwargs: _HandlerP.kwargs) -> _HandlerT:
+        with operator_scope():
+            return await handler(*args, **kwargs)
+
+    return call
 
 
 @asynccontextmanager
