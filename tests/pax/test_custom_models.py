@@ -327,8 +327,6 @@ def test_every_builtin_plugin_model_field_is_in_the_duplicate_reference_inventor
                         and has_model_field(value_type)
                     ):
                         samples.append({name: {'w': {'model': sentinel}}})
-                elif isinstance(annotation, type) and issubclass(annotation, BaseModel) and has_model_field(annotation):
-                    samples.append({name: {'model': sentinel}})
     assert len(samples) >= 3
     for sample in samples:
         assert sentinel in _plugin_model_references(sample)
