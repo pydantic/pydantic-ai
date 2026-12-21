@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
+from decimal import Decimal
 from functools import partial
 
 import anyio
@@ -120,8 +121,8 @@ class _RecordCounted(FunctionModel):
     With `count_fails`, counting ahead of a record request fails as a provider's counting endpoint can.
     """
 
-    def __init__(self, function: Recorder, *, count_fails: bool = False) -> None:
-        super().__init__(function)
+    def __init__(self, function: Recorder, *, count_fails: bool = False, model_name: str | None = None) -> None:
+        super().__init__(function, model_name=model_name)
         self.count_fails = count_fails
 
     async def count_tokens(
@@ -136,6 +137,21 @@ class _RecordCounted(FunctionModel):
         if self.count_fails:
             raise ModelAPIError(self.model_name, 'counting failed')
         return RequestUsage(input_tokens=500)
+
+
+class _RecordCountedPriced(_RecordCounted):
+    """`_RecordCounted` as a model genai-prices knows, so the 500 tokens counted ahead of a record cost $0.00125."""
+
+    def __init__(self, function: Recorder) -> None:
+        super().__init__(function, model_name='gpt-4o')
+
+    @property
+    def system(self) -> str:
+        return 'openai'
+
+
+COUNTED_COST_LIMITS = UsageLimits(cost_limit=Decimal('0.001'), count_tokens_before_request=True)
+"""A cost limit the record request's priced input tokens alone are over, and the run's own requests are under."""
 
 
 def _rejects_records(response: ModelResponse) -> bool:
@@ -760,6 +776,27 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         with pytest.raises(UsageLimitExceeded, match=match):
             await agent.run('next', message_history=history(), compact=True, usage_limits=limits, usage=usage)
+        assert recorder.compactions == []
+
+    async def test_automatic_leaves_a_record_request_over_a_counted_cost_limit_to_the_next_handler(self):
+        """The counted input tokens are priced, as core prices a request it counts, and checked against `cost_limit`."""
+        recorder = Recorder()
+        summarize = Summarize()
+        agent = Agent(_RecordCountedPriced(recorder), capabilities=[InContextCompaction(), summarize])
+
+        result = await agent.run(
+            'next', message_history=history(), compact={'reason': 'threshold'}, usage_limits=COUNTED_COST_LIMITS
+        )
+
+        assert recorder.compactions == []
+        assert [record.handler for record in result.compactions] == ['summarize']
+
+    async def test_manual_is_stopped_by_a_counted_cost_limit(self):
+        recorder = Recorder()
+        agent = Agent(_RecordCountedPriced(recorder), capabilities=[InContextCompaction()])
+
+        with pytest.raises(UsageLimitExceeded, match=r'Exceeded the `cost_limit` of 0\.001'):
+            await agent.run('next', message_history=history(), compact=True, usage_limits=COUNTED_COST_LIMITS)
         assert recorder.compactions == []
 
     async def test_a_record_request_under_a_counted_token_limit_is_sent(self):

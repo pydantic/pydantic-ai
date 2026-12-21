@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Generator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -159,12 +159,19 @@ class _RunState:
         dequeue: Callable[[str], bool],
         track: Callable[[ScheduledTimer], None],
         get_on_wakeup: Callable[[], Callable[[str | None], None] | None],
+        held: Collection[str],
     ) -> Generator[None]:
-        """Register an active run to receive fired wake-ups for `conversation_id`, draining any already queued."""
+        """Register an active run to receive fired wake-ups for `conversation_id`, draining any already queued.
+
+        A queued wake-up whose `record_id` is in `held`, the wake-ups the run's history already holds, is dropped: an
+        earlier run took it into a request and then failed before acknowledging it, so its history carries it on.
+        """
         receiver = _RunReceiver(enqueue=enqueue, dequeue=dequeue, track=track)
         self.receivers[conversation_id] = receiver
         queued = self.pending.pop(conversation_id, [])
         for part in queued:
+            if part.record_id in held:
+                continue
             self.enqueue_or_pend(conversation_id, part, enqueue, priority='asap')
         try:
             yield
@@ -446,11 +453,13 @@ def bind_timer_run(
     dequeue: Callable[[str], bool],
     track: Callable[[ScheduledTimer], None],
     start: _StartTimer | None = None,
+    held: Collection[str] = (),
 ) -> Generator[TimerRunBinding]:
     """Attach an active run to `registry`; drains queued wake-ups as `'asap'` and live fires as `'when_idle'`.
 
     `track` is called with each timer scheduled for the conversation while bound. With `start`, the run runs an
-    unopened `registry`'s timers.
+    unopened `registry`'s timers. `held` is the `record_id` of each wake-up the run's history already holds, which
+    is not queued again.
     """
     state = registry._state  # pyright: ignore[reportPrivateUsage]
     if start is not None:
@@ -462,6 +471,7 @@ def bind_timer_run(
             dequeue=dequeue,
             track=track,
             get_on_wakeup=lambda: registry.on_wakeup,
+            held=held,
         ):
             yield TimerRunBinding(registry=registry, acknowledge=state.acknowledge, on_settled=state.on_settled)
     finally:
