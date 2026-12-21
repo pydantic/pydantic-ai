@@ -38,7 +38,7 @@ from pydantic_ai._context_size import context_tokens
 from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability, HandleDeferredToolCalls
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import SkipModelRequest, UserError
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -3277,6 +3277,12 @@ def _bind_status_usage(session: Session[DepsT, OutputT], status: Status) -> Gene
         session.on_context_window = None
 
 
+def _kept_refusal(session: Session[DepsT, OutputT], skip: SkipModelRequest) -> bool:
+    """Whether the session's history ends with `skip`'s response, as it does once a late refusal failed the turn."""
+    last = session.messages[-1] if session.messages else None
+    return isinstance(last, ModelResponse) and last.parts == skip.response.parts
+
+
 async def _run_prompt(
     session: Session[DepsT, OutputT],
     text: str | None,
@@ -3370,6 +3376,20 @@ async def _run_prompt(
             raise
         except Exception as exc:  # noqa: BLE001 -- interactive boundary reports plugin/provider failures.
             await renderer.finish()
+            if isinstance(exc, SkipModelRequest) and _kept_refusal(session, exc):
+                # Raised once the response streamed, as a parallel `InputGuardrail`'s late refusal is: the answer shown
+                # above is not kept, and the history ends with the refusal (`Session._with_skip_response`).
+                console.print(
+                    f'Refused: {terminal_text(exc.response.text or "no reason given")}',
+                    style=theme.color(theme.ERROR),
+                    markup=False,
+                )
+                console.print(
+                    'The streamed response above was discarded; the conversation keeps this refusal instead.',
+                    style=theme.color(theme.MUTED),
+                )
+                console.print()
+                return TurnEnd(text=turn_text if turn_text is not None else (text or ''), outcome='failed', error=exc)
             console.print(f'{type(exc).__name__}: {error_message(exc)}', style=theme.color(theme.ERROR), markup=False)
             console.print(
                 'Turn failed. Retained history may include partial progress. External tool side effects may already have occurred.',

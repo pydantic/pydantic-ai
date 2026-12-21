@@ -53,7 +53,6 @@ READERS: dict[str, str] = {
     'pydantic_ai_harness/step_persistence/conversations.py:conversation_text': 'stored search text; the namer uses `_naming_transcript`',
     'pydantic_ai_harness/compaction/_relevance_compaction.py:_user_text': 'the user prompts, escaped into the judge prompt',
     'pydantic_ai_harness/compaction/_shared.py:harness_data_origin': "reads a part's origin metadata, no history text",
-    'pydantic_ai_harness/compaction/_summarizing_compaction.py:_request_part_element': '#16538',
     'pydantic_ai_harness/guardrails/_capability.py:_screened_text': 'the text of one user-level part, for the guard to screen',
     'pydantic_ai_harness/detect_loops/_capability.py:_result_digest': 'a digest to compare calls, not a prompt',
     'pydantic_ai_harness/detect_loops/_capability.py:_start_part': 'a digest to compare calls, not a prompt',
@@ -62,8 +61,6 @@ READERS: dict[str, str] = {
     'pydantic_ai_harness/system_reminders/_capability.py:_recent_texts': 'renders with `render_history_as_data`',
     'pydantic_ai_harness/trajectory_judge/_capability.py:_steering_judge': 'names the judge a steering part came from',
     'pydantic_ai_pax/runtime/rewind.py:_context_reason': 'a fixed reason string',
-    # Already one escaped element per part with a role; moving them to the shared helper is #16538.
-    'pydantic_ai_harness/compaction/_summarizing_compaction.py:_response_part_element': '#16538',
     'pydantic_ai_pax/runtime/imported_history.py:final_answer': 'resume text for the user, not a model prompt',
     'pydantic_ai_pax/runtime/rewind.py:_last_response_text': 'rewind text for the user, not a model prompt',
     'pydantic_ai_pax/builtin_plugins/web/protocol.py:tool_result_text': 'rendering for the web UI',

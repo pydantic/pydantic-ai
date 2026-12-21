@@ -34,6 +34,7 @@ from pydantic_ai.messages import (
     FinalResultEvent,
     ModelMessage,
     ModelMessagesTypeAdapter,
+    ModelRequest,
     ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
@@ -1609,6 +1610,25 @@ class DelegationTasks:
             # Another run of the same parent may still be receiving: it gets what this one could not deliver.
             self.queue_reports(conversation_id=conversation_id, parent_id=parent_id)
 
+    async def held_in_history(self, messages: Sequence[ModelMessage]) -> None:
+        """Count the reports `messages` already hold as delivered, so a run doesn't take them again.
+
+        A run that fails before acknowledging a report it took into a request leaves it in the request it saved, while
+        this owner still holds it undelivered. A run that continues from those messages would otherwise get it a
+        second time.
+        """
+        for part in [
+            part
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, TaskOutputPart)
+        ]:
+            record = self.records.get(part.task_id)
+            if record is not None and record.generation == part.generation and not record.delivered:
+                record.delivered = True
+                await self.save(record)
+
     async def acknowledge(self, enqueue_id: str) -> None:
         """Persist delivery only after core confirms it entered message history."""
         self._queued_questions.pop(enqueue_id, None)
@@ -1835,6 +1855,7 @@ class DelegationReports(AbstractCapability[object]):
         self.id = 'delegation_reports'
 
     async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[object]:
+        await self.owner.held_in_history(ctx.messages)
         with self.owner.receiving(
             conversation_id=self.conversation_id,
             parent_id=self.task_id,

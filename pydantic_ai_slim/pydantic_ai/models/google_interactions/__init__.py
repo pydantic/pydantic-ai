@@ -15,7 +15,7 @@ from pydantic import ConfigDict, JsonValue, TypeAdapter
 from typing_extensions import TypedDict
 
 from ... import _model_errors, _utils
-from ..._file_input import files_outside_media_types
+from ..._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, files_outside_media_types
 from ..._http import DEFAULT_HTTP_TIMEOUT, legacy_httpx
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
@@ -25,6 +25,7 @@ from ...messages import (
     BinaryContent,
     CachePoint,
     CompactionPart,
+    DocumentMediaType,
     FilePart,
     FileUrl,
     InstructionBaselinePart,
@@ -59,7 +60,12 @@ from ...native_tools import (
     WebSearchTool,
 )
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
-from ...profiles.google import GoogleModelProfile, google_interactions_model_profile
+from ...profiles.google import (
+    _OFFICE_DOCUMENT_MEDIA_TYPES,  # pyright: ignore[reportPrivateUsage]
+    GoogleModelProfile,
+    _google_cloud_rejects_office_documents,  # pyright: ignore[reportPrivateUsage]
+    google_interactions_model_profile,
+)
 from ...providers import Provider, infer_provider
 from ...settings import ModelSettings, ThinkingEffort
 from ...usage import RequestUsage
@@ -123,6 +129,7 @@ too, as a `str`.
 
 _MODEL_NAME = TypeAdapter(gi.ModelParam)
 _ERROR_LIST = TypeAdapter(list[JsonValue])
+_GOOGLE_CLOUD_DOCUMENT_MEDIA_TYPES: frozenset[DocumentMediaType] = frozenset({'application/pdf', 'text/csv'})
 _CONTENT_PARAM = TypeAdapter(gi.ContentParam, config=ConfigDict(arbitrary_types_allowed=True))
 _RESPONSE_FORMAT = TypeAdapter(
     gi.CreateModelInteractionResponseFormatParam, config=ConfigDict(arbitrary_types_allowed=True)
@@ -247,16 +254,30 @@ class GoogleInteractionsModel(Model[Client]):
         """Add the Interactions API's profile, and `deprecation` from the schedule of the API the client reaches.
 
         `google_supports_computer_use` is turned off on Google Cloud, as `GoogleModel` turns it off there, so a
-        `ComputerTool` error names `GoogleModel` only where it sends the tool.
+        `ComputerTool` error names `GoogleModel` only where it sends the tool. On Google Cloud,
+        `supported_document_media_types` is also narrowed to PDF and CSV, plus Word and Excel for the models Google
+        documents as reading them there.
         `supports_system_prompts_before_user_turn` is turned off there too: a `system_input` step is verified only on
         the Gemini API.
         """
         profile = merge_profile(profile, google_interactions_model_profile(self.model_name))
         google_cloud = bool(self.client.vertexai)
         if google_cloud:
+            document_media_types = profile.get('supported_document_media_types', KNOWN_DOCUMENT_MEDIA_TYPES)
+            readable_documents = _GOOGLE_CLOUD_DOCUMENT_MEDIA_TYPES
+            if not _google_cloud_rejects_office_documents(self.model_name):
+                readable_documents = readable_documents | _OFFICE_DOCUMENT_MEDIA_TYPES
             profile = merge_profile(
                 profile,
-                GoogleModelProfile(google_supports_computer_use=False, supports_system_prompts_before_user_turn=False),
+                GoogleModelProfile(
+                    google_supports_computer_use=False,
+                    supports_system_prompts_before_user_turn=False,
+                    # On Google Cloud, a document `content` part takes only PDF, CSV and Office files ("Only
+                    # application/pdf, text/csv, and supported Office/OpenDocument MIME types are supported",
+                    # `tests/models/test_file_format_support.py`). Word and Excel are dropped for the models Google
+                    # documents as not reading them, which `_google_cloud_rejects_office_documents` names.
+                    supported_document_media_types=document_media_types & readable_documents,
+                ),
             )
         return _google_common.with_deprecation(self.model_name, profile, google_cloud=google_cloud)
 
