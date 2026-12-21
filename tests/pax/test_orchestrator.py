@@ -123,11 +123,12 @@ def repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def prompt_of(messages: Sequence[ModelMessage]) -> str:
+    """The last prompt part, past any note Pax sends before it, such as the one after an interrupt."""
     return next(
         part.content
         for message in reversed(messages)
         if isinstance(message, ModelRequest)
-        for part in message.parts
+        for part in reversed(message.parts)
         if isinstance(part, UserPromptPart) and isinstance(part.content, str)
     )
 
@@ -481,7 +482,14 @@ async def test_a_switched_conversation_keeps_no_earlier_turn(tmp_path: Path, rep
         workspace = await created(tools, repository)
         await tools.session_start(made.ctx, workspace, 'say hi')
         assert 'last turn: completed' in await tools.session_wait(made.ctx, workspace, timeout=10)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await asyncio.gather(
+                *(turn.wait() for turn in made.ctx.in_flight.live()),
+                *(link.task for link in tools.links.values()),
+                return_exceptions=True,
+            )
         [session] = made.sessions_in((await tools.workspaces().get(workspace)).path)
+        assert (tools.links, session.watchers) == ({}, 0)
         channel = made.service.channel(session)
         with made.service.hub.subscribe() as page:
             made.service.watch(page, [channel.id])

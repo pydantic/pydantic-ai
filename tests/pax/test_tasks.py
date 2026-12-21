@@ -807,7 +807,11 @@ async def test_background_completion_continues_parent_without_user_input(
                 group.start_soon(shell.run)
                 pipe.send_text('launch\r')
                 await idle.wait()
+                # Nothing wakes this process, so the report waits for the restart. With no editor wake,
+                # `Tasks.deliver` falls back to the session wake, so that is cut too. `can_wake` is a class property,
+                # so patching it would also stop the restored shell below.
                 shell.tasks.wake = None
+                monkeypatch.setattr(shell.tasks, '_wake_session', None)
                 release.set()
                 await finished.wait()
                 assert shell.editor is not None
@@ -925,10 +929,15 @@ async def test_cancelling_a_turn_leaves_its_background_child_running(
             (record,) = shell.tasks.owner.records.values()
             assert (record.status, record.outcome, record.user_stopped) == ('running', None, False)
             release.set()
-            await continued.wait()
-            assert (record.status, record.outcome, record.output) == ('finished', 'ok', 'Child finished.')
-            assert record.delivered and not record.user_stopped
             assert shell.editor is not None
+            # After a user interrupt, the finished report waits until the user presses Enter or sends a prompt.
+            while 'background task results' not in shell.editor.notice:
+                await anyio.lowlevel.checkpoint()
+            assert (record.status, record.outcome, record.output) == ('finished', 'ok', 'Child finished.')
+            assert not record.delivered and not continued.is_set()
+            pipe.send_text('\r')
+            await continued.wait()
+            assert record.delivered and not record.user_stopped
             shell.editor.submit('/exit')
 
 
@@ -1712,3 +1721,94 @@ async def test_router_second_session_reconciles_dead_owner_tasks(tmp_path: Path)
             assert [record.id for record in router.owner.reports(conversation_id='conv-b')] == [orphan_id]
             saved = TypeAdapter(DelegationTask).validate_json((tmp_path / f'{orphan_id}.json').read_bytes())
             assert (saved.status, saved.outcome, saved.owner_pid) == ('finished', 'cancelled', None)
+
+
+@pytest.mark.parametrize('during_turn', [False, True])
+async def test_headless_session_without_editor_wakes_and_delivers_background_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_turn: bool
+) -> None:
+    """A live session without a terminal editor (e.g. hidden or `--web`) wakes on task completion and delivers it.
+
+    A task that finishes while the parent's turn runs is read by that turn, and no empty turn follows it.
+    Not a VCR test: exercises local background task delivery in an inbox-driven `SessionRuntime`.
+    """
+    child_started, release, delivered, finished = (asyncio.Event() for _ in range(4))
+    report_turns = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        request = messages[0]
+        assert isinstance(request, ModelRequest)
+        first = sent_texts([request])[0]
+        if first == 'child':
+            child_started.set()
+            await release.wait()
+            yield 'background findings'
+        elif any(task_texts(message) for message in messages if isinstance(message, ModelRequest)):
+            nonlocal report_turns
+            report_turns += 1
+            delivered.set()
+            yield 'received findings'
+        elif len(messages) == 1:
+            yield {
+                0: DeltaToolCall(
+                    name='delegate_task', json_args='{"agent_name":"self","task":"child","background":true}'
+                )
+            }
+        else:
+            if during_turn:
+                release.set()
+                await finished.wait()
+            yield 'started'
+
+    shell = create_shell(
+        create_stock_agent(FunctionModel(stream_function=stream)),
+        deps=None,
+        plugins=[Coder(repo_context=False)],
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=False),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=tmp_path,
+    )
+    shell.shown_in(None)
+    assert shell.editor is None
+    idle = asyncio.Event()
+    changed = shell.live_session.changed
+
+    def track() -> None:
+        changed()
+        if not shell.turning:
+            idle.set()
+
+    monkeypatch.setattr(shell.live_session, 'changed', track)
+    original_observer = shell.tasks.owner.observer
+    assert original_observer is not None
+
+    async def observe(progress: DelegationTaskEvent) -> None:
+        await original_observer(progress)
+        if progress.task.status == 'finished':
+            finished.set()
+
+    shell.tasks.owner.observer = observe
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(shell.run)
+            shell.send_input('go')
+            await child_started.wait()
+            # Wait for the turn to end, whether it ended before the child started or ends later.
+            idle.clear()
+            track()
+            await idle.wait()
+            release.set()
+            await delivered.wait()
+            # Any turn a stale wake would start runs to its end before every task blocks again.
+            await anyio.wait_all_tasks_blocked()
+            shell.send_input('/exit')
+
+    (record,) = shell.tasks.owner.records.values()
+    assert record.delivered
+    assert report_turns == 1

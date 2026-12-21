@@ -107,22 +107,80 @@ def _saved_key_runs(store: SettingsStore, ref: ModelRef, *, name: str, key: str,
     return None
 
 
-def _account_has_credentials(store: SettingsStore, ref: ModelRef, *, name: str, keys: Collection[str]) -> bool:
+def _credential_usable(account_name: str, *, keys: Collection[str], checked: dict[str, bool]) -> bool:
+    """Whether `account_name` has stored credentials whose `KeyReference`, if any, still exists in `keys`.
+
+    Each distinct `account_name` is read once per filter pass, cached in `checked`.
+    """
+    if (cached := checked.get(account_name)) is not None:
+        return cached
+    from keyring.errors import KeyringError
+
+    from pydantic_ai_pax.config.api_keys import referenced_key_name
+    from pydantic_ai_pax.config.credential_store import has_credentials, load_credentials
+
+    usable = False
+    if has_credentials(account=account_name):
+        try:
+            raw = load_credentials(account=account_name)
+            key_name = None if raw is None else referenced_key_name(raw)
+            usable = raw is not None and (key_name is None or key_name in keys)
+        except (KeyringError, UserError, OSError, ValueError):
+            usable = False
+    checked[account_name] = usable
+    return usable
+
+
+def _default_account_has_credentials(
+    ref: ModelRef,
+    *,
+    has_override_key: bool,
+    keys: Collection[str],
+    checked: dict[str, bool],
+) -> bool:
+    """Whether the default account of `ref.provider` has usable credentials."""
+    from pydantic_ai_pax.config.credential_store import has_credentials
+
+    if ref.provider == 'github-copilot':
+        return has_credentials(account=ref.provider) or any(os.getenv(var) for var in COPILOT_ENV_TOKENS)
+    if ref.provider in LOGINS:
+        return has_credentials(account=ref.provider)
+    if ref.provider in CONNECTIONS:
+        if has_override_key:
+            return has_credentials(account=ref.provider)
+        return _credential_usable(ref.provider, keys=keys, checked=checked)
+    if ref.provider in hosted.ENDPOINTS and not has_override_key and has_credentials(account=ref.provider):
+        return _credential_usable(ref.provider, keys=keys, checked=checked)
+    return True
+
+
+def _account_has_credentials(
+    store: SettingsStore,
+    ref: ModelRef,
+    *,
+    name: str,
+    keys: Collection[str],
+    checked: dict[str, bool],
+) -> bool:
     """Whether the single account named by `ref` has stored, env, or model-level credentials."""
     from pydantic_ai_pax.config.credential_store import has_credentials
     from pydantic_ai_pax.models.profiles import account
 
+    has_override_key = False
     if (key := _saved_api_key(store, name)) is not None and ref.provider not in LOGINS:
         keyed = _saved_key_runs(store, ref, name=name, key=key, keys=keys)
         if keyed is not None:
             return keyed
+        has_override_key = True
     if ref.profile in (None, DEFAULT):
-        if ref.provider == 'github-copilot':
-            return has_credentials(account=ref.provider) or any(os.getenv(var) for var in COPILOT_ENV_TOKENS)
-        if ref.provider in (*LOGINS, *CONNECTIONS):
-            return has_credentials(account=ref.provider)
-        return True
-    return has_credentials(account=account(ref.provider, ref.profile)) or any(
+        return _default_account_has_credentials(ref, has_override_key=has_override_key, keys=keys, checked=checked)
+    acct = account(ref.provider, ref.profile)
+    stored = (
+        has_credentials(account=acct)
+        if has_override_key or ref.provider in LOGINS
+        else _credential_usable(acct, keys=keys, checked=checked)
+    )
+    return stored or any(
         row.provider == ref.provider and row.profile == ref.profile and row.plugin_login is not None
         for row in store.accounts()
     )
@@ -144,18 +202,40 @@ def _pooling(
     return None
 
 
+def _pool_member_usable(
+    store: SettingsStore,
+    member: 'Account',
+    *,
+    model_name: str,
+    keys: Collection[str],
+    checked: dict[str, bool],
+) -> bool:
+    """Whether a pooled `Account` can run `model_name`, by the same rule as a single account."""
+    pinned = member.pinned(model_name)
+    return _account_has_credentials(store, parse_model(pinned), name=pinned, keys=keys, checked=checked)
+
+
 def _pool_has_credentials(
-    store: SettingsStore, ref: ModelRef, *, pool_accounts: bool, listed_accounts: Sequence[AccountSettings]
+    store: SettingsStore,
+    ref: ModelRef,
+    *,
+    pool_accounts: bool,
+    listed_accounts: Sequence[AccountSettings],
+    keys: Collection[str],
+    checked: dict[str, bool],
 ) -> bool | None:
     """`bool` when `ref` resolves through account pooling, else `None` to check a single account."""
     from pydantic_ai_pax.models.accounts import pool
 
     mode = _pooling(ref, pool_accounts=pool_accounts, listed_accounts=listed_accounts)
-    if mode == 'all':
-        return bool(pool(store, ref.provider, listed_accounts))
-    if mode == 'several' and len(pool(store, ref.provider, listed_accounts)) > 1:
-        return True
-    return None
+    if mode is None:
+        return None
+    members = pool(store, ref.provider, listed_accounts)
+    if mode == 'several' and len(members) <= 1:
+        return None
+    return bool(members) and all(
+        _pool_member_usable(store, member, model_name=ref.name, keys=keys, checked=checked) for member in members
+    )
 
 
 def model_has_credentials(
@@ -166,16 +246,19 @@ def model_has_credentials(
     listed_accounts: Sequence[AccountSettings] = (),
     chains: Mapping[str, Sequence[str]] | None = None,
     keys: Collection[str] | None = None,
+    checked_accounts: dict[str, bool] | None = None,
 ) -> bool:
     """Whether `name` can run with the signed-in accounts, env tokens, and saved keys under `store`.
 
     Shares `ModelResolver`'s account pooling, saved-setting lookups and refusals, without building a model.
     `keys` are the `/keys` entry names, as `saved_key_names` reads them once for a pass over many models.
+    `checked_accounts` caches each account's decrypted credential check across one filter pass.
     """
     from pydantic_ai_pax.models.chains import chain_name
 
     all_chains = store.chains() if chains is None else chains
     keys = saved_key_names() if keys is None else keys
+    checked = {} if checked_accounts is None else checked_accounts
     try:
         _check_saved(store, name)
     except (UserError, ValueError):
@@ -191,6 +274,7 @@ def model_has_credentials(
                 listed_accounts=listed_accounts,
                 chains=all_chains,
                 keys=keys,
+                checked_accounts=checked,
             )
             for member in members
         )
@@ -204,10 +288,17 @@ def model_has_credentials(
         except UserError:
             return False
     if (
-        pooled := _pool_has_credentials(store, ref, pool_accounts=pool_accounts, listed_accounts=listed_accounts)
+        pooled := _pool_has_credentials(
+            store,
+            ref,
+            pool_accounts=pool_accounts,
+            listed_accounts=listed_accounts,
+            keys=keys,
+            checked=checked,
+        )
     ) is not None:
         return pooled
-    return _account_has_credentials(store, ref, name=name, keys=keys)
+    return _account_has_credentials(store, ref, name=name, keys=keys, checked=checked)
 
 
 class CodexProviderHold:

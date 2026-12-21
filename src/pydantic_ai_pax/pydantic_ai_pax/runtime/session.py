@@ -35,6 +35,7 @@ from pydantic_ai import (
     CompactionRunResult,
     ModelRequestNode,
     RunContext,
+    SkipModelRequest,
     capture_run_messages,
 )
 from pydantic_ai._context_size import context_tokens
@@ -122,6 +123,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.imported_history import with_imported_parts
+from pydantic_ai_pax.runtime.interrupt_note import with_interrupt_note
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell, MontyCellNotes, MontyCellPart
 from pydantic_ai_pax.runtime.peer_input import PeerInput
@@ -137,6 +139,7 @@ from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checko
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
+from pydantic_ai_pax.runtime.search_index import SearchIndex
 from pydantic_ai_pax.runtime.sessions_db import is_lock_error
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
 from pydantic_ai_pax.runtime.workspace_trust import (
@@ -150,6 +153,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
 )
 from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs, WriteDiff, WriteDiffs
 from pydantic_ai_pax.ui import telemetry
+from pydantic_ai_pax.ui.prompt.interrupts import CancelStage
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 DepsT = TypeVar('DepsT')
@@ -299,6 +303,12 @@ class SessionStepStore(SqliteStepStore):
     and dropped rather than failing the tool call or the turn. Resume then uses an earlier checkpoint.
     """
 
+    search_index: SearchIndex | None = None
+    """The process's search index over this `sessions.db` (`PaxProcess.search_index`), which conversation search uses.
+
+    `Session` sets it from its `search_index` argument.
+    """
+
     async def register_run(self, record: RunRecord) -> None:
         await _unless_locked('run', super().register_run(record))
 
@@ -368,6 +378,16 @@ LocalBackend = LocalWorkspaceBackend | WindowsWorkspaceBackend
 def local_workspace_backend(directory: str | Path) -> LocalBackend:
     """The folder backend Pax gives runs on this platform, in `directory`."""
     return LocalWorkspaceBackend(directory) if supports_local_workspace() else WindowsWorkspaceBackend(directory)
+
+
+@dataclass
+class _RunStarted(AbstractCapability[DepsT]):
+    """Calls `started` once the run has bound every capability, so each has taken the input pending for it."""
+
+    started: Callable[[], None]
+
+    async def before_run(self, ctx: RunContext[DepsT]) -> None:
+        self.started()
 
 
 @dataclass
@@ -1116,10 +1136,10 @@ def agent_capabilities(agent: AbstractAgent[DepsT, OutputT]) -> list[AgentCapabi
 
 
 def command_env() -> dict[str, str]:
-    """The environment Pax's commands get: this process's, minus LLM API keys.
+    """The environment Pax's commands get: this process's, minus LLM API keys and variables a `.env` set.
 
     Pax is a local coding CLI, so the model's commands see the user's shell environment the way
-    the user's own commands would; only provider credentials are held back.
+    the user's own commands would; only provider credentials and Pax's own `.env` configuration are held back.
     """
     return without_api_keys(os.environ)
 
@@ -1176,9 +1196,14 @@ def _submodule_paths(working_dir: Path) -> list[str]:
     """The paths `working_dir/.gitmodules` gives to git submodules, relative to `working_dir`, as git reads them.
 
     Empty when there is no `.gitmodules`. `['.']`, the whole folder, when git can't read it, isn't installed, or it
-    or git's output is too large: a submodule Pax can't place gets no authority, nor does anything beside it.
+    or git's output is too large: a submodule Pax can't place gets no authority, nor does anything beside it. Also
+    `['.']` when `.gitmodules` is a symlink, which is never followed: its target may be anywhere, even a network share.
     """
-    if not (gitmodules := working_dir / '.gitmodules').is_file():
+    gitmodules = working_dir / '.gitmodules'
+    # Checked before `is_file`, `stat` and git, which would all follow the link.
+    if gitmodules.is_symlink():
+        return ['.']
+    if not gitmodules.is_file():
         return []
     try:
         if gitmodules.stat().st_size > _MAX_GITMODULES_BYTES:
@@ -1771,6 +1796,7 @@ class Session(Generic[DepsT, OutputT]):
         workspace: Path | None = None,
         on_stream_event: Callable[[AgentStreamEvent], Awaitable[None]] | None = None,
         summary: ConversationSummary | None = None,
+        search_index: SearchIndex | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
         self.shell_jobs: ShellJobWatcher | None = None
@@ -1806,8 +1832,12 @@ class Session(Generic[DepsT, OutputT]):
         """Reserves a conversation for `resume`, raising `ValueError` when another live session holds it."""
         self.on_resumed: Callable[[], Awaitable[None]] | None = None
         """Shows the restored history after a recorded `resume`; the shell's `Sessions` sets it."""
+        self.on_cancel_stage: Callable[[CancelStage], None] | None = None
+        """Told what shielded cleanup step a cancelled turn is waiting on."""
         self._published = (self.conversation_id, self.title)
         self.step_store: StepStore | None = step_store(conversations) if conversations else None
+        if isinstance(self.step_store, SessionStepStore):
+            self.step_store.search_index = search_index
         self.auxiliary_store: AuxiliaryUsageStore | None = (
             AuxiliaryUsageStore(database=conversations.database) if conversations else None
         )
@@ -1842,6 +1872,8 @@ class Session(Generic[DepsT, OutputT]):
 
         A stock agent rebuilt for its plugins binds them too, so delegated tasks get them; otherwise each run
         gets them. Either way they are read on each request, so changing them does not rebuild the agent."""
+        self.interrupt_note = ''
+        """What a cancelled turn tells the model, the `run.interrupt_note` setting; empty is Pax's own note."""
         self.trust: WorkspaceTrust | None = None
         """Whether you trust `workspace`, which sets the `authority` of the `LocalWorkspace` Pax adds to each run.
 
@@ -1895,6 +1927,8 @@ class Session(Generic[DepsT, OutputT]):
         self.plugins: Sequence[AgentCapability[DepsT]] = tuple(plugins)
         self.usage_limits = usage_limits
         self.on_stream_event = on_stream_event
+        self.on_run_start: Callable[[], None] | None = None
+        """Called when a prompt's run starts, after its capabilities took their pending input, before its first request."""
         self._messages: list[ModelMessage] = list(message_history)
         self._unsaved_turn = False
         self._record_resumed: Callable[[], None] | None = None
@@ -3189,6 +3223,8 @@ class Session(Generic[DepsT, OutputT]):
             capabilities.append(self.tool_reports())
         if self.usage_limits is not None:
             capabilities.append(_FallbackWrapUp[DepsT]())
+        if self.on_run_start is not None:
+            capabilities.append(_RunStarted[DepsT](self.on_run_start))
 
     def _run_workspace(self, previous: Sequence[ModelMessage], *, added_local: bool) -> Literal['new'] | None:
         """A run's `workspace`: `'new'` when `previous` last worked in a local directory none of its roots are.
@@ -3298,6 +3334,7 @@ class Session(Generic[DepsT, OutputT]):
         effective_text = text if text is not None else (extra_prompts[0][0] if extra_prompts else None)
         self.typed_prompt = content
         self._running = self._in_turn = True
+        cancelled = False
         try:
             if model is not None:
                 _refuse_override_if_group(self.plugins, stock=isinstance(self._base_agent, StockAgent))
@@ -3322,6 +3359,9 @@ class Session(Generic[DepsT, OutputT]):
                     pending=pending,
                     deferred_results=deferred_results,
                 )
+        except get_cancelled_exc_class():
+            cancelled = True
+            raise
         finally:
             # The teardown owner: `_running` clears only here, together with the models settle, so a
             # second prompt cannot enter its models while this turn's stack is still closing. Held
@@ -3333,6 +3373,8 @@ class Session(Generic[DepsT, OutputT]):
             self._steering_ids.clear()
             self._running = False
             self.typed_prompt = None
+            if cancelled and self.on_cancel_stage is not None:
+                self.on_cancel_stage('closing model')
             await self._end_turn_models()
             # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
             release_freed_memory_soon()
@@ -3413,6 +3455,10 @@ class Session(Generic[DepsT, OutputT]):
                     captured = _cancelled_messages(messages, previous=previous, submitted=submitted, run_id=run_id)
                     await self._save_cancelled_turn(cancelled, captured, run_id=run_id)
                     raise
+                except SkipModelRequest as skip:
+                    refused = self._with_skip_response(skip, messages, run_id=run_id)
+                    await self._save_failed_turn(skip, refused, run_id=run_id)
+                    raise
                 except Exception as exc:
                     await self._save_failed_turn(exc, messages, run_id=run_id)
                     raise
@@ -3424,10 +3470,47 @@ class Session(Generic[DepsT, OutputT]):
                 self.unread_steering and self.on_unread_steering and self.on_unread_steering(self.unread_steering)
             )
 
+    def _with_skip_response(
+        self, skip: SkipModelRequest, messages: list[ModelMessage], *, run_id: str
+    ) -> list[ModelMessage]:
+        """`messages` ending with the response of a skip that the run raised instead of ending its request with it.
+
+        A parallel `InputGuardrail` can block the prompt only once a fast model's response has streamed in full.
+        Core then raises the guard's refusal, since the run's stream handler may have acted on that response, and
+        doesn't keep the response. The turn still fails, but its history ends with the refusal, as it does when
+        the block comes first, rather than with the prompt left unanswered for the next request to answer.
+
+        Core stamps a kept response with its model and workspace, but not one it raises. The refusal names the
+        workspace the history's latest response did, so the next turn continues where the history left off, in a
+        sandbox it worked in for example, as it did when the history still ended on the prompt.
+
+        Only a history that ends on the request holding the prompt, with no answer from this run's model yet, gets
+        the refusal. A skip raised anywhere else, such as by a tool that runs a sub-agent with its own guard, or by an
+        approved call a resumed turn runs before its first request, isn't a response to the prompt, so `messages`
+        are kept as they are and the turn fails as with any other error.
+        """
+        last = messages[-1] if messages else None
+        if (
+            not isinstance(last, ModelRequest)
+            or not any(isinstance(part, UserPromptPart) for part in last.parts)
+            or any(isinstance(message, ModelResponse) and message.run_id == run_id for message in messages)
+        ):
+            return messages
+        context = self._last_context
+        refusal = replace(
+            skip.response,
+            run_id=run_id,
+            conversation_id=self.summary.id,
+            model_id=skip.response.model_id or (requested_model(context) if context is not None else None),
+            workspace_ref=skip.response.workspace_ref or latest_workspace_ref(messages),
+        )
+        return [*messages, refusal]
+
     async def save_cancelled_prompts(self, prompts: Sequence[tuple[str, Sequence[BinaryContent]]]) -> None:
-        """Record prompts popped for a turn cancelled before `prompt()` ran its own save."""
+        """Record prompts popped for a turn cancelled before `prompt()` ran its own save, with the interrupt note."""
         parts: list[ModelRequestPart] = [UserPromptPart(_prompt_content(text, images)) for text, images in prompts]
-        self._messages = [*self._messages, ModelRequest(parts=parts, state='interrupted')]
+        request = ModelRequest(parts=parts, state='interrupted')
+        self._messages = with_interrupt_note([*self._messages, request], self.interrupt_note)
         try:
             with move_on_after(5, shield=True):
                 await self._save_turn(outcome='cancelled')
@@ -3441,11 +3524,17 @@ class Session(Generic[DepsT, OutputT]):
         self._close_steering()
         self._messages = messages
         self._mark_interrupted()
+        if self.on_cancel_stage is not None:
+            self.on_cancel_stage('saving turn')
         try:
             with move_on_after(5, shield=True):
                 self._messages, self.unknown_outcome_calls = await self._close_stopped_calls(
                     self._messages, run_id=run_id, response_ran=False
                 )
+                # In the history, so every later commit, run and restart carries it. Every cancel comes from the
+                # user or a supervisor today (Esc, Ctrl+C, `host.interrupt`, closing Pax): a new source that
+                # isn't, such as a timeout, should skip the note.
+                self._messages = with_interrupt_note(self._messages, self.interrupt_note)
                 await self._save_turn(outcome='cancelled')
         except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
             cancelled.add_note(f'Could not save cancelled turn: {exc}')
