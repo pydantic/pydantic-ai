@@ -19,7 +19,7 @@ from pydantic_ai.messages import ToolCallPart, ToolReturn, ToolReturnContent, To
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
-from pydantic_ai.workspaces import UnavailableWorkspace, Workspace
+from pydantic_ai.workspaces import UnavailableWorkspace
 from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness._code_tools import (
     BLOCKED_CALL_REFUSAL,
@@ -199,30 +199,6 @@ class _Cell:
         )
 
 
-def _raise_for_unattached_workspace(workspace: Workspace) -> None:
-    """Raise `UserError` for an unattached `workspace` that is not core's no-workspace placeholder.
-
-    The placeholder (a run with no workspace at all) returns silently; an explicit
-    `UnavailableWorkspace` is refused with its reason, and any other unattached backend as reporting
-    no environment.
-    """
-    if is_unattached(workspace):
-        return
-    backend = innermost_backend(workspace)
-    reason = backend.reason if isinstance(backend, UnavailableWorkspace) else 'The workspace reports no environment.'
-    if not reason.endswith('.'):
-        reason = f'{reason}.'
-    # Core's realtime placeholder: the session has no workspace to drop, so point at `CodeMode`.
-    guidance = (
-        'Use `CodeMode` to run code in a sandbox instead.'
-        if reason == 'Realtime sessions do not support workspaces yet.'
-        else 'Run it with no workspace instead.'
-    )
-    raise UserError(
-        f'`IPythonCodeMode` runs its kernel on this machine, so it cannot run with this workspace. {reason} {guidance}'
-    )
-
-
 @dataclass
 class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
     """Implementation toolset for the `IPythonCodeMode` capability.
@@ -285,7 +261,19 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
                 'local workspace or no workspace.'
             )
         if not workspace.attached:
-            _raise_for_unattached_workspace(workspace)
+            if not is_unattached(workspace):
+                backend = innermost_backend(workspace)
+                reason = (
+                    backend.reason
+                    if isinstance(backend, UnavailableWorkspace)
+                    else 'The workspace reports no environment.'
+                )
+                if not reason.endswith('.'):
+                    reason = f'{reason}.'
+                raise UserError(
+                    f'`IPythonCodeMode` runs its kernel on this machine, so it cannot run with this workspace. {reason} '
+                    'Use `CodeMode` to run code in a sandbox instead.'
+                )
         elif any(issubclass(layer, BubblewrapWorkspace) for layer in workspace_layers(workspace)):
             raise UserError(
                 '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with a bubblewrapped workspace: '

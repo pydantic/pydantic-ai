@@ -77,7 +77,7 @@ from tests.harness._legacy_durable_wrappers import (
 )
 from tests.harness.conftest import IsDatetime, IsStr
 from tests.realtime_connections import InferredConnection
-from tests.workspace_fakes import InMemoryProvider, WorkspaceCapability
+from tests.workspace_fakes import InMemoryProvider
 
 from ...gated_calls import gate_tool, gated_call
 from .._recording_durability import RecordingDurability
@@ -133,6 +133,17 @@ class _NoRefBackend(LocalWorkspaceBackend):
         return None
 
 
+# Separate from `WorkspaceCapability`: it holds a `FakeWorkspace` whose call counts other tests read.
+class _SuppliesBackend(AbstractCapability[object]):
+    """Supplies a fixed backend as the run's workspace."""
+
+    def __init__(self, backend: WorkspaceBackend) -> None:
+        self._backend = backend
+
+    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+        return self._backend
+
+
 class _LateWorkspace(AbstractCapability[object]):
     """Returns a workspace provider from `for_run`, so the workspace is selected after `for_run`."""
 
@@ -140,7 +151,7 @@ class _LateWorkspace(AbstractCapability[object]):
         self._backend = backend
 
     async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
-        return WorkspaceCapability(self._backend)
+        return _SuppliesBackend(self._backend)
 
 
 class _MisreportingWorkspace(Workspace):
@@ -1309,7 +1320,7 @@ class TestIPythonCodeModeConfiguration:
         """Realtime swaps in an explicit `UnavailableWorkspace` when a workspace capability exists; refused."""
         marker = tmp_path / 'marker.txt'
         agent = Agent(
-            capabilities=[WorkspaceCapability(_SandboxBackend(tmp_path)), IPythonCodeMode(kernel=kernel)],
+            capabilities=[_SuppliesBackend(_SandboxBackend(tmp_path)), IPythonCodeMode(kernel=kernel)],
         )
         with pytest.raises(UserError) as exc_info:
             async with agent.realtime(_ScriptedRealtimeModel(_run_code_events(marker))).session() as session:
@@ -1329,7 +1340,7 @@ class TestIPythonCodeModeConfiguration:
         with pytest.raises(UserError, match='Realtime sessions do not support workspaces yet'):
             async with agent.realtime(
                 _ScriptedRealtimeModel(_run_code_events(marker)),
-                capabilities=[WorkspaceCapability(_SandboxBackend(tmp_path))],
+                capabilities=[_SuppliesBackend(_SandboxBackend(tmp_path))],
             ).session() as session:
                 async for _ in session:
                     pass
@@ -1343,7 +1354,7 @@ class TestIPythonCodeModeConfiguration:
         agent = Agent(
             capabilities=[
                 LocalWorkspace(tmp_path),
-                WorkspaceCapability(_SandboxBackend(tmp_path)),
+                _SuppliesBackend(_SandboxBackend(tmp_path)),
                 IPythonCodeMode(kernel=kernel),
             ],
         )
@@ -1381,9 +1392,7 @@ class TestIPythonCodeModeConfiguration:
         marker = tmp_path / 'marker.txt'
         code = _marker_code(marker)
         child = Agent(_scripted(code), name='worker', capabilities=[IPythonCodeMode(kernel=kernel)])
-        agent = Agent(
-            capabilities=[WorkspaceCapability(_SandboxBackend(tmp_path)), SubAgents(agents=[SubAgent(child)])]
-        )
+        agent = Agent(capabilities=[_SuppliesBackend(_SandboxBackend(tmp_path)), SubAgents(agents=[SubAgent(child)])])
         events: list[RealtimeCodecEvent] = [
             ToolCall(
                 tool_call_id='tc_1', tool_name='delegate_task', args=json.dumps({'agent_name': 'worker', 'task': 'go'})
@@ -1436,7 +1445,7 @@ class TestIPythonCodeModeConfiguration:
             await agent.run('Hi', workspace=_MisreportingWorkspace(_SandboxBackend(tmp_path)))
         assert str(exc_info.value) == snapshot(
             '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with this workspace. '
-            'The workspace reports no environment. Run it with no workspace instead.'
+            'The workspace reports no environment. Use `CodeMode` to run code in a sandbox instead.'
         )
 
     async def test_an_explicit_unavailable_workspace_is_refused(self, kernel: IPythonKernel) -> None:
@@ -1449,7 +1458,7 @@ class TestIPythonCodeModeConfiguration:
             await agent.run('Hi', workspace=UnavailableWorkspace('No workspace on purpose.'))
         assert str(exc_info.value) == snapshot(
             '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with this workspace. '
-            'No workspace on purpose. Run it with no workspace instead.'
+            'No workspace on purpose. Use `CodeMode` to run code in a sandbox instead.'
         )
 
     async def test_a_windows_workspace_runs_code(self, kernel: IPythonKernel, tmp_path: Path) -> None:
