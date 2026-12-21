@@ -3725,7 +3725,8 @@ class TestSamplingSystemPromptAuthority:
     """A sampling request's system prompt gets no more authority than the capability that connects to the server.
 
     Not VCR tests: what they pin is the channel the server's system prompt reaches the sampling model on, a system
-    message or framed data, which a `FunctionModel` sampling model shows offline without a provider exchange.
+    message or framed data, or that the request is refused when it arrives outside any run, which a `FunctionModel`
+    sampling model shows offline without a provider exchange.
     """
 
     async def test_a_lowered_capabilitys_server_system_prompt_is_framed_data(self):
