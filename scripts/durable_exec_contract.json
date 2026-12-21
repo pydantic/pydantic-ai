@@ -5963,17 +5963,6 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>"
       ]
     },
-    "BaseToolReturnPart.ui_visibility": {
-      "engines": [
-        "prefect"
-      ],
-      "kinds": [
-        "attribute_read"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
-      ]
-    },
     "BinaryContent": {
       "engines": [
         "prefect"
@@ -6142,7 +6131,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_request_part_fields"
       ]
     },
     "CapabilityPart.source": {
@@ -6153,7 +6142,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_request_part_fields"
       ]
     },
     "CapabilitySource": {
@@ -6992,7 +6981,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_request_part_fields"
       ]
     },
     "TextPartDelta.provider_details": {
@@ -7185,7 +7174,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_request_part_fields"
       ]
     },
     "ToolReturnPart.source": {
@@ -7196,7 +7185,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_request_part_fields"
       ]
     },
     "ToolsetInstructionSource": {

@@ -65,13 +65,13 @@ from .messages import (
     UserSource,
     WorkspaceSource,
     _CapabilityContentPart,  # pyright: ignore[reportPrivateUsage]
+    _CapabilityInstructionPart,  # pyright: ignore[reportPrivateUsage]
     _CapabilityInstructionsPart,  # pyright: ignore[reportPrivateUsage]
     _context_element,  # pyright: ignore[reportPrivateUsage]
     _ConversationSummaryPart,  # pyright: ignore[reportPrivateUsage]
     _is_lowered_system_prompt,  # pyright: ignore[reportPrivateUsage]
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
     _RenderedStatePart,  # pyright: ignore[reportPrivateUsage]
-    _system_prompt_as_instruction,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
     _withdrawal_text,  # pyright: ignore[reportPrivateUsage]
 )
@@ -80,6 +80,23 @@ from .messages import (
 def has_capability_parts(messages: Sequence[ModelMessage]) -> bool:
     """Whether any request in `messages` holds a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]."""
     return any(_has_capability_parts(message) for message in messages)
+
+
+def system_prompt_as_instruction(part: SystemPromptPart, source: CapabilityPartSource) -> _CapabilityInstructionPart:
+    """`part`, a system prompt below `'operator'`, as the instruction part from `source` it reaches the model as.
+
+    That renders as framed data at `source`'s authority, never as a system message. What it keeps of `part` is its text,
+    `scope`, `metadata` and timestamp; its `context_id`, which would let it replace the application's own context,
+    doesn't survive.
+    """
+    return _CapabilityInstructionPart(
+        # Safe for text the operator didn't write: the source is below operator authority, so it renders as data.
+        content=OperatorText(part.content),
+        source=source,
+        scope=part.scope,
+        metadata=part.metadata,
+        timestamp=part.timestamp,
+    )
 
 
 def _is_lowered_system_prompt_part(part: ModelRequestPart) -> TypeGuard[SystemPromptPart]:
@@ -103,7 +120,7 @@ def system_prompts_below_operator_as_data(messages: Sequence[ModelMessage]) -> l
         replace(
             m,
             parts=[
-                _system_prompt_as_instruction(part, part.source) if _is_lowered_system_prompt_part(part) else part
+                system_prompt_as_instruction(part, part.source) if _is_lowered_system_prompt_part(part) else part
                 for part in m.parts
             ],
         )

@@ -13,7 +13,7 @@ agent run that code starts, runs in `operator_scope()` instead.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
@@ -30,7 +30,7 @@ def running_capability() -> tuple[str, Authority] | None:
 
 
 @contextmanager
-def capability_code(running: tuple[str, Authority] | None) -> Iterator[None]:
+def capability_code(running: tuple[str, Authority] | None) -> Generator[None]:
     """Run what's inside as the code of `running`: a capability's id and authority below `'operator'`, or the operator.
 
     Restored by setting the value that was current before rather than with a `reset` token: a tool coroutine that's
@@ -48,7 +48,7 @@ def capability_code(running: tuple[str, Authority] | None) -> Iterator[None]:
 
 
 @contextmanager
-def operator_scope() -> Iterator[None]:
+def operator_scope() -> Generator[None]:
     """Run what's inside as the framework's or the application's own code, whatever capability's code is running."""
     with capability_code(None):
         yield

@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, SupportsIndex, TypeAl
 from pydantic import Discriminator, Field
 
 from ._appended_messages import append_to_history
-from ._capability_parts import demote_operator_lookalike_state, operator_voice_lookalike
+from ._capability_parts import demote_operator_lookalike_state, operator_voice_lookalike, system_prompt_as_instruction
 from ._capability_state import CapabilityStateWrite, StateCopies
 from ._framing import resembles_frame
 from ._utils import fill_run_metadata, is_str_dict
@@ -60,7 +60,6 @@ from .messages import (
     _is_unsourced,  # pyright: ignore[reportPrivateUsage]
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_text,  # pyright: ignore[reportPrivateUsage]
-    _system_prompt_as_instruction,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
 )
 
@@ -277,7 +276,7 @@ def within_ceiling(part: ModelRequestPart, capability_id: str, ceiling: Authorit
         case SystemPromptPart():
             # One a capability with less authority still built keeps its own source: lowering never raises.
             lowest = part.source if _lower_authority(part.source.authority, ceiling) != ceiling else source
-            return _system_prompt_as_instruction(part, lowest)
+            return system_prompt_as_instruction(part, lowest)
         case UserPromptPart():
             if ceiling == 'none':
                 return _CapabilityContentPart(content=part.content, source=source, timestamp=part.timestamp)

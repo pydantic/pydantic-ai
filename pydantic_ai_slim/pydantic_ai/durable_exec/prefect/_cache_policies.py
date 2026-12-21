@@ -380,15 +380,21 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
         unset.add('pricing_provider')
     if isinstance(obj, ToolDefinition):
         unset |= _unset_newer_tool_definition_fields(obj)
+    unset |= _unset_newer_request_part_fields(obj)
+    return frozenset(unset)
+
+
+def _unset_newer_request_part_fields(obj: object) -> set[str]:
+    """The fields of `_unset_newer_fields` that only a request part has."""
     if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
-        unset.add('answered_by')
+        return {'answered_by'}
     if isinstance(obj, CapabilityPart) and obj.compaction_survival is None:
         # A set policy stays in the key: it decides which parts later requests carry after a compaction.
-        unset.add('compaction_survival')
+        return {'compaction_survival'}
     if isinstance(obj, SystemPromptPart) and isinstance(obj.source, OperatorSource):
         # A lowered system prompt's stays in the key: it's sent as framed data rather than as a system message.
-        unset.add('source')
-    return frozenset(unset)
+        return {'source'}
+    return set()
 
 
 def _unset_newer_tool_definition_fields(tool: ToolDefinition) -> set[str]:

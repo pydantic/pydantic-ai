@@ -6606,23 +6606,6 @@ def _lowered_system_prompt(
     )
 
 
-def _system_prompt_as_instruction(part: SystemPromptPart, source: CapabilityPartSource) -> _CapabilityInstructionPart:
-    """`part`, a system prompt below `'operator'`, as the instruction part from `source` it reaches the model as.
-
-    That renders as framed data at `source`'s authority, never as a system message. What it keeps of `part` is its text,
-    `scope`, `metadata` and timestamp; its `context_id`, which would let it replace the application's own context,
-    doesn't survive.
-    """
-    return _CapabilityInstructionPart(
-        # Safe for text the operator didn't write: the source is below operator authority, so it renders as data.
-        content=OperatorText(part.content),
-        source=source,
-        scope=part.scope,
-        metadata=part.metadata,
-        timestamp=part.timestamp,
-    )
-
-
 def _is_lowered_system_prompt(part: ModelRequestPart) -> TypeGuard[_CapabilityInstructionPart]:
     """Whether `part` is a stored system prompt that `sanitize_messages` lowered, not one a capability enqueued."""
     return isinstance(part, _CapabilityInstructionPart) and (

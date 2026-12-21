@@ -58,7 +58,7 @@ import pytest
 from pydantic_core import to_jsonable_python
 
 from pydantic_ai import Agent, ModelRequestNode, ModelRetry, RunContext, ToolOutput
-from pydantic_ai.capabilities import AbstractCapability, Capability
+from pydantic_ai.capabilities import AbstractCapability, AgentNode, Capability
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.messages import (
     INTERRUPTED_TOOL_RETURN_CONTENT,
@@ -758,9 +758,9 @@ class _RequestScopedReminder(AbstractCapability[None]):
 class _LoweredSystemPrompt(AbstractCapability[None]):
     """Adds a system prompt to each run's first request from a node hook, so it's built as this capability's code."""
 
-    async def before_node_run(self, ctx: RunContext[None], *, node: Any) -> Any:
+    async def before_node_run(self, ctx: RunContext[None], *, node: AgentNode[None]) -> AgentNode[None]:
         if isinstance(node, ModelRequestNode) and any(isinstance(p, UserPromptPart) for p in node.request.parts):
-            node.request.parts.append(SystemPromptPart('Planner notes: answer in one line.'))
+            node.request.parts = [*node.request.parts, SystemPromptPart('Planner notes: answer in one line.')]
         return node
 
 
@@ -845,6 +845,9 @@ _UNANSWERED_STORED_TAIL = (
     "a stored history that ends with an unanswered request, as a failed run's saved history does, gets it again "
     "from the client, which merges it with its new message into one request carrying only the new message's UI "
     "id, so `manage_message_history='server'` can't tell it was resubmitted; tracked on #11031"
+)
+_ALL_LOAD: tuple[tuple[Property, Path, Protocol], ...] = tuple(
+    ('load', path, protocol) for path in PATHS for protocol in PROTOCOLS
 )
 _ALL_SERVER_WIRE: tuple[tuple[Property, Path, Protocol], ...] = tuple(
     ('server_wire', path, protocol) for path in PATHS for protocol in PROTOCOLS
@@ -1106,7 +1109,7 @@ SCENARIOS = [
         adapter_kwargs={'manage_system_prompt': 'client'},
         gaps=_gaps(
             _LOWERED_SYSTEM_PROMPT,
-            *(('load', path, protocol) for path in PATHS for protocol in PROTOCOLS),
+            *_ALL_LOAD,
             *_ALL_WIRE,
         ),
     ),
