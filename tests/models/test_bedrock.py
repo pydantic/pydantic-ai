@@ -6764,67 +6764,100 @@ async def test_bedrock_cache_messages_keeps_existing_previous_request_cache_poin
     ]
 
 
-async def test_bedrock_ergo_cache_instructions_only(allow_model_requests: None, bedrock_provider: BedrockProvider):
+def _capture_ergo_converse_kwargs(mocker: MockerFixture, model: BedrockConverseModel) -> list[dict[str, Any]]:
+    """Capture Converse request kwargs through the public run path, answering with a canned text response.
+
+    Mocked because the positive live system-checkpoint path is pinned by probe (a cassette needs a live recording);
+    these tests pin the offline suppression side of the wire shape.
+    """
+    captured: list[dict[str, Any]] = []
+
+    def converse(**kwargs: Any) -> dict[str, Any]:
+        captured.append(kwargs)
+        return {
+            'output': {'message': {'role': 'assistant', 'content': [{'text': 'ok'}]}},
+            'stopReason': 'end_turn',
+            'usage': {'inputTokens': 1, 'outputTokens': 1, 'totalTokens': 2},
+        }
+
+    stream_bedrock_converse_mock(mocker, model.client)
+    mocker.patch.object(model.client, 'converse', side_effect=converse)
+    return captured
+
+
+async def test_bedrock_ergo_cache_instructions_only(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, mocker: MockerFixture
+):
     """Ergo places an instruction cache point from the legacy setting; the tool-definition setting stays inert.
 
-    A live probe confirmed the system checkpoint; a combined system+tools request was rejected by Bedrock, so
+    Offline on purpose: this pins the suppression side of the wire shape through the public run path. The accepted
+    system checkpoint was verified by a live probe; a combined system+tools request was rejected by Bedrock, so
     tool caching stays off pending a tools-only probe.
     """
     model = BedrockConverseModel('global.amazon.ergo-1.0', provider=bedrock_provider)
-    params = ModelRequestParameters(function_tools=[ToolDefinition(name='tool_one')])
+    agent = Agent(model, instructions='System instructions.')
 
-    messages: list[ModelMessage] = [
-        ModelRequest(parts=[SystemPromptPart(content='System instructions.'), UserPromptPart(content='Hi!')])
-    ]
-    system_prompt, _ = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
-        messages, ModelRequestParameters(), BedrockModelSettings(bedrock_cache_instructions=True)
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        return f'Sunny in {city}'
+
+    sent_requests = _capture_ergo_converse_kwargs(mocker, model)
+    await agent.run(
+        'Hi!',
+        model_settings=BedrockModelSettings(bedrock_cache_instructions=True, bedrock_cache_tool_definitions=True),
     )
-    assert system_prompt == [{'text': 'System instructions.'}, {'cachePoint': {'type': 'default'}}]
 
-    tool_config = model._map_tool_config(  # pyright: ignore[reportPrivateUsage]
-        params, BedrockModelSettings(bedrock_cache_tool_definitions=True), []
-    )
-    assert tool_config and all('cachePoint' not in tool for tool in tool_config['tools'])
+    [sent] = sent_requests
+    assert [block for block in sent['system'] if 'cachePoint' in block] == [{'cachePoint': {'type': 'default'}}]
+    assert sent['toolConfig']['tools']
+    assert all('cachePoint' not in tool for tool in sent['toolConfig']['tools'])
 
 
-async def test_bedrock_ergo_cache_unified_setting(allow_model_requests: None, bedrock_provider: BedrockProvider):
-    """The unified `cache=True` reaches only Ergo's instruction checkpoint, without a `ttl`."""
+@pytest.mark.parametrize('cache', [True, '1h'], ids=['true', '1h'])
+async def test_bedrock_ergo_cache_unified_setting(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, mocker: MockerFixture, cache: Literal[True, '1h']
+):
+    """The unified `cache` reaches only Ergo's instruction checkpoint, without a `ttl` even when `'1h'` is requested."""
     model = BedrockConverseModel('us.amazon.ergo-1.0', provider=bedrock_provider)
-    params = ModelRequestParameters(function_tools=[ToolDefinition(name='tool_one')])
-    settings, params = model.prepare_request(ModelSettings(cache=True), params)
-    bedrock_settings = cast(BedrockModelSettings, settings or {})
+    agent = Agent(model, instructions='System instructions.')
 
-    messages: list[ModelMessage] = [
-        ModelRequest(parts=[SystemPromptPart(content='System instructions.'), UserPromptPart(content='Hi!')])
-    ]
-    system_prompt, _ = await model._map_messages(messages, params, bedrock_settings)  # pyright: ignore[reportPrivateUsage]
-    assert system_prompt == [{'text': 'System instructions.'}, {'cachePoint': {'type': 'default'}}]
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        return f'Sunny in {city}'
 
-    tool_config = model._map_tool_config(params, bedrock_settings, [])  # pyright: ignore[reportPrivateUsage]
-    assert tool_config and all('cachePoint' not in tool for tool in tool_config['tools'])
+    sent_requests = _capture_ergo_converse_kwargs(mocker, model)
+    await agent.run('Hi!', model_settings=ModelSettings(cache=cache))
+
+    [sent] = sent_requests
+    assert [block for block in sent['system'] if 'cachePoint' in block] == [{'cachePoint': {'type': 'default'}}]
+    assert sent['toolConfig']['tools']
+    assert all('cachePoint' not in tool for tool in sent['toolConfig']['tools'])
 
 
 async def test_bedrock_ergo_cache_messages_and_markers_stay_inert(
-    allow_model_requests: None, bedrock_provider: BedrockProvider
+    allow_model_requests: None, bedrock_provider: BedrockProvider, mocker: MockerFixture
 ):
-    """Message checkpoints, user `CachePoint` markers, and TTL emission stay disabled for Ergo pending live probes."""
-    model = BedrockConverseModel('global.amazon.ergo-1.0', provider=bedrock_provider)
+    """Message checkpoints and user `CachePoint` markers stay inert for Ergo; the instruction checkpoint still sends.
 
-    messages_with_marker: list[ModelMessage] = [
+    Offline on purpose, as in `test_bedrock_ergo_cache_instructions_only`: this pins suppression through the public
+    run path rather than the live API.
+    """
+    model = BedrockConverseModel('global.amazon.ergo-1.0', provider=bedrock_provider)
+    agent = Agent(model, instructions='System instructions.')
+    messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content=['First chunk', CachePoint(ttl='5m'), 'Question'])])
     ]
-    _, bedrock_messages = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
-        messages_with_marker, ModelRequestParameters(), BedrockModelSettings(bedrock_cache_messages=True)
-    )
-    assert bedrock_messages[0]['content'] == [{'text': 'First chunk'}, {'text': 'Question'}]
 
-    messages_with_system: list[ModelMessage] = [
-        ModelRequest(parts=[SystemPromptPart(content='System instructions.'), UserPromptPart(content='Hi!')])
-    ]
-    system_prompt, _ = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
-        messages_with_system, ModelRequestParameters(), BedrockModelSettings(bedrock_cache_instructions=True)
+    sent_requests = _capture_ergo_converse_kwargs(mocker, model)
+    await agent.run(
+        'Question',
+        message_history=messages,
+        model_settings=BedrockModelSettings(bedrock_cache_instructions=True, bedrock_cache_messages=True),
     )
-    assert system_prompt == [{'text': 'System instructions.'}, {'cachePoint': {'type': 'default'}}]
+
+    [sent] = sent_requests
+    assert [block for block in sent['system'] if 'cachePoint' in block] == [{'cachePoint': {'type': 'default'}}]
+    assert all('cachePoint' not in block for message in sent['messages'] for block in message['content'])
 
 
 async def test_unified_cache_tool_points_skipped_for_nova(

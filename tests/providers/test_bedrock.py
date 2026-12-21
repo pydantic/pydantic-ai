@@ -1214,6 +1214,17 @@ def test_ergo_profile_supports_native_output(model_name: str) -> None:
     assert profile.get('supports_json_schema_output') is True
 
 
+@pytest.mark.parametrize('model_name', ['global.amazon.ergo-1.0', 'us.amazon.ergo-1.0'])
+def test_ergo_profile_caching_flags(model_name: str) -> None:
+    """Ergo caches instructions only: tool, message and marker caching stay off pending a tools-only probe."""
+    profile = BedrockProvider.model_profile(model_name)
+    assert profile is not None
+    assert profile.get('supports_cache') is True
+    assert profile.get('bedrock_supports_instruction_caching') is True
+    assert not profile.get('bedrock_supports_prompt_caching')
+    assert not profile.get('bedrock_supports_tool_caching')
+
+
 @pytest.mark.parametrize(
     ('model_name', 'video'),
     [

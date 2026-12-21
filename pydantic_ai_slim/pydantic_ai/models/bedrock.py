@@ -1097,8 +1097,9 @@ class BedrockConverseModel(Model[BaseClient]):
 
     @property
     def _supports_instruction_caching(self) -> bool:
-        # Instruction checkpoints are gated separately from message checkpoints: models that cache
-        # system prompts and tool definitions but not whole message turns set
+        # Instruction checkpoints are gated independently of `bedrock_supports_prompt_caching` (message-turn
+        # checkpoints and user `CachePoint` markers); tool definitions are gated separately by
+        # `bedrock_supports_tool_caching`. A model that caches system prompts but not whole message turns sets
         # `bedrock_supports_instruction_caching` without `bedrock_supports_prompt_caching`.
         return self.profile.get(
             'bedrock_supports_instruction_caching',

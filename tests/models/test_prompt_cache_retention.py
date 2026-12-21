@@ -175,6 +175,21 @@ def test_anthropic_resolve_cache_retention_biases_high() -> None:
             None,
         ),
         (
+            {'bedrock_cache_instructions': True},
+            {'bedrock_supports_instruction_caching': True},
+            timedelta(minutes=5),
+        ),
+        (
+            {'bedrock_cache_instructions': '1h'},
+            {'bedrock_supports_instruction_caching': True},
+            timedelta(hours=1),
+        ),
+        (
+            {'bedrock_cache_instructions': '1h'},
+            {'bedrock_supports_prompt_caching': True, 'bedrock_supports_instruction_caching': False},
+            None,
+        ),
+        (
             {'bedrock_cache_tool_definitions': '1h'},
             {'bedrock_supports_tool_caching': False},
             None,
