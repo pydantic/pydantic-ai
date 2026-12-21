@@ -985,10 +985,12 @@ def _ending_with(marker: str, capture: str, token: str, args: list[str]) -> list
     """`args` run under a `sh` that reports their stdout, a `marker` line, then their stderr, all on stdout.
 
     The `sh` first reads stdin to its EOF, which the client sends once its socket is open: output
-    printed before the client's stream attaches is lost, beyond a short replay. With a `token`, stdin
-    carries `_env_on_stdin`'s words, which must end with it: they become the start of the command, so
-    it runs under `env`. Without the token at the end, the environment didn't arrive whole, and the
-    `sh` exits 125 without running the command rather than run it without its environment.
+    printed before the client's stream attaches is lost, beyond a short replay. Unless the `token` is
+    `-` (no environment), stdin carries `_env_on_stdin`'s words, which must end with it: they become the
+    start of the command, so it runs under `env`. Without the token at the end, the environment didn't
+    arrive whole, and the `sh` exits 125 without running the command rather than run it without its
+    environment. The token is never empty: the exec URL carries argv as query values, and an empty one
+    can be dropped on the way.
 
     The live Sprite's stderr stream is not dependable: the same command's stderr arrived on the stderr
     stream in one run and on the stdout stream in the next, whole lines included (2026-09-25), while
@@ -1001,8 +1003,8 @@ def _ending_with(marker: str, capture: str, token: str, args: list[str]) -> list
     """
     script = (
         'env_words=$(cat); err=$1; token=$2; shift 2; '
-        'if [ -n "$token" ]; then case $env_words in '
-        "*\" $token\") words=${env_words%\" $token\"}; eval \"set -- $words\"' \"$@\"';; "
+        'if [ "$token" != - ]; then case $env_words in '
+        '*" $token") words=${env_words%" $token"}; eval "set -- $words"\' "$@"\';; '
         "*) echo 'the environment of the command did not arrive on stdin, so it did not run' >&2; exit 125;; "
         'esac; fi; unset env_words words; '
         ': >"$err" || exit 125; '
@@ -1029,7 +1031,7 @@ def _env_on_stdin(env: dict[str, str]) -> tuple[bytes | None, str]:
     on stdin because the exec API takes argv in its WebSocket URL, which proxies and request logs record.
     """
     if not env:
-        return None, ''
+        return None, '-'
     for key, value in env.items():
         if not key or '=' in key or '\0' in key or '\0' in value:
             raise ValueError(
