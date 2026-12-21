@@ -1429,6 +1429,20 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     def durable_traits(self) -> DurableTraits:
         return DurableTraits(replay_patches=(LABELLED_UNION_SECRETS_PATCH,))
 
+    def _run_start_replay_patches(self, ctx: RunContext[AgentDepsT]) -> tuple[str, ...]:
+        # Collected beside `durable_traits()` at run start, so a subclass overriding the traits without
+        # calling `super()` cannot drop this patch: it declared no traits before this patch existed. The
+        # condition is this base class's own, inlined here rather than asked through `_needs_replay_patch`.
+        transports = self.get_durable_operation_backend().parameter_transports
+        if transports._function_args_checked_on_replay and any(  # pyright: ignore[reportPrivateUsage]
+            tool.function_schema.takes_labelled_secrets
+            for registered in self._toolsets_by_id.values()
+            if isinstance(toolset := registered.wrapped, FunctionToolset)
+            for tool in toolset.tools.values()
+        ):
+            return (LABELLED_UNION_SECRETS_PATCH,)
+        return ()
+
     def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
         if patch_id != LABELLED_UNION_SECRETS_PATCH:
             return super()._needs_replay_patch(ctx, patch_id)

@@ -365,6 +365,9 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
         return self.wrapped._needs_replay_patch(ctx, patch_id)
 
+    def _run_start_replay_patches(self, ctx: RunContext[AgentDepsT]) -> tuple[str, ...]:
+        return self.wrapped._run_start_replay_patches(ctx)
+
     def durable_traits(self) -> DurableTraits:
         # `safe_at_runtime` covers what the wrapper itself contributes, so a wrapper that is safe overrides this.
         return replace(self.wrapped.durable_traits(), safe_at_runtime=False)

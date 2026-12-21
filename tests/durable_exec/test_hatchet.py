@@ -11,7 +11,7 @@ import dataclasses
 import json
 import queue
 import re
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -229,13 +229,13 @@ class Scenario:
     """What each execution of the durable task returned, so a test can wait for a replay to finish."""
 
 
-@dataclass
+@dataclass(kw_only=True)
 class LabelledSecretScenario(Scenario):
     """A labelled-secret scenario whose agent a test upgrades in place from a schema built as `main` built it."""
 
-    agent: Agent[Any, Any]
+    agent: Agent[None, str]
     plain_run: Standalone[Prompt, dict[str, Any]]
-    tool_fn: Any
+    tool_fn: Callable[..., Awaitable[str]]
 
 
 @dataclass
@@ -1559,15 +1559,6 @@ async def test_replay_patch_added_before_a_recorded_marker_is_not_taken(app: App
     ]
 
 
-_LABELLED_SECRET_SCHEMA_FIELDS = (
-    'secret_parameter_serializers',
-    'labelled_secret_parameters',
-    'masked_secret_bytes_parameters',
-    'secret_moving_parameters',
-    'secret_bytes_modes',
-)
-
-
 async def test_labelled_union_secret_replay_of_run_recorded_before_the_patch(app: App):
     """A run recorded with the mask replays on code that reveals the secret, and a fresh run records one marker.
 
@@ -1593,9 +1584,18 @@ async def test_labelled_union_secret_replay_of_run_recorded_before_the_patch(app
     upgraded = fs.function_schema(scenario.tool_fn, GenerateToolJsonSchema)
     assert upgraded.labelled_secret_parameters == {'choice'}
     assert not schema.secret_parameter_serializers
-    saved = {name: getattr(schema, name) for name in _LABELLED_SECRET_SCHEMA_FIELDS}
-    for name in _LABELLED_SECRET_SCHEMA_FIELDS:
-        setattr(schema, name, getattr(upgraded, name))
+    saved_secret_serializers = schema.secret_parameter_serializers
+    saved_labelled = schema.labelled_secret_parameters
+    saved_masked_bytes = schema.masked_secret_bytes_parameters
+    saved_unrevealed = schema.unrevealed_labelled_secret_parameters
+    saved_moving = schema.secret_moving_parameters
+    saved_bytes_modes = schema.secret_bytes_modes
+    schema.secret_parameter_serializers = upgraded.secret_parameter_serializers
+    schema.labelled_secret_parameters = upgraded.labelled_secret_parameters
+    schema.masked_secret_bytes_parameters = upgraded.masked_secret_bytes_parameters
+    schema.unrevealed_labelled_secret_parameters = upgraded.unrevealed_labelled_secret_parameters
+    schema.secret_moving_parameters = upgraded.secret_moving_parameters
+    schema.secret_bytes_modes = upgraded.secret_bytes_modes
     try:
         scenario.calls.clear()
         await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
@@ -1639,8 +1639,12 @@ async def test_labelled_union_secret_replay_of_run_recorded_before_the_patch(app
             (entry.node_id, entry.kind.value) for entry in fresh_log
         ]
     finally:
-        for name, value in saved.items():
-            setattr(schema, name, value)
+        schema.secret_parameter_serializers = saved_secret_serializers
+        schema.labelled_secret_parameters = saved_labelled
+        schema.masked_secret_bytes_parameters = saved_masked_bytes
+        schema.unrevealed_labelled_secret_parameters = saved_unrevealed
+        schema.secret_moving_parameters = saved_moving
+        schema.secret_bytes_modes = saved_bytes_modes
 
     plain_ref = await start(scenario.plain_run, 'labelled secret unaffected')
     await finished_in_olap(app.hatchet, plain_ref.workflow_run_id)
@@ -2760,8 +2764,9 @@ def _build_labelled_secret_replay(hatchet: Hatchet) -> LabelledSecretScenario:
     """Agents whose labelled-secret tool's schema a test swaps for the one the fixed search builds.
 
     The labelled agent is built with labelled unions never searched, as `main` built it, so a run recorded
-    with it hands the tool the mask and asks no patch. Its model sends two labelled-secret calls in one
-    response, which is where a patch first asked at a tool call could race; the run-start ask cannot.
+    with it hands the tool the mask and asks no patch. Its model sends a plain call first, then two
+    labelled-secret calls in one response, which is where a patch first asked at a tool call could race; the
+    run-start ask cannot, and the plain call first makes a gated-off replay fail promptly either way.
     """
     calls: list[str] = []
 
@@ -2777,9 +2782,9 @@ def _build_labelled_secret_replay(hatchet: Hatchet) -> LabelledSecretScenario:
             return ModelResponse(parts=[TextPart('done')])
         return ModelResponse(
             parts=[
-                ToolCallPart('use_key', {'choice': {'kind': 'b', 'key': 'dummy-replay-1'}}, tool_call_id='c1'),
-                ToolCallPart('use_key', {'choice': {'kind': 'a', 'key': 'dummy-replay-2'}}, tool_call_id='c2'),
-                ToolCallPart('plain', {'note': 'n'}, tool_call_id='c3'),
+                ToolCallPart('plain', {'note': 'n'}, tool_call_id='c1'),
+                ToolCallPart('use_key', {'choice': {'kind': 'b', 'key': 'dummy-replay-1'}}, tool_call_id='c2'),
+                ToolCallPart('use_key', {'choice': {'kind': 'a', 'key': 'dummy-replay-2'}}, tool_call_id='c3'),
             ]
         )
 
@@ -2790,7 +2795,13 @@ def _build_labelled_secret_replay(hatchet: Hatchet) -> LabelledSecretScenario:
 
     design_search = fs._contains_schema  # pyright: ignore[reportPrivateUsage]
 
-    def main_search(schema: Any, matches: Any, definitions: Any, seen: Any, labelled: bool = False) -> bool:
+    def main_search(
+        schema: Any,
+        matches: Callable[[dict[str, Any]], bool],
+        definitions: dict[str, Any],
+        seen: set[str],
+        labelled: bool = False,
+    ) -> bool:
         return design_search(schema, matches, definitions, seen, False)
 
     fs._contains_schema = main_search  # pyright: ignore[reportPrivateUsage]

@@ -4487,6 +4487,13 @@ class CustomPatchDurability(CheckingPatchDurability):
         return DurableTraits(replay_patches=(*super().durable_traits().replay_patches, 'custom:durable_test'))
 
 
+class OwnTraitsDurability(CheckingPatchDurability):
+    """A durability overriding its traits without `super()`, as one written before the labelled patch existed."""
+
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(replay_patches=('custom:own_traits',))
+
+
 class RelocatesAgentTools(AbstractCapability[None]):
     """Moves the agent's tools behind a tool of its own, as code mode and a tool bridge do."""
 
@@ -4630,6 +4637,31 @@ async def test_a_durability_subclass_patch_is_asked_without_a_gated_tool() -> No
     units = _units(agent, CustomPatchDurability)
     assert 'patch:custom:durable_test' in units
     assert 'patch:pydantic_ai:labelled_union_secrets' not in units
+
+
+async def test_labelled_union_secrets_patch_asked_at_run_start_despite_a_traits_override_without_super() -> None:
+    """A subclass overriding `durable_traits()` without `super()` still asks the labelled-secrets patch at run start.
+
+    It declared no traits before that patch existed, so the run collects the patch from a private place beside
+    the traits it declares. Not a VCR test: it observes the patches an engine is asked in-process.
+    """
+    agent = Agent(
+        FunctionModel(_call_every_tool),
+        name='labelled_secrets_patch_own_traits',
+        deps_type=type(None),
+        toolsets=[FunctionToolset([Tool(_adds_gated_wrapper_tool, name='gated_tool')], id='tools')],
+        capabilities=[OwnTraitsDurability()],
+    )
+
+    result = await agent.run('go')
+
+    assert result.output == 'gated_tool=ok'
+    units = _units(agent, OwnTraitsDurability)
+    assert 'patch:custom:own_traits' in units
+    assert units.count('patch:pydantic_ai:labelled_union_secrets') == 1
+    assert units.index('patch:pydantic_ai:labelled_union_secrets') < units.index(
+        'labelled_secrets_patch_own_traits__model.request'
+    )
 
 
 @pytest.mark.parametrize(

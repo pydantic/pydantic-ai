@@ -492,6 +492,17 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     and would only mistake for one of their own.
     """
 
+    def _run_start_replay_patches(self, ctx: RunContext[AgentDepsT]) -> tuple[str, ...]:
+        """Replay patches this capability must ask at the start of a run, whether or not it declares them.
+
+        Internal, in-tree only. Read beside `durable_traits().replay_patches` when a run asks its patches, from
+        this private place rather than the traits a subclass may override without calling `super()`: before this
+        change such a subclass declared no traits at all, so nothing it declares can drop a patch its base
+        durability capability needs asked at run start. Each returned patch is asked only where
+        `_needs_replay_patch` says this run can use it.
+        """
+        return ()
+
     def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
         """Whether this run can use a declared patch. Checked before concurrent `for_run` hooks.
 
