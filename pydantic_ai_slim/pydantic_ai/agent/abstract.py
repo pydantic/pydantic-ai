@@ -2422,7 +2422,11 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         if parts:
             request = _agent_graph.final_tool_results_request(parts, graph_ctx.state, final_result.output)
             messages.append(request)
-            node._streamed_tool_results = (stream.response.tool_calls, request)  # pyright: ignore[reportPrivateUsage]
+            from ..durable_exec._base import STREAMED_TOOL_RESULTS_PATCH
+            from ..durable_exec._patches import replay_patched
+
+            if await replay_patched(_agent_graph.build_run_context(graph_ctx), STREAMED_TOOL_RESULTS_PATCH):
+                node._streamed_tool_results = (stream.response.tool_calls, request)  # pyright: ignore[reportPrivateUsage]
 
         # Like `next()`, but events emitted as the run ends also reach `event_stream_handler`.
         # Content queued at a deferred pause is recorded as the run ends, after `messages`

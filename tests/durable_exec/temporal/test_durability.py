@@ -244,6 +244,12 @@ try:
     from pydantic_ai.durable_exec.temporal._toolset import CallToolParams
     from pydantic_ai.durable_exec.temporal._transports import _EventStreamHandlerTransport
 
+    from .main_recorded_streamed_tool_results import (
+        MAIN_RECORDED_STREAMED_TOOL_RESULTS_HISTORY,
+        MAIN_RECORDED_STREAMED_TOOL_RESULTS_WORKFLOW_ID,
+        MainRecordedStreamedToolResultsWorkflow,
+        main_recorded_streamed_tool_results_agent,
+    )
     from .main_recorded_wrapped_hook import (
         MAIN_RECORDED_WRAPPED_HOOK_HISTORY,
         MAIN_RECORDED_WRAPPED_HOOK_WORKFLOW_ID,
@@ -4612,6 +4618,42 @@ async def test_a_wrapped_hook_recorded_inline_replays(monkeypatch: pytest.Monkey
     replay = await _wrapped_hook_replayer(MainRecordedWrappedHookWorkflow).replay_workflow(
         history, raise_on_replay_failure=False
     )
+    assert isinstance(replay.replay_failure, NondeterminismError)
+
+
+async def test_a_streamed_tool_results_history_recorded_on_main_replays(monkeypatch: pytest.MonkeyPatch):
+    """A history whose streamed run held no tool-return request on `main` replays with the gate.
+
+    The history was recorded on `main` at 0d0c41220f with `main_recorded_streamed_tool_results.py`, not with this
+    code, which a history recorded in the test itself would be. It continues from the history captured from
+    `run_stream()`, ending on the unanswered streamed calls, so the continuation re-runs them. Committing the tool
+    results on replay would call the model where the history has the tool calls, a non-determinism error.
+    """
+    from pydantic_ai.durable_exec._base import STREAMED_TOOL_RESULTS_PATCH
+
+    history = WorkflowHistory.from_json(
+        MAIN_RECORDED_STREAMED_TOOL_RESULTS_WORKFLOW_ID,
+        MAIN_RECORDED_STREAMED_TOOL_RESULTS_HISTORY.read_text(),
+    )
+    assert STREAMED_TOOL_RESULTS_PATCH not in _patch_ids(history)
+
+    def replayer() -> Replayer:
+        return Replayer(
+            workflows=[MainRecordedStreamedToolResultsWorkflow],
+            workflow_runner=UnsandboxedWorkflowRunner(),
+            plugins=[PydanticAIPlugin(), AgentPlugin(main_recorded_streamed_tool_results_agent)],
+        )
+
+    replay = await replayer().replay_workflow(history)
+    assert replay.replay_failure is None
+
+    real_replay_patched = replay_patched
+
+    async def ungated(ctx: RunContext[None], patch_id: str) -> bool:
+        return patch_id == STREAMED_TOOL_RESULTS_PATCH or await real_replay_patched(ctx, patch_id)
+
+    monkeypatch.setattr('pydantic_ai.durable_exec._patches.replay_patched', ungated)
+    replay = await replayer().replay_workflow(history, raise_on_replay_failure=False)
     assert isinstance(replay.replay_failure, NondeterminismError)
 
 

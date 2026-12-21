@@ -65,6 +65,7 @@ from pydantic_ai import (
     ToolReturn,
     ToolReturnPart,
     UserPromptPart,
+    capture_run_messages,
 )
 from pydantic_ai._cancel import inherited_run_deadline
 from pydantic_ai._run_context import get_current_run_context
@@ -2003,6 +2004,174 @@ async def test_dbos_workflow_that_ended_run_stream_on_a_deferred_call_before_the
             'DBOS.patch-pydantic_ai:run_stream_deferred_handlers',
             'streamed_deferred_call_agent__model.request_stream',
             '_ask_for_approval',
+        ]
+    )
+
+
+class _StreamedToolResultsOut(BaseModel):
+    text: str
+
+
+async def _streamed_tool_results_stream(
+    messages: list[ModelMessage], _info: AgentInfo
+) -> AsyncIterator[DeltaToolCalls]:
+    yield {0: DeltaToolCall(name='side_step', json_args='{}', tool_call_id='call-side')}
+    yield {1: DeltaToolCall(name='final_result', json_args='{"text": "done"}', tool_call_id='call-answer')}
+
+
+def _streamed_tool_results_function(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+    return ModelResponse(
+        parts=[ToolCallPart(tool_name='final_result', args={'text': 'from model'}, tool_call_id='call-answer-2')]
+    )
+
+
+def _side_step() -> str:
+    return 'side done'
+
+
+_streamed_tool_results_agent = Agent(
+    FunctionModel(function=_streamed_tool_results_function, stream_function=_streamed_tool_results_stream),
+    name='streamed_tool_results_agent',
+    output_type=_StreamedToolResultsOut,
+    end_strategy='exhaustive',
+    capabilities=[DBOSDurability()],
+)
+_streamed_tool_results_agent.tool_plain(_side_step)
+
+
+async def _run_stream_and_continue() -> str:
+    """Run `run_stream()`, then continue from the history it captured, as a caller holding the capture would."""
+    with capture_run_messages() as captured:
+        async with _streamed_tool_results_agent.run_stream('go') as result:
+            await result.get_output()
+    return (await _streamed_tool_results_agent.run(message_history=list(captured))).output.text
+
+
+@pytest.mark.parametrize('patch', ['patched', 'recorded before the patch'])
+async def test_dbos_run_stream_commits_streamed_tool_results_behind_a_patch(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patch: str
+) -> None:
+    """Only a workflow with the patch marker has `run_stream()` commit its streamed tool calls' results.
+
+    A workflow recorded before the patch held the captured history ending on the unanswered calls, so its
+    continuation re-ran them where the patched code's continuation calls the model. Faking `DBOS.patch_async`
+    stands in for the code before the upgrade, which never called it.
+
+    Not a VCR test: it pins the steps DBOS records; the model is a `FunctionModel`.
+    """
+    workflow_id = str(uuid.uuid4())
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    if patch == 'recorded before the patch':
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+
+    @DBOS.workflow()
+    async def run_stream_workflow() -> str:
+        return await _run_stream_and_continue()
+
+    with SetWorkflowID(workflow_id):
+        output = await run_stream_workflow()
+
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    if patch == 'patched':
+        assert output == 'from model'
+        assert steps == snapshot(
+            [
+                'streamed_tool_results_agent__model.request_stream',
+                'DBOS.patch-pydantic_ai:streamed_tool_results',
+                'streamed_tool_results_agent__model.request',
+            ]
+        )
+    else:
+        assert output == 'done'
+        assert steps == snapshot(['streamed_tool_results_agent__model.request_stream'])
+
+
+async def test_dbos_run_stream_commits_streamed_tool_results_outside_a_workflow(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Outside a workflow nothing was recorded, so `run_stream()` commits without probing the patch.
+
+    Not a VCR test: it pins that no patch probe reaches DBOS outside a workflow; the model is a `FunctionModel`.
+    """
+    probes: list[str] = []
+    real_patch_async = DBOS.patch_async
+
+    async def spy_patch_async(patch_name: str) -> bool:
+        probes.append(patch_name)
+        return await real_patch_async(patch_name)
+
+    monkeypatch.setattr(DBOS, 'patch_async', spy_patch_async)
+
+    assert await _run_stream_and_continue() == 'from model'
+    assert 'pydantic_ai:streamed_tool_results' not in probes
+
+
+_streamed_tool_results_crash_armed = threading.Event()
+
+
+@DBOS.step()
+async def _after_continuation(output: str) -> str:
+    return output
+
+
+@DBOS.workflow()
+async def _streamed_tool_results_then_crash_workflow() -> str:
+    output = await _after_continuation(await _run_stream_and_continue())
+    if _streamed_tool_results_crash_armed.is_set():
+        _streamed_tool_results_crash_armed.clear()
+        raise _ProcessCrash
+    return output
+
+
+async def test_dbos_workflow_that_captured_streamed_tool_results_before_the_patch_recovers_to_the_same_result(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workflow recorded before the patch, continued from its captured history, recovers to that same result.
+
+    Recorded before the patch, the continuation re-ran the streamed calls, so the recovery's patch probe finds
+    the step after them there and takes the old path again instead of calling the model where the calls were
+    recorded. A workflow started with the patch recovers through its marker to the model's answer. Faking
+    `DBOS.patch_async` stands in for the code before the upgrade, which never called it.
+
+    Not a VCR test: it pins the steps DBOS records and the result each recovery returns; the model is a
+    `FunctionModel`.
+    """
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    async def start_and_crash() -> str:
+        workflow_id = f'streamed-tool-results-recovery-{uuid.uuid4()}'
+        _streamed_tool_results_crash_armed.set()
+        with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+            await _streamed_tool_results_then_crash_workflow()
+        return workflow_id
+
+    async def recorded_steps(workflow_id: str) -> list[str]:
+        return [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+
+    monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    unpatched_id = await start_and_crash()
+    monkeypatch.undo()
+    patched_id = await start_and_crash()
+
+    outputs = [
+        await (await DBOS.resume_workflow_async(workflow_id)).get_result() for workflow_id in (unpatched_id, patched_id)
+    ]
+
+    assert outputs == ['done', 'from model']
+    assert await recorded_steps(unpatched_id) == snapshot(
+        ['streamed_tool_results_agent__model.request_stream', '_after_continuation']
+    )
+    assert await recorded_steps(patched_id) == snapshot(
+        [
+            'streamed_tool_results_agent__model.request_stream',
+            'DBOS.patch-pydantic_ai:streamed_tool_results',
+            'streamed_tool_results_agent__model.request',
+            '_after_continuation',
         ]
     )
 

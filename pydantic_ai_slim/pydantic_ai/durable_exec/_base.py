@@ -406,6 +406,15 @@ handler's, tool call's or next model request's. Engines with a patch primitive (
 only where it is set.
 """
 
+STREAMED_TOOL_RESULTS_PATCH = 'pydantic_ai:streamed_tool_results'
+"""Patch ID marking durable histories in which `run_stream()` commits the request with its streamed tool calls' results.
+
+A history recorded before held the run's own history ending on the unanswered calls, so a continuation from the
+history captured from that run re-runs the calls; a history recorded with the commit already holds their results,
+so the continuation makes a model request. Engines with a patch primitive (Temporal, DBOS) take the new path only
+where it is set. Probed only when a streamed run ran tool calls.
+"""
+
 REFUSE_CALLS_TO_WITHDRAWN_TOOLS_PATCH = 'pydantic_ai:refuse_calls_to_withdrawn_tools'
 """Patch ID marking durable histories in which a call to a still-defined tool that history records as withdrawn is refused.
 
