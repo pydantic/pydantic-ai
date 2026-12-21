@@ -1510,6 +1510,9 @@ def _child_nodes(item: Any, exclude_computed_fields: bool) -> Iterable[Any]:
     and consuming it here would empty the value before the serializer dumps it. An iterable
     with no attribute source, and any one-shot iterator (`__next__` present), raises instead:
     the caller counts the read as failed and keeps the handler form.
+
+    Extracted to keep `_needs_handler_form` under the cognitive complexity limit; the walker's
+    mapping and container arms stay inline so scalars and containers cost no Python call.
     """
     if hasattr(item, '__next__'):
         raise TypeError('one-shot iterator')
@@ -2081,9 +2084,6 @@ class UserPromptPart:
 RETURN_VALUE_KEY = 'return_value'
 """Key used to wrap non-dict tool return values in `model_response_object()`."""
 
-# The handler-form decision in `_needs_handler_form` enumerates the value kinds this adapter
-# spells differently from a history dump's outer adapter, plus the temporal kinds its
-# `ser_json_temporal` setting spells; keep the two in step when either changes.
 tool_return_ta: pydantic.TypeAdapter[Any] = pydantic.TypeAdapter(
     Any, config=pydantic.ConfigDict(defer_build=True, ser_json_bytes='base64', val_json_bytes='base64')
 )
@@ -2782,24 +2782,19 @@ def _queue_composite(item: Any, dc_types: set[type[Any]], stack: list[Any]) -> N
             stack.extend(_hint_values(nt_cls))
 
 
-def _hint_values(composite_type: type[Any]) -> list[Any]:
+def _hint_values(dc_type: type[Any]) -> list[Any]:
     """The resolved field annotations of a dataclass, TypedDict or NamedTuple, for reachability."""
     try:
-        return list(get_type_hints(composite_type).values())
+        return list(get_type_hints(dc_type).values())
     except Exception:
-        return list(getattr(composite_type, '__annotations__', {}).values())
+        return list(getattr(dc_type, '__annotations__', {}).values())
 
 
 def _tree_has_alias_keyed_node(node: Any, alias_pairs: frozenset[tuple[str, str]]) -> bool:
     """Whether some mapping in `node` carries an alias key without its field-name key."""
     stack: list[Any] = [node]
-    seen: dict[int, Any] = {}
     while stack:
         item = stack.pop()
-        marker = id(item)
-        if marker in seen:
-            continue
-        seen[marker] = item
         if isinstance(item, Mapping):
             mapping = cast(Mapping[Any, Any], item)
             if any(alias in mapping and name not in mapping for alias, name in alias_pairs):
@@ -2819,13 +2814,8 @@ def _alias_keys_consumed(validated: Any, content: Any) -> bool:
     here — that content must reload untyped, not typed-with-defaults.
     """
     stack: list[tuple[Any, Any]] = [(validated, content)]
-    seen: dict[tuple[int, int], tuple[Any, Any]] = {}
     while stack:
         result, node = stack.pop()
-        marker = (id(result), id(node))
-        if marker in seen:
-            continue
-        seen[marker] = (result, node)
         if isinstance(node, Mapping):
             if not _mapping_node_consumed(result, cast(Mapping[Any, Any], node), stack):
                 return False
@@ -2928,69 +2918,19 @@ def _dataclass_alias_pairs(dc_type: type[Any]) -> frozenset[tuple[str, str]]:
     return result
 
 
-_dataclass_hints_cache: weakref.WeakKeyDictionary[type[Any], dict[str, Any]] = weakref.WeakKeyDictionary()
-_dc_field_adapters: dict[Any, pydantic.TypeAdapter[Any]] = {}
-
-
-def _dataclass_hints(dc_type: type[Any]) -> dict[str, Any]:
-    """Resolved field annotations of a dataclass type by field name (raw annotations on failure)."""
-    cached = _dataclass_hints_cache.get(dc_type)
-    if cached is not None:
-        return cached
-    try:
-        hints = dict(get_type_hints(dc_type))
-    except Exception:
-        hints = dict(getattr(dc_type, '__annotations__', {}))
-    _dataclass_hints_cache[dc_type] = hints
-    return hints
-
-
-def _dataclass_field_consumed(dc: Any, dc_type: type[Any], name: str, stored: Any) -> bool:
-    """Whether a scalar aliased dataclass field consumed its stored spelling.
-
-    A dataclass has no `model_fields_set` to prove consumption with, so the stored spelling is
-    coerced to the field type and compared to the validated value: a validation that ignored
-    the key filled the default instead, which differs from the coerced stored value unless
-    the two coincide. Composite fields are proven by descending into them, not here.
-    """
-    field_type = _dataclass_hints(dc_type).get(name)
-    if field_type is None or _is_composite_field_type(field_type):
-        return True
-    adapter = _dc_field_adapters.get(field_type)
-    if adapter is None:
-        try:
-            adapter = pydantic.TypeAdapter(field_type)
-        except Exception:
-            return True
-        _dc_field_adapters[field_type] = adapter
-    try:
-        coerced = adapter.validate_python(stored, by_alias=True)
-    except Exception:
-        return False
-    return getattr(dc, name) == coerced
-
-
-def _is_composite_field_type(field_type: Any) -> bool:
-    """Whether a field type's consumption is proven by descending into its value."""
-    if getattr(field_type, '__metadata__', None) is not None:
-        args = get_args(field_type)
-        return _is_composite_field_type(args[0]) if args else True
-    if get_origin(field_type) is not None:
-        return True
-    if not isinstance(field_type, type):
-        return False
-    cls: Any = cast(Any, field_type)
-    return issubclass(cls, pydantic.BaseModel) or dataclasses.is_dataclass(cls) or is_typeddict(cls)
-
-
 def _dataclass_node_consumed(dc: Any, mapping: Mapping[Any, Any], stack: list[tuple[Any, Any]]) -> bool:
-    """One dataclass node of the consumption walk: scalar aliased fields proven per field, children queued."""
+    """One dataclass node of the consumption walk.
+
+    A dataclass has no `model_fields_set` to prove consumption with, so an aliased field the
+    stored mapping spells must carry the stored value: a validation that ignored the key
+    filled the default instead, which differs from the stored value unless the two coincide.
+    """
     dc_type = cast(type[Any], type(dc))
     pairs = _dataclass_alias_pairs(dc_type)
     for alias, name in pairs:
-        if alias in mapping and not _dataclass_field_consumed(dc, dc_type, name, mapping[alias]):
+        if alias in mapping and getattr(dc, name) != mapping[alias]:
             return False
-        if name in mapping and not _dataclass_field_consumed(dc, dc_type, name, mapping[name]):
+        if name in mapping and getattr(dc, name) != mapping[name]:
             return False
     alias_to_name = dict(pairs)
     field_names = {dc_field.name for dc_field in dataclasses.fields(dc_type)}
