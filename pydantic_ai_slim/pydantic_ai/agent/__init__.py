@@ -5324,9 +5324,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 model_request_parameters, model_profile, unsupported_settings=model.unsupported_native_tool_settings
             )
             _reject_realtime_withheld_tools(model_request_parameters, model, deferred_capability_ids)
-            # Realtime codecs read `function_tools` directly, so hidden tools are dropped from the
-            # connect-time advertisement entirely — the same physical removal this path applied
-            # before visibility became a resolved table.
+            # The session reads `function_tools` as the tools the connection opened with, so hidden
+            # tools are dropped from it entirely, as the connection leaves them out of what it
+            # advertises.
             model_request_parameters = dataclasses.replace(
                 model_request_parameters,
                 function_tools=model_request_parameters.declared_function_tools,
