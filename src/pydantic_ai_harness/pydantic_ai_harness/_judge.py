@@ -2,7 +2,7 @@
 
 `ToolCallJudge` and `ApprovalReviewer` build the same prompt, read the same provider confidence, and
 claim their request on the run's usage the same way. They differ only in what an answer does.
-`TrajectoryJudge` shares the claim-offset limits.
+`TrajectoryJudge` shares the claim-offset limits and the `conversation_entry` tag of the conversation it is shown.
 """
 
 from __future__ import annotations
