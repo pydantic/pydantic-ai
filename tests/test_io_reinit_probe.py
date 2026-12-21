@@ -6,7 +6,9 @@ the class `BytesIO` raises for the rest of this worker on Python 3.11, which is 
 
 from __future__ import annotations as _annotations
 
+import _imp
 import os
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from importlib.machinery import ModuleSpec
@@ -52,6 +54,9 @@ def unowned(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_the_suite_runs_with_the_plugin(request: pytest.FixtureRequest) -> None:
     assert request.config.pluginmanager.has_plugin(io_reinit_probe.PLUGIN_NAME)
+    # Its `pytest_configure` installed the wrapper on the real `_imp`, on exactly the versions `_io` can be re-created.
+    installed = io_reinit_probe._installed  # pyright: ignore[reportPrivateUsage]
+    assert (installed is not None and installed[0] is _imp) == (sys.version_info < (3, 12))
 
 
 @pytest.mark.usefixtures('unowned')
