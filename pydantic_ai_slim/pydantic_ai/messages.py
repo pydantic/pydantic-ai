@@ -1375,6 +1375,10 @@ class _SerializesItself:
     __pydantic_serializer__: ClassVar[Any] = _OwnSerializer()
 
 
+class _PolymorphicKwargs(TypedDict, total=False):
+    polymorphic_serialization: bool
+
+
 def _forward_selection(selection: pydantic_core.core_schema.IncExCall | EllipsisType) -> pydantic.main.IncEx | None:
     """A `SerializationInfo` field selection in the shape `dump_python` takes.
 
@@ -1415,7 +1419,7 @@ def _has_callable_selection(selection: pydantic_core.core_schema.IncExCall | boo
 
 def _forward_set_selection(selection: set[int | str]) -> pydantic.main.IncEx:
     strs = {item for item in selection if isinstance(item, str)}
-    ints = {item for item in selection if isinstance(item, int) and not isinstance(item, bool)}
+    ints = {item for item in selection if _is_int_key(item)}
     if strs and ints:
         # `IncEx` can't spell a mixed int/str selection; a level is a model or a list in practice.
         return cast(pydantic.main.IncEx, {item: True for item in selection})
@@ -1451,7 +1455,7 @@ def _needs_handler_form(value: Any) -> bool:
 
     That is `bytes`/`bytearray` (the alias dump always base64-writes), a `timedelta` or
     `Decimal` (spelled by the outer adapter's `ser_json_timedelta`/`ser_decimal` config), or a
-    non-finite float (by its `ser_json_inf_nan` config). One frame however deep the value is. This walks every node in Python, so it costs one walk
+    non-finite float (by its `ser_json_inf_nan` config). One iterative walk, however deep the value is nested. This walks every node in Python, so it costs one walk
     per JSON dump of tool-return content; the per-node pin test covers the file-digest recording
     path, not this walk. A node whose children can't be read counts as needing the handler, so
     the dump keeps the handler form it had before the alias dump existed.
@@ -1541,6 +1545,8 @@ class _RecordsContentFiles:
             if (
                 info.mode_is_json()
                 and not _needs_handler_form(value)
+                and not isinstance(info.include, bool)
+                and not isinstance(info.exclude, bool)
                 and not _has_callable_selection(info.include)
                 and not _has_callable_selection(info.exclude)
             ):
@@ -1552,13 +1558,13 @@ class _RecordsContentFiles:
                 # isn't shaped by them: without `include`/`exclude` a filtered export would dump
                 # the keys it was asked to omit, and without `context` a context-aware serializer
                 # in the content couldn't redact itself. A callable selection at any level can't
-                # be forwarded (`dump_python` takes only a set or dict), so those dumps keep the
-                # handler's form, as does content `_needs_handler_form` flags: `tool_return_ta`
-                # has a fixed config, where the handler follows the outer adapter's own
-                # `ser_json_*` config.
+                # be forwarded (`dump_python` takes only a set or dict, and rejects a bool
+                # selection outright), so those dumps keep the handler's form, as does content
+                # `_needs_handler_form` flags: `tool_return_ta` has a fixed config, where the
+                # handler follows the outer adapter's own `ser_json_*` config.
                 # `polymorphic_serialization` only exists on newer pydantic, in both the info and
                 # the `dump_python` keyword, so it forwards only where the info carries it.
-                polymorphic: dict[str, Any] = (
+                polymorphic_kwargs: _PolymorphicKwargs = (
                     {'polymorphic_serialization': True} if getattr(info, 'polymorphic_serialization', False) else {}
                 )
                 return tool_return_ta.dump_python(
@@ -1574,7 +1580,7 @@ class _RecordsContentFiles:
                     round_trip=info.round_trip,
                     serialize_as_any=info.serialize_as_any,
                     context=info.context,
-                    **polymorphic,
+                    **polymorphic_kwargs,
                 )
             return handler(value)
         finally:

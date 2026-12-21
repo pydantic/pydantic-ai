@@ -7,12 +7,17 @@ from dataclasses import KW_ONLY
 from typing import Annotated, Any, cast
 
 import pydantic
+from typing_extensions import TypedDict
 
 from . import messages as _messages, usage as _usage
 from ._deferred import DeferredToolRequests
 from ._uuid import uuid7
 
 __all__ = ('Conversation', 'ConversationTypeAdapter')
+
+
+class _PolymorphicKwargs(TypedDict, total=False):
+    polymorphic_serialization: bool
 
 
 def _dump_messages_json(messages: list[_messages.ModelMessage], info: pydantic.SerializationInfo) -> Any:
@@ -27,6 +32,11 @@ def _dump_messages_json(messages: list[_messages.ModelMessage], info: pydantic.S
     # that metadata couldn't redact itself. `info` carries this field's own share of a nested spec.
     # Selections pass through unconverted here: the adapter-level dump accepts `IncExCall` as-is,
     # unlike the field-level content dump in `messages.py`, which converts via `_forward_selection`.
+    # `polymorphic_serialization` only exists on newer pydantic, in both the info and the
+    # `dump_python` keyword, so it forwards only where the info carries it.
+    polymorphic_kwargs: _PolymorphicKwargs = (
+        {'polymorphic_serialization': True} if getattr(info, 'polymorphic_serialization', False) else {}
+    )
     return _messages.ModelMessagesTypeAdapter.dump_python(
         messages,
         mode='json',
@@ -40,9 +50,8 @@ def _dump_messages_json(messages: list[_messages.ModelMessage], info: pydantic.S
         exclude_computed_fields=info.exclude_computed_fields,
         round_trip=info.round_trip,
         serialize_as_any=info.serialize_as_any,
-        # Not `polymorphic_serialization`: `SerializationInfo` has no such attribute in pydantic 2.12, the
-        # oldest supported, so reading it would fail every dump there.
         context=info.context,
+        **polymorphic_kwargs,
     )
 
 

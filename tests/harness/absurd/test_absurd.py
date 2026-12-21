@@ -33,7 +33,8 @@ from absurd_sdk import (
 )
 from fastmcp import FastMCP
 from inline_snapshot import snapshot
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic.alias_generators import to_camel
 
 from pydantic_ai import Agent, ImageUrl, ToolReturn
 from pydantic_ai.capabilities import (
@@ -46,8 +47,12 @@ from pydantic_ai.capabilities import (
     durable_operation,
 )
 from pydantic_ai.durable_exec import _patches as patches
+from pydantic_ai.durable_exec._codec import JSON_CODEC
 from pydantic_ai.durable_exec._patches import replay_patched
-from pydantic_ai.durable_exec._toolset import CallToolResult
+from pydantic_ai.durable_exec._toolset import (
+    CallToolResult,
+    _ToolReturn,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, UserError
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
@@ -75,6 +80,8 @@ from pydantic_ai_harness.absurd._operation_backend import (
     _CONTROL_FLOW_KINDS,  # pyright: ignore[reportPrivateUsage]
     _RAW_RESULT_KINDS,  # pyright: ignore[reportPrivateUsage]
     _UNCHECKPOINTED_KINDS,  # pyright: ignore[reportPrivateUsage]
+    _from_checkpoint,  # pyright: ignore[reportPrivateUsage]
+    _to_checkpoint,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
@@ -1965,3 +1972,25 @@ async def test_replay_patch_recording_that_failed_fails_the_attempt(
     assert [name for name in await checkpoints(absurd, ctx.task_id) if name.startswith('pydantic_ai:patch:')] == [
         'pydantic_ai:patch:tests:replay_patch'
     ]
+
+
+def test_tool_return_alias_keys_survive_absurd_raw_checkpoint():
+    """An aliased model tool return checkpoints its raw value with alias keys and reloads with
+    alias text; a legacy field-name raw checkpoint still loads.
+    """
+
+    class Order(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
+        order_id: int
+        customer_name: str
+
+    payload = JSON_CODEC.dump(_ToolReturn, _ToolReturn(Order(order_id=1, customer_name='Ann')))
+    loaded = JSON_CODEC.load(_ToolReturn, _from_checkpoint(_to_checkpoint(payload)))
+    part = ToolReturnPart('get_order', loaded.result, tool_call_id='c1')
+    assert part.model_response_str() == '{"orderId":1,"customerName":"Ann"}'
+
+    legacy = _from_checkpoint(
+        _to_checkpoint({'result': {'order_id': 1, 'customer_name': 'Ann'}, 'kind': 'tool_return'})
+    )
+    legacy_loaded = JSON_CODEC.load(_ToolReturn, legacy)
+    assert legacy_loaded.result == {'order_id': 1, 'customer_name': 'Ann'}
