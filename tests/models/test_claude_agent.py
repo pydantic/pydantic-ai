@@ -956,8 +956,8 @@ async def test_edited_history_replays_into_a_new_session(edit: str):
 
 async def test_a_run_ended_by_an_output_tool_replays_the_next_run():
     """A run that ends on an output tool call leaves Claude Code waiting for its result, which the next run's
-    history sends together with a new user prompt; queuing user text mid-turn would surface it with system voice,
-    so it replays into a new session."""
+    history sends together with a new user prompt; attaching user text via `PostToolUse` `additionalContext` would
+    give it system voice, so it replays into a new session."""
     model, fake = claude_agent(
         FakeResponse([tool_use('toolu_1', 'final_result', {'city': 'Lisbon'})], stop_reason='tool_use'),
         FakeResponse([tool_use('toolu_2', 'final_result', {'city': 'Porto'})], stop_reason='tool_use'),
@@ -1119,6 +1119,64 @@ async def test_instruction_delta_on_tool_return_continues_session():
     )
     replayed_texts = [replay_session.frames[idx]['message']['content'][1]['text'] for idx in (2, 4)]
     assert replayed_texts == [text for _, text in session.post_tool_context]
+
+
+async def test_instruction_delta_on_multi_tool_batch_attaches_once():
+    """When one response holds several tool calls and one instruction delta, the first `PostToolUse` hook pops
+    `pending_additional_context` and later hooks in the batch return `{}`; replay carries the same text once."""
+    model, fake = claude_agent(
+        FakeResponse(
+            [tool_use('toolu_1', 'get_note', {'key': 'a'}), tool_use('toolu_2', 'get_note', {'key': 'b'})],
+            stop_reason='tool_use',
+        ),
+        FakeResponse([text('Done.')]),
+        FakeResponse([text('After restart.')]),
+    )
+    called = False
+
+    def status() -> InstructionPart:
+        return InstructionPart('After tools' if called else 'Initial', name='status', on_change='append')
+
+    agent = Agent(
+        model,
+        instructions='Base.',
+        capabilities=[Capability(instructions=[status], id='status')],
+        model_settings={'framing_announcement': 'always'},
+    )
+
+    @agent.tool_plain
+    def get_note(key: str) -> str:
+        nonlocal called
+        called = True
+        return f'note-{key}'
+
+    result = await agent.run('Read both notes.')
+
+    assert result.output == 'Done.'
+    [session] = fake.sessions
+    assert len(session.tool_results) == 2
+    assert session.post_tool_context == snapshot(
+        [
+            (
+                'PostToolUse',
+                '<system verified><pyai:context id="capability:status:status">\nAfter tools\n</pyai:context></system>',
+            )
+        ]
+    )
+
+    restarted = await agent.run('Follow up.', message_history=result.all_messages())
+    assert restarted.output == 'After restart.'
+    replay_session = fake.sessions[1]
+    assert frame_shape(replay_session) == snapshot(
+        [
+            ('user', ['text'], False),
+            ('assistant', ['tool_use', 'tool_use'], True),
+            ('user', ['tool_result', 'tool_result', 'text'], False),
+            ('assistant', ['text'], True),
+            ('user', ['text'], True),
+        ]
+    )
+    assert replay_session.frames[2]['message']['content'][2]['text'] == session.post_tool_context[0][1]
 
 
 @dataclass

@@ -701,7 +701,7 @@ class _Session:
             return None
         return messages[-1]
 
-    async def send(self, message: _Message, *, midturn_system_text_count: int = 0) -> bool:
+    async def send(self, message: _Message, *, midturn_system_text_count: int) -> bool:
         """Continue the session with a new user message. Returns `False` when it can't be sent incrementally."""
         blocks = message.blocks()
         if self.awaiting_results:
@@ -711,9 +711,7 @@ class _Session:
         await self.client.query(_one_frame(_frame('user', blocks)))
         return True
 
-    async def _send_tool_results(
-        self, blocks: list[dict[str, JsonValue]], *, midturn_system_text_count: int = 0
-    ) -> bool:
+    async def _send_tool_results(self, blocks: list[dict[str, JsonValue]], *, midturn_system_text_count: int) -> bool:
         results: dict[str, dict[str, JsonValue]] = {}
         extra: list[dict[str, JsonValue]] = []
         for block in blocks:
