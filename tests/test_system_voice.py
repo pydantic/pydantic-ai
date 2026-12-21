@@ -4,6 +4,8 @@
 words has to be vouched for, or framed as data, where it's built. The private `SystemPromptPart` subclasses the
 renderers mark their notes with take `OperatorText` the same way. These checks keep the renderers on it: a system part
 built in them from a plain string fails here, wherever it's added.
+
+These are unit tests: they parse the renderers' source with `ast`, so no model request and no VCR cassette is involved.
 """
 
 from __future__ import annotations
