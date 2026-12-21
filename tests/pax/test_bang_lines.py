@@ -447,7 +447,8 @@ async def test_an_idle_command_waits_for_a_line_holding_the_terminal(tmp_path: P
         async with runtime._line_terminal() as granted:  # pyright: ignore[reportPrivateUsage]
             assert granted
             group.start_soon(command)
-            await anyio.wait_all_tasks_blocked()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await anyio.wait_all_tasks_blocked()
             assert entered == []
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await done.wait()
