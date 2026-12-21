@@ -5303,24 +5303,30 @@ async def test_a_response_request_lost_to_a_drop_is_not_asked_for_again(monkeypa
     assert [frame['type'] for frame in second.sent] == ['session.update']
 
 
-async def test_a_response_request_the_caller_cancelled_is_not_asked_for_again(monkeypatch: pytest.MonkeyPatch) -> None:
+class _StallsOnResponseCreate(_DroppableWebSocket):
+    """A socket that, as a closing `websockets` socket does, waits on a `response.create` without writing it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stalled = asyncio.Event()
+
+    async def send(self, data: str) -> None:
+        if json.loads(data)['type'] == 'response.create':
+            self.stalled.set()
+            await asyncio.Event().wait()
+        await super().send(data)
+
+
+@pytest.mark.parametrize('overtaken', [False, True])
+async def test_a_response_request_the_caller_cancelled_is_not_asked_for_again(
+    monkeypatch: pytest.MonkeyPatch, overtaken: bool
+) -> None:
     """A `response.create` whose `send()` the caller cancelled as it went out isn't asked for again by a reconnect.
 
-    As a closing `websockets` socket does, the send waits without writing the frame; the caller gives up on it and is
-    told its input was withdrawn, so the reconnect mustn't ask for a reply on its behalf.
+    The send waits without writing the frame; the caller gives up on it and is told its input was withdrawn, so the
+    reconnect mustn't ask for a reply on its behalf, whether the request was still the active one or a response the
+    provider started on its own (server VAD) had overtaken it meanwhile.
     """
-
-    class _StallsOnResponseCreate(_DroppableWebSocket):
-        def __init__(self) -> None:
-            super().__init__()
-            self.stalled = asyncio.Event()
-
-        async def send(self, data: str) -> None:
-            if json.loads(data)['type'] == 'response.create':
-                self.stalled.set()
-                await asyncio.Event().wait()
-            await super().send(data)
-
     first, second = _StallsOnResponseCreate(), _DroppableWebSocket()
     connect = _GatedConnectSequence([first, second])
     monkeypatch.setattr(_websocket, 'RealtimeConnect', connect)
@@ -5332,6 +5338,10 @@ async def test_a_response_request_the_caller_cancelled_is_not_asked_for_again(mo
     async with _connect(model, 'be brief') as conn:
         send = asyncio.create_task(conn.send(CreateResponse()))
         await first.stalled.wait()
+        if overtaken:
+            # As `_track_response_created` records a provider response that started while ours was on its way.
+            conn._request_in_flight = (conn._response_request_inputs, conn._response_request_answers)  # pyright: ignore[reportPrivateUsage]
+            conn._response_started = True  # pyright: ignore[reportPrivateUsage]
         send.cancel()
         with pytest.raises(asyncio.CancelledError):
             await send
