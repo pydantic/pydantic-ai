@@ -129,7 +129,7 @@ from . import (
     usage as _usage,
 )
 from ._appended_messages import AppendedMessages
-from ._cancel import RunCancellation, claim_run_work
+from ._cancel import RunCancellation, claim_run_work, claim_run_work_task
 from ._capability_activation import activate_capabilities, deactivate_unloaded
 from ._capability_loads import (
     deferred_capability_ids,
@@ -3859,6 +3859,16 @@ async def _outside_attempts(awaitable: Awaitable[T]) -> T:
         ) from retry
 
 
+async def _claimed_wrap(awaitable: Awaitable[T]) -> T:
+    """Run a streamed step's `wrap_model_request` awaitable in a task claimed as run work.
+
+    The claim is native, as for a tool call's task: the one cancel it issues lands at the hook's next
+    `await`, after which the hook's cleanup runs to its end. Tasks the hook starts itself are not claimed.
+    """
+    claim_run_work_task()
+    return await _outside_attempts(awaitable)
+
+
 ResponseRejection: TypeAlias = Callable[
     [_messages.ModelResponse, bool, int, bool], Awaitable[_messages.ModelResponseRejectedEvent | None]
 ]
@@ -4412,8 +4422,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             return opened
 
         # The stream teardown waits for the request through `ScopedTask`, so a cancelled `anyio` scope around the
-        # consumer can't cut the model stream's shielded close short.
-        wrap = ScopedTask(_outside_attempts(wrap_awaitable))
+        # consumer can't cut the model stream's shielded close short. The task claims itself as run work
+        # (`claim_run_work_task` in `_claimed_wrap`), so a `RunContext.cancel()` from a request hook is
+        # delivered to it at the hook's next `await`, as on `agent.run()`; it runs inside `running_work()`
+        # so the claim's context is copied into the task `ScopedTask` starts.
+        with ctx.deps.cancellation.running_work():
+            wrap = ScopedTask(_claimed_wrap(wrap_awaitable))
 
         # Wait for handler to start or wrap to complete (short-circuit).
         # If outer cancellation arrives during this wait, drain both tasks before re-raising
@@ -4435,7 +4449,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # it exit so cancel_and_drain's gather can complete. Harmless no-op when
             # the task was actually cancelled — it's already unwinding. See https://github.com/pydantic/pydantic-ai/issues/6422.
             handler_verdict.attempt.stream_done.set()
-            await cancel_and_drain(ready_waiter, wrap.task)
+            await cancel_and_drain(ready_waiter, wrap.task, already_cancelled=ctx.deps.cancellation.issued_tasks())
             self._commit_primed_stream(ctx, handoff, exc, (_handler_request_context or wrap_request_context).messages)
             raise
 

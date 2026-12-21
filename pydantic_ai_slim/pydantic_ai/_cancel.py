@@ -437,7 +437,7 @@ def claim_run_work(func: Callable[_P, CoroutineType[Any, Any, _R]]) -> Callable[
 
 
 def claim_run_work_task() -> None:
-    """Mark the current task, a tool call's, as work the run drives, so a `RunContext.cancel()` from it is delivered to it.
+    """Mark the current task, a tool call's or a streamed model request's `wrap_model_request` task, as work the run drives, so a `RunContext.cancel()` from it is delivered to it.
 
     Like the run's teardown of its tool tasks, the delivery cancels the task itself, once, so the tool's async cleanup
     after the `CancelledError` still runs.

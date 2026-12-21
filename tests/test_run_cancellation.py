@@ -3682,3 +3682,194 @@ async def test_claiming_run_work_without_an_asyncio_task_runs_unclaimed():
 
     with RunCancellation().running_work():
         assert await node() == 'ran'
+
+
+_STREAMED_SURFACES = ['event_stream_handler', 'run_stream', 'run_stream_events']
+
+
+async def _drive_streamed(agent: Agent[Any, Any], surface: str) -> None:
+    async def handler(ctx: RunContext[Any], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in events:
+            pass
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        if surface == 'run_stream':
+            async with agent.run_stream('go') as result:
+                await result.get_output()
+        elif surface == 'run_stream_events':
+            async with agent.run_stream_events('go') as events:
+                async for _ in events:
+                    pass
+        else:
+            await agent.run('go', event_stream_handler=handler)
+
+
+def _streamed_agent(capability: AbstractCapability[None], calls: list[int], *, fail: bool = False) -> Agent[Any, Any]:
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+        calls.append(1)
+        return ModelResponse(parts=[TextPart('x')])
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        calls.append(1)
+        if fail:
+            raise RuntimeError('boom')
+        yield 'x'
+
+    return Agent(FunctionModel(model, stream_function=stream), deps_type=type(None), capabilities=[capability])
+
+
+class _CancelAtNextAwait(AbstractCapability[None]):
+    """Cancel at a hook position, recording whether the await after `ctx.cancel()` raised."""
+
+    def __init__(self, position: str, raised: list[bool]) -> None:
+        self.position = position
+        self.raised = raised
+
+    async def _stop(self, ctx: RunContext[None]) -> None:
+        ctx.cancel()
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            self.raised.append(True)
+            raise
+        self.raised.append(False)  # pragma: no cover
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if self.position == 'before':
+            await self._stop(ctx)
+        return request_context
+
+    async def wrap_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+    ) -> ModelResponse:
+        if self.position == 'wrap-pre':
+            await self._stop(ctx)
+        return await handler(request_context)
+
+    async def on_model_request_error(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, error: Exception
+    ) -> ModelResponse:
+        await self._stop(ctx)
+        raise error  # pragma: no cover
+
+
+@pytest.mark.parametrize('surface', _STREAMED_SURFACES)
+@pytest.mark.parametrize('position', ['before', 'wrap-pre'])
+async def test_cancel_from_a_streamed_request_hook_is_delivered_at_its_next_await(surface: str, position: str):
+    """On streamed paths a request hook runs in the `wrap` task; `RunContext.cancel()` is delivered at its next
+    `await` there, as under `agent.run()` (#16497)."""
+    raised: list[bool] = []
+    calls: list[int] = []
+    agent = _streamed_agent(_CancelAtNextAwait(position, raised), calls)
+
+    with pytest.raises(RunCancelled):
+        await _drive_streamed(agent, surface)
+
+    assert raised == [True]
+    assert calls == []
+
+
+@pytest.mark.parametrize('surface', _STREAMED_SURFACES)
+async def test_cancel_from_streamed_on_model_request_error_is_delivered_at_its_next_await(surface: str):
+    """`on_model_request_error` on a stream that failed to open runs in the `wrap` task too (#16497)."""
+    raised: list[bool] = []
+    calls: list[int] = []
+    agent = _streamed_agent(_CancelAtNextAwait('on-error', raised), calls, fail=True)
+
+    with pytest.raises(RunCancelled):
+        await _drive_streamed(agent, surface)
+
+    assert raised == [True]
+    assert calls == [1]
+
+
+@pytest.mark.parametrize('surface', _STREAMED_SURFACES)
+async def test_cancel_without_awaiting_from_a_streamed_hook_sends_no_request(surface: str):
+    """A streamed hook that cancels and returns without awaiting still sends no request (#16497)."""
+    calls: list[int] = []
+    agent = _streamed_agent(_CancelBeforeRequest(), calls)
+
+    with pytest.raises(RunCancelled):
+        await _drive_streamed(agent, surface)
+
+    assert calls == []
+
+
+@pytest.mark.parametrize('surface', _STREAMED_SURFACES)
+@pytest.mark.parametrize('shielded', [False, True])
+async def test_a_streamed_hooks_cleanup_finishes_once_cancellation_lands(surface: str, shielded: bool):
+    """The streamed `wrap` task is cancelled once, natively: cleanup after the cancel lands finishes, shielded or
+    not, and no second cancel from teardown cuts it (#16497). The unshielded case also passes on main today."""
+    log: list[str] = []
+
+    class StopWithCleanup(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.cancel()
+            try:
+                await asyncio.sleep(0)
+            finally:
+                if shielded:
+                    with anyio.CancelScope(shield=True):
+                        await asyncio.sleep(0)
+                        await asyncio.sleep(0)
+                else:
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                log.append('cleanup finished')
+            return request_context  # pragma: no cover
+
+    calls: list[int] = []
+    agent = _streamed_agent(StopWithCleanup(), calls)
+
+    with pytest.raises(RunCancelled):
+        await _drive_streamed(agent, surface)
+
+    assert log == ['cleanup finished']
+    assert calls == []
+
+
+@pytest.mark.parametrize('surface', _STREAMED_SURFACES)
+async def test_a_task_started_by_a_streamed_hook_is_left_running(surface: str):
+    """A task the streamed hook starts itself isn't cancelled by the hook's `RunContext.cancel()`, which is still
+    delivered to the hook itself (#16497)."""
+    raised: list[bool] = []
+    log: list[str] = []
+    spawned: list[asyncio.Task[None]] = []
+    spawned_ran = anyio.Event()
+
+    class SpawningHook(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            async def audit() -> None:
+                ctx.cancel()
+                spawned_ran.set()
+                await asyncio.sleep(0)
+                log.append('audit written')
+
+            spawned.append(asyncio.create_task(audit()))
+            await spawned_ran.wait()
+            ctx.cancel()
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                raised.append(True)
+                raise
+            raised.append(False)  # pragma: no cover
+            return request_context  # pragma: no cover
+
+    calls: list[int] = []
+    agent = _streamed_agent(SpawningHook(), calls)
+
+    with pytest.raises(RunCancelled):
+        await _drive_streamed(agent, surface)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await spawned[0]
+
+    assert raised == [True]
+    assert log == ['audit written']
+    assert calls == []
