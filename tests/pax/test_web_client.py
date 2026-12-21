@@ -18,8 +18,7 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import Capability
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.ask_user import AskUserAnswer
-from pydantic_ai_pax.builtin_plugins.web import WebPlugin
-from pydantic_ai_pax.builtin_plugins.web import client as web_client
+from pydantic_ai_pax.builtin_plugins.web import WebPlugin, client as web_client
 from pydantic_ai_pax.builtin_plugins.web.app import FORMER_HEADER, HEADER
 from pydantic_ai_pax.builtin_plugins.web.client import NOTICES, SessionView, WebClient, _error  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
