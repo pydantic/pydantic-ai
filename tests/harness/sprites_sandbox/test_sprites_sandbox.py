@@ -1197,8 +1197,10 @@ class TestSpritesSandbox:
         result = await SpritesSandboxBackend().run(['touch', 'ran'], env={'KEY': 'value'})
 
         assert result.exit_code == 125
-        # The wrapper reports it before capturing stderr, and the fake delivers stderr on the stdout stream.
-        assert 'did not arrive on stdin' in result.stdout + result.stderr
+        assert (result.stdout, result.stderr) == (
+            '',
+            'the environment of the command did not arrive on stdin, so it did not run\n',
+        )
         assert not (transport.root / 'ran').exists()
 
     @pytest.mark.parametrize(

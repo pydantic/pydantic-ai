@@ -989,7 +989,8 @@ def _ending_with(marker: str, capture: str, token: str, args: list[str]) -> list
     `-` (no environment), stdin carries `_env_on_stdin`'s words, which must end with it: they become the
     start of the command, so it runs under `env`. Without the token at the end, the environment didn't
     arrive whole, and the `sh` exits 125 without running the command rather than run it without its
-    environment. The token is never empty: the exec URL carries argv as query values, and an empty one
+    environment. It still prints the marker, with its message after it as the command's stderr: a wrapper
+    that never reports is taken for one a deletion ended, which waits out `_DELETION_WAIT`. The token is never empty: the exec URL carries argv as query values, and an empty one
     can be dropped on the way.
 
     The live Sprite's stderr stream is not dependable: the same command's stderr arrived on the stderr
@@ -1005,7 +1006,8 @@ def _ending_with(marker: str, capture: str, token: str, args: list[str]) -> list
         'env_words=$(cat); err=$1; token=$2; shift 2; '
         'if [ "$token" != - ]; then case $env_words in '
         '*" $token") words=${env_words%" $token"}; eval "set -- $words"\' "$@"\';; '
-        "*) echo 'the environment of the command did not arrive on stdin, so it did not run' >&2; exit 125;; "
+        f'*) printf "\\n%s\\n" {marker}; '
+        "echo 'the environment of the command did not arrive on stdin, so it did not run'; exit 125;; "
         'esac; fi; unset env_words words; '
         ': >"$err" || exit 125; '
         f'(exec "$@") 2>"$err"; status=$?; printf "\\n%s\\n" {marker}; cat "$err"; rm -f "$err"; exit "$status"'
