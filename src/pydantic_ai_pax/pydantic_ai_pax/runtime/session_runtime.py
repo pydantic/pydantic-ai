@@ -113,7 +113,6 @@ from pydantic_ai_pax.plugins import (
     TranscriptSelection,
     TurnEnd,
     TurnStart,
-    bare_screen,
 )
 from pydantic_ai_pax.plugins.compatibility import agent_included, agent_yielded
 from pydantic_ai_pax.plugins.loader import SessionPlugins
@@ -2151,8 +2150,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         return True
 
     def _released(self) -> AbstractAsyncContextManager[None]:
-        """Hand the terminal to a command or shell, restoring the editor afterwards."""
-        return (self.editor.suspended if self.editor is not None else bare_screen)()
+        """Hand the terminal to a command or shell, restoring the editor afterwards.
+
+        It owns the screen as a mid-turn menu does, so a `!` line waits rather than reading keys under it.
+        """
+        return self.screen.overlay()
 
     @asynccontextmanager
     async def _line_terminal(self) -> AsyncGenerator[bool]:
@@ -2583,7 +2585,15 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                     f'Not saved: `! {one_line(line.command)}` ended after you left its conversation.', self.console
                 )
         if parts := [part for line in finished if line.conversation_id == current for part in line.parts]:
-            await self.session.commit_messages([*self.session.messages, ModelRequest(parts=parts)])
+            try:
+                await self.session.commit_messages([*self.session.messages, ModelRequest(parts=parts)])
+            except BaseException:
+                # Kept for the next save, as a write that failed or was cancelled saved nothing.
+                self._shell_parts = [
+                    *(line for line in finished if line.conversation_id == current),
+                    *self._shell_parts,
+                ]
+                raise
 
     async def _shell_line(self, command: str, *, line: BangLine | None = None) -> list[ModelRequestPart] | None:
         """Run a `!` line where the conversation's runs work, its sandbox, wrapper or this machine; return what to save."""

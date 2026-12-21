@@ -385,6 +385,42 @@ async def test_a_line_waits_for_a_dialog_holding_the_screen(tmp_path: Path) -> N
         assert entered == [True]
 
 
+async def test_a_line_waits_for_an_idle_command_holding_the_terminal(tmp_path: Path) -> None:
+    """An idle command or menu holds the terminal through `_released()`, so a `!` line asking for it waits."""
+    entered: list[bool] = []
+
+    async def line() -> None:
+        async with runtime._line_terminal() as granted:  # pyright: ignore[reportPrivateUsage]
+            entered.append(granted)
+
+    async with live_shell(tmp_path) as (runtime, _), anyio.create_task_group() as group:
+        async with runtime._released():  # pyright: ignore[reportPrivateUsage]
+            group.start_soon(line)
+            await anyio.wait_all_tasks_blocked()
+            assert entered == []
+        await anyio.wait_all_tasks_blocked()
+        assert entered == [True]
+
+
+async def test_a_failed_save_keeps_finished_lines_for_the_next(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async with live_shell(tmp_path) as (runtime, _):
+        await runtime._dispatch_input('!echo kept')  # pyright: ignore[reportPrivateUsage]
+        assert 'kept' in await saved(runtime)
+        commit = runtime.session.commit_messages
+
+        async def locked(messages: object) -> None:
+            raise OSError('database is locked')
+
+        monkeypatch.setattr(runtime.session, 'commit_messages', locked)
+        line = runtime._start_line('echo second', foreground=False)  # pyright: ignore[reportPrivateUsage]
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await line.done.wait()
+        with pytest.raises(OSError, match='database is locked'):
+            await runtime._save_shell_parts()  # pyright: ignore[reportPrivateUsage]
+        monkeypatch.setattr(runtime.session, 'commit_messages', commit)
+        assert 'second' in await saved(runtime)
+
+
 async def test_one_line_at_a_time_has_the_terminal(tmp_path: Path) -> None:
     entered: list[str] = []
 
