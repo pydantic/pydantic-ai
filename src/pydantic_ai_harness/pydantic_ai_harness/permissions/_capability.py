@@ -1133,7 +1133,8 @@ def _remembered_entry(ctx: RunContext[Any], asked: _Asked) -> _Remembered:
     """The entry a durable run remembers an approval of `asked` by in history: with the workspace the run names.
 
     Without looking the workspace up, which would add a durable unit that a run recorded before doesn't have, so
-    without a write's target either.
+    without a write's target either. An approval given before the workspace exists names none, and so holds in any,
+    like an entry recorded before approvals named a workspace (see `_remembered_in`).
     """
     workspace = None if asked.action == 'tool' else ctx.workspace.ref
     return _Remembered(conversation_id=ctx.conversation_id, subject=asked.subject, workspace=workspace)
