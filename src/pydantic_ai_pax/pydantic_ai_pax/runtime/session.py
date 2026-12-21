@@ -3488,7 +3488,7 @@ class Session(Generic[DepsT, OutputT]):
                     raise
                 except SkipModelRequest as skip:
                     refused = self._with_skip_response(skip, messages, run_id=run_id)
-                    await self._save_failed_turn(skip, refused, run_id=run_id)
+                    await self._save_failed_turn(skip, refused, run_id=run_id, model_name=turn_model)
                     raise
                 except Exception as exc:
                     await self._save_failed_turn(exc, messages, run_id=run_id, model_name=turn_model)
@@ -3592,7 +3592,9 @@ class Session(Generic[DepsT, OutputT]):
             self._messages, self.unknown_outcome_calls = await self._close_stopped_calls(
                 self._messages, run_id=run_id, response_ran=False
             )
-            self._messages = _append_turn_failure(self._messages, exc, model_name=model_name, run_id=run_id)
+            # A kept refusal (`_with_skip_response`) already ends the history with why the turn stopped.
+            if not (isinstance(exc, SkipModelRequest) and isinstance(self._messages[-1], ModelResponse)):
+                self._messages = _append_turn_failure(self._messages, exc, model_name=model_name, run_id=run_id)
         if self.conversations is not None:
             await self._save_turn(outcome='failed')
 
