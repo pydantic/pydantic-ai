@@ -275,8 +275,10 @@ milliseconds. Each change is computed once per process: `_stored_change_holds` r
 def default_change(previous: StatePart, content: str | StructuredContent) -> str | None:
     """The change from `previous`'s text to `content`'s, a JSON Patch for two JSON values and a unified diff otherwise.
 
-    `None` when either text has more than `_DIFF_MAX_LINES` lines, or a JSON Patch would be longer than the new value's
-    text, for the full value to be stated instead.
+    `None` when either text has more than `_DIFF_MAX_LINES` lines, a JSON Patch would be longer than the new value's
+    text, or it would be empty, for the full value to be stated instead. An empty patch means the two values are equal
+    while their texts differ, as for `0.0` and `-0.0` or reordered keys: the model would be told the value changed and
+    have nothing to apply.
 
     Its output is a compatibility surface: it's stored on each statement as its `change`, and every request recomputes
     it to check the stored one still holds (`_stored_change_holds`), sending the full value when it doesn't. Changing the
@@ -286,7 +288,8 @@ def default_change(previous: StatePart, content: str | StructuredContent) -> str
     old, new = _jsonable(previous.content), _jsonable(content)
     if old is not _NOT_JSON and new is not _NOT_JSON:
         text = content if isinstance(content, str) else content.content
-        return _state.json_patch(old, new, limit=len(text) + _PATCH_ALLOWANCE)
+        patch = _state.json_patch(old, new, limit=len(text) + _PATCH_ALLOWANCE)
+        return None if patch == '[]' else patch
     before, after = previous.text, content if isinstance(content, str) else content.content
     assert before is not None
     before_lines, after_lines = before.split('\n'), after.split('\n')

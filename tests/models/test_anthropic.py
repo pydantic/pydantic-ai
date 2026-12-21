@@ -8030,6 +8030,89 @@ async def test_unknown_streamed_content_block_and_delta_are_skipped(allow_model_
     )
 
 
+def fallback_block() -> BetaContentBlock:
+    # Built the way the SDK builds a response: from the wire dict, without validation.
+    return cast(
+        BetaContentBlock,
+        construct_type(
+            type_=BetaContentBlock,
+            value={
+                'type': 'fallback',
+                'from': {'model': 'claude-fable-5-1'},
+                'to': {'model': 'claude-opus-5-5'},
+                'trigger': {'type': 'refusal', 'category': 'cyber'},
+            },
+        ),
+    )
+
+
+async def test_fallback_content_block_is_skipped(allow_model_requests: None):
+    """Unit test: a server-side fallback block can't be recorded in a cassette; it is skipped with a warning."""
+    c = completion_message(
+        [fallback_block(), BetaTextBlock(text='hello', type='text')], BetaUsage(input_tokens=5, output_tokens=10)
+    )
+    m = AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=MockAnthropic.create_mock(c)))
+
+    with pytest.warns(UserWarning, match='fallback'):
+        result = await Agent(m).run('hello')
+    assert result.output == 'hello'
+
+
+async def test_multiple_fallback_content_blocks_are_skipped(allow_model_requests: None):
+    """Unit test: a live multi-hop fallback response can't be recorded in a cassette; each hop's block is skipped with a warning."""
+    c = completion_message(
+        [fallback_block(), fallback_block(), BetaTextBlock(text='hello', type='text')],
+        BetaUsage(input_tokens=5, output_tokens=10),
+    )
+    m = AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=MockAnthropic.create_mock(c)))
+
+    with pytest.warns(UserWarning) as warned:
+        result = await Agent(m).run('hello')
+    assert result.output == 'hello'
+    assert [str(w.message) for w in warned] == snapshot(
+        [
+            "Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: 'fallback'",
+            "Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: 'fallback'",
+        ]
+    )
+
+
+async def test_fallback_streamed_content_block_is_skipped(allow_model_requests: None):
+    """Unit test: a streamed server-side fallback block can't be recorded in a cassette; it is skipped with a warning like an unknown block, and its deltas are dropped with it."""
+    stream: list[MockRawMessageStreamEvent] = [
+        BetaRawMessageStartEvent(message=anth_msg(BetaUsage(input_tokens=4, output_tokens=0)), type='message_start'),
+        BetaRawContentBlockStartEvent(content_block=fallback_block(), index=0, type='content_block_start'),
+        BetaRawContentBlockDeltaEvent(
+            delta=BetaTextDelta(text='ignored', type='text_delta'), index=0, type='content_block_delta'
+        ),
+        BetaRawContentBlockStopEvent(index=0, type='content_block_stop'),
+        BetaRawContentBlockStartEvent(
+            content_block=BetaTextBlock(text='', type='text'), index=1, type='content_block_start'
+        ),
+        BetaRawContentBlockDeltaEvent(
+            delta=BetaTextDelta(text='hello', type='text_delta'), index=1, type='content_block_delta'
+        ),
+        BetaRawContentBlockStopEvent(index=1, type='content_block_stop'),
+        BetaRawMessageDeltaEvent(
+            delta=Delta(stop_reason='end_turn'), usage=BetaMessageDeltaUsage(output_tokens=2), type='message_delta'
+        ),
+        BetaRawMessageStopEvent(type='message_stop'),
+    ]
+    m = AnthropicModel(
+        'claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=MockAnthropic.create_stream_mock(stream))
+    )
+
+    with pytest.warns(UserWarning) as warned:
+        async with Agent(m).run_stream('hello') as result:
+            output = await result.get_output()
+    assert output == 'hello'
+    assert [str(w.message) for w in warned] == snapshot(
+        [
+            "Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: 'fallback'",
+        ]
+    )
+
+
 def test_streaming_usage_with_compaction():
     """Delta events don't carry the `iterations` array, so the fixed compaction totals set
     by the start event must survive the merge and still be summed into the final totals."""
