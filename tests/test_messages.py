@@ -2277,12 +2277,14 @@ def test_tool_return_aliased_model_keeps_aliases_through_stored_history():
     class FallbackResult(BaseModel):
         order_id: int = Field(default=0, serialization_alias='orderId')
 
-    fallback_kind = ToolKind('probe', 'fallback', content=FallbackResult)
+    fallback_kind = ToolKind('probe', 'fallback', content=FallbackResult, metadata=FallbackResult)
 
-    class FallbackReturnPart(ToolReturnPart[FallbackResult], kind=fallback_kind):
+    class FallbackReturnPart(ToolReturnPart[FallbackResult, FallbackResult], kind=fallback_kind):
         pass
 
-    fallback = FallbackReturnPart(tool_name='t', content=FallbackResult(order_id=7), tool_call_id='c')
+    fallback = FallbackReturnPart(
+        tool_name='t', content=FallbackResult(order_id=7), tool_call_id='c', metadata=FallbackResult(order_id=7)
+    )
     fallback_messages: list[ModelMessage] = [ModelRequest(parts=[fallback])]
 
     fallback_loaded = ModelMessagesTypeAdapter.validate_json(
@@ -2291,6 +2293,7 @@ def test_tool_return_aliased_model_keeps_aliases_through_stored_history():
     fallback_reloaded = message_part(fallback_loaded, ToolReturnPart)
     assert fallback_reloaded.model_response_str() == fallback.model_response_str() == '{"orderId":7}'
     assert fallback_reloaded.typed_content == FallbackResult()
+    assert fallback_reloaded.typed_metadata == FallbackResult()
 
 
 def _dumped_file(item: FileUrl | UploadedFile) -> dict[str, Any]:

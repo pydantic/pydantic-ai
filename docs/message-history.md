@@ -891,20 +891,23 @@ _(This example is complete, it can be run "as is")_
     A tool return value with no JSON-native form is not the only case where the text can change:
     a tool that returns a Pydantic model with serialization aliases, such as one with
     `alias_generator=to_camel`, is sent to the model under those aliases (`orderId`), as its return schema
-    says. `ModelMessagesTypeAdapter`, `ConversationTypeAdapter` and `all_messages_json()` store the model's
+    says. [`ModelMessagesTypeAdapter`][pydantic_ai.messages.ModelMessagesTypeAdapter],
+    [`ConversationTypeAdapter`][pydantic_ai.conversation.ConversationTypeAdapter] and
+    [`all_messages_json()`][pydantic_ai.agent.AgentRunResult.all_messages_json] store the model's
     field names (`order_id`) unless the model asks for its aliases, so once the history is stored and loaded,
     the model is sent that result with field names: the text of an earlier message changes, and the prompt
     cache misses from there on. To keep the aliases, set `serialize_by_alias=True` in the model's
     `model_config`, which changes every dump of that model, not only Pydantic AI's. Let each field validate
     by its name and its alias too (`validate_by_name=True`, plus
     `validation_alias=AliasChoices('order_id', 'orderId')` for a field with only a `serialization_alias`), so
-    `typed_content` reads the stored values. For a model you can't change, store the history with
+    [`typed_content`][pydantic_ai.messages.BaseToolReturnPart.typed_content] reads the stored values. For a
+    model you can't change, store the history with
     `ModelMessagesTypeAdapter.dump_json(messages, by_alias=True)`: the text stays the same, but a field that
     doesn't validate by its alias takes its default instead of the stored value. With no default, the part
     doesn't reload as that model, and `typed_content` is the stored mapping.
     Only `serialize_by_alias=True` keeps the aliases in the [AG-UI adapter](ui/ag-ui.md)'s tool results;
     `by_alias=True` on a dump doesn't reach it. Either setting lets a metadata model reload into
-    `typed_metadata`.
+    [`typed_metadata`][pydantic_ai.messages.BaseToolReturnPart.typed_metadata].
 
     Citations are saved with the messages, and some are sent back to the provider that produced them. See
     [citations in message history](citations.md#citations-in-message-history).
