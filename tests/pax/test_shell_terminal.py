@@ -317,6 +317,30 @@ async def test_a_line_whose_session_left_the_terminal_drops_its_screen(user: int
         assert b'FULL' not in os.read(user, 65536)
 
 
+async def test_an_ended_line_stops_waiting_for_a_terminal_another_line_holds(user: int) -> None:
+    """A command that goes full screen and ends while another line has the terminal finishes without it."""
+    held = anyio.Event()
+
+    @asynccontextmanager
+    async def busy() -> AsyncGenerator[bool]:
+        held.set()
+        await anyio.sleep_forever()
+        yield True  # pragma: no cover
+
+    command = "printf '\\033[?1049hFULL'; printf '\\033[?1049l'"
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        parts = await run_shell_command(
+            command,
+            console=Console(file=io.StringIO()),
+            interrupts=Interrupts(),
+            cwd=Path.cwd(),
+            line=BangLine(command, started=0.0),
+            released=busy,
+        )
+    assert held.is_set()
+    assert _output_text(parts).startswith('Exit code 0\n')
+
+
 async def test_a_backgrounded_line_going_full_screen_still_finishes(terminal: tuple[int, int], tmp_path: Path) -> None:
     """With no terminal to take, a backgrounded command's full-screen output is dropped, not left to block it."""
     line = BangLine('cmd', started=0.0, backgrounded=True, echo=False)

@@ -25,11 +25,13 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_pax.cli.bang_lines import BangLine, BangLines
+from pydantic_ai_pax.cli.shell_passthrough import run_shell_command
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.session import ConversationWorkspace, ShellLineWorkspace
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -146,15 +148,46 @@ async def test_a_running_line_keeps_the_composer_and_moves_to_the_background(
         assert not runtime.background_running()
 
 
-async def test_esc_stops_a_running_line(tmp_path: Path, shown: dict[str, anyio.Event]) -> None:
-    async with live_shell(tmp_path) as (runtime, _), anyio.create_task_group() as group:
+@pytest.mark.parametrize('key', ['escape', 'ctrl-c'])
+async def test_esc_or_ctrl_c_stops_a_running_line(tmp_path: Path, shown: dict[str, anyio.Event], key: str) -> None:
+    async with live_shell(tmp_path) as (runtime, live), anyio.create_task_group() as group:
         group.start_soon(runtime._dispatch_input, '!echo started; exec sleep 30')  # pyright: ignore[reportPrivateUsage]
         line = await running_line(runtime, shown, 'started')
-        assert runtime.interrupts.cancel()
+        live.feed(key)
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await line.done.wait()
         assert 'Interrupted' in await saved(runtime)
         assert not runtime.interrupts.active
+
+
+@pytest.mark.parametrize('key', ['escape', 'ctrl-c'])
+async def test_esc_or_ctrl_c_during_a_turn_stops_the_turn_not_its_line(
+    tmp_path: Path, shown: dict[str, anyio.Event], key: str
+) -> None:
+    async def reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        await anyio.sleep_forever()
+        yield 'never'  # pragma: no cover
+
+    release = tmp_path / 'release'
+    async with (
+        live_shell(tmp_path, model=FunctionModel(stream_function=reply)) as (runtime, live),
+        anyio.create_task_group() as group,
+    ):
+        group.start_soon(runtime._dispatch_input, 'hello')  # pyright: ignore[reportPrivateUsage]
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while not runtime.session.running:
+                await anyio.wait_all_tasks_blocked()
+        assert runtime.run_now(f'!echo mid-turn; until [ -e "{release}" ]; do sleep 0.01; done')
+        line = await running_line(runtime, shown, 'mid-turn')
+        live.feed(key)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while runtime.session.running:
+                await anyio.wait_all_tasks_blocked()
+        assert not line.done.is_set()
+        release.write_text('go')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await line.done.wait()
+        assert 'mid-turn' in await saved(runtime)
 
 
 async def test_a_line_typed_during_a_turn_runs_at_once_and_is_saved_after_it(
@@ -263,6 +296,62 @@ async def test_one_line_at_a_time_has_the_terminal(tmp_path: Path) -> None:
             assert entered == []
         await anyio.wait_all_tasks_blocked()
         assert entered == ['second True']
+
+
+async def test_a_finished_background_line_is_saved_however_the_session_ends(
+    tmp_path: Path, shown: dict[str, anyio.Event]
+) -> None:
+    """The session's own loop saves a line that finished while idle, even when input ends without another line."""
+    release = tmp_path / 'release'
+    shell = create_shell(
+        Agent(TestModel(), deps_type=type(None)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=True, width=80, height=24),
+        settings=Settings(model='test'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        load_plugins=False,
+        signals=False,
+    )
+    assert shell.terminal is not None
+    ended: list[str] = []
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        async with shell.process, anyio.create_task_group() as group:
+
+            async def drive() -> None:
+                assert shell.terminal is not None
+                ended.append(await shell.terminal.drive(shell))
+
+            group.start_soon(drive)
+            while (editor := shell.terminal.editor) is None:
+                await anyio.wait_all_tasks_blocked()
+            shell.send_input(f'!echo kept; until [ -e "{release}" ]; do sleep 0.01; done')
+            line = await running_line(shell, shown, 'kept')
+            assert shell.promote_background()
+            release.write_text('go')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await line.done.wait()
+            editor.feed('ctrl-d')
+        assert ended == ['eof']
+    assert 'kept' in str(shell.session.messages)
+    await shell.close('exit')
+
+
+async def test_a_line_with_no_output_names_where_it_ran(tmp_path: Path) -> None:
+    output = io.StringIO()
+    parts = await run_shell_command(
+        ':',
+        console=Console(file=output),
+        interrupts=Interrupts(),
+        cwd=tmp_path,
+        line=BangLine(':', started=0.0, echo=False),
+    )
+    assert parts
+    assert 'Ran during the turn; command and output saved for the next prompt' in output.getvalue()
 
 
 def test_rows_and_promote_without_a_foreground_line() -> None:

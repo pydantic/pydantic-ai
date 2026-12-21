@@ -1215,8 +1215,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     bang_lines: BangLines = field(default_factory=BangLines, init=False)
     """The `!` lines running beside the live composer."""
     _shell_parts: list[ModelRequestPart] = field(default_factory=list[ModelRequestPart], init=False, repr=False)
-    _line_terminal_lock: Lock = field(default_factory=Lock, init=False, repr=False)
     """Finished `!` lines' parts, saved once no run holds the conversation."""
+    _line_terminal_lock: Lock = field(default_factory=Lock, init=False, repr=False)
+    """Held while a `!` line has the terminal, so one line at a time takes it."""
     plan_mode: SessionPlanMode[DepsT] = field(init=False)
     """Per-session plan-mode toggle (`/plan` and `Shift+Tab`), off by default."""
     permissions: tuple[AgentCapability[DepsT], ...] = field(init=False)
@@ -1965,12 +1966,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                     if (profiled := self._window_model()) is not None:
                         await to_thread.run_sync(infer_model_profile, profiled)
                     reason = await self._read_loop()
-                    await self._save_shell_parts()
                     return reason
         finally:
             self.session.delegations = None
             self.session.shell_jobs = None
             with CancelScope(shield=True):
+                # However the session ends, a finished line's output stays saved, as its footer said.
+                await self._save_shell_parts()
                 await self._close_tools()
             await self.forks.close()
             if self.terminal is not None:
@@ -2290,6 +2292,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     async def _rewind(self) -> None:
         assert self.editor is not None
+        # Saved first, so a rewind that drops them drops them, as it drops any other history after its point.
+        await self._save_shell_parts()
         with self._handling_input():
             async with self.forks.busy(), self._released():
                 try:
