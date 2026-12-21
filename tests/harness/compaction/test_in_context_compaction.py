@@ -24,6 +24,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     ModelResponsePart,
     ModelSource,
+    NativeToolCallPart,
     PartDeltaEvent,
     PartStartEvent,
     RetryFeedbackPart,
@@ -319,7 +320,7 @@ class TestInContextCompaction:
         assert isinstance(record['messages'], list) and record['messages'][:1] == original['messages']
 
     @pytest.mark.parametrize('streaming', [False, True])
-    async def test_denies_a_tool_call_even_alongside_a_valid_summary(self, streaming: bool):
+    async def test_ignores_a_local_call_and_uses_the_summary_without_another_request(self, streaming: bool):
         calls: list[str] = []
 
         def lookup(city: str) -> str:
@@ -351,10 +352,27 @@ class TestInContextCompaction:
         )
         result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
         assert calls == []
-        assert [record.handler for record in result.compactions] == ['summarize']
+        assert fallback.calls == 0
+        assert [record.handler for record in result.compactions] == ['in_context']
         assert result.usage.requests == 2
         assert result.usage.output_tokens > result.response.usage.output_tokens
-        assert 'Booked' not in str(result.all_messages())
+        parts = sent_parts(result.all_messages())
+        assert [part.content for part in parts if isinstance(part, CompactionPart)] == ['Booked']
+        assert not any(isinstance(part, (ToolCallPart, ToolReturnPart)) for part in parts)
+
+    async def test_declines_a_record_when_the_provider_used_a_disabled_tool(self):
+        recorder = Recorder(
+            record=ModelResponse(
+                parts=[NativeToolCallPart('web_search', {}), TextPart('<summary>Booked</summary>')], usage=RECORD_USAGE
+            )
+        )
+        agent = Agent(
+            FunctionModel(recorder),
+            capabilities=[InContextCompaction(model_settings={'tool_choice': 'none'}), Summarize()],
+        )
+        result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
+        assert [record.handler for record in result.compactions] == ['summarize']
+        assert result.usage.output_tokens == 61
 
     @pytest.mark.skipif(not openai_installed(), reason='openai not installed')
     @pytest.mark.parametrize('with_function', [False, True])

@@ -635,17 +635,17 @@ agent = Agent(
 
 By default the record request uses the serving attempt's settings and runs without streaming,
 even when the answer streams. Set `model_settings` to override individual settings for the
-record alone. With `tool_choice='none'` on the strategy, a reply containing a tool call is
-rejected even if it also contains a summary.
+record alone. With `tool_choice='none'` on the strategy, handling depends on where tools run.
 
 * With only function tools, the record request keeps their descriptions and the serving tool
   choice, subject to the usual relaxation of forced calls. This avoids changing the cached
-  prefix just to deny calls. The request never dispatches a function or sends a tool result.
+  prefix just to deny calls. The request ignores function calls and validates any accompanying
+  summary without another request. A call alone leaves no summary to use.
 * With native tools, the provider can execute a call before the handler sees it. The request
   therefore passes `'none'` to the adapter, even when function tools are present too. OpenAI
   Responses keeps web search declared. Other adapters may change the declarations or lose
-  cache reuse. If a provider cannot disable a hosted tool, rejecting the reply cannot prevent
-  the tool from running.
+  cache reuse. The strategy rejects a reply containing a native call or result. If the provider
+  cannot disable a hosted tool, rejecting the reply cannot prevent the tool from running.
 
 Pass `event_stream_handler` to stream the record separately from the answer. The handler receives
 the conversation's run context and raw model events. This example uses Rich to show a temporary

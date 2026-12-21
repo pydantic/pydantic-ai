@@ -249,5 +249,10 @@ reason = "`NativeCompaction` compacts with the conversation's own request to rea
 
 [[allow]]
 path = "src/pydantic_ai_harness/pydantic_ai_harness/compaction/_in_context_compaction.py"
-function = "InContextCompaction._request_record"
-reason = "Prepares, then sends through `pydantic_ai.direct` to hit the conversation's cached prefix byte for byte."
+function = "InContextCompaction._send_record"
+reason = "Sends the prepared conversation prefix through `pydantic_ai.direct` to reuse the prompt cache without dispatching tools."
+
+[[allow]]
+path = "src/pydantic_ai_harness/pydantic_ai_harness/compaction/_in_context_compaction.py"
+function = "InContextCompaction._stream_record"
+reason = "Streams the same prepared prefix inside the record operation so the preview stays separate from the answer."

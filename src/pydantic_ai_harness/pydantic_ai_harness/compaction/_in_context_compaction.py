@@ -40,7 +40,6 @@ from pydantic_ai.messages import (
     NativeToolReturnPart,
     RetryFeedbackPart,
     SystemPromptPart,
-    ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -276,7 +275,7 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
     model_settings: ModelSettings | None = None
     """Overrides for the record request alone, merged over the serving attempt before relaxing forced tool calls.
     With `tool_choice='none'` and only local tools, the request keeps the serving tool choice for cache reuse.
-    The record request never executes function tools and rejects a record containing a tool call under this policy.
+    The direct request ignores function calls and validates the accompanying text without executing tools.
     With native tools the provider must enforce `'none'`, which can reduce cache reuse.
     """
 
@@ -413,11 +412,9 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
             return False
         if self.event_stream_handler is not None and response.state != 'complete':
             return False
-        # A model can return both a call and a parseable summary. Never commit that summary under a no-tools policy.
+        # Local calls are never dispatched and response.text skips them. A native call can already have run.
         if self.model_settings and self.model_settings.get('tool_choice') == 'none':
-            return not any(
-                isinstance(part, (ToolCallPart, NativeToolCallPart, NativeToolReturnPart)) for part in response.parts
-            )
+            return not any(isinstance(part, (NativeToolCallPart, NativeToolReturnPart)) for part in response.parts)
         return True
 
     async def _send_record(
