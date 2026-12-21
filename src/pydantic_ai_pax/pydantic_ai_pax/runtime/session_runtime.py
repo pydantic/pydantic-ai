@@ -1998,6 +1998,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         # Question focus never outlives the screen it was taken on: a key read later must not answer unseen.
         self.questions.focused = self.questions.routing = False
         if self.editor is not None and editor is None:
+            self.editor.clear_escape_guard()
             # Prompts queued for this session, and its wakeup, stay its own while the terminal shows another.
             queued, woken = self.editor.hand_off()
             for entry in queued:
@@ -2592,7 +2593,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         try:
             return await self.interrupts.run(run_turn())
         finally:
-            if editor is not None:
+            # The terminal shares its editor across sessions: leave a guard another one set alone.
+            if editor is not None and self.editor is editor:
                 editor.clear_escape_guard()
 
     async def _cleanup_interrupted_turn(self, previous_tasks: set[tuple[str, int]]) -> None:

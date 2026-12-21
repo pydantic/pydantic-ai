@@ -3376,7 +3376,7 @@ class Session(Generic[DepsT, OutputT]):
         try:
             with move_on_after(5, shield=True):
                 await self._save_turn(outcome='cancelled')
-        except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
+        except Exception as exc:  # noqa: BLE001 -- a failed save keeps the prompts in memory; the next save writes them.
             logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
 
     async def _save_cancelled_turn(
