@@ -64,8 +64,8 @@ class Freehand(CombinedCapability[AgentDepsT]):
         default_timeout: Default foreground timeout in seconds for `shell` calls.
         max_output_chars: Characters of tool output above which output spills to the workspace and is
             truncated inline. The model reads spilled files directly with `shell`.
-        meter: Append a request-scoped `FreehandMeterPart` before each model request reporting turn number,
-            estimated context usage, cumulative token totals, cost when known, and elapsed minutes since the
+        meter: Append a request-scoped `FreehandMeterPart` before each model request reporting the run's
+            step number, estimated context usage, the run's token totals, cost when known, and elapsed minutes since the
             first message in the transcript.
         context_window: Optional context window override in tokens for the status meter. `None` resolves
             it from the request's model.

@@ -929,7 +929,6 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         ],
         'PENDING: `history_processor` never reaches it: the run calls its `ProcessHistory` directly',
     ),
-    # `Freehand`'s editable transcript adopts model-edited workspace JSON via `sanitize_messages` and reverts on 400/422.
     **dict.fromkeys(
         [
             'pydantic_ai_harness.freehand._transcript._EditableTranscript._adopt_edit',
@@ -940,7 +939,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai_harness.freehand._transcript._strip_request_scoped_parts',
             'pydantic_ai_harness.freehand._transcript._with_revert_note',
         ],
-        'Freehand transcript sync writes/reads workspace JSON and sanitizes model-edited history with `sanitize_messages`',
+        _PENDING,
     ),
 }
 """Each function that returns a history without being a registered transformation, with why.

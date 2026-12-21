@@ -55,7 +55,7 @@ class _TurnMeter(AbstractCapability[AgentDepsT]):
         totals_part = (
             f'total in {usage.input_tokens:,} (cached {usage.cache_read_tokens:,}) out {usage.output_tokens:,}'
         )
-        parts = [f'turn {ctx.run_step}', context_part, totals_part]
+        parts = [f'step {ctx.run_step}', context_part, totals_part]
         if usage.cost is not None:
             parts.append(f'${usage.cost:.2f}')
         timestamps = [message.timestamp for message in request_context.messages if message.timestamp is not None]

@@ -50,8 +50,8 @@ When the task is done, reply without calling a tool: that reply ends the task, s
 """Purely descriptive runtime prompt for `Freehand`, modeled on Microsoft FreeHand."""
 
 _METER_SENTENCE = (
-    ' Each turn also carries a one-line status meter with the turn number, estimated context size, '
-    'token totals, cost when known, and elapsed time.'
+    ' Each turn also carries a one-line status meter with the step number and token totals of this run, '
+    'estimated context size, cost when known, and elapsed time.'
 )
 
 
