@@ -734,7 +734,10 @@ def anthropic_model_profile(model_name: str) -> ModelProfile | None:
         # for the whole family rather than gating on model name: a false positive costs an inaccurate
         # authorship answer, a false negative leaks reasoning into what the user reads.
         mimics_assistant_message_formatting=True,
-        # Claude refuses another model's carried reasoning: https://github.com/pydantic/pydantic-ai/issues/18793
+        # Claude refuses another provider's carried reasoning: as `reasoning_extraction` on the Anthropic API
+        # (https://github.com/pydantic/pydantic-ai/issues/18793) and `content_filtered` on Bedrock
+        # (https://github.com/pydantic/pydantic-ai/issues/13233, with an A/B on the same histories). Set for the whole
+        # family because the refusal is Claude's; Vertex and the OpenAI-compatible gateways weren't checked directly.
         drops_carried_thinking=True,
         supports_json_schema_output=supports_json_schema_output,
         anthropic_supports_fast_speed=anthropic_supports_fast_speed,
