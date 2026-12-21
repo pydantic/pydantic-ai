@@ -1870,7 +1870,9 @@ async def test_paste_while_choosing_answer_or_follow_up_queues_the_draft_and_sta
         assert responses[0].cancelled
 
 
-async def test_an_empty_paste_while_choosing_answer_or_follow_up_leaves_the_draft_to_the_composer() -> None:
+async def test_an_empty_paste_while_choosing_answer_or_follow_up_leaves_the_draft_to_the_composer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A paste with no text, such as an image, closes the choice without queueing the draft.
 
     Not a VCR test: drives the local composer with key events and no model.
@@ -1887,10 +1889,13 @@ async def test_an_empty_paste_while_choosing_answer_or_follow_up_leaves_the_draf
             live.buffer.replace('first')
             live.feed('enter')
             await anyio.lowlevel.checkpoint()
+            # An empty paste reads the clipboard for an image: none here, so the draft is left as it was.
+            monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', lambda: [])
             live.feed('paste', '')
+            await anyio.wait_all_tasks_blocked()
             assert not live.questions.routing
             assert live.queued_prompts() == []
-            assert live.buffer.text.startswith('first')
+            assert live.buffer.text == 'first'
             live.questions.submit(None)
         assert responses[0].cancelled
 
