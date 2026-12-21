@@ -20,6 +20,8 @@ import anyio
 from pydantic_ai.usage import RequestUsage
 
 from . import agent, messages, models, settings
+from ._capability_code import conversation_owner
+from ._capability_parts import is_lowered_system_prompt_part
 from ._instructions import instruction_window, recorded_prefix
 from ._special_tokens import break_special_tokens_in_messages
 from ._sync_stream import SyncStreamBridge
@@ -128,6 +130,11 @@ def _needs_preparation(model: models.Model, msgs: list[messages.ModelMessage]) -
     """
     parts = [part for message in msgs for part in message.parts]
     if any(isinstance(part, _PARTS_ONLY_PREPARATION_RENDERS) for part in parts):
+        return True
+    # A system prompt a capability below `'operator'` built goes out as framed data, unless the request is part of a
+    # conversation that capability holds with a model of its own (see `conversation_owner`).
+    owner = conversation_owner()
+    if any(is_lowered_system_prompt_part(part, owner) for part in parts):
         return True
     if not any(isinstance(part, messages.ToolAvailabilityDeltaPart) for part in parts):
         return False

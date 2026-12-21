@@ -9,6 +9,11 @@ history later, and `Model.prepare_messages` sends one below `'operator'` as fram
 It's a `ContextVar`, so a task the capability starts, or a thread it hands work to, is marked too. The framework's own
 code that runs while a capability's code is on the stack, such as the handler a `wrap_*` hook calls, or the steps of an
 agent run that code starts, runs in `operator_scope()` instead.
+
+A conversation a capability holds with a model of its own, through an agent run its code starts or a model request it
+makes, belongs to that capability (`conversation_owner`): there, a system prompt its own code built is the
+conversation's system prompt, and goes out as one. The part keeps its source, so the same part spliced into a
+conversation the capability doesn't own is framed data there.
 """
 
 from __future__ import annotations
@@ -23,10 +28,28 @@ if TYPE_CHECKING:
 
 _RUNNING: ContextVar[tuple[str, Authority] | None] = ContextVar('pydantic_ai.running_capability', default=None)
 
+CONVERSATION_OWNER_VAR: ContextVar[str | None] = ContextVar('pydantic_ai.conversation_owner', default=None)
+"""The id of the capability whose code started the current agent run, or `None` for a run the application started.
+
+Set for each of the run's steps (see `run_step_scope`). Not carried to a durable engine's worker, where a request is
+then taken to be the application's conversation, and every system prompt below `'operator'` is framed data.
+"""
+
 
 def running_capability() -> tuple[str, Authority] | None:
     """The id and authority of the capability below `'operator'` whose code is running, or `None` for the operator's."""
     return _RUNNING.get()
+
+
+def conversation_owner() -> str | None:
+    """The id of the capability whose own conversation with a model a request made now belongs to, or `None`.
+
+    A request a capability's code makes itself, such as with `pydantic_ai.direct.model_request`, belongs to that
+    capability. One the framework makes for an agent run belongs to the capability whose code started the run, if any.
+    """
+    if (running := _RUNNING.get()) is not None:
+        return running[0]
+    return CONVERSATION_OWNER_VAR.get()
 
 
 @contextmanager

@@ -63,6 +63,7 @@ from typing_inspection.introspection import get_literal_values
 
 from .. import _utils
 from .._canonical_system import accepts_stateless_artifact
+from .._capability_code import conversation_owner
 from .._capability_parts import (
     SUMMARY_AUTHOR,
     FramedKinds,
@@ -1010,7 +1011,7 @@ def _check_lowered_text_out_of_system_voice(authored: list[ModelMessage], render
     """Raise if text below `'operator'` in `authored` is in a system message in `rendered`, when the check is on."""
     if not _check_system_voice:
         return
-    if found := lowered_text_in_system_voice(authored, rendered):
+    if found := lowered_text_in_system_voice(authored, rendered, conversation_owner()):
         raise _SystemVoiceLeak('\n'.join(found))
 
 
@@ -2434,8 +2435,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 Framework callers pass it.
         """
         authored_history = messages
-        # Ahead of every pass that reads system prompts, so one below `'operator'` is an instruction part to them all.
-        messages = system_prompts_below_operator_as_data(messages)
+        # Ahead of every pass that reads system prompts, so one below `'operator'` is an instruction part to them all,
+        # except, in a conversation a capability holds with a model of its own, the system prompts it built.
+        messages = system_prompts_below_operator_as_data(messages, conversation_owner())
         inline_system = self.profile.get('supports_inline_system_prompts', False)
         messages = self._restate_instructions_after_compaction(messages, model_request_parameters)
         if _has_instruction_state(messages):

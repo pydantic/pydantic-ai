@@ -86,6 +86,7 @@ from .._cancel import (
     take_run_binding,
 )
 from .._capability_activation import activate_capabilities, deactivate_capabilities
+from .._capability_code import CONVERSATION_OWNER_VAR, running_capability
 from .._capability_loads import deferred_capability_ids, keep_revocations_after_processing
 from .._capability_state import CapabilityStateValues
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
@@ -399,11 +400,15 @@ class _WrapRunHandoff:
     """The caller's context once the run body finished, to bring back into the `wrap_run` task."""
     step_values: RunStepValues = dataclasses.field(default_factory=RunStepValues)
     """This run's `wrap_run` and `before_run` values, as its steps last left them (see `run_step_scope`)."""
+    conversation_owner: str | None = None
+    """The capability whose code started the run, which holds its conversation with the model (see `conversation_owner`)."""
 
     async def do_run(self) -> AgentRunResult[Any]:
         with set_current_run_context(self.run_ctx):
             # Carried into the caller's task with what `before_run` sets: which run's values that task holds.
             RUN_STEP_VALUES_VAR.set(self.step_values)
+            # Carried into the caller's task and each of the run's steps the same way: whose conversation the run is.
+            CONVERSATION_OWNER_VAR.set(self.conversation_owner)
             # A load from code in `before_run` takes effect on the run's first request. When that only continues a
             # suspended response, an unload can't, as from that request's `before_model_request`.
             continues_suspended = _ends_in_suspended_response(self.run_ctx.messages)
@@ -555,6 +560,8 @@ async def _run_lifecycle_hooks(
     restores on its own exit.
     """
     _install_run_dispatch(run_capability, run_ctx)
+    # A run a capability's code starts, such as from its tool, is that capability's own conversation with the model.
+    running = running_capability()
     handoff = _WrapRunHandoff(
         run_capability,
         run_ctx,
@@ -563,6 +570,7 @@ async def _run_lifecycle_hooks(
         extract_error=extract_error,
         result_ready=result_ready,
         outer_context=contextvars.copy_context(),
+        conversation_owner=None if running is None else running[0],
     )
     # Teardown after the run body returns, raises, or exits early waits for `wrap_run` through `ScopedTask`, so a
     # cancellation of the caller reaches it in the form it arrived: shielded cleanup in `wrap_run` finishes under a
@@ -602,6 +610,10 @@ async def _run_lifecycle_hooks(
     try:
         try:
             handoff.step_values[:] = _step_context_values(handoff.wrap_context)
+            if all(var is not CONVERSATION_OWNER_VAR for var, _ in handoff.step_values):
+                # Unchanged from the caller's, so not among what `wrap_run` and `before_run` set, but still the run's own
+                # for a step taken while another run's values are current.
+                handoff.step_values.append((CONVERSATION_OWNER_VAR, handoff.conversation_owner))
             yield _RunLifecycle(short_circuited=short_circuited, context_values=handoff.step_values)
         except BaseException as exc:
             handoff.run_error = handoff.extract(exc)

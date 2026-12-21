@@ -82,27 +82,46 @@ def has_capability_parts(messages: Sequence[ModelMessage]) -> bool:
     return any(_has_capability_parts(message) for message in messages)
 
 
-def _is_lowered_system_prompt_part(part: ModelRequestPart) -> TypeGuard[SystemPromptPart]:
-    return isinstance(part, SystemPromptPart) and part.source.authority != 'operator'
+def is_lowered_system_prompt_part(part: ModelRequestPart, owner: str | None = None) -> TypeGuard[SystemPromptPart]:
+    """Whether `part` is a `SystemPromptPart` below `'operator'` that isn't its conversation's own system prompt.
+
+    In a conversation the capability `owner` holds with a model of its own (see `conversation_owner`), a system prompt
+    that capability built is the conversation's system prompt.
+    """
+    if not isinstance(part, SystemPromptPart) or part.source.authority == 'operator':
+        return False
+    source = part.source
+    return owner is None or not (isinstance(source, CapabilitySource) and source.capability_id == owner)
 
 
-def system_prompts_below_operator_as_data(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+def system_prompts_below_operator_as_data(
+    messages: Sequence[ModelMessage], owner: str | None = None
+) -> list[ModelMessage]:
     """`messages` with each `SystemPromptPart` below `'operator'` as the instruction part it stands for.
 
     That's a `SystemPromptPart` a capability below `'operator'` built (see `SystemPromptPart.source`), whichever way it
     reached the history: it renders by the rules for a downgraded instruction part at that authority, framed data on
     the user channel behind a note naming the capability, as one that capability enqueues does, request scope included.
     The backstop behind the checks on each way a capability adds to the history, so a way added later can't put such a
-    part in the application's voice. A pure function of the stored parts, so the same history renders the same bytes.
-    `Model.prepare_messages` applies it first, and so does a realtime session to what it seeds and sends.
+    part in the application's voice. A pure function of the stored parts and `owner`, so the same history renders the
+    same bytes in the same conversation. `Model.prepare_messages` applies it first, and so does a realtime session to
+    what it seeds and sends.
+
+    A part the capability `owner` built stays a system prompt: `owner` holds this conversation with a model of its own,
+    so its own system prompt is the conversation's (see `conversation_owner`).
     """
-    if not any(isinstance(m, ModelRequest) and any(map(_is_lowered_system_prompt_part, m.parts)) for m in messages):
+    if not any(
+        isinstance(m, ModelRequest) and any(is_lowered_system_prompt_part(part, owner) for part in m.parts)
+        for m in messages
+    ):
         return list(messages)
     return [
         replace(
             m,
             parts=[
-                _system_prompt_as_instruction(part, part.source) if _is_lowered_system_prompt_part(part) else part
+                _system_prompt_as_instruction(part, part.source)
+                if is_lowered_system_prompt_part(part, owner)
+                else part
                 for part in m.parts
             ],
         )
@@ -879,20 +898,25 @@ def _without(text: str, removed: Sequence[str]) -> str:
     return text
 
 
-def lowered_text_in_system_voice(authored: Sequence[ModelMessage], rendered: Sequence[ModelMessage]) -> list[str]:
+def lowered_text_in_system_voice(
+    authored: Sequence[ModelMessage], rendered: Sequence[ModelMessage], owner: str | None = None
+) -> list[str]:
     """Where text below `'operator'` in `authored` reaches the model as a system message in `rendered`.
 
     `rendered` is `authored` as `prepare_messages` has it before wrapping mid-conversation system messages in
     `<system>` blocks, where every system message is still a `SystemPromptPart`. Text the application wrote at
     `'operator'` is taken out of each first: the application may quote anything in its own words. What's left is the
     framework's own text, which must not hold any text below `'operator'` of at least `LOWERED_TEXT_MIN_LENGTH`
-    characters: a request part's below `'operator'`, or the model's own text or thinking in a response.
+    characters: a request part's below `'operator'`, or the model's own text or thinking in a response. In a
+    conversation the capability `owner` holds, the system prompts it built are the conversation's own, as the
+    application's are (see `system_prompts_below_operator_as_data`).
     """
     operator: list[str] = []
     lowered: list[str] = []
     for part in _request_parts(authored):
         texts = [text.strip() for text in _authored_texts(part) if text.strip()]
-        (operator if effective_authority(part) == 'operator' else lowered).extend(texts)
+        owned = isinstance(part, SystemPromptPart) and not is_lowered_system_prompt_part(part, owner)
+        (operator if owned or effective_authority(part) == 'operator' else lowered).extend(texts)
     lowered.extend(
         part.content.strip()
         for message in authored
