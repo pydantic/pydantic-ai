@@ -2280,7 +2280,25 @@ CASES: dict[str, CapabilityCase] = {
         ),
         calls=CALLS['CodeMode'],
         # Runs non-eager, as every durable engine turns eager execution off, so #14498 isn't measured here.
-        durable_steps=ECHO_STEPS,
+        # Compatibility note: every run now records the `tool_as_value` patch marker at catalog render;
+        # a run recorded before it answers False and records nothing, which is the gate's replay path.
+        durable_steps=DurableSteps(
+            dbos=('DBOS.patch-pydantic_ai_harness.code_mode.tool_as_value',),
+            temporal=('toolset__echo__call_tool',),
+            prefect=('Call Tool: echo',),
+            aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai_harness.code_mode.tool_as_value',
+                'function_toolset__echo.call_tool:echo',
+            ),
+            absurd=(
+                'pydantic_ai:patch:pydantic_ai_harness.code_mode.tool_as_value',
+                'function_toolset__echo.call_tool:echo',
+            ),
+            pgtask=(
+                'pydantic_ai:patch:pydantic_ai_harness.code_mode.tool_as_value',
+                'function_toolset__echo.call_tool:echo',
+            ),
+        ),
     ),
     'IPythonCodeMode': CapabilityCase(
         Collides('`run_code` is reserved, so a second one is rejected by name'),
