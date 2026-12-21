@@ -375,6 +375,7 @@ async def _duplicate_model(context: CommandContext, request: DuplicateModel, run
     Cancelling the name prompt, or a name another session took first, creates nothing and
     leaves the source selected. Deletion protection never blocks copying a model.
     """
+    from pydantic_ai_pax.models.key_profiles import refuses_saved_key
     from pydantic_ai_pax.ui.menus.model_menu import edit_model_settings
 
     def problem(text: str) -> str | None:
@@ -397,6 +398,7 @@ async def _duplicate_model(context: CommandContext, request: DuplicateModel, run
                 source=request.name,
                 name=name,
                 live_models=context.live_model_references(),
+                refuses_key=refuses_saved_key,
             )
         )
     except ValueError as exc:

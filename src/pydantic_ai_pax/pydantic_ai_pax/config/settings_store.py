@@ -4,7 +4,7 @@ import hashlib
 import os
 import re
 import sqlite3
-from collections.abc import Collection, Generator, Iterable, Mapping
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -373,7 +373,14 @@ class SettingsStore:
                     connection.execute('INSERT INTO model_settings VALUES (?, ?)', (name, setting_json(settings)))
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
 
-    def duplicate_model(self, *, source: str, name: str, live_models: Iterable[str]) -> None:
+    def duplicate_model(
+        self,
+        *,
+        source: str,
+        name: str,
+        live_models: Iterable[str],
+        refuses_key: Callable[[str], bool] = lambda name: False,
+    ) -> None:
         """Copy `source`'s saved settings to `name`, carrying inherited connection bindings.
 
         The copy inherits the source's saved settings verbatim, display label included,
@@ -395,14 +402,10 @@ class SettingsStore:
                         'Set explicit connection settings first. Nothing was changed.'
                     )
                 settings[key] = before[key]
-            if isinstance(settings.get('api_key'), str):
-                # Local import: key_profiles imports models.resolver, which imports this module.
-                from pydantic_ai_pax.models.key_profiles import refuses_saved_key
-
-                if refuses_saved_key(name):
-                    raise ValueError(
-                        f'Cannot duplicate {source!r}: {name!r} takes no API key from /model settings. Nothing was changed.'
-                    )
+            if isinstance(settings.get('api_key'), str) and refuses_key(name):
+                raise ValueError(
+                    f'Cannot duplicate {source!r}: {name!r} takes no API key from /model settings. Nothing was changed.'
+                )
             dependents = _model_connections(connection, source=source, name=name, live_models=live_models)
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
             if settings:

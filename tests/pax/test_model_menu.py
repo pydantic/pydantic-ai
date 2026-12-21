@@ -32,6 +32,7 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import model_catalog
+from pydantic_ai_pax.models.key_profiles import refuses_saved_key
 from pydantic_ai_pax.models.model_catalog import catalog, genai_prices_models, runnable_providers
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm, model_settings_from_json
 from pydantic_ai_pax.runtime.session_runtime import create_shell
@@ -741,7 +742,9 @@ def test_duplicate_refuses_to_pin_a_key_on_a_pooled_copy(tmp_path: Path) -> None
     context, _ = make_context(tmp_path)
     context.store.add_model(name='openai:src', settings={'api_key': 'WORK'})
     with pytest.raises(ValueError, match='takes no API key'):
-        context.store.duplicate_model(source='openai:src', name='openai@*:copy', live_models=())
+        context.store.duplicate_model(
+            source='openai:src', name='openai@*:copy', live_models=(), refuses_key=refuses_saved_key
+        )
     assert 'openai@*:copy' not in context.store.models()
     assert context.store.model_settings('openai@*:copy') == {}
 
@@ -750,7 +753,9 @@ def test_duplicate_refuses_to_pin_a_key_on_a_provider_that_takes_none(tmp_path: 
     context, _ = make_context(tmp_path)
     context.store.add_model(name='openai:src', settings={'api_key': 'WORK'})
     with pytest.raises(ValueError, match='takes no API key'):
-        context.store.duplicate_model(source='openai:src', name='github-copilot:copy', live_models=())
+        context.store.duplicate_model(
+            source='openai:src', name='github-copilot:copy', live_models=(), refuses_key=refuses_saved_key
+        )
     assert 'github-copilot:copy' not in context.store.models()
     assert context.store.model_settings('github-copilot:copy') == {}
 
@@ -758,7 +763,9 @@ def test_duplicate_refuses_to_pin_a_key_on_a_provider_that_takes_none(tmp_path: 
 def test_duplicate_to_a_pooled_name_without_a_key_succeeds(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.store.add_model(name='openai:src', settings={'max_tokens': 64})
-    context.store.duplicate_model(source='openai:src', name='openai@*:copy', live_models=())
+    context.store.duplicate_model(
+        source='openai:src', name='openai@*:copy', live_models=(), refuses_key=refuses_saved_key
+    )
     assert context.store.model_settings('openai@*:copy') == {'max_tokens': 64}
 
 
@@ -872,7 +879,13 @@ async def test_duplicate_model_name_taken_at_save_creates_nothing(
     context.set_setting(['model', 'openai:source'])
     context.store.save_model_settings('openai:source', {'max_tokens': 64})
 
-    def taken(*, source: str, name: str, live_models: Iterable[str] = ()) -> None:
+    def taken(
+        *,
+        source: str,
+        name: str,
+        live_models: Iterable[str] = (),
+        refuses_key: Callable[[str], bool] = lambda name: False,
+    ) -> None:
         raise ValueError(f'{name!r} already has a saved entry or settings. Nothing was changed.')
 
     monkeypatch.setattr(context.store, 'duplicate_model', taken)
