@@ -992,7 +992,9 @@ Available sub-agents:
                 calls.append('working_dir')
                 raise AssertionError('`for_run` must not probe the workspace')
 
-            async def authority_of(self, path: str) -> Authority:  # pragma: no cover
+            async def authority_of(
+                self, path: str, *, configured_roots: Sequence[str] = ()
+            ) -> Authority:  # pragma: no cover
                 calls.append('authority_of')
                 raise AssertionError('`for_run` must not probe the workspace')
 
