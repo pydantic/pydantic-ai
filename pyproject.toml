@@ -730,7 +730,7 @@ filterwarnings = [
     # https://github.com/temporalio/sdk-python/issues/2305
     "ignore:The opentelemetry\\._logs module is deprecated:DeprecationWarning:temporalio.contrib.opentelemetry._logger_provider",
     # pydantic-monty 1.7.0 still imports the `opentelemetry._logs` module that `opentelemetry-api` 1.46 deprecated,
-    # so the warning fires when `instrument_telemetry` runs and fails the test that enables telemetry. There
+    # so the warning fires when `instrument_telemetry` runs and fails every test that enables telemetry. There
     # is nothing to bump to yet.
     # TODO: Drop once pydantic-monty imports `opentelemetry.logs`.
     # https://github.com/pydantic/pydantic-ai/issues/19123
