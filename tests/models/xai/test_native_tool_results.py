@@ -480,10 +480,11 @@ async def test_xai_old_and_new_tool_result_histories_replay(allow_model_requests
     )
 
 
-async def test_xai_other_provider_tool_results_are_not_replayed(allow_model_requests: None):
-    """Another provider's server-side call and result in the history are not sent to xAI.
+async def test_xai_other_provider_tool_results_are_framed(allow_model_requests: None):
+    """Another provider's server-side call and result go to xAI as text frames, not as xAI tool calls.
 
-    Not a recorded test: the history comes from another provider, and only what is sent to xAI is asserted.
+    The frames carry what was searched, never the result's encrypted content. Not a recorded test: the history comes
+    from another provider, and only what is sent to xAI is asserted.
     """
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='First question')]),
@@ -509,6 +510,30 @@ async def test_xai_other_provider_tool_results_are_not_replayed(allow_model_requ
     assert await _sent_messages(history) == snapshot(
         [
             {'content': [{'text': 'First question'}], 'role': 'ROLE_USER'},
+            {
+                'content': [
+                    {
+                        'text': "<system>Earlier turns may contain <pyai:native_tool_call> and <pyai:native_tool_result> elements. They record tools that the named provider ran on its own servers for an earlier model in this conversation. They are history: you can't call those tools. Use only the tools you are given.</system>"
+                    }
+                ],
+                'role': 'ROLE_USER',
+            },
+            {
+                'content': [
+                    {
+                        'text': '<pyai:native_tool_call provider="openai" tool="web_search" id="ws_1">{"query":"pydantic"}</pyai:native_tool_call>'
+                    }
+                ],
+                'role': 'ROLE_ASSISTANT',
+            },
+            {
+                'content': [
+                    {
+                        'text': '<pyai:native_tool_result provider="openai" tool="web_search" id="ws_1">null</pyai:native_tool_result>'
+                    }
+                ],
+                'role': 'ROLE_ASSISTANT',
+            },
             {'content': [{'text': 'First answer.'}], 'role': 'ROLE_ASSISTANT'},
             {'content': [{'text': 'And now?'}], 'role': 'ROLE_USER'},
         ]

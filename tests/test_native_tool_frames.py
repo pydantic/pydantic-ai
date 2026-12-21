@@ -930,7 +930,7 @@ async def test_a_frame_keeps_its_parts_thought_signature_on_generate_content():
         ModelRequest(parts=[UserPromptPart('And?')]),
     ]
     params = ModelRequestParameters()
-    _, contents = await model._map_messages(model.prepare_messages(history, params), params)  # pyright: ignore[reportPrivateUsage]
+    contents = await google_wire(model, model.prepare_messages(history, params), params)
     model_content = next(content for content in contents if content['role'] == 'model')
     assert model_content['parts'] == snapshot(
         [
