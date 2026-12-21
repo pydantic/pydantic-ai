@@ -261,7 +261,7 @@ class TestSummarizingCompaction:
 
         await agent.run('next', message_history=history)
 
-        assert len(summarizer.prompts) == snapshot(5)
+        assert len(summarizer.prompts) == snapshot(6)
         for index in range(40):
             [prompt] = [prompt for prompt in summarizer.prompts if f'name="tool_{index}"' in prompt]
             assert prompt.count(f'name="tool_{index}"') == 2

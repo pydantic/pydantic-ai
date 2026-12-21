@@ -6,7 +6,8 @@ import asyncio
 import hashlib
 import math
 import posixpath
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
+import re
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from typing import TypeVar
 from uuid import uuid4
@@ -293,6 +294,41 @@ def check_env(env: Mapping[str, str] | None) -> None:
     check_env_types(env)
     if any(not key or '=' in key or '\0' in key or '\0' in value for key, value in env.items()):
         raise ValueError('env keys must be non-empty without `=` or NUL, and values must not contain NUL')
+
+
+_ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+
+
+def check_env_names(env: Mapping[str, str], *, reserved_prefix: str) -> None:
+    """Raise `ValueError` unless each name in `env` is a shell identifier that doesn't start with `reserved_prefix`.
+
+    A backend that carries values under names of its own reserves their prefix, so a caller's name can't collide.
+    """
+    for name in env:
+        if not _ENV_NAME.fullmatch(name):
+            raise ValueError(f'invalid environment variable name: {name!r}')
+        if name.startswith(reserved_prefix):
+            raise ValueError(f'environment variable names starting with {reserved_prefix!r} are reserved: {name!r}')
+
+
+_FIND_ENV = '__pydantic_ai_env=/usr/bin/env; [ -x "$__pydantic_ai_env" ] || __pydantic_ai_env=env; '
+"""Picks the absolute `env`, falling back to the one on `PATH`."""
+
+
+def env_setting_script(names: Sequence[str], carried: Sequence[str]) -> str:
+    """A `sh -c` script that runs `"$@"` with each of `names` set to what the matching `carried` variable holds.
+
+    The values reach the command through `env`, not shell assignments: a shell refuses to assign a name it keeps
+    read-only, such as `UID` in bash, and a non-interactive POSIX shell exits on that. The carried variables are unset
+    first, so the command doesn't see them. `env` is the absolute one when there is one, so a `PATH` that leaves it
+    out, as a minimal image's can, still finds it.
+    """
+    copies = ''.join(
+        f'__pydantic_ai_value_{index}=${carried_name}; unset {carried_name}; '
+        for index, carried_name in enumerate(carried)
+    )
+    settings = ' '.join(f'"{name}=$__pydantic_ai_value_{index}"' for index, name in enumerate(names))
+    return f'{copies}{_FIND_ENV}exec "$__pydantic_ai_env" {settings} "$@"'
 
 
 def check_working_dir(value: str | None) -> None:

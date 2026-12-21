@@ -143,7 +143,7 @@ A few keys to know:
 |---|---|
 | <kbd>Enter</kbd> | Send. While Pax works, <kbd>Enter</kbd> steers your message into the running turn at its next model request. |
 | <kbd>Alt</kbd>+<kbd>Enter</kbd> (<kbd>Option</kbd>+<kbd>Enter</kbd>; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> on [Windows](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#windows-terminal)) | Follow-up: while Pax works, queue your message as a separate turn after the current one. |
-| <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Stop the current turn. Your draft stays; queued messages run next with a hand-over line, and a stray <kbd>Esc</kbd> within 1.5s warns instead of cancelling them. |
+| <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Stop the current turn. Your draft stays; queued messages run next with a hand-over line, and a stray <kbd>Esc</kbd> within 1.5s warns instead of cancelling them. With nothing queued, automated wake-ups pause until you press <kbd>Enter</kbd> or send a prompt. |
 | <kbd>Up</kbd> | Edit a queued message. <kbd>Esc</kbd> stops editing; clear it to remove it. |
 | <kbd>Ctrl</kbd>+<kbd>N</kbd> | Steer the oldest queued message into the running turn, keeping your draft. |
 | <kbd>Esc</kbd> <kbd>Esc</kbd> | Rewind to an earlier prompt ([see below](#rewind-a-conversation)). |
@@ -183,7 +183,7 @@ the folder has a `.env` file and you trust the folder, Pax loads it as its own c
 [API keys and environment variables](#api-keys-and-environment-variables)).
 
 The first time you start Pax in a folder, it asks whether you trust the files in it, and lists
-the instruction files, skills, and agent folders it found there. Answer **Yes** for your own
+the instruction files and skills it found there. Answer **Yes** for your own
 projects. **No**, the default, keeps the folder untrusted: the agent still reads, edits, and runs
 code there, and instruction files and skills reach the model as the repository's, not yours
 (your own files in your home, such as `~/AGENTS.md`, `~/AGENTS.override.md` and your
@@ -205,8 +205,8 @@ remove it. Changes apply from your next prompt, with no restart.
 
 These are on from the start:
 
-- `coder`: the file and shell tools, delegating tasks to sub-agents (on any saved `/model` model, or
-  a configured sub-agent model menu), Agent Skills, and repo-scoped conversation search
+- `coder`: the file and shell tools, delegating tasks to sub-agents (on any saved `/model` model
+  whose account or profile has credentials, or a configured sub-agent model menu), Agent Skills, and repo-scoped conversation search
   (`search_conversation_history`). A turn that reaches `run.request_limit` in the
   main run ends with a final answer instead of an error (reaching the limit inside a `delegate_task`
   child still raises). Separately enable a read-only `Review`
@@ -295,6 +295,13 @@ delivered automatically when the call completes (waking an idle session). Open `
 check status or stop a backgrounded tool call with <kbd>Ctrl</kbd>+<kbd>X</kbd> or `/tasks stop ID`
 (which notifies the model). Closing or switching conversations cancels still-running calls and
 writes unresolved or undelivered tool outcomes into saved history so resumed sessions see them.
+
+A background delegated task's report that arrives after its turn ended, or while Pax is idle, also
+starts one automated turn that arrives unprompted and costs tokens, with or without a terminal
+(`--web` too). A report still undelivered 30 seconds after its task finished shows
+`! N undelivered task reports` in the live panel until it is delivered. `/tasks` marks undelivered
+rows and shows their report; a child's report whose parent task already finished reaches that
+parent only when it is resumed.
 
 ### Questions from the model
 
@@ -416,6 +423,7 @@ left keeps running in the browser.
 On Unix, `pax sessions` lists live sessions across your terminal tabs and processes,
 including idle sessions and those waiting for an answer. It shows unique session-ID
 prefixes and folder names without opening a session or starting a turn.
+`pax sessions --json` prints each session's status, model, open wait and queue as one versioned record for scripts and supervisors.
 `pax sessions send TARGET TEXT` messages one as a peer, never as you.
 `pax sessions prune --older-than DAYS` deletes the step data of runs that finished more than DAYS ago,
 keeping every saved conversation resumable; conversation search then no longer finds messages compaction
@@ -566,7 +574,12 @@ move Pax's own folders, pick its browser or set its telemetry endpoint, so its `
 `HOME`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `CHROME_PATH` and `LOGFIRE_BASE_URL` are ignored.
 `PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely.
 
-Shell commands the agent runs do not see your provider API keys.
+Commands the model starts, such as the agent's shell commands, don't inherit variables Pax loaded
+from a `.env`, nor the API keys of OpenAI, Anthropic, Google, OpenRouter, Pydantic AI Gateway, OrcaRouter, Refuseless,
+Synthetic and DeepInfra, wherever they come from. Other keys you export before starting Pax, such as
+`MISTRAL_API_KEY`, pass through. The same goes for `!` lines that
+run in a conversation's sandbox or other workspace. Commands you type yourself, a local `!` or `!!` line
+and your `$EDITOR`, run as you and see the full environment.
 
 `/keys` keeps named API keys in an encrypted store. OpenAI- and Anthropic-compatible server and OpenRouter connections,
 `/login PROVIDER@PROFILE`, a model's `api_key` in `/model settings`, and plugins such as

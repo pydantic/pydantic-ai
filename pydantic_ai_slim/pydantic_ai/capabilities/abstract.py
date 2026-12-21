@@ -357,6 +357,8 @@ _ModelRequestHook: TypeAlias = Literal[
     'wrap_model_request',
     'after_model_request',
     'on_model_request_error',
+    # Not a model request hook, but it shapes the request's tool definitions.
+    'prepare_tools',
 ]
 
 
