@@ -6608,28 +6608,30 @@ def _held_text_origin(value: object) -> WorkspaceSource | None:
 def _lowest_text_origin(value: object, seen: set[int]) -> WorkspaceSource | None:
     if isinstance(value, OperatorText):
         return value._source  # pyright: ignore[reportPrivateUsage]
-    if isinstance(value, StructuredContent):
-        items: Iterable[object] = (value.value,)
-    elif isinstance(value, dict):
-        mapping = cast('dict[object, object]', value)
-        items = (*mapping.keys(), *mapping.values())
-    elif isinstance(value, list | tuple | set | frozenset):
-        items = cast('Collection[object]', value)
-    elif isinstance(value, pydantic.BaseModel):
-        items = value.__dict__.values()
-    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
-        items = (getattr(value, f.name) for f in dataclasses.fields(value))
-    else:
-        return None
-    if id(value) in seen:
+    items = _held_items(value)
+    if items is None or id(value) in seen:
         return None
     seen.add(id(value))
-    lowest: WorkspaceSource | None = None
-    for item in items:
-        origin = _lowest_text_origin(item, seen)
-        if origin is not None and (lowest is None or _AUTHORITY_RANK[origin.authority] < _AUTHORITY_RANK[lowest.authority]):
-            lowest = origin
-    return lowest
+    origins = [origin for item in items if (origin := _lowest_text_origin(item, seen)) is not None]
+    return min(origins, key=lambda origin: _AUTHORITY_RANK[origin.authority], default=None)
+
+
+def _held_items(value: object) -> Iterable[object] | None:
+    """The values `value` holds, for `_held_text_origin` to look through, or `None` for a value that holds none."""
+    match value:
+        case StructuredContent():
+            return (value.value,)
+        case dict():
+            mapping = cast('dict[object, object]', value)
+            return (*mapping.keys(), *mapping.values())
+        case list() | tuple() | set() | frozenset():
+            return cast('Collection[object]', value)
+        case pydantic.BaseModel():
+            return value.__dict__.values()
+        case _ if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            return [getattr(value, f.name) for f in dataclasses.fields(value)]
+        case _:
+            return None
 
 
 _STATE_KEY: Final = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,127}')

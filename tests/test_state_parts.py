@@ -3021,7 +3021,9 @@ async def test_workspace_text_held_in_a_state_value_keeps_the_workspaces_authori
             authority='operator',
             render=lambda value: StructuredContent(value=value, format='xml'),
         ),
-        'rewritten dict': lambda: stated('notes', lambda ctx: {'text': text}, authority='operator', on_change='rewrite'),
+        'rewritten dict': lambda: stated(
+            'notes', lambda ctx: {'text': text}, authority='operator', on_change='rewrite'
+        ),
         'get_state dict': lambda: States(id='states', value={'text': text}),
         'get_state structured part': lambda: States(
             id='states', value=StatePart(content=StructuredContent(value={'text': text}))
