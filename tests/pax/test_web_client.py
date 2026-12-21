@@ -11,12 +11,15 @@ import httpx
 import pytest
 from pydantic import TypeAdapter
 from rich.console import Console
+from websockets.asyncio.client import ClientConnection, connect
+from websockets.protocol import State
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Capability
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.ask_user import AskUserAnswer
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
+from pydantic_ai_pax.builtin_plugins.web import client as web_client
 from pydantic_ai_pax.builtin_plugins.web.app import FORMER_HEADER, HEADER
 from pydantic_ai_pax.builtin_plugins.web.client import NOTICES, SessionView, WebClient, _error  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
@@ -122,6 +125,30 @@ async def test_a_prompt_and_its_turn(tmp_path: Path) -> None:
         # The turn ends for the page just before the session saves its answer; its prompt is saved already.
         transcript = await served.client.transcript(view.session.id)
         assert (transcript.id, transcript.items[0].text) == (view.session.id, 'look it up')
+
+
+async def test_a_cancelled_stream_closes_its_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#18611: a caller cancelled while reading still closes the WebSocket before `messages` returns.
+
+    Otherwise the cancellation also cut `close` short, and the open socket was garbage-collected in a later test.
+    """
+    opened: list[ClientConnection] = []
+
+    class Recording(connect):
+        async def __aenter__(self) -> ClientConnection:
+            connection = await super().__aenter__()
+            opened.append(connection)
+            return connection
+
+    monkeypatch.setattr(web_client, 'connect', Recording)
+    async with serving(Agent(TestModel()), tmp_path) as served:
+        with anyio.CancelScope() as scope:
+            async with served.client.messages() as stream:
+                assert isinstance(await anext(stream), Snapshot)
+                scope.cancel()
+                await anyio.sleep(0)
+        # Checked before anything else runs: the closing handshake finished despite the cancellation.
+        assert opened[-1].state is State.CLOSED
 
 
 async def test_commands_and_their_notices(tmp_path: Path) -> None:
