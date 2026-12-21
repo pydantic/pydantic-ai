@@ -2688,7 +2688,8 @@ class TestShellSecretEnv:
             resolved.append(ctx.deps)
             if len(resolved) == 2:
                 both_resolved.set()
-            await both_resolved.wait()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await both_resolved.wait()
             return {'USER_TOKEN': ctx.deps}
 
         # The length tells the runs' tokens apart once masking has replaced both with the same text.
