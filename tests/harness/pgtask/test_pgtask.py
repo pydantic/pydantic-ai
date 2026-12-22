@@ -1693,7 +1693,8 @@ class TestDurableSleep:
         async def body(attempt: int) -> None:
             if attempt == 1:
                 try:
-                    # The suspension can land while entering the stream, before the body line runs.
+                    # The suspension lands while entering the stream: `run_stream` drains the node stream in
+                    # `_hand_events_to` before it yields, so this body line never runs on the suspending attempt.
                     async with agent.run_stream('go') as result:
                         await result.get_output()  # pragma: no cover
                 except _TASK_SUSPENDED:
