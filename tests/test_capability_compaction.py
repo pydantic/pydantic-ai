@@ -897,6 +897,29 @@ async def test_a_lowered_compactor_cannot_write_what_its_ceiling_does_not_cover(
         await agent.run('hi')
 
 
+async def test_a_lowered_compactor_a_scoped_request_is_for_is_held():
+    """A request scoped to a capability below operator authority holds what it compacts to, as an unscoped one does."""
+    compactor = Returns(_adds_an_instruction_delta, id='plugin').with_authority('none')
+    agent = Agent(
+        TestModel(), system_prompt='You are a pirate.', capabilities=[RequestFor([(compactor, False)]), compactor]
+    )
+    with pytest.raises(UserError, match="'plugin' has 'none' authority, so it cannot enqueue `InstructionDeltaPart`"):
+        await agent.run('hi')
+
+
+async def test_a_lowered_compactor_a_scoped_request_falls_back_to_is_held():
+    """A capability below operator authority that serves a scoped request as its fallback is held too."""
+    asked: list[tuple[str, tuple[str, ...] | None, bool]] = []
+    scoped = Scoped('scoped', asked)
+    compactor = Returns(_adds_an_instruction_delta, id='plugin').with_authority('none')
+    agent = Agent(
+        TestModel(), system_prompt='You are a pirate.', capabilities=[RequestFor([(scoped, True)]), scoped, compactor]
+    )
+    with pytest.raises(UserError, match="'plugin' has 'none' authority, so it cannot enqueue `InstructionDeltaPart`"):
+        await agent.run('hi')
+    assert asked == [('scoped', ('scoped',), True)]
+
+
 def _adds_a_system_prompt_and_an_operator_part(request: CompactionRequest) -> CompactionResult:
     return _summary_with(
         request,
