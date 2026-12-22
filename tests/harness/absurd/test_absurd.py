@@ -89,6 +89,7 @@ from pydantic_ai_harness.absurd._operation_backend import (
 )
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
+from tests.models.test_streamed_continuation import _ScriptedModel, _StreamSegment  # pyright: ignore[reportPrivateUsage]
 from tests.rejected_response_utils import ANNOUNCEMENT, ANSWER, always_announce, answer, is_announcement
 
 from .._background_job import BackgroundJobModel
@@ -1552,6 +1553,54 @@ class TestDurableSleep:
         assert run_span.status.status_code is StatusCode.UNSET
         assert not any(e.name == 'exception' for e in tool_span.events)
         assert not any(e.name == 'exception' for e in run_span.events)
+
+    async def test_the_chat_span_of_a_streamed_polling_wait_is_not_an_error(
+        self, absurd: AsyncAbsurd, capfire: CaptureLogfire, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A streamed request's polling wait suspends the task mid-stream.
+
+        The `chat` span records a streamed failure outside `record_uncaught_errors`, so it takes the
+        suspension check explicitly: `UNSET` with no exception, like its parent `invoke_agent` span.
+        """
+
+        class StreamedBackgroundJob(_ScriptedModel):
+            def continuation_delay(self, response: ModelResponse) -> float | None:
+                return 60
+
+        model = StreamedBackgroundJob(
+            segments=[
+                _StreamSegment(
+                    texts=['part '],
+                    state='suspended',
+                    provider_response_id='job1',
+                    input_tokens=1,
+                    output_tokens=1,
+                ),
+                _StreamSegment(
+                    texts=['done'], state='complete', provider_response_id='job1', input_tokens=1, output_tokens=1
+                ),
+            ]
+        )
+        agent = Agent(model, name='a', capabilities=[AbsurdDurability(), Instrumentation()])
+
+        async with running_task_context(absurd) as ctx:
+            with pytest.raises(SuspendTask):
+                async with agent.run_stream('go') as result:
+                    await result.get_output()
+
+        spans = capfire.exporter.exported_spans
+        chat_spans = [s for s in spans if s.name.startswith('chat')]
+        run_span = next(s for s in spans if s.name.startswith(('invoke_agent', 'agent run')) and s.parent is None)
+        assert chat_spans
+        assert all(s.status.status_code is StatusCode.UNSET for s in chat_spans)
+        assert not any(e.name == 'exception' for s in chat_spans for e in s.events)
+        assert run_span.status.status_code is StatusCode.UNSET
+
+        later = datetime.now(UTC) + timedelta(hours=1)
+        monkeypatch.setattr(absurd_sdk, '_get_current_time', lambda: later)
+        async with wake_sleeping_task(absurd, ctx.task_id, later):
+            async with agent.run_stream('go') as result:
+                assert (await result.get_output()).endswith('done')
 
 
 class TestRetryAfter:

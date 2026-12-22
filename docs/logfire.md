@@ -414,7 +414,7 @@ Versions 2, 3, and 4 are deprecated compatibility formats. Passing one of these 
 
 Version 6 is opt-in: it changes the role of messages you already receive, so pass it explicitly once your telemetry consumer is ready for the new role.
 
-At every version, the error a durable engine suspends a run with (listed in its `control_flow_error_types`, such as pgtask's `TaskSuspended`) leaves the tool, agent-run, model-request and capability spans UNSET, since a suspension is control flow, not a failure. A nested agent run without its own durability capability is not covered: if one of its tools raises the outer engine's suspension error, its tool and agent-run spans still end ERROR.
+At every version, the error a durable engine suspends a run with (listed in its `control_flow_error_types`, such as pgtask's `TaskSuspended`) leaves the tool, agent-run, model-request and capability spans UNSET, since a suspension is control flow, not a failure. A nested agent run without its own durability capability is not covered: if one of its tools raises the outer engine's suspension error, its tool span still ends ERROR, and on pgtask and Absurd its agent-run span too (on Lambda that span is UNSET already).
 
 Agent run spans carry the agent name under both `agent_name` and `gen_ai.agent.name` at every version, so a dashboard keyed on either name keeps working when you change versions.
 

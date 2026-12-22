@@ -69,6 +69,7 @@ from pydantic_ai_harness.pgtask._context import TaskSuspended, _occurrences  # p
 from tests.durable_exec.counting_mcp import counting_mcp_server
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 from tests.harness.dynamic_workflow._concurrent_sub_agents import EXPECTED, build_orchestrator, summarize_model
+from tests.models.test_streamed_continuation import _ScriptedModel, _StreamSegment  # pyright: ignore[reportPrivateUsage]
 
 from ...conftest import try_import
 from .._background_job import BackgroundJobModel
@@ -1620,6 +1621,113 @@ class TestDurableSleep:
         await run_in_task(pgtask_db, body, attempts=2)
 
         assert suspended == [StatusCode.UNSET]
+
+    async def test_the_chat_span_of_a_streamed_polling_wait_is_not_an_error(
+        self, pgtask_db: PGTaskDatabase, capfire: CaptureLogfire
+    ) -> None:
+        """A streamed request's polling wait suspends the run mid-stream.
+
+        The `chat` span records a streamed failure outside `record_uncaught_errors`, so it takes the
+        suspension check explicitly: `UNSET` with no exception, like its parent `invoke_agent` span.
+        """
+
+        class StreamedBackgroundJob(_ScriptedModel):
+            def continuation_delay(self, response: ModelResponse) -> float | None:
+                return 0.05
+
+        model = StreamedBackgroundJob(
+            segments=[
+                _StreamSegment(
+                    texts=['part '],
+                    state='suspended',
+                    provider_response_id='job1',
+                    input_tokens=1,
+                    output_tokens=1,
+                ),
+                _StreamSegment(
+                    texts=['done'], state='complete', provider_response_id='job1', input_tokens=1, output_tokens=1
+                ),
+            ]
+        )
+        agent = Agent(model, name='a', capabilities=[PGTaskDurability(), Instrumentation()])
+
+        suspended: list[tuple[StatusCode, StatusCode]] = []
+
+        async def body(attempt: int) -> None:
+            if attempt == 1:
+                try:
+                    async with agent.run_stream('go') as result:
+                        await result.get_output()
+                except TaskSuspended:
+                    spans = capfire.exporter.exported_spans
+                    chat_spans = [s for s in spans if s.name.startswith('chat')]
+                    run_span = next(
+                        s for s in spans if s.name.startswith(('invoke_agent', 'agent run')) and s.parent is None
+                    )
+                    assert chat_spans
+                    assert all(s.status.status_code is StatusCode.UNSET for s in chat_spans)
+                    assert not any(e.name == 'exception' for s in chat_spans for e in s.events)
+                    assert run_span.status.status_code is StatusCode.UNSET
+                    suspended.append((chat_spans[-1].status.status_code, run_span.status.status_code))
+                    raise
+                return
+            async with agent.run_stream('go') as result:
+                assert (await result.get_output()).endswith('done')
+
+        await run_in_task(pgtask_db, body, attempts=3)
+
+        assert suspended == [(StatusCode.UNSET, StatusCode.UNSET)]
+
+    async def test_the_chat_span_of_a_streamed_retry_after_wait_is_not_an_error(
+        self, pgtask_db: PGTaskDatabase, capfire: CaptureLogfire
+    ) -> None:
+        """A streamed request failing with a 429 waits out `Retry-After` by suspending the run mid-stream.
+
+        The `chat` span is control flow then, like its parent `invoke_agent` span.
+        """
+        calls = {'n': 0}
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            calls['n'] += 1
+            if calls['n'] == 1:
+                yield 'Hel'
+                raise ModelHTTPError.for_category(
+                    ModelRateLimitError, status_code=429, model_name='fn', retry_after=5.0
+                )
+            yield 'Hello'
+
+        agent = Agent(
+            FunctionModel(stream_function=stream, model_name='fn'),
+            name='a',
+            capabilities=[PGTaskDurability(), Instrumentation()],
+        )
+
+        suspended: list[tuple[StatusCode, StatusCode]] = []
+
+        async def body(attempt: int) -> None:
+            if attempt == 1:
+                try:
+                    async with agent.run_stream('go') as result:
+                        await result.get_output()
+                except TaskSuspended:
+                    spans = capfire.exporter.exported_spans
+                    chat_spans = [s for s in spans if s.name.startswith('chat')]
+                    run_span = next(
+                        s for s in spans if s.name.startswith(('invoke_agent', 'agent run')) and s.parent is None
+                    )
+                    assert chat_spans
+                    assert all(s.status.status_code is StatusCode.UNSET for s in chat_spans)
+                    assert not any(e.name == 'exception' for s in chat_spans for e in s.events)
+                    assert run_span.status.status_code is StatusCode.UNSET
+                    suspended.append((chat_spans[-1].status.status_code, run_span.status.status_code))
+                    raise
+                return
+            async with agent.run_stream('go') as result:
+                assert (await result.get_output()).endswith('Hello')
+
+        await run_in_task(pgtask_db, body, attempts=2)
+
+        assert suspended == [(StatusCode.UNSET, StatusCode.UNSET)]
 
 
 class TestRetryAfter:
