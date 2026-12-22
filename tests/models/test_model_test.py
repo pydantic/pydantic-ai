@@ -773,10 +773,11 @@ def test_json_schema_test_data_min_properties_property_names_additional_absent_o
     assert _JsonSchemaTestData(closed).generate() == {'a': 0}
 
 
-def test_json_schema_test_data_min_properties_property_names_const_and_max_length():
-    """`const` and `maxLength` key schemas generate valid keys through the fill.
+def test_json_schema_test_data_min_properties_property_names_const_max_length_examples_anyof():
+    """`const`, `maxLength`, `examples` and `anyOf` key schemas generate valid keys through the fill.
 
-    Generator-level: pins the exact keys for these two key-schema kinds, which a VCR test would not assert.
+    The `anyOf` case pins the seed search reaching a later branch when earlier branches repeat a used key.
+    Generator-level: pins the exact keys for these key-schema kinds, which a VCR test would not assert.
     """
     const_schema: JsonSchema = {
         'type': 'object',
@@ -793,6 +794,22 @@ def test_json_schema_test_data_min_properties_property_names_const_and_max_lengt
         'additionalProperties': {'type': 'integer'},
     }
     assert _JsonSchemaTestData(max_length_schema).generate() == {'a': 0, 'b': 0}
+
+    examples_schema: JsonSchema = {
+        'type': 'object',
+        'minProperties': 2,
+        'propertyNames': {'examples': ['a', 'b']},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(examples_schema).generate() == {'a': 0, 'b': 0}
+
+    any_of_schema: JsonSchema = {
+        'type': 'object',
+        'minProperties': 2,
+        'propertyNames': {'anyOf': [{'const': 'a'}, {'const': 'a'}, {'enum': ['a', 'b']}]},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(any_of_schema).generate() == {'a': 0, 'b': 0}
 
 
 def test_json_schema_test_data_property_names_unsupported_keyword_keeps_legacy_key():

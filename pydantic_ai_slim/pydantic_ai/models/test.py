@@ -823,6 +823,20 @@ class _JsonSchemaTestData:
         """An `anyOf` member with its own combinators resolved the same way, or the member itself when not a dict."""
         return self._key_generation_schema(member) if _utils.is_str_dict(member) else member
 
+    def _key_attempts(self, key_schema: dict[str, Any], used_count: int) -> int:
+        """Seed attempts one key search gets: enough to pass every used name and reach every branch.
+
+        Generation picks by seed within a branch (`anyOf` members, `enum`/`examples` values), so a search
+        bounded only by the used names can stop before a branch that yields an unused key is ever tried.
+        """
+        attempts = used_count + 1
+        if _utils.is_list(any_of := key_schema.get('anyOf')):
+            attempts += len(any_of)
+        for keyword in ('enum', 'examples'):
+            if _utils.is_list(values := key_schema.get(keyword)):
+                attempts = max(attempts, used_count + len(values))
+        return attempts
+
     def _add_generated_property(
         self,
         data: dict[str, Any],
@@ -835,7 +849,7 @@ class _JsonSchemaTestData:
         seed = self.seed
         key: str | None = None
         try:
-            for offset in range(len(used_property_names) + 1):
+            for offset in range(self._key_attempts(key_schema, len(used_property_names))):
                 self.seed = seed + offset
                 candidate = str(self._gen_any(key_schema))
                 if candidate not in used_property_names:
