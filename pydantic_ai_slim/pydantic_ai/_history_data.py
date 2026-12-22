@@ -5,7 +5,7 @@ from __future__ import annotations as _annotations
 import re
 from bisect import bisect_left
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal, get_args
 
 from ._capability_parts import effective_authority
@@ -280,6 +280,24 @@ def _replaced_context_prompts(messages: Sequence[ModelMessage]) -> set[int]:
     ]
     latest = {part.context_id: part for part in prompts}
     return {id(part) for part in prompts if part is not latest[part.context_id] or not part.content}
+
+
+def drop_replaced_context_prompts(
+    messages: list[ModelMessage], *, history: Sequence[ModelMessage]
+) -> list[ModelMessage]:
+    """*messages*, a part of *history*, without the `context_id` system prompts no longer in effect in *history*.
+
+    For a reader handed part of a history, such as the older messages a compaction summarizes: rendered alone, a
+    prompt that a later one outside them replaced or withdrew would read as the one in effect. Private: Pydantic AI
+    Harness uses it. One message for each of *messages*, so an index into them names the same message.
+    """
+    replaced = _replaced_context_prompts(history)
+    return [
+        replace(message, parts=[part for part in message.parts if id(part) not in replaced])
+        if isinstance(message, ModelRequest) and any(id(part) in replaced for part in message.parts)
+        else message
+        for message in messages
+    ]
 
 
 def _opening_request(messages: Sequence[ModelMessage], *, asking: set[int]) -> range:

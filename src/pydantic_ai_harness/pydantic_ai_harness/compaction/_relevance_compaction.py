@@ -22,6 +22,7 @@ import anyio
 from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent
+from pydantic_ai._history_data import drop_replaced_context_prompts
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
@@ -420,11 +421,14 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         tail_start: int,
     ) -> _Judged:
         """The judgements of *steps*, with what judging cost checked against the run's limits."""
+        # A dynamic system prompt that a later step replaced or withdrew no longer applies, so the judge isn't shown
+        # it as one that does. One message for each of *messages*, so the steps index it too.
+        shown = drop_replaced_context_prompts(list(messages), history=messages)
         judged = await self._judge_steps(
             ctx,
             _clamp_middle(self._task(messages, focus), self.judge_context_tokens),
-            format_transcript(messages[tail_start:], max_chars=self.judge_context_tokens * CHARS_PER_TOKEN),
-            [self._render(messages[step.start : step.end]) for step in steps],
+            format_transcript(shown[tail_start:], max_chars=self.judge_context_tokens * CHARS_PER_TOKEN),
+            [self._render(shown[step.start : step.end]) for step in steps],
         )
         if isinstance(judged, list):
             # Recorded by a release that counted the judge requests in the run's usage itself.
@@ -571,8 +575,10 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             # Only the standing system prompt goes ahead of a summary, so the head's requests are summarized too:
             # the summary carries the user's original request.
             summarized = [*_without_compaction_records(head), *summarized]
+            # As the judge isn't, the summarizer isn't shown a dynamic system prompt that no longer applies.
+            shown_summarized = drop_replaced_context_prompts(summarized, history=messages)
             summary_message, summary_usage = await self._summary_request(
-                self.summarizer, messages, ctx, head, summarized, request.focus, judge_usage
+                self.summarizer, messages, ctx, head, shown_summarized, request.focus, judge_usage
             )
             head = []
             if summary_usage is not None:

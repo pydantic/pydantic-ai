@@ -795,6 +795,10 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         ],
         _PREPARE,
     ),
+    'pydantic_ai._history_data.drop_replaced_context_prompts': (
+        'leaves the `context_id` system prompts no longer in effect out of the part of a history a compaction '
+        'renders for its summarizer or judge; its output goes to that model and never back into history'
+    ),
     'pydantic_ai._state_parts.drop_rewritten_state': (
         "leaves replaced `on_change='rewrite'` statements out of the history a realtime session is seeded with; its "
         'output goes to the session and never back into history'

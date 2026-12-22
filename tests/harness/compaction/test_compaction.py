@@ -6324,6 +6324,31 @@ def _recording_summarizer(prompts: list[str], output: str = 'THE SUMMARY') -> Fu
     return FunctionModel(model_fn)
 
 
+async def test_the_summarizer_isnt_shown_a_dynamic_system_prompt_a_kept_one_replaced() -> None:
+    """A `context_id` prompt replaced by a later one in the message the compaction keeps no longer applies.
+
+    So the summarizer, which reads only the older messages, isn't shown it as one that does.
+    """
+    prompts: list[str] = []
+    history: list[ModelMessage] = [
+        _user('start'),
+        _assistant('x'),
+        ModelRequest(
+            parts=[SystemPromptPart('Answer in French.', context_id='system_prompt:lang'), UserPromptPart('more')]
+        ),
+        _assistant('y'),
+        ModelRequest(
+            parts=[SystemPromptPart('Answer in Dutch.', context_id='system_prompt:lang'), UserPromptPart('go')]
+        ),
+    ]
+
+    await compacted(SummarizingCompaction(model=_recording_summarizer(prompts), keep_messages=1), history)
+
+    [prompt] = prompts
+    assert 'more' in prompt
+    assert 'French' not in prompt
+
+
 def _recording_streaming_summarizer(prompts: list[str]) -> FunctionModel:
     """A stream-only summarizer that records its prompt and yields the summary in chunks."""
 

@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, cast
 from pydantic_ai import messages as _messages  # noqa: F401  # pyright: ignore[reportUnusedImport]
 from pydantic_ai._capability_loads import is_load_part
 from pydantic_ai._capability_parts import effective_authority
-from pydantic_ai._history_data import render_relabeled_history_as_data
+from pydantic_ai._history_data import drop_replaced_context_prompts, render_relabeled_history_as_data
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
@@ -832,7 +832,9 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         previous_summary = extract_previous_summary(after_standing) if self.incremental else None
         inherited_settings = inherit_run_model_settings(ctx.model_settings) if self.model is None else None
         written = await self._summarize(
-            to_summarize,
+            # A dynamic system prompt that a later one in the messages kept after the summary replaced or withdrew no
+            # longer applies, so the summarizer isn't shown it as one that does.
+            drop_replaced_context_prompts(to_summarize, history=messages),
             ctx,
             previous_summary=previous_summary,
             inherited_settings=inherited_settings,
