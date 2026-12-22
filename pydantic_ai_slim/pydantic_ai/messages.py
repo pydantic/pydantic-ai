@@ -2080,10 +2080,12 @@ RetryFeedbackCause: TypeAlias = Literal['validation_error', 'no_output', 'model_
 
 Only `'no_output'` carries fixed framework text, so only it reaches the model in the system voice.
 
-[Decision models][pydantic_ai.models.decision.DecisionModel] are the exception: they render the feedback
-themselves, as a step taken for the prompt rather than in the user voice, whatever its cause.
-[`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends it as a `developer`
-message, so the model doesn't read it as a newer request.
+[Decision models][pydantic_ai.models.decision.DecisionModel] render the feedback themselves, with the same text:
+the shared request preparation leaves it untranslated, a state sends it as a `retry` step taken for the prompt,
+and each backend that sends messages picks the voice.
+[`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends the agent loop's fixed
+`'no_output'` text as a `developer` message, so the model doesn't read it as a newer request, and any other
+feedback as the same fenced user message every other model gets.
 """
 
 RetryCauseT_co = TypeVar(
@@ -3263,10 +3265,12 @@ class RetryFeedbackPart:
     (https://github.com/pydantic/pydantic-ai/issues/6404), and keeping the presentation out of the
     history keeps a cached prefix valid across providers.
 
-    [Decision models][pydantic_ai.models.decision.DecisionModel] are the exception: they render the
-    feedback themselves, as a step taken for the prompt rather than in the user voice, whatever its cause.
-    [`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends it as a
-    `developer` message, so the model doesn't read it as a newer request.
+    [Decision models][pydantic_ai.models.decision.DecisionModel] render the feedback themselves, with the
+    same text: `prepare_messages` leaves it untranslated, a state sends it as a `retry` step taken for the
+    prompt, and each backend that sends messages picks the voice.
+    [`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends the agent loop's
+    fixed `'no_output'` text as a `developer` message, so the model doesn't read it as a newer request, and any
+    other feedback as the same fenced user message every other model gets.
     """
 
     content: list[pydantic_core.ErrorDetails] | str
@@ -3277,8 +3281,8 @@ class RetryFeedbackPart:
 
     A string comes from a [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] your own code raised, and
     goes out in the user voice inside a `<pyai:retry_feedback>` fence, since output validators commonly
-    interpolate the output they reject (except on a decision model, as above); or, for a
-    `'no_output'` cause, it's the framework's own fixed text.
+    interpolate the output they reject; or, for a `'no_output'` cause, it's the framework's own fixed
+    text.
     """
 
     _: KW_ONLY
