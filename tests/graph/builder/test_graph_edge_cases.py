@@ -5,9 +5,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
-from typing import Literal
+from typing import Annotated, Literal
 
 import pytest
+from typing_extensions import TypeAliasType
 
 from pydantic_graph import GraphBuilder, StepContext, TypeExpression
 from pydantic_graph.join import ReduceFirstValue, ReducerContext, reduce_sum
@@ -412,66 +413,69 @@ async def test_literal_branch_matching_distinguishes_bool_and_int(
     assert result == expected
 
 
-async def test_union_with_literal_branch_matching():
-    """Test that a branch source that is a union containing a literal matches per union member."""
+LiteralAB = TypeAliasType('LiteralAB', Literal['a', 'b'])
+LiteralABAlias = TypeAliasType('LiteralABAlias', LiteralAB)
+MaybeLiteralA = TypeAliasType('MaybeLiteralA', Literal['a'] | None)
+AnnotatedMaybeLiteralA = TypeAliasType('AnnotatedMaybeLiteralA', Annotated[Literal['a'] | None, 'meta'])
+
+
+@pytest.mark.parametrize(
+    ('value', 'source', 'expected'),
+    [
+        pytest.param('a', TypeExpression[Literal['a', 'b']], 'first', id='bare-literal'),
+        pytest.param('a', TypeExpression[Literal['a', 'b'] | None], 'first', id='union-with-literal'),
+        pytest.param(None, TypeExpression[Literal['a', 'b'] | None], 'first', id='union-none-member'),
+        pytest.param('c', TypeExpression[Literal['a', 'b'] | None], 'other', id='outside-union'),
+        pytest.param('b', TypeExpression[Literal['a'] | Literal['b']], 'first', id='union-of-literals'),
+        pytest.param(True, TypeExpression[Literal[True] | None], 'first', id='bool-in-union'),
+        pytest.param(True, TypeExpression[Literal[1] | None], 'other', id='bool-vs-int-in-union'),
+        pytest.param(1, TypeExpression[Literal[True] | None], 'other', id='int-vs-bool-in-union'),
+        pytest.param(1, TypeExpression[Literal[1] | None], 'first', id='int-in-union'),
+        pytest.param('a', TypeExpression[Annotated[Literal['a'], 'meta']], 'first', id='annotated-top-level'),
+        pytest.param('a', TypeExpression[Annotated[Literal['a'], 'meta'] | None], 'first', id='annotated-member'),
+        pytest.param(
+            None, TypeExpression[Annotated[Literal['a'] | None, 'meta']], 'first', id='annotated-union-top-level'
+        ),
+        pytest.param('b', TypeExpression[LiteralAB], 'first', id='alias-top-level'),
+        pytest.param('a', TypeExpression[LiteralAB | None], 'first', id='alias-member'),
+        pytest.param(None, TypeExpression[LiteralAB | None], 'first', id='alias-member-none'),
+        pytest.param('a', TypeExpression[AnnotatedMaybeLiteralA], 'first', id='alias-over-annotated'),
+        pytest.param(None, TypeExpression[AnnotatedMaybeLiteralA], 'first', id='alias-over-annotated-none'),
+        pytest.param('a', TypeExpression[LiteralABAlias], 'first', id='alias-of-alias'),
+        pytest.param('a', TypeExpression[MaybeLiteralA | Literal['b']], 'first', id='alias-of-union-member'),
+    ],
+)
+async def test_union_source_branch_matching(
+    value: object,
+    source: type[TypeExpression[object]],
+    expected: Literal['first', 'other'],
+):
+    """Test that a union branch source matches per member, unwrapping `Annotated` and type aliases."""
     g = GraphBuilder(state_type=MyState, output_type=str)
 
     @g.step
-    async def choose_option(ctx: StepContext[MyState, None, None]) -> Literal['a', 'b'] | None:
-        return 'a'
+    async def choose_option(ctx: StepContext[MyState, None, None]) -> object:
+        return value
 
     @g.step
-    async def handle_union(ctx: StepContext[MyState, None, object]) -> str:
-        return 'Chose union literal'
+    async def handle_first(ctx: StepContext[MyState, None, object]) -> str:
+        return 'first'
 
     @g.step
-    async def handle_none(ctx: StepContext[MyState, None, object]) -> str:  # pragma: no cover
-        return 'Chose None'
+    async def handle_other(ctx: StepContext[MyState, None, object]) -> str:
+        return 'other'
 
     g.add(
         g.edge_from(g.start_node).to(choose_option),
         g.edge_from(choose_option).to(
-            g.decision()
-            .branch(g.match(TypeExpression[Literal['a', 'b'] | None]).to(handle_union))
-            .branch(g.match(type(None)).to(handle_none))
+            g.decision().branch(g.match(source).to(handle_first)).branch(g.match(object).to(handle_other))
         ),
-        g.edge_from(handle_union, handle_none).to(g.end_node),
+        g.edge_from(handle_first, handle_other).to(g.end_node),
     )
 
     graph = g.build()
     result = await graph.run(state=MyState())
-    assert result == 'Chose union literal'
-
-
-async def test_union_of_literal_types_branch_matching():
-    """Test that a branch source that is a bare union of literal types matches its literal members."""
-    g = GraphBuilder(state_type=MyState, output_type=str)
-
-    @g.step
-    async def choose_option(ctx: StepContext[MyState, None, None]) -> Literal['a', 'b', 'c']:
-        return 'b'
-
-    @g.step
-    async def handle_union(ctx: StepContext[MyState, None, object]) -> str:
-        return 'Chose union of literals'
-
-    @g.step
-    async def handle_c(ctx: StepContext[MyState, None, object]) -> str:  # pragma: no cover
-        return 'Chose C'
-
-    g.add(
-        g.edge_from(g.start_node).to(choose_option),
-        g.edge_from(choose_option).to(
-            g.decision()
-            .branch(g.match(TypeExpression[Literal['a'] | Literal['b']]).to(handle_union))
-            .branch(g.match(TypeExpression[Literal['c']]).to(handle_c))
-        ),
-        g.edge_from(handle_union, handle_c).to(g.end_node),
-    )
-
-    graph = g.build()
-    result = await graph.run(state=MyState())
-    assert result == 'Chose union of literals'
+    assert result == expected
 
 
 async def test_path_with_label_marker():
