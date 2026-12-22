@@ -539,6 +539,37 @@ class TestCapabilityLoadsAcrossCompaction:
         assert later_turn.tools[0] == ['get_forecast', 'load_capability']
         assert STATED_INSTRUCTIONS in _stated(later_turn)
 
+    @pytest.mark.parametrize('from_code', [False, True], ids=['model-load', 'load-from-code'])
+    @pytest.mark.parametrize('model_loadable', [True, False], ids=['model-loadable', 'host-only'])
+    async def test_compact_now_keeps_a_models_load_from_counting_as_one_from_code(
+        self, from_code: bool, model_loadable: bool
+    ) -> None:
+        """A model's load `compact_now` records again loads the capability only while the model may load it.
+
+        Outside a run, which capabilities only application code can load is unknown, so a `load_capability` exchange
+        is recorded again as a client's load, which a run drops for such a capability, as it would the exchange.
+        Recorded as a load from code, it would load a capability only application code can load. A load from code is
+        recorded again as one, and loads it either way.
+        """
+        history = await _first_turn_history(from_code=from_code)
+        compacted = await compact_now(
+            SummarizingCompaction[None](keep_messages=1),
+            [*history, ModelRequest(parts=[UserPromptPart('And in Oslo?')])],
+            model=FunctionModel(_summarize),
+        )
+        assert [delta.loaded for delta in _load_deltas(compacted)] == [['weather']]
+
+        weather = Weather()
+        weather.model_loadable = model_loadable
+        later_turn = _LaterTurn()
+        await _agent(FunctionModel(later_turn), weather, from_code=from_code).run(message_history=compacted)
+
+        loaded = model_loadable or from_code
+        offered = [*(['get_forecast'] if loaded else []), *(['load_capability'] if model_loadable else [])]
+        assert later_turn.tools[0] == [*offered, *(['open_weather'] if from_code else [])]
+        # Its instructions are stated once on the first request, or not at all.
+        assert _user_texts(later_turn.requests[0]).count(STATED_INSTRUCTIONS) == (1 if loaded else 0)
+
     async def test_a_history_holding_only_recorded_loads_and_a_summary_is_not_summarized_again(self) -> None:
         history = await _first_turn_history()
         compacted = await compact_now(

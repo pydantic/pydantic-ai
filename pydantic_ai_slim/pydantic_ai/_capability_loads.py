@@ -63,18 +63,20 @@ class _Load:
     """Whether the load is in a client's history, as `sanitize_messages` marked it."""
 
 
-def _loads(messages: Sequence[ModelMessage], host_only: Collection[str] = ()) -> dict[str, _Load]:
+def _loads(messages: Sequence[ModelMessage], host_only: Collection[str] | None = ()) -> dict[str, _Load]:
     """The capabilities loaded in the post-compaction window of *messages*, in load order, with the tools each revealed.
 
     A load is the model's `load_capability` exchange or a `CapabilityLoadDeltaPart`, and one that a later
     `CapabilityLoadDeltaPart` unloads is left out. An exchange for a capability in *host_only*, one only application
-    code can load, isn't a load (see `LoadExchanges`). A model's load reveals its
+    code can load, isn't a load (see `LoadExchanges`). When *host_only* is `None`, unknown, every exchange is a load,
+    counted as a client's: a run drops it, as it would the exchange, if only application code can load the capability.
+    A model's load reveals its
     tools in a `ToolAvailabilityDeltaPart` with its call's `tool_call_id`, and a load from code in the one right
     after its delta with the same `tool_call_id`: that of the tool call it was made in, or `None`. A load
     without tools leaves no reveal, so adjacency alone would credit it with someone else's. A load or reveal in a
     client's history, which `sanitize_messages` marks, is one from a client.
     """
-    exchanges = LoadExchanges(host_only=host_only)
+    exchanges = LoadExchanges(host_only=host_only or ())
     loads: dict[str, _Load] = {}
     calls: dict[str, str] = {}
     """The capability each completed `load_capability` call loaded, by its `tool_call_id`."""
@@ -87,8 +89,9 @@ def _loads(messages: Sequence[ModelMessage], host_only: Collection[str] = ()) ->
         for capability_id in exchanges.loads(part):
             # Moved to the end, so a capability loaded again keeps its latest place in the load order.
             loads.pop(capability_id, None)
-            loads[capability_id] = _Load(capability_id, None, from_client)
-            if isinstance(part, LoadCapabilityReturnPart):
+            exchange = isinstance(part, LoadCapabilityReturnPart)
+            loads[capability_id] = _Load(capability_id, None, from_client or (exchange and host_only is None))
+            if exchange:
                 calls[part.tool_call_id] = capability_id
     return loads
 
@@ -165,8 +168,10 @@ def _recorded_loads(loads: Sequence[_Load]) -> list[ModelRequest]:
     """The deltas recording *loads* again: per load, a `CapabilityLoadDeltaPart` and the reveal of its tools, if any.
 
     The records a load from code leaves, without a tool call: the model made no exchange after the compaction. The
-    loads from a client's history go in requests marked as `sanitize_messages` marks them, so a compaction doesn't
-    make them loads from code: a run still drops a client's load of a capability only application code can load.
+    loads from a client's history, and the exchanges a compaction that doesn't know which capabilities only
+    application code can load records again (see `_loads`), go in requests marked as `sanitize_messages` marks them,
+    so a compaction doesn't make them loads from code: a run still drops such a load of a capability only application
+    code can load.
     """
     requests: list[ModelRequest] = []
     for from_client, group in groupby(loads, key=lambda load: load.from_client):
@@ -188,7 +193,7 @@ def keep_capability_loads(
     *,
     kept_from: int,
     deferred_ids: Collection[str] | None,
-    host_only: Collection[str] = (),
+    host_only: Collection[str] | None = None,
 ) -> list[ModelMessage]:
     """Record again each deferred capability load *compacted* lost from *original*.
 
@@ -196,7 +201,9 @@ def keep_capability_loads(
     in *original*'s post-compaction window but not in *compacted*'s, and its capability is in *deferred_ids*,
     the capabilities the run still registers as deferred (`None` when that's unknown, which keeps every load).
     An exchange for a capability in *host_only*, one only application code can load, isn't a load, so it isn't
-    recorded again as a `CapabilityLoadDeltaPart`, which would load it.
+    recorded again as a `CapabilityLoadDeltaPart`, which would load it. When *host_only* is `None`, as outside a run,
+    which capabilities those are is unknown, so an exchange is recorded again as a client's load would be: one the
+    next run drops if only application code can load the capability.
     Each is recorded again after the compaction that replaced it, in load order, as a `CapabilityLoadDeltaPart`
     followed by the `ToolAvailabilityDeltaPart` revealing its tools, if the load revealed any, so core keeps the
     capability loaded and delivers its current instructions again.
@@ -287,12 +294,13 @@ def keep_loaded_state(
     *,
     kept_from: int,
     deferred_ids: Collection[str] | None,
-    host_only: Collection[str] = (),
+    host_only: Collection[str] | None = None,
 ) -> list[ModelMessage]:
     """Keep the capability loads, revocations and tool discoveries *compacted* lost from *original*.
 
     See `keep_capability_loads`, `keep_capability_revocations` and `keep_tool_discoveries`; *kept_from* is the index in *compacted* where the
-    kept messages start, and *host_only* the capabilities only application code can load. The reveal goes ahead of
+    kept messages start, and *host_only* the capabilities only application code can load, `None` when that's unknown,
+    as outside a run. The reveal goes ahead of
     the load records wherever they go: consecutive requests merge when a run starts, and right after a
     `CapabilityLoadDeltaPart` it would pass for what that load revealed.
     """
