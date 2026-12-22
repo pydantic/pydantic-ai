@@ -379,6 +379,8 @@ def _all_extras_splits(version: str, route: str) -> int:
     """The shards `test-all-extras` splits a Python version's tests into on a route."""
     if version == '3.11':
         return 3 if route == 'harness_only' else 4
+    if version == '3.14' and route != 'harness_only':
+        return 3
     return 2
 
 

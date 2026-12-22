@@ -1128,9 +1128,10 @@ jobs:
           baselines=()
           for python in 3.11 3.12 3.13 3.14 3.15; do
             all_extras_shards=2
-            # 3.11 runs four shards. `fetch` skips a run that has not uploaded all of them, such as
-            # one whose fourth shard is still going.
+            # 3.11 runs four shards and 3.14 three. `fetch` skips a run that has not uploaded all of
+            # them, such as one whose last shard is still going.
             if [[ "$python" == 3.11 ]]; then all_extras_shards=4; fi
+            if [[ "$python" == 3.14 ]]; then all_extras_shards=3; fi
             baselines+=(--prefix "test-durations-$python-all-extras-"
               --shards "$all_extras_shards" --output "test-durations/$python-all-extras.json")
             # No 3.15 lowest-versions shards exist to fetch: like `test-durable-exec`'s `lowest` leg, they
@@ -1168,6 +1169,8 @@ jobs:
   # `test` job's timeout budget with the three much lighter install shapes.
   # 3.11's legacy coverage tracer makes it the slowest version, and in merge groups its shards were
   # the last jobs to finish, so it gets four shards to the other versions' two.
+  # 3.14 gets three: it collects coverage and type-checks the docs examples, and as two shards its
+  # first shard ran the runner out of memory once `tests/test_examples.py` started (#18659).
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, keeping
   # three shards on 3.11 and two on every other version: as one shard, the 3.14 leg took a median
   # 20 and up to 23 minutes, the slowest of such a pull request. Shard 1 also runs the tests in the
@@ -1177,7 +1180,8 @@ jobs:
   test-all-extras:
     name: >-
       test on ${{ matrix.python-version }} (all-extras, shard ${{ matrix.shard }}/${{
-        matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || 2
+        matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4)
+        || matrix.python-version == '3.14' && needs.classify.outputs.harness_only != 'true' && 3 || 2
       }})
     needs: [classify, test-durations-baseline]
     if: >-
@@ -1200,7 +1204,7 @@ jobs:
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
         harness_only: ["${{ needs.classify.outputs.harness_only }}"]
         include: >-
-          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}, {"python-version": "3.11", "shard": 4}]') }}
+          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}, {"python-version": "3.11", "shard": 4}, {"python-version": "3.14", "shard": 3}]') }}
         exclude:
           - pull_request: "true"
             python-version: "3.12"
@@ -1210,11 +1214,13 @@ jobs:
     env:
       CI: true
       # Collect 3.14 for fast coverage and 3.11 for branches and extras unavailable on 3.14.
-      # The 3.11 legacy tracer needs more shards than the other versions; see the comment above the job.
+      # 3.11 and 3.14 need more shards than the other versions; see the comment above the job.
       COLLECT_COVERAGE: ${{ matrix.python-version == '3.14' || matrix.python-version == '3.11' }}
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
-      SPLITS: ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || 2 }}
+      SPLITS: >-
+        ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4)
+        || matrix.python-version == '3.14' && needs.classify.outputs.harness_only != 'true' && 3 || 2 }}
       TEST_PATHS: >-
         ${{ needs.classify.outputs.harness_only == 'true' && (matrix.shard == 1 && 'tests/harness tests/pax
         tests/test_role_sites.py tests/test_no_direct_model_calls.py tests/test_capability_decides_from_the_record.py
