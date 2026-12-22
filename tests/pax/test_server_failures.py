@@ -51,8 +51,9 @@ class Flaky(AbstractCapability[None]):
     def get_toolset(self) -> AbstractToolset[None]:
         toolset = FlakyToolset()
 
+        # Only listed: the tests read which tools a request offers.
         @toolset.tool_plain
-        def flaky_ping() -> str:  # pragma: no cover -- only listed: the tests read which tools a request offers
+        def flaky_ping() -> str:  # pragma: no cover
             return 'pong'
 
         return toolset
@@ -106,6 +107,18 @@ class FlakyFunctionServer(Plugin):
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (FlakyFunction(),)
+
+
+class SignedOut(Plugin):
+    """Names its server, and builds no capability for a run, as a signed-out integration does."""
+
+    _mcp_server = 'Flaky'
+
+    def get_capabilities(self) -> Sequence[AgentCapability[None]]:
+        def signed_out(ctx: RunContext[None]) -> Flaky | None:
+            return None
+
+        return (signed_out,)
 
 
 class Unflagged(Plugin):
@@ -173,6 +186,14 @@ def test_a_capability_without_a_toolset_has_none_to_tolerate() -> None:
     assert isinstance(tolerated, ToleratedServer)
     assert tolerated.get_toolset() is None
     assert warnings == []
+
+
+async def test_a_run_its_plugin_builds_no_capability_for_goes_on_without_a_warning() -> None:
+    """Not a VCR test: a function model reads which tools the run offers; no provider is involved."""
+    loader, output = await loaded('SignedOut')
+    agent = Agent(FunctionModel(flaky_tools), deps_type=type(None), capabilities=loader.run_capabilities())
+    assert (await agent.run('Which tools?')).output == 'none'
+    assert output.getvalue() == ''
 
 
 async def test_a_plugin_that_names_no_server_is_bound_as_it_is() -> None:
