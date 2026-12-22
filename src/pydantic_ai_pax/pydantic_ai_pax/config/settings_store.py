@@ -210,6 +210,7 @@ class SettingsStore:
         self.path: Path = path or config_dir() / 'config.db'
         self.typed_paths: tuple[Path, ...] = tuple(typed_paths)
         self._plugins_version: int = 0
+        self._last_plugins_rows: tuple[str, ...] | None = None
         if os.name == 'nt':
             self.path.parent.mkdir(parents=True, exist_ok=True)
         else:
@@ -500,16 +501,17 @@ class SettingsStore:
 
     @property
     def plugins_version(self) -> int:
-        """Monotonic counter incremented whenever a plugin declaration is saved or deleted on this store."""
+        """Monotonic counter incremented whenever plugin declarations change (locally or observed on reload)."""
         return self._plugins_version
 
     def plugins(self) -> list[PluginSettings]:
         """Return declarations in stable identifier order without importing code."""
         with self._connect() as connection:
-            plugins = [
-                PluginSettings.model_validate_json(row[0])
-                for row in connection.execute('SELECT declaration FROM plugins ORDER BY id')
-            ]
+            raw_rows = tuple(str(row[0]) for row in connection.execute('SELECT declaration FROM plugins ORDER BY id'))
+        if self._last_plugins_rows is not None and raw_rows != self._last_plugins_rows:
+            self._plugins_version += 1
+        self._last_plugins_rows = raw_rows
+        plugins = [PluginSettings.model_validate_json(row) for row in raw_rows]
         return sorted(canonical_plugin_declarations(plugins).values(), key=lambda plugin: plugin.id)
 
     def plugin_requirements(self, plugin_id: str) -> JsonValue | None:
@@ -561,6 +563,7 @@ class SettingsStore:
             )
             self._save_plugin_requirements(connection, plugin.id, row)
         self._plugins_version += 1
+        self._last_plugins_rows = None
 
     def update_plugin_requirements(self, plugin: PluginSettings, *, requires: Requirements) -> None:
         """Attach learned tags to the current declaration without restoring a removed or replaced plugin.
@@ -621,6 +624,7 @@ class SettingsStore:
             connection.execute('DELETE FROM plugins WHERE id IN (?, ?)', (current_id, stored_id))
             connection.execute('DELETE FROM plugin_requirements WHERE id IN (?, ?)', (current_id, stored_id))
         self._plugins_version += 1
+        self._last_plugins_rows = None
 
     def approved_sha256(self, path: Path, scope: str | None = None) -> str | None:
         """The SHA-256 of the file at `path` as `/plugins enable` last approved it for `scope`, or `None` if it never did.

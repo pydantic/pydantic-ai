@@ -297,6 +297,29 @@ async def test_live_protected_paths_updates_mid_session_when_peers_path_changes(
         assert [call.tool_name for call in result.output.approvals] == ['write_file']
         assert not late_db.exists()
 
+        # Cross-process update: another `SettingsStore` on the same DB saves a new `peers.path`, then this
+        # shell reloads `peers` -> `plugins()` observes the changed rows, bumps `plugins_version`, and holds writes.
+        external_db = tmp_path / 'external-peers.sqlite'
+        SettingsStore(live_store_path).save_plugin(
+            PluginSettings(
+                id='peers',
+                factory='pydantic_ai_pax.builtin_plugins.peers',
+                enabled=True,
+                settings={'backend': 'sqlite', 'path': str(external_db), 'auto_wake': False},
+            )
+        )
+        await shell.loader.reload('peers')
+        ext_agent = Agent(
+            await write_path(external_db),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[LocalWorkspace(tmp_path), FileSystem[None](), shell.permissions[0]],
+        )
+        ext_res = await ext_agent.run('overwrite externally configured peer db')
+        assert isinstance(ext_res.output, DeferredToolRequests)
+        assert [call.tool_name for call in ext_res.output.approvals] == ['write_file']
+        assert external_db.read_bytes() != b'corrupt'
+
         # Custom socket directory path is protected too (without trailing `*`).
         shell.context.store.save_plugin(
             PluginSettings(
