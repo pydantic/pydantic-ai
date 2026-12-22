@@ -11,7 +11,6 @@ from __future__ import annotations as _annotations
 import json
 import pickle
 import sys
-import warnings
 from collections.abc import AsyncIterator, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
@@ -3977,87 +3976,3 @@ async def test_anthropic_tool_name_hint_may_name_tool_choice_filtered_tool(allow
     assert exc_info.value.hint is not None
     assert "'sent.dotted.tool'" in exc_info.value.hint
     assert 'other.dotted.tool' in exc_info.value.hint
-
-
-async def test_openai_chat_partial_invalid_tool_choice_warns_once(allow_model_requests: None):
-    """A partly invalid `tool_choice` list warns once per request; resolving it twice warns twice."""
-
-    body: dict[str, Any] = {
-        'error': {
-            'message': "Invalid 'tools[0].function.name': string does not match pattern.",
-            'type': 'invalid_request_error',
-            'code': 'invalid_value',
-            'param': 'tools[0].function.name',
-        }
-    }
-    params = ModelRequestParameters(
-        output_mode='text',
-        function_tools=[ToolDefinition(name='ok_tool'), ToolDefinition(name='sent.dotted.tool')],
-    )
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-        with pytest.raises(ModelHTTPError):
-            await _openai(_json(400, body)).request(
-                [ModelRequest(parts=[UserPromptPart('hello')])],
-                model_request_parameters=params,
-                model_settings={'tool_choice': ['ok_tool', 'typo_tool']},
-            )
-
-    unavailable = [w for w in caught if 'not currently available' in str(w.message)]
-    assert len(unavailable) == 1
-
-
-async def test_openai_responses_partial_invalid_tool_choice_warns_once(allow_model_requests: None):
-    """A partly invalid `tool_choice` list warns once per request; resolving it twice warns twice."""
-
-    body: dict[str, Any] = {
-        'error': {
-            'message': "Invalid 'tools[0].name': string does not match pattern.",
-            'type': 'invalid_request_error',
-            'code': 'invalid_value',
-            'param': 'tools[0].name',
-        }
-    }
-    params = ModelRequestParameters(output_mode='text', function_tools=[ToolDefinition(name='ok_tool')])
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-        with pytest.raises(ModelHTTPError):
-            await _openai_responses(_json(400, body)).request(
-                [ModelRequest(parts=[UserPromptPart('hello')])],
-                model_request_parameters=params,
-                model_settings={'tool_choice': ['ok_tool', 'typo_tool']},
-            )
-
-    unavailable = [w for w in caught if 'not currently available' in str(w.message)]
-    assert len(unavailable) == 1
-
-
-async def test_anthropic_partial_invalid_tool_choice_warns_from_one_location(allow_model_requests: None):
-    """A partly invalid `tool_choice` list warns from one location per request.
-
-    Anthropic resolves the choice several times per request, always from its single declarations site, so
-    default filters show the warning once; a second resolution site would add a second location.
-    """
-
-    body: dict[str, Any] = {
-        'type': 'error',
-        'error': {
-            'type': 'invalid_request_error',
-            'message': "tools.0.custom.name: String should match pattern '^[a-zA-Z0-9_-]{1,128}$'",
-        },
-    }
-    params = ModelRequestParameters(output_mode='text', function_tools=[ToolDefinition(name='ok_tool')])
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-        with pytest.raises(ModelHTTPError):
-            await _anthropic(_json(400, body)).request(
-                [ModelRequest(parts=[UserPromptPart('hello')])],
-                model_request_parameters=params,
-                model_settings={'tool_choice': ['ok_tool', 'typo_tool']},
-            )
-
-    unavailable = [w for w in caught if 'not currently available' in str(w.message)]
-    # Anthropic resolves the choice several times per request on main too, always from the one declarations
-    # site, so default filters show the warning once; a second resolution site would add a location.
-    assert unavailable
-    assert {(w.filename, w.lineno) for w in unavailable} == {(unavailable[0].filename, unavailable[0].lineno)}

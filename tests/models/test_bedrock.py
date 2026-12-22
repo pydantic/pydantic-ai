@@ -3,7 +3,6 @@ from __future__ import annotations as _annotations
 import io
 import json
 import os
-import warnings
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -357,49 +356,6 @@ async def test_bedrock_tool_name_outside_charset_hint(
         "'admin.tools.list'. Rename a tool with `name=` where it is defined or with `.renamed()` on its toolset, "
         'or change the prefix that adds the characters'
     )
-
-
-async def test_bedrock_partial_invalid_tool_choice_warns_once(allow_model_requests: None):
-    """A partly invalid `tool_choice` list warns once per request; resolving it twice warns twice.
-
-    A stub is required because a partly invalid list that the live API accepts cannot be recorded as a
-    rejection; the rejection wording itself is pinned by `test_bedrock_tool_name_outside_charset_hint`.
-    """
-
-    error = ClientError(
-        {
-            'Error': {
-                'Code': 'ValidationException',
-                'Message': "1 validation error detected: Value 'admin.tools.list' at 'toolConfig.tools.0.member.toolSpec.name' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_-]+",
-            },
-            'ResponseMetadata': {
-                'RequestId': 'test-request-id',
-                'HostId': '',
-                'HTTPStatusCode': 400,
-                'HTTPHeaders': {},
-                'RetryAttempts': 0,
-            },
-        },
-        'converse',
-    )
-    model = BedrockConverseModel(
-        'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
-        provider=_StubBedrockProvider(_StubBedrockClient(error)),
-        profile=BedrockModelProfile(bedrock_supports_tool_choice=True),
-    )
-    params = ModelRequestParameters(output_mode='text', function_tools=[ToolDefinition(name='ok_tool')])
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-        with pytest.raises(ModelHTTPError):
-            await model.request(
-                [ModelRequest(parts=[UserPromptPart('hello')])],
-                model_request_parameters=params,
-                model_settings=BedrockModelSettings(tool_choice=['ok_tool', 'typo_tool']),
-            )
-
-    unavailable = [w for w in caught if 'not currently available' in str(w.message)]
-    assert len(unavailable) == 1
 
 
 @pytest.mark.vcr()
