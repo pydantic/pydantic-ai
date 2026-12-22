@@ -1087,7 +1087,11 @@ class LocalSocketPeerNetwork:
         status_since: datetime | None = None,
         accepts_messages: bool = True,
     ) -> PeerEndpoint:
-        """Bind a Unix socket for `address`, publish its registration, and return its `PeerEndpoint`."""
+        """Bind a Unix socket for `address`, publish its registration, and return its `PeerEndpoint`.
+
+        The combined UTF-8 length of `address`, `handle`, `workspace`, `title`, `branch`, and `waiting_for`
+        cannot exceed 512 bytes, or `UserError` is raised.
+        """
         resolved_handle = address if handle is None else handle
         _validate_identity(address, resolved_handle, workspace, title, branch, waiting_for)
         async with self._address_lock(address):
@@ -1261,11 +1265,12 @@ class LocalSocketPeerNetwork:
         idempotency_key: str,
         reply_to: str | None = None,
     ) -> PeerDelivery:
-        """Deliver a host-authenticated message into a local mailbox for `recipient`.
+        """Deliver a host-authenticated message into this process's local mailbox for `recipient`.
 
-        Requires the network to be open (`async with`) and raises `UserError` if `recipient` is
-        registered in another process on the socket directory rather than in this process, so
-        messages are never silently queued into an unread local mailbox.
+        Requires the network to be open (`async with`). Queues into this process's in-memory mailbox
+        unless a live peer in another process holds `recipient` (in which case it raises `UserError`).
+        Messages delivered for an address whose peer process is not registered yet remain in this
+        process's memory and are not forwarded when that peer later registers elsewhere.
         """
         transport, _ = self._require_open()
         if recipient not in self._members:
