@@ -48,7 +48,7 @@ parent picks one per call:
 
 | Control | `DynamicWorkflow` | `SubAgents` |
 |---|---|---|
-| Retries of the parent's tool | `max_retries`, like other script tools such as `CodeMode` | `tool_retries` |
+| Retries of the parent's tool | `max_retries`, like other script tools such as `CodeMode` | `max_retries` |
 | Number of sub-agent runs | `max_agent_calls`, across the catalog | `SubAgent.max_calls`, per delegate |
 | Usage limits of one sub-agent run | `sub_agent_usage_limits`, for every run | `SubAgent.usage_limits`, per delegate |
 | Shared usage accounting | `forward_usage` | `forward_usage` |

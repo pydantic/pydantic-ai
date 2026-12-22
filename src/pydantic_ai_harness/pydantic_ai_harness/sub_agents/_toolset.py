@@ -90,7 +90,7 @@ from pydantic_ai_harness._sub_agent_output import (
 from pydantic_ai_harness._tool_names import tool_name_exposes
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness._usage import run_with_count_tokens_fallback
-from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_renamed
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.deny_unanswered._capability import find_deny_unanswered
 from pydantic_ai_harness.permissions._capability import (
     CarriedLayer,
@@ -334,9 +334,6 @@ class SubAgent(Generic[AgentDepsT]):
     is cancelled and the parent gets a soft steering message instead of hanging
     on the child."""
 
-    timeout_seconds: float | None = dataclass_field(default=None, repr=False)
-    """Deprecated: renamed to `timeout`."""
-
     max_calls: int | None = None
     """Maximum number of delegations to this sub-agent per parent run. Once
     reached, further delegations return a soft budget-exhausted message without
@@ -399,12 +396,6 @@ class SubAgent(Generic[AgentDepsT]):
 
     def __post_init__(self) -> None:
         checked_task_authority(self.task_authority)
-        if self.timeout_seconds is not None:
-            if self.timeout is not None:
-                raise TypeError('Pass `timeout` only: `timeout_seconds` is its deprecated name.')
-            warn_argument_renamed('SubAgent', 'timeout_seconds', 'timeout', stacklevel=4)
-            object.__setattr__(self, 'timeout', self.timeout_seconds)
-            object.__setattr__(self, 'timeout_seconds', None)
 
     @property
     def resolved_name(self) -> str | None:
@@ -2209,7 +2200,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         the caller raises. With `forwarding`, a child's `DeferredToolRequests` instead become an `ApprovalRequired`
         the caller raises. Everything else propagates and aborts the delegation.
         """
-        timeout = sub_agent.timeout if sub_agent.timeout is not None else sub_agent.timeout_seconds
+        timeout = sub_agent.timeout
         try:
             result = await (asyncio.wait_for(run, timeout) if timeout is not None else run)  # noqa: TID251  (not converted to anyio yet)
         except TimeoutError as exc:

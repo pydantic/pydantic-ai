@@ -109,7 +109,6 @@ from pydantic_ai_harness._mount_guard import requires_read_only_mounts
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
     renamed_duration_limit,
-    renamed_selector,
     stacklevel_past_positional_shim,
     warn_argument_renamed,
 )
@@ -1380,9 +1379,6 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     monty_sandbox_url: str | None = field(default=None, kw_only=True, repr=False)
     """Deprecated: pass `monty_sandbox=url` instead."""
 
-    tool_selector: ToolSelector[AgentDepsT] | None = field(default=None, kw_only=True, repr=False)
-    """Deprecated: renamed to `tools`."""
-
     dynamic_catalog: bool = False
     """Move the sandboxed-tool catalog out of `run_code.description` and into instructions.
 
@@ -1447,10 +1443,6 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
     def __post_init__(self) -> None:
         # Converted once here, so the copies `for_run` and `for_run_step` make do not warn again.
-        self.tools, self.tool_selector = (
-            renamed_selector('CodeModeToolset', 'tool_selector', self.tool_selector, self.tools),
-            None,
-        )
         self.os_access = as_os_handler(self.os_access)
         self.monty_sandbox = monty_sandbox_from_url(self.monty_sandbox, self.monty_sandbox_url, 'CodeModeToolset')
         self.monty_sandbox_url = None

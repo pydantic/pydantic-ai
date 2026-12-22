@@ -36,7 +36,6 @@ from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
     positional_args_deprecated,
     stacklevel_past_positional_shim,
-    warn_argument_renamed,
 )
 from pydantic_ai_harness._workspace import require_workspace, secondary_workspace, workspace_path
 from pydantic_ai_harness.permissions._capability import CarriedLayer, carried_layers
@@ -158,11 +157,6 @@ class _UserDefinition(AbstractCapability[object]):
         return request_context
 
 
-class _Unset:
-    """`SubAgents.tool_retries` when not passed: `None` is one of its values."""
-
-
-_UNSET = _Unset()
 _DEFAULT_MAX_RETRIES = 2
 
 _MERGEABLE_FIELDS = frozenset({'agents', 'models', 'include_self'})
@@ -343,9 +337,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     repeated flaky sub-agent does not abort the parent run on its first repeat;
     set `None` to inherit the parent agent's default tool retries instead."""
 
-    tool_retries: int | None | _Unset = field(default=_UNSET, repr=False)
-    """Deprecated: renamed to `max_retries`."""
-
     contain_errors: bool = False
     """Default for `SubAgent.contain_errors`: whether an unexpected sub-agent crash
     is caught and returned to the parent as a bounded `ModelRetry` instead of
@@ -502,11 +493,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     toolset and cleared per run in `wrap_run`."""
 
     def __post_init__(self) -> None:
-        if not isinstance(self.tool_retries, _Unset):
-            if self.max_retries != _DEFAULT_MAX_RETRIES:
-                raise TypeError('Pass `max_retries` only: `tool_retries` is its deprecated name.')
-            warn_argument_renamed('SubAgents', 'tool_retries', 'max_retries', stacklevel=4)
-            self.max_retries, self.tool_retries = self.tool_retries, _UNSET
         if self.inherit_tools:
             warnings.warn(
                 '`SubAgents(inherit_tools=True)` is deprecated and will be removed in a future release. It passes '

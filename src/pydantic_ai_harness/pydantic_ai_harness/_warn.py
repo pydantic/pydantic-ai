@@ -6,8 +6,7 @@ module keeps a shim package at its old path, and a renamed class keeps a module-
 `warn_default_changed` covers an option whose default moved, where existing callers keep
 working but get different behavior, `warn_argument_ignored` an argument that is still
 accepted but no longer does anything, `warn_argument_renamed` an argument still accepted
-under its old name, `renamed_selector` a tool selector now named `tools`, `tools_from_flag` a bool that turned
-on an optional tool `tools=` now names,
+under its old name, `tools_from_flag` a bool that turned on an optional tool `tools=` now names,
 `warn_callable_renamed` a method still callable under its old name, and
 `renamed_duration_limit` a `resource_limits` dict still using the `max_duration_secs` key, and
 `positional_args_deprecated` a constructor that went keyword-only but still takes its old positional calls.
@@ -161,24 +160,6 @@ def warn_argument_ignored(owner: str, argument: str, fix: str, *, stacklevel: in
         category=HarnessDeprecationWarning,
         stacklevel=stacklevel_past_positional_shim(stacklevel),
     )
-
-
-_SelectorT = TypeVar('_SelectorT')
-
-
-def renamed_selector(
-    owner: str, old: str, value: _SelectorT | None, tools: _SelectorT, *, stacklevel: int = 5
-) -> _SelectorT:
-    """Return `tools`, or a deprecated `<old>` tool selector in its place when one was passed, warning when it was.
-
-    `stacklevel` defaults to reporting the caller of a dataclass `__post_init__`.
-    """
-    if value is None:
-        return tools
-    if tools != 'all':
-        raise TypeError(f'Pass `tools` only: `{old}` is its deprecated name.')
-    warn_argument_renamed(owner, old, 'tools', stacklevel=stacklevel)
-    return value
 
 
 class _NoTools(tuple[str, ...]):
