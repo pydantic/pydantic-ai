@@ -2498,6 +2498,7 @@ async def test_a_wrapper_that_rebuilds_the_servers_tool_keeps_it_behind_the_gate
 
     assert [[tool.name for tool in tools] for tools in received.tools] == [['call_mcp_46b42b42_tool']]
 
+
 async def test_a_call_through_the_gate_after_the_unload_is_refused_before_the_schema_its_hook_redacted_is_checked():
     """After an unload from code, the server's input schema that the capability's `prepare_tools` redacted stays hidden.
 
