@@ -261,7 +261,8 @@ instead of a single `user_prompt`:
 
 See [Capabilities and hooks](capabilities.md) for the full mapping, and
 [hand off to a text agent](history.md#handing-off-to-a-text-agent) for structured output or deeper
-reasoning.
+reasoning. Under [`Egress`](../egress.md#what-is-covered), tool-result and seeded-history file
+downloads go through the run's proxy while the realtime WebSocket itself connects directly.
 
 ## Other ways to build voice
 
