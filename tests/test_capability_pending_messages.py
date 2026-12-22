@@ -22,6 +22,7 @@ from pydantic import BaseModel, TypeAdapter
 from pydantic_ai import _agent_graph
 from pydantic_ai._enqueue import EnqueueGuard, PendingMessage, PendingMessagePriority, PendingMessageQueue
 from pydantic_ai._run_context import RunContext
+from pydantic_ai._run_durability import RunDurability
 from pydantic_ai.agent import Agent
 from pydantic_ai.capabilities import (
     ProcessHistory,
@@ -614,6 +615,134 @@ async def test_enqueue_delivery_event_via_run_stream():
             parts=(tool_request.parts[1],),
         )
     ]
+
+
+def _queued_before_or_while_text_streams_agent(
+    *, while_streaming: bool
+) -> tuple[Agent[None, str], list[RunContext[None]], list[list[str]]]:
+    """An agent whose tool queues `'QUEUED'` before the model answers with text.
+
+    With `while_streaming`, the tool keeps its context, and the model queues the message through it as the text
+    streams instead. The model answers `'final'` once it has seen the message.
+    """
+    contexts: list[RunContext[None]] = []
+    prompts_seen: list[list[str]] = []
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        prompts = [
+            part.content
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+        ]
+        prompts_seen.append(prompts)
+        if 'QUEUED' in prompts:
+            yield 'final'
+        elif any(isinstance(message, ModelResponse) for message in messages):
+            yield 'part1 '
+            if while_streaming:
+                contexts[0].enqueue('QUEUED')
+            yield 'part2'
+        else:
+            yield {0: DeltaToolCall(name='note', json_args='{}', tool_call_id='call-note')}
+
+    agent = Agent(FunctionModel(stream_function=stream_fn))
+
+    @agent.tool
+    def note(ctx: RunContext[None]) -> str:
+        contexts.append(ctx)
+        if not while_streaming:
+            ctx.enqueue('QUEUED', priority='when_idle')
+        return 'noted'
+
+    return agent, contexts, prompts_seen
+
+
+async def test_run_stream_text_output_with_content_queued_goes_on_to_deliver_it():
+    """`run_stream()` doesn't commit a text output while content is queued, so the content reaches the model.
+
+    As in `run()`, the text ends the model's turn, the end-of-run drain sends the queued content in another request,
+    and the answer to that one is the output the caller streams.
+    """
+    agent, contexts, prompts_seen = _queued_before_or_while_text_streams_agent(while_streaming=False)
+    events: list[AgentStreamEvent] = []
+
+    async def handler(_: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        events.extend([event async for event in stream])
+
+    async with agent.run_stream('Hello', event_stream_handler=handler) as result:
+        assert [text async for text in result.stream_text(debounce_by=None)] == ['final']
+        assert await result.get_output() == 'final'
+
+    assert prompts_seen == [['Hello'], ['Hello'], ['Hello', 'QUEUED']]
+    assert [
+        (type(message).__name__, [getattr(part, 'content', None) for part in message.parts])
+        for message in result.all_messages()
+    ] == [
+        ('ModelRequest', ['Hello']),
+        ('ModelResponse', [None]),
+        ('ModelRequest', ['noted']),
+        ('ModelResponse', ['part1 part2']),
+        ('ModelRequest', ['QUEUED']),
+        ('ModelResponse', ['final']),
+    ]
+    delivered = [event for event in events if isinstance(event, EnqueuedMessagesEvent)]
+    assert [event.messages for event in delivered] == [(result.all_messages()[4],)]
+    assert contexts[0].pending_messages == []
+
+
+async def test_run_stream_leaves_content_queued_after_it_committed_a_text_output():
+    """Content queued once `run_stream()` handed a text output to the caller stays queued rather than being lost.
+
+    The caller already has the output, so the run ends there without another model request: the content isn't
+    delivered, and isn't taken off the queue either.
+    """
+    agent, contexts, prompts_seen = _queued_before_or_while_text_streams_agent(while_streaming=True)
+    events: list[AgentStreamEvent] = []
+
+    async def handler(_: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        events.extend([event async for event in stream])
+
+    async with agent.run_stream('Hello', event_stream_handler=handler) as result:
+        assert await result.get_output() == 'part1 part2'
+
+    assert prompts_seen == [['Hello'], ['Hello']]
+    assert not any(isinstance(event, EnqueuedMessagesEvent) for event in events)
+    contents = [getattr(part, 'content', None) for message in result.all_messages() for part in message.parts]
+    assert 'QUEUED' not in contents
+    [queued] = contexts[0].pending_messages
+    assert [message.parts for message in queued.messages] == [
+        [UserPromptPart(content='QUEUED', timestamp=IsDatetime())]
+    ]
+    with pytest.raises(UserError):
+        contexts[0].enqueue('too late')
+
+
+async def test_run_stream_recorded_committing_a_text_output_with_content_queued_replays_that_way(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A durable run recorded while `run_stream()` committed a text output with content queued replays as recorded.
+
+    Its next recorded unit is the caller's, not another model request, so the text is committed, and the content
+    stays queued.
+    """
+    asked: list[str] = []
+
+    async def patched(durability: RunDurability, patch_id: str) -> bool:
+        asked.append(patch_id)
+        return False
+
+    monkeypatch.setattr(RunDurability, '_patched', patched)
+    agent, contexts, prompts_seen = _queued_before_or_while_text_streams_agent(while_streaming=False)
+
+    async with agent.run_stream('Hello') as result:
+        assert await result.get_output() == 'part1 part2'
+
+    assert asked == ['pydantic_ai:run_stream_text_waits_for_queued']
+    assert prompts_seen == [['Hello'], ['Hello']]
+    [queued] = contexts[0].pending_messages
+    assert queued.priority == 'when_idle'
 
 
 async def test_with_event_stream_buffer_drains_around_node_stream():
