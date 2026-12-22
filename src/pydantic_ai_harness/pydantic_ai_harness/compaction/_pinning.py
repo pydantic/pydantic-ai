@@ -82,7 +82,7 @@ def is_pinned(part: object) -> bool:
     the latest one of each key as they keep a pin, where core would add it again after any other compaction that drops
     it. A `Memory` snapshot an earlier release stored has no such policy, and is still kept.
     """
-    if isinstance(part, PinnedPart | MemorySnapshotPart) or _keeps_latest(part):
+    if isinstance(part, PinnedPart | MemorySnapshotPart) or keeps_latest(part):
         return True
     return (
         isinstance(part, UserPromptPart)
@@ -112,7 +112,7 @@ def collect_pinned(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
     return [
         part
         for part in parts
-        if id(part) in latest or not (_keeps_latest(part) or isinstance(part, MemorySnapshotPart))
+        if id(part) in latest or not (keeps_latest(part) or isinstance(part, MemorySnapshotPart))
     ]
 
 
@@ -124,12 +124,12 @@ def _legacy_snapshot_ids(messages: Sequence[ModelMessage], survivors: Sequence[C
         (part.scope_hash, part.memory_id): id(part)
         for message in post_compaction_window(messages)
         for part in message.parts
-        if isinstance(part, MemorySnapshotPart) and not _keeps_latest(part)
+        if isinstance(part, MemorySnapshotPart) and not keeps_latest(part)
     }
     return {stored[key] for key in stored.keys() - current}
 
 
-def _keeps_latest(part: object) -> bool:
+def keeps_latest(part: object) -> bool:
     """Whether *part* is a capability part whose stored `compaction_survival` keeps the latest part of its key."""
     return isinstance(part, CapabilityPart) and part.compaction_survival is not None
 
