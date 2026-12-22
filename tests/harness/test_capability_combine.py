@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import importlib
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from importlib.util import find_spec
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -31,6 +32,8 @@ from pydantic_ai.capabilities.abstract import (
     leaf_capabilities,
 )
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import ModelMessage, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import (
@@ -272,19 +275,32 @@ def test_deny_unanswered_keeps_a_custom_message_stated_before_a_plain_one() -> N
 
 
 @pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning')
-def test_repo_context_keeps_sniffing_custom_traversal_tools_after_combining() -> None:
-    """Custom traversal tool names stated before a plain `RepoContext` are still sniffed by the combined one.
+async def test_repo_context_keeps_sniffing_custom_traversal_tools_after_combining(tmp_path: Path) -> None:
+    """Custom traversal tool names stated before a plain `RepoContext` still surface a nested file once combined.
 
-    The combined one is a copy of the later, plain instance, whose `__post_init__` decided not to sniff.
-    Not a VCR test: `combine` makes no request.
+    The combined one is a copy of the later, plain instance, whose `__post_init__` decided not to sniff tool calls.
+    Not a VCR test: the model is a `FunctionModel` and the tool is local.
     """
-    merged = RepoContext.combine(
-        [RepoContext[None](traversal_tool_names=frozenset({'open_file'})), RepoContext[None]()]
-    )
+    (tmp_path / 'sub').mkdir()
+    (tmp_path / 'sub' / 'AGENTS.md').write_text('NESTED BODY')
+    surfaced: list[bool] = []
 
-    assert isinstance(merged, RepoContext)
-    assert 'open_file' in merged.traversal_tool_names
-    assert merged._sniff_traversal_tools  # pyright: ignore[reportPrivateUsage]
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            yield {0: DeltaToolCall(name='list_dir', json_args='{"path":"sub"}', tool_call_id='list')}
+        else:
+            surfaced.append('NESTED BODY' in str(messages))
+            yield 'done'
+
+    def list_dir(path: str) -> str:
+        return 'AGENTS.md'
+
+    custom = RepoContext[None](autoload_instructions=False, traversal_tool_names=frozenset({'list_dir'}))
+    plain = RepoContext[None](autoload_instructions=False)
+    agent = Agent(FunctionModel(stream_function=stream), capabilities=[custom, plain], tools=[list_dir])
+    await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+
+    assert surfaced == [True]
 
 
 def _child(name: str) -> Agent[Any, str]:
@@ -301,7 +317,10 @@ def test_coder_composes_with_plain_sub_agents() -> None:
 
 
 def test_coder_composes_with_its_own_repo_context_and_repair_tool_arguments() -> None:
-    """A `RepoContext` and a `RepairToolArguments` of your own beside `Coder` combine with the ones it bundles."""
+    """A `RepoContext` and a `RepairToolArguments` of your own beside `Coder` combine with the ones it bundles.
+
+    Not a VCR test: combining makes no request.
+    """
     tree = CombinedCapability([Coder[None](), RepoContext[None](filenames=('CLAUDE.md',)), RepairToolArguments[None]()])
     combined = combine_duplicate_capabilities(tree, [tree.capabilities])
     leaves = leaf_capabilities(combined)
