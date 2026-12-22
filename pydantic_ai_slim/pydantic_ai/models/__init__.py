@@ -6545,7 +6545,9 @@ def _project_instruction_state(
 
     So is a statement of a block below `'operator'` authority, a lowered capability's instructions: it's rendered until
     the latest compaction as a capability part at its authority, framed data on the user channel that the lookalike
-    pass renders like any other (`lowered_instruction_statement`), never in the application's voice.
+    pass renders like any other (`lowered_instruction_statement`), never in the application's voice. When it replaces
+    the capability's text in the operator's voice, because its authority was lowered, a note says so: text a load
+    stated.
 
     The baseline parts themselves are dropped. Every request in the current window was sent the same prefix,
     `prefix` (the request's instruction parts), so those requests get their `instructions` rendered from it,
@@ -6578,7 +6580,9 @@ def _project_instruction_state(
         for part_index, part in enumerate(message.parts):
             in_loads_window = (index, part_index) >= loads_start
             if is_lowered_statement(part):
-                parts.extend(_project_lowered_statement(part, lowered, in_window=in_loads_window, message=message))
+                parts.extend(
+                    _project_lowered_statement(part, lowered, loaded, in_window=in_loads_window, message=message)
+                )
             elif in_loads_window and loaded.tracks(part):
                 # A statement of a loaded capability's block, which no instruction window restates, so it stays in
                 # effect until the compaction that ends the load.
@@ -6612,19 +6616,28 @@ def _project_instruction_state(
 
 
 def _project_lowered_statement(
-    part: InstructionDeltaPart, lowered: LoweredInstructions, *, in_window: bool, message: ModelRequest
+    part: InstructionDeltaPart,
+    lowered: LoweredInstructions,
+    loaded: LoadedInstructionValues,
+    *,
+    in_window: bool,
+    message: ModelRequest,
 ) -> list[SystemPromptPart | CapabilityPart]:
     """What a statement of a block below operator authority in `message` is projected as.
 
     No instruction window restates such a block, so its statements stay in effect until the latest compaction, before
-    which they're dropped (`in_window` is `False`). Each is a capability part at the block's authority.
+    which they're dropped (`in_window` is `False`). Each is a capability part at the block's authority. It supersedes
+    operator text when it states a loaded capability's block that a statement in the operator's voice last stated.
     """
     if not in_window:
         return []
+    restated = lowered.apply(part)
     return lowered_instruction_statement(
-        part, restated=lowered.apply(part), timestamp=message.timestamp or _utils.now_utc()
+        part,
+        restated=restated,
+        timestamp=message.timestamp or _utils.now_utc(),
+        supersedes_operator=loaded.supersede(part) if loaded.tracks(part) else False,
     )
-
 
 def _drop_capability_load_deltas(messages: list[ModelMessage]) -> list[ModelMessage]:
     """`messages` without their `CapabilityLoadDeltaPart`s, or `messages` itself when there are none.

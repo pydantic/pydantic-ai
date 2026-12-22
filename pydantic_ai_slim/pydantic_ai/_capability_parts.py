@@ -71,6 +71,7 @@ from .messages import (
     _ConversationSummaryPart,  # pyright: ignore[reportPrivateUsage]
     _is_lowered_system_prompt,  # pyright: ignore[reportPrivateUsage]
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
+    _lowered_capability_id,  # pyright: ignore[reportPrivateUsage]
     _RenderedStatePart,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
     _withdrawal_text,  # pyright: ignore[reportPrivateUsage]
@@ -413,7 +414,7 @@ def _capability_attribute(part: CapabilityPart) -> str | None:
 
 
 def lowered_instruction_statement(
-    change: InstructionDeltaPart, *, restated: bool, timestamp: datetime
+    change: InstructionDeltaPart, *, restated: bool, timestamp: datetime, supersedes_operator: bool = False
 ) -> list[SystemPromptPart | CapabilityPart]:
     """What a statement of a capability's instructions below `'operator'` reaches the model as.
 
@@ -423,6 +424,10 @@ def lowered_instruction_statement(
     channel, never in the application's voice. When it replaces or withdraws an earlier statement, a note in the
     application's voice comes first: it says the new block's frame replaces what the capability said earlier, or, when
     there's no new block, that what it said earlier no longer applies. The authority comes from the stored part alone.
+
+    `supersedes_operator` says it replaces text the capability had in the application's voice before its authority was
+    lowered, its instructions or its catalog entry: the note comes first then too, naming the capability its block's id
+    names, which for a catalog entry is the capability the entry is for.
     """
     assert change.authority != 'operator'
     source = CapabilitySource(_statement_capability_id(change), authority=change.authority)
@@ -433,8 +438,13 @@ def lowered_instruction_statement(
         content = OperatorText(change.content)
         instructions = _CapabilityInstructionsPart(content=content, source=source, timestamp=timestamp)
     parts: list[SystemPromptPart | CapabilityPart] = []
-    if restated:
-        author = _author_phrase(source)
+    if restated or supersedes_operator:
+        named = (
+            CapabilitySource(_lowered_capability_id(change.id), authority=change.authority)
+            if supersedes_operator
+            else source
+        )
+        author = _author_phrase(named)
         assert author is not None
         if instructions is None:
             note = f'What {author} said earlier no longer applies.'

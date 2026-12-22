@@ -617,6 +617,19 @@ class LoadedInstructionValues:
         self._unstated.pop(capability_id, None)
         return previous
 
+    def supersede(self, change: InstructionDeltaPart) -> bool:
+        """Fold in a statement below `'operator'` that `tracks` accepted, returning whether it replaces operator text.
+
+        That's text an instruction change or a load return stated in the application's voice. The next change at
+        `'operator'` is rendered in full, never as a diff against the text below it.
+        """
+        capability_id = _changed_capability_id(change)
+        replaced = self._fold.apply(capability_id, change.content, change.authority)
+        self._changed.discard(capability_id)
+        self._unstated.pop(capability_id, None)
+        return replaced is not None and replaced.text is not None and replaced.authority == 'operator'
+
+
 
 def loaded_window_parts(
     messages: Sequence[ModelMessage],
