@@ -6552,6 +6552,9 @@ class TestMCPToolResultMetadata:
 
         300 levels is past every pydantic-core serialization limit (255, 99 on Windows and PyPy, 49 on WebAssembly)
         and past its JSON parser's 200, so this runs the same path on every platform.
+
+        Hand-built `CallToolResult` values only: nesting this deep cannot come from a real server, which would
+        cross the same serialization limits sending it.
         """
 
         def nested(depth: int) -> dict[str, Any]:
@@ -6691,7 +6694,11 @@ class TestMCPToolResultMetadata:
     async def test_error_result_respects_audience_and_omits_meta(
         self, meta_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Error results must not leak `audience=['user']` blocks or `_meta` into the model-facing error string."""
+        """Error results must not leak `audience=['user']` blocks or `_meta` into the model-facing error string.
+
+        Hand-built error `CallToolResult` values only: a real FastMCP server error is plain text, so an error
+        result carrying audience-annotated blocks and `_meta` cannot come from a real server.
+        """
         toolset_retry = MCPToolset(meta_server, tool_error_behavior='retry')
         toolset_failed = MCPToolset(meta_server, tool_error_behavior='failed')
 
