@@ -5868,6 +5868,20 @@ class CompactionSurvival:
     single latest part of the kind.
     """
 
+    lifetime: Annotated[
+        Literal['conversation', 'run'], pydantic.Field(exclude_if=lambda lifetime: lifetime == 'conversation')
+    ] = 'conversation'
+    """How long a part of the kind is kept across compaction.
+
+    - `'conversation'`: for as long as it's the latest of its key, in any later run too.
+    - `'run'`: until the run that recorded it ends. A compaction in a later run drops it like any other part, so a
+      capability whose part describes the current run, like the files it loaded for it, records it again in the run
+      that needs it.
+
+    The Pydantic AI Harness compaction strategies don't apply `'run'` yet, and keep such a part in later runs too
+    ([#19612](https://github.com/pydantic/pydantic-ai/issues/19612)).
+    """
+
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
@@ -6006,6 +6020,14 @@ class CapabilityPart:
 
     record_id: str = field(default_factory=lambda: str(uuid7()))
     """A unique id for this record, generated once and stored with it. Never sent to the model."""
+
+    origin_run_id: Annotated[str | None, pydantic.Field(exclude_if=lambda run_id: run_id is None)] = None
+    """The [`run_id`][pydantic_ai.messages.ModelRequest.run_id] of the run that recorded the part, once a compaction has
+    added it again, for a kind whose [`lifetime`][pydantic_ai.messages.CompactionSurvival.lifetime] is `'run'`.
+
+    `None` until then, and on every other part: the part's run is that of the message it's in. Set when a compaction
+    adds the part again, so the part stops being kept after its run, wherever it ends up. Never sent to the model.
+    """
 
     rendering: CapabilityPartRendering = field(default_factory=CapabilityPartRendering)
     """How the part is rendered, taken from its class when it's created and stored with it."""
@@ -6373,7 +6395,12 @@ def _class_compaction_survival(
             f'Capability part {cls.__qualname__} keeps its latest part per {", ".join(map(repr, missing))}, but '
             'declares no such field.'
         )
-    return CompactionSurvival(keep_latest_by=tuple(keep_latest_by))
+    if compaction_survival.lifetime not in ('conversation', 'run'):
+        raise UserError(
+            f"Capability part {cls.__qualname__} takes `lifetime` as `'conversation'` or `'run'`, "
+            f'not {compaction_survival.lifetime!r}.'
+        )
+    return CompactionSurvival(keep_latest_by=tuple(keep_latest_by), lifetime=compaction_survival.lifetime)
 
 
 def _declared_fields(cls: type[CapabilityPart]) -> set[str]:
