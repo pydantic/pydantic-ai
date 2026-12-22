@@ -506,6 +506,48 @@ async def test_a_scan_out_of_time_ranks_the_newest_runs_it_loaded(
     assert (matches.searched_messages, matches.total_messages) == (2, None)
 
 
+async def test_a_scan_out_of_time_still_leaves_out_a_value_a_run_it_did_not_load_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The deadline bounds what the scan ranks, not the runs that tell which values were replaced (#19490)."""
+    monkeypatch.setattr(coder_recall, '_SCAN_SECONDS', 0)
+    started = datetime.now(UTC)
+
+    def secret(value: str) -> StatePart:
+        return StatePart(key='secret', content=value, on_change='rewrite', source=UserSource())
+
+    older: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('start'), secret('OLDSECRET token')]),
+        ModelResponse(parts=[TextPart('x')]),
+    ]
+    newer: list[ModelMessage] = [*older, ModelRequest(parts=[secret('NEWSECRET token'), UserPromptPart('go')])]
+
+    class SlowOldRun:
+        async def list_runs(self) -> list[RunRecord]:
+            return [
+                RunRecord(run_id='old', conversation_id='chat', started_at=started),
+                RunRecord(run_id='new', conversation_id='chat', started_at=started + timedelta(minutes=1)),
+            ]
+
+        async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+            if run_id == 'old':
+                # The deadline is past, so loading this run is cut; deciding replacements reads it afterwards.
+                await anyio.sleep(0)
+                return older
+            return newer
+
+    index = open_search_index(SqliteSessionStore(database=tmp_path / 'sessions.db').database)
+    assert index is not None and not index.ready
+    source = IndexedHistorySource(index, SlowOldRun())
+    found = await source.search('start', conversation_id=None, run_id=None, limit=10, context_lines=0)
+
+    [match] = found
+    assert match.run_id == 'new'
+    assert 'OLDSECRET' not in repr(match.messages)
+    assert isinstance(found, HistoryMatches)
+    assert found.total_messages is None
+
+
 async def test_a_scan_leaves_out_a_value_a_later_run_replaced(tmp_path: Path) -> None:
     """Until the index is built, a scan doesn't recall a `rewrite` statement a later run replaced (#19490).
 

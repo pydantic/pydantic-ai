@@ -2348,6 +2348,20 @@ class TestRewrittenStateIsNotRecalled:
         assert 'NEWSECRET token' in await _search(source, 'NEWSECRET', context_lines=0)
         assert 'NEWSECRET token' in await _search(source, 'NEWSECRET', context_lines=0, run_id='r2')
 
+    async def test_runs_without_a_conversation_count_as_one(self) -> None:
+        """A store written outside `Agent.run` can hold runs with no conversation id, and one may continue another."""
+        store = InMemoryStepStore()
+        first = [ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')]), _reply('x')]
+        later = [*first, ModelRequest(parts=[_secret('NEWSECRET token'), UserPromptPart('go')]), _reply('y')]
+        await _seed_run(store, 'r1', first)
+        await _seed_run(store, 'r2', later)
+        other = [_user('other'), ModelRequest(parts=[_secret('LATEST token')])]
+        await _seed_run(store, 'r3', other, conversation_id='c2')
+        source = SnapshotHistorySource(store)
+
+        assert (await _search(source, 'OLDSECRET', context_lines=0, run_id='r1')).startswith('No matches')
+        assert 'NEWSECRET token' in await _search(source, 'NEWSECRET', context_lines=0, run_id='r2')
+
     async def test_another_conversations_statement_does_not_replace_a_value(self) -> None:
         store = InMemoryStepStore()
         await _seed_run(

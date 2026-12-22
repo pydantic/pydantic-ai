@@ -316,6 +316,20 @@ class TestSqliteIndexedHistorySource:
         await _seed_run(store, 'r3', [*later, _reply('z')], conversation_id='c1', minute=3)
         assert 'NEWSECRET token' in await _search(toolset, 'NEWSECRET')
 
+    async def test_runs_without_a_conversation_count_as_one(self, tmp_path: Path) -> None:
+        """A store written outside `Agent.run` can hold runs with no conversation id, and one may continue another."""
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        first: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')])]
+        later: list[ModelMessage] = [*first, ModelRequest(parts=[_secret('NEWSECRET token'), UserPromptPart('go')])]
+        other: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('other'), _secret('LATEST token')])]
+        await _seed_run(store, 'r1', first, minute=1)
+        await _seed_run(store, 'r2', later, minute=2)
+        await _seed_run(store, 'r3', other, conversation_id='c2', minute=3)
+        toolset = _toolset(store, context_lines=0)
+
+        assert 'No matches' in await _search(toolset, 'OLDSECRET', run_id='r1')
+        assert 'NEWSECRET token' in await _search(toolset, 'NEWSECRET', run_id='r2')
+
     async def test_another_conversations_statement_does_not_replace_a_value(self, tmp_path: Path) -> None:
         store = SqliteStepStore(database=tmp_path / 'sessions.db')
         first: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')])]
