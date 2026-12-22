@@ -715,6 +715,10 @@ class SessionPlugins(Generic[DepsT]):
         """The plugins loaded now."""
         return frozenset(self._loaded)
 
+    def sole_context(self) -> str | None:
+        """The loaded plugin, such as `freehand`, that holds off everything else shaping the context, or `None`."""
+        return next((name for name in self._loaded if self._factory(name) in SOLE_CONTEXT), None)
+
     def loaded(self, name: str) -> LoadedPlugin[DepsT] | None:
         """What `name` contributes while it is loaded, else `None`."""
         return self._loaded.get(name)

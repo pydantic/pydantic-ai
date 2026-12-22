@@ -642,6 +642,7 @@ def create_shell(
     # Your home's own files stay at `'operator'` authority in a folder you do not trust.
     session.operator_paths = partial(_operator_paths, loader)
     context.plugin_models = loader.model_names
+    context.sole_context = loader.sole_context
     context.settings_model = lambda model: loader.settings_model(chain_settings_model(context.chains(), model))
     session.untrusted_paths = lambda: context.settings.workspace_untrusted_paths
     session.global_instruction_files = lambda: active_global_file_paths(loader.loaded_plugins())
@@ -1850,7 +1851,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         code = args[0].strip() if args else ''
         if not code:
             raise ValueError("Usage: /monty CODE runs your own cell in Monty, this session's run_code sandbox.")
-        if not (self.speculation.enabled or self.context.settings.code_mode):
+        if not (self.speculation.enabled or self.speculation.code_mode):
             raise ValueError('Code mode is off, so there is no Monty sandbox. Turn it on with /set run.code_mode true.')
         if self.context.settings.code_mode_backend == 'ipython':
             raise ValueError(
