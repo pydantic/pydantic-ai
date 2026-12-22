@@ -124,6 +124,7 @@ from pydantic_ai_harness.sub_agents import (
     serialize_message,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._rendering import sent_messages
 from tests.harness.sub_agents._delegation import PARENT_LIMITS, budgeted_children, delegate_in_parallel
 from tests.harness.sub_agents._sent import AGENT_TASK_INSTRUCTIONS, sent_texts
@@ -5370,3 +5371,147 @@ async def test_unclassified_subagent_exception_leaves_error_summary_unset() -> N
     assert record.error_summary is None
     assert 'RuntimeError: private child text' in record.output
     assert [e.error_summary for e in observed if e.outcome != 'ok'] == [None]
+
+
+def _task_reports(ctx: RunContext[Any]) -> DelegationReports:
+    """The `DelegationReports` the delegate tool passed the task run `ctx` belongs to, naming its owner and task."""
+    found: list[DelegationReports] = []
+
+    def visit(capability: AbstractCapability[Any]) -> None:
+        if isinstance(capability, DelegationReports):
+            found.append(capability)
+
+    assert ctx.root_capability is not None
+    ctx.root_capability.apply(visit)
+    [reports] = found
+    return reports
+
+
+def _deferred(*agents: SubAgent[Any]) -> SubAgents[Any]:
+    """`SubAgents` with task control that the model loads with `load_capability`."""
+    return SubAgents(
+        agents=agents, task_control=TaskControl(), defer_loading=True, description='Delegates tasks to sub-agents.'
+    )
+
+
+def _assert_closed(owner: DelegationTasks) -> None:
+    with pytest.raises(RuntimeError, match='Open the delegation task owner before binding it'):
+        with owner.bind():
+            pass  # pragma: no cover
+
+
+class TestLoadedMidRun:
+    """A `SubAgents` with `defer_loading=True` that the model loads mid-run gets task control, as one active from the
+    start does: `on_activate` opens its owner, and `on_deactivate` stops its tasks and closes it."""
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_a_background_task_reports_back_and_the_owner_closes_with_the_run(self) -> None:
+        gate = Gate()
+        tasks: list[DelegationReports] = []
+
+        async def pause(ctx: RunContext[Any]) -> str:
+            """Wait for the gate."""
+            tasks.append(_task_reports(ctx))
+            return await gate.pause()
+
+        slow = Agent(scripted(call('pause'), text('slow result')), tools=[pause])
+        recorder = Recorder()
+
+        def end_turn(messages: list[ModelMessage]) -> ModelResponse:
+            gate.opened.set()
+            return text('Waiting for the report.')
+
+        parent = Agent(
+            scripted(
+                call('load_capability', id='sub_agents'),
+                call('delegate_task', agent_name='researcher', task='Slow work.', background=True),
+                call('list_tasks'),
+                end_turn,
+                text('Done.'),
+            ),
+            capabilities=[_deferred(researcher(slow)), recorder],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+
+        assert result.output == 'Done.'
+        _, receipt, listed = tool_returns(result.all_messages())
+        assert 'is running in the background' in receipt
+        [task] = tasks
+        assert listed.startswith(f'- {task.task_id} (researcher, running, background, resumable)')
+        assert 'slow result' in task_texts(result.all_messages())[-1]
+        assert [event.reason for event in recorder.of(TaskBackgroundedEvent)] == ['requested']
+        # Published into the run's event stream, not attributed to the `load_capability` call that loaded the copy.
+        [completed] = recorder.of(TaskCompletedEvent)
+        assert completed.task_id == task.task_id and completed.tool_call_id is None
+        [record] = task.owner.records.values()
+        assert (record.id, record.status, record.outcome) == (task.task_id, 'finished', 'ok')
+        _assert_closed(task.owner)
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_unloading_it_stops_its_tasks(self) -> None:
+        gate = Gate()
+        tasks: list[DelegationReports] = []
+
+        async def pause(ctx: RunContext[Any]) -> str:
+            """Wait for the gate."""
+            tasks.append(_task_reports(ctx))
+            return await gate.pause()
+
+        slow = Agent(scripted(call('pause'), text('never')), tools=[pause])
+
+        async def stop_once_started(messages: list[ModelMessage]) -> ModelResponse:
+            await gate.entered.wait()
+            return call('stop_delegating')
+
+        parent = Agent(
+            scripted(
+                call('load_capability', id='sub_agents'),
+                call('delegate_task', agent_name='researcher', task='Slow work.', background=True),
+                stop_once_started,
+                text('Done.'),
+            ),
+            capabilities=[_deferred(researcher(slow))],
+        )
+
+        @parent.tool
+        def stop_delegating(ctx: RunContext[None]) -> str:
+            ctx.unload_capability('sub_agents')
+            return 'Stopped delegating.'
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+
+        assert result.output == 'Done.'
+        [task] = tasks
+        [record] = task.owner.records.values()
+        assert (record.status, record.outcome) == ('finished', 'cancelled')
+        assert not task_texts(result.all_messages())
+        _assert_closed(task.owner)
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_a_nested_task_gets_its_parent_and_depth_from_the_task_it_runs_in(self) -> None:
+        inner = Agent(TestModel(call_tools=[], custom_output_text='inner output'), name='inner')
+        inner_recorder = Recorder()
+        middle = Agent(
+            scripted(call('delegate_task', agent_name='inner', task='Deep.'), echo_last_return),
+            name='middle',
+            capabilities=[SubAgents(agents=[SubAgent(inner)], task_control=TaskControl()), inner_recorder],
+        )
+        outer_recorder = Recorder()
+        parent = Agent(
+            scripted(
+                call('load_capability', id='sub_agents'),
+                call('delegate_task', agent_name='middle', task='Go deep.'),
+                echo_last_return,
+            ),
+            capabilities=[_deferred(SubAgent(middle)), outer_recorder],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+
+        assert result.output.endswith('(ok):\ninner output')
+        [outer_assigned] = outer_recorder.of(TaskAssignedEvent)
+        [inner_assigned] = inner_recorder.of(TaskAssignedEvent)
+        assert (outer_assigned.depth, outer_assigned.parent_task_id) == (2, None)
+        assert (inner_assigned.depth, inner_assigned.parent_task_id) == (3, outer_assigned.task_id)

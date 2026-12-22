@@ -11,7 +11,7 @@ import re
 import sys
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Generator, Mapping, Sequence
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
@@ -57,12 +57,16 @@ if TYPE_CHECKING:
 
 _CURRENT: ContextVar[DelegationTasks | None] = ContextVar('pydantic_ai_harness.sub_agents.current', default=None)
 _CHILD: ContextVar[str | None] = ContextVar('pydantic_ai_harness.sub_agents.child', default=None)
-_DISPATCH: ContextVar[tuple[str, int, int] | None] = ContextVar('pydantic_ai_harness.sub_agents.dispatch', default=None)
 
-RUN_OWNER: ContextVar[tuple[str, DelegationTasks] | None] = ContextVar(
-    'pydantic_ai_harness.sub_agents.run_owner', default=None
-)
-"""The run ID and owner of the run that opened a `DelegationTasks` of its own, for its task-control `SubAgents`."""
+Dispatch = tuple[str, int, int]
+"""Where the delegating run's model made a task's call: the run's ID, its step, and the call's position in the step."""
+
+
+class _Bound:
+    """The `parent_id` of a delegation that leaves it to `DelegationTasks.child_id`."""
+
+
+_BOUND = _Bound()
 
 NOT_BACKGROUNDABLE = 'This workspace is owned by the parent run and cannot run background children'
 """Why a delegation can't run in the background."""
@@ -624,8 +628,8 @@ class DelegationTasks:
         self._steering: dict[str, list[Callable[[ModelRequestPart], str | None]]] = {}
         self._unsteered: dict[str, list[ModelRequestPart]] = {}
         self._queued: dict[str, tuple[str, int]] = {}
-        # Where the delegating run's model made each task's current call: run ID, step, and position in the step.
-        self._dispatch: dict[str, tuple[str, int, int]] = {}
+        # Where the delegating run's model made each task's current call.
+        self._dispatch: dict[str, Dispatch] = {}
         self._save_locks: dict[str, anyio.Lock] = {}
         self._index_lock = anyio.Lock()
         self._reconcile_lock = anyio.Lock()
@@ -647,6 +651,8 @@ class DelegationTasks:
         self._live: dict[str, _LiveRun] = {}
         self._tracked: dict[str, _Tracked] = {}
         self._open = False
+        self._for_run = False
+        """Whether a task-control `SubAgents` opened this owner for one run, rather than the application."""
 
     @staticmethod
     def current() -> DelegationTasks | None:
@@ -694,24 +700,36 @@ class DelegationTasks:
         """
         if self._open:
             raise RuntimeError('Delegation task owner is already open')
-        self._open = True
         try:
-            if self.directory is not None:
-                await self._load_saved(self.directory)
+            await self._enter()
             yield self
         finally:
-            # Closed first, so a delegation still persisting its acceptance schedules no worker after this drain.
-            self._open = False
-            with anyio.move_on_after(10, shield=True) as cleanup:
-                await self._drain()
-            if cleanup.cancel_called:
-                stuck = [task_id for task_id, worker in self._workers.items() if not worker.done()]
-                message = f'Delegation cleanup timed out; children still running: {", ".join(stuck) or "none"}'
-                # Also set while the closer handles an error, as when it closes an `AsyncExitStack` in a `finally`.
-                if sys.exc_info()[1] is None:
-                    raise RuntimeError(message)
-                # Raising would mask the error that is closing the owner.
-                logging.getLogger(__name__).error(message)
+            await self._exit()
+
+    async def _enter(self) -> None:
+        """The first half of `opened`: accept delegations until `_exit`, and restore saved children.
+
+        `_exit` also closes an owner whose saved children failed to load. It may be awaited from another task than
+        this one, as `SubAgents` does from `on_deactivate`.
+        """
+        self._open = True
+        if self.directory is not None:
+            await self._load_saved(self.directory)
+
+    async def _exit(self) -> None:
+        """The second half of `opened`: stop accepting delegations, then cancel and drain workers."""
+        # Closed first, so a delegation still persisting its acceptance schedules no worker after this drain.
+        self._open = False
+        with anyio.move_on_after(10, shield=True) as cleanup:
+            await self._drain()
+        if cleanup.cancel_called:
+            stuck = [task_id for task_id, worker in self._workers.items() if not worker.done()]
+            message = f'Delegation cleanup timed out; children still running: {", ".join(stuck) or "none"}'
+            # Also set while the closer handles an error, as when it closes an `AsyncExitStack` in a `finally`.
+            if sys.exc_info()[1] is None:
+                raise RuntimeError(message)
+            # Raising would mask the error that is closing the owner.
+            logging.getLogger(__name__).error(message)
 
     async def _drain(self) -> None:
         """Cancel running workers and wait for all of them at once, then save the children changed since saved."""
@@ -1015,6 +1033,8 @@ class DelegationTasks:
         working_directory: str | None = None,
         in_flight: InFlightRegistry | None = None,
         task_authority: TaskAuthority = 'none',
+        parent_id: str | None | _Bound = _BOUND,
+        dispatch: Dispatch | None = None,
     ) -> str:
         """Start or resume a child; foreground waiting can be released by `background`.
 
@@ -1024,7 +1044,12 @@ class DelegationTasks:
         application that bound this owner, which only lists it. While the child waits for an answer, the
         run only lists it too, so it doesn't wait for a question it may not answer. `task_authority`, the
         delegate's, is recorded on the child as what messages steering it carry.
+
+        `parent_id` is the task the delegating run is, or `None` for a top-level run; when omitted, it's the task
+        `child_id` returns. `dispatch` is where the delegating run's model made the call, which keeps the child's
+        report in its place among the reports of the tasks started in the same step.
         """
+        parent = _CHILD.get() if isinstance(parent_id, _Bound) else parent_id
         if not self._open:
             raise RuntimeError('Delegation task owner is closed')
         if background and not backgroundable:
@@ -1041,8 +1066,9 @@ class DelegationTasks:
             resumable=resumable,
             working_directory=working_directory,
             task_authority=task_authority,
+            parent_id=parent,
         )
-        self._record_dispatch(record)
+        self._record_dispatch(record, dispatch)
         # Persist acceptance before scheduling: cancellation here cannot leave an orphan worker.
         try:
             await self.save(record)
@@ -1056,7 +1082,7 @@ class DelegationTasks:
                 self._settle_unstarted(record)
                 await self.save(record)
             return f'Task {record.id} was stopped before execution.'
-        worker = await self._schedule(record, run, self._tracker(in_flight))
+        worker = await self._schedule(record, run, self._tracker(in_flight, parent))
         # Also when `background` released it before it was scheduled.
         if record.background:
             return self._receipt(record)
@@ -1094,11 +1120,14 @@ class DelegationTasks:
             with anyio.move_on_after(5, shield=True):
                 await asyncio.gather(waiter, return_exceptions=True)
 
-    def _tracker(self, in_flight: InFlightRegistry | None) -> _Tracker | None:
-        """Track work in `in_flight`, detached in a top-level run of the application that bound this owner."""
+    def _tracker(self, in_flight: InFlightRegistry | None, parent_id: str | None) -> _Tracker | None:
+        """Track work in `in_flight`, detached in a top-level run of the application that bound this owner.
+
+        `parent_id` is the task the tracking run is, `None` for a top-level run.
+        """
         if in_flight is None:
             return None
-        return _Tracker(registry=in_flight, detach=not run_owned(self) and _CHILD.get() is None)
+        return _Tracker(registry=in_flight, detach=not self._for_run and parent_id is None)
 
     async def _schedule(self, record: DelegationTask, run: Runner, tracker: _Tracker | None) -> asyncio.Task[str]:
         """Start `record`'s worker, tracked with `tracker`; a worker that can't be tracked is stopped."""
@@ -1214,9 +1243,9 @@ class DelegationTasks:
         resumable: bool,
         working_directory: str | None,
         task_authority: TaskAuthority,
+        parent_id: str | None,
     ) -> DelegationTask:
         """The record a delegation runs as: the resumed child reset for its next generation, or a new child."""
-        parent_id = _CHILD.get()
         if parent_id is not None:
             conversation_id = self.records[parent_id].conversation_id
         if resume is not None:
@@ -1243,7 +1272,7 @@ class DelegationTasks:
             agent_name=agent_name,
             prompt=prompt,
             conversation_id=conversation_id,
-            parent_id=_CHILD.get(),
+            parent_id=parent_id,
             model=model,
             working_directory=working_directory,
             background=background,
@@ -1273,8 +1302,7 @@ class DelegationTasks:
         return record
 
     async def _run(self, record: DelegationTask, run: Runner) -> str:
-        # The task's own delegations record their own calls, not the call that started this task.
-        token, dispatch = _CHILD.set(record.id), _DISPATCH.set(None)
+        token = _CHILD.set(record.id)
         try:
             await self.notify(record)
             with capture_run_messages() as messages:
@@ -1292,7 +1320,6 @@ class DelegationTasks:
                 tracked.error = exc
         finally:
             _CHILD.reset(token)
-            _DISPATCH.reset(dispatch)
             self._unsteered.pop(record.id, None)
             self._live.pop(record.id, None)
             self._stops.discard(record.id)
@@ -1430,9 +1457,9 @@ class DelegationTasks:
         if receivers is not None and record.background and record.status == 'finished' and not record.delivered:
             self._queue_report(record, receivers[-1])
 
-    def _record_dispatch(self, record: DelegationTask) -> None:
+    def _record_dispatch(self, record: DelegationTask, dispatch: Dispatch | None) -> None:
         """Keep where the model made the call that started this generation of the task, if a delegate tool made it."""
-        if (dispatch := _DISPATCH.get()) is not None:
+        if dispatch is not None:
             self._dispatch[record.id] = dispatch
         else:
             self._dispatch.pop(record.id, None)
@@ -1765,15 +1792,18 @@ class DelegationTasks:
         question_id: str,
         answer: str,
         in_flight: InFlightRegistry | None = None,
+        parent_id: str | None | _Bound = _BOUND,
     ) -> bool:
         """Answer the question a child is waiting on. `False` if it is not waiting on `question_id`.
 
-        `in_flight`, the answering run's registry, tracks the child from then on, as `delegate` does.
+        `in_flight`, the answering run's registry, tracks the child from then on, as `delegate` does, and
+        `parent_id` is the task the answering run is, as `delegate` takes it.
         """
         question = self._questions.get(task_id)
         if question is None or question.question_id != question_id or question.answer.done():
             return False
-        self._resolve(task_id, question, answer, self._tracker(in_flight))
+        parent = _CHILD.get() if isinstance(parent_id, _Bound) else parent_id
+        self._resolve(task_id, question, answer, self._tracker(in_flight, parent))
         return True
 
     def _resolve(self, task_id: str, question: _Question, answer: str, tracker: _Tracker | None = None) -> None:
@@ -1826,20 +1856,60 @@ def isolated(owner: DelegationTasks | None) -> Generator[None]:
         _CURRENT.reset(current)
 
 
-@contextmanager
-def dispatched_from(ctx: RunContext[Any]) -> Generator[None]:
-    """Record where the model made the delegating call, so the task's report keeps its place among its step's."""
-    token = _DISPATCH.set((ctx.run_id or '', ctx.run_step, position_in_response(ctx, ctx.tool_call_id)))
-    try:
-        yield
-    finally:
-        _DISPATCH.reset(token)
+def dispatch_of(ctx: RunContext[Any]) -> Dispatch:
+    """Where the model made the delegating call, so the task's report keeps its place among its step's."""
+    return ctx.run_id or '', ctx.run_step, position_in_response(ctx, ctx.tool_call_id)
+
+
+async def open_for_run(stack: AsyncExitStack, *, max_depth: int) -> DelegationTasks:
+    """Open an owner for one run of a task-control `SubAgents`, which `stack` closes, perhaps from another task.
+
+    `run_owned` tells it apart from an owner the application bound.
+    """
+    owner = DelegationTasks(max_depth=max_depth)
+    owner._for_run = True  # pyright: ignore[reportPrivateUsage]
+    stack.push_async_callback(owner._exit)  # pyright: ignore[reportPrivateUsage]
+    await owner._enter()  # pyright: ignore[reportPrivateUsage]
+    return owner
 
 
 def run_owned(owner: DelegationTasks) -> bool:
     """Whether `owner` was opened by a run for itself, rather than bound by the application."""
-    entry = RUN_OWNER.get()
-    return entry is not None and entry[1] is owner
+    return owner._for_run  # pyright: ignore[reportPrivateUsage]
+
+
+def task_handle(ctx: RunContext[Any]) -> DelegationReports | None:
+    """The `DelegationReports` naming the task a run is, which the delegate tool passes the run it starts.
+
+    It carries the task's owner, ID and conversation, so the run's own `SubAgents` and delegate tools read them from
+    the run itself. `None` for a run that isn't a task, such as a top-level run.
+    """
+    found: list[DelegationReports] = []
+
+    def visit(capability: AbstractCapability[Any]) -> None:
+        if isinstance(capability, DelegationReports) and capability.task_id is not None:
+            found.append(capability)
+
+    # A context built without a run, such as a test's, has no root capability, so it names no task.
+    roots: list[AbstractCapability[Any]] = [] if ctx.root_capability is None else [ctx.root_capability]
+    for root in roots:
+        root.apply(visit)
+    return found[0] if found else None
+
+
+def tasks_of_run(
+    ctx: RunContext[Any], opened: Callable[[], DelegationTasks | None] | None
+) -> tuple[DelegationTasks | None, str | None]:
+    """The owner a run's delegations go to, and the task the run is in it, `None` for a run that isn't a task.
+
+    A task's run reads both from its `task_handle`. `opened` reads the owner a run of a task-control `SubAgents` opened
+    for itself from the run's state. Any other run uses the owner bound to its execution context, if any.
+    """
+    if (task := task_handle(ctx)) is not None:
+        return task.owner, task.task_id
+    if opened is not None and (owner := opened()) is not None:
+        return owner, None
+    return _CURRENT.get(), _CHILD.get()
 
 
 class DelegationReports(AbstractCapability[object]):

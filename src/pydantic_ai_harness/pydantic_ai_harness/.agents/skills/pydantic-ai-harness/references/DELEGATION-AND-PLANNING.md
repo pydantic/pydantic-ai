@@ -327,6 +327,8 @@ orchestrator = Agent(
   `UserError` under durability: task control with `include_self`, `remote_agents` or `forward_events`,
   `auto_background_after` or `max_running_tasks` outside Temporal, other durable engines, and a bound
   `DelegationTasks` owner.
+- A `SubAgents(task_control=..., defer_loading=True, description=...)` the model loads mid-run opens its owner
+  in `on_activate` and stops its tasks in `on_deactivate` (run end or unload). Not under durable execution yet.
 - Without `include_self`, `dynamic_agents`, or `task_control`, delegations run in a tool activity on Temporal and
   inline in the workflow on DBOS. To keep a delegate's
   own durability, add `SetToolMetadata(tools=['delegate_task'], temporal={'child_workflow': {}})` (or `dbos=...`):
