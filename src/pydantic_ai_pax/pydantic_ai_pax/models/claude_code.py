@@ -448,15 +448,20 @@ def authorization_url(running: RunningLogin, *, timeout: float | None = None) ->
     return None
 
 
-async def login(*, console: Console, account: str = ACCOUNT, dialogs: Dialogs | None = None) -> str:
+async def login(
+    *, console: Console, account: str = ACCOUNT, dialogs: Dialogs | None = None, reuse: bool = False
+) -> str:
     """Sign in through Claude Code's own `claude auth login`, for the default account or `account`'s profile.
 
     `console` shows the link and takes a pasted code when the browser cannot reach this machine. With
     `dialogs`, the link shows on their waiting screen, which cancels the sign-in, instead.
+    `reuse` keeps a login Claude Code already has.
     """
     _, profile = split_profile(account)
     who = _account_label(profile)
     await ensure_sdk(console)
+    if reuse and (info := await to_thread.run_sync(partial(status, profile))).loggedIn:
+        return f'{_connected(info, profile)} Run /login {_model_prefix(profile)} again to switch accounts.'
     running = await to_thread.run_sync(partial(start_login, profile))
     try:
         if dialogs is not None:
@@ -555,10 +560,13 @@ async def _finished(running: RunningLogin, profile: str | None) -> str:
     info = await to_thread.run_sync(partial(status, profile))
     if not info.loggedIn:
         raise UserError(_failure(lines))
-    who = _account_label(profile)
+    return _connected(info, profile)
+
+
+def _connected(info: AuthStatus, profile: str | None) -> str:
     details = ' '.join(filter(None, [info.email, info.subscriptionType]))
     suffix = f' ({details})' if details else ''
-    return f'{who} connected{suffix}. Use {_model_prefix(profile)}:MODEL.'
+    return f'{_account_label(profile)} connected{suffix}. Use {_model_prefix(profile)}:MODEL.'
 
 
 def _complete(running: RunningLogin) -> list[str]:

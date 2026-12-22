@@ -31,9 +31,6 @@ from pydantic_ai_pax.ui.menus.accounts_menu import AccountsMenu, account_key, ac
 from tests.conftest import try_import
 from tests.pax.dialog_script import Confirm, Pick, ScriptedDialogs
 
-with try_import() as sdk_available:
-    from pydantic_ai.providers._claude_agent_sessions import _ENV  # pyright: ignore[reportPrivateUsage]
-
 pytestmark = pytest.mark.subprocess(reason='drives a fake `claude` CLI as a real child process')
 
 FAKE_CLAUDE = """
@@ -110,7 +107,8 @@ def fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, calls: list[
 
 
 def no_program(name: str) -> str | None:
-    return None  # pragma: lax no cover -- only Windows asks `windows_program`
+    # Only Windows asks `windows_program`.
+    return None  # pragma: lax no cover
 
 
 def which_claude(name: str) -> str:
@@ -218,6 +216,22 @@ async def test_login_command_records_and_saves_the_claude_code_models(
     assert [(row.plugin_login, row.profile) for row in store.accounts()] == [('claude-agent', profile)]
 
 
+async def test_the_first_login_uses_the_claude_code_login_already_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude(tmp_path, monkeypatch)
+    (tmp_path / 'state.json').write_text('{"email": "mine@example.com"}')
+    monkeypatch.setattr(claude_code.line_input, 'read_line', pasted(['good-code']))
+    store = SettingsStore(tmp_path / 'config.db')
+    auth = CodexAuth(Console(file=io.StringIO()))
+    assert await login_command(['claude-agent'], codex=auth, store=store) == (
+        'Claude Code connected (mine@example.com). Use claude-agent:MODEL. '
+        'Run /login claude-agent again to switch accounts. Added 7 Claude Code models.'
+    )
+    message = await login_command(['claude-agent'], codex=auth, store=store)
+    assert message.startswith('Claude Code connected (user@example.com max).')
+
+
 def test_the_default_model_is_the_newest_fable_or_opus() -> None:
     from pydantic_ai_pax.models.model_catalog import CLAUDE_AGENT_MODELS
 
@@ -283,9 +297,12 @@ def test_a_profile_keeps_other_sign_ins_out_of_claude_codes_environment(monkeypa
     assert profile_env['CLAUDE_CONFIG_DIR'] == str(claude_code.profile_config_dir('work'))
 
 
-@pytest.mark.skipif(not sdk_available(), reason='Claude Agent SDK not installed')
 def test_other_login_blanks_what_core_blanks() -> None:
     """Core's `_ENV` blanks every variable it overrides with an empty string; Pax removes the same ones."""
+    with try_import() as sdk_available:
+        from pydantic_ai.providers._claude_agent_sessions import _ENV  # pyright: ignore[reportPrivateUsage]
+    if not sdk_available():
+        pytest.skip('Claude Agent SDK not installed')  # pragma: lax no cover
     core = {name for name, value in _ENV.items() if value == ''}
     assert set(claude_code._OTHER_LOGIN) == core  # pyright: ignore[reportPrivateUsage]
 
@@ -807,10 +824,9 @@ def test_model_uses_core_claude_agent_provider(monkeypatch: pytest.MonkeyPatch) 
         return kwargs
 
     models_mod = ModuleType('pydantic_ai.models.claude_agent')
-    models_mod.ClaudeAgentModel = FakeModel  # type: ignore[attr-defined]
-    models_mod.ClaudeAgentModelSettings = fake_settings  # type: ignore[attr-defined]
+    vars(models_mod).update(ClaudeAgentModel=FakeModel, ClaudeAgentModelSettings=fake_settings)
     providers_mod = ModuleType('pydantic_ai.providers.claude_agent')
-    providers_mod.ClaudeAgentProvider = FakeProvider  # type: ignore[attr-defined]
+    vars(providers_mod).update(ClaudeAgentProvider=FakeProvider)
     monkeypatch.setitem(sys.modules, 'pydantic_ai.models.claude_agent', models_mod)
     monkeypatch.setitem(sys.modules, 'pydantic_ai.providers.claude_agent', providers_mod)
 
@@ -930,11 +946,14 @@ def test_model_has_credentials_knows_a_claude_agent_account(tmp_path: Path) -> N
     [('base_url', 'https://example.test', 'has no endpoint'), ('api_key', 'TEAM_KEY', 'takes no API key')],
 )
 async def test_claude_agent_refuses_connection_overrides(tmp_path: Path, key: str, value: str, error: str) -> None:
-    from pydantic_ai_pax.models.resolver import ModelResolver
+    from pydantic_ai_pax.models.resolver import ModelResolver, model_has_credentials
 
     name = 'claude-agent:claude-opus-5-5'
     store = SettingsStore(tmp_path / 'config.db')
+    store.add_account(StoredAccount(provider='claude-agent', profile=None, plugin_login='claude-agent'))
+    assert model_has_credentials(store, name)
     store.save_model_settings(name, {key: value})
+    assert not model_has_credentials(store, name)
     resolver = ModelResolver(console=Console(file=io.StringIO()), store=store)
     with pytest.raises(UserError, match=f'claude-agent {error}'):
         await resolver.resolve(name)

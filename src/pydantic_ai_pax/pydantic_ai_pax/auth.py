@@ -198,7 +198,15 @@ async def _sign_in(
             [] if profile is None else [account(name, profile)], dialogs=dialogs or remote_dialogs()
         )
     if name == claude_code.ACCOUNT:
-        return await claude_code.login(console=codex.console, account=account(name, profile), dialogs=dialogs)
+        # The default login is the user's own `claude`, so adding it must not switch its account.
+        reuse = (
+            profile is None
+            and store is not None
+            and not any((row.provider, row.profile) == (name, None) for row in store.accounts())
+        )
+        return await claude_code.login(
+            console=codex.console, account=account(name, profile), dialogs=dialogs, reuse=reuse
+        )
     if name == github_copilot.ACCOUNT:
         return await github_copilot.login(console=codex.console, account=account(name, profile), dialogs=dialogs)
     if (login := plugins.get(name)) is not None:

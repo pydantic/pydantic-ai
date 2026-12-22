@@ -49,6 +49,7 @@ def no_api_key(provider: str) -> UserError:
 
 def _check_built(provider: str, built: Mapping[str, str], *, plugin: bool) -> None:
     """Fail when `/model settings` saved a `base_url` or `api_key` that `provider`'s models are not built with."""
+    plugin = plugin or provider == 'claude-agent'  # Claude Code signs in for itself, as a plugin does.
     if plugin and 'base_url' in built:
         raise no_endpoint(provider)
     if 'api_key' in built:
@@ -501,7 +502,7 @@ class ModelResolver:
             name = base_model(name)
             ref = _parse(name)
         provider = self.plugins().get(ref.provider)
-        _check_built(ref.provider, built, plugin=provider is not None or ref.provider == 'claude-agent')
+        _check_built(ref.provider, built, plugin=provider is not None)
         if ref.provider in (*CONNECTIONS, 'github-copilot'):
             from pydantic_ai_pax.models import compatible, github_copilot, openrouter
 
