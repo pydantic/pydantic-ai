@@ -2058,6 +2058,8 @@ class Session(Generic[DepsT, OutputT]):
         self._accepted_steering: list[ModelRequest] = []
         """Every steering request the running turn accepted, in order."""
         self._delivered_steering_parts: dict[int, tuple[ModelRequestPart, ...]] = {}
+        self._completed_run: str | None = None
+        """The run of the last turn that completed, whose history holds everything it delivered."""
         """The parts each accepted steering request put in the running turn's history when delivered, by request id."""
         self._delivered_steering = 0
         self._steering_delivered_at = 0.0
@@ -3614,6 +3616,7 @@ class Session(Generic[DepsT, OutputT]):
                 )
                 self._close_steering()
                 self._messages = result.all_messages()
+                self._completed_run = run_id
                 if self.model_cooldowns is not None:
                     self.model_cooldowns.clear_after(result.response, run_model or self.model)
                 await self._save_completed_turn()
@@ -3841,18 +3844,22 @@ class Session(Generic[DepsT, OutputT]):
         """Hold for the next prompt each steering request the turn carried or accepted that its saved history lacks.
 
         Carried steering opens the turn's prompt, so the history holds it when it holds a message of the run, or the
-        prompt saved before the run began. Accepted steering is held unless every part its delivery put in the run's
-        history is in the saved one: a run cancelled after taking it off its queue, or a turn not kept, loses it.
+        prompt saved before the run began. Accepted steering the run never delivered is held. Delivered steering is
+        consumed once the turn completed, even if a capability such as compaction rebuilt its parts; otherwise it is
+        held unless every part its delivery put in the run's history is in the saved one, so a run cancelled after
+        taking it off its queue, or a turn not kept, doesn't lose it.
         """
         saved = {id(part) for message in self._messages for part in message.parts}
         sent = [part for request in submitted for part in request.parts]
         kept = any(message.run_id == run_id for message in self._messages) or any(id(part) in saved for part in sent)
         delivered = self._delivered_steering_parts
+        completed = self._completed_run == run_id
         self._held_steering.extend([] if kept else carried)
         self._held_steering.extend(
             request
             for request in self._accepted_steering
-            if id(request) not in delivered or not all(id(part) in saved for part in delivered[id(request)])
+            if id(request) not in delivered
+            or not (completed or all(id(part) in saved for part in delivered[id(request)]))
         )
         self._accepted_steering.clear()
         delivered.clear()

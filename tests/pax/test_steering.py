@@ -7,6 +7,7 @@ and `ProcessHistory` gates. They make no provider request, so there is nothing f
 
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from io import StringIO
 from itertools import takewhile
 from pathlib import Path
@@ -1430,6 +1431,51 @@ async def test_steering_a_cancelled_run_took_off_its_queue_reaches_the_next_prom
     sent = [part.content for message in requests[-1] for part in message.parts if isinstance(part, UserPromptPart)]
     assert sent.count('late') == 1 and sent.index('late') < sent.index('next')
     assert session.unread_steering == []
+
+
+async def test_a_completed_turn_never_sends_its_delivered_steering_again() -> None:
+    """A completed turn saved everything its run delivered, even when a capability rebuilt the parts after delivery,
+    as compaction does: its steering is not held, so the next prompt doesn't send it again."""
+    started, release = anyio.Event(), anyio.Event()
+    requests: list[list[ModelMessage]] = []
+
+    class RecordingModel(TestModel):
+        def _request(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> ModelResponse:
+            requests.append(list(messages))
+            return super()._request(messages, model_settings, model_request_parameters)
+
+    async def copy_prompts(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return [
+            replace(message, parts=[replace(p) if isinstance(p, UserPromptPart) else p for p in message.parts])
+            if isinstance(message, ModelRequest)
+            else message
+            for message in messages
+        ]
+
+    agent = Agent(RecordingModel(), capabilities=[ProcessHistory(copy_prompts)])
+
+    @agent.tool_plain
+    async def work() -> str:
+        started.set()
+        await release.wait()
+        return 'done'
+
+    session = Session(agent, deps=None)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(session.prompt, 'start')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await started.wait()
+        assert session.steer('mid')
+        release.set()
+    assert session.unread_steering == [] and session.steering_status() == ''
+    await session.prompt('next')
+    sent = [part.content for message in requests[-1] for part in message.parts if isinstance(part, UserPromptPart)]
+    assert sent.count('mid') == 1
 
 
 async def test_a_prompt_that_fails_outright_keeps_the_steering_it_carried() -> None:
