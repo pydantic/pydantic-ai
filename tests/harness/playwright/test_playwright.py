@@ -4233,6 +4233,29 @@ class TestPlaywrightBrowserLifecycle:
         assert exited_at_unload == [True]
         assert cm.entries == 2 and len(cm.driver.chromium.launched) == 2
 
+    async def test_a_browser_active_from_the_start_keeps_the_run_error_over_a_close_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`wrap_run` holds it, not `on_activate`, so a close error on a failed run doesn't replace the run's error."""
+        cm = _install_fake_driver(monkeypatch, _FakePage(), close_error=RuntimeError('close failed'))
+        calls = [
+            ToolCallPart('screenshot', {}, tool_call_id='screenshot'),
+            ToolCallPart('fail', {}, tool_call_id='fail'),
+        ]
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[calls[sum(isinstance(message, ModelResponse) for message in messages)]])
+
+        agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[PlaywrightBrowser[None]()])
+
+        @agent.tool_plain
+        def fail() -> str:
+            raise LookupError('run failed')
+
+        with pytest.raises(LookupError, match='run failed'):
+            await agent.run('screenshot, then fail')
+        assert cm.exited is True
+
     async def test_teardown_error_does_not_mask_run_exception(self, monkeypatch: pytest.MonkeyPatch) -> None:
         page = _FakePage()
         cm = _install_fake_driver(monkeypatch, page, close_error=RuntimeError('close failed'))
