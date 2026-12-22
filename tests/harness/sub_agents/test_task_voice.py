@@ -1046,8 +1046,8 @@ class TestGoalReanchorOnASubAgent:
         anchor = GoalReanchor[object]()
         notes: list[tuple[int, str | None]] = []
 
-        async def recording(ctx: RunContext[object]) -> str | None:
-            note = await anchor(ctx)
+        def recording(ctx: RunContext[object]) -> str | None:
+            note = anchor(ctx)
             notes.append((ctx.run_step, note))
             return note
 
@@ -1072,8 +1072,8 @@ class TestGoalReanchorOnASubAgent:
         notes: list[str | None] = []
         prompts: list[str] = []
 
-        async def recording(ctx: RunContext[object]) -> str | None:
-            note = await anchor(ctx)
+        def recording(ctx: RunContext[object]) -> str | None:
+            note = anchor(ctx)
             notes.append(note)
             return note
 

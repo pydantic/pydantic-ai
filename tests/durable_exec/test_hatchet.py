@@ -89,6 +89,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness.system_reminders import (
+    GeneratedReminder,
     LLMReminder,
     SystemReminders,
     _capability as _system_reminders_capability,
@@ -286,6 +287,7 @@ class App:
     cut_short: Scenario
     replay_patch: Scenario
     run_scoped_goal: Scenario
+    run_scoped_goal_subclass: Scenario
 
 
 def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
@@ -404,6 +406,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         cut_short=_build_cut_short(hatchet),
         replay_patch=_build_replay_patch(hatchet),
         run_scoped_goal=_build_run_scoped_goal(hatchet),
+        run_scoped_goal_subclass=_build_run_scoped_goal_subclass(hatchet),
     )
     workflows: list[Any] = [
         run_weather,
@@ -429,6 +432,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         *app.cut_short.workflows,
         *app.replay_patch.workflows,
         *app.run_scoped_goal.workflows,
+        *app.run_scoped_goal_subclass.workflows,
     ]
     return app, workflows
 
@@ -1572,6 +1576,44 @@ async def test_run_scoped_goal_not_taken_by_a_run_recorded_before_it(app: App, m
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
     assert outputs['pydantic_ai_test_run_scoped_goal'] == first
+
+
+async def test_run_scoped_goal_subclass_not_taken_by_a_run_recorded_before_it(
+    app: App, monkeypatch: pytest.MonkeyPatch
+):
+    """A subclass reminder's run recorded before the patch replays its whole-window goal after a reset.
+
+    Recording simulates code from before the change, as in
+    `test_run_scoped_goal_not_taken_by_a_run_recorded_before_it`, but the reminder generates through its own
+    `__call__` rather than the durable operation `SystemReminders` drives for a built-in `LLMReminder`.
+    """
+
+    async def take_every_patch(self: HatchetDurability[None], patch_id: str) -> bool:
+        return True
+
+    real_transcript = _system_reminders_capability._build_compact_transcript  # pyright: ignore[reportPrivateUsage]
+
+    def whole_window_goal(messages: Any, max_messages: int, run_id: str | None = None) -> str:
+        return real_transcript(messages, max_messages, None)
+
+    scenario = app.run_scoped_goal_subclass
+    with monkeypatch.context() as old_code:
+        old_code.setattr(HatchetDurability, '_patched', take_every_patch)
+        old_code.setattr(_system_reminders_capability, '_build_compact_transcript', whole_window_goal)
+        ref = await _trigger(scenario)
+        await finished_in_olap(app.hatchet, ref.workflow_run_id)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            first = await ref.aio_result()
+    assert {'output': 'done'} == first
+    assert any('Write a haiku about penguins.' in prompt.split('Recent activity:')[0] for prompt in scenario.calls)
+
+    details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    log = sorted(await durable_event_log(app.hatchet, task_run.external_id), key=lambda entry: entry.node_id)
+    await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
+    assert outputs['pydantic_ai_test_run_scoped_goal_subclass'] == first
 
 
 async def test_replay_patch_added_before_a_recorded_marker_is_not_taken(app: App, monkeypatch: pytest.MonkeyPatch):
@@ -2735,6 +2777,51 @@ def _build_run_scoped_goal(hatchet: Hatchet) -> Scenario:
 
     @hatchet.durable_task(
         name='pydantic_ai_test_run_scoped_goal', input_validator=Prompt, idempotency=one_run_per_prompt()
+    )
+    async def run(input: Prompt, ctx: DurableContext) -> dict[str, str]:
+        first = await agent.run('Write a haiku about penguins.')
+        second = await agent.run('Calculate the invoice total for PO-17.', message_history=first.all_messages())
+        return {'output': second.output}
+
+    return Scenario(run=run, calls=prompts, workflows=[run, *durability.workflows])
+
+
+def _build_run_scoped_goal_subclass(hatchet: Hatchet) -> Scenario:
+    """Like `_build_run_scoped_goal`, but the reminder is an `LLMReminder` subclass with its own `__call__`."""
+    prompts: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    def remind(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        prompts.append(
+            ' '.join(
+                part.content
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+            )
+        )
+        return ModelResponse(parts=[TextPart('refocus')])
+
+    class OwnCall(LLMReminder[None]):
+        async def __call__(self, ctx: RunContext[None]) -> str | GeneratedReminder | None:
+            return await super().__call__(ctx)
+
+    durability = HatchetDurability[None](hatchet)
+    agent = Agent(
+        FunctionModel(respond),
+        name='run_scoped_goal_subclass',
+        deps_type=type(None),
+        capabilities=[
+            SystemReminders[None](dynamic_reminders=[OwnCall(interval=1, model=FunctionModel(remind))]),
+            durability,
+        ],
+    )
+
+    @hatchet.durable_task(
+        name='pydantic_ai_test_run_scoped_goal_subclass', input_validator=Prompt, idempotency=one_run_per_prompt()
     )
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, str]:
         first = await agent.run('Write a haiku about penguins.')

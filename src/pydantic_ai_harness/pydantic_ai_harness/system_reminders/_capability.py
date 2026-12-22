@@ -7,6 +7,7 @@ import logging
 import re
 import warnings
 from collections.abc import Awaitable, Callable, Sequence
+from contextvars import ContextVar
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field, replace
 from itertools import takewhile
@@ -15,7 +16,6 @@ from typing import TYPE_CHECKING, Generic, Literal, TypeAlias, TypeGuard
 from pydantic_ai import Agent
 from pydantic_ai._capability_parts import check_operator_text, render_capability_part
 from pydantic_ai._history_data import render_relabeled_history_as_data
-from pydantic_ai._run_durability import RunDurability
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, DurableTraits, durable_operation
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
@@ -80,10 +80,22 @@ else:
 
 
 _RUN_SCOPED_GOAL_PATCH = 'pydantic_ai_harness.system_reminders.run_scoped_goal'
-"""The replay patch for resolving the reminder goal from the current run's slice of the window.
+"""The replay patch for taking a reminder's goal from the current run's part of the window.
 
-A run recorded before it must replay with the whole-window goal it recorded: Hatchet compares a replayed
-child task's input, and the built transcript is that input, so a scoped goal would diverge.
+The goal goes into what a durable run records: the `LLMReminder` transcript is the input of the `generate_reminder`
+operation, and the reminder text is part of the model request. An engine that compares a replayed unit's input, like
+Hatchet, refuses one that differs from what the run recorded, so a run recorded before this patch keeps the goal it
+recorded: the first one in the window, whichever run sent it.
+"""
+
+_goal_is_run_scoped: ContextVar[bool] = ContextVar(
+    'pydantic_ai_harness_system_reminders_goal_is_run_scoped', default=True
+)
+"""Whether a dynamic reminder called now takes its goal from the current run's part of the window.
+
+`SystemReminders` sets it to its run's answer for `_RUN_SCOPED_GOAL_PATCH` while it collects its dynamic reminders,
+which is how a reminder that only gets the `RunContext`, and may be sync, reads an answer that can only be asked
+asynchronously.
 """
 
 _REMINDER_ORIGIN = 'pydantic-ai-harness.system_reminders.reminder.v1'
@@ -361,6 +373,11 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
     _dynamic_snapshot: tuple[DynamicReminder[AgentDepsT] | AsyncDynamicReminder[AgentDepsT], ...] = field(
         default=(), init=False, repr=False, compare=False
     )
+    _run_scoped_goal: bool = field(default=True, init=False, repr=False, compare=False)
+    """The run's `replay_patched` answer for `_RUN_SCOPED_GOAL_PATCH`, set by `for_run`.
+
+    `False` for the whole of a run recorded before the patch, so the reminders it fires after its replay take the
+    goal the same way the recorded ones did."""
 
     def __post_init__(self) -> None:
         if not self.reminders and not self.dynamic_reminders:
@@ -386,6 +403,10 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
     def durable_traits(self) -> DurableTraits:
         return DurableTraits(replay_patches=(_RUN_SCOPED_GOAL_PATCH,))
 
+    def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
+        # Only a dynamic reminder reads the goal.
+        return bool(self.dynamic_reminders)
+
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> SystemReminders[AgentDepsT]:
         """Return a fresh per-run instance with reset counters (config preserved).
 
@@ -396,6 +417,8 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
         clone._request_count = 0
         clone._fire_counts = {}
         clone._dynamic_snapshot = tuple(clone.dynamic_reminders)
+        if self._needs_replay_patch(ctx, _RUN_SCOPED_GOAL_PATCH):
+            clone._run_scoped_goal = await replay_patched(ctx, _RUN_SCOPED_GOAL_PATCH)
         return clone
 
     async def before_model_request(
@@ -421,7 +444,12 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
         # a raising dynamic reminder never leaves a static reminder's `max_fires` budget
         # spent or reports a fire that never reached the model.
         fired = self._eligible_static(ctx)
-        dynamic_texts = await self._collect_dynamic(ctx)
+        # A dynamic reminder reads this run's answer for the patch while it's called.
+        goal_scope = _goal_is_run_scoped.set(self._run_scoped_goal)
+        try:
+            dynamic_texts = await self._collect_dynamic(ctx)
+        finally:
+            _goal_is_run_scoped.reset(goal_scope)
         reminders: list[str | _StaticText | GeneratedReminder] = [*(text for _, text in fired), *dynamic_texts]
         if not reminders:
             return request_context
@@ -483,7 +511,7 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
             else:
                 try:
                     transcript = _build_compact_transcript(
-                        ctx.messages, dynamic.max_context_messages, await _goal_run_id(ctx)
+                        ctx.messages, dynamic.max_context_messages, _goal_run_id(ctx)
                     )
                     result, error_type = await self._generate_reminder(ctx, index, transcript)
                 except Exception as exc:
@@ -491,7 +519,7 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
                         exc, ctx.run_id, 'LLMReminder generation operation failed; using GoalReanchor text instead'
                     )
                     result, error_type = None, 'DurabilityError'
-                result = (await GoalReanchor[AgentDepsT]()(ctx)) if error_type is not None else dynamic._frame(result)  # pyright: ignore[reportPrivateUsage]
+                result = GoalReanchor[AgentDepsT]()(ctx) if error_type is not None else dynamic._frame(result)  # pyright: ignore[reportPrivateUsage]
             if result is not None:
                 texts.append(result)
         return texts
@@ -532,11 +560,11 @@ class GoalReanchor(Generic[AgentDepsT]):
 
     fallback: str = 'Stay on task.'
 
-    async def __call__(self, ctx: RunContext[AgentDepsT]) -> str | None:
+    def __call__(self, ctx: RunContext[AgentDepsT]) -> str | None:
         # The model works from the latest compaction summary on, so that is the history the note points into;
         # it points at the request rather than repeating the user's text.
         window = post_compaction_window(ctx.messages)
-        if (goal := _original_goal(window, await _goal_run_id(ctx))) is not None:
+        if (goal := _original_goal(window, _goal_run_id(ctx))) is not None:
             return _DELEGATED_GOAL_NOTE if goal.delegated else _GOAL_NOTE
         if _opening_compaction(window) is not None:
             return _COMPACTED_GOAL_NOTE
@@ -712,12 +740,12 @@ class LLMReminder(Generic[AgentDepsT]):
         if not self._is_due(ctx.run_step):
             return None
         if _request_reserved_for_parent(ctx):
-            return await GoalReanchor[AgentDepsT]()(ctx)
+            return GoalReanchor[AgentDepsT]()(ctx)
         try:
             return self._frame(await self._generate(ctx))
         except Exception as exc:
             self._log_failure(exc, ctx.run_id)
-            return await GoalReanchor[AgentDepsT]()(ctx)
+            return GoalReanchor[AgentDepsT]()(ctx)
 
     def _is_due(self, request_number: int) -> bool:
         """Whether the cadence fires on model request `request_number` (1-based) of the run."""
@@ -745,7 +773,7 @@ class LLMReminder(Generic[AgentDepsT]):
 
     async def _generate(self, ctx: RunContext[AgentDepsT]) -> str | None:
         """Generate without fallback so a durability engine can retry transient failures."""
-        transcript = _build_compact_transcript(ctx.messages, self.max_context_messages, await _goal_run_id(ctx))
+        transcript = _build_compact_transcript(ctx.messages, self.max_context_messages, _goal_run_id(ctx))
         return await self._generate_from_transcript(ctx, transcript)
 
     async def _generate_from_transcript(self, ctx: RunContext[AgentDepsT], transcript: str) -> str | None:
@@ -946,9 +974,9 @@ def _build_compact_transcript(messages: Sequence[ModelMessage], max_messages: in
 
     After native compaction, the messages before the latest `CompactionPart` are replaced by its
     summary for the agent model, so the transcript is built from `post_compaction_window` and leads
-    with that summary when it's readable. The original goal is the current run's opening prompt in
-    that window when the run opened with one there, else the window's first prompt; when compaction
-    took it, the summary is the only record of it.
+    with that summary when it's readable. With a `run_id`, the original goal is that run's opening prompt
+    in that window when the run opened with one there; otherwise it's the window's first prompt. When
+    compaction took it, the summary is the only record of it.
     """
     window = post_compaction_window(messages)
     compaction = _opening_compaction(window)
@@ -973,16 +1001,9 @@ class _Goal:
     """Whether it's a sub-agent's task in the delegating agent's words, rather than a user prompt."""
 
 
-async def _goal_run_id(ctx: RunContext[AgentDepsT]) -> str | None:
-    """The `run_id` to scope the reminder goal by, or `None` to keep the whole-window goal.
-
-    A run recorded before `_RUN_SCOPED_GOAL_PATCH` replays with the whole-window goal it recorded, so its
-    transcript and notes match. A context without a real durability is a plain run, which always takes the
-    patch.
-    """
-    if not isinstance(ctx.durability, RunDurability):
-        return ctx.run_id
-    return ctx.run_id if await replay_patched(ctx, _RUN_SCOPED_GOAL_PATCH) else None
+def _goal_run_id(ctx: RunContext[AgentDepsT]) -> str | None:
+    """The `run_id` to take the goal by, or `None` in a run recorded before `_RUN_SCOPED_GOAL_PATCH`."""
+    return ctx.run_id if _goal_is_run_scoped.get() else None
 
 
 def _original_goal(window: Sequence[ModelMessage], run_id: str | None = None) -> _Goal | None:
@@ -991,7 +1012,7 @@ def _original_goal(window: Sequence[ModelMessage], run_id: str | None = None) ->
     With a `run_id`, the goal is resolved in the slice starting at the run's first message, so a window
     carrying earlier runs names this run's opening prompt rather than theirs. When no message carries
     that `run_id`, or the slice holds no goal (a continuation run that opened with no prompt of its
-    own), the whole window is used as before.
+    own), the whole window is used.
     """
     if run_id is not None:
         for index, message in enumerate(window):

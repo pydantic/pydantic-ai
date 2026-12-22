@@ -10,11 +10,12 @@ import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from pydantic_ai import Agent, InstructionChangePolicy, RunContext
+from pydantic_ai._run_durability import RunDurability
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, Hooks, Instrumentation, ProcessHistory
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -737,12 +738,12 @@ class TestGoalReanchor:
         ],
         ids=['after-a-response', 'skips-empty-text', 'list-content', 'text-content'],
     )
-    async def test_points_at_the_users_request_without_repeating_it(self, messages: list[ModelMessage]) -> None:
+    def test_points_at_the_users_request_without_repeating_it(self, messages: list[ModelMessage]) -> None:
         # The user's request is already in the history, so the note never repeats the user's text in system voice.
-        assert await GoalReanchor()(_ctx(messages=messages)) == _GOAL_NOTE
+        assert GoalReanchor()(_ctx(messages=messages)) == _GOAL_NOTE
 
     @pytest.mark.parametrize('prompt_after_boundary', [False, True])
-    async def test_anchors_from_the_compaction_window(self, prompt_after_boundary: bool) -> None:
+    def test_anchors_from_the_compaction_window(self, prompt_after_boundary: bool) -> None:
         # The boundary falls inside a response: what came before it, the first prompt included, is summarized away.
         after: list[ModelMessage] = (
             [ModelRequest(parts=[UserPromptPart('now ship it')])] if prompt_after_boundary else []
@@ -753,14 +754,13 @@ class TestGoalReanchor:
             *after,
         ]
         expected = _GOAL_NOTE if prompt_after_boundary else _COMPACTED_GOAL_NOTE
-        assert await GoalReanchor()(_ctx(messages=messages)) == expected
+        assert GoalReanchor()(_ctx(messages=messages)) == expected
 
-    async def test_fallback_when_no_user_message(self) -> None:
-        assert await GoalReanchor(fallback='hold')(_ctx(messages=[])) == 'hold'
+    def test_fallback_when_no_user_message(self) -> None:
+        assert GoalReanchor(fallback='hold').__call__(_ctx(messages=[])) == 'hold'
 
-    async def test_points_at_the_current_run_delegated_task_after_an_earlier_user_prompt(self) -> None:
-        # The slice starts at the current run's delegated task; without run scoping the earlier user
-        # prompt would win and the note would point at the wrong run's request.
+    @staticmethod
+    def _delegated_run_after_a_user_run() -> Any:
         task = ParentMessagePart(content='Delete records.', source=ModelSource('agent that delegated your task to you'))
         messages: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart('earlier user prompt')], run_id='run-1'),
@@ -769,14 +769,39 @@ class TestGoalReanchor:
         ]
         ctx = _ctx(messages=messages)
         ctx.run_id = 'run-2'
-        assert await GoalReanchor()(ctx) == _DELEGATED_GOAL_NOTE
+        return ctx
 
-    async def test_quoted_reminder_data_is_not_the_users_request(self) -> None:
+    def test_points_at_the_current_run_delegated_task_after_an_earlier_user_prompt(self) -> None:
+        # The slice starts at the current run's delegated task; without run scoping the earlier user
+        # prompt would win and the note would point at the wrong run's request.
+        assert GoalReanchor()(self._delegated_run_after_a_user_run()) == _DELEGATED_GOAL_NOTE
+
+    @pytest.mark.parametrize('recorded_before', [False, True], ids=['patched', 'recorded before the patch'])
+    async def test_a_run_recorded_before_the_run_scoped_goal_keeps_the_window_goal(self, recorded_before: bool) -> None:
+        # The note is part of the model request a durable run records, so a run a durable engine recorded before
+        # the patch keeps the note it recorded. `for_run` asks once, and a sync reminder gets that answer.
+        ctx = self._delegated_run_after_a_user_run()
+        ctx.durability._patched = AsyncMock(return_value=not recorded_before)
+        cap = await SystemReminders[None](dynamic_reminders=[GoalReanchor()]).for_run(ctx)
+        seen = await _run_before(cap, ctx.messages, ctx=ctx)
+        expected = _GOAL_NOTE if recorded_before else _DELEGATED_GOAL_NOTE
+        assert seen[-1] == ModelRequest(parts=[_reminder(expected, scope='request')])
+        ctx.durability._patched.assert_awaited_once_with('pydantic_ai_harness.system_reminders.run_scoped_goal')
+        # Outside that `SystemReminders`, the reminder is back to the current run's goal.
+        assert GoalReanchor()(ctx) == _DELEGATED_GOAL_NOTE
+
+    async def test_a_run_with_only_static_reminders_does_not_ask_the_run_scoped_goal_patch(self) -> None:
+        ctx = _ctx()
+        ctx.durability._patched = AsyncMock(return_value=True)
+        await SystemReminders[None](reminders=[Reminder('r', tag=None)]).for_run(ctx)
+        ctx.durability._patched.assert_not_awaited()
+
+    def test_quoted_reminder_data_is_not_the_users_request(self) -> None:
         # Text a reminder quoted is found by its metadata, so it never counts as the user's request.
         quoted = ModelRequest(
             parts=[UserPromptPart([TextContent('<generated_reminder>\nx\n</generated_reminder>', metadata=_ORIGIN)])]
         )
-        assert await GoalReanchor(fallback='hold')(_ctx(messages=[quoted])) == 'hold'
+        assert GoalReanchor(fallback='hold')(_ctx(messages=[quoted])) == 'hold'
 
     async def test_composes_as_dynamic_reminder(self) -> None:
         cap = SystemReminders[None](dynamic_reminders=[GoalReanchor()])
@@ -1060,6 +1085,53 @@ class TestLLMReminder:
             'Original goal:\n<reminder_goal>Calculate the invoice total for PO-17.</reminder_goal>'
         )
         assert '<reminder_goal>Write a haiku about penguins.</reminder_goal>' not in store['prompt']
+
+    @pytest.mark.parametrize('own_call', [False, True], ids=['built-in', 'own __call__'])
+    async def test_goal_is_the_window_prompt_in_a_run_recorded_before_the_run_scoped_goal(
+        self, monkeypatch: pytest.MonkeyPatch, own_call: bool
+    ) -> None:
+        # A durable engine answers `False` for a run it recorded before the patch. That run keeps the transcript
+        # it recorded, on every firing: it's the input of the `generate_reminder` operation, and the usage of
+        # a generation that runs outside one is in the model request that follows it.
+        async def recorded_before(self: RunDurability, patch_id: str) -> bool:
+            return False
+
+        monkeypatch.setattr(RunDurability, '_patched', recorded_before)
+
+        class OwnCall(LLMReminder[None]):
+            async def __call__(self, ctx: RunContext[None]) -> str | GeneratedReminder | None:
+                return await super().__call__(ctx)
+
+        prompts: list[str] = []
+
+        def remind(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            prompts.append(_all_text([messages[-1]]))
+            return ModelResponse(parts=[TextPart('generated')])
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if isinstance(messages[-1].parts[0], UserPromptPart) and len(messages) > 2:
+                return ModelResponse(parts=[ToolCallPart('step', {}, tool_call_id='c1')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        reminder = (OwnCall if own_call else LLMReminder[None])(interval=1, model=FunctionModel(remind))
+        agent = Agent(
+            FunctionModel(model_fn),
+            deps_type=type(None),
+            capabilities=[SystemReminders[None](dynamic_reminders=[reminder])],
+        )
+
+        @agent.tool_plain
+        def step() -> str:
+            return 'ok'
+
+        first = await agent.run('Write a haiku about penguins.')
+        prompts.clear()
+        await agent.run('Calculate the invoice total for PO-17.', message_history=first.all_messages())
+        assert len(prompts) == 2
+        assert all(
+            prompt.startswith('Original goal:\n<reminder_goal>Write a haiku about penguins.</reminder_goal>')
+            for prompt in prompts
+        )
 
     async def test_goal_falls_back_to_the_window_when_the_current_run_has_no_prompt(self) -> None:
         # A continuation run resumes an earlier task: its slice holds no user prompt, so the goal stays the
