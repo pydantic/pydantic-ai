@@ -6,6 +6,7 @@ these records without the `mcp` extra.
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypeAlias, cast
 
 from pydantic import TypeAdapter, ValidationError
@@ -20,7 +21,11 @@ MCP_APP_METADATA_KEY: Final = 'mcp_app'
 """Key under which the MCP Apps record sits in `ToolReturnPart.metadata`."""
 
 MCP_RESULT_METADATA_KEY: Final = 'mcp_result'
-"""Key under which `MCPToolset` stores tool-result `_meta` and `audience=['user']` blocks in `ToolReturnPart.metadata`."""
+"""Key under which `MCPToolset` stores tool-result `_meta` and `audience=['user']` blocks in `ToolReturnPart.metadata`.
+
+The value is an `MCPResultMetadataWire` encoded as one JSON string: a server controls how deep its `_meta` nests,
+and a string keeps that nesting out of every serializer and parser message history goes through.
+"""
 
 MCPContentBlockType: TypeAlias = Literal['text', 'image', 'audio', 'resource', 'resource_link']
 
@@ -54,11 +59,11 @@ class MCPUserBlockWire(TypedDict):
     """Zero-based index of the block in `CallToolResult.content`."""
 
     block: dict[str, Any]
-    """MCP `ContentBlock` in wire format (`model_dump(mode='json', by_alias=True, exclude_none=True)`)."""
+    """MCP `ContentBlock` in wire format (`model_dump(by_alias=True, exclude_none=True)`, JSON-encoded with the record)."""
 
 
 class MCPResultMetadataWire(TypedDict, total=False):
-    """JSON-native record stored under `ToolReturnPart.metadata['mcp_result']`."""
+    """Record stored, JSON-encoded as a string, under `ToolReturnPart.metadata['mcp_result']`."""
 
     meta: dict[str, Any]
     """Cleaned top-level `CallToolResult._meta`."""
@@ -123,19 +128,25 @@ def redact_mcp_app_binary(metadata: Any) -> Any:
 
 
 def redact_mcp_metadata_binary(metadata: Any) -> Any:
-    """Return tool return metadata with binary payloads in MCP Apps and MCP result wire blocks dropped."""
+    """Return tool return metadata with binary payloads in MCP Apps and MCP result wire blocks dropped.
+
+    An MCP result record that can't be decoded is dropped whole, as it can't be shown to hold no binary data.
+    """
     metadata = redact_mcp_app_binary(metadata)
-    if not (
-        is_str_dict(metadata)
-        and is_str_dict(mcp_result := metadata.get(MCP_RESULT_METADATA_KEY))
-        and is_list(user_content := mcp_result.get('user_content'))
-    ):
+    if not (is_str_dict(metadata) and isinstance(encoded := metadata.get(MCP_RESULT_METADATA_KEY), str)):
         return metadata
-    redacted: list[Any] = [
-        {**entry, 'block': _redact_wire_block(entry['block'])} if is_str_dict(entry) and 'block' in entry else entry
-        for entry in user_content
-    ]
-    return {**metadata, MCP_RESULT_METADATA_KEY: {**mcp_result, 'user_content': redacted}}
+    try:
+        mcp_result = json.loads(encoded)
+        if not (is_str_dict(mcp_result) and is_list(user_content := mcp_result.get('user_content'))):
+            return metadata
+        redacted: list[Any] = [
+            {**entry, 'block': _redact_wire_block(entry['block'])} if is_str_dict(entry) and 'block' in entry else entry
+            for entry in user_content
+        ]
+        encoded = json.dumps({**mcp_result, 'user_content': redacted})
+    except (ValueError, RecursionError):
+        return {key: value for key, value in metadata.items() if key != MCP_RESULT_METADATA_KEY}
+    return {**metadata, MCP_RESULT_METADATA_KEY: encoded}
 
 
 def _redact_wire_block(block: Any) -> Any:

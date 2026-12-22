@@ -883,7 +883,7 @@ async def test_mcp_result_meta_and_user_content_respect_content_controls(
         assert tool_span.attributes is not None
         raw_result = tool_span.attributes['gen_ai.tool.call.result']
         assert isinstance(raw_result, str)
-        image_block = json.loads(raw_result)['metadata']['mcp_result']['user_content'][1]['block']
+        image_block = json.loads(json.loads(raw_result)['metadata']['mcp_result'])['user_content'][1]['block']
         assert image_block == {'type': 'image', 'mimeType': 'image/png', 'annotations': {'audience': ['user']}}
 
 

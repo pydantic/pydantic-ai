@@ -6273,58 +6273,45 @@ class TestMCPToolResultMetadata:
         assert get_mcp_tool_result_metadata(ToolReturn(return_value='ok')) is None
 
         # Empty or invalid wire records return `None`.
+        def from_record(record: Any) -> MCPToolResultMetadata | None:
+            return get_mcp_tool_result_metadata(
+                ToolReturn(return_value='ok', metadata={MCP_RESULT_METADATA_KEY: record})
+            )
+
+        assert from_record('{}') is None
+        assert from_record('invalid') is None
+        # The record is stored encoded: a decoded one is not read.
+        assert from_record({'meta': {'forged': 1}}) is None
+        # A record nested too deep for this interpreter to decode.
+        assert from_record('[' * 500_000) is None
         assert (
-            get_mcp_tool_result_metadata(ToolReturn(return_value='ok', metadata={MCP_RESULT_METADATA_KEY: {}})) is None
-        )
-        assert (
-            get_mcp_tool_result_metadata(ToolReturn(return_value='ok', metadata={MCP_RESULT_METADATA_KEY: 'invalid'}))
-            is None
-        )
-        assert (
-            get_mcp_tool_result_metadata(
-                ToolReturn(
-                    return_value='ok',
-                    metadata={
-                        MCP_RESULT_METADATA_KEY: {
-                            'user_content': [{'index': 0, 'block': {'type': 'image', 'mimeType': 'image/png'}}]
-                        }
-                    },
-                )
+            from_record(
+                json.dumps({'user_content': [{'index': 0, 'block': {'type': 'image', 'mimeType': 'image/png'}}]})
             )
             is None
         )
         assert (
-            get_mcp_tool_result_metadata(
-                ToolReturn(
-                    return_value='ok',
-                    metadata={
-                        MCP_RESULT_METADATA_KEY: {
-                            'user_content': [
-                                {
-                                    'index': 0,
-                                    'block': {'type': 'image', 'data': '!!!not-base64!!!', 'mimeType': 'image/png'},
-                                }
-                            ]
-                        }
-                    },
+            from_record(
+                json.dumps(
+                    {
+                        'user_content': [
+                            {
+                                'index': 0,
+                                'block': {'type': 'image', 'data': '!!!not-base64!!!', 'mimeType': 'image/png'},
+                            }
+                        ]
+                    }
                 )
             )
             is None
         )
 
         # User block without `annotations` parses with `annotations=None`.
-        parsed = get_mcp_tool_result_metadata(
-            ToolReturn(
-                return_value='ok',
-                metadata={
-                    MCP_RESULT_METADATA_KEY: {'user_content': [{'index': 0, 'block': {'type': 'text', 'text': 'bare'}}]}
-                },
-            )
-        )
+        parsed = from_record(json.dumps({'user_content': [{'index': 0, 'block': {'type': 'text', 'text': 'bare'}}]}))
         assert parsed == MCPToolResultMetadata(user_content=(MCPUserContent(index=0, content='bare'),))
 
-    async def test_deeply_nested_meta_is_dropped_and_history_reloads(self, meta_server: FastMCP[None]) -> None:
-        """Server `_meta` nested too deep for JSON validation is dropped, so saved history still reloads."""
+    async def test_deeply_nested_server_data_is_kept_and_history_reloads(self, meta_server: FastMCP[None]) -> None:
+        """Server data nested too deep for JSON validation of the history is kept whole, and saved history reloads."""
 
         def model_func(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if len(messages) == 1:
@@ -6336,23 +6323,21 @@ class TestMCPToolResultMetadata:
         async with agent:
             result = await agent.run('Run it')
 
-        def stub(depth: int) -> dict[str, Any]:
-            # A `deep_dict()` chain pruned to `depth` nested dicts by the whole-record bound.
-            result: dict[str, Any] = {}
-            for _ in range(depth - 1):
-                result = {'a': result}
-            return result
+        # What the tool's `deep_dict()` builds: 196 nested dicts.
+        deep: dict[str, Any] = {}
+        for _ in range(195):
+            deep = {'a': deep}
 
         expected = MCPToolResultMetadata(
-            meta={'deep': stub(99), 'shallow': 'kept'},
+            meta={'deep': deep, 'shallow': 'kept'},
             content_meta=(
-                MCPContentMeta(index=0, assistant_index=0, type='text', meta={'deep': stub(97), 'shallow': 'kept'}),
+                MCPContentMeta(index=0, assistant_index=0, type='text', meta={'deep': deep, 'shallow': 'kept'}),
                 MCPContentMeta(
                     index=1,
                     assistant_index=1,
                     type='resource',
                     meta={'outer': 'kept'},
-                    resource_meta={'deep': stub(97), 'shallow': 'inner'},
+                    resource_meta={'deep': deep, 'shallow': 'inner'},
                     uri='resource://deep-assistant.txt',
                 ),
             ),
@@ -6361,7 +6346,7 @@ class TestMCPToolResultMetadata:
                     index=2,
                     content='user only',
                     annotations=ResourceAnnotations(audience=['user']),
-                    meta={'deep': stub(96)},
+                    meta={'deep': deep},
                 ),
                 MCPUserContent(
                     index=3,
@@ -6371,7 +6356,7 @@ class TestMCPToolResultMetadata:
                         mime_type='text/plain',
                         annotations=ResourceAnnotations(audience=['user']),
                         metadata={'outer': 'user'},
-                        resource_metadata={'deep': stub(95), 'shallow': 'user-inner'},
+                        resource_metadata={'deep': deep, 'shallow': 'user-inner'},
                     ),
                     annotations=ResourceAnnotations(audience=['user']),
                     meta={'outer': 'user'},
@@ -6384,6 +6369,79 @@ class TestMCPToolResultMetadata:
         reloaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
         reloaded_part = next(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
         assert get_mcp_tool_result_metadata(reloaded_part) == expected
+        # The stored record is one string, so it adds no nesting for a serializer or parser to recurse into.
+        assert is_str_dict(live_part.metadata)
+        assert isinstance(live_part.metadata[MCP_RESULT_METADATA_KEY], str)
+
+    async def test_server_data_nested_past_serialization_limits(
+        self, meta_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No nesting depth a server picks fails the tool call or keeps the history from being saved and loaded.
+
+        300 levels is past every pydantic-core serialization limit (255, 99 on Windows and PyPy, 49 on WebAssembly)
+        and past its JSON parser's 200, so this runs the same path on every platform.
+        """
+
+        def nested(depth: int) -> dict[str, Any]:
+            value: dict[str, Any] = {}
+            for _ in range(depth):
+                value = {'a': value}
+            return value
+
+        def result_nested(depth: int) -> CallToolResult:
+            return CallToolResult(
+                content=[
+                    McpTextContent(type='text', text='ok', _meta={'deep': nested(depth)}),
+                    McpTextContent(
+                        type='text',
+                        text='user only',
+                        annotations=Annotations(audience=['user']),
+                        _meta={'deep': nested(depth)},
+                    ),
+                ],
+                structured_content=None,
+                meta={'deep': nested(depth)},
+                data=None,
+                is_error=False,
+            )
+
+        results = iter([result_nested(300), result_nested(500_000)])
+
+        async def fake_call_tool(*args: Any, **kwargs: Any) -> CallToolResult:
+            return next(results)
+
+        toolset = MCPToolset(meta_server)
+        async with toolset:
+            monkeypatch.setattr(toolset.client, 'call_tool', fake_call_tool)
+            kept = await toolset.direct_call_tool('deeply_nested_meta', {})
+            # Nested past what the interpreter can encode: the model-visible value is all that is kept.
+            assert await toolset.direct_call_tool('deeply_nested_meta', {}) == 'ok'
+
+        assert isinstance(kept, ToolReturn)
+        assert kept.return_value == 'ok'
+        part = ToolReturnPart(
+            tool_name='deeply_nested_meta', content=kept.return_value, tool_call_id='c1', metadata=kept.metadata
+        )
+        expected = MCPToolResultMetadata(
+            meta={'deep': nested(300)},
+            content_meta=(MCPContentMeta(index=0, assistant_index=0, type='text', meta={'deep': nested(300)}),),
+            user_content=(
+                MCPUserContent(
+                    index=1,
+                    content='user only',
+                    annotations=ResourceAnnotations(audience=['user']),
+                    meta={'deep': nested(300)},
+                ),
+            ),
+        )
+        assert get_mcp_tool_result_metadata(part) == expected
+        history: list[ModelMessage] = [ModelRequest(parts=[part])]
+        for reloaded in (
+            ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(history)),
+            ModelMessagesTypeAdapter.validate_python(ModelMessagesTypeAdapter.dump_python(history, mode='json')),
+        ):
+            reloaded_part = next(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
+            assert get_mcp_tool_result_metadata(reloaded_part) == expected
 
     async def test_error_result_respects_audience_and_omits_meta(
         self, meta_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch
@@ -6536,7 +6594,7 @@ class TestMCPToolResultMetadata:
         tool_result = next(span for span in spans if span['name'] == 'execute_tool audience_user_all_variants')[
             'attributes'
         ]['gen_ai.tool.call.result']
-        wire_user = tool_result['metadata'][MCP_RESULT_METADATA_KEY]['user_content']
+        wire_user = json.loads(tool_result['metadata'][MCP_RESULT_METADATA_KEY])['user_content']
         assert wire_user[1]['block'] == snapshot(
             {
                 'type': 'image',
@@ -6576,21 +6634,39 @@ class TestMCPToolResultMetadata:
         assert isinstance(redacted_part, ToolReturnPart)
         assert is_str_dict(redacted_part.metadata)
         assert redacted_part.metadata['custom'] == {'kind': 'binary', 'data': 'keep'}
-        assert 'data' not in redacted_part.metadata[MCP_RESULT_METADATA_KEY]['user_content'][1]['block']
-        assert 'blob' not in redacted_part.metadata[MCP_RESULT_METADATA_KEY]['user_content'][4]['block']['resource']
+        redacted_user = json.loads(redacted_part.metadata[MCP_RESULT_METADATA_KEY])['user_content']
+        assert 'data' not in redacted_user[1]['block']
+        assert 'blob' not in redacted_user[4]['block']['resource']
 
         # Non-dict entries in malformed `user_content` are left untouched when redacting binary content.
         malformed_part = ToolReturnPart(
             tool_name='audience_user_all_variants',
             content='ok',
             tool_call_id='c-raw',
-            metadata={MCP_RESULT_METADATA_KEY: {'user_content': ['raw']}},
+            metadata={MCP_RESULT_METADATA_KEY: '{"user_content": ["raw"]}'},
         )
         redacted_malformed = tool_result_otel_value(
             malformed_part, InstrumentationSettings(include_binary_content=False)
         )
         assert isinstance(redacted_malformed, ToolReturnPart)
-        assert redacted_malformed.metadata == {MCP_RESULT_METADATA_KEY: {'user_content': ['raw']}}
+        assert redacted_malformed.metadata == {MCP_RESULT_METADATA_KEY: '{"user_content": ["raw"]}'}
+
+        # A record with no user content has no binary data, and one that isn't an encoded record is not this toolset's.
+        kept_records: list[Any] = ['{"meta": {"k": 1}}', '[]', {'user_content': []}]
+        for kept in kept_records:
+            kept_part = replace(malformed_part, metadata={MCP_RESULT_METADATA_KEY: kept})
+            redacted_kept = tool_result_otel_value(kept_part, InstrumentationSettings(include_binary_content=False))
+            assert isinstance(redacted_kept, ToolReturnPart)
+            assert redacted_kept.metadata == {MCP_RESULT_METADATA_KEY: kept}
+
+        # A record that can't be decoded can't be shown to hold no binary data, so it is dropped.
+        for undecodable in ('not json', '[' * 500_000):
+            undecodable_part = replace(malformed_part, metadata={MCP_RESULT_METADATA_KEY: undecodable, 'custom': 1})
+            redacted_undecodable = tool_result_otel_value(
+                undecodable_part, InstrumentationSettings(include_binary_content=False)
+            )
+            assert isinstance(redacted_undecodable, ToolReturnPart)
+            assert redacted_undecodable.metadata == {'custom': 1}
 
         # `ui_visibility='redacted'` strips `'mcp_result'` (alongside `'mcp_app'`) while keeping other keys.
         redacted_for_client = client_tool_return(part, 'redacted')

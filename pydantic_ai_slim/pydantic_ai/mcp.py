@@ -4,6 +4,7 @@ import asyncio
 import base64
 import copy
 import functools
+import json
 import os
 import re
 import ssl
@@ -18,7 +19,6 @@ from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
-    Final,
     Literal,
     NoReturn,
     Protocol,
@@ -815,10 +815,10 @@ class MCPToolResultMetadata:
     """Typed MCP metadata and user-only content extracted from a tool return."""
 
     meta: dict[str, Any] | None = None
-    """Cleaned top-level `CallToolResult._meta` (excluding MCP-reserved prefixes and `'fastmcp'`; parts nested more than 100 levels deep are dropped)."""
+    """Cleaned top-level `CallToolResult._meta` (excluding MCP-reserved prefixes and `'fastmcp'`)."""
 
     content_meta: tuple[MCPContentMeta, ...] = ()
-    """Per-block `_meta` for assistant-visible content blocks that carried `_meta` (parts nested more than 100 levels deep are dropped)."""
+    """Per-block `_meta` for assistant-visible content blocks that carried `_meta`."""
 
     user_content: tuple[MCPUserContent, ...] = ()
     """Content blocks restricted to `annotations.audience == ['user']`, excluded from model prompts."""
@@ -839,10 +839,11 @@ def get_mcp_tool_result_metadata(
     if not isinstance(result, (messages.ToolReturn, messages.BaseToolReturnPart)):
         return None
     metadata = result.metadata
-    if not _utils.is_str_dict(metadata) or (raw := metadata.get(MCP_RESULT_METADATA_KEY)) is None:
+    if not _utils.is_str_dict(metadata) or not isinstance(encoded := metadata.get(MCP_RESULT_METADATA_KEY), str):
         return None
     try:
-        wire = _MCP_RESULT_METADATA_WIRE_ADAPTER.validate_python(raw)
+        # Not `validate_json`: its parser stops at 200 nested levels, fewer than a stored record can hold.
+        wire = _MCP_RESULT_METADATA_WIRE_ADAPTER.validate_python(json.loads(encoded))
         if not wire:
             return None
         content_meta = tuple(
@@ -860,7 +861,7 @@ def get_mcp_tool_result_metadata(
             _map_mcp_user_block(entry['index'], _MCP_CONTENT_BLOCK_ADAPTER.validate_python(entry['block']))
             for entry in wire.get('user_content', ())
         )
-    except (ValidationError, ValueError):
+    except (ValidationError, ValueError, RecursionError):
         return None
     return MCPToolResultMetadata(meta=wire.get('meta'), content_meta=content_meta, user_content=user_content)
 
@@ -2773,30 +2774,6 @@ def _is_ignored_result_meta_key(key: str) -> bool:
     return len(labels) >= 2 and labels[1] in {'modelcontextprotocol', 'mcp'}
 
 
-_MCP_RESULT_MAX_DEPTH: Final = 100
-"""Deepest nesting kept in the stored `mcp_result` record; parts deeper than this are dropped.
-
-History JSON validation recurses per nesting level, so unbounded server-controlled data anywhere
-in the record (result or block `_meta`, extra fields allowed by MCP SDK v1 models, nested
-resources) would make saved history fail to reload. One check on the whole record bounds every
-such path at once, on either SDK generation, and fails closed: parts beyond the bound are
-dropped, shallow siblings at every level survive.
-"""
-
-
-def _prune_mcp_result_depth(value: Any, depth: int = 0) -> Any:
-    """`value` with container parts nested beyond `_MCP_RESULT_MAX_DEPTH` dropped (bounded recursion)."""
-    if _utils.is_str_dict(value):
-        if depth >= _MCP_RESULT_MAX_DEPTH:
-            return {}
-        return {key: _prune_mcp_result_depth(child, depth + 1) for key, child in value.items()}
-    if _utils.is_list(value):
-        if depth >= _MCP_RESULT_MAX_DEPTH:
-            return []
-        return [_prune_mcp_result_depth(child, depth + 1) for child in value]
-    return value
-
-
 def _build_mcp_content_meta_wire(
     index: int, assistant_index: int, part: mcp_types.ContentBlock
 ) -> MCPContentMetaWire | None:
@@ -2903,15 +2880,25 @@ def _map_mcp_call_tool_result(result: CallToolResult) -> ToolResult:
 
     if indexed_user:
         wire['user_content'] = [
-            MCPUserBlockWire(index=index, block=part.model_dump(mode='json', by_alias=True, exclude_none=True))
+            # A Python-mode dump, as a JSON-mode one raises on values nested past pydantic-core's serialization limit.
+            MCPUserBlockWire(index=index, block=part.model_dump(by_alias=True, exclude_none=True))
             for index, part in indexed_user
         ]
 
     if not wire:
         return return_value
-    return messages.ToolReturn(
-        return_value=return_value, metadata={MCP_RESULT_METADATA_KEY: _prune_mcp_result_depth(wire)}
-    )
+    try:
+        # The server controls how deep `_meta` and, on MCP SDK v1, a block's extra fields nest. pydantic-core
+        # refuses to serialize `Any` values nested past a limit that depends on the platform (255, 99 on Windows
+        # and PyPy, 49 on WebAssembly), and its JSON parser stops at 200 levels. Stored as one string, the
+        # record adds no nesting to `ToolReturnPart.metadata`, so no depth the server picks can keep message
+        # history from being saved or loaded.
+        encoded = json.dumps(wire, default=pydantic_core.to_jsonable_python)
+    except RecursionError:
+        # Nested past what this interpreter can encode: as without the record, the model-visible value is all
+        # that is kept.
+        return return_value
+    return messages.ToolReturn(return_value=return_value, metadata={MCP_RESULT_METADATA_KEY: encoded})
 
 
 def _map_tool_annotations(mcp_annotations: mcp_types.ToolAnnotations | None) -> ToolAnnotations | None:
