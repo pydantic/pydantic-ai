@@ -3945,6 +3945,15 @@ def _validate_model_request_response(response: _messages.ModelResponse | None) -
     return response
 
 
+def _validate_model_request_response_unless_discarded(
+    response: _messages.ModelResponse, *, compaction_only: bool
+) -> _messages.ModelResponse:
+    """Validate `response` unless a compaction-only run discards it without acting on it."""
+    if compaction_only:
+        return response
+    return _validate_model_request_response(response)
+
+
 def _output_submitted(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]]) -> bool:
     return (submission := ctx.deps.run_submission) is not None and submission.status == 'accepted'
 
@@ -5026,7 +5035,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 return self._end_after_compaction(ctx)
             except exceptions.ModelRetry:
                 raise  # Propagate to outer handler
-            model_response = _validate_model_request_response(model_response)
+            model_response = _validate_model_request_response_unless_discarded(
+                model_response, compaction_only=ctx.deps.compaction_only
+            )
         except exceptions.ModelRetry as e:
             await _settle_pending(state.pending, None)
             self._enforce_usage_limits(ctx, state.accounted_responses)

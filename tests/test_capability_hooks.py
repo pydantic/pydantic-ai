@@ -26,6 +26,8 @@ from pydantic_ai._run_context import RunContext
 from pydantic_ai.agent import Agent, capture_run_messages
 from pydantic_ai.capabilities import (
     CombinedCapability,
+    CompactionRequest,
+    CompactionResult,
     SelectModel,
     ToolSearch,
     UseThreadExecutor,
@@ -53,6 +55,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import (
     AgentStreamEvent,
+    CompactionPart,
     FinalResultEvent,
     FunctionToolCallEvent,
     ModelMessage,
@@ -564,6 +567,42 @@ class TestModelRequestHooks:
             'A `wrap_model_request` or `after_model_request` hook returned None instead of a `ModelResponse`. '
             'Return a `ModelResponse`.'
         )
+
+    async def test_wrap_model_request_returning_none_in_compact_history_still_completes(self):
+        """A compaction run discards the response, so a `wrap_model_request` returning `None` there completes."""
+
+        class CompactAndReturnNone(AbstractCapability[Any]):
+            async def compact_history(
+                self, ctx: RunContext[Any], request: CompactionRequest
+            ) -> CompactionResult | None:
+                part = CompactionPart(content='summary')
+                return CompactionResult(
+                    messages=[ModelRequest(parts=[part]), *request.messages[-1:]], part=part, handler='test_none_wrap'
+                )
+
+            async def wrap_model_request(
+                self,
+                ctx: RunContext[Any],
+                *,
+                request_context: ModelRequestContext,
+                handler: Any,
+            ) -> ModelResponse:
+                return None  # pyright: ignore[reportReturnType]
+
+        agent = Agent(TestModel(), capabilities=[CompactAndReturnNone()])
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('hi')]),
+            ModelResponse(parts=[TextPart('hello')]),
+            ModelRequest(parts=[UserPromptPart('next')]),
+        ]
+        compacted = await agent.compact_history(history)
+        # The hook never called its handler, so nothing compacted and the history is as given.
+        assert compacted.compactions == []
+        assert [type(message).__name__ for message in compacted.all_messages()] == [
+            'ModelRequest',
+            'ModelResponse',
+            'ModelRequest',
+        ]
 
     async def test_after_model_request_sees_the_settings_before_model_request_set(self):
         """`ctx.model_settings` in `after_model_request` is what a `before_model_request` hook set, as the model got."""
