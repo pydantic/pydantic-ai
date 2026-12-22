@@ -91,6 +91,9 @@ _IN_RESPONSE_PATTERNS: dict[StreamChannel, LoopPattern] = {
 
 _UNSAFE_NAME_CHARACTERS = re.compile(r'[^A-Za-z0-9_]')
 
+_UNOFFERED_TOOL = "a tool this run doesn't offer"
+"""How a nudge refers to a tool the run never offered, since the name is the model's own output."""
+
 _CHANGE_APPROACH = 'Change your approach, or explain what is blocking you.'
 
 _REJECTED = 'Your previous response was rejected because it kept repeating itself.'
@@ -164,8 +167,8 @@ class LoopNudgePart(InstructionCapabilityPart, namespace='detect_loops', name='n
     """Which kind of loop it is. Never sent to the model."""
 
     tool_names: tuple[str, ...] = ()
-    """The real names of the tools involved, which the message spells with only letters, digits and `_`. Never
-    sent to the model."""
+    """The real names of the tools involved. The message names only the ones the run offered, spelled with only
+    letters, digits and `_`. Never sent to the model."""
 
 
 LoopHandler: TypeAlias = Callable[[RunContext[AgentDepsT], DetectedLoop], Awaitable[None] | None]
@@ -605,8 +608,8 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
                     window=check.call_count,
                     fingerprints=(fingerprint,),
                     message=(
-                        f'You called `{_model_facing(part.tool_name)}` with the same arguments {count} times in one '
-                        f'response, which is not making progress. {_CHANGE_APPROACH}'
+                        f'You called {self._tool_reference(part.tool_name)} with the same arguments {count} times '
+                        f'in one response, which is not making progress. {_CHANGE_APPROACH}'
                     ),
                 )
             )
@@ -628,7 +631,8 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
             return None
         # The passages that formed the loop are not counted again.
         part.text = ''
-        return _in_part_loop(part, repetition, window=len(sample.text))
+        tool = None if part.tool_name is None else self._tool_reference(part.tool_name)
+        return _in_part_loop(part, repetition, tool=tool, window=len(sample.text))
 
     def _detect(self, steps: Sequence[_Step]) -> DetectedLoop | None:
         recent = [call for step in steps for call in step.calls][-self.window :]
@@ -658,7 +662,7 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
                     window=len(recent),
                     fingerprints=(call.fingerprint,),
                     message=(
-                        f'Your last {streak} calls to `{_model_facing(call.tool_name)}` used the same arguments '
+                        f'Your last {streak} calls to {self._tool_reference(call.tool_name)} used the same arguments '
                         f'and returned the same result, so calling it again will not change the outcome. '
                         f'{_CHANGE_APPROACH}'
                     ),
@@ -676,12 +680,13 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
             call.fingerprint != expected[index % 2] for index, call in enumerate(tail)
         ):
             return None
-        first_name, second_name = _model_facing(first.tool_name), _model_facing(second.tool_name)
-        calls = (
-            f'alternated between two calls to `{first_name}` with different arguments'
-            if first_name == second_name
-            else f'alternated between the same calls to `{first_name}` and `{second_name}`'
-        )
+        first_name, second_name = self._tool_reference(first.tool_name), self._tool_reference(second.tool_name)
+        if first_name == second_name == _UNOFFERED_TOOL and first.tool_name != second.tool_name:
+            calls = "alternated between the same calls to two tools this run doesn't offer"
+        elif first_name == second_name:
+            calls = f'alternated between two calls to {first_name} with different arguments'
+        else:
+            calls = f'alternated between the same calls to {first_name} and {second_name}'
         return DetectedLoop(
             pattern='alternating_calls',
             tool_names=(first.tool_name, second.tool_name),
@@ -706,8 +711,8 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
             window=len(recent),
             fingerprints=(fingerprint,),
             message=(
-                f'You have called `{_model_facing(tool_name)}` with the same arguments {count} times in your last '
-                f'{len(recent)} tool calls, which is not making progress. {_CHANGE_APPROACH}'
+                f'You have called {self._tool_reference(tool_name)} with the same arguments {count} times in your '
+                f'last {len(recent)} tool calls, which is not making progress. {_CHANGE_APPROACH}'
             ),
         )
 
@@ -748,7 +753,7 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
             raise LoopDetectedError(loop)
         else:
             nudge = LoopNudgePart(
-                # The capability's own wording, with tool names reduced to letters, digits and `_`.
+                # The capability's own wording, naming only offered tools, reduced to letters, digits and `_`.
                 content=OperatorText(loop.message),
                 source=OperatorSource(),
                 pattern=loop.pattern,
@@ -761,6 +766,12 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
             # Rejecting the response makes the request again, and the nudge joins that request only: the response
             # that looped is gone, so the loop doesn't build up in history the way a loop across responses does.
             raise ModelRetry(_REJECTED)
+
+    def _tool_reference(self, tool_name: str) -> str:
+        """How a nudge refers to a tool: by name if the run offered it, otherwise generically, as it's model output."""
+        if tool_name in self._offered_tool_names:
+            return f'`{_model_facing(tool_name)}`'
+        return _UNOFFERED_TOOL
 
     def _trace(self, ctx: RunContext[AgentDepsT], loop: DetectedLoop) -> None:
         action = self.action
@@ -787,15 +798,16 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
         )
 
 
-def _in_part_loop(part: _Part, repetition: Repetition, *, window: int) -> DetectedLoop:
+def _in_part_loop(part: _Part, repetition: Repetition, *, tool: str | None, window: int) -> DetectedLoop:
+    """The loop a repeating passage in `part` forms, with `tool` how the nudge refers to the part's tool."""
     count = repetition.count
     if part.channel == 'thinking':
         what = 'Your thinking'
     elif part.channel == 'text':
         what = 'Your response'
     else:
-        assert part.tool_name is not None
-        what = f'The arguments of your call to `{_model_facing(part.tool_name)}`'
+        assert tool is not None
+        what = f'The arguments of your call to {tool}'
     return DetectedLoop(
         pattern=_IN_RESPONSE_PATTERNS[part.channel],
         tool_names=() if part.tool_name is None else (part.tool_name,),

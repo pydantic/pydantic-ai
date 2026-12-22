@@ -180,7 +180,7 @@ The capability enqueues a `LoopNudgePart`, an [`InstructionCapabilityPart`][pyda
 Your last 3 calls to `read_file` used the same arguments and returned the same result, so calling it again will not change the outcome. Change your approach, or explain what is blocking you.
 ```
 
-The text names tools using only letters, digits, and `_`; any other character becomes `_`. The part's `pattern` and `tool_names` fields hold the pattern and the real names, and never reach the model. Find nudges in history by their type, not by their text:
+The text names only the tools the run offers, using only letters, digits, and `_`; any other character becomes `_`. A name the run doesn't offer is the model's own output, so the text calls that tool "a tool this run doesn't offer" instead. The part's `pattern` and `tool_names` fields hold the pattern and the real names, and never reach the model. Find nudges in history by their type, not by their text:
 
 ```python {test="skip - fragment: messages is a run's message history" lint="skip"}
 from pydantic_ai_harness.detect_loops import LoopNudgePart
