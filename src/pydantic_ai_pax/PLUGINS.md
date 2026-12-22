@@ -447,9 +447,8 @@ plugin remains enabled by default and is not automatically disabled inside herdr
 To avoid duplicate desktop alerts, use `/plugins disable notifications` if you
 prefer herdr's alerts.
 
-Reports use the source `pax`, and herdr shows the agent as `pax`, also when it
-runs as the deprecated `clai2` command. Releases before this one reported both
-as `clai2`. Persisted sessions report their stable
+Reports use the source `pax`, and herdr shows the agent as `pax`. Persisted
+sessions report their stable
 conversation ID and SQLite database path, not a per-run ID, along with the
 command herdr (0.9.2 or later) runs to restore the pane after a herdr server
 restart:
@@ -482,10 +481,10 @@ rows = [
 ```
 
 Herdr's `rows_by_agent` accepts only the agents herdr detects itself, and it
-rejects the whole configuration file for any other key, such as `pax` or
-`clai2`. If you followed earlier advice to add a `rows_by_agent.clai2` table,
-herdr has been using its default settings since; move those rows to `rows`
-(`herdr config check` shows the error). No prompts, answers, or tool contents
+rejects the whole configuration file for any other key, such as `pax`. If you
+added a `rows_by_agent` table for Pax, herdr has been using its default
+settings since; move those rows to `rows` (`herdr config check` shows the
+error). No prompts, answers, or tool contents
 are sent; session IDs, database paths, and conversation titles are sent to the
 local herdr socket.
 
@@ -1521,7 +1520,7 @@ loads one with `load_capability` when a task needs it, and its tools and the
 server's instructions arrive then. Each still connects at the start of every
 run, so a missing key or sign-in is reported as before.
 [`web_search`](#web_search-keyless-web-search-through-keenable),
-[`browser`](#browser-a-headless-chromium-the-model-drives),
+[`browser`](#browser-drive-a-local-chrome-or-chromium-tab),
 [`macroscope`](#macroscope-local-code-review-through-macroscope), and
 [`pydantic_ai_docs`](#pydantic_ai_docs-pydantic-ai-docs-on-demand) are deferred
 the same way.
@@ -3478,7 +3477,6 @@ Open `/model add`, choose `openrouter`, then choose **Sign in with browser** or 
 Manual entry still accepts a key from https://openrouter.ai/keys in a masked prompt. After either method, select a model from the live catalog. Pax validates the key with `/api/v1/key` before fetching `/api/v1/models`. Cancelling before model selection leaves the saved connection unchanged.
 
 The connection is saved in the configured Python keyring backend after selection; backend security depends on your keyring configuration. Tokens are not stored in SQLite or command history. The selected model persists across restarts. Select the provider again to browse its live models or reconfigure the saved connection. Discovery is explicit and has a 20-second network timeout; redirects are not followed. Agent inference uses Pydantic AI core.
-
 
 ## Saved API keys
 
