@@ -21,7 +21,7 @@ if sys.platform != 'win32':
     import fcntl
 else:
     # Windows-only stdlib module for byte-range file locking.
-    import msvcrt  # pragma: no cover
+    import msvcrt  # pragma: lax no cover
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -115,13 +115,6 @@ def _sqlite_stamp(db_path: Path) -> _SqliteStamp:
     return _stat_pair(db_path), _stat_pair(Path(f'{db_path}-wal'))
 
 
-def _dir_mtime_ns(path: Path) -> int | None:
-    try:
-        return os.stat(path).st_mtime_ns
-    except OSError:
-        return None
-
-
 def _peer_lock_path(db_path: Path, address: str) -> Path:
     digest = hashlib.sha256(address.encode('utf-8')).hexdigest()[:16]
     return db_path.parent / f'{db_path.name}.{digest}.lock'
@@ -161,7 +154,7 @@ def _release_windows_lock(fd: int, lock_path: Path, *, locking: Callable[[int, i
 def _try_acquire_lock(lock_path: Path, *, create: bool) -> int | None:
     """Acquire a non-blocking exclusive OS file lock on `lock_path` (POSIX flock or Windows msvcrt)."""
     # Windows branch is covered on POSIX via `_try_acquire_windows_lock`.
-    if sys.platform == 'win32':  # pragma: no cover
+    if sys.platform == 'win32':  # pragma: lax no cover
         return _try_acquire_windows_lock(lock_path, create=create, locking=msvcrt.locking, lk_nblck=msvcrt.LK_NBLCK)
     flags = os.O_RDWR | (os.O_CREAT if create else 0) | os.O_NOFOLLOW
     for _ in range(2):
@@ -189,7 +182,7 @@ def _try_acquire_lock(lock_path: Path, *, create: bool) -> int | None:
 def _release_lock(fd: int, lock_path: Path) -> None:
     """Release and remove `lock_path` safely for the current OS."""
     # Windows branch is covered on POSIX via `_release_windows_lock`.
-    if sys.platform == 'win32':  # pragma: no cover
+    if sys.platform == 'win32':  # pragma: lax no cover
         _release_windows_lock(fd, lock_path, locking=msvcrt.locking, lk_unlck=msvcrt.LK_UNLCK)
         return
     try:
@@ -257,7 +250,7 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
         self._wake_after_run: bool = False
         self._last_accepts: bool = True
         self._last_sqlite_stamp: _SqliteStamp | None = None
-        self._last_socket_mtime: int | None = None
+        self._last_socket_stat: tuple[int, int] | None = None
         self._seen_pending_ids: set[str] = set()
         self._known_pending_ids: set[str] = set()
         self._pending_count: int = 0
@@ -357,7 +350,7 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
             await self._register_conversation(conv_id, self.host.conversation.title or '', wake_if_new=True)
             self._last_sqlite_stamp = stamp_before
             if self.settings.backend == 'socket':
-                self._last_socket_mtime = await anyio.to_thread.run_sync(_dir_mtime_ns, self.storage_path)
+                self._last_socket_stat = await anyio.to_thread.run_sync(_stat_pair, self.storage_path)
             self._start_watcher()
         except BaseException:
             with anyio.CancelScope(shield=True):
@@ -396,7 +389,7 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
         self._custom_handle = False
         self._active_runs = 0
         self._last_sqlite_stamp = None
-        self._last_socket_mtime = None
+        self._last_socket_stat = None
         self._other_peers_count = 0
         self._clear_conversation_state()
 
@@ -528,9 +521,9 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
 
     async def _poll_backend(self) -> None:
         if self.settings.backend == 'socket':
-            mtime = await anyio.to_thread.run_sync(_dir_mtime_ns, self.storage_path)
-            if mtime != self._last_socket_mtime:
-                self._last_socket_mtime = mtime
+            stat = await anyio.to_thread.run_sync(_stat_pair, self.storage_path)
+            if stat != self._last_socket_stat:
+                self._last_socket_stat = stat
                 await self._refresh_other_peers()
             return
         stamp = await anyio.to_thread.run_sync(_sqlite_stamp, self.storage_path)

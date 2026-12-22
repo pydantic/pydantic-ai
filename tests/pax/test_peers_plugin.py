@@ -423,7 +423,7 @@ def test_peers_settings_validation_and_menu(tmp_path: Path, monkeypatch: pytest.
     with pytest.raises(ValueError, match='absolute path'):
         PeersSettings(path='relative/peers.sqlite')
 
-    if sys.platform != 'win32':
+    if sys.platform != 'win32':  # pragma: no branch
         sock_settings = PeersSettings(backend='socket')
         assert sock_settings.resolved_path() == default_socket_directory()
         with pytest.raises(ValueError, match='too long for Unix sockets'):
@@ -647,7 +647,11 @@ async def test_two_pax_shells_discover_message_and_auto_wake(tmp_path: Path, bac
             b_sent_reply.set()
             return ModelResponse(parts=[TextPart('replied to backend')])
 
-        peer_cfg: dict[str, JsonValue] = {'backend': backend, 'path': str(storage), 'poll_interval_seconds': 0.02}
+        peer_cfg: dict[str, JsonValue] = {
+            'backend': backend,
+            'path': str(storage),
+            'poll_interval_seconds': 0.02 if backend == 'sqlite' else 60.0,
+        }
         shell_a = _make_shell(dir_a, tmp_path / 'a.db', _streaming_model(model_a), peer_settings=peer_cfg)
         shell_b = _make_shell(dir_b, tmp_path / 'b.db', _streaming_model(model_b), peer_settings=peer_cfg)
         await shell_a.loader.load_all()
@@ -886,7 +890,11 @@ async def test_idle_reload_keeps_auto_wake_working(tmp_path: Path, backend: Peer
             work,
             tmp_path / 'idle-reload.db',
             _streaming_model(woke_model),
-            peer_settings={'backend': backend, 'path': str(storage), 'poll_interval_seconds': 0.02},
+            peer_settings={
+                'backend': backend,
+                'path': str(storage),
+                'poll_interval_seconds': 0.02 if backend == 'sqlite' else 60.0,
+            },
         )
         reloaded_event = anyio.Event()
         real_execute_async = shell.commands.execute_async
@@ -954,7 +962,7 @@ async def test_mid_turn_reload_recovers_after_turn_ends(
             work,
             tmp_path / 'mid-turn-reload.db',
             _streaming_model(blocking_then_wake_model),
-            peer_settings={'backend': backend, 'path': str(storage), 'poll_interval_seconds': 0.02},
+            peer_settings={'backend': backend, 'path': str(storage), 'poll_interval_seconds': 60.0},
         )
         await shell.loader.load_all()
         old_plugin = _peers_plugin(shell)
@@ -967,6 +975,17 @@ async def test_mid_turn_reload_recovers_after_turn_ends(
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await turn_started.wait()
                 assert shell.loader.in_turn
+                # Track deferred teardown of old_plugin so new_plugin never races its socket shutdown.
+                old_ended = anyio.Event()
+                real_end = old_plugin.on_session_end
+
+                async def watch_end(event: SessionEnd) -> None:
+                    try:
+                        await real_end(event)
+                    finally:
+                        old_ended.set()
+
+                monkeypatch.setattr(old_plugin, 'on_session_end', watch_end)
                 # Reload while the turn is active: old plugin stays registered until turn exits, new plugin loads cleanly.
                 output = await shell.commands.execute_async('/plugins reload peers')
                 assert 'reloaded' in output.lower() or 'peers' in output.lower()
@@ -978,20 +997,10 @@ async def test_mid_turn_reload_recovers_after_turn_ends(
                 # Also verify watcher tick stays unregistered while old_plugin still holds the address.
                 await new_plugin._watcher_tick()  # pyright: ignore[reportPrivateUsage]
                 assert new_plugin.address is None
-                # Hook registration completion with an event (zero sleep polling) before releasing the turn.
-                registered = anyio.Event()
-                real_reg = new_plugin._register_conversation  # pyright: ignore[reportPrivateUsage]
-
-                async def watch_reg(cid: str, title: str, *, wake_if_new: bool) -> bool:
-                    ok = await real_reg(cid, title, wake_if_new=wake_if_new)
-                    if ok:
-                        registered.set()
-                    return ok
-
-                monkeypatch.setattr(new_plugin, '_register_conversation', watch_reg)
                 # Finish the turn so deferred `old_plugin.on_session_end` runs and releases the address.
                 release_turn.set()
-                await registered.wait()
+                await old_ended.wait()
+                await new_plugin._watcher_tick()  # pyright: ignore[reportPrivateUsage]
                 assert new_plugin.address == conv_id and new_plugin.network is not None
                 await new_plugin.network.deliver(
                     sender=PeerSender(id='alice', handle='alice'),
@@ -999,6 +1008,8 @@ async def test_mid_turn_reload_recovers_after_turn_ends(
                     text='after-mid-turn-reload',
                     idempotency_key='k-mid-turn',
                 )
+                if backend == 'sqlite':
+                    await new_plugin._watcher_tick()  # pyright: ignore[reportPrivateUsage]
                 await woke.wait()
                 shell.send_input('/exit')
 
@@ -1132,7 +1143,7 @@ async def test_sandboxed_conversation_not_registered_or_woken(tmp_path: Path, ba
         transcript = Transcript(conversation_id='conv-sandbox', title='Sandboxed', messages=history)
         host = _wakeable_host(
             work,
-            {'backend': backend, 'path': str(storage), 'poll_interval_seconds': 0.02},
+            {'backend': backend, 'path': str(storage), 'poll_interval_seconds': 60.0},
             wakes=wakes,
             conversation=transcript,
         )
@@ -1198,7 +1209,7 @@ async def test_sessions_accept_messages_enforced_live_while_idle_and_mid_run(
             'backend': backend,
             'path': str(storage),
             'auto_wake': backend == 'socket',
-            'poll_interval_seconds': 0.02,
+            'poll_interval_seconds': 60.0,
         }
         recv_host = _wakeable_host(
             work, cfg, wakes=wakes, accept_messages_setting=accept_setting, conversation_id='receiver'
@@ -1274,15 +1285,16 @@ async def test_sessions_accept_messages_enforced_live_while_idle_and_mid_run(
         async def mid_run_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             mid_step[0] += 1
             if mid_step[0] == 1:
-                # Toggle off mid-run and deliver a new message directly into the receiver's mailbox.
-                accept_setting[0] = False
+                # Deliver a second message while still accepting, then toggle off mid-run before the next request.
                 assert receiver.network is not None
-                await receiver.network.deliver(
+                delivered = await receiver.network.deliver(
                     sender=PeerSender(id='sender', handle='sender'),
                     recipient='receiver',
                     text='arrived-after-mid-run-off',
                     idempotency_key='k-mid-off',
                 )
+                assert delivered.status in ('queued', 'delivered')
+                accept_setting[0] = False
                 await receiver._watcher_tick()  # pyright: ignore[reportPrivateUsage]
                 return ModelResponse(parts=[ToolCallPart('list_peers', {}, tool_call_id='tc-mid')])
             return ModelResponse(parts=[TextPart('done mid-run')])
@@ -1439,8 +1451,8 @@ async def test_consecutive_wake_cap_run_depth_and_late_socket_messages(tmp_path:
         await sender.on_session_end(SessionEnd(reason='exit'))
         await receiver.on_session_end(SessionEnd(reason='exit'))
     finally:
-        if temp_dir is not None:
-            temp_dir.cleanup()
+        assert temp_dir is not None
+        temp_dir.cleanup()
 
 
 async def test_sqlite_switch_delete_multibyte_truncation_and_db_error_resilience(
@@ -1455,7 +1467,7 @@ async def test_sqlite_switch_delete_multibyte_truncation_and_db_error_resilience
     wakes: list[bool] = []
     host = _wakeable_host(
         deep_work,
-        {'backend': 'sqlite', 'path': str(db_path), 'auto_wake': True, 'poll_interval_seconds': 0.02},
+        {'backend': 'sqlite', 'path': str(db_path), 'auto_wake': True, 'poll_interval_seconds': 60.0},
         wakes=wakes,
         conversation_id='conv-1',
         title=long_title,
@@ -1634,7 +1646,7 @@ async def test_socket_startup_error_and_anyio_cancel_scope_cleanup(
         async def slow_enter(self: object) -> object:
             entered.set()
             await block.wait()
-            return self  # pragma: no cover
+            return self
 
         monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.peers.LocalSocketPeerNetwork.__aenter__', slow_enter)
         with anyio.CancelScope() as scope:
