@@ -949,9 +949,11 @@ For a model you can't change, dump with `by_alias=True`:
 a field that doesn't validate by its alias reloads at its default instead of the stored value, and with no
 default the part stays a base part whose `typed_content` is the stored mapping.
 
-Only `serialize_by_alias=True` keeps the aliases in the [AG-UI adapter](ui/ag-ui.md)'s tool results;
-`by_alias=True` on a dump doesn't reach it. For a metadata model that validates only by its alias, either
-setting lets it reload into [`typed_metadata`][pydantic_ai.messages.BaseToolReturnPart.typed_metadata];
+The [AG-UI adapter](ui/ag-ui.md) dumps a tool result with the model's own serialization settings, so a
+result from the current run keeps its aliases only with `serialize_by_alias=True`. A result reloaded from a
+`by_alias=True` dump is a plain mapping and keeps the aliases it was stored with. For a metadata model that
+validates only by its alias, either setting lets it reload into
+[`typed_metadata`][pydantic_ai.messages.BaseToolReturnPart.typed_metadata];
 otherwise the `by_alias=True` caveat above applies to metadata too.
 
 ### Storing complete run results
