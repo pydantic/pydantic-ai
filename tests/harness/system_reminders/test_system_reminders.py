@@ -737,12 +737,12 @@ class TestGoalReanchor:
         ],
         ids=['after-a-response', 'skips-empty-text', 'list-content', 'text-content'],
     )
-    def test_points_at_the_users_request_without_repeating_it(self, messages: list[ModelMessage]) -> None:
+    async def test_points_at_the_users_request_without_repeating_it(self, messages: list[ModelMessage]) -> None:
         # The user's request is already in the history, so the note never repeats the user's text in system voice.
-        assert GoalReanchor()(_ctx(messages=messages)) == _GOAL_NOTE
+        assert await GoalReanchor()(_ctx(messages=messages)) == _GOAL_NOTE
 
     @pytest.mark.parametrize('prompt_after_boundary', [False, True])
-    def test_anchors_from_the_compaction_window(self, prompt_after_boundary: bool) -> None:
+    async def test_anchors_from_the_compaction_window(self, prompt_after_boundary: bool) -> None:
         # The boundary falls inside a response: what came before it, the first prompt included, is summarized away.
         after: list[ModelMessage] = (
             [ModelRequest(parts=[UserPromptPart('now ship it')])] if prompt_after_boundary else []
@@ -753,12 +753,12 @@ class TestGoalReanchor:
             *after,
         ]
         expected = _GOAL_NOTE if prompt_after_boundary else _COMPACTED_GOAL_NOTE
-        assert GoalReanchor()(_ctx(messages=messages)) == expected
+        assert await GoalReanchor()(_ctx(messages=messages)) == expected
 
-    def test_fallback_when_no_user_message(self) -> None:
-        assert GoalReanchor(fallback='hold').__call__(_ctx(messages=[])) == 'hold'
+    async def test_fallback_when_no_user_message(self) -> None:
+        assert await GoalReanchor(fallback='hold')(_ctx(messages=[])) == 'hold'
 
-    def test_points_at_the_current_run_delegated_task_after_an_earlier_user_prompt(self) -> None:
+    async def test_points_at_the_current_run_delegated_task_after_an_earlier_user_prompt(self) -> None:
         # The slice starts at the current run's delegated task; without run scoping the earlier user
         # prompt would win and the note would point at the wrong run's request.
         task = ParentMessagePart(content='Delete records.', source=ModelSource('agent that delegated your task to you'))
@@ -769,14 +769,14 @@ class TestGoalReanchor:
         ]
         ctx = _ctx(messages=messages)
         ctx.run_id = 'run-2'
-        assert GoalReanchor()(ctx) == _DELEGATED_GOAL_NOTE
+        assert await GoalReanchor()(ctx) == _DELEGATED_GOAL_NOTE
 
-    def test_quoted_reminder_data_is_not_the_users_request(self) -> None:
+    async def test_quoted_reminder_data_is_not_the_users_request(self) -> None:
         # Text a reminder quoted is found by its metadata, so it never counts as the user's request.
         quoted = ModelRequest(
             parts=[UserPromptPart([TextContent('<generated_reminder>\nx\n</generated_reminder>', metadata=_ORIGIN)])]
         )
-        assert GoalReanchor(fallback='hold')(_ctx(messages=[quoted])) == 'hold'
+        assert await GoalReanchor(fallback='hold')(_ctx(messages=[quoted])) == 'hold'
 
     async def test_composes_as_dynamic_reminder(self) -> None:
         cap = SystemReminders[None](dynamic_reminders=[GoalReanchor()])

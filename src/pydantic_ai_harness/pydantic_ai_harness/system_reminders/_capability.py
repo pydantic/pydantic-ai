@@ -15,9 +15,11 @@ from typing import TYPE_CHECKING, Generic, Literal, TypeAlias, TypeGuard
 from pydantic_ai import Agent
 from pydantic_ai._capability_parts import check_operator_text, render_capability_part
 from pydantic_ai._history_data import render_relabeled_history_as_data
+from pydantic_ai._run_durability import RunDurability
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, DurableTraits, durable_operation
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.framing import neutralize_tags, register_tag, second_model_prompt, wrap
 from pydantic_ai.messages import (
     CompactionPart,
@@ -76,6 +78,13 @@ else:
     _UNSET = _Unset(None)
     _UNSET_INTERVAL = _Unset(_LLM_REMINDER_INTERVAL)
 
+
+_RUN_SCOPED_GOAL_PATCH = 'pydantic_ai_harness.system_reminders.run_scoped_goal'
+"""The replay patch for resolving the reminder goal from the current run's slice of the window.
+
+A run recorded before it must replay with the whole-window goal it recorded: Hatchet compares a replayed
+child task's input, and the built transcript is that input, so a scoped goal would diverge.
+"""
 
 _REMINDER_ORIGIN = 'pydantic-ai-harness.system_reminders.reminder.v1'
 """The `origin` in the `metadata` of the parts an earlier version enqueued for some reminder firings.
@@ -374,6 +383,9 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
                 stacklevel=2,
             )
 
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(replay_patches=(_RUN_SCOPED_GOAL_PATCH,))
+
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> SystemReminders[AgentDepsT]:
         """Return a fresh per-run instance with reset counters (config preserved).
 
@@ -470,14 +482,16 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
                 continue
             else:
                 try:
-                    transcript = _build_compact_transcript(ctx.messages, dynamic.max_context_messages, ctx.run_id)
+                    transcript = _build_compact_transcript(
+                        ctx.messages, dynamic.max_context_messages, await _goal_run_id(ctx)
+                    )
                     result, error_type = await self._generate_reminder(ctx, index, transcript)
                 except Exception as exc:
                     dynamic._log_failure(  # pyright: ignore[reportPrivateUsage]
                         exc, ctx.run_id, 'LLMReminder generation operation failed; using GoalReanchor text instead'
                     )
                     result, error_type = None, 'DurabilityError'
-                result = GoalReanchor[AgentDepsT]()(ctx) if error_type is not None else dynamic._frame(result)  # pyright: ignore[reportPrivateUsage]
+                result = (await GoalReanchor[AgentDepsT]()(ctx)) if error_type is not None else dynamic._frame(result)  # pyright: ignore[reportPrivateUsage]
             if result is not None:
                 texts.append(result)
         return texts
@@ -518,11 +532,11 @@ class GoalReanchor(Generic[AgentDepsT]):
 
     fallback: str = 'Stay on task.'
 
-    def __call__(self, ctx: RunContext[AgentDepsT]) -> str | None:
+    async def __call__(self, ctx: RunContext[AgentDepsT]) -> str | None:
         # The model works from the latest compaction summary on, so that is the history the note points into;
         # it points at the request rather than repeating the user's text.
         window = post_compaction_window(ctx.messages)
-        if (goal := _original_goal(window, ctx.run_id)) is not None:
+        if (goal := _original_goal(window, await _goal_run_id(ctx))) is not None:
             return _DELEGATED_GOAL_NOTE if goal.delegated else _GOAL_NOTE
         if _opening_compaction(window) is not None:
             return _COMPACTED_GOAL_NOTE
@@ -698,12 +712,12 @@ class LLMReminder(Generic[AgentDepsT]):
         if not self._is_due(ctx.run_step):
             return None
         if _request_reserved_for_parent(ctx):
-            return GoalReanchor[AgentDepsT]()(ctx)
+            return await GoalReanchor[AgentDepsT]()(ctx)
         try:
             return self._frame(await self._generate(ctx))
         except Exception as exc:
             self._log_failure(exc, ctx.run_id)
-            return GoalReanchor[AgentDepsT]()(ctx)
+            return await GoalReanchor[AgentDepsT]()(ctx)
 
     def _is_due(self, request_number: int) -> bool:
         """Whether the cadence fires on model request `request_number` (1-based) of the run."""
@@ -731,7 +745,7 @@ class LLMReminder(Generic[AgentDepsT]):
 
     async def _generate(self, ctx: RunContext[AgentDepsT]) -> str | None:
         """Generate without fallback so a durability engine can retry transient failures."""
-        transcript = _build_compact_transcript(ctx.messages, self.max_context_messages, ctx.run_id)
+        transcript = _build_compact_transcript(ctx.messages, self.max_context_messages, await _goal_run_id(ctx))
         return await self._generate_from_transcript(ctx, transcript)
 
     async def _generate_from_transcript(self, ctx: RunContext[AgentDepsT], transcript: str) -> str | None:
@@ -957,6 +971,18 @@ class _Goal:
     text: str
     delegated: bool
     """Whether it's a sub-agent's task in the delegating agent's words, rather than a user prompt."""
+
+
+async def _goal_run_id(ctx: RunContext[AgentDepsT]) -> str | None:
+    """The `run_id` to scope the reminder goal by, or `None` to keep the whole-window goal.
+
+    A run recorded before `_RUN_SCOPED_GOAL_PATCH` replays with the whole-window goal it recorded, so its
+    transcript and notes match. A context without a real durability is a plain run, which always takes the
+    patch.
+    """
+    if not isinstance(ctx.durability, RunDurability):
+        return ctx.run_id
+    return ctx.run_id if await replay_patched(ctx, _RUN_SCOPED_GOAL_PATCH) else None
 
 
 def _original_goal(window: Sequence[ModelMessage], run_id: str | None = None) -> _Goal | None:
