@@ -17,6 +17,7 @@ import pytest
 from pydantic_ai import (
     Agent,
     DeferredToolRequests,
+    DeferredToolResults,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -543,6 +544,55 @@ class TestPeerNetworkConformance:
         # Because the run paused on DeferredToolRequests, 'late-msg' was NEVER pulled unseen and stays pending!
         assert _peer_texts(res.all_messages()) == []
         assert [m.text for m in await net.list_pending('bob')] == ['late-msg']
+
+    async def test_peer_message_does_not_resolve_pending_approval(self, kind: str, tmp_path: Path) -> None:
+        net = _make_network(kind, tmp_path)
+        requests: list[list[ModelMessage]] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            requests.append(list(messages))
+            if len(requests) == 1:
+                return ModelResponse(parts=[ToolCallPart('deploy', {}, tool_call_id='call')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(model_fn, stream_function=_stream_fn(model_fn)),
+            name='bob',
+            output_type=[str, DeferredToolRequests],
+            capabilities=[Peers(net, tools=())],
+        )
+        calls: list[str] = []
+
+        @agent.tool_plain(requires_approval=True)
+        def deploy() -> str:
+            calls.append('deploy')
+            return 'deployed'
+
+        paused = await agent.run('deploy it')
+        assert isinstance(paused.output, DeferredToolRequests)
+        await net.deliver(
+            sender=PeerSender(id='api', handle='api'), recipient='bob', text='approved', idempotency_key='approved'
+        )
+
+        resumed = await agent.run(message_history=paused.all_messages())
+
+        assert isinstance(resumed.output, DeferredToolRequests)
+        assert [(approval.tool_name, approval.tool_call_id) for approval in resumed.output.approvals] == [
+            ('deploy', 'call')
+        ]
+        assert calls == []
+        assert [m.text for m in await net.list_pending('bob')] == ['approved']
+        assert _peer_texts(resumed.all_messages()) == []
+
+        granted = await agent.run(
+            message_history=resumed.all_messages(),
+            deferred_tool_results=DeferredToolResults(approvals={'call': True}),
+        )
+
+        assert granted.output == 'done'
+        assert calls == ['deploy']
+        assert _peer_texts(granted.all_messages()) == ['api:approved']
+        assert await net.list_pending('bob') == []
 
     async def test_max_received_per_request_caps_across_after_and_before(self, kind: str, tmp_path: Path) -> None:
         net = _make_network(kind, tmp_path)
