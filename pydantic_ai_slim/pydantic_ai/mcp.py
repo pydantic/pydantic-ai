@@ -2509,7 +2509,7 @@ def _sampling_request(
         where = (
             "it arrived on a kept-alive connection where the run that sent it couldn't be told apart from the run "
             'that opened it'
-            if ambiguous
+            if ambiguous and run_context is not None
             else "it arrived outside any agent run, or in a durable execution activity, which the run's toolsets aren't "
             'attached to'
             if run_context is None or run_context.tool_manager is None
