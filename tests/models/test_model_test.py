@@ -630,6 +630,34 @@ def test_json_schema_test_data_min_properties_property_names_exhausted():
     assert _JsonSchemaTestData(schema).generate() == {'r': 0}
 
 
+def test_json_schema_test_data_property_names_unsupported_keyword_keeps_legacy_key():
+    """`propertyNames` using a keyword generation ignores (`pattern`, `not`) keeps the legacy key.
+
+    The legacy key satisfies these schemas, where the generated one-character key would not, so a run that
+    passed before must not newly crash.
+    """
+    cases: list[JsonSchema] = [
+        {
+            'type': 'object',
+            'propertyNames': {'type': 'string', 'pattern': '^ad'},
+            'additionalProperties': {'type': 'integer'},
+        },
+        {
+            'type': 'object',
+            'propertyNames': {'type': 'string', 'not': {'pattern': '^a$'}},
+            'additionalProperties': {'type': 'integer'},
+        },
+        {
+            'type': 'object',
+            'propertyNames': {'$ref': '#/$defs/Key'},
+            'additionalProperties': {'type': 'integer'},
+            '$defs': {'Key': {'type': 'string', 'pattern': '^ad'}},
+        },
+    ]
+    for schema in cases:
+        assert _JsonSchemaTestData(schema).generate() == {'additionalProperty': 0}
+
+
 def test_json_schema_test_data_equal_inclusive_bounds():
     class TestModel(BaseModel):
         my_int_eq: Annotated[int, Ge(7), Le(7)]

@@ -698,9 +698,7 @@ class _JsonSchemaTestData:
 
     def _object_gen(self, schema: dict[str, Any]) -> dict[str, Any]:
         """Generate data for a JSON Schema object."""
-        property_names = schema.get('propertyNames')
-        if not _utils.is_str_dict(property_names):
-            property_names = None
+        property_names = self._usable_property_names(schema.get('propertyNames'))
 
         required = set(schema.get('required', []))
 
@@ -730,6 +728,37 @@ class _JsonSchemaTestData:
             property_names,
         )
         return data
+
+    def _usable_property_names(self, property_names: Any) -> dict[str, Any] | None:
+        """`propertyNames` to generate keys from, or `None` to keep the legacy key.
+
+        A schema using a keyword generation ignores (`pattern`, `not`), directly or through a `$ref`, keeps the
+        legacy key, so a run that passed with it does not newly crash on a generated key.
+        """
+        if not _utils.is_str_dict(property_names) or self._uses_unsupported_keyword(property_names):
+            return None
+        return property_names
+
+    def _uses_unsupported_keyword(self, schema: object) -> bool:
+        """Whether `schema` uses `pattern` or `not` anywhere, resolving `$ref`s along the way."""
+        seen_refs: set[str] = set()
+        pending: list[Any] = [schema]
+        while pending:
+            node = pending.pop()
+            if _utils.is_str_dict(node):
+                if {'pattern', 'not'} & node.keys():
+                    return True
+                ref = node.get('$ref')
+                if isinstance(ref, str) and ref not in seen_refs:
+                    seen_refs.add(ref)
+                    try:
+                        pending.append(self._resolve_ref(ref))
+                    except (KeyError, TypeError):
+                        return True
+                pending.extend(node.values())
+            elif _utils.is_list(node):
+                pending.extend(node)
+        return False
 
     def _add_generated_property(
         self,
