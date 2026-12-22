@@ -57,8 +57,8 @@ def test_large_4_models(model_name: str):
 def test_glm_5_3_models(model_name: str):
     """GLM-5.3 accepts `'low'`/`'high'` and rejects `'none'`, so it can't turn reasoning off.
 
-    It also accepts `'max'`, which Pydantic AI maps to `'high'` for now (#19603). Only the native provider says so: the shared
-    profile is also used by other providers that serve GLM-5.3, where these efforts weren't checked.
+    It also accepts `'max'`, which Pydantic AI maps to `'high'` for now (#19603). Only the native provider says so:
+    the shared profile is also used by other providers that serve GLM-5.3, where these efforts weren't checked.
     A unit test: a profile resolves without a request; `test_thinking_wire_contract.py` records each id against the API.
     """
     profile = MistralProvider.model_profile(model_name)
