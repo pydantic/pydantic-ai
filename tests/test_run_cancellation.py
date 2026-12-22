@@ -1388,6 +1388,62 @@ async def test_event_stream_handler_cancels_run():
     assert response.state == 'interrupted'
 
 
+@pytest.mark.parametrize('surface', ['run_stream', 'event_stream_handler', 'run_stream_events'])
+async def test_streamed_request_hook_cancel_runs_past_next_await(
+    surface: Literal['run_stream', 'event_stream_handler', 'run_stream_events'],
+) -> None:
+    """Pin the documented streamed behavior: a model-request hook that calls `ctx.cancel()` and
+    then awaits keeps running past that `await` on the streamed surfaces, until the stream tears
+    down — although no model request is dispatched, and the run still ends with `RunCancelled`.
+
+    Delivering at the next `await` on these paths changed behavior that works on main, so this
+    behavior is documented rather than fixed (#16497)."""
+
+    async def handler(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _event in events:
+            pass
+
+    hook_log: list[str] = []
+    model_calls: list[str] = []
+
+    class CancellingHook(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.cancel()
+            await asyncio.sleep(0)
+            hook_log.append('ran after cancel await')
+            return request_context
+
+    def call_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        model_calls.append('function')
+        return ModelResponse(parts=[TextPart('x')])
+
+    async def stream_model(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        model_calls.append('stream')
+        yield 'x'
+
+    agent = Agent(
+        FunctionModel(call_model, stream_function=stream_model),
+        deps_type=type(None),
+        capabilities=[CancellingHook()],
+    )
+
+    with pytest.raises(RunCancelled):
+        if surface == 'run_stream':
+            async with agent.run_stream('go') as result:
+                await result.get_output()
+        elif surface == 'event_stream_handler':
+            await agent.run('go', event_stream_handler=handler)
+        else:
+            async with agent.run_stream_events('go') as events:
+                async for _event in events:
+                    pass
+
+    assert hook_log == ['ran after cancel await']
+    assert model_calls == []
+
+
 async def test_external_cancellation_is_never_translated():
     """Externally cancelling the task running the agent keeps raising `CancelledError`, not
     `RunCancelled` — it's an infrastructure signal, not an application outcome."""
