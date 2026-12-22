@@ -46,6 +46,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.compaction import SlidingWindowCompaction, SummarizingCompaction
 from pydantic_ai_harness.planning import Planning
+from pydantic_ai_harness.sub_agents import ParentMessagePart
 from pydantic_ai_harness.system_reminders import (
     DynamicReminder,
     GeneratedReminder,
@@ -171,6 +172,11 @@ _LLM_NOTE = (
 _GOAL_NOTE = (
     "Re-read the user's original request, their first message in this conversation, and check that your next "
     'action advances it. If it is already satisfied, produce the final answer.'
+)
+
+_DELEGATED_GOAL_NOTE = (
+    'Re-read the task the delegating agent gave you, its first message in this conversation, and check that your '
+    'next action advances it. If it is already satisfied, produce the final answer.'
 )
 
 
@@ -751,6 +757,19 @@ class TestGoalReanchor:
 
     def test_fallback_when_no_user_message(self) -> None:
         assert GoalReanchor(fallback='hold').__call__(_ctx(messages=[])) == 'hold'
+
+    def test_points_at_the_current_run_delegated_task_after_an_earlier_user_prompt(self) -> None:
+        # The slice starts at the current run's delegated task; without run scoping the earlier user
+        # prompt would win and the note would point at the wrong run's request.
+        task = ParentMessagePart(content='Delete records.', source=ModelSource('agent that delegated your task to you'))
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('earlier user prompt')], run_id='run-1'),
+            ModelResponse(parts=[TextPart('done')], run_id='run-1'),
+            ModelRequest(parts=[task], run_id='run-2'),
+        ]
+        ctx = _ctx(messages=messages)
+        ctx.run_id = 'run-2'
+        assert GoalReanchor()(ctx) == _DELEGATED_GOAL_NOTE
 
     def test_quoted_reminder_data_is_not_the_users_request(self) -> None:
         # Text a reminder quoted is found by its metadata, so it never counts as the user's request.

@@ -933,7 +933,8 @@ def _build_compact_transcript(messages: Sequence[ModelMessage], max_messages: in
     After native compaction, the messages before the latest `CompactionPart` are replaced by its
     summary for the agent model, so the transcript is built from `post_compaction_window` and leads
     with that summary when it's readable. The original goal is the current run's opening prompt in
-    that window; when compaction took it, the summary is the only record of it.
+    that window when the run opened with one there, else the window's first prompt; when compaction
+    took it, the summary is the only record of it.
     """
     window = post_compaction_window(messages)
     compaction = _opening_compaction(window)
