@@ -208,8 +208,10 @@ So is a directory that the working directory's `.gitmodules` lists as a submodul
 repository in a `.git` directory, and one checked out without its `.git` file
 has none. Only the working directory's `.gitmodules` is read, once per run, so
 below the repository root submodules are told apart by their `.git` entry
-alone; a missing `.gitmodules`, or a directory in its place, lists none, and any
-other error reading it fails the run.
+alone; a missing `.gitmodules`, or a directory in its place, lists none. If it
+exists but can't be read, `RepoContext` warns and sends every nested instruction
+file as data for that run, since it can't tell a submodule without its `.git`
+file from an ordinary directory.
 The working directory itself is never skipped, and `nested_exclude=()` leaves
 the `.git` and `.gitmodules` checks in place. A directory holding a `.git`
 directory that `.gitmodules` doesn't list, such as a repository cloned into the

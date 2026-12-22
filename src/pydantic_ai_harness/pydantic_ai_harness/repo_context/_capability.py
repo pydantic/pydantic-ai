@@ -435,12 +435,13 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     `_NESTED_AUTHORITY_PATCH`.
     """
 
-    _recorded_submodules: frozenset[Path] = field(
+    _recorded_submodules: frozenset[Path] | None = field(
         default_factory=frozenset[Path], init=False, repr=False, compare=False
     )
     """The submodule paths, relative to the working directory, that the working directory's `.gitmodules` records.
 
-    Empty for a run a durable engine recorded before they were read: see `_GITMODULES_PATCH`.
+    Empty for a run a durable engine recorded before they were read: see `_GITMODULES_PATCH`. `None` when the file
+    exists but couldn't be read, so no directory can be known not to be a submodule.
     """
 
     _sniff_traversal_tools: bool = field(default=False, init=False, repr=False, compare=False)
@@ -1149,14 +1150,16 @@ async def _git_state(
     directory: Path,
     real_working_dir: Path,
     states: dict[Path, _GitState],
-    recorded_submodules: frozenset[Path],
+    recorded_submodules: frozenset[Path] | None,
 ) -> _GitState:
     """The `_GitState` of `directory`, which is inside `real_working_dir`, memoized in `states`.
 
     A symlink can land below a submodule, so every directory between `directory` and the working directory counts,
     not only its own. Each is checked once per traversal, however many of its descendants the chain visits, since the
     chain's directories are each other's ancestors: a traversal costs one `stat` per directory, not one per ancestor
-    of each. A directory in `recorded_submodules`, paths relative to the working directory, is a submodule without one.
+    of each. A directory in `recorded_submodules`, paths relative to the working directory, is a submodule without one;
+    with `recorded_submodules` unknown (`None`), a directory without a `.git` entry counts as a clone, so its files
+    go out as data.
     """
     unchecked: list[Path] = []
     node = directory
@@ -1172,31 +1175,45 @@ async def _git_state(
 
 
 async def _own_git_state(
-    workspace: Workspace, node: Path, real_working_dir: Path, recorded_submodules: frozenset[Path]
+    workspace: Workspace, node: Path, real_working_dir: Path, recorded_submodules: frozenset[Path] | None
 ) -> _GitState | None:
-    """What `node` itself is, from `.gitmodules` or its `.git` entry, or `None` for a directory with neither."""
-    if node.relative_to(real_working_dir) in recorded_submodules:
+    """What `node` itself is, from `.gitmodules` or its `.git` entry, or `None` for a directory with neither.
+
+    With `.gitmodules` unreadable (`recorded_submodules` is `None`), a directory without a `.git` entry may be a
+    submodule checked out without its marker, so it counts as a clone: its files are sent as data, not in the
+    application's voice.
+    """
+    if recorded_submodules is not None and node.relative_to(real_working_dir) in recorded_submodules:
         return 'submodule'
     marker = await stat_or_none(workspace, str(node / '.git'))
     if marker is None:
-        return None
+        return 'clone' if recorded_submodules is None else None
     return 'clone' if marker.is_dir else 'submodule'
 
 
-async def _read_gitmodules(workspace: Workspace, working_dir: Path) -> frozenset[Path]:
+async def _read_gitmodules(workspace: Workspace, working_dir: Path) -> frozenset[Path] | None:
     """The submodule paths the `.gitmodules` in `working_dir` records, relative to it.
 
     The parent repository's record stands whatever the submodule's own `.git` entry says. Only the working directory's
     file is read, as the root of the repository nested traversal covers: one below it belongs to a nested clone, whose
     directories are data already, or to a submodule, which is skipped. A working directory below its repository's root
     has no `.gitmodules` of its own, so its submodules are told apart by their `.git` entry alone. A missing file, or a
-    directory in its place, records none; any other read error propagates, as a failed instruction-file read does,
-    since recording none would send a markerless submodule's files in the application's voice.
+    directory in its place, records none. Any other read error returns `None` with a warning: recording none would send
+    a markerless submodule's files in the application's voice, so nested files are sent as data for that run instead.
     """
+    path = working_dir / '.gitmodules'
     try:
-        text = (await workspace.read_bytes(str(working_dir / '.gitmodules'))).decode('utf-8', errors='replace')
+        text = (await workspace.read_bytes(str(path))).decode('utf-8', errors='replace')
     except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
         return frozenset()
+    except OSError as error:
+        warnings.warn(
+            f'`RepoContext` could not read {path}: {error}. Nested instruction files are sent as data this run, not in'
+            " the application's voice.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return None
     paths: set[Path] = set()
     in_submodule = False
     for raw_line in text.splitlines():

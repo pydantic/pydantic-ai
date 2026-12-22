@@ -2596,6 +2596,27 @@ NESTED BODY
         result = await self._read_files(tmp_path, ['dep/one.py'])
         assert [Path(note.directory).name for note in self._note_parts(result.all_messages())] == ['dep']
 
+    async def test_a_gitmodules_that_cant_be_read_sends_nested_files_as_data(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without the record, a plain directory may be a submodule missing its marker, so nothing nested is surfaced
+        in the application's voice that run, and the user is warned instead of the run failing."""
+        _write(tmp_path / '.gitmodules', '[submodule "pkg"]\n\tpath = pkg\n')
+        _write(tmp_path / 'pkg' / 'AGENTS.md', 'PKG BODY')
+        _write(tmp_path / 'pkg' / 'one.py', 'one')
+        read_bytes = LocalWorkspaceBackend.read_bytes
+
+        async def denied(self: LocalWorkspaceBackend, path: str) -> bytes:
+            if path.endswith('.gitmodules'):
+                raise PermissionError(path)
+            return await read_bytes(self, path)
+
+        monkeypatch.setattr(LocalWorkspaceBackend, 'read_bytes', denied)
+        with pytest.warns(UserWarning, match='could not read'):
+            result = await self._read_files(tmp_path, ['pkg/one.py'])
+        notes = self._note_parts(result.all_messages())
+        assert [(Path(note.directory).name, type(note)) for note in notes] == [('pkg', ContextFilePart)]
+
     async def test_an_unreadable_gitmodules_records_no_submodules(self, tmp_path: Path) -> None:
         (tmp_path / '.gitmodules').mkdir()
         _write(tmp_path / 'pkg' / 'AGENTS.md', 'PKG BODY')
