@@ -27,6 +27,7 @@ from pydantic_ai.capabilities import (
     RawToolArgs,
     SetToolMetadata,
 )
+from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -97,9 +98,17 @@ def _in_flight_unavailable(ctx: RunContext[Any]) -> UserError | None:
 
 
 def _can_hold(ctx: RunContext[Any]) -> bool:
-    """Whether a result can be held back for an earlier call in this run, which needs the engine to track background
-    work: not on DBOS, which refuses `ctx.in_flight` for the whole run."""
-    return _in_flight_unavailable(ctx) is None
+    """Whether a result can be held back for an earlier call in this run, which needs calls running in the background.
+
+    Not on an engine that identifies each recorded unit by the order it starts in, like DBOS, Absurd or pgtask:
+    `ctx.in_flight` is refused there for the whole run, so every call runs in the foreground. Read from the engine
+    rather than by trying `ctx.in_flight`, so it gives the same answer as the run starts, before it has a registry.
+    """
+    # As the run starts, the context has no capability tree yet, so the agent's own engine is the run's.
+    durability = BaseDurabilityCapability.from_run_context(ctx) or (
+        BaseDurabilityCapability.from_agent(ctx.agent) if ctx.agent is not None else None
+    )
+    return durability is None or not durability.engine_spec.steps_identified_by_start_order
 
 
 def _foreground_reason(ctx: RunContext[Any]) -> str | None:
@@ -932,7 +941,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> BackgroundTools[AgentDepsT]:
         run = replace(self)
-        run._in_call_order = await delivers_in_call_order(ctx, can_hold=_can_hold(ctx))
+        run._in_call_order = await delivers_in_call_order(ctx, can_hold=self._needs_replay_patch(ctx, CALL_ORDER_PATCH))
         return run
 
     async def _background_mode(
