@@ -18,6 +18,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import Agent, AgentRunResult
+from pydantic_ai._capability_state import CapabilityStateValues
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, Instrumentation
 from pydantic_ai.durable_exec._capability_operation import collect_capability_operations
@@ -247,6 +248,8 @@ def _ctx() -> Any:
     # No run id: the whole history is the judged run, unless a test sets one.
     ctx.run_id = None
     ctx.in_flight = InFlightRegistry([])
+    # The run's capability state, which the hooks keep their trajectory in.
+    ctx._run_state = CapabilityStateValues()
     # What `enqueue` holds the judge's parts to: the operator authority of a judge that isn't lowered or wrapped.
     ctx.configure_mock(**{'_enqueue_attribution.return_value': (None, 'operator')})
     return ctx
@@ -1504,6 +1507,33 @@ class TestCadence:
         await agent.run('first')
         await agent.run('second')
         assert verdicts == []
+
+    async def test_each_registration_of_one_judge_counts_its_own_requests(self) -> None:
+        """Each registration of one instance keeps its own count, so each evaluates on the run's second request."""
+        prompts: list[str] = []
+
+        def judge_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            prompts.append(_all_user_text(messages))
+            return _all_good_response()
+
+        def main_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if sum(isinstance(message, ModelResponse) for message in messages) < 2:
+                return ModelResponse(parts=[ToolCallPart('work', {})])
+            return _text_response('done')
+
+        judge = TrajectoryJudge(model=FunctionModel(judge_fn), every=2)
+        agent = Agent(FunctionModel(main_fn), capabilities=[judge, judge])
+
+        @agent.tool
+        async def work(ctx: RunContext[None]) -> str:
+            for judge_work in ctx.in_flight.live(kind='trajectory_judge'):
+                await asyncio.wait_for(judge_work.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            return 'worked'
+
+        await agent.run('go')
+        # Both evaluated after the second request, whose history holds the first tool result. A shared count would have
+        # reached 2 on the first request, before any tool ran.
+        assert [prompt.count('worked') for prompt in prompts] == [1, 1]
 
 
 class TestFailureHandling:
