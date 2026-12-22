@@ -991,6 +991,17 @@ class ModelDefaults(AbstractCapability[DepsT]):
 
         return resolve
 
+    async def before_model_request(
+        self, ctx: RunContext[DepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        """Drop the persistent reasoning deadline beside a reasoning effort, which core refuses: the effort wins."""
+        settings = cast(dict[str, object], request_context.model_settings or {})
+        if settings.get('openai_reasoning_effort') is None or not settings.get('openai_reasoning_deadline'):
+            return request_context
+        return replace(
+            request_context, model_settings=cast(ModelSettings, {**settings, 'openai_reasoning_deadline': None})
+        )
+
 
 @dataclass
 class SavedContextWindows(AbstractCapability[DepsT]):

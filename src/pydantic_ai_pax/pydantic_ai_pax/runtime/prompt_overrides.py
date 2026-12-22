@@ -62,14 +62,9 @@ class PromptOverrides:
 
     @property
     def extra_settings(self) -> dict[str, JsonValue] | None:
-        """Per-turn effort override to merge above saved model settings, if any.
-
-        An OpenAI effort also turns persistent reasoning off for the turn, as the two can't be combined.
-        """
+        """Per-turn effort override to merge above saved model settings, if any."""
         if self.effort_key is None or self.effort is None:
             return None
-        if self.effort_key == 'openai_reasoning_effort':
-            return {self.effort_key: self.effort, 'openai_persistent_reasoning': False}
         return {self.effort_key: self.effort}
 
     def notice(self, *, session_model: str) -> str:

@@ -9,19 +9,17 @@ _ANTHROPIC_CACHE = ('anthropic_cache', 'anthropic_cache_instructions', 'anthropi
 
 
 def _covered(own: ModelSettings) -> set[str]:
-    """The provider-specific settings that would take precedence over a unified setting `own` sets, or conflict with its own.
+    """The provider-specific settings that would take precedence over a unified setting `own` sets.
 
     As each model's `_settings_overriding_thinking` and provider cache settings name them, for only the
     provider-specific settings Pax's defaults and saved settings produce: extend it when Pax saves another.
-    OpenAI's reasoning effort and deadline can't be combined, so either one in `own` drops the other.
+    An agent's own reasoning deadline also drops Pax's reasoning effort, which core refuses beside it.
     """
     covered: set[str] = set()
     if 'thinking' in own:
         covered |= {'openai_reasoning_effort', 'openai_reasoning_deadline', 'anthropic_thinking'}
         if isinstance(own['thinking'], str):
             covered.add('anthropic_effort')
-    if 'openai_reasoning_effort' in own:
-        covered.add('openai_reasoning_deadline')
     if 'openai_reasoning_deadline' in own:
         covered.add('openai_reasoning_effort')
     if 'thinking_summary' in own:
