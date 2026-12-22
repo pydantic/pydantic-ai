@@ -666,7 +666,7 @@ command or ! line, never before a command.
 For named validated fields, reuse FieldSource, FieldMenu and run_flow_async in
 field_menu.py rather than write another editor. SettingsSource in set_menu.py
 shows the adapter; model_menu.py uses the same editor for model settings. Tests
-inject Runners with scripted widget results (tests/menu_script.py). These are
+inject Runners with scripted widget results (tests/pax/menu_script.py). These are
 internal shell helpers, not a promise of a stable third-party UI API. Plugins do
 not currently receive CommandContext through PluginHost; do not invent host.context.
 
