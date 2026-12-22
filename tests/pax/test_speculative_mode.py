@@ -918,7 +918,7 @@ class TestWorkspaceMount:
             messages=[ModelRequest(parts=[notice])],
             conversation_id=host.conversation.conversation_id,
             workspace=Workspace(LocalWorkspaceBackend(tmp_path)),
-        ).with_capability_state()
+        )
         leaves: list[AbstractCapability[None]] = []
         async with AsyncExitStack() as stack:
             if isinstance(plugin.plugin, TimersPlugin):

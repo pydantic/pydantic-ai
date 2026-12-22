@@ -199,9 +199,6 @@ class _RunState:
     data_compaction: CompactionPart | None = None
     """The latest compaction in history when `pending_data` was last checked; a new one clears them."""
 
-    lowered: bool = False
-    """Whether this run reads instruction files below `'operator'` authority, which leaves out `_NESTED_PRECEDENCE`."""
-
     pending_dirs: set[str] = field(default_factory=set[str])
     """Directories whose Strategy 3 note is enqueued but not yet in history."""
 
@@ -452,6 +449,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     _loaded_file_labels: tuple[str, ...] | None = field(default=None, init=False, repr=False, compare=False)
     """Labels of files autoloaded during `before_run` (excluding the unloaded working-dir file), for inventory."""
 
+    # Not capability state: `for_run` sets it, and a value written there doesn't follow a copy the run makes of the
+    # capability afterwards (https://github.com/pydantic/pydantic-ai/issues/19532). That copy would start unlowered.
+    _lowered: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether this run reads instruction files below `'operator'` authority, which leaves out `_NESTED_PRECEDENCE`."""
+
     _sniff_traversal_tools: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -501,7 +503,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         run._loaded_file_labels = None
         # Known before `get_instructions`, which runs before `before_run`, without I/O: `for_run` mustn't reach the
         # workspace. `before_run` also looks for an `authority` mapping entry lowering files where nested traversal reads.
-        run._state(ctx).lowered = ctx.workspace.authority != 'operator'
+        run._lowered = ctx.workspace.authority != 'operator'
         return run
 
     async def _start_nested_traversal(self, ctx: RunContext[AgentDepsT], state: _RunState) -> None:
@@ -522,11 +524,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             await self._start_nested_traversal(ctx, state)
         workspace = ctx.workspace
         state.excluded_files = await self._resolve_excluded_files(workspace)
-        if self.nested_traversal and not state.lowered:
+        if self.nested_traversal and not self._lowered:
             # With any file below `'operator'` where nested traversal reads, the precedence sentence mustn't rank its
             # files over the operator's.
             root = str(await self._working_dir(state, workspace))
-            state.lowered = await lowest_authority_under(workspace, root) != 'operator'
+            self._lowered = await lowest_authority_under(workspace, root) != 'operator'
         if not self.autoload_instructions:
             self._loaded_file_labels = ()
             return
@@ -541,9 +543,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
                 loaded_labels.append(item.label)
             elif item.source == 'walk_up' and context_file.directory == working_dir:
                 state.unloaded_file = context_file
-                state.lowered = True
+                self._lowered = True
             else:
-                state.lowered = True
+                self._lowered = True
                 loaded_labels.append(item.label)
                 state.data_parts.append(
                     ContextFilePart(
@@ -634,7 +636,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         if not self.autoload_instructions and not self.nested_traversal:
             # Nothing depends on the run, so it stays static and inside the cached prefix. The precedence sentence
             # nested traversal adds depends on the levels `before_run` finds, after this is called.
-            return '\n\n'.join(self._static_instructions(lowered=False)) or None
+            return '\n\n'.join(self._static_instructions()) or None
 
         def instructions(ctx: RunContext[AgentDepsT]) -> str | None:
             return self._render_instructions(self._state(ctx))
@@ -649,21 +651,21 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     def _render_instructions(self, state: _RunState) -> str | None:
         parts: list[str] = []
         if state.context_files:
-            parts.extend(_render_instruction_sections(state.context_files, lowered=state.lowered))
+            parts.extend(_render_instruction_sections(state.context_files, lowered=self._lowered))
         if state.unloaded_file is not None:
             assert state.working_dir is not None, '`before_run` resolves it before loading files'
             # The label is built from the working directory and a configured filename, never from the repository's
             # text, so it can go in the instructions.
             label = context_file_label(state.unloaded_file.path, state.working_dir)
             parts.append(_UNLOADED_NOTE.format(label=label))
-        parts.extend(self._static_instructions(lowered=state.lowered))
+        parts.extend(self._static_instructions())
         return '\n\n'.join(parts) or None
 
-    def _static_instructions(self, *, lowered: bool) -> list[str]:
+    def _static_instructions(self) -> list[str]:
         parts: list[str] = []
         if self.inventory_tool_name in self.tools:
             parts.append(self._inventory_hint())
-        if self.nested_traversal and not lowered:
+        if self.nested_traversal and not self._lowered:
             # In operator voice, it would rank repository files nested deeper over the operator's own.
             parts.append(_NESTED_PRECEDENCE.format(names=', '.join(f'`{name}`' for name in self.filenames)))
         return parts

@@ -71,7 +71,7 @@ async def test_workspace_defaults_follow_platform_support(supported: bool, monke
     per_run, _sentences = loaded.capabilities
     assert isinstance(per_run, AbstractCapability)
     run = await cast('AbstractCapability[None]', per_run).for_run(
-        RunContext(deps=None, model=TestModel(), usage=RunUsage()).with_capability_state()
+        RunContext(deps=None, model=TestModel(), usage=RunUsage())
     )
     assert isinstance(run, RepoContext)
 
