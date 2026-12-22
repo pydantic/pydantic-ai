@@ -5528,7 +5528,19 @@ async def test_temporal_streamed_response_rejected_for_another_attempt_is_report
 
     assert all(in_activity for _, in_activity in _durability_handler_events)
     assert [event.event_kind for event, _ in _durability_handler_events] == snapshot(
-        ['part_start', 'final_result', 'part_end', 'model_response_rejected', 'part_start', 'final_result', 'part_end']
+        [
+            'model_response_start',
+            'part_start',
+            'final_result',
+            'part_end',
+            'model_response_end',
+            'model_response_rejected',
+            'model_response_start',
+            'part_start',
+            'final_result',
+            'part_end',
+            'model_response_end',
+        ]
     )
     rejected = next(event for event, _ in _durability_handler_events if isinstance(event, ModelResponseRejectedEvent))
     assert rejected.response.text == ANNOUNCEMENT

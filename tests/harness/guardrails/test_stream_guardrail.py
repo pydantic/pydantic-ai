@@ -877,7 +877,9 @@ class TestStreamGuardrail:
 
         ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
         guardrail = StreamGuardrail(guard=_redact_ssn)
-        released = [event async for event in guardrail.wrap_run_event_stream(ctx, stream=events())]
+        released = [
+            event async for event in guardrail.wrap_run_event_stream(ctx.attributed_to(guardrail), stream=events())
+        ]
         digests = [
             event.response.history_digest
             for event in released
@@ -962,7 +964,12 @@ class TestStreamGuardrail:
         async def screened_end(response: ModelResponse) -> ModelResponse:
             ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
             guardrail = StreamGuardrail(guard=_redact_ssn)
-            released = [event async for event in guardrail.wrap_run_event_stream(ctx, stream=events(response))]
+            released = [
+                event
+                async for event in guardrail.wrap_run_event_stream(
+                    ctx.attributed_to(guardrail), stream=events(response)
+                )
+            ]
             end = released[-1]
             assert isinstance(end, ModelResponseEndEvent) and end.response is not None
             return end.response

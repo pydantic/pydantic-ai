@@ -1817,7 +1817,19 @@ async def test_prefect_streamed_response_rejected_for_another_attempt_is_reporte
         ['Model Request (Streaming): announcing', 'Model Request (Streaming): answering']
     )
     assert [event.event_kind for event in _rejection_events] == snapshot(
-        ['part_start', 'final_result', 'part_end', 'model_response_rejected', 'part_start', 'final_result', 'part_end']
+        [
+            'model_response_start',
+            'part_start',
+            'final_result',
+            'part_end',
+            'model_response_end',
+            'model_response_rejected',
+            'model_response_start',
+            'part_start',
+            'final_result',
+            'part_end',
+            'model_response_end',
+        ]
     )
     rejected = next(event for event in _rejection_events if isinstance(event, ModelResponseRejectedEvent))
     assert rejected.response.text == ANNOUNCEMENT
