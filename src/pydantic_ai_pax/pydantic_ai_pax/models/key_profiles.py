@@ -71,8 +71,8 @@ KEY_VARIABLES = {
 }
 """Providers whose API key variables are not just `PROVIDER_API_KEY`."""
 
-KEYED_ELSEWHERE = ('github-copilot', 'openai-codex')
-"""Providers Pax builds from a GitHub Copilot or Codex sign-in, never a model's `api_key`."""
+KEYED_ELSEWHERE = ('claude-agent', 'github-copilot', 'openai-codex')
+"""Providers Pax builds from a Claude Code, GitHub Copilot or Codex sign-in, never a model's `api_key`."""
 
 
 class KeyedProvider(Protocol):
@@ -210,6 +210,8 @@ def build_provider(provider: str, *, key: str | None = None, base_url: str | Non
 
 def takes_endpoint(provider: str) -> bool:
     """Whether `build_provider` can send `provider:` models to a `base_url`, as plugin providers' cannot."""
+    if provider == 'claude-agent':
+        return False
     if provider.startswith('gateway/') or provider in (*COMPATIBLE, *DEPRECATED_CONNECTIONS):
         return True
     try:

@@ -201,20 +201,24 @@ def remember(
 def sign_out(store: SettingsStore, item: Account) -> str:
     """Forget the account and end its sign-in, unless `item.keeper` holds it.
 
+    A Claude Code profile stays listed when its logout fails, so signing out can be tried again.
     A `/keys` entry the connection referenced stays there, as other connections may use it; the message says so.
     """
     if not any((row.provider, row.profile) == (item.provider, item.profile) for row in store.accounts()):
         return f'{item.login} is only listed in accounts.list; there is nothing to sign out of.'
+    from pydantic_ai_pax.models import claude_code
+
+    message = ''
+    if item.plugin_login == claude_code.ACCOUNT and item.keeper is None:
+        try:
+            message = claude_code.logout(item.profile)
+        except UserError as exc:
+            return f'{item.login} is still signed in and stays in the list. {exc}'
     store.remove_account(provider=item.provider, profile=item.profile)
     if item.keeper is not None:
         return f'Removed {item.login} from the list. {item.keeper} keeps the sign-in; use its own logout to end it.'
-    if item.plugin_login is not None:
-        from pydantic_ai_pax.models import claude_code
-
-        try:
-            return claude_code.logout(item.profile)
-        except UserError as exc:
-            return f'Removed {item.login} from the list. {exc}'
+    if message:
+        return message
     name = account(item.provider, item.profile)
     key = _referenced_key(name)
     forget_connection(account=name)

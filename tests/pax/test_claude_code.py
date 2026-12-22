@@ -22,17 +22,19 @@ from rich.console import Console
 from termflow.tui import MenuItem
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.models import known_model_names
 from pydantic_ai_pax.auth import CodexAuth, login_command
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
 from pydantic_ai_pax.models import SignInCancelled, claude_code
 from pydantic_ai_pax.models.accounts import accounts, sign_out
-from pydantic_ai_pax.plugins.menus import Dialogs
+from pydantic_ai_pax.models.model_catalog import CLAUDE_AGENT_MODELS
 from pydantic_ai_pax.ui.menus.accounts_menu import AccountsMenu, account_key, accounts_settings_menu
 from tests.conftest import try_import
-from tests.pax.dialog_script import Confirm, Pick, ScriptedDialogs
+from tests.pax.dialog_script import Back, Confirm, Finish, Pick, ScriptedDialogs
 
 pytestmark = pytest.mark.subprocess(reason='drives a fake `claude` CLI as a real child process')
 
+ADDED = f'Added {len(CLAUDE_AGENT_MODELS)} Claude Code models.'
 FAKE_CLAUDE = """
 import json, os, sys
 from pathlib import Path
@@ -209,9 +211,7 @@ async def test_login_command_records_and_saves_the_claude_code_models(
     auth = CodexAuth(Console(file=io.StringIO()))
     message = await login_command([name], codex=auth, store=store)
     who = 'Claude Code' if profile is None else f'Claude Code profile {profile}'
-    assert message == f'{who} connected (user@example.com max). Use {prefix}MODEL. Added 7 Claude Code models.'
-    from pydantic_ai_pax.models.model_catalog import CLAUDE_AGENT_MODELS
-
+    assert message == f'{who} connected (user@example.com max). Use {prefix}MODEL. {ADDED}'
     assert sorted(store.models()) == sorted(prefix + name.partition(':')[2] for name in CLAUDE_AGENT_MODELS)
     assert [(row.plugin_login, row.profile) for row in store.accounts()] == [('claude-agent', profile)]
 
@@ -226,16 +226,22 @@ async def test_the_first_login_uses_the_claude_code_login_already_there(
     auth = CodexAuth(Console(file=io.StringIO()))
     assert await login_command(['claude-agent'], codex=auth, store=store) == (
         'Claude Code connected (mine@example.com). Use claude-agent:MODEL. '
-        'Run /login claude-agent again to switch accounts. Added 7 Claude Code models.'
+        f'Run /login claude-agent again to switch accounts. {ADDED}'
     )
     message = await login_command(['claude-agent'], codex=auth, store=store)
     assert message.startswith('Claude Code connected (user@example.com max).')
 
 
-def test_the_default_model_is_the_newest_fable_or_opus() -> None:
-    from pydantic_ai_pax.models.model_catalog import CLAUDE_AGENT_MODELS
+def test_claude_agent_offers_cores_anthropic_models() -> None:
+    anthropic = [name.partition(':')[2] for name in known_model_names() if name.startswith('anthropic:')]
+    assert anthropic
+    assert [name.partition(':')[2] for name in CLAUDE_AGENT_MODELS] == anthropic
+    assert {name.partition(':')[0] for name in CLAUDE_AGENT_MODELS} == {'claude-agent'}
 
-    assert claude_code.default_model(CLAUDE_AGENT_MODELS) == 'claude-agent:claude-opus-5-5'
+
+def test_the_default_model_is_the_newest_fable_or_opus() -> None:
+    newer_opus = ['claude-agent:claude-opus-5-5', 'claude-agent:claude-fable-5-2', 'claude-agent:claude-sonnet-6']
+    assert claude_code.default_model(newer_opus) == 'claude-agent:claude-opus-5-5'
     newer_fable = ['claude-agent:claude-fable-5-2', 'claude-agent:claude-opus-4-8']
     assert claude_code.default_model(newer_fable) == 'claude-agent:claude-fable-5-2'
     others = ['claude-agent:claude-sonnet-4-6', 'claude-agent:claude-haiku-5-5']
@@ -256,11 +262,11 @@ async def test_login_selects_the_latest_model_when_none_is_chosen(
         return True
 
     message = await login_command(['claude-agent'], codex=auth, store=store, select_default=select_default)
+    preferred = claude_code.default_model(CLAUDE_AGENT_MODELS)
     assert message == (
-        'Claude Code connected (user@example.com max). Use claude-agent:MODEL. '
-        'Added 7 Claude Code models. Selected claude-agent:claude-opus-5-5.'
+        f'Claude Code connected (user@example.com max). Use claude-agent:MODEL. {ADDED} Selected {preferred}.'
     )
-    assert picked == ['claude-agent:claude-opus-5-5']
+    assert picked == [preferred]
 
 
 def test_logout_signs_claude_code_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -513,52 +519,33 @@ def test_the_model_needs_the_claude_agent_extra(monkeypatch: pytest.MonkeyPatch)
         claude_code.model('claude-agent:claude-opus-5-5')
 
 
-class FakeDialogs:
-    def __init__(self, *, cancelled: bool = False) -> None:
-        self.cancelled = cancelled
-        self.title = ''
-        self.shown: list[str] = []
-
-    async def wait(
-        self,
-        *,
-        title: str,
-        description: str,
-        task: Callable[[Callable[[str], None]], Awaitable[object]],
-    ) -> bool:
-        self.title = title
-        if self.cancelled:
-            return False
-        await task(self.shown.append)
-        return True
-
-
 async def test_login_through_dialogs_shows_the_link_and_finishes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_claude(tmp_path, monkeypatch)
     monkeypatch.setenv('FAKE_AUTO', '1')
-    dialogs = FakeDialogs()
-    message = await claude_code.login(console=Console(file=io.StringIO()), dialogs=cast(Dialogs, dialogs))
+    dialogs = ScriptedDialogs([Finish()])
+    message = await claude_code.login(console=Console(file=io.StringIO()), dialogs=dialogs)
     assert message == 'Claude Code connected (user@example.com max). Use claude-agent:MODEL.'
-    assert dialogs.title == 'Signing in to Claude Code'
-    assert any('https://claude.com/cai/oauth/authorize' in shown for shown in dialogs.shown)
+    [asked] = dialogs.asked
+    assert asked.title == 'Signing in to Claude Code'
+    assert any('https://claude.com/cai/oauth/authorize' in shown for shown in asked.shown)
 
 
 async def test_dialogs_cancelling_the_waiting_screen_cancels_the_sign_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_claude(tmp_path, monkeypatch)
-    dialogs = FakeDialogs(cancelled=True)
-    message = await claude_code.login(console=Console(file=io.StringIO()), dialogs=cast(Dialogs, dialogs))
+    message = await claude_code.login(console=Console(file=io.StringIO()), dialogs=ScriptedDialogs([Back()]))
     assert message == claude_code.CANCELLED
+    assert not (await to_thread.run_sync(claude_code.status)).loggedIn
 
 
 async def test_dialogs_sign_in_without_a_link_reports_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_claude(tmp_path, monkeypatch)
     monkeypatch.setenv('FAKE_NO_URL', '1')
     with pytest.raises(UserError, match=r'(no link here|showed no sign-in link within 30 seconds)'):
-        await claude_code.login(console=Console(file=io.StringIO()), dialogs=cast(Dialogs, FakeDialogs()))
+        await claude_code.login(console=Console(file=io.StringIO()), dialogs=ScriptedDialogs([Finish()]))
 
 
 async def test_a_terminal_sign_in_without_a_link_reports_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -607,6 +594,19 @@ def test_claude_command_finds_a_cli_in_its_usual_locations(monkeypatch: pytest.M
     monkeypatch.setattr(Path, 'is_file', always_a_file)
     (found,) = claude_code.claude_command()
     assert Path(found).name in ('claude', 'claude.exe')
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows has one location')
+@pytest.mark.parametrize('location', ['node_modules/.bin/claude', '.yarn/bin/claude'])
+def test_claude_command_looks_where_the_sdk_does(
+    location: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(claude_code, '_bundled_cli', lambda: None)
+    monkeypatch.setattr(claude_code.shutil, 'which', no_which)
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    (tmp_path / location).parent.mkdir(parents=True)
+    (tmp_path / location).touch()
+    assert claude_code.claude_command() == [str(tmp_path / location)]
 
 
 def test_bundled_cli_is_found_in_the_sdk_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -771,12 +771,21 @@ async def test_login_timeout_stops_claude(mode: str, monkeypatch: pytest.MonkeyP
         return running
 
     monkeypatch.setattr(claude_code, 'start_login', start)
-    dialogs = cast(Dialogs, FakeDialogs()) if mode == 'dialogs' else None
+    dialogs = ScriptedDialogs([Finish()]) if mode == 'dialogs' else None
     error = 'showed no sign-in link' if mode == 'no-link' else 'Claude Code login timed out'
     with pytest.raises(UserError, match=error):
         await claude_code.login(console=Console(file=io.StringIO()), dialogs=dialogs)
     assert process.terminated
     assert closed.is_set() == (mode == 'terminal')
+
+
+def test_a_code_pasted_after_claude_code_exited_is_dropped() -> None:
+    class Closed(io.StringIO):
+        def write(self, text: str) -> int:
+            raise BrokenPipeError
+
+    process = SimpleNamespace(stdin=Closed())
+    claude_code.RunningLogin(cast(subprocess.Popen[str], process)).send('late-code')
 
 
 def test_strip_removes_osc8_links_and_control_sequences() -> None:
@@ -907,17 +916,16 @@ def test_sign_out_of_a_claude_agent_profile_reports_a_logout_failure(
     store.add_account(StoredAccount(provider='claude-agent', profile='work', plugin_login='claude-agent'))
     (item,) = accounts(store)
     assert sign_out(store, item) == (
-        'Removed claude-agent@work from the list. claude auth logout failed: cannot log out'
+        'claude-agent@work is still signed in and stays in the list. claude auth logout failed: cannot log out'
     )
+    assert accounts(store) == [item]
 
 
 def test_check_installed_accepts_claude_agent_when_the_sdk_is_there(monkeypatch: pytest.MonkeyPatch) -> None:
     from pydantic_ai_pax.models import model_catalog
 
     monkeypatch.setitem(sys.modules, 'claude_agent_sdk', ModuleType('claude_agent_sdk'))
-    monkeypatch.setitem(
-        sys.modules, 'pydantic_ai.providers.claude_agent', ModuleType('pydantic_ai.providers.claude_agent')
-    )
+    monkeypatch.setitem(sys.modules, 'pydantic_ai.models.claude_agent', ModuleType('pydantic_ai.models.claude_agent'))
     model_catalog.check_installed('claude-agent:claude-opus-5-5')
 
 
@@ -925,6 +933,20 @@ def test_check_installed_says_how_to_install_the_claude_agent_sdk(monkeypatch: p
     from pydantic_ai_pax.models import model_catalog
 
     monkeypatch.setitem(sys.modules, 'claude_agent_sdk', None)
+    with pytest.raises(ValueError, match='login claude-agent'):
+        model_catalog.check_installed('claude-agent:claude-opus-5-5')
+
+
+def test_check_installed_refuses_an_sdk_sign_in_would_replace(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pydantic_ai_pax.models import model_catalog
+
+    monkeypatch.setitem(sys.modules, 'claude_agent_sdk', ModuleType('claude_agent_sdk'))
+    monkeypatch.setitem(sys.modules, 'pydantic_ai.models.claude_agent', ModuleType('pydantic_ai.models.claude_agent'))
+    monkeypatch.setitem(
+        sys.modules, 'pydantic_ai.providers.claude_agent', ModuleType('pydantic_ai.providers.claude_agent')
+    )
+    monkeypatch.setattr(claude_code, '_sdk_from_pax', lambda: True)
+    monkeypatch.setattr(claude_code, 'sdk_requirements', lambda: ['claude-agent-sdk>=99'])
     with pytest.raises(ValueError, match='login claude-agent'):
         model_catalog.check_installed('claude-agent:claude-opus-5-5')
 

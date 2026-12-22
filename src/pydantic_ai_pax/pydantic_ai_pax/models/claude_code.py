@@ -92,7 +92,7 @@ _RESTART = (
 )
 """Raised when an install replaced the SDK this process already imported, which it keeps using until it restarts."""
 _LATEST_FAMILIES = ('claude-fable-', 'claude-opus-')
-"""Claude model families twice as new as the rest: the newest of these is the one a sign-in selects."""
+"""The model families a sign-in prefers: it selects the newest of these, else the newest model."""
 
 
 def sdk_dir() -> Path:
@@ -295,6 +295,8 @@ def claude_command() -> list[str]:
             Path.home() / '.npm-global/bin/claude',
             Path('/usr/local/bin/claude'),
             Path.home() / '.local/bin/claude',
+            Path.home() / 'node_modules/.bin/claude',
+            Path.home() / '.yarn/bin/claude',
             Path.home() / '.claude/local/claude',
         ]
     )

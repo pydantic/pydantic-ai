@@ -1386,6 +1386,7 @@ SDK_FILE = 'claude-agent/site-packages/claude_agent_sdk/__init__.py'
 
 
 def test_the_claude_agent_sdk_pax_installs_is_protected_under_both_folder_names(state_home: Path) -> None:
+    """Not a VCR test: `protected_paths` only builds local paths, with no model request."""
     folder = sdk_dir().parent
     assert folder.parent == state_home
     assert {str(folder), str(state_home.parent / 'pydantic-clai2' / folder.name)} <= set(protected_paths())

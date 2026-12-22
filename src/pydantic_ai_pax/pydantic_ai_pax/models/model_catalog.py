@@ -34,16 +34,7 @@ CODEX_MODELS = tuple(
     )
 )
 CLAUDE_AGENT_MODELS = tuple(
-    f'claude-agent:{model}'
-    for model in (
-        'claude-fable-5-2',
-        'claude-haiku-4-5',
-        'claude-haiku-5-5',
-        'claude-opus-4-8',
-        'claude-opus-5-5',
-        'claude-sonnet-4-6',
-        'claude-sonnet-5-5',
-    )
+    f'claude-agent:{name.removeprefix("anthropic:")}' for name in known_model_names() if name.startswith('anthropic:')
 )
 """Claude models Claude Code can run, offered in the catalog and setting completions."""
 
@@ -77,17 +68,13 @@ def check_installed(name: str) -> None:
     """
     provider = provider_of(name)
     if provider == 'claude-agent':
-        claude_code.add_sdk_path()
-        try:
-            import_module('claude_agent_sdk')
-            import_module('pydantic_ai.providers.claude_agent')
-        except ImportError as exc:
+        if not claude_code.sdk_installed():
             where = f'the Python Pax runs on ({sys.executable})'
             raise ValueError(
-                f'Cannot use {name}: the Claude Agent SDK is not installed in {where}. '
+                f'Cannot use {name}: {where} has no Claude Agent SDK that fits its pydantic-ai-slim. '
                 'Run /login claude-agent to install it there, '
                 'or `pip install "pydantic-ai-slim[claude-agent]"`.'
-            ) from exc
+            )
         return
     try:
         infer_provider_class('openai-chat' if provider in hosted.ENDPOINTS else provider)

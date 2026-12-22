@@ -1,6 +1,7 @@
 """Model-aware choices, native request settings, and custom parameter editing."""
 
 import json
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -395,9 +396,24 @@ async def test_claude_native_thinking_reaches_request(name: str, mode: str) -> N
         assert bodies[0]['max_tokens'] == 64000
 
 
-def test_claude_agent_thinking_settings() -> None:
+@pytest.mark.parametrize('sdk', ['installed', 'missing'])
+def test_claude_agent_offers_no_connection_settings(sdk: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: listing a model's settings makes no provider request."""
+    if sdk == 'missing':
+        monkeypatch.setitem(sys.modules, 'pydantic_ai.providers.claude_agent', None)
+    assert not {'api_key', 'base_url'} & set(model_options(model='claude-agent:claude-opus-5-5'))
+
+
+@pytest.mark.parametrize(
+    ('model', 'effort', 'defaults'),
+    [
+        ('claude-agent:claude-opus-5-5', True, {'thinking': True}),
+        ('claude-agent:claude-haiku-4-5', False, {}),
+    ],
+)
+def test_claude_agent_thinking_settings(model: str, effort: bool, defaults: dict[str, JsonValue]) -> None:
+    """Not a VCR test: these settings come from the model's profile, with no provider request."""
     from pydantic_ai_pax.models.model_settings import claude_defaults
 
-    model = 'claude-agent:claude-opus-5-5'
-    assert 'anthropic_effort' in model_options(model=model)
-    assert claude_defaults(model=model) == {'thinking': True}
+    assert ('anthropic_effort' in model_options(model=model)) == effort
+    assert claude_defaults(model=model) == defaults
