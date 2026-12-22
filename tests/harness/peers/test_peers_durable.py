@@ -186,7 +186,7 @@ async def test_a_copy_loaded_mid_run_keeps_its_claim_through_a_suspension() -> N
         raise _FakeSuspendError('parked waiting for external event')
 
     # Receive-only, as the suspension test above: the claim is what's under test.
-    peers = Peers[None](net, address='bob', tools=(), defer_loading=True, description='Receive messages.')
+    peers = Peers(net, address='bob', tools=(), defer_loading=True, description='Receive messages.')
     agent = Agent(
         FunctionModel(model, stream_function=_stream_fn(model)),
         name='bob',
