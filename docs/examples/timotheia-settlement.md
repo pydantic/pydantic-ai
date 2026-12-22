@@ -18,7 +18,7 @@ Demonstrates:
 
 ```python {title="timotheia_settlement.py" run_agent="agent"}
 import re
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel, Field
@@ -58,7 +58,7 @@ class SettlementPlan(BaseModel):
     )
     summary: str = Field(description='Why this recipe fits, in one or two sentences')
     next_steps: list[str] = Field(description='Concrete steps to set the deal up')
-    requires_human_approval: bool = Field(
+    requires_human_approval: Literal[True] = Field(
         default=True,
         description='Always true: a human approves before anything is signed or paid',
     )
