@@ -629,8 +629,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     `reloadable=False`.
 
     Not a constructor argument, so it isn't part of agent specs either: a capability only application code can
-    load needs that code. Pass it to [`Capability`][pydantic_ai.capabilities.Capability], declare it as a field
-    with a default of `False` on a subclass, or set it on the instance.
+    load needs that code. Pass it to [`Capability`][pydantic_ai.capabilities.Capability], declare
+    `model_loadable: bool = field(default=False, init=False)` on a dataclass subclass, or set it on the instance. A
+    subclass that declares it as a plain field with a default makes it a constructor argument, and so part of specs.
 
     Wrapping, merging and copying keep it: a wrapper that adopts the wrapped capability's `id` adopts this too,
     one with an `id` of its own over a capability with `model_loadable=False` gets `False`, capabilities merged

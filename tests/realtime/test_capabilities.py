@@ -65,6 +65,7 @@ from pydantic_ai.messages import (
     CustomEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
+    InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -659,6 +660,46 @@ async def test_seeded_history_keeps_a_loaded_capabilitys_instructions() -> None:
     model = _RecordingModel()
     await _drain(Agent(instructions='Be helpful.'), model, message_history=history)
     assert model.instructions == 'Be helpful.'
+
+
+async def test_seeded_history_does_not_state_a_host_only_capabilitys_instructions() -> None:
+    """A model's load in the seeded history, from before the capability was made host-only, doesn't load it.
+
+    The history holds the `load_capability` exchange and the `InstructionDeltaPart` stating its instructions, but only
+    application code can load it now, so the session doesn't send its instructions, as a standard run doesn't.
+    """
+
+    class Pirate(AbstractCapability[None]):
+        id = 'pirate'
+        defer_loading = True
+
+        def get_description(self) -> str:
+            return 'Talk like a pirate.'
+
+        def get_instructions(self) -> str | None:
+            return 'Speak like a pirate at all times.'
+
+    def load_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'pirate'})])
+        return ModelResponse(parts=[TextPart('Arr.')])
+
+    result = await Agent(FunctionModel(load_then_answer), deps_type=type(None), capabilities=[Pirate()]).run('Hello.')
+    history = result.all_messages()
+    assert any(isinstance(part, LoadCapabilityReturnPart) for message in history for part in message.parts)
+    assert any(
+        isinstance(part, InstructionDeltaPart) and part.content == 'Speak like a pirate at all times.'
+        for message in history
+        for part in message.parts
+    )
+
+    host_only = Pirate()
+    host_only.model_loadable = False
+    model = _RecordingModel()
+    await _drain(Agent(instructions='Be helpful.'), model, capabilities=[host_only], message_history=history)
+    assert model.instructions == 'Be helpful.'
+    assert model.tools is not None
+    assert not any(tool.name == 'load_capability' for tool in model.tools)
 
 
 _REDACTED = ModelRequest(parts=[UserPromptPart('[redacted]')])

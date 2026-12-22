@@ -91,6 +91,7 @@ from .._capability_loads import deferred_capability_ids, keep_revocations_after_
 from .._capability_state import CapabilityStateValues
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
 from .._deferred_capabilities import (
+    host_only_capability_ids,
     is_host_only,
     registered_loaded_capability_ids,
     without_client_loads_of_host_only,
@@ -7016,11 +7017,15 @@ def _session_loaded_capability_ids(
     """The deferred capabilities a realtime session's seeded history loaded, whose instructions join the session's.
 
     Those below operator authority are left out, as are the eager ones below it: a session has no channel to send them
-    as data, and they must never reach it as instructions. A warning names them.
+    as data, and they must never reach it as instructions. A warning names them. A `load_capability` exchange for
+    one only application code can load doesn't load it, here as in the session's loaded set.
     """
+    stated = _instructions.LoadedInstructionValues.of(
+        message_history or (), host_only=host_only_capability_ids(run_context.capabilities)
+    ).stated_in_history
     loaded = [
         (capability_id, capability)
-        for capability_id in _instructions.LoadedInstructionValues.of(message_history or ()).stated_in_history
+        for capability_id in stated
         if (capability := run_context.capabilities.get(capability_id)) is not None and capability.defer_loading is True
     ]
     ids = [

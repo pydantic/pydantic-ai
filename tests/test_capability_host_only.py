@@ -7,7 +7,7 @@ code, and inspect the catalog, tools and history the agent offers on each reques
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from typing import Any
 
 import pytest
@@ -491,10 +491,10 @@ class _Runbook(AbstractCapability[None]):
 
 @dataclass
 class _HostOnlyRunbook(_Runbook):
-    """A `_Runbook` only application code can load, by its field default."""
+    """A `_Runbook` only application code can load, by its field default, which stays out of the constructor."""
 
     defer_loading: bool = True
-    model_loadable: bool = False
+    model_loadable: bool = field(default=False, init=False)
 
 
 @pytest.mark.parametrize('host_only_first', [True, False])
@@ -524,8 +524,12 @@ def test_a_wrapper_adopts_model_loadable_with_defer_loading() -> None:
 
 
 async def test_a_subclass_field_default_makes_a_capability_host_only() -> None:
-    """`model_loadable` isn't a constructor argument, but a subclass can declare it as a field with a default."""
+    """`model_loadable` isn't a constructor argument, but a subclass can declare a non-init field with a default.
+
+    Left out of the constructor, it stays out of the subclass's spec too.
+    """
     assert _HostOnlyRunbook().model_loadable is False
+    assert not any(f.name == 'model_loadable' and f.init for f in fields(_HostOnlyRunbook))
     script = Script([])
     await script.agent(_refunds(), _HostOnlyRunbook()).run('Hello')
 
