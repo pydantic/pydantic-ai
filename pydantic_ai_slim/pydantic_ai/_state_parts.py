@@ -311,11 +311,15 @@ def default_change(previous: StatePart, content: str | StructuredContent) -> str
     return '\n'.join(difflib.unified_diff(before_lines, after_lines, 'before', 'after', lineterm='', n=2))
 
 
-def change_format(part: StatePart) -> ChangeFormat | None:
-    """The format of `part`'s stored change: a unified diff starts with its `--- before` header, a JSON Patch with `[`."""
-    if part.change is None:
-        return None
-    if type(part).render_change is not StatePart.render_change:
+def change_format(previous: StatePart, part: StatePart) -> ChangeFormat:
+    """The format of `part`'s change from `previous`: a unified diff starts with `--- before`, a JSON Patch with `[`.
+
+    A `render_change` override's change is `'custom'`, unless it's the default change, as `super().render_change()`
+    returns: then it's labelled as the diff or JSON Patch it is.
+    """
+    assert part.change is not None
+    overridden = type(part).render_change is not StatePart.render_change
+    if overridden and part.change != default_change(previous, part.content):
         return 'custom'
     return 'diff' if part.change.startswith('--- before') else 'json-patch'
 
@@ -415,7 +419,7 @@ def _statement(previous: _state.Statement | None, fold: StateFold, wanted: State
     if change is None:
         return replace(wanted, base_hash=None, change=None)
     candidate = replace(wanted, base_hash=previous.hash, change=change)
-    shown = _RenderedStatePart.of(candidate, form=change_format(candidate) or 'diff')
+    shown = _RenderedStatePart.of(candidate, form=change_format(prior, candidate))
     if _rendered_length(shown) < _rendered_length(wanted):
         if (key := _change_key(prior, candidate, change)) is not None:
             _remember_change(key, True)
@@ -439,9 +443,10 @@ def record_state(
     """Record on `targets` what the model needs to be told about its state keys, for the request being sent.
 
     `statements` are the keys the capabilities state this request and `producers` every capability that states state,
-    by id, and `owners` the ids of every capability the agent has, loaded or not, or `None` to take every capability a
-    statement names as still there. Besides those, a `StatePart` enqueued during the step and already in `targets` is a
-    statement too, unless its capability states the key itself: the capability's value is current.
+    or that defers loading and isn't loaded, by id, and `owners` the ids of every capability the agent has, loaded or
+    not, or `None` to take every capability a statement names as still there. Besides those, a `StatePart` enqueued
+    during the step and already in `targets` is a statement too, unless its capability states the key itself: the
+    capability's value is current.
 
     Per key, a statement whose text and authority are what the model last received, in `messages`' post-compaction
     window, records nothing. Otherwise a statement is recorded with the change from the earlier one when that's
@@ -682,6 +687,29 @@ def restate_state_hooks_dropped(
         again = _fresh(last, content=None if last.withdrawn else last.content)
         if _needs_statement(again, visible.values.statements.get(key), visible.parts.get(key), live=False):
             changes.append(again)
+    if changes:
+        for target in targets:
+            target.parts = placed(target.parts, changes)
+
+
+def withdraw_state_of(
+    persisted: Sequence[ModelMessage], targets: Sequence[ModelRequest], capability_ids: Collection[str]
+) -> None:
+    """Withdraw on `targets` each live key whose latest statement in `persisted` one of `capability_ids` made.
+
+    For the capabilities a hook unloaded after `record_state` recorded the request's state, while they were still
+    loaded: their keys are withdrawn on the request the unload is recorded on, as their instructions are, rather than on
+    the next one. A key no capability stated, or that another capability stated last, isn't touched.
+    """
+    if not may_hold_state(persisted):
+        return
+    history = StateFold.of(persisted, window=False)
+    live = history.values.live()
+    changes: list[ModelRequestPart] = [
+        _fresh(last, content=None)
+        for key, last in history.parts.items()
+        if key in live and last.capability_id in capability_ids
+    ]
     if changes:
         for target in targets:
             target.parts = placed(target.parts, changes)
@@ -1054,16 +1082,15 @@ def _projected(part: StatePart, last: dict[StateKey, StatePart], ended: set[int]
     previous = fold.apply(part)
     if part.withdrawn:
         return _RenderedStatePart.of(part, form='full') if previous is not None and previous.text is not None else None
-    form = change_format(part)
     # The stored change is bound to both ends: the earlier statement it was computed against (`base_hash`) and the
     # value it leads to. A hook that replaced `content`, such as a redaction, leaves a change that no longer describes it.
     if (
-        form is not None
+        part.change is not None
         and previous is not None
         and previous.hash == part.base_hash
         and previous.authority == effective_authority(part)
     ):
         assert prior is not None  # the fold holds a statement's part with its text
         if _stored_change_holds(prior, part):
-            return _RenderedStatePart.of(part, form=form)
+            return _RenderedStatePart.of(part, form=change_format(prior, part))
     return _RenderedStatePart.of(part, form='full')

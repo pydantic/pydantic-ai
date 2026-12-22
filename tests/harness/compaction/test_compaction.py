@@ -12,7 +12,7 @@ import time
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from unittest.mock import AsyncMock, patch
@@ -6182,6 +6182,16 @@ class _BoardPart(
     board_id: str
 
 
+@dataclass(kw_only=True)
+class _ModePart(
+    InstructionCapabilityPart,
+    namespace='test_pinning',
+    name='mode',
+    compaction_survival=CompactionSurvival(keep_latest_by=('slot',)),
+):
+    slot: str
+
+
 def _boards(messages: list[ModelMessage]) -> list[str]:
     return [
         f'{part.board_id}: {part.content}'
@@ -6248,6 +6258,35 @@ class TestSurvivingPartsArePinned:
         assert [
             part.content for message in result for part in message.parts if isinstance(part, MemorySnapshotPart)
         ] == ['- newer']
+
+    async def test_a_sliding_window_leaves_an_older_part_out_of_the_first_user_message_it_keeps(self) -> None:
+        """The first user message a sliding window keeps loses a part of a key whose latest part was dropped.
+
+        The latest is added again ahead of that message, so an older one left in it would be what the model reads last.
+        """
+        older = _ModePart(slot='s', content='MODE=OLD', source=OperatorSource())
+        newer = _ModePart(slot='s', content='MODE=NEW', source=OperatorSource())
+        newer = dataclasses.replace(newer, timestamp=older.timestamp + timedelta(seconds=5))
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('start'), older]),
+            _assistant('x'),
+            ModelRequest(parts=[UserPromptPart('more'), newer]),
+            _assistant('y'),
+            _user('go'),
+        ]
+
+        result = await compacted(SlidingWindowCompaction(keep_messages=1), history)
+
+        # The note, the latest part in a request of its own, then the kept first user message and the tail.
+        assert [[type(part).__name__ for part in message.parts] for message in result] == [
+            ['CompactionPart'],
+            ['_ModePart'],
+            ['UserPromptPart'],
+            ['UserPromptPart'],
+        ]
+        assert [
+            part.content for message in result for part in message.parts if isinstance(part, _ModePart | UserPromptPart)
+        ] == ['MODE=NEW', 'start', 'go']
 
     async def test_a_memory_snapshot_stored_without_a_policy_is_still_kept(self) -> None:
         """A snapshot an earlier release stored has no `compaction_survival`, so core doesn't keep it, but the strategies do.
@@ -6323,6 +6362,77 @@ def _recording_summarizer(prompts: list[str], output: str = 'THE SUMMARY') -> Fu
         return ModelResponse(parts=[TextPart(content=output)])
 
     return FunctionModel(model_fn)
+
+
+async def test_the_summarizer_isnt_shown_a_dynamic_system_prompt_a_kept_one_replaced() -> None:
+    """A `context_id` prompt replaced by a later one in the message the compaction keeps no longer applies.
+
+    So the summarizer, which reads only the older messages, isn't shown it as one that does.
+    """
+    prompts: list[str] = []
+    history: list[ModelMessage] = [
+        _user('start'),
+        _assistant('x'),
+        ModelRequest(
+            parts=[SystemPromptPart('Answer in French.', context_id='system_prompt:lang'), UserPromptPart('more')]
+        ),
+        _assistant('y'),
+        ModelRequest(
+            parts=[SystemPromptPart('Answer in Dutch.', context_id='system_prompt:lang'), UserPromptPart('go')]
+        ),
+    ]
+
+    await compacted(SummarizingCompaction(model=_recording_summarizer(prompts), keep_messages=1), history)
+
+    [prompt] = prompts
+    assert 'more' in prompt
+    assert 'French' not in prompt
+
+
+async def test_the_relevance_judge_and_summarizer_arent_shown_a_dynamic_system_prompt_a_kept_one_replaced() -> None:
+    """Neither the judge, which reads one step at a time, nor the summarizer of the steps it reduces is shown it."""
+    judge_prompts: list[str] = []
+    summary_prompts: list[str] = []
+
+    def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        judge_prompts.append(
+            '\n'.join(
+                _part_text(part)
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, UserPromptPart)
+            )
+        )
+        arguments = {'needed_verbatim': 0.05, 'still_matters': 0.9}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, arguments)])
+
+    history: list[ModelMessage] = [
+        _user('start'),
+        _assistant('x'),
+        ModelRequest(
+            parts=[SystemPromptPart('Answer in French.', context_id='system_prompt:lang'), UserPromptPart('more')]
+        ),
+        _assistant('y'),
+        _user('go'),
+        _assistant('z'),
+        ModelRequest(
+            parts=[SystemPromptPart('Answer in Dutch.', context_id='system_prompt:lang'), UserPromptPart('last')]
+        ),
+    ]
+    compaction = RelevanceCompaction(
+        FunctionModel(judge),
+        target_tokens=1,
+        keep_tokens=1,
+        summarizer=SummarizingCompaction(model=_recording_summarizer(summary_prompts)),
+    )
+
+    await compacted(compaction, history)
+
+    assert judge_prompts and all('French' not in prompt for prompt in judge_prompts)
+    [summary_prompt] = summary_prompts
+    assert 'more' in summary_prompt
+    assert 'French' not in summary_prompt
 
 
 async def test_the_summarizer_isnt_shown_a_rewrite_value_a_kept_statement_replaced() -> None:
