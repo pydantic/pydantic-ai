@@ -5988,11 +5988,10 @@ class CapabilityPart:
 
     origin_run_id: Annotated[str | None, pydantic.Field(exclude_if=lambda run_id: run_id is None)] = None
     """The [`run_id`][pydantic_ai.messages.ModelRequest.run_id] of the run that recorded the part, once a compaction has
-    added it again.
+    added it again, for a kind whose [`lifetime`][pydantic_ai.messages.CompactionSurvival.lifetime] is `'run'`.
 
-    `None` until then: the part's run is that of the message it's in. Set when a compaction adds the part again, so a
-    kind whose [`compaction_survival`][pydantic_ai.messages.CompactionSurvival.lifetime] is `'run'` stops being kept
-    after its run, wherever the part ends up. Never sent to the model.
+    `None` until then, and on every other part: the part's run is that of the message it's in. Set when a compaction
+    adds the part again, so the part stops being kept after its run, wherever it ends up. Never sent to the model.
     """
 
     rendering: CapabilityPartRendering = field(default_factory=CapabilityPartRendering)

@@ -505,7 +505,7 @@ def keep_surviving_parts(
 
     A part of a kind whose `lifetime` is `'run'` is added again only while its run, *run_id*, is the one recording
     it: its `origin_run_id`, or else the `run_id` of the message it's in. A part added again carries its run as its
-    `origin_run_id`, so it keeps it wherever it ends up.
+    `origin_run_id`, so it keeps it wherever it ends up. Any other part is added again as the same object.
     """
     origins = _origin_run_ids(original)
     window = post_compaction_window(compacted)
@@ -523,12 +523,17 @@ def keep_surviving_parts(
     ]
     if not dropped:
         return compacted
-    restored = [
-        part if part.origin_run_id is not None else replace(part, origin_run_id=origins.get(part.record_id))
-        for part in dropped
-    ]
+    restored = [_with_origin_run_id(part, origins.get(part.record_id)) for part in dropped]
     index = _insert_index(compacted, kept_from)
     return [*compacted[:index], ModelRequest(parts=[*restored]), *compacted[index:]]
+
+
+def _with_origin_run_id(part: CapabilityPart, origin_run_id: str | None) -> CapabilityPart:
+    """*part* carrying the run that recorded it, if its kind is kept only for that run and it doesn't carry it yet."""
+    survival = part.compaction_survival
+    if survival is None or survival.lifetime == 'conversation' or part.origin_run_id is not None:
+        return part
+    return replace(part, origin_run_id=origin_run_id)
 
 
 def _origin_run_ids(messages: Sequence[ModelMessage]) -> dict[str, str | None]:

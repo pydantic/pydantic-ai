@@ -396,14 +396,21 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
         unset |= _unset_newer_tool_definition_fields(obj)
     if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
         unset.add('answered_by')
-    if isinstance(obj, CapabilityPart) and obj.compaction_survival is None:
-        # A set policy stays in the key: it decides which parts later requests carry after a compaction.
-        unset.add('compaction_survival')
-    if isinstance(obj, CompactionSurvival) and obj.lifetime == 'conversation':
-        unset.add('lifetime')
+    unset |= _unset_compaction_survival_fields(obj)
     if isinstance(obj, _CapabilityInstructionPart):
         unset |= _unset_lowered_system_prompt_fields(obj)
     return frozenset(unset)
+
+
+def _unset_compaction_survival_fields(obj: object) -> set[str]:
+    """The fields of `_unset_newer_fields` that compaction survival added, to a capability part and to its policy."""
+    if isinstance(obj, CapabilityPart) and obj.compaction_survival is None:
+        # A set policy stays in the key: it decides which parts later requests carry after a compaction.
+        return {'compaction_survival'}
+    if isinstance(obj, CompactionSurvival) and obj.lifetime == 'conversation':
+        # A part kept only for its run stays in the key: a later run's requests leave it out.
+        return {'lifetime'}
+    return set()
 
 
 def _unset_lowered_system_prompt_fields(part: _CapabilityInstructionPart) -> set[str]:

@@ -4325,9 +4325,7 @@ async def test_a_run_scoped_part_from_another_run_does_not_survive_a_compaction(
 def test_the_lifetime_and_origin_run_are_stored_only_when_set():
     """Parts of a conversation-scoped kind, never added again, serialize as before both fields existed."""
     restored = replace(_LoadedFilesPart(content='files', source=OperatorSource()), origin_run_id='first')
-    dumped = ModelMessagesTypeAdapter.dump_python(
-        [ModelRequest(parts=[_board('a', 'a v1'), restored])], mode='json'
-    )
+    dumped = ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[_board('a', 'a v1'), restored])], mode='json')
     board, files = dumped[0]['parts']
     assert 'origin_run_id' not in board and 'lifetime' not in board['compaction_survival']
     assert files['origin_run_id'] == 'first' and files['compaction_survival']['lifetime'] == 'run'
