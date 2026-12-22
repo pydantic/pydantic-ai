@@ -43,6 +43,7 @@ from .messages import (
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
+    ModelResponsePart,
     ModelSettingsDeltaPart,
     OperatorSource,
     OperatorText,
@@ -1198,9 +1199,8 @@ def _unanswered_capability_parts(ctx: RunContext[Any]) -> list[ModelRequestPart]
 
 def _take_held(pending: PendingMessage, held: list[ModelRequestPart]) -> bool:
     """Whether every part of `pending` matches a distinct part in `held`, removing the matched ones from it if so."""
-    if not all(isinstance(message, ModelRequest) for message in pending.messages):
-        return False
-    parts = [part for message in pending.messages for part in cast(ModelRequest, message).parts]
+    # A model response's parts are never capability parts, so content holding one never matches.
+    parts = [part for message in pending.messages for part in message.parts]
     matched = _held_matches(parts, held)
     if not matched:
         return False
@@ -1209,13 +1209,17 @@ def _take_held(pending: PendingMessage, held: list[ModelRequestPart]) -> bool:
     return True
 
 
-def _held_matches(parts: Sequence[ModelRequestPart], held: Sequence[ModelRequestPart]) -> list[int] | None:
+def _held_matches(
+    parts: Sequence[ModelRequestPart | ModelResponsePart], held: Sequence[ModelRequestPart]
+) -> list[int] | None:
     """The index in `held` of a distinct match for each of `parts`, or `None` unless each is a matched capability part."""
     available = list(range(len(held)))
     matched: list[int] = []
     for part in parts:
         index = (
-            next((i for i in available if _same_part(part, held[i])), None) if isinstance(part, CapabilityPart) else None
+            next((i for i in available if _same_part(part, held[i])), None)
+            if isinstance(part, CapabilityPart)
+            else None
         )
         if index is None:
             return None

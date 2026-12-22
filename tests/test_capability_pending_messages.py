@@ -43,6 +43,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     AgentStreamEvent,
     CapabilityEvent,
+    CapabilitySource,
     DataCapabilityPart,
     EnqueuedMessagesEvent,
     ImageUrl,
@@ -3713,8 +3714,9 @@ class _WakeUpOwner(AbstractCapability[object]):
     async def after_node_run(
         self, ctx: RunContext[object], *, node: AgentNode[object], result: NodeResult[object]
     ) -> NodeResult[object]:
-        if self.at_end is not None and isinstance(result, End):
-            priority, self.at_end = self.at_end, None
+        priority = self.at_end
+        if priority is not None and isinstance(result, End):
+            self.at_end = None
             ctx.enqueue(_wake_up(self.content), priority=priority)
         return result
 
@@ -3737,9 +3739,17 @@ def _wake_ups(messages: Sequence[ModelMessage]) -> list[_WakeUpPart]:
     ]
 
 
-async def _failed_run_history(content: str = 'The timer fired.') -> list[ModelMessage]:
+class _UntrustedWakeUpOwner(_WakeUpOwner):
+    """A wake-up owner without authority, whose wake-ups `ctx.enqueue` gives a `CapabilitySource` naming it."""
+
+    authority = 'none'
+
+
+async def _failed_run_history(
+    content: str = 'The timer fired.', owner_type: type[_WakeUpOwner] = _WakeUpOwner
+) -> list[ModelMessage]:
     """The messages a host saves from a run that failed after taking a wake-up into its request."""
-    owner = _WakeUpOwner(fail=True, content=content)
+    owner = owner_type(fail=True, content=content)
     with capture_run_messages() as saved:
         with pytest.raises(RuntimeError, match='a later hook failed'):
             await Agent(TestModel(), capabilities=[owner]).run('Hello')
@@ -3755,6 +3765,19 @@ async def test_content_a_failed_run_took_into_its_request_is_not_delivered_again
     """
     history = await _failed_run_history()
     owner = _WakeUpOwner()
+    result = await Agent(TestModel(), capabilities=[owner]).run(message_history=history)
+
+    assert len(_wake_ups(result.all_messages())) == 1
+    assert owner.events == [EnqueuedMessagesEvent(enqueue_id=IsStr(), messages=(), already_in_history=True)]
+
+
+async def test_content_from_a_capability_without_authority_matches_from_a_new_instance():
+    """The `CapabilitySource` naming a capability without an `id` matches whatever its per-instance suffix."""
+    history = await _failed_run_history(owner_type=_UntrustedWakeUpOwner)
+    [held] = _wake_ups(history)
+    assert isinstance(held.source, CapabilitySource)
+
+    owner = _UntrustedWakeUpOwner()
     result = await Agent(TestModel(), capabilities=[owner]).run(message_history=history)
 
     assert len(_wake_ups(result.all_messages())) == 1
