@@ -3786,3 +3786,23 @@ async def test_content_held_when_the_run_would_end_does_not_continue_it():
     assert calls == 1
     assert len(_wake_ups(result.all_messages())) == 1
     assert owner.events == [EnqueuedMessagesEvent(enqueue_id=IsStr(), messages=(), already_in_history=True)]
+
+
+async def test_text_shaped_like_a_capability_id_is_compared_as_written():
+    """Only capability ids lose their per-instance suffix: prompt text that looks like one must match exactly."""
+
+    class _TextOwner(AbstractCapability[object]):
+        async def before_run(self, ctx: RunContext[object]) -> None:
+            ctx.enqueue('<job:def>')
+
+    history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='<job:abc>')])]
+    result = await Agent(TestModel(), capabilities=[_TextOwner()]).run(message_history=history)
+
+    prompts = [
+        part.content
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+    ]
+    assert prompts == ['<job:abc>', '<job:def>']

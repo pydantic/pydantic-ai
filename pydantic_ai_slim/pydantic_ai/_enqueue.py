@@ -1226,7 +1226,7 @@ def _same_part(part: ModelRequestPart, held: ModelRequestPart) -> bool:
     if type(part) is not type(held):
         return False
     return all(
-        _stable_value(getattr(part, f.name)) == _stable_value(getattr(held, f.name))
+        _stable_value(f.name, getattr(part, f.name)) == _stable_value(f.name, getattr(held, f.name))
         for f in fields(part)
         if f.name not in _VOLATILE_PART_FIELDS
     )
@@ -1236,13 +1236,22 @@ _INSTANCE_CAPABILITY_ID = re.compile(r'<(.+):[0-9a-f]+>')
 """The id the run gives a capability without an `id` of its own: its base id and a per-instance suffix."""
 
 
-def _stable_value(value: Any) -> Any:
-    """`value` with the per-instance suffix of a capability id, as a value or in a `CapabilitySource`, left off."""
-    if isinstance(value, str) and (match := _INSTANCE_CAPABILITY_ID.fullmatch(value)):
-        return f'<{match[1]}>'
+def _stable_value(name: str, value: Any) -> Any:
+    """The value of a part's field `name`, with the per-instance suffix of the capability id it names left off.
+
+    Only the part's `capability_id` and a `CapabilitySource`'s: other text, such as a prompt's, is compared as is.
+    """
     if isinstance(value, CapabilitySource):
-        return replace(value, capability_id=_stable_value(value.capability_id))
+        return replace(value, capability_id=_stable_capability_id(value.capability_id))
+    if name == 'capability_id' and isinstance(value, str):
+        return _stable_capability_id(value)
     return value
+
+
+def _stable_capability_id(capability_id: str) -> str:
+    """`capability_id` without the suffix the run gives a capability that has no `id` of its own."""
+    match = _INSTANCE_CAPABILITY_ID.fullmatch(capability_id)
+    return capability_id if match is None else f'<{match[1]}>'
 
 
 def _split_drained(
