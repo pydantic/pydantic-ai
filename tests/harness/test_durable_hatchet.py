@@ -15,9 +15,28 @@ suite starts a worker of its own for each case, with that case's agent's tasks (
 worker is created and started off the event loop, as creating one touches `multiprocessing`, which blocks. The
 agent's name identifies the case, so its durable task and child tasks get names of their own.
 
-The ordered unit names come from the workflow run's task tree (`aio_get_details(...).tasks`), whose child
-`V1TaskSummary.display_name` is each child task's operation name; the durable event log only numbers the entries by
-`node_id`, which is what recovery cuts on.
+Hatchet exposes no per-child-task names through its run APIs (the task tree and task runs hold only the durable
+task; the event log numbers entries by `node_id` under the durable task's display name), so the unit sequence is
+recorded in process by wrapping `HatchetBoundOperation.__call__`; `node_id` is what recovery cuts on.
+
+WORK IN PROGRESS — this suite does not pass in full yet; it drives a real embedded engine and was verified a case at
+a time (one worker per process), as the per-case worker can't be torn down and restarted within one process (the
+previous worker lingers and the next case stalls), and a full in-process run would take ~30-40s per cell (~40 min
+for the suite), over any CI budget. Of a representative 18 cells run one at a time, 11 pass (`Advisor`,
+`StepPersistence` (15 units), `Skills`, `Shell`, `ConversationSearch`, `HandleDeferredToolCalls`, `IPythonCodeMode`
+refused, all three `SCENARIO_RUNS`, and `test_concurrent_units_keep_their_results`), and 7 fail with three distinct,
+engine-level causes, none a `durable_steps.hatchet` pin error (the passes confirm the pins and the escaping):
+
+- Partial recovery (`recover(after=k)`) records no units for `SummarizingCompaction`, `AskUser` and `Planning`:
+  Hatchet serves the reset branch from its event log without re-invoking the durable task's code, so the in-process
+  recorder sees nothing, and the engine exposes no unit names to read instead. Measuring recovery units needs the
+  engine to name the child tasks in its record, or an in-memory worker (#16507).
+- `Memory`, `ComputerUse` and `SpendLimits` trip the prompt-cache-prefix guard, which the in-process engines don't:
+  routing the message history through a child task's codec moves the Anthropic cache prefix.
+- `ModelFallback` raises `NonDeterminismError` at replay (`node 5:1`): the fallback model's request diverges the
+  replayed event log from the recorded one.
+
+See the PR notes for the candidate issues. `TestHatchet` stays listed so the work isn't lost; it is not green.
 """
 
 from __future__ import annotations
