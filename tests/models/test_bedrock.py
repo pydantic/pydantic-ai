@@ -3,6 +3,7 @@ from __future__ import annotations as _annotations
 import io
 import json
 import os
+import warnings
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -364,7 +365,6 @@ async def test_bedrock_partial_invalid_tool_choice_warns_once(allow_model_reques
     A stub is required because a partly invalid list that the live API accepts cannot be recorded as a
     rejection; the rejection wording itself is pinned by `test_bedrock_tool_name_outside_charset_hint`.
     """
-    import warnings
 
     error = ClientError(
         {
