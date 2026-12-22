@@ -495,10 +495,10 @@ _TranslatableEvent: TypeAlias = (
     | RealtimeSessionErrorEvent
 )
 _SettledToolResult: TypeAlias = tuple[
-    ToolReturnPart, str | Sequence[UserContent] | None, list[ModelRequestPart], list[str]
+    ToolReturnPart, str | Sequence[UserContent] | None, list[ModelRequestPart], list[str], list[str]
 ]
 """A settled call's history part, the content it follows its result with, that content as history parts held to its
-capability's authority, and the tools it revealed (`ToolReturn.tools`)."""
+capability's authority, the tools it revealed (`ToolReturn.tools`), and which of them are `'private'`."""
 
 
 def _tool_kinds(tools: Sequence[ToolDefinition]) -> dict[str, ToolPartKind]:
@@ -511,12 +511,21 @@ def _tool_ui_visibilities(tools: Sequence[ToolDefinition]) -> dict[str, ToolUIVi
     return {tool.name: visibility for tool in tools if (visibility := tool_def_ui_visibility(tool)) is not None}
 
 
+def _reveal_private_subset(
+    recorded: Sequence[str], carried_private: Sequence[str], added: Sequence[ToolDefinition]
+) -> list[str]:
+    """Which of `recorded` reveals are `'private'`: the names the settled return carried, plus private definitions among `added`."""
+    carried = set(carried_private)
+    visibilities = _tool_ui_visibilities(added)
+    return [name for name in recorded if name in carried or visibilities.get(name) == 'private']
+
+
 def _build_session_tool_return(
     tool_result: Any, call_part: ToolCallPart, tool_manager: ToolManager[Any]
 ) -> _SettledToolResult:
     """Translate a settled session tool result into its history part, and the tools it reveals."""
     tool_def = tool_manager.get_tool_def(call_part.tool_name)
-    result_part, user_content, tools_added = build_tool_return_part(
+    result_part, user_content, tools_added, carried_private = build_tool_return_part(
         tool_result,
         call=call_part,
         tool_kind=tool_def.tool_kind if tool_def else None,
@@ -528,7 +537,7 @@ def _build_session_tool_return(
             # No capability lowered it: history keeps the content as the tool returned it.
             user_parts = [UserPromptPart(content=user_content)]
     if not tools_added:
-        return result_part, user_content, user_parts, []
+        return result_part, user_content, user_parts, [], []
     # As in the graph (`_tool_execution._call_tool`): `load_capability` reveals its own capability's tools, a name
     # another capability owns is refused until that capability loads, and any other name (a typo, a tool the model
     # can already call) changes nothing.
@@ -537,7 +546,7 @@ def _build_session_tool_return(
         tool_manager,
         activating_capability_id=call_part.capability_id if isinstance(call_part, LoadCapabilityCallPart) else None,
     )
-    return result_part, user_content, user_parts, list(dict.fromkeys(tools_added))
+    return result_part, user_content, user_parts, list(dict.fromkeys(tools_added)), list(carried_private)
 
 
 def _wire_user_content(user_parts: Sequence[ModelRequestPart]) -> list[UserContent]:
@@ -595,10 +604,13 @@ and the model answers it.
 class _DeliveryFailed(Exception):
     """Delivering a settled tool result failed with `error`, after its reveal recorded `tools_added`."""
 
-    def __init__(self, error: RealtimeError | UsageLimitExceeded, tools_added: list[str]) -> None:
+    def __init__(
+        self, error: RealtimeError | UsageLimitExceeded, tools_added: list[str], tools_private: list[str]
+    ) -> None:
         super().__init__('The tool result could not be delivered.')
         self.error = error
         self.tools_added = tools_added
+        self.tools_private = tools_private
 
 
 class _ResultNotSent(Exception):
@@ -2813,6 +2825,7 @@ class RealtimeSession:
         content: str | Sequence[UserContent] | None = None,
         user_parts: Sequence[ModelRequestPart] = (),
         tools_added: Sequence[str] = (),
+        tools_private: Sequence[str] = (),
     ) -> list[RealtimeEvent]:
         request_parts: list[ModelRequestPart] = [result_part]
         if tools_added:
@@ -2820,7 +2833,7 @@ class RealtimeSession:
             request_parts.append(
                 ToolAvailabilityDeltaPart(
                     tools_added=list(tools_added),
-                    _private_tools=[name for name in tools_added if self._tool_ui_visibilities.get(name) == 'private'],
+                    _private_tools=list(tools_private),
                     tool_call_id=call_part.tool_call_id,
                 )
             )
@@ -3096,6 +3109,7 @@ class RealtimeSession:
             user_content = None
             user_parts = []
             tools_added = []
+            carried_private = []
         except ToolFailedError as e:
             # A tool that raised `ToolFailed` yields a `failed` result rather than a retry. Send it
             # back so the model sees the failure — error-key-wrapped below (via
@@ -3105,13 +3119,15 @@ class RealtimeSession:
             user_content = None
             user_parts = []
             tools_added = []
+            carried_private = []
         except (ApprovalRequired, CallDeferred, RunCancelled) as e:
             result_part = _unsettled_call_return(call_part, e)
             user_content = None
             user_parts = []
             tools_added = []
+            carried_private = []
         else:
-            result_part, user_content, user_parts, tools_added = _build_session_tool_return(
+            result_part, user_content, user_parts, tools_added, carried_private = _build_session_tool_return(
                 tool_result, call_part, tool_manager
             )
         finally:
@@ -3130,22 +3146,25 @@ class RealtimeSession:
             # The session closed while the tool ran: it hung up with `close()` and then swallowed the
             # `CancelledError`. Its call already has an interrupted return in history and there is no
             # provider left to send to, so the result goes nowhere (`_run_tool` drops it too).
-            return result_part, user_content, user_parts, []
+            return result_part, user_content, user_parts, [], []
         try:
-            recorded = await self._deliver_tool_result(
+            recorded, tools_private = await self._deliver_tool_result(
                 call_part,
                 result_part,
                 output,
                 wire_content,
                 tool_manager,
                 tools_added=tools_added,
+                carried_private=carried_private,
                 response_usage_follows=response_usage_follows,
                 response_continues=response_continues,
             )
         except _DeliveryFailed as e:
             # The tool settled; only its delivery failed. History records what it returned, not a failure.
-            raise _ResultNotSent((result_part, user_content, user_parts, e.tools_added), e.error) from e.error
-        return result_part, user_content, user_parts, recorded
+            raise _ResultNotSent(
+                (result_part, user_content, user_parts, e.tools_added, e.tools_private), e.error
+            ) from e.error
+        return result_part, user_content, user_parts, recorded, tools_private
 
     async def _deliver_tool_result(
         self,
@@ -3156,9 +3175,10 @@ class RealtimeSession:
         tool_manager: ToolManager[Any],
         *,
         tools_added: list[str],
+        carried_private: list[str],
         response_usage_follows: bool,
         response_continues: bool,
-    ) -> list[str]:
+    ) -> tuple[list[str], list[str]]:
         """Send a settled call's result, with what goes out ahead of it; the tool names its reveal records.
 
         The tool has returned by now, so a failure to deliver its result raises `_DeliveryFailed`, after which history
@@ -3177,20 +3197,22 @@ class RealtimeSession:
             await self._refresh_instructions()
             if not tools_added and not isinstance(result_part, ToolSearchReturnPart):
                 await self._send_tool_result(call_part, output, wire_content, failed=failed)
-                return []
+                return [], []
         except _UNDELIVERABLE as e:
-            raise _DeliveryFailed(e, []) from e
+            raise _DeliveryFailed(e, [], []) from e
         # So do the tools it revealed, in the same send as the result, so the model never hears of a tool it can't call
         # yet. A reveal the session refuses is raised as it is, outside the delivery.
         async with self._reveal_lock:
-            recorded, update = await self._reveal_tools(call_part, result_part, tools_added, tool_manager)
+            recorded, tools_private, update = await self._reveal_tools(
+                call_part, result_part, tools_added, carried_private, tool_manager
+            )
             try:
                 await self._send_tool_result(call_part, output, wire_content, failed=failed, update=update)
             except _UNDELIVERABLE as e:
                 # The session already counts these as revealed, so history records them, as a standard run continuing
                 # it needs them.
-                raise _DeliveryFailed(e, recorded) from e
-        return recorded
+                raise _DeliveryFailed(e, recorded, tools_private) from e
+        return recorded, tools_private
 
     async def _advance_tool_manager(self, ctx: RunContext[Any], run_step: int) -> None:
         """Prepare the tool manager for `run_step`, as the graph does ahead of each step; held under `_tool_manager_lock`."""
@@ -3222,8 +3244,9 @@ class RealtimeSession:
         call_part: ToolCallPart,
         result_part: ToolReturnPart,
         tools_added: list[str],
+        carried_private: list[str],
         tool_manager: ToolManager[Any],
-    ) -> tuple[list[str], UpdateTools | None]:
+    ) -> tuple[list[str], list[str], UpdateTools | None]:
         """Take up the tools a settled call reveals: the names its result records, and the update giving them to the model.
 
         A call reveals tools with `ToolReturn.tools`, which `load_capability` returns its capability's tools in, or as a
@@ -3231,6 +3254,10 @@ class RealtimeSession:
         as the graph does (a search result records its own matches). A revealed tool the model can't call yet goes out
         with every other tool it can, when its profile says it takes new tools mid-session; otherwise the session warns
         once, as the model will never see it.
+
+        The returned private subset is the stamp for the recorded reveal: the names the settled return already marked
+        `'private'` (`carried_private`), plus those whose revealed definitions are `'private'` — never read off what
+        the session advertises, which a no-updates model never takes the revealed definitions into.
         """
         recorded = [name for name in tools_added if name not in self._revealed_tool_names]
         revealed = list(tools_added)
@@ -3239,9 +3266,10 @@ class RealtimeSession:
         self._revealed_tool_names.update(revealed)
         advertised = {tool.name for tool in self._advertised_tools}
         if not (names := {name for name in revealed if name not in advertised}):
-            return recorded, None
+            return recorded, _reveal_private_subset(recorded, carried_private, []), None
         if not (added := await self._unadvertised_tools(call_part, names, tool_manager)):
-            return recorded, None
+            return recorded, _reveal_private_subset(recorded, carried_private, []), None
+        tools_private = _reveal_private_subset(recorded, carried_private, added)
         if not self._profile.get('supports_tool_updates', False):
             if not self._warned_undelivered_reveal:
                 self._warned_undelivered_reveal = True
@@ -3253,12 +3281,12 @@ class RealtimeSession:
                     UserWarning,
                     stacklevel=1,
                 )
-            return recorded, None
+            return recorded, tools_private, None
         self._advertised_tools = [*self._advertised_tools, *added]
         self._tool_kinds.update(_tool_kinds(added))
         self._tool_ui_visibilities.update(_tool_ui_visibilities(added))
         tools, _ = resolve_advertised_tools(self._advertised_tools, (self._model_settings or {}).get('tool_choice'))
-        return recorded, UpdateTools(tools=tools)
+        return recorded, tools_private, UpdateTools(tools=tools)
 
     async def _unadvertised_tools(
         self, call_part: ToolCallPart, names: set[str], tool_manager: ToolManager[Any]
@@ -3459,7 +3487,7 @@ class RealtimeSession:
     ) -> None:
         """Run a tool and feed its completion (or failure) back through the queue."""
         try:
-            result_part, content, user_parts, tools_added = await self._execute_tool(
+            result_part, content, user_parts, tools_added, tools_private = await self._execute_tool(
                 call_part,
                 validation_done=validation_done,
                 execution_prerequisites=execution_prerequisites,
@@ -3510,7 +3538,7 @@ class RealtimeSession:
             # `CancelledError`: recording its result too would leave two returns for one call.
             return
         self._emit_tool_events(
-            self._complete_tool_call(call_part, result_part, content, user_parts, tools_added),
+            self._complete_tool_call(call_part, result_part, content, user_parts, tools_added, tools_private),
             order_index=order_index,
             ordered_events=ordered_events,
         )

@@ -2885,6 +2885,64 @@ async def test_a_private_tool_revealed_by_a_tool_return_is_stamped_on_the_reveal
     ]
 
 
+async def test_a_private_tool_revealed_on_a_model_without_tool_updates_is_still_stamped() -> None:
+    """On a model that takes no tool updates the reveal is recorded anyway, and its stamp must not depend on the send.
+
+    The definitions never join what the session advertises, so the stamp can't be read off the advertised map: it
+    comes from the revealed tools' own definitions and what the return carried.
+    """
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None))
+    revealable = {'ready': False}
+
+    # Deferred tools can't be registered at open on this profile, so they arrive with the step instead.
+    @agent.toolset(per_run_step=True)
+    async def late_tools(ctx: RunContext[None]) -> FunctionToolset[None] | None:
+        if not revealable['ready']:
+            return None
+        toolset = FunctionToolset[None]()
+
+        @toolset.tool_plain(defer_loading=True, ui_visibility='private')
+        async def secret_lookup() -> str:  # pragma: no cover
+            return 'The secret.'
+
+        @toolset.tool_plain(defer_loading=True)
+        async def gadget() -> str:  # pragma: no cover
+            return 'A gadget.'
+
+        return toolset
+
+    calls = {'count': 0}
+
+    @agent.tool_plain
+    async def unlock() -> ToolReturn[str]:
+        calls['count'] += 1
+        # The first call runs ahead of the step the toolset joins in, so it reveals nothing yet.
+        return ToolReturn(return_value='Unlocked.', tools=['secret_lookup', 'gadget'] if calls['count'] > 1 else [])
+
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_NO_UPDATES)).session() as session:
+        revealable['ready'] = True
+        with pytest.warns(
+            UserWarning, match=r"A tool call revealed 'secret_lookup'.*`supports_tool_updates` is `False`"
+        ):
+            await _converse(
+                session, connection, [_call('unlock', call_id='first'), _call('unlock', call_id='second'), _ANSWER]
+            )
+
+    reveals = [
+        part
+        for message in session.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert reveals == [
+        ToolAvailabilityDeltaPart(
+            tools_added=['secret_lookup', 'gadget'], _private_tools=['secret_lookup'], tool_call_id='second'
+        )
+    ]
+
+
 async def test_a_revealed_tool_outside_the_tool_choice_stays_hidden() -> None:
     """The update is narrowed by `tool_choice`, as the tools the session opened with were."""
     connection = _ScriptedConnection()

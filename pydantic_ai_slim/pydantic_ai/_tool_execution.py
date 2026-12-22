@@ -300,11 +300,12 @@ def build_tool_return_part(
     *,
     call: _messages.ToolCallPart,
     tool_kind: _messages.ToolPartKind | None,
-) -> tuple[_messages.ToolReturnPart, str | Sequence[_messages.UserContent] | None, Sequence[str] | None]:
+) -> tuple[_messages.ToolReturnPart, str | Sequence[_messages.UserContent] | None, Sequence[str] | None, Sequence[str]]:
     """Translate a settled function-tool result into normalized history, optional user content, and tool reveals.
 
     The third element is the validated [`ToolReturn.tools`][pydantic_ai.messages.ToolReturn.tools] request;
-    the caller decides how (or whether) those tools can be revealed on its surface.
+    the caller decides how (or whether) those tools can be revealed on its surface. The fourth is the subset of
+    those names the return already marked `'private'` (`ToolReturn._private_tools`), for the caller's stamp.
     """
     if isinstance(tool_result, ToolDenied):
         return (
@@ -318,6 +319,7 @@ def build_tool_return_part(
             ),
             None,
             None,
+            [],
         )
 
     if isinstance(tool_result, _messages.ToolReturn):
@@ -349,7 +351,12 @@ def build_tool_return_part(
         tool_kind=tool_kind,
         ui_visibility=call.ui_visibility,
     )
-    return _messages.ToolReturnPart.narrow_type(return_part), tool_return.content or None, tools
+    return (
+        _messages.ToolReturnPart.narrow_type(return_part),
+        tool_return.content or None,
+        tools,
+        tool_return._private_tools,  # pyright: ignore[reportPrivateUsage]
+    )
 
 
 _DeferredBucket = Literal['external', 'question', 'unapproved']
@@ -1480,7 +1487,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         # typed identity intact across multi-turn history: the next turn's discovery parser /
         # cross-provider replay sees a typed `ToolSearchReturnPart` instead of a base part.
         tool_def = self.tool_manager.get_tool_def(call.tool_name)
-        return_part, tool_user_content, tools = build_tool_return_part(
+        return_part, tool_user_content, tools, carried_private = build_tool_return_part(
             tool_result,
             call=call,
             tool_kind=tool_def.tool_kind if tool_def else None,
@@ -1502,7 +1509,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             # `_prune_duplicate_tool_reveals` — parallel siblings complete in scheduler order,
             # and the first call to name a tool in *history* must own its reveal.
             revealed = list(dict.fromkeys(tools))
-            private = self._private_of_revealed(revealed, getattr(tool_result, '_private_tools', []))
+            private = self._private_of_revealed(revealed, list(carried_private))
             parts.append(
                 _messages.ToolAvailabilityDeltaPart(
                     tools_added=revealed, _private_tools=private, tool_call_id=call.tool_call_id
