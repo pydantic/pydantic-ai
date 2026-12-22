@@ -1292,6 +1292,7 @@ def test_new_session_offers_every_worktree_of_a_known_repository(
     """New session lists a known repository's other worktrees before any session runs there; the sidebar does not.
 
     One whose folder was deleted behind Git's back is not offered, nor is any during a search, or when Git fails.
+    Git older than 2.36 rejects `-z`; the same listing is asserted through the retry without it.
     """
     web_ = make_web(Agent(TestModel()))
     repo, feature, deleted = tmp_path / 'repo', tmp_path / 'wt' / 'feature', tmp_path / 'wt' / 'deleted'
@@ -1303,14 +1304,16 @@ def test_new_session_offers_every_worktree_of_a_known_repository(
     plain = tmp_path / 'plain'
     plain.mkdir()
     web_.shell.session.workspace = str(plain.resolve())
-    git_calls = _install_legacy_git_worktree_wrapper(tmp_path, monkeypatch)
 
     def shown(query: str) -> list[tuple[str, str, list[str]]]:
         [project] = [p for p in web_.get(f'/api/sessions?{query}').json() if p['name'] == 'repo']
         return [(w['label'], w['root'], [entry['title'] for entry in w['sessions']]) for w in project['worktrees']]
 
     main = ('main', str(repo.resolve()), ['Main'])
-    assert shown('include_worktrees=true') == [main, ('feature', str(feature.resolve()), [])]
+    offered: list[tuple[str, str, list[str]]] = [main, ('feature', str(feature.resolve()), [])]
+    assert shown('include_worktrees=true') == offered
+    git_calls = _install_legacy_git_worktree_wrapper(tmp_path, monkeypatch)
+    assert shown('include_worktrees=true') == offered, 'Git older than 2.36 rejects `-z`'
     assert shown('q=') == [main], 'the sidebar lists checkouts with sessions only'
     assert shown('q=Main&include_worktrees=true') == [main]
     assert {'rejected -z', 'retried without -z'} <= set(git_calls.read_text().splitlines())
@@ -1398,7 +1401,8 @@ def test_new_session_completes_a_typed_path_with_its_repository_worktrees(
     """New session completes a typed path to directories, listing each repository's worktrees before any session.
 
     A subfolder of a checkout is offered as itself, hidden folders only when typed, and a relative,
-    unreadable, or empty path offers nothing.
+    unreadable, or empty path offers nothing. Git older than 2.36 rejects `-z`; the same listing is
+    asserted through the retry without it.
     """
     web_ = make_web(Agent(TestModel()))
     fresh, linked = tmp_path / 'fresh', tmp_path / 'fresh-wt'
@@ -1410,7 +1414,6 @@ def test_new_session_completes_a_typed_path_with_its_repository_worktrees(
     (tmp_path / 'frozen').mkdir()
     (tmp_path / '.free').mkdir()
     (tmp_path / 'french.txt').touch()
-    git_calls = _install_legacy_git_worktree_wrapper(tmp_path, monkeypatch)
     assert not any(p['name'] == 'fresh' for p in web_.get('/api/sessions?include_worktrees=true').json())
 
     def completed(path: str) -> list[tuple[str, list[tuple[str, str]]]]:
@@ -1425,6 +1428,8 @@ def test_new_session_completes_a_typed_path_with_its_repository_worktrees(
 
     repo = ('fresh', [('main', at('fresh')), ('wt', at('fresh-wt'))])
     assert completed(at('fr')) == [repo, ('frozen', [('frozen', at('frozen'))])]
+    git_calls = _install_legacy_git_worktree_wrapper(tmp_path, monkeypatch)
+    assert completed(at('fr')) == [repo, ('frozen', [('frozen', at('frozen'))])], 'Git older than 2.36 rejects `-z`'
     assert {'rejected -z', 'retried without -z'} <= set(git_calls.read_text().splitlines())
     assert completed(at('fresh')) == [repo]
     [found] = web_.get(f'/api/directories?path={quote(at("fresh-"))}').json()

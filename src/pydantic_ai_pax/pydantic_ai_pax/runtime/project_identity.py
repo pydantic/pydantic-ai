@@ -74,30 +74,16 @@ def worktree_roots(identity: ProjectIdentity) -> list[str]:
     if git_checkout(identity) is None:
         return []
     try:
-        listing = subprocess.run(
-            # `-z` ends each field with NUL: Git's line delimiter is also legal inside a directory name.
-            [git_executable(), '-C', identity.root, 'worktree', 'list', '--porcelain', '-z'],
-            check=True,
-            capture_output=True,
-            text=True,
-            # Git for Windows emits UTF-8; POSIX Git preserves path bytes for Python's locale decoder.
-            encoding='utf-8' if sys.platform == 'win32' else None,
-            timeout=2,
-        ).stdout
+        # `-z` ends each field with NUL: Git's line delimiter is also legal inside a directory name.
+        listing = _worktree_listing(identity.root, '-z')
     except subprocess.CalledProcessError:
+        # Git older than 2.36 rejects `-z`. Without it, a folder name with a newline is cut at the newline.
         try:
-            listing = subprocess.run(
-                [git_executable(), '-C', identity.root, 'worktree', 'list', '--porcelain'],
-                check=True,
-                capture_output=True,
-                text=True,
-                encoding='utf-8' if sys.platform == 'win32' else None,
-                timeout=2,
-            ).stdout
+            listing = _worktree_listing(identity.root)
         except (OSError, subprocess.SubprocessError):
             return []
         # Empty lines delimit the newline-separated checkout records.
-        records = [record.splitlines() for record in listing.split('\n\n') if record]
+        records = [record.split('\n') for record in listing.split('\n\n') if record]
     except (OSError, subprocess.SubprocessError):
         return []
     else:
@@ -108,6 +94,18 @@ def worktree_roots(identity: ProjectIdentity) -> list[str]:
         for fields in records
         if not any(field == 'bare' or field.startswith('prunable') for field in fields)
     ]
+
+
+def _worktree_listing(root: str, *options: str) -> str:
+    return subprocess.run(
+        [git_executable(), '-C', root, 'worktree', 'list', '--porcelain', *options],
+        check=True,
+        capture_output=True,
+        text=True,
+        # Git for Windows emits UTF-8; POSIX Git preserves path bytes for Python's locale decoder.
+        encoding='utf-8' if sys.platform == 'win32' else None,
+        timeout=2,
+    ).stdout
 
 
 def resolved_identities(folders: Iterable[str], known: Mapping[str, ProjectIdentity]) -> dict[str, ProjectIdentity]:
