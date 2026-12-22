@@ -983,17 +983,68 @@ def _returns_text_stock(sku: str) -> _TextStockResult:
     return {'in_stock': 'yes'}  # pragma: no cover
 
 
+# Return schemas naming their definition through a `$ref` escape, as RFC 6901 (`~1`) and RFC 3986 (`%XX`) allow.
+_MISMATCHED_TILDE_REF: dict[str, Any] = {
+    '$defs': {
+        'stocks/in_stock': {
+            'type': 'object',
+            'properties': {'stock': {'type': 'integer'}},
+            'required': ['stock'],
+        }
+    },
+    '$ref': '#/$defs/stocks~1in_stock',
+}
+
+_MISMATCHED_PERCENT_REF: dict[str, Any] = {
+    '$defs': {'stock~level': {'type': 'string'}},
+    '$ref': '#/$defs/stock%7Elevel',
+}
+
+_FITTING_PERCENT_REF: dict[str, Any] = {
+    '$defs': {
+        'stock~level': {
+            'type': 'object',
+            'properties': {'in_stock': {'type': 'boolean'}},
+            'required': ['in_stock'],
+        }
+    },
+    '$ref': '#/$defs/stock%7Elevel',
+}
+
+
+def _returns_escaped(sku: str) -> LookupResult:
+    """A return type whose `prepare` declares a schema naming its `$defs` entry through a `$ref` escape."""
+    return _lookup(sku)
+
+
+def _declaring_return_schema(return_schema: dict[str, Any]) -> Any:
+    """A `prepare` that swaps a tool's return schema for `return_schema`."""
+
+    def prepare(ctx: RunContext[object], tool_def: ToolDefinition) -> ToolDefinition:
+        return replace(tool_def, return_schema=return_schema)
+
+    return prepare
+
+
 @pytest.mark.parametrize(
-    'function,problem',
+    'function,prepare,problem',
     [
-        (_returns_text, 'it returns string, not object'),
-        (_returns_unstocked, "its return value has no 'in_stock' field"),
-        (_returns_maybe_stocked, "its return value's 'in_stock' field is not required"),
-        (_returns_text_stock, "its return value's 'in_stock' field is of type string, not boolean"),
+        (_returns_text, None, 'it returns string, not object'),
+        (_returns_unstocked, None, "its return value has no 'in_stock' field"),
+        (_returns_maybe_stocked, None, "its return value's 'in_stock' field is not required"),
+        (_returns_text_stock, None, "its return value's 'in_stock' field is of type string, not boolean"),
+        (
+            _returns_escaped,
+            _declaring_return_schema(_MISMATCHED_TILDE_REF),
+            "its return value has no 'in_stock' field",
+        ),
+        (_returns_escaped, _declaring_return_schema(_MISMATCHED_PERCENT_REF), 'it returns string, not object'),
     ],
 )
-async def test_a_run_refuses_a_tool_whose_return_type_does_not_fit_its_kind(function: Any, problem: str) -> None:
-    agent = Agent(TestModel(), tools=[Tool(function, name='lookup', tool_kind=lookup_kind)])
+async def test_a_run_refuses_a_tool_whose_return_type_does_not_fit_its_kind(
+    function: Any, prepare: Any, problem: str
+) -> None:
+    agent = Agent(TestModel(), tools=[Tool(function, name='lookup', tool_kind=lookup_kind, prepare=prepare)])
     with pytest.raises(UserError) as exc_info:
         await agent.run('go')
     message = str(exc_info.value)
@@ -1025,9 +1076,18 @@ def _returns_tree(sku: str) -> _StockTree:
     return {'in_stock': sku == 'A-1', 'parts': []}
 
 
-@pytest.mark.parametrize('function', [_returns_untyped, _returns_optional, _returns_tool_return, _returns_tree])
-async def test_return_types_that_fit_or_cannot_be_checked_are_accepted(function: Any) -> None:
-    agent = Agent(TestModel(), tools=[Tool(function, name='lookup', tool_kind=lookup_kind)])
+@pytest.mark.parametrize(
+    'function,prepare',
+    [
+        (_returns_untyped, None),
+        (_returns_optional, None),
+        (_returns_tool_return, None),
+        (_returns_tree, None),
+        (_returns_escaped, _declaring_return_schema(_FITTING_PERCENT_REF)),
+    ],
+)
+async def test_return_types_that_fit_or_cannot_be_checked_are_accepted(function: Any, prepare: Any) -> None:
+    agent = Agent(TestModel(), tools=[Tool(function, name='lookup', tool_kind=lookup_kind, prepare=prepare)])
     result = await agent.run('go')
     assert isinstance(result.all_messages()[2].parts[0], LookupReturnPart)
 
