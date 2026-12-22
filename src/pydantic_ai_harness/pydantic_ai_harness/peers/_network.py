@@ -397,7 +397,7 @@ class InMemoryPeerNetwork:
         return delivery
 
     async def _receive_checked(
-        self, recipient: str, message: PeerMessage, *, create: bool
+        self, recipient: str, message: PeerMessage, *, create: bool, track_new: bool = False
     ) -> tuple[PeerDelivery, bool]:
         async with self._lock_mailbox(recipient, create=create) as member:
             if member is None or (not create and not member.registered):
@@ -412,7 +412,7 @@ class InMemoryPeerNetwork:
                     ),
                     False,
                 )
-            already_pending = any(m.id == message.id for m in await member.inbox.pending())
+            already_pending = track_new and any(m.id == message.id for m in await member.inbox.pending())
             delivery = await member.inbox.receive(message)
             if delivery.status == 'refused':
                 await self._prune_mailbox_if_idle(recipient, member)

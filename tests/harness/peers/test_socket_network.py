@@ -33,7 +33,7 @@ from pydantic import TypeAdapter
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai_harness import Peers
 from pydantic_ai_harness.peers import (
     LocalSocketPeerNetwork,
@@ -566,6 +566,9 @@ class TestLocalSocketPeerNetwork:
     async def test_unknown_recipients_raise_lookup_error_and_unregistered_sender_raises_user_error(
         self, network: LocalSocketPeerNetwork
     ) -> None:
+        async def call_send(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[dict[int, DeltaToolCall]]:
+            yield {0: DeltaToolCall(name='send_message', json_args='{"to": "alice", "text": "hi"}')}
+
         async with network:
             alice = await network.register('alice')
             for recipient in (DEAD_ID, '../../etc/passwd', 'UPPERCASE0000000', ''):
@@ -573,6 +576,73 @@ class TestLocalSocketPeerNetwork:
                     await alice.send(recipient, 'hi', idempotency_key='k')
             with pytest.raises(UserError, match='not registered'):
                 await network.endpoint('unregistered').send('alice', 'hi', idempotency_key='k')
+            agent = Agent(
+                FunctionModel(stream_function=call_send),
+                capabilities=[Peers(network, address=lambda _ctx: 'unregistered')],
+            )
+            with pytest.raises(UserError, match='not registered'):
+                await agent.run('ping alice')
+
+    async def test_closing_network_during_register_or_update_raises_and_cleans_up(
+        self, group: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fcntl = pytest.importorskip('fcntl')
+        real_replace = os.replace
+        real_flock = fcntl.flock
+
+        for operation in ('register', 'update'):
+            replace_hit = anyio.Event()
+            closed_event = threading.Event()
+            replaced = [False]
+            caught: list[UserError] = []
+
+            def mark_replace(
+                src: str | os.PathLike[str],
+                dst: str | os.PathLike[str],
+                *,
+                src_dir_fd: int | None = None,
+                dst_dir_fd: int | None = None,
+            ) -> None:
+                real_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+                if str(dst).endswith('.json'):
+                    replaced[0] = True
+
+            def pause_after_unlock(fd: int, op: int) -> None:
+                real_flock(fd, op)
+                if replaced[0] and op == fcntl.LOCK_UN:
+                    replaced[0] = False
+                    anyio.from_thread.run_sync(replace_hit.set)
+                    closed_event.wait(READINESS_WAIT_TIMEOUT)
+
+            net = LocalSocketPeerNetwork(group)
+
+            async def run_operation() -> None:
+                try:
+                    if operation == 'register':
+                        await net.register('alice')
+                    else:
+                        await net.update('alice', title='new-title')
+                except UserError as exc:
+                    caught.append(exc)
+
+            try:
+                async with anyio.create_task_group() as tasks:
+                    await net.__aenter__()
+                    if operation == 'update':
+                        await net.register('alice')
+                    monkeypatch.setattr(os, 'replace', mark_replace)
+                    monkeypatch.setattr(fcntl, 'flock', pause_after_unlock)
+                    tasks.start_soon(run_operation)
+                    await replace_hit.wait()
+                    try:
+                        await net.__aexit__(None, None, None)
+                    finally:
+                        closed_event.set()
+            finally:
+                monkeypatch.undo()
+            expected = 'registration' if operation == 'register' else 'update'
+            assert len(caught) == 1 and f'closed during {expected}' in str(caught[0])
+            assert names(group) == []
 
     async def test_a_symlinked_recipient_socket_is_not_followed(
         self, network: LocalSocketPeerNetwork, group: Path

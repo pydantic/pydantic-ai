@@ -240,12 +240,14 @@ def _unlink_if_dead(
     try:
         try:
             rec_fd = os.open(f'{record.id}.json', os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory_fd)
-        except FileNotFoundError:  # pragma: no cover -- race: record vanished between probe and cleanup
+        # Race: record vanished between probe and cleanup.
+        except FileNotFoundError:  # pragma: no cover
             with _dir_lock(directory_fd):
                 unlink_if_unchanged(directory_fd, socket_name, socket_inode)
                 _unlink_record_files(directory_fd, record, record_inode)
             return
-        if os.fstat(rec_fd).st_ino != record_inode:  # pragma: no cover -- race: record replaced before lock check
+        # Race: record was replaced between probe and lock check.
+        if os.fstat(rec_fd).st_ino != record_inode:  # pragma: no cover
             return
         try:
             fcntl.flock(rec_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -256,7 +258,8 @@ def _unlink_if_dead(
             unlink_if_unchanged(directory_fd, socket_name, socket_inode)
             _unlink_record_files(directory_fd, record, record_inode)
     finally:
-        if rec_fd is not None:  # pragma: no branch -- only None on the uncovered FileNotFoundError race
+        # Only `None` on the uncovered `FileNotFoundError` race above.
+        if rec_fd is not None:  # pragma: no branch
             os.close(rec_fd)
 
 
@@ -595,7 +598,7 @@ class _Transport:
     def open_directory_now(self) -> int:
         """A descriptor of the group directory of its own, so its read offset is shared with no other call."""
         with self.lock:
-            if self.closed:  # pragma: no cover -- defensive guard; public callers check _require_open() first
+            if self.closed:
                 raise LookupError('This peer network is closed.')
             return os.open('.', _TRAVERSE, dir_fd=self.fd)
 
@@ -668,7 +671,7 @@ class _Transport:
                     fd, staged, addr_claim, f'Peer address {record.address!r} is already registered.'
                 )
                 await run_sync(_replace_locked, fd, staged, f'{record.id}.json', limiter=thread_limiter())
-                if is_closed is not None and is_closed():  # pragma: no cover -- race: closed during registration
+                if is_closed is not None and is_closed():
                     raise UserError('`LocalSocketPeerNetwork` closed during registration.')
                 return inode, lock_fd
             except BaseException as exc:
@@ -718,7 +721,7 @@ class _Transport:
                     ),
                     limiter=thread_limiter(),
                 )
-                if is_closed is not None and is_closed():  # pragma: no cover -- race: closed during update
+                if is_closed is not None and is_closed():
                     raise UserError('`LocalSocketPeerNetwork` closed during update.')
                 return new_inode, new_lock_fd
             except BaseException:
@@ -1293,7 +1296,9 @@ class LocalSocketPeerNetwork:
         return await self._receive_local(recipient, message, create=True)
 
     async def _receive_local(self, recipient: str, message: PeerMessage, *, create: bool) -> PeerDelivery:
-        delivery, is_new = await self._local._receive_checked(recipient, message, create=create)  # pyright: ignore[reportPrivateUsage]
+        delivery, is_new = await self._local._receive_checked(  # pyright: ignore[reportPrivateUsage]
+            recipient, message, create=create, track_new=self._on_message is not None
+        )
         if is_new and self._on_message is not None:
             try:
                 self._on_message(recipient, message)
