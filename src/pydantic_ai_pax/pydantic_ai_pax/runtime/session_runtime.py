@@ -1259,9 +1259,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _question_status: QuestionStatus[DepsT] = field(init=False, repr=False)
     _footer_activity: FooterActivity[DepsT] = field(init=False, repr=False)
     _measured_model: str | None = field(default=None, init=False, repr=False)
+    """The model whose completed turn measured the status row's figures; `None` once the model changes."""
     _persistent_reasoning_noticed: bool = field(default=False, init=False, repr=False)
     """Whether this session already recorded the one-time persistent reasoning notice, so later turns skip the write."""
-    """The model whose completed turn measured the status row's figures; `None` once the model changes."""
     _inbox: PromptInbox = field(default_factory=PromptInbox, init=False, repr=False)
     """Input `send_input` entered while no editor reads keys, as in a shell driven only by a plugin."""
     _wake_requested: bool = field(default=False, init=False, repr=False)

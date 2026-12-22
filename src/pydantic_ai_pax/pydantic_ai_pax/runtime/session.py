@@ -163,6 +163,9 @@ from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.prompt.interrupts import CancelStage
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
+if TYPE_CHECKING:
+    from pydantic_ai.models.openai import OpenAIResponsesModelSettings
+
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
 
@@ -373,10 +376,6 @@ def step_store(conversations: SqliteSessionStore) -> SessionStepStore:
 
 FamilyDefaults = Callable[[str], ModelSettings | None]
 """Pax's family default settings for a model, given its name."""
-
-
-if TYPE_CHECKING:
-    from pydantic_ai.models.openai import OpenAIResponsesModelSettings
 
 
 _AGENT_SETTINGS: ContextVar[ModelSettings | None] = ContextVar('_AGENT_SETTINGS', default=None)
