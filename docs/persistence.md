@@ -73,7 +73,7 @@ for_the_browser = VercelAIAdapter.dump_messages(history)  # (2)!
 Store the Pydantic AI side and convert at the edge, rather than storing the protocol's shape. The wire formats have no place for everything a history carries — what each one keeps and drops is spelled out under [Vercel AI message metadata](ui/vercel-ai.md#message-metadata) and [AG-UI preserving files across round-trips](ui/ag-ui.md#preserving-files-across-round-trips) — and the fields they drop are the ones the next model request needs.
 
 !!! note "Client-supplied history is not trusted state"
-    If the history you load came from a browser, sanitize it before passing it to an agent. See [Loading untrusted history](message-history.md#loading-untrusted-history) and the [trust boundary](message-history.md#trust-boundary-for-client-supplied-history).
+    If the history you load came from a browser, sanitize it before passing it to an agent. See [Loading untrusted history](message-history.md#loading-untrusted-history) and the [trust boundary](message-history.md#trust-boundary-for-client-supplied-history). Sanitize only what a client sent, not history from your own store: [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] drops every [capability part](capabilities/custom.md#capability-parts) at any `max_authority`, [state](capabilities/custom.md#state) included.
 
 ### Why a conversation rather than its messages
 
