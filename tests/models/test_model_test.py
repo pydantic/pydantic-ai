@@ -1905,6 +1905,21 @@ def test_recursive_schema_generation_stops_at_unproductive_branches():
     with pytest.raises(UserError, match='no finite instance'):
         _JsonSchemaTestData(recursive_one_of).generate()
 
+    # The `propertyNames` filler is recursive too, so `minProperties` cannot be reached through it either.
+    recursive_property_names: JsonSchema = {
+        '$defs': {
+            'Node': {
+                'type': 'object',
+                'propertyNames': {'enum': ['a', 'b']},
+                'additionalProperties': {'$ref': '#/$defs/Node'},
+                'minProperties': 1,
+            }
+        },
+        '$ref': '#/$defs/Node',
+    }
+    with pytest.raises(UserError, match='no finite instance'):
+        _JsonSchemaTestData(recursive_property_names).generate()
+
 
 def test_percent_encoded_ref_cycle_falls_back_to_as_written_reading():
     """Drive the private generator directly: the percent-encoded `$defs` name is a hand-written schema shape with

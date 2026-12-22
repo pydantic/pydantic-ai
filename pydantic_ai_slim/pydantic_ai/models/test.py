@@ -936,9 +936,10 @@ class _JsonSchemaTestData:
         addition_props: dict[str, Any] | bool | None,
         numbers: Iterator[int],
     ) -> bool | object:
-        """Add one additional property: `True` when added, `False` when none are allowed, the sentinel when recursive."""
-        if addition_props is False:
-            return False
+        """Add one additional property: `True` when added, the sentinel when the value is recursive.
+
+        Callers check `additionalProperties is False` before calling, so this only runs when additions are allowed.
+        """
         while (key := f'additionalProperty_{next(numbers)}') in data or key in properties:
             pass
         generated = self._gen_any(addition_props or {})
