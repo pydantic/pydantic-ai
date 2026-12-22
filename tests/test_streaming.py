@@ -6606,8 +6606,41 @@ async def test_run_stream_after_model_request_retry_leaves_no_tool_return_in_cap
     assert not any(isinstance(part, ToolReturnPart) for message in captured for part in message.parts)
 
 
-async def test_run_stream_hook_error_after_streamed_response_leaves_no_orphan_tool_return():
-    """A model request hook error before the streamed response is committed leaves no orphan tool return in the captured history."""
+@pytest.mark.parametrize(
+    'prior',
+    [
+        [],
+        [
+            ModelRequest(parts=[UserPromptPart(content='before')]),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result',
+                        args={'x': 0},
+                        tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
+                    )
+                ]
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='final_result',
+                        content='Final result processed.',
+                        tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
+                    )
+                ]
+            ),
+        ],
+    ],
+    ids=['no prior history', 'prior response reusing the streamed call id'],
+)
+async def test_run_stream_hook_error_after_streamed_response_leaves_no_orphan_tool_return(prior: list[ModelMessage]):
+    """A model request hook error before the streamed response is committed leaves no orphan tool return in the captured history.
+
+    A prior response reusing the streamed call's id keeps only its own return.
+    """
 
     class Out(BaseModel):
         x: int
@@ -6623,10 +6656,12 @@ async def test_run_stream_hook_error_after_streamed_response_leaves_no_orphan_to
     agent = Agent(TestModel(), output_type=Out, capabilities=[hooks])
 
     with capture_run_messages() as captured, pytest.raises(RuntimeError, match='hook boom'):
-        async with agent.run_stream('hi') as result:
+        async with agent.run_stream('hi', message_history=prior) as result:
             await result.get_output()
 
-    assert not any(isinstance(part, ToolReturnPart) for message in captured for part in message.parts)
+    returns = [part for message in captured for part in message.parts if isinstance(part, ToolReturnPart)]
+    prior_returns = [part for message in prior for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert returns == prior_returns
 
 
 async def test_run_stream_hook_replaced_response_leaves_no_tool_return_in_captured_history():
@@ -6660,53 +6695,6 @@ async def test_run_stream_hook_replaced_response_leaves_no_tool_return_in_captur
     assert isinstance(captured[-1], ModelResponse)
     assert [part.tool_call_id for part in captured[-1].tool_calls] == ['call_replaced']
     assert not any(isinstance(part, ToolReturnPart) for message in captured for part in message.parts)
-
-
-async def test_run_stream_hook_error_skips_return_reusing_prior_tool_call_id():
-    """An earlier response reusing the streamed call's id does not pair its return when the streamed response is not committed."""
-
-    class Out(BaseModel):
-        x: int
-
-    hooks = Hooks()
-
-    @hooks.on.after_model_request
-    async def fail_response(
-        ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
-    ) -> ModelResponse:
-        raise RuntimeError('hook boom')
-
-    agent = Agent(TestModel(), output_type=Out, capabilities=[hooks])
-    prior = [
-        ModelRequest(parts=[UserPromptPart(content='before')]),
-        ModelResponse(
-            parts=[
-                ToolCallPart(
-                    tool_name='final_result',
-                    args={'x': 0},
-                    tool_call_id='pyd_ai_tool_call_id__final_result',
-                    tool_kind='output',
-                )
-            ]
-        ),
-        ModelRequest(
-            parts=[
-                ToolReturnPart(
-                    tool_name='final_result',
-                    content='Final result processed.',
-                    tool_call_id='pyd_ai_tool_call_id__final_result',
-                    tool_kind='output',
-                )
-            ]
-        ),
-    ]
-
-    with capture_run_messages() as captured, pytest.raises(RuntimeError, match='hook boom'):
-        async with agent.run_stream('hi', message_history=prior) as result:
-            await result.get_output()
-
-    returns = [part for message in captured for part in message.parts if isinstance(part, ToolReturnPart)]
-    assert len(returns) == 1
 
 
 async def test_run_stream_captured_history_includes_tool_return_when_history_processor_trims():
