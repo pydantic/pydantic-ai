@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic_ai._framing import resembles_frame
 from pydantic_ai.capabilities import AbstractCapability, on_event
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     _AUTHORITY_RANK,  # pyright: ignore[reportPrivateUsage]
     InstructionCapabilityPart,
@@ -22,6 +21,7 @@ from pydantic_ai_harness.file_system import FileReadEvent, FileWrittenEvent
 from pydantic_ai_harness.file_system._content import bytes_hash
 
 if TYPE_CHECKING:
+    from pydantic_ai.durable_exec import DurabilityEngineSpec
     from pydantic_ai.models import ModelRequestContext
 
 _CHANGED = (
@@ -124,13 +124,12 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
                 self._conversations.popitem(last=False)
         return run
 
-    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Refuse durable execution, whose replays and workers don't share this process's records."""
-        if ctx.durability.active:
-            raise UserError(
-                '`ReportStaleFiles` cannot run under durable execution: its records of the files the model read are '
-                'in process memory, which a replay or another worker does not have.'
-            )
+    def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
+        """Refuse every durable engine, whose replays and workers don't share this process's records."""
+        return (
+            'its records of the files the model read are in process memory, '
+            'which a replay or another worker does not have'
+        )
 
     @on_event(FileReadEvent, FileWrittenEvent)
     async def _observe(self, ctx: RunContext[AgentDepsT], event: FileReadEvent | FileWrittenEvent) -> None:

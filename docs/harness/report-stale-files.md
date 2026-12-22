@@ -73,7 +73,7 @@ Every check reads each recorded file in full, which detects a rewrite that keeps
 - Records are kept in process memory, per conversation. They are held on the instance the agent was built with and keyed by the run's `conversation_id`, so a run continued from an earlier run's `message_history` is told about changes made between the runs. A conversation continued through another instance, process, or worker starts with no records, and a run in another workspace than the one a file was read in doesn't check that file. An instance keeps the 1,024 most recently used conversations.
 - Only files reported through the events are recorded. A file the model read with a shell command is not.
 - A check doesn't follow a path that now leads elsewhere. A recorded file whose real path changed since it was read, such as one replaced by a symlink to a file the file tools would refuse, is forgotten rather than read, until the model reads it again.
-- Durable execution is refused. Under a durability capability such as `TemporalDurability`, the run fails at its start: the records are process memory, which a replay or another worker does not have.
+- Durable execution is refused, deferred loading included. With a durability capability such as `TemporalDurability`, building the agent fails, as does a run given one: the records are process memory, which a replay or another worker does not have.
 
 ## Telemetry
 

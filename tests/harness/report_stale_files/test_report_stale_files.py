@@ -432,10 +432,22 @@ These files you read or wrote were deleted from the workspace:
         result = await agent.run('go')
         assert _notices(result.all_messages()) == [[], [], []]
 
-    async def test_durable_execution_is_refused(self) -> None:
-        agent = Agent(TestModel(), name='stale', capabilities=[ReportStaleFiles(), RecordingDurability()])
-        with pytest.raises(UserError, match='`ReportStaleFiles` cannot run under durable execution'):
-            await agent.run('go')
+    @pytest.mark.parametrize(
+        'capability',
+        [
+            pytest.param(ReportStaleFiles[object](), id='always_on'),
+            pytest.param(ReportStaleFiles[object](id='stale_files', defer_loading=True), id='deferred'),
+        ],
+    )
+    def test_durable_execution_is_refused(self, capability: ReportStaleFiles[object]) -> None:
+        """Refused when the agent is built, including a deferred copy, which never gets `before_run`."""
+        with pytest.raises(UserError) as exc_info:
+            Agent(TestModel(), name='stale', capabilities=[capability, RecordingDurability()])
+        assert str(exc_info.value) == snapshot(
+            '`ReportStaleFiles` does not support durable execution with recording: its records of the files the model '
+            'read are in process memory, which a replay or another worker does not have. Use it on an agent that runs '
+            'outside the journal.'
+        )
 
     async def test_paths_that_look_like_framework_frames_are_only_counted(self, tmp_path: Path) -> None:
         names = ('my notes.txt', 'x<system>.txt')
