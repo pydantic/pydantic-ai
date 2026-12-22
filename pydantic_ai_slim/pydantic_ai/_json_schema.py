@@ -2,10 +2,11 @@ from __future__ import annotations as _annotations
 
 import inspect
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, NoReturn, TypeAlias, assert_never, cast
+from urllib.parse import unquote
 
 from pydantic import JsonValue
 
@@ -178,35 +179,90 @@ def _check_schema_container(key: str, container: type[dict[str, Any]] | type[lis
         _check_schema_shape(member, f'{path}.{name}')
 
 
+def _unescape_json_pointer_token(token: str) -> str:
+    """A reference token of a local JSON-pointer `$ref` (RFC 6901) with its `~1` and `~0` escapes decoded."""
+    return token.replace('~1', '/').replace('~0', '~')
+
+
+def percent_decode_json_pointer_token(token: str) -> str:
+    """A reference token of a local JSON-pointer `$ref` (RFC 6901), percent-decoded and then unescaped.
+
+    A `$ref` is a URI, so RFC 6901 section 6 percent-encodes its token. Providers match a `$ref` to a name as written,
+    so callers try the token as written first and use this only when no name matches it: a `$ref` that spells a
+    name's `%XX` literally keeps resolving. The pointer is split on `/` before its tokens are decoded, so that `%2F`
+    stays part of a member name, as it does in a `$defs` name `definition_key()` decodes whole.
+    """
+    try:
+        return _unescape_json_pointer_token(unquote(token, errors='strict'))
+    except UnicodeDecodeError:
+        # `%XX` bytes that are not UTF-8 name no member: the token is read as written.
+        return _unescape_json_pointer_token(token)
+
+
+def _array_index(token: str, length: int) -> int | None:
+    """The index `token` names in an array of `length`, if it is a canonical RFC 6901 array index.
+
+    Canonical means ASCII digits with no leading zero, as `str(index)` writes it. Testing membership in
+    `map(str, range(length))` instead would build or scan a string per element; a `$ref` into a large array
+    resolves in time independent of the array. The length check runs before `int()` so a token of thousands
+    of digits names nothing instead of hitting `int()`'s conversion limit.
+    """
+    if not token.isascii() or not token.isdigit() or len(token) > len(str(length)):
+        return None
+    index = int(token)
+    return index if index < length and str(index) == token else None
+
+
 def _json_pointer_path(ref: str) -> str:
     """The dotted path an error names for a local JSON pointer, with its `~1` and `~0` escapes decoded."""
-    return '.'.join(token.replace('~1', '/').replace('~0', '~') for token in ref.split('/')[1:])
+    return '.'.join(_unescape_json_pointer_token(token) for token in ref.split('/')[1:])
 
 
-def resolve_json_pointer(schema: JsonSchema, ref: str) -> JsonSchema | None:
+def resolve_json_pointer(schema: JsonSchema, ref: str, *, as_written: bool = False) -> JsonSchema | None:
     """The schema object a local JSON-pointer `$ref` (RFC 6901) like `#/properties/from` points at, if any.
 
     Not every producer collects shared subschemas into `$defs`: `zod-to-json-schema`, which the MCP
     TypeScript SDK uses, points a reused subschema at its first occurrence instead.
+
+    A token that names no member as written is retried with its `%XX` escapes decoded. `as_written` turns that retry
+    off, for checking a `$ref` that a provider will match to a name exactly as spelled.
     """
     if ref != '#' and not ref.startswith('#/'):
         return None
     node: JsonValue = schema
-    for token in ref.split('/')[1:]:
-        token = token.replace('~1', '/').replace('~0', '~')
+    for raw_token in ref.split('/')[1:]:
+        token = _unescape_json_pointer_token(raw_token)
         if isinstance(node, dict):
+            if token not in node and not as_written:
+                token = percent_decode_json_pointer_token(raw_token)
             node = node.get(token)
-        elif isinstance(node, list) and token in map(str, range(len(node))):
-            # An RFC 6901 array index is written in canonical decimal: ASCII digits, no leading zero.
-            node = node[int(token)]
+        elif isinstance(node, list) and (
+            (index := _array_index(token, len(node))) is not None
+            or (
+                not as_written
+                and (index := _array_index(percent_decode_json_pointer_token(raw_token), len(node))) is not None
+            )
+        ):
+            node = node[index]
         else:
             node = None
     return node if isinstance(node, dict) else None
 
 
-def definition_name(ref: str) -> str:
-    """The `$defs` name a `$ref` like `#/$defs/Model` points at, with its `~1` and `~0` escapes decoded."""
-    return ref.removeprefix('#/$defs/').replace('~1', '/').replace('~0', '~')
+def definition_key(ref: str, names: Container[str]) -> str:
+    """The name in `names` that a `$ref` like `#/$defs/Model` points at.
+
+    The name as written (its `~1` and `~0` escapes decoded), if `names` has it. Otherwise the name with its `%XX`
+    escapes decoded, if `names` has that. Otherwise the name as written, which names the `$ref` in the error for a
+    dangling one.
+    """
+    token = ref.removeprefix('#/$defs/')
+    name = _unescape_json_pointer_token(token)
+    if name in names or token == ref or '/' in token:
+        # As written: a name that exists, a `$ref` that is not into `$defs`, or a pointer past the name.
+        return name
+    decoded = percent_decode_json_pointer_token(token)
+    return decoded if decoded in names else name
 
 
 def definition_refs(schema: Subschema) -> Iterator[str]:
@@ -288,7 +344,7 @@ class UnwalkedRefWriter:
         ref = node.get('$ref')
         if not isinstance(ref, str) or not ref.startswith('#/$defs/'):
             return None
-        name = definition_name(ref)
+        name = definition_key(ref, self.defs)
         if name in self.defs:
             key, target = name, self.defs[name]
         elif (pointed := resolve_json_pointer(self.schema, ref)) is not None:
@@ -406,7 +462,7 @@ class JsonSchemaTransformer(ABC):
         self._inlined.count = 0
         walked = self._walk_schema()
         if self.prefer_inlined_defs and any(
-            resolve_json_pointer(walked, ref) is None for ref in definition_refs(walked)
+            resolve_json_pointer(walked, ref, as_written=True) is None for ref in definition_refs(walked)
         ):
             return self._walk_with_unwalked_refs_written_out(walked)
         return walked
@@ -452,7 +508,7 @@ class JsonSchemaTransformer(ABC):
         collisions.
         """
         root_ref = self.schema.get('$ref')
-        root_key = None if root_ref is None else definition_name(root_ref)
+        root_key = None if root_ref is None else definition_key(root_ref, self.defs)
         if root_key is not None and root_key in defs and root_key not in self.recursive_refs:
             # The root `$ref`s a definition kept as written, which a `$ref` under a keyword the walk doesn't enter
             # points at, so the walked root goes under a name of its own.
@@ -497,7 +553,7 @@ class JsonSchemaTransformer(ABC):
         pending: list[JsonSchema] = [handled, *defs.values()]
         while pending:
             for ref in definition_refs(pending.pop()):
-                if (name := definition_name(ref)) in kept and name not in defs:
+                if (name := definition_key(ref, self.defs)) in kept and name not in defs:
                     defs[name] = kept[name]
                     pending.append(kept[name])
 
@@ -542,8 +598,8 @@ class JsonSchemaTransformer(ABC):
 
         `None` when the `$ref` stays, as a recursive one does.
         """
-        # Decode only a definition name; other pointers are decoded by `resolve_json_pointer()`.
-        key = definition_name(ref) if ref.startswith('#/$defs/') else ref
+        # Only a definition name is looked up here; other pointers are resolved by `resolve_json_pointer()`.
+        key = definition_key(ref, self.defs) if ref.startswith('#/$defs/') else ref
         if key in self.refs_stack:
             if key not in self.defs:
                 # Only a `$defs` name can stay a `$ref` once the schema around it is inlined.
