@@ -80,6 +80,7 @@ from pydantic_ai._utils import (
     fill_run_metadata,
     is_str_dict,
     now_utc,
+    validate_model_response,
 )
 from pydantic_ai._uuid import uuid7
 from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader, lowered_catalog_block_id
@@ -199,6 +200,7 @@ from ._state_parts import (
     record_state,
     record_state_after_compaction,
     restate_state_hooks_dropped,
+    withdraw_state_of,
 )
 from ._telemetry import current_run_span
 from ._token_estimate import estimate_token_count
@@ -2799,15 +2801,16 @@ async def _add_gate_catalogs(
 async def _get_state(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]], run_context: RunContext[DepsT]
 ) -> tuple[list[StateStatement], set[str]]:
-    """The state the capabilities state this request, and the ids of the capabilities that state any.
+    """The state the capabilities state this request, and the ids of the capabilities whose keys it states in full.
 
     A capability states its state with [`get_state`][pydantic_ai.capabilities.AbstractCapability.get_state], at its
     authority; one that defers loading, or is in a deferred group, isn't asked until it's loaded (`_collect_state`).
     `record_state` records what changed before the hooks, naming each capability as `lowered_block_id` does, so a later
-    run knows whose a key was.
+    run knows whose a key was. The ids are those of the capabilities asked, and of every capability in a deferred tree
+    that isn't loaded, which states nothing: `record_state` withdraws a key of theirs this request doesn't state.
     """
     statements: dict[StateKey, StateStatement] = {}
-    producers: set[str] = set()
+    producers = _unloaded_capability_ids(ctx.deps.root_capability, run_context)
     for source in await ctx.deps.root_capability._collect_state(run_context):  # pyright: ignore[reportPrivateUsage]
         capability = source.capability
         # Stable across runs, unlike the key a run registers a capability with: the records name their producer.
@@ -2821,6 +2824,47 @@ async def _get_state(
         ):
             statements[statement.state_key] = statement
     return list(statements.values()), producers
+
+
+def _unloaded_capability_ids(root: AbstractCapability[Any], run_context: RunContext[DepsT]) -> set[str]:
+    """The `lowered_block_id` of every capability in a tree that defers loading and isn't loaded this request.
+
+    The trees `_collect_state` skips, walked the same way: a container's own children, kept when flattening drops it,
+    so a deferred group's members are its.
+    """
+    unloaded: set[str] = set()
+    pending: list[tuple[AbstractCapability[Any], bool]] = [(root, False)]
+    while pending:
+        capability, skipped = pending.pop()
+        skipped = skipped or not capability._states_now(run_context)  # pyright: ignore[reportPrivateUsage]
+        if skipped:
+            unloaded.add(lowered_block_id(capability))
+        if isinstance(capability, CombinedCapability):
+            sources = capability._instruction_sources  # pyright: ignore[reportPrivateUsage]
+            pending.extend((source, skipped) for source in sources)
+        elif isinstance(capability, WrapperCapability):
+            pending.append((capability.wrapped, skipped))
+    return unloaded
+
+
+def _withdraw_unloaded_state(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+    run_context: RunContext[DepsT],
+    targets: Sequence[_messages.ModelRequest],
+) -> None:
+    """Withdraw on `targets` the live keys of the capabilities that aren't loaded now, after a hook unloaded one.
+
+    The step recorded its state before the hooks ran, while the capability was still loaded, so without this its keys
+    would stay live on the request whose instructions withdraw it, until the next request's `record_state`. The keys of
+    a capability that was unloaded before the step were withdrawn by then, so only the hook's unload has any.
+    """
+    unloaded = _unloaded_capability_ids(ctx.deps.root_capability, run_context)
+    withdraw_state_of(ctx.state.message_history, targets, unloaded)
+
+
+def _unloads_any(records: Sequence[_enqueue.CapabilityLoadRecord]) -> bool:
+    """Whether `records` unload a capability."""
+    return any(isinstance(record, _messages.CapabilityLoadDeltaPart) and record.unloaded for record in records)
 
 
 def _state_owners(
@@ -3936,6 +3980,15 @@ def _short_circuited_response(task: asyncio.Task[_messages.ModelResponse]) -> _m
         return e.response
 
 
+def _validate_model_request_response_unless_discarded(
+    response: _messages.ModelResponse, *, compaction_only: bool
+) -> _messages.ModelResponse:
+    """Validate `response` unless a compaction-only run discards it without acting on it."""
+    if compaction_only:
+        return response
+    return validate_model_response(response)
+
+
 def _output_submitted(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]]) -> bool:
     return (submission := ctx.deps.run_submission) is not None and submission.status == 'accepted'
 
@@ -4584,6 +4637,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 # The consumer didn't iterate the stream far enough to see the failure.
                 raise error
             self._did_stream = True
+            model_response = validate_model_response(model_response)
             model_response = _stamp_ui_visibility(model_response, wrap_request_context.model_request_parameters)
             replay_sr = CompletedStreamedResponse(
                 model_response,
@@ -4674,6 +4728,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                                     self._record_response_usage(ctx, model_response)
                                 self._append_response(ctx, model_response, record_usage=False)
                             raise
+                        model_response = validate_model_response(model_response)
                     except exceptions.ModelRetry as e:
                         await _settle_pending(_pending, None)
                         self._enforce_usage_limits(ctx, accounted_responses)
@@ -4942,7 +4997,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             verdict.attempt.awaited and verdict.reattempts and response.state != 'interrupted'
         )
         try:
-            return await _after_streamed_model_request(ctx.deps.root_capability, run_context, request_context, response)
+            return validate_model_response(
+                await _after_streamed_model_request(ctx.deps.root_capability, run_context, request_context, response)
+            )
         except exceptions.RetryModelRequest as retry:
             failed.record(request_context, response, start, retry)
             verdict.reject(
@@ -5015,6 +5072,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 return self._end_after_compaction(ctx)
             except exceptions.ModelRetry:
                 raise  # Propagate to outer handler
+            model_response = _validate_model_request_response_unless_discarded(
+                model_response, compaction_only=ctx.deps.compaction_only
+            )
         except exceptions.ModelRetry as e:
             await _settle_pending(state.pending, None)
             self._enforce_usage_limits(ctx, state.accounted_responses)
@@ -5159,6 +5219,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         self._capability_load_records.extend(unloads)
         self._emit_capability_load_records(ctx)
         await self._deactivate_and_refresh_settings(ctx, run_context, request_context, unloads)
+        _withdraw_unloaded_state(ctx, run_context, _history_recording_targets(ctx, request_context.messages))
         # Captured from the before-chain's own parameters rather than an attempt's copies of them, like the step's
         # first baseline, so each native tool factory still finds the tool it resolved to.
         request_context.model_request_parameters = baseline.model_request_parameters
@@ -5800,7 +5861,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         carry what it contributed, such as an `extra_headers` entry with its credentials. What a hook set or removed
         on top of the step's settings is applied to the new ones, as for an attempt at another model.
         """
-        if not any(isinstance(record, _messages.CapabilityLoadDeltaPart) and record.unloaded for record in records):
+        if not _unloads_any(records):
             return
         _refresh_loaded_capability_ids(ctx)
         await _deactivate_unloads(run_context, records)
@@ -5864,7 +5925,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             ctx, request_context.model_request_parameters, messages, _history_recording_targets(ctx, messages)
         )
 
-        await self._record_instructions_and_settings(ctx, run_context, request_context)
+        await self._record_instructions_and_settings(
+            ctx, run_context, request_context, withdraw_unloaded_state=_unloads_any(loads)
+        )
 
         if self.is_resuming_without_prompt:
             # No separate user-prompt request this run: the trailing request that arrived via
@@ -6060,10 +6123,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
         run_context: RunContext[DepsT],
         request_context: ModelRequestContext,
+        *,
+        withdraw_unloaded_state: bool,
     ) -> None:
         """Record the instructions and model settings the request is sent on the request that records the step.
 
         Keeps how they were recorded in `_step_recording`, so an attempt at another model can record its own instead.
+        `withdraw_unloaded_state` is whether the hooks unloaded a capability, whose keys are withdrawn with the rest.
         """
         messages = request_context.messages
         # Instruction parts are request configuration, but the message recording the current step
@@ -6115,6 +6181,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         _drop_requests(ctx, messages, emptied)
         # A key whose latest statement the hooks dropped with its request is stated again, as after a compaction.
         restate_state_hooks_dropped(messages, recording_targets, self._step_state_dropped)
+        if withdraw_unloaded_state:
+            _withdraw_unloaded_state(ctx, run_context, recording_targets)
         instructions_before = {id(target): target.instructions for target in [*recording_targets, self.request]}
         starts = [len(target.parts) for target in recording_targets]
         # Compared by value, as a hook may return the parts it was given in a new list.

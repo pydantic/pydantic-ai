@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import signal
 import sys
@@ -14,7 +15,7 @@ import anyio
 import pytest
 
 from pydantic_ai.workspaces import CommandResult, FileEntry, LocalWorkspaceBackend, WorkspaceCommand
-from pydantic_ai_harness.shell import Shell
+from pydantic_ai_harness.shell import CommandProgressEvent, Shell
 
 from .._tool_calls import call_tool
 from ._context import PAST_DEADLINE, SET_DEADLINE, bounded_until, run_context
@@ -131,6 +132,29 @@ class _ClearedOnEveryRead(LocalWorkspaceBackend):
         for job in self.jobs.iterdir():
             with (job / 'log_clears').open('ab') as clears:
                 clears.write(b'xx')
+
+
+class _ClearedOnEverySize(LocalWorkspaceBackend):
+    """Reports a new `max_log_bytes` clear of a job's log each time the log's size is read, leaving the log as is.
+
+    Reading the size past the event budget also creates `checked` in the working directory, for the command to end on.
+    """
+
+    def __init__(self, working_dir: Path) -> None:
+        super().__init__(working_dir)
+        self.checked = working_dir / 'checked'
+
+    async def stat(self, path: str) -> FileEntry:
+        entry = await super().stat(path)
+        if path.endswith('/output.log'):
+            await anyio.to_thread.run_sync(self._clear, Path(path))
+            await anyio.Path(self.checked).touch()
+        return entry
+
+    @staticmethod
+    def _clear(log: Path) -> None:
+        with (log.parent / 'log_clears').open('ab') as clears:
+            clears.write(b'xx')
 
 
 class _ClearsAroundReads(LocalWorkspaceBackend):
@@ -518,6 +542,26 @@ class TestShellLogLimits:
         assert '"exit_code": 0' in output
         assert recorder.finished.truncated
         assert recorder.finished.line_count is None
+
+    @pytest.mark.parametrize('interval', [0.0, math.inf])
+    async def test_progress_reports_a_clear_at_an_unchanged_size_and_is_throttled(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interval: float
+    ) -> None:
+        """Past the event budget, a clear reports progress even at a size reported before, once per interval."""
+        monkeypatch.setattr('pydantic_ai_harness.shell._persistent._PROGRESS_INTERVAL', interval)
+        recorder = Recorder()
+        await call_tool(
+            [Shell[None](denied_commands=[], tools=['shell']), recorder],
+            'shell',
+            # The command runs until the first check past the budget; the wait's final drain checks once more.
+            {'command': "head -c 20000 /dev/zero | tr '\\0' x; " + bounded_until('[ -e checked ]'), 'timeout': 30},
+            workspace=_ClearedOnEverySize(tmp_path),
+        )
+        sizes = [event.log_bytes for event in recorder.events if isinstance(event, CommandProgressEvent)]
+        if interval:
+            assert len(sizes) == 1
+        else:
+            assert len(set(sizes)) < len(sizes)
 
     async def test_events_without_a_limit(self, tmp_path: Path) -> None:
         recorder = Recorder()
