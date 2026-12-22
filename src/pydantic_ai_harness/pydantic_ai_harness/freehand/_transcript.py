@@ -882,6 +882,20 @@ def _with_revert_note(messages: Sequence[ModelMessage], display_path: str, error
     return reverted
 
 
+async def _parse_edit(
+    ctx: RunContext[AgentDepsT], raw: bytes, trusted_prefix: Sequence[ModelMessage]
+) -> tuple[list[ModelMessage] | None, str | None, str | None]:
+    """`_parse_edited_messages` on a worker thread, so a large transcript doesn't hold up the event loop.
+
+    Inline where the durable container's loop can't be woken from another thread, as under Azure Durable Task and
+    Temporal, which drive that loop themselves and refuse threads there. The parse only reads `raw`, so a replay
+    parses it the same.
+    """
+    if not ctx.durability.thread_wakeable_loop:
+        return _parse_edited_messages(raw, trusted_prefix)
+    return await anyio.to_thread.run_sync(_parse_edited_messages, raw, trusted_prefix, abandon_on_cancel=True)
+
+
 def _parse_edited_messages(
     raw: bytes,
     trusted_prefix: Sequence[ModelMessage],
@@ -1037,9 +1051,7 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
         trusted_prefix, tail = _extract_tail(messages, state.turn_tool_call_ids, state.saved_len, anchor=anchor)
         if parsed is None:
-            edited, reason, detail = await anyio.to_thread.run_sync(
-                _parse_edited_messages, raw, trusted_prefix, abandon_on_cancel=True
-            )
+            edited, reason, detail = await _parse_edit(ctx, raw, trusted_prefix)
             if edited is None:
                 assert reason is not None and detail is not None
                 return await self._reject_edit(ctx, state, messages, display_path, reason, detail)
@@ -1129,9 +1141,7 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         state.workspace_path = candidate_path
         state.saved_len = len(prefix)
         state.saved_bytes = len(prefix_bytes)
-        on_disk, reason, detail = await anyio.to_thread.run_sync(
-            _parse_edited_messages, raw, messages, abandon_on_cancel=True
-        )
+        on_disk, reason, detail = await _parse_edit(ctx, raw, messages)
         if on_disk is None:
             assert reason is not None and detail is not None
             display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
