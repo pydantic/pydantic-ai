@@ -150,7 +150,7 @@ async def request(path: Path, line: bytes) -> bytes:
     await writer.drain()
     try:
         return await reader.read()
-    except ConnectionResetError:  # pragma: no cover
+    except ConnectionResetError:
         return b''
     finally:
         writer.close()
