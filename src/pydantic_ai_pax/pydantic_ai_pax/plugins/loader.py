@@ -690,15 +690,7 @@ class SessionPlugins(Generic[DepsT]):
 
     def sole_context(self) -> str | None:
         """The loaded plugin, such as `freehand`, that holds off everything else shaping the context, or `None`."""
-        for name, loaded in self._loaded.items():
-            if (kind := SOLE_CONTEXT.get(self._factory(name) or '')) is None:
-                continue
-            bound: list[AbstractCapability[DepsT]] = [
-                capability for capability in loaded.capabilities if isinstance(capability, AbstractCapability)
-            ]
-            if any(binds(capability, kind) for capability in bound):
-                return name
-        return None
+        return next((name for name in self._loaded if self._factory(name) in SOLE_CONTEXT), None)
 
     def loaded(self, name: str) -> LoadedPlugin[DepsT] | None:
         """What `name` contributes while it is loaded, else `None`."""

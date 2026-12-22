@@ -529,6 +529,12 @@ async def test_code_mode_switches_read_off_under_freehand(tmp_path: Path) -> Non
         shell.speculation.toggle() == 'run.speculative_code_mode is held off by freehand; disable freehand to use it.'
     )
 
+    with pytest.raises(ValueError, match='Code mode is off, so there is no Monty sandbox'):
+        await shell.monty_command(['1 + 1'])
+    await shell.loader.disable('freehand')
+    assert await shell.monty_command(['1 + 1']) == '2'
+    await shell.loader.enable('freehand')
+
     context.set_setting(['run.code_mode', 'false'])
     context.set_setting(['run.speculative_code_mode', 'false'])
     await shell.loader.disable('freehand')
