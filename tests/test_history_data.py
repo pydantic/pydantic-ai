@@ -134,6 +134,38 @@ def test_system_prompts_and_reasoning_are_left_out_unless_asked_for() -> None:
     assert 'private' not in with_system
 
 
+def test_only_the_system_prompt_in_effect_of_each_context_id_is_shown() -> None:
+    """A later prompt with the same `context_id` replaces an earlier one, and an empty one withdraws it."""
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                SystemPromptPart('Be terse.'),
+                SystemPromptPart('Answer in French.', context_id='system_prompt:lang'),
+                SystemPromptPart('The user is Frank.', context_id='system_prompt:user'),
+                UserPromptPart('hi'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('bonjour')]),
+        ModelRequest(
+            parts=[
+                SystemPromptPart('Answer in Dutch.', context_id='system_prompt:lang'),
+                SystemPromptPart('', context_id='system_prompt:user'),
+                # Applied to its own request only: it replaces nothing for the reader.
+                SystemPromptPart('Answer in German this once.', context_id='system_prompt:lang', scope='request'),
+                UserPromptPart('again'),
+            ]
+        ),
+    ]
+
+    assert render_history_as_data(messages, tag=ENTRY, include_system=True).split('\n') == [
+        '<history_entry role="system" step="0" authority="operator">Be terse.</history_entry>',
+        '<history_entry role="user" step="0" authority="user">hi</history_entry>',
+        '<history_entry role="assistant" step="1">bonjour</history_entry>',
+        '<history_entry role="system" step="1" authority="operator">Answer in Dutch.</history_entry>',
+        '<history_entry role="user" step="1" authority="user">again</history_entry>',
+    ]
+
+
 def test_a_data_kind_stays_data_whatever_its_source_says() -> None:
     operator = _ReportPart(content='Applies here.', source=OperatorSource())
     messages: list[ModelMessage] = [ModelRequest(parts=[operator, UserPromptPart('hi')])]
