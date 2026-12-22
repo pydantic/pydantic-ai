@@ -34,11 +34,23 @@ def import_file(name: str, path: Path, source: bytes | None = None) -> ModuleTyp
     Another session or a reload importing it again gets its own package, leaving this module graph to the
     plugin built from it until `forget_file`. `source` is the file's bytes when the caller already read them,
     so the bytes it checked are the ones run.
+
+    The file runs under a stable, counter-free `__name__`, so a class it defines keeps the same `__module__`
+    across reloads and sessions. Core's kind registries (capability parts, events, typed message parts) treat a
+    same-kind class as a redefinition, rather than a conflicting duplicate, only when `__module__` and
+    `__qualname__` match, so a per-import name would make a reload or a second session loading the same drop-in
+    raise a duplicate-kind `UserError` (#19094). `__spec__` and `__package__` keep the per-import private name,
+    so relative imports and submodules stay isolated to this import (#17952, #18013).
+
+    Known limitation: a class defined in a submodule of a drop-in *package* still gets a per-import `__module__`,
+    as only the top-level file runs under the stable name and the submodule keeps the private name. Such a module
+    defines no capability part, event, or typed message part kind in practice, so the narrow fix leaves it as is.
     """
     root = path.parent.parent if path.name == '__init__.py' else path.parent
     folder = hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:16]
     namespace = f'{_FOLDER_PACKAGE}_{folder}_{next(_imports)}'
     qualified = f'{namespace}.{name}'
+    stable = f'{_FOLDER_PACKAGE}_{folder}.{name}'
     package = ModuleType(namespace)
     package.__path__ = [str(root)]
     sys.modules[namespace] = package
@@ -48,23 +60,36 @@ def import_file(name: str, path: Path, source: bytes | None = None) -> ModuleTyp
         raise ImportError(f'Cannot load plugin from {path}')
     module = importlib.util.module_from_spec(spec)
     sys.modules[qualified] = module
+    # `__spec__` and `__package__` stay private so relative imports and submodules resolve under this import's
+    # package; only the name the code runs under, which a class reads off as its `__module__`, is made stable.
+    module.__name__ = stable
     try:
         code = path.read_bytes() if source is None else source
         exec(compile(code, str(path), 'exec'), module.__dict__)  # Explicitly trusted plugin source.
     except BaseException:
         forget_file(module)
         raise
+    # The latest import of a drop-in takes the stable name, so anything resolving `sys.modules[cls.__module__]`
+    # (pydantic forward refs, pickling) finds it, matching the kind registry, which also keeps the latest.
+    sys.modules[stable] = module
     return module
 
 
 def forget_file(module: ModuleType | None) -> None:
     """Take a module `import_file` made, its package, and every module imported under it out of `sys.modules`.
 
-    Any other module stays.
+    Any other module stays. The stable alias is dropped only while it still points at this module, so forgetting
+    an older import doesn't remove a newer one that took the alias over.
     """
-    namespace = '' if module is None else module.__name__.partition('.')[0]
+    if module is None:
+        return
+    spec = module.__spec__
+    namespace = '' if spec is None else spec.name.partition('.')[0]
     if not namespace.startswith(f'{_FOLDER_PACKAGE}_'):
         return
+    stable = module.__name__
+    if sys.modules.get(stable) is module:
+        del sys.modules[stable]
     for cached in list(sys.modules):
         if cached == namespace or cached.startswith(namespace + '.'):
             del sys.modules[cached]

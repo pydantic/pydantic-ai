@@ -22,7 +22,13 @@ from rich.console import Console
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import Authority, InstructionDeltaPart, ModelRequest, ToolReturnPart
+from pydantic_ai.messages import (
+    CAPABILITY_PART_TYPES,
+    Authority,
+    InstructionDeltaPart,
+    ModelRequest,
+    ToolReturnPart,
+)
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
@@ -1382,8 +1388,16 @@ class Shared(Plugin):
 """
 
 
+_PRIVATE_DROP_IN = re.compile(r'pax_plugins_[0-9a-f]{16}_\d+(\.|$)')
+
+
 def drop_in_modules(before: set[str]) -> set[str]:
-    return {name for name in set(sys.modules) - before if name.startswith('pax_plugins_')}
+    """The per-import drop-in module graphs added since `before`, each under its own `_<n>` package.
+
+    The counter-free stable alias `import_file` keeps for a class's `__module__` is shared across imports, so it
+    is left out here: these tests count and prune the per-import graphs, which `_<n>` tells apart.
+    """
+    return {name for name in set(sys.modules) - before if _PRIVATE_DROP_IN.match(name)}
 
 
 async def test_sessions_loading_one_drop_in_keep_their_own_modules(tmp_path: Path) -> None:
@@ -1400,8 +1414,10 @@ async def test_sessions_loading_one_drop_in_keep_their_own_modules(tmp_path: Pat
     await a.loader.load_all()
     first = sys.modules[type(next(entry.loaded for entry in a.loader.entries() if entry.loaded).plugin).__module__]
     await b.loader.load_all()
-    assert sys.modules[first.__name__] is first
-    assert sys.modules[f'{first.__name__}.helper'] is first.helper
+    # `__name__` is the shared stable alias, which `b`'s import has taken over; the per-import graph stays under
+    # the private `__spec__.name`, so the first session's own modules are still reachable there.
+    assert sys.modules[first.__spec__.name] is first
+    assert sys.modules[f'{first.__spec__.name}.helper'] is first.helper
     await a.loader.unload('shared')
     assert 'same helper' in a.text
     assert drop_in_modules(before)
@@ -1463,6 +1479,63 @@ async def test_reloading_and_removing_a_drop_in_prunes_its_modules(tmp_path: Pat
     assert len({name.partition('.')[0] for name in drop_in_modules(before)}) == 1
     await harness.loader.remove('alpha')
     assert not drop_in_modules(before)
+
+
+REPORT_DROP_IN = """
+from dataclasses import dataclass
+
+from pydantic_ai.messages import DataCapabilityPart
+from pydantic_ai_pax.plugins import NoSettings, Plugin
+
+
+@dataclass(kw_only=True)
+class ReportPart(DataCapabilityPart[str], namespace='dropin_reload', name='report', tag='report'):
+    pass
+
+
+class Reporter(Plugin[NoSettings, None]):
+    pass
+"""
+
+
+async def test_a_drop_in_capability_part_kind_survives_reload_and_a_second_session(tmp_path: Path) -> None:
+    """A drop-in that declares a capability part kind can be reloaded, and loaded by a second session (#19094).
+
+    A per-import `__module__` made core see each load as a distinct class and reject the duplicate kind; the
+    stable name makes every load the same class, so the latest registration wins and the earlier imports stay.
+
+    Not a VCR test: loading and reloading drop-in plugins makes no model request.
+    """
+    try:
+        a, b = two_sessions(tmp_path)
+        (a.store.plugins_dir / 'report.py').write_text(REPORT_DROP_IN)
+
+        await a.loader.load_all()
+        assert 'Duplicate capability part kind' not in a.text
+        first = type(next(entry.loaded for entry in a.loader.entries() if entry.loaded).plugin)
+        assert sys.modules[first.__module__].ReportPart is CAPABILITY_PART_TYPES['dropin_reload.report']
+
+        # A reload re-imports the file: core must take the new class as the same kind, not a duplicate.
+        await a.loader.reload('report')
+        assert 'Duplicate capability part kind' not in a.text
+        reloaded = type(next(entry.loaded for entry in a.loader.entries() if entry.loaded).plugin)
+        assert reloaded is not first
+        assert sys.modules[reloaded.__module__].ReportPart is CAPABILITY_PART_TYPES['dropin_reload.report']
+
+        # A second session loading the same file while the first still holds it must also succeed.
+        await b.loader.load_all()
+        assert 'Duplicate capability part kind' not in b.text
+        second = type(next(entry.loaded for entry in b.loader.entries() if entry.loaded).plugin)
+        assert second is not reloaded
+        assert sys.modules[second.__module__].ReportPart is CAPABILITY_PART_TYPES['dropin_reload.report']
+
+        # Forgetting the first session's import leaves the second's stable alias, and its registration, in place.
+        await a.loader.unload('report')
+        assert sys.modules[second.__module__].Reporter is second
+        assert CAPABILITY_PART_TYPES['dropin_reload.report'].__module__ == second.__module__
+        await b.loader.unload('report')
+    finally:
+        CAPABILITY_PART_TYPES.pop('dropin_reload.report', None)
 
 
 async def test_a_change_that_fails_in_its_session_still_reaches_the_others(tmp_path: Path) -> None:
