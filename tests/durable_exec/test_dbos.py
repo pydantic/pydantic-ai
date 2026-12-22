@@ -9444,6 +9444,7 @@ async def test_dbos_mcp_server_keeps_one_session_per_workflow(dbos: DBOS, deprec
     assert counts == snapshot({'handshake': 1, 'tools/list': 1, 'tools/call': 2})
     # The workflow closed the session it held; nothing keeps the server connected between runs.
     assert not toolset.is_running
+    assert not toolset.client.is_connected()
 
 
 def _call_gate_then_finish(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

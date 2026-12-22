@@ -327,6 +327,19 @@ class TestSpeculation:
         assert log.started_during_stream == 0
         assert capability.speculation_stats.launched == 0
 
+    async def test_tool_passed_as_value_runs_cold(self):
+        """A tool handed to a helper as a value has no literal call to launch; its dispatch runs cold (#19083)."""
+        log = ToolLog()
+        capability = CodeMode[None](speculate=['search'])
+        code = padded('async def apply(fn):\n    return await fn(query="alpha")\nawait apply(search)')
+        agent = build_agent(log, code, capability)
+
+        result = await agent.run('go')
+
+        assert result.output == 'done'
+        assert log.calls == [('search', 'alpha')]
+        assert capability.speculation_stats.launched == 0
+
     async def test_unclaimed_branch_launch_is_evicted(self):
         """A literal call in an untaken branch launches, is never claimed, and gets cancelled."""
         log = ToolLog()
