@@ -3338,7 +3338,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             expired_background_reasoning=self._is_expired_background_response(message) and same_endpoint,
             background_reasoning_by_id=bool(
                 self.profile.get('openai_responses_background_items_expire', False)
-                and (message.provider_details or {}).get('background')
+                and provider_details.get('background')
             ),
         )
         response_parts: Sequence[ModelResponsePart] = message.parts

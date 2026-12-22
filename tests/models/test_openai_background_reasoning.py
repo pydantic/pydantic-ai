@@ -13,6 +13,7 @@ from __future__ import annotations as _annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -685,21 +686,6 @@ async def test_expired_background_store_true_same_cutoff(allow_model_requests: N
     )
 
 
-async def test_bogus_completed_at_string_counts_as_past_the_limit(allow_model_requests: None):
-    """An unparsable `completed_at` string counts as missing: the response replays as expired."""
-    mock_client = MockOpenAIResponses.create_mock(response_message([]))
-    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
-    call, tool_return = _tool_call_and_return()
-    history = _history_with_empty_thinking([_empty_thinking_part(), call], completed_at='not-a-date')
-    history.insert(2, tool_return)
-
-    await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
-
-    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
-    assert _reasoning_inputs(sent_input) == snapshot([])
-    assert all(item.get('id') is None for item in _input_dicts(sent_input))
-
-
 def _tool_call_and_return() -> tuple[ToolCallPart, ModelRequest]:
     return (
         ToolCallPart(tool_name='lookup', args='{}', tool_call_id='call_1', id='fc_1', provider_name='openai'),
@@ -707,74 +693,143 @@ def _tool_call_and_return() -> tuple[ToolCallPart, ModelRequest]:
     )
 
 
-async def test_expired_background_reasoning_sent_without_item_ids(allow_model_requests: None):
-    """Past 5 minutes: the whole response replays without item IDs and without the reasoning."""
+@dataclass(frozen=True)
+class CompletedAtCase:
+    id: str
+    completed_at: datetime | str | None
+    expected_input: Any
+
+
+COMPLETED_AT_CASES = [
+    CompletedAtCase(
+        id='recent-datetime',
+        completed_at=datetime.now(UTC),
+        expected_input=snapshot(
+            [
+                {'role': 'user', 'content': 'q'},
+                {'id': 'rs_1', 'summary': [], 'encrypted_content': None, 'type': 'reasoning'},
+                {'name': 'lookup', 'arguments': '{}', 'call_id': 'call_1', 'type': 'function_call', 'id': 'fc_1'},
+                {
+                    'role': 'assistant',
+                    'id': 'msg_1',
+                    'content': [{'text': 'done', 'type': 'output_text', 'annotations': []}],
+                    'type': 'message',
+                    'status': 'completed',
+                },
+                {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'ok'},
+                {'role': 'user', 'content': 'again'},
+            ]
+        ),
+    ),
+    CompletedAtCase(
+        id='recent-string',
+        completed_at=datetime.now(UTC).isoformat(),
+        expected_input=snapshot(
+            [
+                {'role': 'user', 'content': 'q'},
+                {'id': 'rs_1', 'summary': [], 'encrypted_content': None, 'type': 'reasoning'},
+                {'name': 'lookup', 'arguments': '{}', 'call_id': 'call_1', 'type': 'function_call', 'id': 'fc_1'},
+                {
+                    'role': 'assistant',
+                    'id': 'msg_1',
+                    'content': [{'text': 'done', 'type': 'output_text', 'annotations': []}],
+                    'type': 'message',
+                    'status': 'completed',
+                },
+                {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'ok'},
+                {'role': 'user', 'content': 'again'},
+            ]
+        ),
+    ),
+    CompletedAtCase(
+        id='old-datetime',
+        completed_at=datetime.now(UTC) - timedelta(minutes=6),
+        expected_input=snapshot(
+            [
+                {'role': 'user', 'content': 'q'},
+                {'name': 'lookup', 'arguments': '{}', 'call_id': 'call_1', 'type': 'function_call'},
+                {'role': 'assistant', 'content': 'done'},
+                {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'ok'},
+                {'role': 'user', 'content': 'again'},
+            ]
+        ),
+    ),
+    CompletedAtCase(
+        id='old-string',
+        completed_at=(datetime.now(UTC) - timedelta(minutes=6)).isoformat(),
+        expected_input=snapshot(
+            [
+                {'role': 'user', 'content': 'q'},
+                {'name': 'lookup', 'arguments': '{}', 'call_id': 'call_1', 'type': 'function_call'},
+                {'role': 'assistant', 'content': 'done'},
+                {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'ok'},
+                {'role': 'user', 'content': 'again'},
+            ]
+        ),
+    ),
+    CompletedAtCase(
+        id='missing',
+        completed_at=None,
+        expected_input=snapshot(
+            [
+                {'role': 'user', 'content': 'q'},
+                {'name': 'lookup', 'arguments': '{}', 'call_id': 'call_1', 'type': 'function_call'},
+                {'role': 'assistant', 'content': 'done'},
+                {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'ok'},
+                {'role': 'user', 'content': 'again'},
+            ]
+        ),
+    ),
+    CompletedAtCase(
+        id='naive-datetime',
+        completed_at=datetime(2026, 12, 21, 19, 0),
+        expected_input=snapshot(
+            [
+                {'role': 'user', 'content': 'q'},
+                {'name': 'lookup', 'arguments': '{}', 'call_id': 'call_1', 'type': 'function_call'},
+                {'role': 'assistant', 'content': 'done'},
+                {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'ok'},
+                {'role': 'user', 'content': 'again'},
+            ]
+        ),
+    ),
+    CompletedAtCase(
+        id='bogus-string',
+        completed_at='not-a-date',
+        expected_input=snapshot(
+            [
+                {'role': 'user', 'content': 'q'},
+                {'name': 'lookup', 'arguments': '{}', 'call_id': 'call_1', 'type': 'function_call'},
+                {'role': 'assistant', 'content': 'done'},
+                {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'ok'},
+                {'role': 'user', 'content': 'again'},
+            ]
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize('case', [pytest.param(c, id=c.id) for c in COMPLETED_AT_CASES])
+async def test_background_reasoning_completed_at_cutoff(case: CompletedAtCase, allow_model_requests: None):
+    """`completed_at` drives the 5-minute cut: young responses replay by ID with the reasoning item.
+
+    Past the limit — or with a missing, naive or unparsable `completed_at`, which counts as
+    missing — the whole response replays without item IDs and without the reasoning item.
+    Every row sends the same history.
+    """
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
     call, tool_return = _tool_call_and_return()
     history = _history_with_empty_thinking(
         [_empty_thinking_part(), call, TextPart(content='done', id='msg_1', provider_name='openai')],
-        completed_at=datetime.now(UTC) - timedelta(minutes=6),
+        completed_at=case.completed_at,
     )
     history.insert(2, tool_return)
 
     await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
-    assert _reasoning_inputs(sent_input) == snapshot([])
-    assert sent_input == snapshot(
-        [
-            {'role': 'user', 'content': 'q'},
-            {'name': 'lookup', 'arguments': '{}', 'call_id': 'call_1', 'type': 'function_call'},
-            {'role': 'assistant', 'content': 'done'},
-            {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'ok'},
-            {'role': 'user', 'content': 'again'},
-        ]
-    )
-
-
-async def test_background_reasoning_completed_at_string_form(allow_model_requests: None):
-    """`completed_at` as an ISO string (the JSON round-trip form) drives the same 5-minute cut."""
-    mock_client = MockOpenAIResponses.create_mock([response_message([]), response_message([])])
-    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
-    call, tool_return = _tool_call_and_return()
-    settings = OpenAIResponsesModelSettings(openai_background=True)
-
-    recent_string = _history_with_empty_thinking(
-        [_empty_thinking_part(), call], completed_at=datetime.now(UTC).isoformat()
-    )
-    recent_string.append(tool_return)
-    await model.request(recent_string, settings, ModelRequestParameters())
-
-    old_string = _history_with_empty_thinking(
-        [_empty_thinking_part(), call], completed_at=(datetime.now(UTC) - timedelta(minutes=6)).isoformat()
-    )
-    old_string.append(tool_return)
-    await model.request(old_string, settings, ModelRequestParameters())
-
-    recent_input, old_input = (kwargs['input'] for kwargs in get_mock_responses_kwargs(mock_client))
-    assert _reasoning_inputs(recent_input) == snapshot(
-        [{'id': 'rs_1', 'summary': [], 'encrypted_content': None, 'type': 'reasoning'}]
-    )
-    assert _reasoning_inputs(old_input) == snapshot([])
-
-
-async def test_expired_background_reasoning_missing_completed_at(allow_model_requests: None):
-    """No `completed_at` recorded: treated as expired, so no reasoning item is sent."""
-    mock_client = MockOpenAIResponses.create_mock(response_message([]))
-    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
-    call, tool_return = _tool_call_and_return()
-    history = _history_with_empty_thinking([_empty_thinking_part(), call], completed_at=None)
-    history.append(tool_return)
-
-    await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
-
-    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
-    assert _reasoning_inputs(sent_input) == snapshot([])
-    function_calls = [item for item in sent_input if is_str_dict(item) and item.get('type') == 'function_call']
-    assert function_calls == snapshot(
-        [{'name': 'lookup', 'arguments': '{}', 'call_id': 'call_1', 'type': 'function_call'}]
-    )
+    assert sent_input == case.expected_input
 
 
 async def test_pre_fix_background_history_without_thinking_part(allow_model_requests: None):
@@ -828,66 +883,81 @@ async def test_background_without_reasoning_unchanged(allow_model_requests: None
     )
 
 
-async def test_expired_background_web_search_sent_without_id(allow_model_requests: None):
-    """Past 5 minutes, a web search call is sent without its ID rather than dropped."""
+@pytest.mark.parametrize(
+    ('recorded_status', 'expected_items'),
+    [
+        pytest.param(
+            None,
+            snapshot(
+                [{'action': {'type': 'search', 'query': 'quito'}, 'status': 'completed', 'type': 'web_search_call'}]
+            ),
+            id='no-return',
+        ),
+        pytest.param(
+            'completed',
+            snapshot(
+                [{'action': {'type': 'search', 'query': 'quito'}, 'status': 'completed', 'type': 'web_search_call'}]
+            ),
+            id='completed',
+        ),
+        pytest.param(
+            'failed',
+            snapshot([{'action': {'type': 'search', 'query': 'quito'}, 'status': 'failed', 'type': 'web_search_call'}]),
+            id='failed',
+        ),
+        pytest.param(
+            'bogus',
+            snapshot(
+                [{'action': {'type': 'search', 'query': 'quito'}, 'status': 'completed', 'type': 'web_search_call'}]
+            ),
+            id='bogus',
+        ),
+        pytest.param(
+            'incomplete',
+            snapshot(
+                [{'action': {'type': 'search', 'query': 'quito'}, 'status': 'incomplete', 'type': 'web_search_call'}]
+            ),
+            id='incomplete',
+        ),
+    ],
+)
+async def test_expired_background_web_search_status(
+    recorded_status: str | None, expected_items: Any, allow_model_requests: None
+):
+    """Past 5 minutes, a web search call is sent without its ID.
+
+    A recorded status in the web search statuses is kept; with no recorded return, or a status
+    outside them, the default `completed` is sent.
+    """
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
-    history = _history_with_empty_thinking(
-        [
-            _empty_thinking_part(),
-            NativeToolCallPart(
-                tool_name='web_search',
-                args={'type': 'search', 'query': 'Quito population'},
-                tool_call_id='ws_1',
-                id='ws_1',
-                provider_name='openai',
-            ),
+    parts: list[ModelResponsePart] = [
+        _empty_thinking_part(),
+        NativeToolCallPart(
+            tool_name='web_search',
+            args={'type': 'search', 'query': 'quito'},
+            tool_call_id='ws_1',
+            id='ws_1',
+            provider_name='openai',
+        ),
+    ]
+    if recorded_status is not None:
+        parts.append(
             NativeToolReturnPart(
                 tool_name='web_search',
                 tool_call_id='ws_1',
-                content={'status': 'completed'},
+                content={'status': recorded_status},
                 provider_name='openai',
-            ),
-        ],
-        completed_at=datetime.now(UTC) - timedelta(minutes=6),
-    )
+            )
+        )
+    history = _history_with_empty_thinking(parts, completed_at=datetime.now(UTC) - timedelta(minutes=6))
 
     await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     assert _reasoning_inputs(sent_input) == snapshot([])
     web_search_items = [i for i in sent_input if is_str_dict(i) and i.get('type') == 'web_search_call']
-    assert web_search_items == snapshot(
-        [{'action': {'type': 'search', 'query': 'Quito population'}, 'status': 'completed', 'type': 'web_search_call'}]
-    )
-
-
-async def test_expired_background_web_search_without_return_sent_without_id(allow_model_requests: None):
-    """Past 5 minutes with no recorded return, a web search call keeps the default completed status."""
-    mock_client = MockOpenAIResponses.create_mock(response_message([]))
-    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
-    history = _history_with_empty_thinking(
-        [
-            _empty_thinking_part(),
-            NativeToolCallPart(
-                tool_name='web_search',
-                args={'type': 'search', 'query': 'Quito population'},
-                tool_call_id='ws_1',
-                id='ws_1',
-                provider_name='openai',
-            ),
-        ],
-        completed_at=datetime.now(UTC) - timedelta(minutes=6),
-    )
-
-    await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
-
-    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
-    assert _reasoning_inputs(sent_input) == snapshot([])
-    web_search_items = [i for i in sent_input if is_str_dict(i) and i.get('type') == 'web_search_call']
-    assert web_search_items == snapshot(
-        [{'action': {'type': 'search', 'query': 'Quito population'}, 'status': 'completed', 'type': 'web_search_call'}]
-    )
+    assert web_search_items == expected_items
 
 
 async def test_expired_code_interpreter_sent_as_function_call(allow_model_requests: None):
@@ -1118,105 +1188,6 @@ async def test_signed_empty_reasoning_not_sent_by_id_at_any_age(allow_model_requ
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     assert _reasoning_inputs(sent_input) == snapshot([])
-
-
-async def test_expired_failed_web_search_keeps_failed_status(allow_model_requests: None):
-    """Past 5 minutes, a failed web search goes back with its recorded `failed` status, without its ID."""
-    mock_client = MockOpenAIResponses.create_mock(response_message([]))
-    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
-    history = _history_with_empty_thinking(
-        [
-            _empty_thinking_part(),
-            NativeToolCallPart(
-                tool_name='web_search',
-                args={'type': 'search', 'query': 'quito'},
-                tool_call_id='ws_1',
-                id='ws_1',
-                provider_name='openai',
-            ),
-            NativeToolReturnPart(
-                tool_name='web_search',
-                tool_call_id='ws_1',
-                content={'status': 'failed'},
-                provider_name='openai',
-            ),
-        ],
-        completed_at=datetime.now(UTC) - timedelta(minutes=6),
-    )
-
-    await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
-
-    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
-    web_search_items = [i for i in sent_input if is_str_dict(i) and i.get('type') == 'web_search_call']
-    assert web_search_items == snapshot(
-        [{'action': {'type': 'search', 'query': 'quito'}, 'status': 'failed', 'type': 'web_search_call'}]
-    )
-
-
-async def test_expired_web_search_with_unknown_recorded_status_defaults_completed(allow_model_requests: None):
-    """Past 5 minutes, a recorded status outside the web search statuses is not sent back."""
-    mock_client = MockOpenAIResponses.create_mock(response_message([]))
-    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
-    history = _history_with_empty_thinking(
-        [
-            _empty_thinking_part(),
-            NativeToolCallPart(
-                tool_name='web_search',
-                args={'type': 'search', 'query': 'quito'},
-                tool_call_id='ws_1',
-                id='ws_1',
-                provider_name='openai',
-            ),
-            NativeToolReturnPart(
-                tool_name='web_search',
-                tool_call_id='ws_1',
-                content={'status': 'bogus'},
-                provider_name='openai',
-            ),
-        ],
-        completed_at=datetime.now(UTC) - timedelta(minutes=6),
-    )
-
-    await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
-
-    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
-    web_search_items = [i for i in sent_input if is_str_dict(i) and i.get('type') == 'web_search_call']
-    assert web_search_items == snapshot(
-        [{'action': {'type': 'search', 'query': 'quito'}, 'status': 'completed', 'type': 'web_search_call'}]
-    )
-
-
-async def test_expired_web_search_with_incomplete_recorded_status_keeps_incomplete(allow_model_requests: None):
-    """Past 5 minutes, a recorded `incomplete` web search replays as `incomplete`, not `completed`."""
-    mock_client = MockOpenAIResponses.create_mock(response_message([]))
-    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
-    history = _history_with_empty_thinking(
-        [
-            _empty_thinking_part(),
-            NativeToolCallPart(
-                tool_name='web_search',
-                args={'type': 'search', 'query': 'quito'},
-                tool_call_id='ws_1',
-                id='ws_1',
-                provider_name='openai',
-            ),
-            NativeToolReturnPart(
-                tool_name='web_search',
-                tool_call_id='ws_1',
-                content={'status': 'incomplete'},
-                provider_name='openai',
-            ),
-        ],
-        completed_at=datetime.now(UTC) - timedelta(minutes=6),
-    )
-
-    await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
-
-    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
-    web_search_items = [item for item in _input_dicts(sent_input) if item.get('type') == 'web_search_call']
-    assert web_search_items == snapshot(
-        [{'action': {'type': 'search', 'query': 'quito'}, 'status': 'incomplete', 'type': 'web_search_call'}]
-    )
 
 
 def test_expired_web_search_statuses_match_sdk_literal():
@@ -1451,20 +1422,6 @@ async def test_timing_parts_do_not_trigger_expiry(allow_model_requests: None):
             }
         ]
     )
-
-
-async def test_naive_completed_at_counts_as_past_the_limit(allow_model_requests: None):
-    """A `completed_at` without a timezone counts as missing, so the response replays without IDs."""
-    mock_client = MockOpenAIResponses.create_mock(response_message([]))
-    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
-    call, tool_return = _tool_call_and_return()
-    history = _history_with_empty_thinking([_empty_thinking_part(), call], completed_at=datetime(2026, 12, 21, 19, 0))
-    history.append(tool_return)
-
-    await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
-
-    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
-    assert _reasoning_inputs(sent_input) == snapshot([])
 
 
 async def test_background_items_expire_flag_off_drops_empty_reasoning(allow_model_requests: None):
