@@ -287,9 +287,10 @@ class Memory(AbstractCapability[AgentDepsT]):
     def _note_run_start(self, ctx: RunContext[AgentDepsT]) -> None:
         store, scope = self._resolved_scope if self._resolved_scope is not None else self._resolve_scope(ctx)
         self._run_continues = _continues_earlier_work(ctx)
-        # The latest snapshot recorded in the history the run starts with, before any compaction hook runs, so a run
-        # that continues earlier work can put back the same one after the boundary. Taken from the whole history:
-        # a provider can compact in the very response that asked for the approval being resumed.
+        # The latest snapshot recorded in the history so far: at the run's start, before any compaction hook runs, or
+        # at the load for a copy loaded mid-run. A run that continues earlier work can put back the same one after the
+        # boundary. Taken from the whole history: a provider can compact in the very response that asked for the
+        # approval being resumed.
         metadata = snapshot_metadata(scope, self.id)
         # Put back with the source it was recorded with, read from history rather than the store, without I/O.
         latest = _latest_snapshot(ctx.messages, metadata)
