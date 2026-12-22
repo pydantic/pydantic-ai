@@ -2218,10 +2218,16 @@ class _ErrorHookEdits:
         return cls(snapshots, _RunHistory.of(cap_ctx, held))
 
     def hold_added(self) -> None:
-        """Hold what the hook added to the request's messages or the run's history, or changed in them in place."""
+        """Hold what the hook added to the request's messages or the run's history, or changed in them in place.
+
+        The history first, against what it said: it holds every tool call, which the request may have left out, so a
+        tool return is always matched to its call. Then the messages only the request holds, so each is held once.
+        """
+        self.history.hold_added()
+        in_history = {id(message) for message in self.history.history}
         for messages, snapshot in self.snapshots:
-            hold_added_messages(messages, snapshot, *self.history.held)
-        self.history.hold_added([message for messages, _ in self.snapshots for message in messages])
+            unheld = [message for message in messages if id(message) not in in_history]
+            hold_added_messages(unheld, snapshot, *self.history.held)
 
 
 def _hold_added_to(history: _RunHistory | _ErrorHookEdits | None) -> None:
