@@ -853,6 +853,8 @@ To pin files a user accepted (instruction files, `SKILL.md`, sub-agent definitio
 `await pin_accepted_files(workspace, accepted, changed='none')` (both from `pydantic_ai_harness.repo_context`)
 before each run: a changed file is capped at `changed` in `authority_of` until its new digest is recorded.
 
+Two on one agent, such as one of your own beside `Coder`'s, share the default `id` `'repo_context'` and combine into one: list options are unioned and any other option both set takes the later value; one passed to a run replaces the agent's.
+
 ## ReportStaleFiles
 
 Tells the model when a file a `FileSystem` tool read or wrote has since changed or been deleted in the
@@ -872,6 +874,8 @@ capabilities = [FileSystem(), ReportStaleFiles(max_tracked_files=100, max_report
 Before every request, each recorded file costs a sequential `realpath`, `stat` and read, most recent first, up to
 `max_checked_bytes`; lower `max_tracked_files` on a slow remote workspace. A file whose real path changed since it
 was read is skipped. Not supported under durable execution: the run fails at its start.
+
+Two on one agent share the default `id` `'report_stale_files'` and combine into one, so each notice is sent once; one passed to a run replaces the agent's.
 
 ## Macroscope
 

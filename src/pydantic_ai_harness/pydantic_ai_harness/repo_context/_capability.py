@@ -377,6 +377,13 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     which inlines nothing.
     """
 
+    id: str | None = field(default='repo_context', kw_only=True)
+    """Fixed, so two `RepoContext` on one agent combine into one and a run-level instance replaces the agent's.
+
+    Both would read the same files from the run's workspace and register the same inventory tool. Pass a distinct
+    `id` to keep them apart.
+    """
+
     _context_files: list[LoadedContextFile] | None = field(default=None, init=False, repr=False, compare=False)
     """Autoloaded files with `'operator'` authority for this run, loaded once in `before_run` via `ctx.workspace`."""
 

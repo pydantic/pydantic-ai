@@ -57,6 +57,7 @@ from pydantic_ai_harness import (
     CompactOnRequest,
     ComputerUse,
     DayAI,
+    DenyUnanswered,
     FallbackCompaction,
     FileSystem,
     FirecrawlSearch,
@@ -79,11 +80,14 @@ from pydantic_ai_harness import (
     PruneToolResults,
     Pylon,
     RelevanceCompaction,
+    RepairToolArguments,
     RepoContext,
     ReportRemainingBudget,
+    ReportStaleFiles,
     RequireVerification,
     Researcher,
     ResetCompaction,
+    RestateChangedInstructions,
     Shell,
     SlidingWindowCompaction,
     SmartSearch,
@@ -463,6 +467,38 @@ def _old_current_times() -> tuple[AbstractCapability[None], AbstractCapability[N
 
 def _check_label_cross_model_history(merged: LabelCrossModelHistory[None]) -> None:
     assert (merged.id, merged.notice) == ('label_cross_model_history', 'second')
+
+
+def _check_repo_context(merged: RepoContext[None]) -> None:
+    assert (merged.id, tuple(merged.filenames), merged.nested_inject) == (
+        'repo_context',
+        ('AGENTS.md', 'CLAUDE.md'),
+        'pointer',
+    )
+
+
+def _check_report_stale_files(merged: ReportStaleFiles[None]) -> None:
+    assert (merged.id, merged.max_reported_files) == ('report_stale_files', 5)
+
+
+def _check_repair_tool_arguments(merged: RepairToolArguments[None]) -> None:
+    assert merged.id == 'repair_tool_arguments'
+
+
+def _check_deny_unanswered(merged: DenyUnanswered[None]) -> None:
+    # A custom message survives a later plain one; the default is kept only when no instance changed it.
+    assert (merged.id, merged.message, merged.question_message) == ('deny_unanswered', 'first', 'second')
+
+
+def _check_report_remaining_budget(merged: ReportRemainingBudget[None]) -> None:
+    # The `SpendLimits` only the first names survives the second, which names none.
+    assert merged.id == 'report_remaining_budget'
+    assert merged.spend_limits is not None
+
+
+def _check_restate_changed_instructions(merged: RestateChangedInstructions[None]) -> None:
+    # `names=None` restates every instruction, so it wins over a list rather than reading as unset.
+    assert (merged.id, merged.names) == ('restate_changed_instructions', None)
 
 
 def _check_plan_mode_guard(merged: PlanModeGuard[None]) -> None:
@@ -1179,12 +1215,161 @@ CASES: dict[str, CapabilityCase] = {
             pgtask=('function_toolset__snapshot.call_tool:snapshot', 'capability__convert_files.convert'),
         ),
     ),
-    # -- Several of these is the normal case, so they stay anonymous. --
     'RepairToolArguments': CapabilityCase(
-        Anonymous('repairing valid arguments again is a no-op'),
+        Combines(
+            'one repair policy per agent; `Coder` brings a copy, which must repair once',
+            lambda: (RepairToolArguments[None](), RepairToolArguments[None]()),
+            _check_repair_tool_arguments,
+        ),
         calls=CALLS['RepairToolArguments'],
         durable_steps=ECHO_STEPS,
     ),
+    'DenyUnanswered': CapabilityCase(
+        Combines(
+            'one backstop per agent; the first to run denies every call it can, so a second only repeats it',
+            lambda: (DenyUnanswered[None](message='first'), DenyUnanswered[None](question_message='second')),
+            _check_deny_unanswered,
+        )
+    ),
+    'RestateChangedInstructions': CapabilityCase(
+        Combines(
+            'one restatement per request; two would each enqueue the same text',
+            lambda: (RestateChangedInstructions[None](names=['plan']), RestateChangedInstructions[None]()),
+            _check_restate_changed_instructions,
+        ),
+        # The operator's own agent and run instructions, repeated as a request-scoped reminder.
+        streams=(
+            Stream(
+                'capability_parts',
+                'operator',
+                'operator',
+                None,
+                unsent='it repeats an instruction only once the history shows it changed, which a plain run never does',
+            ),
+        ),
+    ),
+    'ReportStaleFiles': CapabilityCase(
+        Combines(
+            'one stale-files notice per request; two would each send their own',
+            lambda: (ReportStaleFiles[None](max_tracked_files=50), ReportStaleFiles[None](max_reported_files=5)),
+            _check_report_stale_files,
+        )
+    ),
+    'RepoContext': CapabilityCase(
+        Combines(
+            'one set of instruction files per run workspace, and its inventory tool name is fixed',
+            lambda: (
+                RepoContext[None](filenames=('AGENTS.md',)),
+                RepoContext[None](filenames=('CLAUDE.md',), nested_inject='pointer'),
+            ),
+            _check_repo_context,
+        ),
+        build=_repo_context,
+        calls=CALLS['RepoContext'],
+        # Not a measure of #14492 (capability instruction ids under Temporal): the calls only read files. The run
+        # reads the working directory's `.gitmodules` once, and the nested file costs a `realpath` of itself, the
+        # authority of the file it resolves to, and a `stat` of `src/.git` to tell a submodule or clone apart.
+        durable_steps=DurableSteps(
+            streams=True,
+            dbos=(
+                'capability__workspace.call',
+                _NESTED_AUTHORITY_PATCH_STEP,
+                _GITMODULES_PATCH_STEP,
+                *_workspace_steps(30),
+            ),
+            temporal=(
+                *('capability__workspace__call',) * 17,
+                'toolset__file_system__call_tool',
+                *('capability__workspace__call',) * 10,
+            ),
+            prefect=(
+                *('Capability: workspace.call',) * 17,
+                'Call Tool: read_file',
+                *('Capability: workspace.call',) * 10,
+            ),
+            aws_lambda=(
+                'capability__workspace.call',
+                _NESTED_AUTHORITY_PATCH_UNIT,
+                _GITMODULES_PATCH_UNIT,
+                *('capability__workspace.call',) * 16,
+                'function_toolset__file_system.call_tool:read_file',
+                *('capability__workspace.call',) * 10,
+            ),
+            absurd=(
+                'capability__workspace.call',
+                _NESTED_AUTHORITY_PATCH_UNIT,
+                _GITMODULES_PATCH_UNIT,
+                *('capability__workspace.call',) * 16,
+                'function_toolset__file_system.call_tool:read_file',
+                *('capability__workspace.call',) * 10,
+            ),
+            pgtask=(
+                'capability__workspace.call',
+                _NESTED_AUTHORITY_PATCH_UNIT,
+                _GITMODULES_PATCH_UNIT,
+                *('capability__workspace.call',) * 16,
+                'function_toolset__file_system.call_tool:read_file',
+                *('capability__workspace.call',) * 10,
+            ),
+        ),
+    ),
+    'ReportRemainingBudget': CapabilityCase(
+        Combines(
+            'one budget report per request; two would each report the run limits',
+            lambda: (
+                ReportRemainingBudget[None](spend_limits=SpendLimits[None](budgets=[Budget(tokens=100, window='day')])),
+                ReportRemainingBudget[None](),
+            ),
+            _check_report_remaining_budget,
+            # The report reads the `SpendLimits` it names, which the agent registers beside it.
+            companions=lambda report: (
+                [report.spend_limits]
+                if isinstance(report, ReportRemainingBudget) and report.spend_limits is not None
+                else []
+            ),
+        ),
+        build=_report_remaining_budget,
+        streams=(Stream('capability_parts', 'operator', 'operator', None),),
+    ),
+    'BrowserUse': CapabilityCase(
+        Narrows(
+            'one browser per id, and its egress settings are an access boundary',
+            lambda cls: (cls(), cls(allowed_domains=['example.com'])),
+        ),
+        requires='browser_use',
+        # Only the browser-use CI job installs `browser_use`, so only that job runs the durable suites for this case.
+        # Under DBOS its first run must make the `requests` below, and recovering it makes both again (its DBOS cell
+        # is `broken`, matching the repeat). Temporal refuses it without `llm` (its cell is `refused`), so it records
+        # nothing there. Prefect runs `browse_web` in its task, whose cached result a retry returns, and AWS Lambda
+        # and Absurd in their step, whose checkpoint a recovery returns.
+        calls=Calls((('browse_web', {'task': 'Find the price of the Pro plan.'}),), build=_browser_use),
+        # Its stand-in browser agent's two requests, one per step: the suite counts a capability's own run on the
+        # run's model as `model.unprompted_request`, numbering each one after the first.
+        durable_steps=DurableSteps(
+            prefect=('Call Tool: browse_web',),
+            aws_lambda=('function_toolset__browser_use.call_tool:browse_web',),
+            absurd=('function_toolset__browser_use.call_tool:browse_web',),
+            pgtask=('function_toolset__browser_use.call_tool:browse_web',),
+            requests=('model.unprompted_request', 'model.unprompted_request.2'),
+        ),
+    ),
+    'IPythonCodeMode': CapabilityCase(
+        Narrows(
+            'one `run_code` tool per id; two that differ need their own ids and PrefixTools',
+            lambda cls: (cls(), cls(max_retries=1)),
+        ),
+        # Keeps the scenario's tools native, so the conversation checks the `run_code` declaration without
+        # launching a kernel process for every provider.
+        build=lambda _: _ipython_code_mode(),
+        requires='jupyter_client',
+        # Each run of the calls launches its own kernel: a suite builds them from this factory, which no fixture
+        # reaches, and a contract checks a fresh run, which a kernel kept across tests isn't. The voice-wire matrix
+        # runs them once per worker, and the durable cells refuse before any launch. The `ipython_code_mode` route
+        # test, which runs every case through code, shares one kernel instead.
+        calls=CALLS['IPythonCodeMode'],
+        launches_python='its program runs in the IPython kernel process it launches',
+    ),
+    # -- Several of these is the normal case, so they stay anonymous. --
     'ServingModelRecorder': CapabilityCase(Anonymous('one per sub-agent run, added by the delegating toolset')),
     'DelegatedTask': CapabilityCase(
         Rejected(
@@ -1490,7 +1675,6 @@ CASES: dict[str, CapabilityCase] = {
             pgtask=(*ECHO_STEPS.pgtask, LAMBDA_COMPACTED_SIZE_STEP),
         ),
     ),
-    'DenyUnanswered': CapabilityCase(Anonymous('a second instance would deny what the first already denied')),
     'DeduplicateFileReads': CapabilityCase(
         Anonymous('file-read identification is agent-specific; one per `file_key`'),
         build=_capabilities_of(CALLS['DeduplicateFileReads'].build),
@@ -1641,77 +1825,7 @@ CASES: dict[str, CapabilityCase] = {
         calls=_hosted_calls(LogfireMCP, 'logfire_search'),
         durable_steps=_mcp_steps('logfire-mcp'),
     ),
-    'RepoContext': CapabilityCase(
-        Anonymous('one per workspace root'),
-        build=_repo_context,
-        calls=CALLS['RepoContext'],
-        # Not a measure of #14492 (capability instruction ids under Temporal): the calls only read files. The run
-        # reads the working directory's `.gitmodules` once, and the nested file costs a `realpath` of itself, the
-        # authority of the file it resolves to, and a `stat` of `src/.git` to tell a submodule or clone apart.
-        durable_steps=DurableSteps(
-            streams=True,
-            dbos=(
-                'capability__workspace.call',
-                _NESTED_AUTHORITY_PATCH_STEP,
-                _GITMODULES_PATCH_STEP,
-                *_workspace_steps(30),
-            ),
-            temporal=(
-                *('capability__workspace__call',) * 17,
-                'toolset__file_system__call_tool',
-                *('capability__workspace__call',) * 10,
-            ),
-            prefect=(
-                *('Capability: workspace.call',) * 17,
-                'Call Tool: read_file',
-                *('Capability: workspace.call',) * 10,
-            ),
-            aws_lambda=(
-                'capability__workspace.call',
-                _NESTED_AUTHORITY_PATCH_UNIT,
-                _GITMODULES_PATCH_UNIT,
-                *('capability__workspace.call',) * 16,
-                'function_toolset__file_system.call_tool:read_file',
-                *('capability__workspace.call',) * 10,
-            ),
-            absurd=(
-                'capability__workspace.call',
-                _NESTED_AUTHORITY_PATCH_UNIT,
-                _GITMODULES_PATCH_UNIT,
-                *('capability__workspace.call',) * 16,
-                'function_toolset__file_system.call_tool:read_file',
-                *('capability__workspace.call',) * 10,
-            ),
-            pgtask=(
-                'capability__workspace.call',
-                _NESTED_AUTHORITY_PATCH_UNIT,
-                _GITMODULES_PATCH_UNIT,
-                *('capability__workspace.call',) * 16,
-                'function_toolset__file_system.call_tool:read_file',
-                *('capability__workspace.call',) * 10,
-            ),
-        ),
-    ),
     'ReportContextUsage': CapabilityCase(Anonymous('a passive observer; several callbacks compose')),
-    'ReportRemainingBudget': CapabilityCase(
-        Anonymous('only a hook; each reports the run limits and its own `SpendLimits`'),
-        build=_report_remaining_budget,
-        streams=(Stream('capability_parts', 'operator', 'operator', None),),
-    ),
-    'RestateChangedInstructions': CapabilityCase(
-        Anonymous('only a request hook; two would each enqueue the same restatement'),
-        # The operator's own agent and run instructions, repeated as a request-scoped reminder.
-        streams=(
-            Stream(
-                'capability_parts',
-                'operator',
-                'operator',
-                None,
-                unsent='it repeats an instruction only once the history shows it changed, which a plain run never does',
-            ),
-        ),
-    ),
-    'ReportStaleFiles': CapabilityCase(Anonymous('only an event listener and a hook; two would send two notices')),
     'ResetCompaction': CapabilityCase(
         Combines(
             'two would each clear the history, the second clearing what the first just kept',
@@ -2383,38 +2497,6 @@ CASES: dict[str, CapabilityCase] = {
                 'pydantic_ai:patch:pydantic_ai_harness.code_mode.tool_as_value',
                 'function_toolset__echo.call_tool:echo',
             ),
-        ),
-    ),
-    'IPythonCodeMode': CapabilityCase(
-        Collides('`run_code` is reserved, so a second one is rejected by name'),
-        # Keeps the scenario's tools native, so the conversation checks the `run_code` declaration without
-        # launching a kernel process for every provider.
-        build=lambda _: _ipython_code_mode(),
-        requires='jupyter_client',
-        # Each run of the calls launches its own kernel: a suite builds them from this factory, which no fixture
-        # reaches, and a contract checks a fresh run, which a kernel kept across tests isn't. The voice-wire matrix
-        # runs them once per worker, and the durable cells refuse before any launch. The `ipython_code_mode` route
-        # test, which runs every case through code, shares one kernel instead.
-        calls=CALLS['IPythonCodeMode'],
-        launches_python='its program runs in the IPython kernel process it launches',
-    ),
-    'BrowserUse': CapabilityCase(
-        Collides('its toolset registers its browser tools under fixed names'),
-        requires='browser_use',
-        # Only the browser-use CI job installs `browser_use`, so only that job runs the durable suites for this case.
-        # Under DBOS its first run must make the `requests` below, and recovering it makes both again (its DBOS cell
-        # is `broken`, matching the repeat). Temporal refuses it without `llm` (its cell is `refused`), so it records
-        # nothing there. Prefect runs `browse_web` in its task, whose cached result a retry returns, and AWS Lambda
-        # and Absurd in their step, whose checkpoint a recovery returns.
-        calls=Calls((('browse_web', {'task': 'Find the price of the Pro plan.'}),), build=_browser_use),
-        # Its stand-in browser agent's two requests, one per step: the suite counts a capability's own run on the
-        # run's model as `model.unprompted_request`, numbering each one after the first.
-        durable_steps=DurableSteps(
-            prefect=('Call Tool: browse_web',),
-            aws_lambda=('function_toolset__browser_use.call_tool:browse_web',),
-            absurd=('function_toolset__browser_use.call_tool:browse_web',),
-            pgtask=('function_toolset__browser_use.call_tool:browse_web',),
-            requests=('model.unprompted_request', 'model.unprompted_request.2'),
         ),
     ),
     'SmartSearch': CapabilityCase(

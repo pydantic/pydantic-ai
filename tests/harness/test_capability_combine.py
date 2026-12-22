@@ -36,7 +36,11 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import (
     CodeMode,
     Coder,
+    DenyUnanswered,
+    RepairToolArguments,
+    RepoContext,
     Researcher,
+    RestateChangedInstructions,
     SubAgent,
     SubAgents,
     SummarizingCompaction,
@@ -235,6 +239,38 @@ def test_system_reminders_keep_two_llm_reminders_whose_models_differ_only_in_set
     assert list(merged.dynamic_reminders) == [first, second]
 
 
+def test_restate_changed_instructions_repeat_every_name_either_lists() -> None:
+    """Two lists of names union, in the order they were first named; `None` winning is the case's own check.
+
+    Not a VCR test: `combine` makes no request.
+    """
+    merged = RestateChangedInstructions.combine(
+        [
+            RestateChangedInstructions[Any](names=['plan', 'mode']),
+            RestateChangedInstructions[Any](names=['mode', 'tone']),
+        ]
+    )
+
+    assert isinstance(merged, RestateChangedInstructions)
+    assert list(merged.names or ()) == ['plan', 'mode', 'tone']
+
+
+def test_deny_unanswered_keeps_a_custom_message_stated_before_a_plain_one() -> None:
+    """A later plain `DenyUnanswered()` doesn't put the default text back over an earlier custom one.
+
+    Not a VCR test: `combine` makes no request.
+    """
+    merged = DenyUnanswered.combine(
+        [
+            DenyUnanswered[Any](message='Nobody approved it.', question_message='Nobody can answer.'),
+            DenyUnanswered[Any](),
+        ]
+    )
+
+    assert isinstance(merged, DenyUnanswered)
+    assert (merged.message, merged.question_message) == ('Nobody approved it.', 'Nobody can answer.')
+
+
 def _child(name: str) -> Agent[Any, str]:
     return Agent(TestModel(), name=name)
 
@@ -246,6 +282,17 @@ def test_coder_composes_with_plain_sub_agents() -> None:
     assert len(sub_agents) == 1
     assert sub_agents[0].include_self
     assert [entry.agent.name for entry in sub_agents[0].agents] == ['worker']
+
+
+def test_coder_composes_with_its_own_repo_context_and_repair_tool_arguments() -> None:
+    """A `RepoContext` and a `RepairToolArguments` of your own beside `Coder` combine with the ones it bundles."""
+    tree = CombinedCapability([Coder[Any](), RepoContext[Any](filenames=('CLAUDE.md',)), RepairToolArguments[Any]()])
+    combined = combine_duplicate_capabilities(tree, [tree.capabilities])
+    leaves = leaf_capabilities(combined)
+    counts = Counter(type(leaf).__name__ for leaf in leaves)
+    assert (counts['RepoContext'], counts['RepairToolArguments']) == (1, 1)
+    repo_context = next(leaf for leaf in leaves if isinstance(leaf, RepoContext))
+    assert list(repo_context.filenames) == ['AGENTS.md', 'CLAUDE.md']
 
 
 @pytest.mark.skipif(
