@@ -20,6 +20,7 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, ExternalToolset, FunctionToolset
+from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
 from pydantic_ai_pax import chat
 from pydantic_ai_pax.cli import cli, headless
 from pydantic_ai_pax.config import PluginSettings
@@ -94,9 +95,15 @@ class _FunctionTools(Plugin):
         ]
 
 
+class _PeersTools(Plugin):
+    def get_capabilities(self) -> list[AgentCapability[None]]:
+        return [Peers(InMemoryPeerNetwork())]
+
+
 def test_tool_names_are_the_function_tools_known_before_a_run() -> None:
     host: PluginHost[None] = PluginHost(name='tools', console=Console(file=io.StringIO()), settings={})
     assert plugin_tool_names(load_plugin(_FunctionTools, host)) == ['port_scan', 'whois']
+    assert plugin_tool_names(load_plugin(_PeersTools, host)) == ['list_peers', 'send_message']
 
 
 def test_tool_names_are_unknown_when_a_function_builds_tools_per_run() -> None:

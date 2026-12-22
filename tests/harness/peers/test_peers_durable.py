@@ -165,26 +165,43 @@ async def test_control_flow_suspension_preserves_inbox_claim_while_terminal_erro
     await err_net.endpoint('bob').release('next-run', claim_token=next_batch.claim_token)
 
 
+async def _cancel_mid_request(
+    build_agent: Callable[[FunctionModel], Agent[None, str]], *, run_id: str | None = None
+) -> None:
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def waiting_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        started.set()
+        await never.wait()
+        yield 'unreachable'  # pragma: no cover
+
+    agent = build_agent(FunctionModel(stream_function=waiting_stream))
+    task = asyncio.create_task(agent.run('go', run_id=run_id))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
 async def test_hatchet_eviction_cancelled_error_preserves_claim_until_claim_ttl(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = {'t': 1_000.0}
     monkeypatch.setattr('pydantic_ai_harness.peers._network._monotonic', lambda: clock['t'])
 
-    def cancel_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        raise asyncio.CancelledError('evicted while waiting')
-
-    # With default `claim_ttl_seconds=None`, a CancelledError on a `keeps_tasks_across_waits=False` engine
+    # With default `claim_ttl_seconds=None`, a real task cancel on a `keeps_tasks_across_waits=False` engine
     # keeps the claim indefinitely (the engine cannot distinguish eviction from terminal cancellation).
     no_ttl_net = InMemoryPeerNetwork()
     await no_ttl_net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='held', idempotency_key='k1')
-    no_ttl_agent = Agent(
-        FunctionModel(cancel_model, stream_function=_stream_fn(cancel_model)),
-        name='bob',
-        capabilities=[Peers(no_ttl_net, address='bob', tools=()), _HatchetLikeEvictingDurability()],
+    await _cancel_mid_request(
+        lambda model: Agent(
+            model,
+            name='bob',
+            capabilities=[Peers(no_ttl_net, address='bob', tools=()), _HatchetLikeEvictingDurability()],
+        ),
+        run_id='run-evicted',
     )
-    with pytest.raises(asyncio.CancelledError):
-        await no_ttl_agent.run('go', run_id='run-evicted')
 
     clock['t'] += 10_000.0
     still_blocked = await no_ttl_net.endpoint('bob').take('other-run', read_key='1')
@@ -194,13 +211,14 @@ async def test_hatchet_eviction_cancelled_error_preserves_claim_until_claim_ttl(
     # With a finite `claim_ttl_seconds`, the claim stays held while within TTL and is reaped once TTL elapses.
     ttl_net = InMemoryPeerNetwork(claim_ttl_seconds=10.0)
     await ttl_net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='held', idempotency_key='k1')
-    ttl_agent = Agent(
-        FunctionModel(cancel_model, stream_function=_stream_fn(cancel_model)),
-        name='bob',
-        capabilities=[Peers(ttl_net, address='bob', tools=()), _HatchetLikeEvictingDurability()],
+    await _cancel_mid_request(
+        lambda model: Agent(
+            model,
+            name='bob',
+            capabilities=[Peers(ttl_net, address='bob', tools=()), _HatchetLikeEvictingDurability()],
+        ),
+        run_id='run-cancelled',
     )
-    with pytest.raises(asyncio.CancelledError):
-        await ttl_agent.run('go', run_id='run-cancelled')
 
     early = await ttl_net.endpoint('bob').take('next-run', read_key='1')
     assert list(early.messages) == [] and early.claim_token is None
@@ -251,23 +269,20 @@ async def test_abandoned_orchestration_cleanup_error_does_not_mask_cancellation_
         def endpoint(self, address: str) -> _AbandonedReleaseEndpoint:
             return self._ep
 
-    def cancel_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        raise asyncio.CancelledError('orchestration yield')
-
     # Ordinary cleanup error (e.g. Azure `loop.abandoned`) must NOT mask the propagating CancelledError
-    agent = Agent(
-        FunctionModel(cancel_model, stream_function=_stream_fn(cancel_model)),
-        name='abandoned_agent',
-        capabilities=[
-            Peers(
-                _AbandonedReleaseNetwork(UserError('orchestration was abandoned')),  # type: ignore[arg-type]
-                tools=(),
-            ),
-            RecordingDurability(),
-        ],
+    await _cancel_mid_request(
+        lambda model: Agent(
+            model,
+            name='abandoned_agent',
+            capabilities=[
+                Peers(
+                    _AbandonedReleaseNetwork(UserError('orchestration was abandoned')),  # type: ignore[arg-type]
+                    tools=(),
+                ),
+                RecordingDurability(),
+            ],
+        )
     )
-    with pytest.raises(asyncio.CancelledError):
-        await agent.run('go')
 
     # On normal completion, a release failure (e.g. replay nondeterminism) MUST surface
     def ok_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

@@ -122,11 +122,9 @@ For multi-worker servers across machines (such as a Postgres-backed service) or 
 
 Pass `max_received_per_request` on `Peers` (default `10`, or `None` for unlimited) to bound how many peer messages enter a single model request.
 
-### Deprecations and compatibility impact
+### Deprecations
 
 The older split types [PeerConnection][pydantic_ai_harness.peers.PeerConnection], [PeerInbox][pydantic_ai_harness.peers.PeerInbox], and [LocalPeerInbox][pydantic_ai_harness.peers.LocalPeerInbox], along with `InMemoryPeerNetwork.join()`, `Peers(handle=...)`, and `Peers(network, inbox=...)`, are deprecated and emit `HarnessDeprecationWarning`. They will be removed in a future major release. Use `PeerNetwork`, `PeerEndpoint`, `Peers(network, address=...)`, and `SqlitePeerNetwork` instead.
-
-**Compatibility impact (0.x):** `PeerNetwork` previously acted as a deprecated alias for `PeerConnection`. It now names the new `endpoint(address) -> PeerEndpoint` protocol. Code that still imported `PeerNetwork` expecting `PeerConnection` (`peers()` / `send()`) should import `PeerConnection` temporarily (deprecated) or migrate to the new `PeerNetwork` / `PeerEndpoint` protocols.
 
 ### Wire format
 
