@@ -427,7 +427,7 @@ def _resolve_google_settings(
         headers = dict(extra_headers)
         _move_caller_user_agent(headers, client_headers)
         http_options['headers'] = headers
-    # Only a string-keyed mapping can be merged into a JSON body.
+    # Only a `dict` can be merged into a JSON body.
     if extra_body := settings.get('extra_body'):
         if is_str_dict(extra_body):
             http_options['extra_body'] = extra_body
