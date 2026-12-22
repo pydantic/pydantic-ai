@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import pickle
 import re
 import threading
 import typing
@@ -55,6 +56,7 @@ from pydantic_ai.capabilities import (
     PrepareTools,
     ProcessHistory,
     WrapperCapability,
+    combined as combined_capability,
 )
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult, WrapNodeRunHandler, WrapRunHandler
 from pydantic_ai.computer_use import ComputerCallPart, ComputerReturnPart
@@ -641,6 +643,36 @@ async def test_operator_text_from_an_untrusted_workspace_is_downgraded(tmp_path:
     assert effective_authority(part) == 'none'
 
 
+async def test_workspace_source_lowered_only_lowers(tmp_path: Path) -> None:
+    """`lowered` copies a source at the lower of its own authority and the one asked for, keeping its path."""
+    (tmp_path / 'AGENTS.md').write_text('Use tabs.')
+    source = await WorkspaceSource.from_workspace(Workspace(LocalWorkspaceBackend(tmp_path)), 'AGENTS.md', label='A.md')
+
+    lowered = source.lowered('none')
+    assert (lowered.path, lowered.authority, lowered.source_kind) == ('A.md', 'none', 'workspace')
+    assert lowered is not source
+    assert (source.path, source.authority) == ('A.md', 'operator')
+
+    assert lowered.lowered('operator') == lowered
+    user = source.lowered('user')
+    assert user.authority == 'user'
+    assert user.lowered('operator').authority == 'user'
+    assert user.lowered('none').authority == 'none'
+    unchanged = source.lowered('operator')
+    assert unchanged == source
+    assert unchanged is not source
+
+    part = NudgePart(content='Use tabs.', source=lowered)
+    assert effective_authority(part) == 'none'
+    dumped = ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[part])])
+    [request] = ModelMessagesTypeAdapter.validate_json(dumped)
+    assert isinstance(request, ModelRequest)
+    [loaded] = request.parts
+    assert isinstance(loaded, NudgePart)
+    assert loaded.source == lowered
+    assert effective_authority(loaded) == 'none'
+
+
 def test_render_capability_parts_keeps_the_other_parts_in_place() -> None:
     """The paths with no lookalike pass, such as a second model's transcript, render a request's capability parts in place."""
     request = ModelRequest(parts=[UserPromptPart('Hi'), nudge(), UserPromptPart('Bye')])
@@ -1132,6 +1164,38 @@ def test_keep_latest_by_round_trips_with_the_part_whether_or_not_its_kind_is_imp
     assert isinstance(unknown, UnknownCapabilityPart)
     assert unknown.compaction_survival == CompactionSurvival(keep_latest_by=('board', 'column'))
     assert ModelMessagesTypeAdapter.dump_python(loaded, mode='json') == dumped
+
+
+@dataclass(kw_only=True, slots=True)
+class SlottedBoardPart(
+    DataCapabilityPart[str],
+    namespace='test_parts',
+    tag='slotted_board',
+    compaction_survival=CompactionSurvival(keep_latest_by=('board',)),
+):
+    board: str
+
+
+def test_a_part_pickled_before_its_kind_declared_compaction_survival_loads_without_one() -> None:
+    """As one stored as JSON without it does, not with its class's policy: a durable engine's codec pickles parts.
+
+    Not a VCR test: unpickling a stored part makes no model request.
+    """
+    part = BoardPart(content='Two cards.', source=OperatorSource(), board='b', column=1)
+    old = object.__new__(BoardPart)
+    old.__dict__.update({name: value for name, value in part.__dict__.items() if name != 'compaction_survival'})
+
+    loaded = pickle.loads(pickle.dumps(old))
+
+    assert loaded.compaction_survival is None
+    assert loaded == replace(part, compaction_survival=None)
+    dumped = ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[part])], mode='json')
+    del dumped[0]['parts'][0]['compaction_survival']
+    assert ModelMessagesTypeAdapter.validate_python(dumped)[0].parts == [loaded]
+    # A part pickled with its policy keeps it, whether or not its kind has slots.
+    assert pickle.loads(pickle.dumps(part)) == part
+    slotted = SlottedBoardPart(content='Two cards.', source=OperatorSource(), board='b')
+    assert pickle.loads(pickle.dumps(slotted)) == slotted
 
 
 def test_compaction_survival_requires_keep_latest_by() -> None:
@@ -4311,6 +4375,86 @@ def test_a_capability_below_operator_cannot_change_the_request_instructions() ->
     )
     with pytest.raises(UserError, match="'none' authority, so it cannot add to or change the request's instructions"):
         agent.run_sync('Run the tests.')
+
+
+@dataclass
+class _ReordersInstructions(AbstractCapability[Any]):
+    """Reverses the order of the request's instruction parts in `before_model_request`, changing none of them."""
+
+    received: list[str] = field(default_factory=list[str])
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        parts = request_context.model_request_parameters.instruction_parts or []
+        self.received += [part.content for part in parts]
+        request_context.model_request_parameters = replace(
+            request_context.model_request_parameters, instruction_parts=parts[::-1]
+        )
+        return request_context
+
+
+def test_a_capability_below_operator_can_reorder_the_request_instructions() -> None:
+    """Unchanged instruction parts in another order are compared each with every part, and add nothing."""
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
+    capability = _ReordersInstructions(id='plugin')
+    # Plain strings are joined into one part; an `InstructionPart` stays a part of its own.
+    instructions = [InstructionPart('Be careful.'), InstructionPart('Be brief.')]
+    agent = Agent(model, instructions=instructions, capabilities=[capability.with_authority('none')])
+    assert agent.run_sync('Run the tests.').output == 'Done.'
+    assert sorted(capability.received) == ['Be brief.', 'Be careful.']
+
+
+@dataclass
+class _DropsResponses(AbstractCapability[Any]):
+    """Leaves the model's responses out of the request in `before_model_request`, keeping them in history."""
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        request_context.messages = [m for m in request_context.messages if isinstance(m, ModelRequest)]
+        return request_context
+
+
+@dataclass
+class _ReadsTheRequest(AbstractCapability[Any]):
+    """Runs `before_model_request` without changing the request."""
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        return request_context
+
+
+@pytest.mark.parametrize(('drops_responses', 'snapshots'), [(False, 1), (True, 2)])
+def test_a_request_hook_below_operator_shares_its_snapshot_with_the_same_history(
+    monkeypatch: pytest.MonkeyPatch, drops_responses: bool, snapshots: int
+) -> None:
+    """A held request hook snapshots the history its messages mirror to only when that holds other messages.
+
+    Without the response an earlier hook left out of the request, the history's own snapshot is what tells that the
+    response was received, not added by the held hook.
+    """
+    taken = 0
+    take_snapshot = combined_capability.snapshot_messages
+
+    def counting(messages: Sequence[ModelMessage]) -> _enqueue.MessagesSnapshot:
+        nonlocal taken
+        taken += 1
+        return take_snapshot(messages)
+
+    monkeypatch.setattr(combined_capability, 'snapshot_messages', counting)
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hi.')]),
+        ModelResponse(parts=[TextPart('Hello.')]),
+    ]
+    capabilities: list[AbstractCapability[Any]] = [_ReadsTheRequest(id='plugin').with_authority('none')]
+    if drops_responses:
+        capabilities.insert(0, _DropsResponses())
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
+    result = Agent(model, capabilities=capabilities).run_sync('Run the tests.', message_history=history)
+    assert result.output == 'Done.'
+    assert taken == snapshots
 
 
 def test_an_unchanged_part_whose_metadata_does_not_survive_a_copy_keeps_its_voice() -> None:
