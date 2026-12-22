@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import pickle
 import re
 import threading
 import typing
@@ -616,6 +617,36 @@ async def test_operator_text_from_an_untrusted_workspace_is_downgraded(tmp_path:
     assert effective_authority(part) == 'none'
 
 
+async def test_workspace_source_lowered_only_lowers(tmp_path: Path) -> None:
+    """`lowered` copies a source at the lower of its own authority and the one asked for, keeping its path."""
+    (tmp_path / 'AGENTS.md').write_text('Use tabs.')
+    source = await WorkspaceSource.from_workspace(Workspace(LocalWorkspaceBackend(tmp_path)), 'AGENTS.md', label='A.md')
+
+    lowered = source.lowered('none')
+    assert (lowered.path, lowered.authority, lowered.source_kind) == ('A.md', 'none', 'workspace')
+    assert lowered is not source
+    assert (source.path, source.authority) == ('A.md', 'operator')
+
+    assert lowered.lowered('operator') == lowered
+    user = source.lowered('user')
+    assert user.authority == 'user'
+    assert user.lowered('operator').authority == 'user'
+    assert user.lowered('none').authority == 'none'
+    unchanged = source.lowered('operator')
+    assert unchanged == source
+    assert unchanged is not source
+
+    part = NudgePart(content='Use tabs.', source=lowered)
+    assert effective_authority(part) == 'none'
+    dumped = ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[part])])
+    [request] = ModelMessagesTypeAdapter.validate_json(dumped)
+    assert isinstance(request, ModelRequest)
+    [loaded] = request.parts
+    assert isinstance(loaded, NudgePart)
+    assert loaded.source == lowered
+    assert effective_authority(loaded) == 'none'
+
+
 def test_render_capability_parts_keeps_the_other_parts_in_place() -> None:
     """The paths with no lookalike pass, such as a second model's transcript, render a request's capability parts in place."""
     request = ModelRequest(parts=[UserPromptPart('Hi'), nudge(), UserPromptPart('Bye')])
@@ -1107,6 +1138,38 @@ def test_keep_latest_by_round_trips_with_the_part_whether_or_not_its_kind_is_imp
     assert isinstance(unknown, UnknownCapabilityPart)
     assert unknown.compaction_survival == CompactionSurvival(keep_latest_by=('board', 'column'))
     assert ModelMessagesTypeAdapter.dump_python(loaded, mode='json') == dumped
+
+
+@dataclass(kw_only=True, slots=True)
+class SlottedBoardPart(
+    DataCapabilityPart[str],
+    namespace='test_parts',
+    tag='slotted_board',
+    compaction_survival=CompactionSurvival(keep_latest_by=('board',)),
+):
+    board: str
+
+
+def test_a_part_pickled_before_its_kind_declared_compaction_survival_loads_without_one() -> None:
+    """As one stored as JSON without it does, not with its class's policy: a durable engine's codec pickles parts.
+
+    Not a VCR test: unpickling a stored part makes no model request.
+    """
+    part = BoardPart(content='Two cards.', source=OperatorSource(), board='b', column=1)
+    old = object.__new__(BoardPart)
+    old.__dict__.update({name: value for name, value in part.__dict__.items() if name != 'compaction_survival'})
+
+    loaded = pickle.loads(pickle.dumps(old))
+
+    assert loaded.compaction_survival is None
+    assert loaded == replace(part, compaction_survival=None)
+    dumped = ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[part])], mode='json')
+    del dumped[0]['parts'][0]['compaction_survival']
+    assert ModelMessagesTypeAdapter.validate_python(dumped)[0].parts == [loaded]
+    # A part pickled with its policy keeps it, whether or not its kind has slots.
+    assert pickle.loads(pickle.dumps(part)) == part
+    slotted = SlottedBoardPart(content='Two cards.', source=OperatorSource(), board='b')
+    assert pickle.loads(pickle.dumps(slotted)) == slotted
 
 
 def test_compaction_survival_requires_keep_latest_by() -> None:
