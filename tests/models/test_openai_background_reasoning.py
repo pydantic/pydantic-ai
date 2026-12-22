@@ -983,6 +983,39 @@ async def test_expired_failed_web_search_keeps_failed_status(allow_model_request
     )
 
 
+async def test_expired_web_search_with_unknown_recorded_status_defaults_completed(allow_model_requests: None):
+    """Past 5 minutes, a recorded status outside the web search statuses is not sent back."""
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
+    history = _history_with_empty_thinking(
+        [
+            _empty_thinking_part(),
+            NativeToolCallPart(
+                tool_name='web_search',
+                args={'type': 'search', 'query': 'quito'},
+                tool_call_id='ws_1',
+                id='ws_1',
+                provider_name='openai',
+            ),
+            NativeToolReturnPart(
+                tool_name='web_search',
+                tool_call_id='ws_1',
+                content={'status': 'bogus'},
+                provider_name='openai',
+            ),
+        ],
+        completed_at=datetime.now(UTC) - timedelta(minutes=6),
+    )
+
+    await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
+
+    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
+    web_search_items = [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'web_search_call']
+    assert web_search_items == snapshot(
+        [{'action': {'type': 'search', 'query': 'quito'}, 'status': 'completed', 'type': 'web_search_call'}]
+    )
+
+
 async def test_mixed_summary_and_empty_reasoning_expires_as_a_whole(allow_model_requests: None):
     """One response with a summarized and an empty reasoning item: expiry applies to the whole response.
 

@@ -3664,12 +3664,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # (live, 2026-12-21, gpt-5.6-luna and gpt-6.2-sol).
             web_search_item = map_web_search_call_for_replay(item, args)
             web_search_item.pop('id', None)
-            if (
-                recorded_status := recorded_native_status(native_tool_return_part(item, response_context.message))
-            ) is not None:
-                web_search_item['status'] = cast(
-                    Literal['completed', 'failed', 'in_progress', 'searching'], recorded_status
-                )
+            if (recorded_status := recorded_native_status(native_tool_return_part(item, response_context.message))) in (
+                'completed',
+                'failed',
+                'in_progress',
+                'searching',
+            ):
+                web_search_item['status'] = recorded_status
             context.openai_messages.append(web_search_item)
         elif (
             context.send_item_ids
