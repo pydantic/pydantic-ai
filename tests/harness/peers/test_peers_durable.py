@@ -24,6 +24,7 @@ from pydantic_ai_harness.peers import (
     SqlitePeerNetwork,
     read_peer_message,
 )
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._legacy_durable_wrappers import (
     LEGACY_DURABLE_WRAPPERS,
     LEGACY_WRAPPER_NOUNS,
@@ -170,6 +171,32 @@ async def test_control_flow_suspension_preserves_inbox_claim_while_terminal_erro
     assert next_batch.claim_token is not None
     assert [m.text for m in next_batch.messages] == ['held']
     await err_net.endpoint('bob').release('next-run', claim_token=next_batch.claim_token)
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_a_copy_loaded_mid_run_keeps_its_claim_through_a_suspension() -> None:
+    """`on_deactivate` leaves a mid-run copy's claim held when a durable suspension ends the run, as `wrap_run` does."""
+    net = InMemoryPeerNetwork()
+    await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='held', idempotency_key='k1')
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(message, ModelResponse) for message in messages):
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'peers'}, tool_call_id='load')])
+        # The request after the load claimed the mailbox before reaching the model.
+        raise _FakeSuspendError('parked waiting for external event')
+
+    peers = Peers[None](net, address='bob', defer_loading=True, description='Message other sessions.')
+    agent = Agent(
+        FunctionModel(model, stream_function=_stream_fn(model)),
+        name='bob',
+        capabilities=[peers, _SuspendingDurability()],
+    )
+    with pytest.raises(_FakeSuspendError):
+        await agent.run('go', run_id='run-suspended')
+
+    blocked = await net.endpoint('bob').take('other-run', read_key='1')
+    assert list(blocked.messages) == [] and blocked.claim_token is None
+    assert [m.text for m in await net.list_pending('bob')] == ['held']
 
 
 async def _cancel_mid_request(
