@@ -6,7 +6,7 @@ import inspect
 import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Literal, TypeVar, get_args
+from typing import Any, ClassVar, Literal, Self, TypeVar, get_args
 
 from typing_extensions import TypeIs, deprecated
 
@@ -568,6 +568,10 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         if self._toolset is None or self.max_uses is None or self._declared_local is not True:
             return self._toolset
         return _CountedConsultations(self._toolset, advisor=self)
+
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> Self:
+        """Return this instance: the run's local consultation count is per-run capability state, so it needs no copy."""
+        return self
 
     async def after_model_request(
         self,
