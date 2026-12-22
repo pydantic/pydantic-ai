@@ -677,16 +677,15 @@ def _safe_output_type(tool_name: str) -> str | None:
     return None
 
 
-def hold_time_reserve_for_safe_output(
-    _ctx: RunContext[object], tool_defs: list[ToolDefinition]
-) -> list[ToolDefinition]:
-    """Offer only the safe-output tools once the run is inside the parent's time reserve.
+def hold_reserve_for_safe_output(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+    """Offer only the safe-output tools once the run is inside its time reserve or its last tenth of requests.
 
-    The notice alone does not stop a model from investigating into the reserve. The request in
-    flight when the reserve starts still completes and its tool calls still run; the notice
-    stays, so the model knows why its other tools are gone.
+    The notice alone does not stop a model from investigating into the reserve: Comparison Drift's
+    model kept researching after the request notice, and reached the limit with two confirmed
+    findings unfiled. The request in flight when the reserve starts still completes and its tool
+    calls still run; the notice stays, so the model knows why its other tools are gone.
     """
-    if time_budget_notice() is None:
+    if time_budget_notice() is None and request_budget_notice(ctx) is None:
         return tool_defs
     return [tool_def for tool_def in tool_defs if _safe_output_type(tool_def.name) is not None]
 
@@ -1733,7 +1732,7 @@ async def run(
             MarkTimedOutSpans(),
             RecordRunTotals(),
             EndRunAfterReserveNoop(),
-            PrepareTools(hold_time_reserve_for_safe_output),
+            PrepareTools(hold_reserve_for_safe_output),
         ],
     )
     agent.output_validator(require_safe_output)

@@ -171,7 +171,7 @@ def build_agent() -> Agent[None, str]:
             cli.RecordRunTotals(),
             cli.EndRunAfterReserveNoop(),
             cli.RecoverMCPToolErrors(),
-            PrepareTools(cli.hold_time_reserve_for_safe_output),
+            PrepareTools(cli.hold_reserve_for_safe_output),
             *(
                 [PrepareTools(lambda _, tool_defs: [tool_def for tool_def in tool_defs if tool_def.name != 'shell'])]
                 if workflow in NO_SHELL_WORKFLOWS

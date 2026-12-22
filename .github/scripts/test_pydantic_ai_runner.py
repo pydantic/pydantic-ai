@@ -1530,14 +1530,14 @@ def test_run_succeeds_when_the_safe_output_takes_the_last_request(monkeypatch: p
     def _respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal narrated
         if shim.REQUEST_BUDGET_NOTICE not in (info.instructions or ''):
-            return ModelResponse(parts=[ToolCallPart('probe', {})])
+            return ModelResponse(parts=[ToolCallPart('mcp__safeoutputs__probe', {})])
         if not narrated:
             # Spends request 19 of 20 narrating, so the retry's `noop` takes the last one.
             narrated = True
             return ModelResponse(parts=[TextPart('Let me wrap up.')])
-        return ModelResponse(parts=[ToolCallPart('noop', {'message': 'out of budget'})])
+        return ModelResponse(parts=[ToolCallPart('mcp__safeoutputs__noop', {'message': 'out of budget'})])
 
-    assert _run_shim(_respond, sink) == 0
+    assert _run_shim(_respond, sink, mcp_tool_names=True) == 0
     assert sink.exists()
     results = [e for e in emitted if e.get('type') == 'result']
     assert [(r.get('is_error'), r.get('result')) for r in results] == [
@@ -1558,12 +1558,12 @@ def test_run_warns_the_model_when_the_request_budget_is_nearly_spent(monkeypatch
         if sink.exists():
             return ModelResponse(parts=[TextPart('done')])
         if warned[-1]:
-            return ModelResponse(parts=[ToolCallPart('noop', {'message': 'out of budget'})])
-        return ModelResponse(parts=[ToolCallPart('probe', {})])
+            return ModelResponse(parts=[ToolCallPart('mcp__safeoutputs__noop', {'message': 'out of budget'})])
+        return ModelResponse(parts=[ToolCallPart('mcp__safeoutputs__probe', {})])
 
     # With a limit of 20 the last tenth is 2 requests: one to emit the safe output,
     # one to end the run.
-    assert _run_shim(_respond, sink) == 0
+    assert _run_shim(_respond, sink, mcp_tool_names=True) == 0
     assert warned == [False] * 18 + [True, True]
 
 
@@ -1625,6 +1625,48 @@ def test_run_offers_only_safe_output_tools_inside_the_time_reserve(monkeypatch: 
     # The in-flight request's tool call still ran.
     assert len(glob_returns) == 1
     assert 'module.py' in glob_returns[0]
+
+
+def test_run_offers_only_safe_output_tools_in_the_last_tenth_of_requests(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """Comparison Drift's model kept researching after the request notice, and the limit lost two confirmed findings."""
+    sink = tmp_path / 'outputs.jsonl'
+    monkeypatch.setenv('GH_AW_SAFE_OUTPUTS', str(sink))
+    monkeypatch.setenv('GITHUB_WORKSPACE', str(tmp_path))
+    # With a limit of 30 the last tenth is requests 28 to 30.
+    monkeypatch.setattr(shim, 'run_request_limit', lambda: 30)
+    monkeypatch.setattr(shim, 'emit', lambda obj: None)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    offered: list[set[str]] = []
+    glob_returns: list[str] = []
+
+    def _respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        offered.append({tool_def.name for tool_def in info.function_tools})
+        glob_returns.extend(
+            str(part.content)
+            for part in messages[-1].parts
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'Glob'
+        )
+        if sink.exists():
+            return ModelResponse(parts=[TextPart('done')])
+        if len(offered) <= 28:
+            # Keeps investigating into the last tenth, calling `Glob` from memory on request 28.
+            return ModelResponse(parts=[ToolCallPart('Glob', {'pattern': '*'})])
+        return ModelResponse(parts=[ToolCallPart('mcp__safeoutputs__noop', {'message': 'two confirmed findings'})])
+
+    (tmp_path / 'module.py').write_text('', encoding='utf-8')
+    assert _run_shim(_respond, sink, mcp_tool_names=True) == 0
+    assert len(offered) == 30
+    assert {'Glob', 'Read', 'Task', 'mcp__safeoutputs__noop'} <= offered[26]
+    assert offered[27] == {
+        'mcp__safeoutputs__noop',
+        'mcp__safeoutputs__probe',
+        'mcp__safeoutputs__submit_pull_request_review',
+    }
+    # The call on the last request before the reserve still ran; the one from memory inside it did not.
+    assert len(glob_returns) == 28
+    assert 'module.py' in glob_returns[26]
+    assert glob_returns[27] == "Tool 'Glob' is no longer available, so it wasn't run."
 
 
 def test_safe_output_past_its_limit_does_not_spend_the_tool_retry(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -1747,7 +1789,7 @@ def test_run_caps_subagents_so_the_budget_notice_still_fires(
         if sink.exists():
             return ModelResponse(parts=[TextPart('done')])
         if warned[-1]:
-            return ModelResponse(parts=[ToolCallPart('noop', {'message': 'out of budget'})])
+            return ModelResponse(parts=[ToolCallPart('mcp__safeoutputs__noop', {'message': 'out of budget'})])
         return ModelResponse(
             parts=[
                 ToolCallPart('Task', {'description': f'scan {i}', 'prompt': 'scan everything'})
@@ -1758,7 +1800,7 @@ def test_run_caps_subagents_so_the_budget_notice_still_fires(
     # Of the 20 requests, the last 2 are the parent's; the first sub-agent gets what is
     # left after the parent's first one, instead of `SUBAGENT_REQUEST_LIMIT` (75), and a
     # parallel second one is refused rather than granted the same headroom.
-    assert _run_shim(_respond, sink) == 0
+    assert _run_shim(_respond, sink, mcp_tool_names=True) == 0
     assert sub_requests == 17
     assert warned == [False, True, True]
     assert shim._subagent_requests_in_flight == 0  # pyright: ignore[reportPrivateUsage]
