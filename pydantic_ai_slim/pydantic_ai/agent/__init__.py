@@ -6812,6 +6812,28 @@ def _reject_nested_deferral(capability: AbstractCapability[Any]) -> None:
             )
 
 
+def _validate_deferral(cap: AbstractCapability[Any]) -> None:
+    """Reject a capability whose `defer_loading`, `model_loadable`, `id` and contents don't make a valid deferral."""
+    if not cap.model_loadable and cap.defer_loading is not True:
+        name = f'Capability {cap.id!r}' if cap.id is not None else f'`{type(cap).__name__}`'
+        raise exceptions.UserError(
+            f'{name} has `model_loadable=False`, which only applies to a deferred capability, so it requires '
+            '`defer_loading=True`: without it, the capability would be active from the start of every run.'
+        )
+    if cap.defer_loading is not True:
+        return
+    if cap._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
+        raise exceptions.UserError(
+            f"`{type(cap).__name__}` supplies the run's workspace, which is chosen when the run starts, so it "
+            "can't be deferred. Remove `defer_loading=True`."
+        )
+    if cap.id is None:
+        raise exceptions.UserError(
+            'Deferred capabilities must use stable explicit `id` values. Pass `id=...` when using `defer_loading=True`.'
+        )
+    _reject_nested_deferral(cap)
+
+
 def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) -> set[str]:
     """Validate capability `id`s and return the set of explicit ones.
 
@@ -6829,18 +6851,7 @@ def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) ->
     """
     owners: dict[str, AbstractCapability[Any]] = {}
     for cap in capabilities:
-        if cap.defer_loading is True and cap._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
-            raise exceptions.UserError(
-                f"`{type(cap).__name__}` supplies the run's workspace, which is chosen when the run starts, so it "
-                "can't be deferred. Remove `defer_loading=True`."
-            )
-        if cap.defer_loading is True and cap.id is None:
-            raise exceptions.UserError(
-                'Deferred capabilities must use stable explicit `id` values. '
-                'Pass `id=...` when using `defer_loading=True`.'
-            )
-        if cap.defer_loading is True:
-            _reject_nested_deferral(cap)
+        _validate_deferral(cap)
         if cap.id is None:
             continue
         _instructions.validate_instruction_id_segment(cap.id, kind='Capability id')

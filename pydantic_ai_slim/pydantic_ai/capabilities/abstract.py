@@ -618,13 +618,16 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     """
 
     model_loadable: bool = field(default=True, init=False)
-    """Whether the model can load this capability itself. Only meaningful with `defer_loading=True`.
+    """Whether the model can load this capability itself. `False` requires `defer_loading=True`.
 
     With `False`, only application code loads and unloads it, with
     [`RunContext.load_capability`][pydantic_ai.tools.RunContext.load_capability] and
     [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability]: it's left out of the load
-    catalog, the `load_capability` tool answers its `id` as unknown, and a `load_capability` exchange for it in
-    message history, including one in a client's history, doesn't load it. An agent whose deferred capabilities
+    catalog, the `load_capability` tool answers its `id` as unknown, a call to one of its tools before it's loaded
+    is refused as not available, without pointing the model at `load_capability`, and a `load_capability` exchange
+    for it in message history, including one in a client's history, doesn't load it. Without `defer_loading=True`,
+    the capability would be active from the start of every run, so the run raises a
+    [`UserError`][pydantic_ai.exceptions.UserError] instead. An agent whose deferred capabilities
     are all like this has no `load_capability` tool. Its unloads can't be undone by the model either, as with
     `reloadable=False`.
 

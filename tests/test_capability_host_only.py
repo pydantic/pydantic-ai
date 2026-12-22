@@ -6,6 +6,7 @@ code, and inspect the catalog, tools and history the agent offers on each reques
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, fields, replace
 from typing import Any
@@ -25,6 +26,7 @@ from pydantic_ai.capabilities import (
     DynamicCapability,
     PrefixTools,
 )
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CompactionPart,
@@ -814,6 +816,56 @@ async def test_a_subclass_field_default_makes_a_capability_host_only() -> None:
     assert not any(f.name == 'model_loadable' and f.init for f in fields(_HostOnlyRunbook))
     script = Script([])
     await script.agent(_refunds(), _HostOnlyRunbook()).run('Hello')
+
+    assert script.catalogs == [['refunds']]
+
+
+_NOT_DEFERRED_MESSAGE = (
+    'has `model_loadable=False`, which only applies to a deferred capability, so it requires `defer_loading=True`: '
+    'without it, the capability would be active from the start of every run.'
+)
+
+
+def test_capability_rejects_model_loadable_without_defer_loading() -> None:
+    """`model_loadable=False` without `defer_loading=True` would leave the capability always on, so it's refused."""
+    with pytest.raises(
+        UserError,
+        match=re.escape(
+            '`model_loadable=False` only applies to a deferred capability, so it requires `defer_loading=True`: '
+            'without it, the capability would be active from the start of every run.'
+        ),
+    ):
+        Capability[None](id='ops', instructions=_RUNBOOK, model_loadable=False)
+
+
+@dataclass
+class _NotDeferredHostOnly(AbstractCapability[None]):
+    """A subclass that makes itself host-only by its field default, but forgets `defer_loading=True`."""
+
+    id: str | None = 'not-deferred'
+    model_loadable: bool = field(default=False, init=False)
+
+
+async def test_a_run_rejects_a_subclass_default_without_defer_loading() -> None:
+    """A subclass default the constructor never sees is refused when the run resolves its capabilities."""
+    agent = Script([]).agent(_refunds())
+    with pytest.raises(UserError, match=re.escape(f"Capability 'not-deferred' {_NOT_DEFERRED_MESSAGE}")):
+        await agent.run('Hello', capabilities=[_NotDeferredHostOnly()])
+
+
+async def test_a_run_rejects_model_loadable_set_on_a_capability_that_isnt_deferred() -> None:
+    """An attribute set after the agent was built is caught too, and a capability without an `id` is named by class."""
+    runbook = _Runbook(id=None)
+    agent = Script([]).agent(_refunds(), runbook)
+    runbook.model_loadable = False
+    with pytest.raises(UserError, match=re.escape(f'`_Runbook` {_NOT_DEFERRED_MESSAGE}')):
+        await agent.run('Hello')
+
+
+async def test_a_wrapper_that_adopts_both_flags_is_accepted() -> None:
+    """A wrapper adopting `model_loadable=False` together with `defer_loading=True` passes run resolution."""
+    script = Script([])
+    await script.agent(_refunds(), PrefixTools[None](_ops(), prefix='p')).run('Hello')
 
     assert script.catalogs == [['refunds']]
 

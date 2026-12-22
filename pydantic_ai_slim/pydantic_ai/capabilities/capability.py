@@ -30,6 +30,7 @@ from pydantic_ai.capabilities.abstract import (
     _StateSource,  # pyright: ignore[reportPrivateUsage]
     merged_state,
 )
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
     CapabilityInstructionSource,
@@ -129,9 +130,17 @@ class Capability(AbstractCapability[AgentDepsT]):
             defer_loading: When `True`, the capability's tools and instructions stay hidden until the
                 model loads it on demand via the `load_capability` tool; requires `id`.
             model_loadable: With `defer_loading=True`, whether the model can load the capability itself. With
-                `False`, only application code can, with `ctx.load_capability()`. See
-                [`AbstractCapability.model_loadable`][pydantic_ai.capabilities.AbstractCapability.model_loadable].
+                `False`, only application code can, with `ctx.load_capability()`; it requires `defer_loading=True`.
+                See [`AbstractCapability.model_loadable`][pydantic_ai.capabilities.AbstractCapability.model_loadable].
+
+        Raises:
+            UserError: If `model_loadable=False` is passed without `defer_loading=True`.
         """
+        if not model_loadable and not defer_loading:
+            raise UserError(
+                '`model_loadable=False` only applies to a deferred capability, so it requires `defer_loading=True`: '
+                'without it, the capability would be active from the start of every run.'
+            )
         resolved_toolsets: tuple[AgentToolset[AgentDepsT], ...]
         if toolsets is not None:
             resolved_toolsets = tuple(toolsets)
