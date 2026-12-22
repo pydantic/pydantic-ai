@@ -798,3 +798,20 @@ def test_saved_anthropic_effort_body_yields_to_effort_level_thinking(thinking: o
     """
     saved = ModelSettings(extra_body={'output_config': {'effort': 'max'}})
     assert settings_beneath(saved, cast(ModelSettings, {'thinking': thinking})).get('extra_body', {}) == kept
+
+
+@pytest.mark.parametrize(
+    ('own', 'dropped'),
+    [
+        ({'openai_reasoning_effort': 'low'}, 'openai_reasoning_deadline'),
+        ({'thinking': 'high'}, 'openai_reasoning_deadline'),
+        ({'openai_reasoning_deadline': '24h'}, 'openai_reasoning_effort'),
+    ],
+)
+def test_agent_effort_and_persistent_reasoning_replace_each_other(own: dict[str, object], dropped: str) -> None:
+    """An agent's own effort or deadline drops Pax's other one, which core would refuse beside it.
+
+    Not a VCR test: it pins the `settings_beneath` rule.
+    """
+    pax = cast(ModelSettings, {'openai_reasoning_deadline': '24h', 'openai_reasoning_effort': 'medium'})
+    assert dropped not in settings_beneath(pax, cast(ModelSettings, own))

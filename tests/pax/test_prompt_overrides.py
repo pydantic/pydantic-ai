@@ -1933,3 +1933,76 @@ async def test_first_turn_override_syncs_session_settings_for_compaction(tmp_pat
         assert seen.get('max_tokens') == 123
     finally:
         await shell.close('exit')
+
+
+_ASTRA = 'openai:gpt-6.3-astra'
+_PERSISTENT_NOTICE = 'Persistent reasoning is on for GPT-6.3 Astra. Turn it off in /model settings.'
+
+
+async def test_inline_effort_turns_persistent_reasoning_off_for_one_turn(tmp_path: Path) -> None:
+    """`+EFFORT` replaces the deadline for its turn, so core never gets both; the next turn has it again.
+
+    Not a VCR test: the settings are recorded before any request.
+    """
+    shell, _, calls, _ = _recording_shell(tmp_path, session_model=_ASTRA, known={_ASTRA: _ASTRA})
+    try:
+        assert (await shell.run_turn(TurnStart(text='think hard +high'))).outcome == 'completed'
+        settings = calls[-1][2] or {}
+        assert settings.get('openai_reasoning_effort') == 'high'
+        assert settings.get('openai_reasoning_deadline') is None
+        assert (await shell.run_turn(TurnStart(text='next'))).outcome == 'completed'
+        settings = calls[-1][2] or {}
+        assert settings.get('openai_reasoning_deadline') == '24h'
+        assert 'openai_reasoning_effort' not in settings
+    finally:
+        await shell.close('exit')
+
+
+async def test_inline_effort_refused_beside_saved_persistent_reasoning(tmp_path: Path) -> None:
+    """Not a VCR test: the refusal happens before any request."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings(_ASTRA, {'openai_persistent_reasoning': True})
+    shell, buf, calls, _ = _recording_shell(tmp_path, session_model=_ASTRA, known={_ASTRA: _ASTRA}, store=store)
+    try:
+        assert (await shell.run_turn(TurnStart(text='think hard +high'))).outcome == 'failed'
+        assert "Persistent reasoning can't be combined with a reasoning effort." in buf.getvalue()
+        assert calls == []
+    finally:
+        await shell.close('exit')
+
+
+async def test_persistent_reasoning_notice_shows_once_per_user(tmp_path: Path) -> None:
+    """Shown on the first turn on GPT-6.3 Astra with it on, then never again, even after a restart.
+
+    Not a VCR test: the notice prints before any request.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    known = {'openai:gpt-5': 'openai:gpt-5', _ASTRA: _ASTRA}
+    shell, buf, _, _ = _recording_shell(tmp_path, session_model='openai:gpt-5', known=known, store=store)
+    try:
+        assert (await shell.run_turn(TurnStart(text='hello'))).outcome == 'completed'
+        assert _PERSISTENT_NOTICE not in buf.getvalue()
+        assert (await shell.run_turn(TurnStart(text=f'${_ASTRA} hello'))).outcome == 'completed'
+        assert (await shell.run_turn(TurnStart(text=f'${_ASTRA} again'))).outcome == 'completed'
+        assert buf.getvalue().count(_PERSISTENT_NOTICE) == 1
+    finally:
+        await shell.close('exit')
+    shell, buf, _, _ = _recording_shell(tmp_path, session_model=_ASTRA, known={_ASTRA: _ASTRA}, store=store)
+    try:
+        assert (await shell.run_turn(TurnStart(text='hello'))).outcome == 'completed'
+        assert _PERSISTENT_NOTICE not in buf.getvalue()
+    finally:
+        await shell.close('exit')
+
+
+async def test_no_persistent_reasoning_notice_when_off(tmp_path: Path) -> None:
+    """Not a VCR test: the notice would print before any request."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings(_ASTRA, {'openai_persistent_reasoning': False})
+    shell, buf, calls, _ = _recording_shell(tmp_path, session_model=_ASTRA, known={_ASTRA: _ASTRA}, store=store)
+    try:
+        assert (await shell.run_turn(TurnStart(text='hello'))).outcome == 'completed'
+        assert _PERSISTENT_NOTICE not in buf.getvalue()
+        assert (calls[-1][2] or {}).get('openai_reasoning_effort') == 'medium'
+    finally:
+        await shell.close('exit')

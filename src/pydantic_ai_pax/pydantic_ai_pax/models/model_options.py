@@ -11,6 +11,7 @@ from pydantic_ai_pax.models.model_settings import (
     ModelSettingsForm,
     claude_defaults,
     gpt_defaults,
+    supports_persistent_reasoning,
 )
 from pydantic_ai_pax.models.profiles import base_model
 
@@ -146,6 +147,8 @@ def _openai_options(*, provider: str, name: str, family_defaults: bool) -> dict[
         )
         if family_defaults or profile.get('openai_responses_supports_reasoning_mode', False):
             options['openai_reasoning_mode'] = ()
+    if supports_persistent_reasoning(f'{provider}:{name}'):
+        options['openai_persistent_reasoning'] = ()
     return options
 
 
@@ -169,6 +172,8 @@ def validate_model_options(*, model: str, form: ModelSettingsForm) -> None:
         form.anthropic_thinking_display is not None or form.anthropic_preserved_thinking is not None
     ):
         raise ValueError('Set extended thinking to enabled or adaptive before using its display or binding.')
+    if form.openai_persistent_reasoning and form.openai_reasoning_effort is not None:
+        raise ValueError("Persistent reasoning can't be combined with a reasoning effort. Reset the effort first.")
     if form.glm_thinking == 'disabled' and form.glm_reasoning_effort is not None:
         raise ValueError('Set GLM thinking to enabled before setting its reasoning effort.')
 

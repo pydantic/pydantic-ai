@@ -3171,6 +3171,18 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         extra = override.extra_settings
         return (model_settings_from_json(extra).to_model_settings() if extra is not None else None), override
 
+    def _announce_persistent_reasoning(self, model: str, override: PromptOverrides) -> None:
+        """Say once per user, on their first turn with it on, that persistent reasoning is on and where to turn it off."""
+        from pydantic_ai_pax.models.model_settings import PERSISTENT_REASONING_NOTICE, persistent_reasoning_on
+
+        saved = {**self.context.account_settings(model), **self.context.store.model_settings(model)}
+        if (
+            override.effort is None
+            and persistent_reasoning_on(model=self.context.settings_model(model), saved=saved)
+            and self.context.store.first_notice('persistent-reasoning')
+        ):
+            _report_muted(PERSISTENT_REASONING_NOTICE, self.console)
+
     def _report_effort_error(self, exc: InlineEffortError, session_model: str) -> None:
         """Report a refused inline effort: invalid saved settings get the friendly settings failure."""
         invalid = exc.__cause__ if isinstance(exc.__cause__, ValidationError) else None
@@ -3223,6 +3235,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     ) -> TurnEnd:
         if override.active:
             _report_muted(override.notice(session_model=session_model), self.console)
+        self._announce_persistent_reasoning(override.model or session_model, override)
         if override.model is not None:
             self.status.model = override.model
             self.status.context_window = None
