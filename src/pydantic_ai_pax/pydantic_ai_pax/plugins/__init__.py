@@ -1482,15 +1482,6 @@ class PluginHost(Generic[DepsT]):
         """
         return self._directory()
 
-    # TODO(1.0): remove.
-    @property
-    @deprecated(
-        '`PluginHost.workspace` is deprecated, use `PluginHost.directory`.', category=PydanticAIDeprecationWarning
-    )
-    def workspace(self) -> Path:
-        """Deprecated alias of `directory`."""
-        return self.directory
-
     @property
     def tasks(self) -> TaskCatalog | None:
         """The delegated tasks `/tasks` shows; `None` while no task owner runs them.
@@ -2107,39 +2098,6 @@ class LoadedPlugin(Generic[DepsT]):
     async def dispatch(self, event: HostEvent) -> None:
         """Hand a host event to the plugin's matching `on_*` method."""
         await getattr(self.plugin, _HANDLERS[type(event)])(event)
-
-    # TODO(1.0): remove.
-    @deprecated(
-        '`LoadedPlugin.handles()` is a `/plugins` menu internal and will be removed in 1.0.',
-        category=PydanticAIDeprecationWarning,
-    )
-    def handles(self, event: type[HostEvent]) -> bool:
-        """Deprecated `/plugins` menu internal."""
-        from pydantic_ai_pax.plugins.loader import plugin_handles
-
-        return plugin_handles(self, event)
-
-    # TODO(1.0): remove.
-    @deprecated(
-        '`LoadedPlugin.summary()` is a `/plugins` menu internal and will be removed in 1.0.',
-        category=PydanticAIDeprecationWarning,
-    )
-    def summary(self) -> str:
-        """Deprecated `/plugins` menu internal."""
-        from pydantic_ai_pax.plugins.loader import plugin_summary
-
-        return plugin_summary(self)
-
-    # TODO(1.0): remove.
-    @deprecated(
-        '`LoadedPlugin.tool_names()` is a `/plugins` menu internal and will be removed in 1.0.',
-        category=PydanticAIDeprecationWarning,
-    )
-    def tool_names(self) -> list[str] | None:
-        """Deprecated `/plugins` menu internal."""
-        from pydantic_ai_pax.plugins.loader import plugin_tool_names
-
-        return plugin_tool_names(self)
 
 
 def collect(plugin: Plugin[BaseModel, DepsT]) -> LoadedPlugin[DepsT]:

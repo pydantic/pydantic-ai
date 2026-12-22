@@ -1316,7 +1316,7 @@ change the process's working directory after startup, and under `pax --web` each
 session has its own directory. Resolve a relative path against `host.directory`,
 and start a subprocess with `cwd=host.directory`. A host built outside the shell,
 such as in a test, has the current directory, unless it was built with
-`directory=`, a function returning another. `host.workspace` is a deprecated alias of `host.directory`.
+`directory=`, a function returning another.
 
 `host.warn(message)` and `host.info(message)` print a themed warning or
 informational notice to `host.console` with Rich markup disabled, so untrusted
