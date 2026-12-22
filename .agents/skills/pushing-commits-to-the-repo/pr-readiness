@@ -445,6 +445,7 @@ def evaluate(snap: dict[str, Any], acked: dict[int, str]) -> dict[str, Any]:
             for review in snap['reviews']
             if login(review) == DOUWEBOT_ACCOUNT
             and is_bot(review)
+            and review['state'] != 'DISMISSED'
             and (match := DOUWEBOT_RUN.search(review['body'] or ''))
             and match[2] == head
             and match[1] in snap['verified_runs']

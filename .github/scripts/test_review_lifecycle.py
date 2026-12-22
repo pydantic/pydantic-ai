@@ -241,7 +241,7 @@ def test_closeout_dismisses_only_verified_addressed_bot_verdicts(tmp_path: Path,
         assert f'Verified at `{HEAD}`' in body['message']
 
 
-DOUWEBOT_BODY = 'Blocking findings are recorded inline.\n\n<!-- douwebot:review run=1 head=abc engine=claude -->'
+DOUWEBOT_BODY = f'Blocking findings are recorded inline.\n\n<!-- douwebot:review run=1 head={HEAD} engine=claude -->'
 DECISION_URL = 'https://github.com/pydantic/pydantic-ai/pull/123#issuecomment-456'
 
 
@@ -278,6 +278,19 @@ DECISION_URL = 'https://github.com/pydantic/pydantic-ai/pull/123#issuecomment-45
         ),
         ('other-bot[bot]', 'Every finding was addressed.', None, True),
         ('github-actions[bot]', 'PR Review Checks findings addressed.', None, True),
+        ('github-actions[bot]', 'CI Review quoted `<!-- douwebot:review run=1 head=abc -->` in its text.', None, True),
+        (
+            'github-actions[bot]',
+            'Blocking findings.\n\n<!-- douwebot:review run=1 head=abc engine=claude -->',
+            None,
+            True,
+        ),
+        (
+            'github-actions[bot]',
+            f'Blocking findings. <!-- douwebot:review run=1 head={HEAD} engine=claude -->',
+            None,
+            True,
+        ),
     ],
 )
 def test_closeout_douwebot_needs_decision_url(
@@ -317,6 +330,32 @@ def test_closeout_douwebot_needs_decision_url(
         assert result.stderr.strip()
         if decision_url is None:
             assert '--decision-url' in result.stderr
+
+
+def test_closeout_decision_url_rejects_non_ascii_digits(tmp_path: Path):
+    # Under en_US.UTF-8, bash =~ ranges match non-ASCII digits; the URL must still be refused.
+    reason = tmp_path / 'reason'
+    reason.write_text('Verified every finding.\n')
+    review: dict[str, object] = {
+        'id': 101,
+        'state': 'CHANGES_REQUESTED',
+        'body': DOUWEBOT_BODY,
+        'user': {'type': 'Bot', 'login': 'github-actions[bot]'},
+    }
+    result = run_shell(
+        'source "$HELPER" "$REPO" 123 101 "$SHA" "$REASON_FILE" --all-blockers-addressed --decision-url "$DECISION_URL"',
+        tmp_path,
+        HELPER=str(ROOT / '.agents/skills/pushing-commits-to-the-repo/dismiss-addressed-bot-review'),
+        REASON_FILE=str(reason),
+        REVIEW_JSON=json.dumps(review),
+        GRAPHQL_PAGES=json.dumps([threads_page()]),
+        PULL_JSON=json.dumps({'state': 'open', 'head': {'sha': HEAD}}),
+        DECISION_URL='https://github.com/pydantic/pydantic-ai/pull/123#issuecomment-４５６',
+        LC_ALL='en_US.UTF-8',
+    )
+    assert result.returncode == 2
+    assert '--decision-url must link' in result.stderr
+    assert not (tmp_path / 'dismiss-body').exists()
 
 
 def test_closeout_requires_explicit_full_assessment(tmp_path: Path):

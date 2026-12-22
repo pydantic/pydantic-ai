@@ -12,7 +12,7 @@ if [ "$#" -eq 8 ]; then
   decision_url=$8
 fi
 [ "$6" = '--all-blockers-addressed' ] || { echo 'Usage: dismiss-addressed-bot-review OWNER/REPO PR REVIEW_ID VERIFIED_HEAD REASON_FILE --all-blockers-addressed [--decision-url <url>]' >&2; exit 2; }
-if [ -n "$decision_url" ] && ! [[ "$decision_url" =~ ^https://github\.com/pydantic/pydantic-ai/(issues|pull)/[1-9][0-9]*#(issuecomment-[1-9][0-9]*|discussion_r[1-9][0-9]*)$ ]]; then
+if [ -n "$decision_url" ] && ! [[ "$decision_url" =~ ^https://github\.com/pydantic/pydantic-ai/(issues|pull)/[123456789][0123456789]*#(issuecomment-[123456789][0123456789]*|discussion_r[123456789][0123456789]*)$ ]]; then
   echo '--decision-url must link a comment on a pydantic/pydantic-ai issue or pull request.' >&2
   exit 2
 fi
@@ -21,10 +21,10 @@ pr=$2
 review_id=$3
 verified_head=$4
 reason_file=$5
-[[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo 'OWNER/REPO must identify a repository.' >&2; exit 2; }
-[[ "$pr" =~ ^[1-9][0-9]*$ ]] || { echo 'PR must be a positive integer.' >&2; exit 2; }
-[[ "$review_id" =~ ^[1-9][0-9]*$ ]] || { echo 'REVIEW_ID must be a positive integer.' >&2; exit 2; }
-[[ "$verified_head" =~ ^[0-9a-f]{40}$ ]] || { echo 'VERIFIED_HEAD must be a full 40-character SHA.' >&2; exit 2; }
+[[ "$repo" =~ ^[A-Za-z0123456789_.-]+/[A-Za-z0123456789_.-]+$ ]] || { echo 'OWNER/REPO must identify a repository.' >&2; exit 2; }
+[[ "$pr" =~ ^[123456789][0123456789]*$ ]] || { echo 'PR must be a positive integer.' >&2; exit 2; }
+[[ "$review_id" =~ ^[123456789][0123456789]*$ ]] || { echo 'REVIEW_ID must be a positive integer.' >&2; exit 2; }
+[[ "$verified_head" =~ ^[0123456789abcdef]{40}$ ]] || { echo 'VERIFIED_HEAD must be a full 40-character SHA.' >&2; exit 2; }
 [ -s "$reason_file" ] || { echo 'A reason file with verification evidence is required.' >&2; exit 2; }
 grep -q '[^[:space:]]' "$reason_file" || { echo 'The reason file must contain verification evidence.' >&2; exit 2; }
 
@@ -38,7 +38,7 @@ if ! jq -e --argjson id "$review_id" '
 fi
 reviewer=$(jq -er '.user.login | select(type == "string" and length > 0) | sub("\\[bot\\]$"; "")' <<<"$review")
 if [ -z "$decision_url" ] && jq -e '
-  .user.login == "github-actions[bot]" and ((.body // "") | contains("<!-- douwebot:review run="))
+  .user.login == "github-actions[bot]" and ((.body // "") | test("\\n\\n<!-- douwebot:review run=[123456789][0123456789]* head=[0123456789abcdef]{40}( engine=(claude|opencode|opencode-zai|opencode-deepinfra|opencode-refuseless))? -->\\z"))
 ' <<<"$review" >/dev/null; then
   echo 'A douwebot review stays for a maintainer to dismiss. Pass --decision-url <url> linking the public comment that records the maintainer decision.' >&2
   exit 1
