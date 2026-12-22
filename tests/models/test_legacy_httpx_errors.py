@@ -7,7 +7,8 @@ instead.
 
 from __future__ import annotations as _annotations
 
-from collections.abc import Callable
+import json
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 
 import httpx
@@ -125,6 +126,33 @@ async def test_google_legacy_client_errors_are_mapped(
     assert isinstance(exc_info.value, expected)
     assert isinstance(exc_info.value, ModelTimeoutError) == (expected is ModelTimeoutError)
     assert isinstance(exc_info.value.__cause__, cause)
+
+
+class _BrokenOffStream(httpx.AsyncByteStream):
+    """An SSE body whose connection breaks off after its first event."""
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        chunk = {'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'Hel'}]}, 'index': 0}]}
+        yield f'data: {json.dumps(chunk)}\r\n\r\n'.encode()
+        raise httpx.ReadError('connection reset')
+
+
+@pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
+async def test_google_legacy_client_error_while_streaming_is_mapped(allow_model_requests: None) -> None:
+    """A legacy client's transport error raised while the streamed body is read is mapped too, not only on the first."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, headers={'content-type': 'text/event-stream'}, stream=_BrokenOffStream(), request=request
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        agent = Agent(_google_model(http_client))
+        with pytest.raises(ModelConnectionError) as exc_info:
+            async with agent.run_stream('hello') as result:
+                await result.get_output()
+
+    assert isinstance(exc_info.value.__cause__, httpx.ReadError)
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
