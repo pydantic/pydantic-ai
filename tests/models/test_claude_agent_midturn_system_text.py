@@ -28,23 +28,14 @@ from pydantic_ai.tools import ToolDefinition
 from ..conftest import try_import
 
 with try_import() as imports_successful:
-    from pydantic_ai.models.claude_agent import ClaudeAgentModel
     from pydantic_ai.providers import _claude_agent_sessions
-    from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
 
-    from .claude_code_fake import FakeClaudeCode, FakeResponse, frame_shape, text, tool_use
+    from .claude_code_fake import FakeResponse, claude_agent, frame_shape, text, tool_use
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='claude-agent-sdk not installed'),
     pytest.mark.usefixtures('allow_model_requests'),
 ]
-
-
-def claude_agent(*responses: FakeResponse) -> tuple[ClaudeAgentModel, FakeClaudeCode]:
-    fake = FakeClaudeCode(list(responses))
-    provider = ClaudeAgentProvider()
-    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
-    return ClaudeAgentModel('claude-sonnet-5-5', provider=provider, settings={'max_retries': 0}), fake
 
 
 async def test_instruction_delta_on_tool_return_continues_session():
@@ -205,13 +196,12 @@ async def test_direct_request_lookalike_tool_return_preserves_instructions_and_s
 @dataclass(frozen=True)
 class _ReplayCase:
     id: str
-    expected_substring: str
+    expected_substring: str = ''
     tool_return_content: str | None = None
     delta_text: str | None = None
     lowered_authority: bool = False
+    oversized: bool = False
 
-
-_OVERSIZED_DELTA = 'x' * _claude_agent_sessions._MAX_ADDITIONAL_CONTEXT_CHARS  # pyright: ignore[reportPrivateUsage]
 
 _REPLAY_CASES = [
     _ReplayCase(id='tool_return_plain', tool_return_content='some text', expected_substring='some text'),
@@ -224,13 +214,8 @@ _REPLAY_CASES = [
         id='lowered_authority_delta',
         delta_text='Note 1',
         lowered_authority=True,
-        expected_substring='Note 1',
     ),
-    _ReplayCase(
-        id='oversized_delta',
-        delta_text=_OVERSIZED_DELTA,
-        expected_substring=_OVERSIZED_DELTA,
-    ),
+    _ReplayCase(id='oversized_delta', oversized=True),
 ]
 
 
@@ -244,12 +229,17 @@ async def test_ineligible_midturn_text_replays_into_a_new_session(case: _ReplayC
         FakeResponse([text('Done.')]),
     )
     called = False
+    delta_text = (
+        'x' * _claude_agent_sessions._MAX_ADDITIONAL_CONTEXT_CHARS  # pyright: ignore[reportPrivateUsage]
+        if case.oversized
+        else case.delta_text
+    )
     capabilities: list[AbstractCapability[object]] = []
-    if case.delta_text is not None:
-        delta_text = case.delta_text
+    if delta_text is not None:
+        dynamic_delta = delta_text
 
         def dynamic_note() -> InstructionPart:
-            return InstructionPart(delta_text if called else 'Initial', name='note', on_change='append')
+            return InstructionPart(dynamic_delta if called else 'Initial', name='note', on_change='append')
 
         capability: AbstractCapability[object] = Capability[object](instructions=[dynamic_note], id='note')
         if case.lowered_authority:
@@ -278,10 +268,8 @@ async def test_ineligible_midturn_text_replays_into_a_new_session(case: _ReplayC
     assert (first.tool_results, first.closed, first.post_tool_context) == ([], True, [])
     replay_user_blocks = second.frames[2]['message']['content']
     assert replay_user_blocks[0]['type'] == 'tool_result'
-    assert any(
-        block.get('type') == 'text' and case.expected_substring in block.get('text', '')
-        for block in replay_user_blocks[1:]
-    )
+    expected = delta_text if delta_text is not None else case.expected_substring
+    assert any(block.get('type') == 'text' and expected in block.get('text', '') for block in replay_user_blocks[1:])
 
 
 async def test_mismatched_pending_tool_result_replays_into_a_new_session():

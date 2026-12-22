@@ -72,6 +72,7 @@ with try_import() as imports_successful:
         FakeClaudeCode,
         FakeResponse,
         FakeSession,
+        claude_agent,
         frame_shape,
         restart,
         structured_output,
@@ -84,14 +85,6 @@ pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='claude-agent-sdk not installed'),
     pytest.mark.usefixtures('allow_model_requests'),
 ]
-
-
-def claude_agent(*responses: FakeResponse) -> tuple[ClaudeAgentModel, FakeClaudeCode]:
-    fake = FakeClaudeCode(list(responses))
-    provider = ClaudeAgentProvider()
-    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
-    # Each test scripts every request it expects; `test_a_failed_request_is_retried` covers the default retries.
-    return ClaudeAgentModel('claude-sonnet-5-5', provider=provider, settings={'max_retries': 0}), fake
 
 
 def test_infer_model():
