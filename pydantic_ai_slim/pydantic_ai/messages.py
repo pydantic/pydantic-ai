@@ -1621,10 +1621,13 @@ class ToolReturn(_RecordsContentFiles, Generic[_ToolReturnValueT]):
     tool, such as a typo or an always-visible tool, is a silent no-op by design.
     """
 
-    _private_tools: list[str] = field(default_factory=lambda: [], init=False, repr=False)
+    _private_tools: Annotated[list[str], pydantic.Field(exclude_if=lambda private: not private)] = field(
+        default_factory=lambda: [], repr=False
+    )
     """Which of `tools` are `'private'`, set by the deferred loader that names them from definitions not yet prepared.
 
-    Not a constructor argument: the executor merges it into the reveal part it builds from `tools`.
+    The executor merges it into the reveal part it builds from `tools`. Left out of the serialized return while
+    empty, so returns recorded before it existed are unchanged.
     """
 
     kind: Literal['tool-return'] = 'tool-return'
