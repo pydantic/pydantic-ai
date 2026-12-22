@@ -128,6 +128,7 @@ from pydantic_ai_pax.plugins.process_plugins import (
 )
 from pydantic_ai_pax.plugins.sign_in import SignInMethod
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, PluginGuard
+from pydantic_ai_pax.runtime.server_failures import ServerFailures
 from pydantic_ai_pax.runtime.session import agent_capabilities
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.rendering import theme
@@ -380,6 +381,11 @@ class SessionPlugins(Generic[DepsT]):
         # The capability Pax built from a `module:Class` declaration's settings, by plugin.
         self._from_settings: dict[str, AbstractCapability[DepsT]] = {}
         self._guards: dict[str, PluginGuard[DepsT]] = {}
+        # The servers of built-ins that name one (`Plugin._mcp_server`), by plugin, with the wrapper built for each of
+        # their capabilities, so a server warns once across runs and the snapshot a run binds keeps its identity.
+        self._servers: dict[
+            str, tuple[ServerFailures, dict[int, tuple[AgentCapability[DepsT], AgentCapability[DepsT]]]]
+        ] = {}
         # Plugins loaded after the conversation began, bound as a deferred group loaded from code, so their
         # instructions are appended to the conversation and the prompt prefix stays as it was.
         self._deferred: set[str] = set()
@@ -560,6 +566,9 @@ class SessionPlugins(Generic[DepsT]):
     def run_capabilities(self) -> list[AgentCapability[DepsT]]:
         """`capabilities()` as a run binds them, with settings-built capabilities guarded.
 
+        A built-in that names its hosted MCP server (`Plugin._mcp_server`) has each capability bound in
+        `ToleratedServer`, so a run whose connection to that server fails goes on without its tools.
+
         Only a capability Pax built itself from a `module:Class` declaration's saved settings is
         guarded, and only when nothing in it is a `Hooks`: there a setup `UserError` can only mean
         those settings are wrong. Capabilities a plugin's `get_capabilities` returns, and any policy hook, stay
@@ -601,7 +610,7 @@ class SessionPlugins(Generic[DepsT]):
         self, name: str, raw: list[AgentCapability[DepsT]], occupied: set[str]
     ) -> tuple[list[AgentCapability[DepsT]], CombinedCapability[DepsT] | None]:
         """`name`'s capabilities guarded, with those that can join it in a deferred group if `name` is deferred."""
-        capabilities = [self._guarded(name, c) for c in raw]
+        capabilities = [self._tolerated(name, self._guarded(name, c)) for c in raw]
         if name not in self._deferred or group_id(name) in occupied:
             return self._ungrouped(name, raw, capabilities), None
         kept = self._groups.get(name)
@@ -676,6 +685,20 @@ class SessionPlugins(Generic[DepsT]):
             self._guards[name] = PluginGuard[DepsT](built, plugin=name)
         return self._guards[name]
 
+    def _tolerated(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
+        """`capability` in `ToleratedServer` when its plugin names its hosted MCP server; see `Plugin._mcp_server`."""
+        loaded = self._loaded[name]
+        server = type(loaded.plugin)._mcp_server  # pyright: ignore[reportPrivateUsage]
+        if server is None:
+            return capability
+        if name not in self._servers:
+            self._servers[name] = (ServerFailures(server, loaded.host.warn), {})
+        failures, wrappers = self._servers[name]
+        kept = wrappers.get(id(capability))
+        if kept is None or kept[0] is not capability:
+            kept = wrappers[id(capability)] = (capability, failures.tolerate(capability))
+        return kept[1]
+
     def _raw_active_capabilities(self) -> list[tuple[str, AgentCapability[DepsT]]]:
         return [
             (name, capability)
@@ -691,6 +714,10 @@ class SessionPlugins(Generic[DepsT]):
     def loaded_names(self) -> frozenset[str]:
         """The plugins loaded now."""
         return frozenset(self._loaded)
+
+    def sole_context(self) -> str | None:
+        """The loaded plugin, such as `freehand`, that holds off everything else shaping the context, or `None`."""
+        return next((name for name in self._loaded if self._factory(name) in SOLE_CONTEXT), None)
 
     def loaded(self, name: str) -> LoadedPlugin[DepsT] | None:
         """What `name` contributes while it is loaded, else `None`."""
@@ -1243,6 +1270,7 @@ class SessionPlugins(Generic[DepsT]):
         self._suspended.pop(entry.name, None)
         self._from_settings.pop(entry.name, None)
         self._guards.pop(entry.name, None)
+        self._servers.pop(entry.name, None)
         self._deferred.discard(entry.name)
         self._groups.pop(entry.name, None)
         if entry.name in self._appending:
