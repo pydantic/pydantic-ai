@@ -88,15 +88,22 @@ def _timer_created_count(worker: InMemoryWorker, instance_id: str) -> int:
 
 
 def _drive(worker: InMemoryWorker, instance_id: str, *, stop_at_timer: int | None = None) -> None:
-    for _ in range(20):
+    """Run the orchestration and fire its timers as they come due, until it waits on nothing.
+
+    The terminal retry settles in at most three rounds. The bound is checked at the top of every round rather than
+    after the loop, so no line depends on it being reached: an orchestration that keeps creating timers fails the
+    assertion instead.
+    """
+    rounds = 0
+    while True:
+        rounds += 1
+        assert rounds <= 20, 'orchestration did not settle'
         worker.run_until_idle()
         if stop_at_timer is not None and _timer_created_count(worker, instance_id) == stop_at_timer:
             return
-        if worker.timers:
-            worker.fire_timers()
-            continue
-        return
-    pytest.fail('orchestration did not settle')  # pragma: no cover
+        if not worker.timers:
+            return
+        worker.fire_timers()
 
 
 def _record_main(
