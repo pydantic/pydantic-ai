@@ -3,8 +3,6 @@
 Guardrails run a callable you supply on the user prompt before the model sees it, on each tool call and its result, and on the final output before the caller sees it. Use them to redact secrets or PII, cheaply refuse off-topic prompts, vet or approve tool calls, or require citations. The callable allows, blocks, redacts, retries, or (for tool calls) defers for approval.
 
 > [!NOTE]
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/guardrails/)
 
 ```mermaid
@@ -384,7 +382,7 @@ The outcomes map onto Pydantic AI control flow:
 | Outcome | `guard` (arguments) | `result_guard` (result) |
 |---|---|---|
 | **allow** | run the tool | return the result unchanged (the guard gets the tool's own object: use `replace`, don't mutate it) |
-| **block** | skip execution; the refusal message becomes the tool result (`SkipToolExecution`) | the refusal message replaces the result |
+| **block** | skip execution; the refusal message becomes the tool result, recorded with `outcome='denied'` (`SkipToolExecution(ToolDenied(...))`); in `CodeMode` or `IPythonCodeMode` code the call raises an error carrying it, as a `Permissions` denial does | the refusal message replaces the result |
 | **replace** | run the tool with substituted arguments (a mapping); the message history keeps the model's original arguments. Keys are not checked against the tool's signature: an unknown one raises a bare `TypeError` naming neither the tool nor the guard | substitute a sanitized result |
 | **retry** | ask the model to redo the call (`ModelRetry`) | same, but the tool has already run, so its side effects happened and the retry runs it again |
 | **approve** | defer the call for human approval (`ApprovalRequired`) | not valid (the tool has already run) |

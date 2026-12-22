@@ -67,7 +67,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
 from ..conftest import IsStr, try_import
-from .ws_helpers import collect_codec_events, collect_session_events
+from .ws_helpers import collect_codec_events, collect_session_events, parameters_with_hidden_tools
 
 with try_import() as imports_successful:
     from openai.types.realtime import RealtimeResponseUsage
@@ -741,6 +741,18 @@ async def test_connect_handshake_url_auth_and_session_config(monkeypatch: pytest
     assert update['type'] == 'session.update'
     assert update['session']['instructions'] == 'Be nice'
     assert update['session']['voice'] == 'eve'
+
+
+async def test_connect_advertises_only_declared_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A direct `connect()` leaves out the tools its request parameters hide from the model."""
+    ws = FakeWebSocket([_created(), _updated()])
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
+    ping = ToolDefinition(name='ping', parameters_json_schema={'type': 'object'})
+    async with _model().connect(
+        messages=[], model_settings=None, model_request_parameters=parameters_with_hidden_tools(ping)
+    ):
+        pass
+    assert [tool['name'] for tool in json.loads(ws.sent[0])['session']['tools']] == ['ping']
 
 
 @pytest.mark.parametrize('granularity', ['segment', None])

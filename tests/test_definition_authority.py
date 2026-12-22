@@ -17,7 +17,7 @@ import pytest
 from dirty_equals import IsStr
 from pydantic import AfterValidator
 
-from pydantic_ai import Agent, RunContext, Tool, ToolKind
+from pydantic_ai import Agent, RunContext, Tool, ToolKind, ToolOutput
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
@@ -955,6 +955,32 @@ async def test_an_output_tool_below_operator_authority_is_refused_rather_than_se
         await agent.run('Hi')
 
     assert seen.tools == []
+
+
+async def test_a_gated_tool_named_like_an_output_tool_is_refused_as_a_native_one_is() -> None:
+    """The output tools are merged with the gate tool, not the tools behind it, so the gated names are checked too."""
+
+    def final_result(query: str) -> str:
+        return f'found {query}'  # pragma: no cover
+
+    lowered = DefinitionAuthorityToolset(FunctionToolset[None]([final_result], id='docs'), authority='none')
+    seen = Seen()
+    agent = Agent(model(seen), deps_type=type(None), output_type=int, toolsets=[lowered])
+
+    with pytest.raises(
+        UserError,
+        match=r"FunctionToolset 'docs' defines a tool whose name conflicts with existing tool from the agent's output "
+        r"tools: 'final_result'\.",
+    ):
+        await agent.run('Hi')
+    assert seen.tools == []
+
+    # Under another output tool name, the gated tool is offered through its gate beside the output tool.
+    agent = Agent(
+        model(seen), deps_type=type(None), output_type=[ToolOutput(int, name='answer'), str], toolsets=[lowered]
+    )
+    await agent.run('Hi')
+    assert [sorted(tool.name for tool in tools) for tools in seen.tools] == [[DOCS_GATE]]
 
 
 @dataclass

@@ -142,6 +142,10 @@ _CODE_MODE_PAIRS: tuple[tuple[str, Route], ...] = (
 KNOWN: dict[tuple[str, Route], tuple[str, type[Exception]]] = {
     **{pair: (_CODE_MODE_TWICE, UserError) for pair in _CODE_MODE_PAIRS},
     ('Coder', 'sub_agent'): (_DELEGATES_TO_SELF, UserError),
+    ('ComputerUse', 'ipython_code_mode'): (
+        'refused: an attached workspace with no ref, so `IPythonCodeMode` will not run it on the host',
+        UserError,
+    ),
     ('probe:tool_return_content', 'background_tools'): (_BACKGROUND_NAME, AssertionError),
 }
 """A route on which a case's calls reach the model differently than natively, with what fixes it and the error the

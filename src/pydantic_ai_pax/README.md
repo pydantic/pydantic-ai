@@ -12,7 +12,7 @@ with a harness of your own. Pax is also a terminal
 [interface](https://pydantic.dev/docs/ai/overview/interfaces/) for any
 [Pydantic AI](https://pydantic.dev/docs/ai/) agent.
 
-Pax is in beta, on the road to 1.0 alongside the Harness. If you try it out, please let us know
+If you try Pax, please let us know
 what you think in [our Slack](https://logfire.pydantic.dev/docs/join-slack/) or in a
 [GitHub issue](https://github.com/pydantic/pydantic-ai/issues).
 
@@ -185,7 +185,7 @@ the folder has a `.env` file and you trust the folder, Pax loads it as its own c
 [API keys and environment variables](#api-keys-and-environment-variables)).
 
 The first time you start Pax in a folder, it asks whether you trust the files in it, and lists
-the instruction files, skills, and agent folders it found there. Answer **Yes** for your own
+the instruction files and skills it found there. Answer **Yes** for your own
 projects. **No**, the default, keeps the folder untrusted: the agent still reads, edits, and runs
 code there, and instruction files and skills reach the model as the repository's, not yours
 (your own files in your home, such as `~/AGENTS.md`, `~/AGENTS.override.md` and your
@@ -208,7 +208,8 @@ remove it. Changes apply from your next prompt, with no restart.
 These are on from the start:
 
 - `coder`: the file and shell tools, delegating tasks to sub-agents (on any saved `/model` model
-  whose account or profile has credentials, or a configured sub-agent model menu), Agent Skills, and repo-scoped conversation search
+  whose account or profile has credentials, or a configured sub-agent model menu), Agent Skills, and
+  conversation search over saved sessions
   (`search_conversation_history`). A turn that reaches `run.request_limit` in the
   main run ends with a final answer instead of an error (reaching the limit inside a `delegate_task`
   child still raises). Separately enable a read-only `Review`
@@ -322,7 +323,14 @@ remember-my-choice option. It never approves tools: approvals require explicitly
 
 Start a line with `!` to run it as a shell command, without asking the model. The command and
 its output are saved, so the model sees them on your next prompt. In a `/workspace` conversation it runs in
-the sandbox. Use `!!` for interactive programs, such as `!!python`, to give them the whole terminal.
+the sandbox. The prompt stays usable while it runs, with a row above it showing the command, its time and
+latest output: <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> stops it, and <kbd>Ctrl</kbd>+<kbd>B</kbd> moves it to the
+background. A `!` line typed during a turn starts at once and runs as in the background, so <kbd>Esc</kbd> and
+<kbd>Ctrl</kbd>+<kbd>C</kbd> still stop the turn. A line running in the background shows its ID in its row, such as
+`sh1`: `/tasks stop sh1` stops it. A line
+that ran out of the transcript prints its last output lines when it ends. Keys go to Pax, not the command, except
+at a password prompt such as `sudo`'s; a full-screen program such as `!vim` still gets the terminal, and `!!` gives
+interactive programs, such as `!!python`, the whole terminal from the start.
 
 ![Running git log and the project's CLI with !](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/shell.png)
 
@@ -425,6 +433,7 @@ left keeps running in the browser.
 On Unix, `pax sessions` lists live sessions across your terminal tabs and processes,
 including idle sessions and those waiting for an answer. It shows unique session-ID
 prefixes and folder names without opening a session or starting a turn.
+`pax sessions --json` prints each session's status, model, open wait and queue as one versioned record for scripts and supervisors.
 `pax sessions send TARGET TEXT` messages one as a peer, never as you.
 `pax sessions prune --older-than DAYS` deletes the step data of runs that finished more than DAYS ago,
 keeping every saved conversation resumable; conversation search then no longer finds messages compaction

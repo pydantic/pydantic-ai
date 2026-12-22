@@ -791,8 +791,9 @@ class ModelSettings(TypedDict, total=False):
     * Anthropic (as `anthropic_cache_instructions`, `anthropic_cache_tool_definitions` and
       `anthropic_cache`, with `anthropic_cache_messages` instead of `anthropic_cache` on the Bedrock
       and Vertex SDK clients)
-    * Bedrock (Anthropic and Amazon Nova models only; as `bedrock_cache_instructions`,
-      `bedrock_cache_tool_definitions` and `bedrock_cache_messages`)
+    * Bedrock (Anthropic and Amazon Nova models; as `bedrock_cache_instructions`,
+      `bedrock_cache_tool_definitions` and `bedrock_cache_messages`; Amazon Ergo models instructions only,
+      as `bedrock_cache_instructions` without an explicit `ttl`)
     * OpenRouter (Anthropic and Gemini models only; as `openrouter_cache_instructions`,
       `openrouter_cache_tool_definitions` and `openrouter_cache_messages`)
     * OpenAI (GPT-5.6 and later on the OpenAI API and the Azure OpenAI v1 API; as `openai_prompt_cache_options` and

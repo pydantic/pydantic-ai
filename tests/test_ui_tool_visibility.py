@@ -2006,7 +2006,11 @@ async def test_private_tool_availability_round_trips_through_a_client_held_histo
 @pytest.mark.moves_cache_prefix(reason='the run reveals tools mid-run and then withdraws them')
 @pytest.mark.parametrize('protocol', PROTOCOLS)
 async def test_stream_leaves_out_a_private_tool_no_call_has_stamped(protocol: ProtocolName):
-    """The stream knows a `'private'` tool by its definition, so its reveal is left out before any call to it."""
+    """A `'private'` tool's reveal is left out before any call to it, from the stream and from a dump of the history.
+
+    The stream knows the tool by its definition. The dump has only the history, whose reveal records the tool as
+    `'private'`, including after the history is stored and loaded.
+    """
     if protocol == 'ag_ui' and parse_ag_ui_version(DEFAULT_AG_UI_VERSION) < ACTIVITY_EVENTS_VERSION:
         pytest.skip('this ag-ui-protocol has no activity events to carry a tool reveal')  # pragma: lax no cover
     run = await run_adapter(protocol, revealing_agent([], call_secret=False))
@@ -2014,6 +2018,11 @@ async def test_stream_leaves_out_a_private_tool_no_call_has_stamped(protocol: Pr
     assert availability_records(run.messages) == [(['secret', 'gadget'], []), ([], ['gadget', 'secret'])]
     assert 'secret' not in run.wire
     assert len([event for event in run.tool_events() if 'gadget' in json.dumps(event)]) == 1
+    stored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(run.messages))
+    for messages in (run.messages, stored):
+        dumped = dump(protocol, messages)
+        assert 'secret' not in dumped
+        assert dumped.count('gadget') == 1
 
 
 @pytest.mark.moves_cache_prefix(reason='the run loads a capability and then unloads it')

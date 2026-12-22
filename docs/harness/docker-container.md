@@ -9,8 +9,6 @@ Run your agent's commands and file edits in a local [Docker](https://www.docker.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/docker_container/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Docker Container: your agent's commands run in a local container
@@ -237,7 +235,7 @@ A container shares your machine's kernel, so it is a weaker boundary than a VM, 
     - With `--user`, point `working_dir` at a directory that user can write, such as a mount, or pass `working_dir=None` to use the image's own.
     - With `--read-only`, mount a writable working directory.
 - On Linux, files written to a mounted directory belong to the container's user on your machine too, which is `root` by default. Pass `--user` with your own IDs to avoid that, such as `--user 1000:1000` from `id -u` and `id -g`.
-- While a command runs, its `env` values are visible in process listings (`ps`) on your machine.
+- A command's `env` values are not on the `docker exec` command line, which other users can read (`ps`). They travel in the `docker` client's environment, which processes running as your own user can still read.
 - Docker adds the proxy settings in your `~/.docker/config.json` to every new container as environment variables.
 - `image` is pulled by tag; pin a digest, such as `python:3.13-slim@sha256:...`, to get the same image every time.
 

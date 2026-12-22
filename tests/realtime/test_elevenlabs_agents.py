@@ -79,7 +79,7 @@ from pydantic_ai.settings import ToolOrOutput
 from pydantic_ai.tools import ToolAnnotations, ToolDefinition
 
 from ..conftest import IsDatetime, IsStr, try_import
-from .ws_helpers import collect_codec_events
+from .ws_helpers import collect_codec_events, parameters_with_hidden_tools
 
 with try_import() as imports_successful:
     import websockets
@@ -719,6 +719,19 @@ async def test_matching_tools_pass_the_default_check() -> None:
         f'GET /v1/convai/agents/{AGENT_ID}',
         'GET /v1/convai/conversation/get-signed-url',
     ]
+
+
+async def test_hidden_tools_are_left_out_of_the_default_check() -> None:
+    """Tools the request parameters hide from the model aren't the agent's client tools, so they can't mismatch."""
+    ws = FakeWebSocket([HANDSHAKE_FRAME])
+    model = _model(RestRecorder(agent_json(tools=[WEATHER_TOOL_REMOTE])))
+    with patched_connect(ws):
+        async with model.connect(
+            messages=[ModelRequest(parts=[])],
+            model_settings=None,
+            model_request_parameters=parameters_with_hidden_tools(WEATHER_TOOL),
+        ):
+            pass
 
 
 async def test_error_mode_matches_nested_and_optional_parameters() -> None:

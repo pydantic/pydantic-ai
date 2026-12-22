@@ -91,6 +91,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool
 from pydantic_ai.output import OutputContext
 from pydantic_ai.realtime import (
+    RealtimeError,
     RealtimeEvent,
     RealtimeModel,
     RealtimeModelProfile,
@@ -115,11 +116,13 @@ from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import RunContext, Tool, ToolDefinition, ToolUIVisibility
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceUnavailableError
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..conftest import tool_part_stamps
 from ..realtime_connections import InferredConnection
 from .test_session import (
+    BlockingRealtimeConnection,
     FakeRealtimeConnection,
     FakeRealtimeModel,
     _profile,  # pyright: ignore[reportPrivateUsage]
@@ -1461,6 +1464,53 @@ async def test_on_run_error_recovers_toolset_enter_failure() -> None:
     assert session.result.output == 'recovered before resolving'
 
 
+async def test_an_overridden_workspace_gets_the_realtime_placeholder() -> None:
+    """Under `override(workspace=...)`, a realtime session still gets the placeholder workspace.
+
+    Realtime does not select a workspace yet, so an overridden workspace is replaced by the explicit
+    `UnavailableWorkspace` carrying the realtime reason, like a workspace capability's is.
+    """
+    agent = Agent()
+
+    @agent.tool
+    async def probe_workspace(ctx: RunContext[object]) -> str:
+        return await ctx.workspace.working_dir()
+
+    model = _RecordingModel(
+        connection_events=[ToolCall(tool_call_id='tc_1', tool_name='probe_workspace', args='{}'), ResponseDone()],
+    )
+
+    with (
+        agent.override(workspace=LocalWorkspaceBackend('/tmp')),
+        pytest.raises(WorkspaceUnavailableError, match='Realtime sessions do not support workspaces yet'),
+    ):
+        await _drain(agent, model)
+
+
+async def test_an_overridden_none_workspace_keeps_the_realtime_placeholder() -> None:
+    """Under `override(workspace=None)`, a realtime session keeps the no-workspace placeholder.
+
+    `None` only drops the run's own `workspace=` (a capability's workspace still applies), so with no
+    capability the session carries core's placeholder with its setup hint rather than the explicit
+    realtime `UnavailableWorkspace`.
+    """
+    agent = Agent()
+
+    @agent.tool
+    async def probe_workspace(ctx: RunContext[object]) -> str:
+        return await ctx.workspace.working_dir()
+
+    model = _RecordingModel(
+        connection_events=[ToolCall(tool_call_id='tc_1', tool_name='probe_workspace', args='{}'), ResponseDone()],
+    )
+
+    with (
+        agent.override(workspace=None),  # pyright: ignore[reportArgumentType]
+        pytest.raises(WorkspaceUnavailableError, match='No workspace is attached to this run'),
+    ):
+        await _drain(agent, model)
+
+
 async def test_unrecovered_session_error_propagates() -> None:
     """A session error still propagates unchanged when no run hook recovers it."""
     agent = Agent(deps_type=type(None))
@@ -2151,6 +2201,38 @@ async def test_loading_a_capability_reveals_its_tools() -> None:
     load_request = messages[1]
     assert isinstance(load_request, ModelRequest)
     assert isinstance(load_request.parts[0], LoadCapabilityReturnPart)
+    assert load_request.parts[1] == ToolAvailabilityDeltaPart(tools_added=['get_forecast'], tool_call_id='load')
+
+
+async def test_a_load_whose_result_cannot_be_sent_still_records_its_reveal() -> None:
+    """The session counts the tools as revealed once the load settles, so history records them even when the send fails.
+
+    A standard run continuing that history then knows the tools as the session did.
+    """
+
+    class _DropsOnResult(BlockingRealtimeConnection):
+        transport_errors = (ConnectionResetError,)
+
+        async def send_input(self, content: RealtimeInput) -> None:
+            await super().send_input(content)
+            if isinstance(content, ToolResult):
+                raise ConnectionResetError('link dropped')
+
+    connection = _DropsOnResult(_call('load_capability', '{"id": "weather"}', call_id='load'))
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[_forecast_capability()])
+    history: list[ModelMessage] = []
+
+    with pytest.raises(RealtimeError, match='failed while sending'):
+        async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+            try:
+                _ = [event async for event in session]
+            finally:
+                history = session.all_messages()
+
+    load_request = history[1]
+    assert isinstance(load_request, ModelRequest)
+    assert isinstance(load_request.parts[0], LoadCapabilityReturnPart)
+    assert load_request.parts[0].outcome == 'success'
     assert load_request.parts[1] == ToolAvailabilityDeltaPart(tools_added=['get_forecast'], tool_call_id='load')
 
 
