@@ -1,9 +1,9 @@
 """How Azure Durable Task runs each capability case and scenario: its support table's cells that aren't `supported`.
 
 `tests/harness/test_durable_azure_durable_task.py` checks every cell with `DurableEngineSuite`, on an in-memory worker
-that replays real SDK histories, and `scripts/durable_exec_support.py` renders the docs table from it. It also lists
-the `BackgroundTools` scenarios, which `DurableEngineSuite` doesn't run: the engine's own tests measure them. Plain
-data: it imports nothing from the Durable Task SDK.
+that replays real SDK histories, and `scripts/durable_exec_support.py` renders the docs table from it. The
+`BackgroundTools` scenarios, which `DurableEngineSuite` doesn't run, are measured by the engine's own tests: the one
+that isn't `supported` is listed too. Plain data: it imports nothing from the Durable Task SDK.
 """
 
 from __future__ import annotations
@@ -25,8 +25,6 @@ RECOVERY = Recovery()
 activity's result."""
 
 SUPPORT: Mapping[str, Support] = {
-    'BackgroundTools.runs_in_background': Support('supported'),
-    'BackgroundTools.reports_in_call_order': Support('supported'),
     'BackgroundTools.survives_approval_wait': Support('refused', _PLAIN_HANDLER, match=_PLAIN_HANDLER_REFUSED),
     'CodeMode': Support(
         'refused',

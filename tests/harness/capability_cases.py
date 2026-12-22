@@ -1565,9 +1565,7 @@ CASES: dict[str, CapabilityCase] = {
             aws_lambda=(*ECHO_STEPS.aws_lambda, LAMBDA_COMPACTED_SIZE_STEP),
             absurd=(*ECHO_STEPS.absurd, LAMBDA_COMPACTED_SIZE_STEP),
             pgtask=(*ECHO_STEPS.pgtask, LAMBDA_COMPACTED_SIZE_STEP),
-            azure_durable_task=(
-                'function_toolset__echo.call_tool',
-            ),
+            azure_durable_task=('function_toolset__echo.call_tool',),
         ),
     ),
     'DenyUnanswered': CapabilityCase(Anonymous('a second instance would deny what the first already denied')),
@@ -1782,7 +1780,7 @@ CASES: dict[str, CapabilityCase] = {
                 *('capability__workspace.call',) * 10,
             ),
             azure_durable_task=(
-                *('capability__workspace.call',) * 16,
+                *('capability__workspace.call',) * 17,
                 'function_toolset__file_system.call_tool',
                 *('capability__workspace.call',) * 10,
             ),
