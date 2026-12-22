@@ -17,8 +17,6 @@ from .. import UnexpectedModelBehavior, _model_errors, _utils, usage
 from .._context_size import mark_context_input_tokens
 from .._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, files_outside_media_types
 from .._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
-# A deprecated legacy `httpx.AsyncClient` raises its own errors, which `google.genai` lets through unwrapped too.
-# TODO(v3): drop these, along with legacy `httpx.AsyncClient` support.
 from .._http import (
     LegacyHTTPStatusError as _LegacyHTTPStatusError,
     LegacyTimeoutException as _LegacyTimeoutException,
@@ -455,6 +453,8 @@ def _resolve_google_cloud_service_tier(model_settings: GoogleModelSettings) -> G
     return 'pt_then_on_demand'
 
 
+# A deprecated legacy `httpx.AsyncClient` raises its own errors, which `google.genai` lets through unwrapped too.
+# TODO(v3): drop the legacy errors, along with legacy `httpx.AsyncClient` support.
 _MAPPED_API_ERRORS = (
     errors.APIError,
     httpx2.TransportError,

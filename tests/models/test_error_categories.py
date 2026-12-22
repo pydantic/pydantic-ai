@@ -244,7 +244,8 @@ def _legacy_google(handler: Handler) -> Model:
         http_options=HttpOptions(
             base_url='http://localhost',
             httpx_async_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
-            retry_options=HttpRetryOptions(http_status_codes=[599]),
+            # `google.genai` retries a transport error, waiting out its backoff, unless told to try once.
+            retry_options=HttpRetryOptions(attempts=1),
         ),
     )
     return GoogleModel('gemini-2.5-flash', provider=GoogleProvider(client=client))

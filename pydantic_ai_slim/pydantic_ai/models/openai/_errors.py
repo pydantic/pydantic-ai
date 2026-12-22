@@ -20,8 +20,6 @@ from openai.types import responses
 from pydantic import BaseModel, ValidationError
 
 from ... import ModelAPIError, ModelHTTPError, _model_errors, _utils
-# A deprecated legacy `httpx.AsyncClient` raises its own errors, which `openai` lets through unwrapped too.
-# TODO(v3): drop these, along with legacy `httpx.AsyncClient` support.
 from ..._http import (
     LegacyHTTPStatusError as _LegacyHTTPStatusError,
     LegacyTimeoutException as _LegacyTimeoutException,
@@ -40,6 +38,8 @@ from .. import (
 )
 from .._transport_errors import transport_error_message
 
+# A deprecated legacy `httpx.AsyncClient` raises its own errors, which `openai` lets through unwrapped too.
+# TODO(v3): drop the legacy errors, along with legacy `httpx.AsyncClient` support.
 TRANSPORT_STATUS_ERRORS = (httpx2.HTTPStatusError, _LegacyHTTPStatusError)
 """A status a retrying transport gave up on, on an `httpx2` or a legacy `httpx` client, which `openai` doesn't wrap."""
 
