@@ -8,9 +8,10 @@ from typing import Any
 
 from pydantic_ai import Agent, Tool
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.dynamic_workflow import DynamicWorkflow, WorkflowCall
+from tests.harness.sub_agents._sent import sent_texts
 
 SCRIPT = "import asyncio\nawait asyncio.gather(summarize(task='alpha'), summarize(task='beta'))"
 EXPECTED = "done: ['summary of alpha', 'summary of beta']"
@@ -50,7 +51,7 @@ def summarize_model(
     beta_done = asyncio.Event()
 
     async def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        (task,) = [part.content for part in messages[0].parts if isinstance(part, UserPromptPart)]
+        (task,) = sent_texts(messages[:1])
         calls.append(f'{task} {len(messages)}')
         if on_call is not None:
             on_call(calls[-1])

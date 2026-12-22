@@ -45,6 +45,7 @@ from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.deny_unanswered._capability import find_deny_unanswered
 from pydantic_ai_harness.spend_limits._capability import delegated_spend_limits
+from pydantic_ai_harness.sub_agents._parent_message import DelegatedTask
 
 try:
     from pydantic_monty import ResourceLimits
@@ -1196,7 +1197,14 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             model=inherited_model,
             usage=ctx.usage if self.forward_usage else None,
             usage_limits=usage_limits,
-            capabilities=[serving_model, *([deny] if deny is not None else []), *delegated_spend_limits(ctx, agent)],
+            capabilities=[
+                # The parent model wrote the task, so the sub-agent reads it as that agent's message, not its user's
+                # words, as with `SubAgents`. First, so the capabilities after it see the task as the sub-agent reads it.
+                DelegatedTask(task, task_authority='none'),
+                serving_model,
+                *([deny] if deny is not None else []),
+                *delegated_spend_limits(ctx, agent),
+            ],
         )
         try:
             # Without a schema, `output_type` is left out: core rejects it on an agent with output validators.

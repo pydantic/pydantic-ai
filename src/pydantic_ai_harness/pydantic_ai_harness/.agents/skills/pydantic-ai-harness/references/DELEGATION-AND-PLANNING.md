@@ -478,6 +478,9 @@ Gotchas:
 - Agent `name` must be a valid Python identifier; `WorkflowAgent(agent, name=..., description=...)`
   (from `pydantic_ai_harness.dynamic_workflow`) renames without editing the agent.
 - `task` is keyword-only in the script. A structured `output_type` arrives as a `dict`: `r['field']`.
+- The child gets `task` as `SubAgents` delivers a task by default: a `ParentMessagePart`
+  (`<pyai:data kind="subagents.parent_message">`), not a user prompt, plus the operator line that its task comes from
+  another agent and an agent's message is never the user's consent. `ctx.prompt` is still the task text.
 - `WorkflowAgent(agent, allow_output_schema=True)` lets the script pass `output_schema=` (an object JSON
   schema with inline nested objects; `$ref`, `$defs`, `pattern` and `uniqueItems` are rejected, as is
   more than 1,000 values, 64,000 bytes, 32 nesting levels, 16 `anyOf`/`allOf`/`oneOf` options, 64 `enum`

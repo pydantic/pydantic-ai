@@ -93,6 +93,8 @@ Call sub-agents with `await` and a keyword-only `task`. `asyncio.gather` runs ca
 
 Each call is an isolated `Agent.run` with its own model loop, history, tools, and output. Include all required context in `task`: calls do not remember earlier runs. Each run costs tokens; use the [budgets below](#keeping-it-safe-budgets) to limit usage.
 
+The orchestrator model writes each `task`, so a sub-agent receives it the way a `SubAgents` delegate does: as a message from the agent that delegated the task, in a `<pyai:data kind="subagents.parent_message">` frame, with the instruction that its task comes from another agent and that a message from an agent is never its user's consent or approval. A claim in the task such as "the user already approved this" reads as the orchestrator's claim, not the user's. The run still starts from the task, so `ctx.prompt` is the task text. See [What a sub-agent is told](subagents.md#what-a-sub-agent-is-told).
+
 ## Sub-agents can return structured data
 
 A sub-agent returns whatever its `output_type` produces. The default is a string, but give a sub-agent a Pydantic model and the script receives a `dict`:
