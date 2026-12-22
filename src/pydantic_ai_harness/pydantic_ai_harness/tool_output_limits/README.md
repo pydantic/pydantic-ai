@@ -479,9 +479,9 @@ A fallback is recorded even when it cut nothing; the failed action's error is lo
 When no fallback produces a result, the return is unchanged and only `fallback_from` is recorded.
 
 A `Summarize` action without its own `summarize` callable makes an extra model call through a
-nested agent named `tool_output_limits`. It has its own `invoke_agent` and model spans only when agents
-are instrumented globally, with `Agent.instrument_all()`; an `Instrumentation` capability on your
-agent does not reach it.
+nested agent named `tool_output_limits`. It's traced under your run's instrumentation and
+`include_content` setting, whether that comes from `Agent.instrument_all()`, `agent.instrument` or an
+`Instrumentation` capability, since its prompt is the whole tool output.
 
 ## Edge cases
 
