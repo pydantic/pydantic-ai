@@ -122,6 +122,10 @@ async def test_the_run_closes_the_client_it_opened_and_keeps_the_sandbox(fake_az
     assert len(fake_azure.groups) > 1 and all(group.closed for group in fake_azure.groups)
     assert fake_azure.deleted == []
 
+    # A post-run call that fails validation before opening a client still exits cleanly.
+    with pytest.raises(ValueError, match='NUL'):
+        await result.workspace.run('echo \x00', shell=True)
+
     # Calling get_sandbox() on a post-run backend with an owned client fails fast instead of returning a closed client.
     backend = result.workspace.backend
     assert isinstance(backend, AzureContainerAppsSandboxBackend)

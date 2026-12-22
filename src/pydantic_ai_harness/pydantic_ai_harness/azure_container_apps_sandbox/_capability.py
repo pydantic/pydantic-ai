@@ -42,11 +42,11 @@ class _SuppliedBackend(AzureContainerAppsSandboxBackend):
         self.run_id = run_id
         # Until a run claims it, nothing closes this backend: a durable engine can build one per activity and drop
         # it, so its own client closes after each operation instead.
-        self._close_after_operation = True
+        self._session.close_after_operation = True
 
     def claim(self, owned: bool) -> None:
         """Keep the client open across operations while the run that closes it is in progress."""
-        self._close_after_operation = not owned
+        self._session.close_after_operation = not owned
 
 
 @dataclass(kw_only=True)

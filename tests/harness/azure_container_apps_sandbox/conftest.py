@@ -37,7 +37,7 @@ if TYPE_CHECKING or _HAS_SDK:  # pragma: no branch - the SDK-installed and slim 
     from .fake_azure import FakeAzure
 
 _LIVE_FLAG = 'PYDANTIC_AI_HARNESS_AZURE_CONTAINER_APPS_LIVE'
-_BACKEND_MODULE = 'pydantic_ai_harness.azure_container_apps_sandbox._backend'
+_LIFECYCLE_MODULE = 'pydantic_ai_harness.azure_container_apps_sandbox._lifecycle'
 _GROUP_VARIABLES = (
     'AZURE_SUBSCRIPTION_ID',
     'AZURE_RESOURCE_GROUP',
@@ -85,6 +85,6 @@ if _HAS_SDK:  # pragma: no branch - the fixture cannot be defined without its SD
         }.items():
             monkeypatch.setenv(name, value)
         monkeypatch.delenv('AZURE_CONTAINERAPPS_SANDBOX_ENDPOINT', raising=False)
-        monkeypatch.setattr(f'{_BACKEND_MODULE}.SandboxGroupClient', fake.group_factory)
-        monkeypatch.setattr(f'{_BACKEND_MODULE}.DefaultAzureCredential', fake.credential_factory)
+        monkeypatch.setattr(f'{_LIFECYCLE_MODULE}.SandboxGroupClient', fake.group_factory)
+        monkeypatch.setattr(f'{_LIFECYCLE_MODULE}.DefaultAzureCredential', fake.credential_factory)
         yield fake

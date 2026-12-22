@@ -1,8 +1,8 @@
 """A simple host-backed fake of the Azure Container Apps Sandbox SDK for `AzureContainerAppsSandbox` tests.
 
 Tests never reach Azure: `FakeAzure` stands in for the sandbox group, and its clients subclass the SDK's own
-`SandboxGroupClient` and `SandboxClient`, answering with the SDK's own models (`ExecResult`, `FileInfo`, `DirListing`,
-`Sandbox`) and raising `azure-core`'s own exceptions.
+`SandboxGroupClient` and `SandboxClient`, answering with the SDK's own models (`ExecResult`, `Sandbox`) and raising
+`azure-core`'s own exceptions.
 
 A command runs on the host under `/bin/sh -c` in `root`, as one blocking call like the service's `exec`. On hosts
 without `setsid` (such as macOS), a tiny Python `setsid` shim is prepended to `PATH` so session isolation and
@@ -15,7 +15,6 @@ import errno
 import os
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
@@ -26,7 +25,7 @@ from typing import IO, Any
 
 import anyio
 from azure.containerapps.sandbox.aio import SandboxClient, SandboxGroupClient
-from azure.containerapps.sandbox.models import DirListing, ExecResult, FileInfo, Sandbox
+from azure.containerapps.sandbox.models import ExecResult, Sandbox
 from azure.core.exceptions import (
     ClientAuthenticationError,
     HttpResponseError,
@@ -55,7 +54,17 @@ def _setsid_shim_dir() -> Path | None:  # pragma: no cover - platform-specific t
     if _setsid_shim_cache is None or not (_setsid_shim_cache / 'setsid').exists():
         directory = Path(tempfile.mkdtemp(prefix='pydantic-ai-setsid-'))
         shim = directory / 'setsid'
-        shim.write_text(f'#!{sys.executable}\nimport os, sys\nos.setsid()\nos.execvp(sys.argv[1], sys.argv[1:])\n')
+        shim.write_text(
+            f'#!{sys.executable}\n'
+            'import os, sys\n'
+            'args = sys.argv[1:]\n'
+            "if args and args[0] == '-f':\n"
+            '    args = args[1:]\n'
+            '    if os.fork() > 0:\n'
+            '        os._exit(0)\n'
+            'os.setsid()\n'
+            'os.execvp(args[0], args)\n'
+        )
         shim.chmod(0o755)
         _setsid_shim_cache = directory
     return _setsid_shim_cache
@@ -324,37 +333,3 @@ class FakeSandboxClient(SandboxClient):
             Path(path).write_bytes(data)
         except OSError as error:
             raise _os_error(error, 'open', path) from None
-
-    async def stat_file(self, path: str, *, container_name: str | None = None, **kwargs: Any) -> FileInfo:
-        await anyio.lowlevel.checkpoint()
-        self._running('stat_file')
-        try:
-            return _info(Path(path))
-        except OSError as error:
-            raise _os_error(error, 'lstat', path) from None
-
-    async def list_files(self, path: str = '/', *, container_name: str | None = None, **kwargs: Any) -> DirListing:
-        await anyio.lowlevel.checkpoint()
-        self._running('list_files')
-        try:
-            entries = [_info(child) for child in sorted(Path(path).iterdir())]
-        except OSError as error:  # pragma: no cover - backend stats dir before listing
-            raise _os_error(error, 'readdir', path) from None
-        return DirListing(path=path, entries=entries)
-
-
-def _info(path: Path) -> FileInfo:
-    """What the file API reports for `path`, without following a symlink: the link's own entry and its raw target."""
-    status = path.lstat()
-    link = path.is_symlink()
-    return FileInfo(
-        name=path.name,
-        path=str(path),
-        size=status.st_size,
-        # Permission bits only, as the service reports them: a FIFO or device reads as an empty regular file.
-        mode=stat.S_IMODE(status.st_mode),
-        is_directory=not link and path.is_dir(),
-        is_symbolic_link=link,
-        symbolic_link_target=os.readlink(path) if link else None,
-        modified_at=int(status.st_mtime),
-    )
