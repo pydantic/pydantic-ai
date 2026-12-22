@@ -82,6 +82,7 @@ from pydantic_ai_harness.playwright import (
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._legacy_durable_wrappers import (
     LEGACY_DURABLE_WRAPPERS,
     LEGACY_WRAPPER_NOUNS,
@@ -4165,6 +4166,7 @@ class TestPlaywrightBrowserLifecycle:
             await agent.run('screenshot the page')
         assert cm.exited is True  # driver exited despite the close error
 
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
     async def test_a_copy_loaded_mid_run_holds_the_session_and_closes_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Loaded mid-run, the browser gets the run's context for `cdp_url` and is closed when the run ends."""
         cm = _install_fake_driver(monkeypatch, _FakePage())
@@ -4191,6 +4193,7 @@ class TestPlaywrightBrowserLifecycle:
         assert cm.driver.chromium.connected == ['http://localhost:9222']
         assert cm.entries == 1 and cm.exited
 
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
     async def test_unloading_a_copy_loaded_mid_run_closes_its_browser(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Unloaded mid-run, the browser is closed then, and loading it again starts a fresh session."""
         cm = _install_fake_driver(monkeypatch, _FakePage())
