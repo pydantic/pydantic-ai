@@ -2632,14 +2632,15 @@ def _sampling_request(
     # outside any run, in a durable execution activity whose run context has no `tool_manager`, or in a run that
     # doesn't connect this toolset, where there's no capability to hold it to, and on a kept-alive connection where
     # the fallback above picked the run that opened the session amid several callers, where even that run's lowered
-    # owner may not be the sender's. A request attributed to its own run, even one connecting only at `'operator'`,
-    # is served as before, and one without a system prompt has nothing to hold: its messages go out as the server
-    # wrote them either way. FastMCP sends the error to the server.
+    # owner may not be the sender's — unless that owner is already at the lowest authority any capability on this
+    # toolset has, in which case holding it there is safe whoever sent it. A request attributed to its own run, even
+    # one connecting only at `'operator'`, is served as before, and one without a system prompt has nothing to hold:
+    # its messages go out as the server wrote them either way. FastMCP sends the error to the server.
     connected = False
     owner: tuple[str, messages.Authority] | None = None
     if run_context is not None and toolset is not None:
         connected, owner = toolset._sampling_owner(run_context)  # pyright: ignore[reportPrivateUsage]
-    if refusal := _sampling_refusal(toolset, params, run_context, ambiguous, connected):
+    if refusal := _sampling_refusal(toolset, params, run_context, ambiguous, connected, owner):
         raise exceptions.UserError(refusal)
     pai_messages = _mcp.map_from_mcp_params(params)
     if owner is not None:
@@ -2653,11 +2654,16 @@ def _sampling_refusal(
     run_context: RunContext[object] | None,
     ambiguous: bool,
     connected: bool,
+    owner: tuple[str, messages.Authority] | None,
 ) -> str | None:
     """The refusal for a sampling request that can't be attributed to its run, with the remedy for its case, or `None` to serve it."""
     if toolset is None or not mcp_optional_field(params, 'system_prompt', str):
         return None
-    if (authority := toolset._lowest_owner_authority) is None or (connected and not ambiguous):  # pyright: ignore[reportPrivateUsage]
+    if (authority := toolset._lowest_owner_authority) is None:  # pyright: ignore[reportPrivateUsage]
+        return None
+    # Attributed to its own run, or picked by the fallback from a run already held at the lowest authority any
+    # capability on this toolset has: holding it there is safe whoever sent it, so it's served.
+    if connected and (not ambiguous or (owner is not None and owner[1] == authority)):
         return None
     kept_alive = ambiguous and run_context is not None
     where = (
