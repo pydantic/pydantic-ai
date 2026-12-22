@@ -2138,11 +2138,15 @@ async def test_a_repeated_private_reveal_is_pruned_to_the_new_tools(protocol: Pr
 
     @agent.tool
     def finder(ctx: RunContext[None]) -> ToolReturn[str]:
-        tools = ['secret_lookup'] if ctx.tool_call_id == 'call_0' else ['secret_lookup', 'gadget']
+        tools = ['secret_lookup'] if ctx.tool_call_id == 'call_0' else ['secret_lookup', 'gadget', 'secret_other']
         return ToolReturn(return_value='found', tools=tools)
 
     @agent.tool_plain(defer_loading=True, ui_visibility='private')
     def secret_lookup() -> str:
+        return SECRET  # pragma: no cover
+
+    @agent.tool_plain(defer_loading=True, ui_visibility='private')
+    def secret_other() -> str:
         return SECRET  # pragma: no cover
 
     @agent.tool_plain(defer_loading=True)
@@ -2161,10 +2165,13 @@ async def test_a_repeated_private_reveal_is_pruned_to_the_new_tools(protocol: Pr
         ToolAvailabilityDeltaPart(
             tools_added=['secret_lookup'], _private_tools=['secret_lookup'], tool_call_id='call_0'
         ),
-        ToolAvailabilityDeltaPart(tools_added=['gadget'], tool_call_id='call_1'),
+        ToolAvailabilityDeltaPart(
+            tools_added=['gadget', 'secret_other'], _private_tools=['secret_other'], tool_call_id='call_1'
+        ),
     ]
     dumped = dump(protocol, result.all_messages())
     assert 'secret_lookup' not in dumped
+    assert 'secret_other' not in dumped
     assert SECRET not in dumped
     assert dumped.count('gadget') == 1
 
