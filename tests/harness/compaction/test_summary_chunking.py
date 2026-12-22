@@ -582,3 +582,5 @@ async def test_a_failed_chunk_does_not_count_the_earlier_chunks_twice() -> None:
 
     assert summarizer.seen == [0]
     assert usage.requests == 1
+    # Nothing stays reserved on the failed chunk's exit: a run sharing `usage` still gets the request the limit leaves it.
+    await Agent(TestModel()).run('hi', usage=usage, usage_limits=UsageLimits(request_limit=usage.requests + 1))

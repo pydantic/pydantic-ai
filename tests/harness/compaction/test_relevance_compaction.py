@@ -909,6 +909,70 @@ Say more.
             'hi', usage=usage, usage_limits=UsageLimits(request_limit=usage.requests + 1)
         )
 
+    async def test_a_cancelled_judging_counts_the_completed_judges(self) -> None:
+        """An outer cancel still counts the judges that completed into the shared usage, and releases the reservation."""
+        usage = RunUsage()
+        judging = anyio.Event()
+        release = anyio.Event()
+        completed = anyio.Event()
+        calls = 0
+
+        async def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                completed.set()
+                return ModelResponse(
+                    parts=[ToolCallPart(info.output_tools[0].name, {'needed_verbatim': 0.1, 'still_matters': 0.8})],
+                    usage=RequestUsage(input_tokens=111, output_tokens=7),
+                )
+            judging.set()
+            await release.wait()
+            return ModelResponse(  # pragma: no cover
+                parts=[ToolCallPart(info.output_tools[0].name, {'needed_verbatim': 0.1, 'still_matters': 0.8})]
+            )  # pragma: no cover
+
+        sent: list[str] = []
+
+        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('parent')  # pragma: no cover
+            return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+        agent = Agent(
+            FunctionModel(parent),
+            capabilities=[RelevanceCompaction(FunctionModel(judge), keep_tokens=1)],
+        )
+        scope = anyio.CancelScope()
+
+        async def run_parent() -> None:
+            with scope:
+                await agent.run(
+                    'next please',
+                    compact=True,
+                    message_history=_history('KEEP a ', 'GIST b ')[:-1],
+                    usage=usage,
+                    usage_limits=UsageLimits(request_limit=10),
+                )
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_parent)
+            try:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await judging.wait()
+                    await completed.wait()
+                scope.cancel()
+            finally:
+                release.set()
+
+        assert sent == []
+        # The set counts as one request, and the completed judge's tokens are in the shared usage.
+        assert usage.requests == 1
+        assert usage.input_tokens == 111
+        # Nothing stays reserved: a run sharing `usage` still gets the request the limit leaves it.
+        await Agent(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]))).run(
+            'hi', usage=usage, usage_limits=UsageLimits(request_limit=usage.requests + 1)
+        )
+
     async def test_automatic_judging_declines_when_a_sibling_reservation_fills_the_limit(self) -> None:
         usage = RunUsage()
         limits = UsageLimits(request_limit=3)

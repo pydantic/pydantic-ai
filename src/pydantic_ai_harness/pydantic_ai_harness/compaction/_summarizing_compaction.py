@@ -1068,7 +1068,7 @@ def _scope_summary_settings(
 async def _run_reserved_summary_request(
     agent: Agent[None, str],
     prompt: str,
-    ctx: RunContext[Any],
+    ctx: RunContext[object],
     usage: NestedUsage,
     *,
     run_settings: Callable[[RunContext[None]], ModelSettings] | None,

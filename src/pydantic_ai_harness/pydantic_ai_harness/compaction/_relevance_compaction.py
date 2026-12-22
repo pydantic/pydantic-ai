@@ -755,9 +755,18 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
                 judgements[index] = _Judgement(answer.needed_verbatim, answer.still_matters, cached=False)
                 self._remember(keys[index], (answer.needed_verbatim, answer.still_matters))
 
-            async with anyio.create_task_group() as group:
-                for index in pending:
-                    group.start_soon(judge, index, group.cancel_scope)
+            try:
+                async with anyio.create_task_group() as group:
+                    for index in pending:
+                        group.start_soon(judge, index, group.cancel_scope)
+            except BaseException:
+                # An outer cancel never reaches the counting below, so the completed judges' spend would release
+                # uncounted; count the failed set here, synchronously, as `write_summary` does for a summary.
+                counted = nested_usage(ctx)
+                counted.usage.incr(usage)
+                counted.usage.requests = counted.baseline.requests + 1 + extra_requests
+                count_failed_nested_usage(ctx, counted)
+                raise
             # One request of the run for the set, plus each further request a judge made; settles like a summary's usage.
             counted = nested_usage(ctx)
             counted.usage.incr(usage)
