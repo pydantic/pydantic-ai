@@ -8,7 +8,7 @@ Inspect the installed versions before migrating because the Claude Agent SDK, Py
 
 - Claude Agent SDK: [Python reference](https://code.claude.com/docs/en/agent-sdk/python), [agent loop](https://code.claude.com/docs/en/agent-sdk/agent-loop), and [sessions](https://code.claude.com/docs/en/agent-sdk/sessions).
 - Pydantic AI: [agents](https://pydantic.dev/docs/ai/core-concepts/agent/), [message history](https://pydantic.dev/docs/ai/core-concepts/message-history/), [hooks](https://pydantic.dev/docs/ai/core-concepts/hooks/), and [deferred tools](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/).
-- Pydantic AI Harness: [overview](https://pydantic.dev/docs/ai/harness/), [shell execution](https://pydantic.dev/docs/ai/harness/shell/), [subagents](https://pydantic.dev/docs/ai/harness/subagents/), and [step persistence](https://pydantic.dev/docs/ai/harness/step-persistence/).
+- Pydantic AI Harness: [overview](https://pydantic.dev/docs/ai/harness/), [shell execution](https://pydantic.dev/docs/ai/harness/shell/), [sub-agents](https://pydantic.dev/docs/ai/harness/subagents/), and [step persistence](https://pydantic.dev/docs/ai/harness/step-persistence/).
 
 The source SDK launches a bundled Claude Code process, passes configuration through CLI flags and a control protocol, and parses stream-JSON frames into Python message classes. That subprocess architecture is not a caller contract by itself. Preserve configured behavior, ordered outputs/events, errors, state, and external effects.
 

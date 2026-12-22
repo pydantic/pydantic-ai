@@ -1,4 +1,4 @@
-"""Plugins add `/login NAME` sign-ins next to Pax's own `openai-codex` and `github-copilot`."""
+"""Plugins add `/login NAME` sign-ins next to Pax's own `openai-codex`, `github-copilot`, and `claude-agent`."""
 
 import io
 from collections.abc import Sequence
@@ -19,7 +19,7 @@ from pydantic_ai_pax.auth import CodexAuth, login_command
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import login_names
+from pydantic_ai_pax.models import SignInCancelled, login_names
 from pydantic_ai_pax.plugins import Plugin, PluginHost, PluginLogin, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
 
@@ -60,18 +60,26 @@ async def test_a_plugin_login_saves_its_models_only_once_it_succeeds(tmp_path: P
     async def refused() -> str:
         raise UserError('Sign-in refused.')
 
+    async def cancelled() -> str:
+        return SignInCancelled('Sign-in cancelled.')
+
     store = SettingsStore(tmp_path / 'config.db')
     plugins = {
         login.name: login
         for login in (
             PluginLogin(name='claude', handler=signed_in, models=('claude-test:a', 'claude-test:b')),
             PluginLogin(name='refused', handler=refused, models=('claude-test:c',)),
+            PluginLogin(name='cancelled', handler=cancelled, models=('claude-test:d',)),
         )
     }
     codex = CodexAuth(Console(file=io.StringIO()))
     with pytest.raises(UserError, match='refused'):
         await login_command(['refused'], codex=codex, plugins=plugins, store=store)
+    cancelled_message = await login_command(['cancelled'], codex=codex, plugins=plugins, store=store)
+    assert cancelled_message == 'Sign-in cancelled.'
+    assert isinstance(cancelled_message, SignInCancelled)
     assert store.models() == []
+    assert store.accounts() == []
     assert await login_command(['claude'], codex=codex, plugins=plugins, store=store) == 'Signed in.'
     assert store.models() == ['claude-test:a', 'claude-test:b']
 
@@ -82,15 +90,21 @@ def test_rejects_a_malformed_login_name(name: str) -> None:
         PluginLogin(name=name, handler=signed_in)
 
 
-@pytest.mark.parametrize('name', ['codex', 'copilot', 'openai-codex', 'github-copilot'])
+@pytest.mark.parametrize('name', ['codex', 'copilot', 'openai-codex', 'github-copilot', 'claude-agent'])
 def test_rejects_a_login_clai_already_has(name: str) -> None:
     with pytest.raises(ValueError, match='sign-in Pax already has'):
         PluginLogin(name=name, handler=signed_in)
 
 
 def test_login_names_list_clai_sign_ins_first_then_plugins_sorted() -> None:
-    assert login_names() == ('openai-codex', 'github-copilot')
-    assert login_names(['zeta', 'claude', 'claude']) == ('openai-codex', 'github-copilot', 'claude', 'zeta')
+    assert login_names() == ('openai-codex', 'github-copilot', 'claude-agent')
+    assert login_names(['zeta', 'claude', 'claude']) == (
+        'openai-codex',
+        'github-copilot',
+        'claude-agent',
+        'claude',
+        'zeta',
+    )
 
 
 async def test_loader_merges_logins_and_the_later_plugin_wins(tmp_path: Path) -> None:
@@ -102,7 +116,7 @@ async def test_loader_merges_logins_and_the_later_plugin_wins(tmp_path: Path) ->
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
     await loader.load_all()
     logins = loader.logins()
@@ -137,5 +151,5 @@ async def test_shell_runs_and_completes_a_plugin_login(tmp_path: Path, monkeypat
         Agent('test'), deps=None, settings=Settings(model='test'), console=Console(file=output, width=200), store=store
     )
     assert 'Signed in to Claude Code.' in output.getvalue()
-    assert completions[0] == {'openai-codex', 'github-copilot', 'claude'}
+    assert completions[0] == {'openai-codex', 'github-copilot', 'claude-agent', 'claude'}
     assert {'claude-test:a', 'claude-test:b'} <= set(store.models())

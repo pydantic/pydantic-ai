@@ -11,8 +11,6 @@ from typing import TYPE_CHECKING, Any, Generic
 import anyio
 from pydantic import BaseModel
 
-from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.framing import register_tag, wrap
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolFuncContext
@@ -145,25 +143,21 @@ def render_plan(items: list[PlanItem]) -> str:
 PLAN_ORIGIN = 'pydantic-ai-harness.planning.plan_reminder.v1'
 """The `origin` in the `metadata` of a plan the planning tools returned.
 
-A plan tool's `ToolReturnPart` carries `{'origin': PLAN_ORIGIN, 'plan': <framed plan>}`. A plan `Planning` records is a
+A plan tool's `ToolReturnPart` carries `{'origin': PLAN_ORIGIN, 'plan': <rendered plan>}`; an earlier version put the plan
+in its `<plan_reminder>` frame there (`frame_plan_text`). A plan `Planning` records is a
 `PlanReminderPart`; an earlier version recorded a `TextContent` with `{'origin': PLAN_ORIGIN}` instead. `Planning`
 finds the latest plan in the conversation by this metadata and that type, never by text.
 """
 
 _PLAN_REMINDER_TAG = register_tag('plan_reminder')
-"""The frame the plan is shown in. Registered, so core's own data frames escape it too."""
-
-
-def framed_plan(items: list[PlanItem]) -> str:
-    """The plan rendered in its `<plan_reminder>` frame, as a plan tool returns it."""
-    return frame_plan_text(render_plan(items))
+"""The frame an earlier version returned the plan in. Registered, so core's own data frames escape it too."""
 
 
 def frame_plan_text(plan: str) -> str:
-    """A rendered plan in its `<plan_reminder>` frame, as a plan tool returns it.
+    """A rendered plan in the `<plan_reminder>` frame an earlier version of the plan tools returned it in.
 
-    The steps are written by the model, so the `<` of every opening or closing `plan_reminder` tag and of every other
-    framing tag is escaped as `&lt;`.
+    Only to recognise those plans in a history saved by that version. The steps are written by the model, so the `<`
+    of every opening or closing `plan_reminder` tag and of every other framing tag was escaped as `&lt;`.
     """
     return wrap(_PLAN_REMINDER_TAG, f'\n{plan}\n')
 
@@ -174,7 +168,7 @@ class _PlanReply(str):
     plan: str
 
     def __new__(cls, message: str, items: list[PlanItem], suffix: str = '') -> _PlanReply:
-        plan = framed_plan(items)
+        plan = render_plan(items)
         reply = super().__new__(cls, f'{message}\n\n{plan}{suffix}')
         reply.plan = plan
         return reply
@@ -411,7 +405,7 @@ class PlanItemUpdate(BaseModel):
 
 @dataclass(frozen=True)
 class PlanStoreOperations(Generic[AgentDepsT]):
-    """The durable operations a `Planning` capability runs each plan store call through."""
+    """The durable operations a `Planning` capability runs each plan store call through, and its run's plan calls."""
 
     get_items: Callable[[RunContext[AgentDepsT]], Awaitable[list[PlanItem]]]
     set_items: Callable[[RunContext[AgentDepsT], list[PlanItem]], Awaitable[None]]
@@ -419,6 +413,8 @@ class PlanStoreOperations(Generic[AgentDepsT]):
     add_item: Callable[[RunContext[AgentDepsT], PlanItem], Awaitable[PlanItem]]
     update_item: Callable[[RunContext[AgentDepsT], str, PlanItemUpdate], Awaitable[PlanItem | None]]
     remove_item: Callable[[RunContext[AgentDepsT], str], Awaitable[bool]]
+    plan_calls: Callable[[RunContext[AgentDepsT]], set[str]]
+    """The ids of the run's plan tool calls that are running or replied with the plan."""
 
 
 @dataclass(frozen=True)
@@ -461,17 +457,7 @@ class _RecordedPlanStore(Generic[AgentDepsT]):
 
 def _runs_function_tools_in_workflow_code(ctx: RunContext[AgentDepsT]) -> bool:
     """Whether this run is in durable workflow code under an engine that doesn't wrap function tools in units."""
-    if not ctx.in_durable_context or ctx.root_capability is None:
-        return False
-    in_workflow_code = False
-
-    def check(capability: AbstractCapability[AgentDepsT]) -> None:
-        nonlocal in_workflow_code
-        if isinstance(capability, BaseDurabilityCapability):
-            in_workflow_code = 'function' not in capability.engine_spec.wrapped_toolset_kinds
-
-    ctx.root_capability.apply(check)
-    return in_workflow_code
+    return ctx.durability.runs_function_tools_inline
 
 
 class PlanningToolset(FunctionToolset[AgentDepsT]):
@@ -543,16 +529,26 @@ class PlanningToolset(FunctionToolset[AgentDepsT]):
         store is resolved once for the call, so each durable operation it makes uses that store.
         """
         store = await resolve_run_store(ctx, self._capability, self)
-        # Always the run's turn first, so two calls can't each hold the lock the other waits for.
-        async with self._turn(('run', ctx.run_id)), self._turn(('store', id(store))):
-            if self._operations is None:
-                result = await super().call_tool(name, tool_args, ctx, tool)
-            else:
-                token = _TOOL_CALL_STORE.set(store)
-                try:
+        # Tracked from the start, as a background call can change the store before its reply arrives.
+        call_id = ctx.tool_call_id
+        calls = set[str]() if self._operations is None else self._operations.plan_calls(ctx)
+        if call_id is not None:
+            calls.add(call_id)
+        result: Any = None
+        try:
+            # Always the run's turn first, so two calls can't each hold the lock the other waits for.
+            async with self._turn(('run', ctx.run_id)), self._turn(('store', id(store))):
+                if self._operations is None:
                     result = await super().call_tool(name, tool_args, ctx, tool)
-                finally:
-                    _TOOL_CALL_STORE.reset(token)
+                else:
+                    token = _TOOL_CALL_STORE.set(store)
+                    try:
+                        result = await super().call_tool(name, tool_args, ctx, tool)
+                    finally:
+                        _TOOL_CALL_STORE.reset(token)
+        finally:
+            if call_id is not None and not isinstance(result, _PlanReply):
+                calls.discard(call_id)
         if isinstance(result, _PlanReply):
             return ToolReturn(str(result), metadata={'origin': PLAN_ORIGIN, 'plan': result.plan})
         return result
@@ -568,7 +564,7 @@ class PlanningToolset(FunctionToolset[AgentDepsT]):
                 del self._locks[key]
 
     def _plan_reply(self, message: str, items: list[PlanItem], suffix: str = '', *, bare_plan: bool = False) -> str:
-        """A plan-changing tool's reply: ending with the framed plan when `Planning` shows the model its plan.
+        """A plan-changing tool's reply: ending with the whole plan when `Planning` shows the model its plan.
 
         With `inject=False`, the reply doesn't carry the plan: it's the message, with the bare checklist after it for
         `write_plan` (`bare_plan`).

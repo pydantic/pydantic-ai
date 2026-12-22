@@ -36,7 +36,11 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import (
     CodeMode,
     Coder,
+    DenyUnanswered,
+    RepairToolArguments,
+    RepoContext,
     Researcher,
+    RestateChangedInstructions,
     SubAgent,
     SubAgents,
     SummarizingCompaction,
@@ -159,16 +163,9 @@ async def test_two_of_a_colliding_capability_still_raise(name: str, anyio_backen
         pytest.param(
             'shared_capabilities', {'shared_capabilities': [Thinking(effort='high')]}, {}, id='shared_capabilities'
         ),
-        pytest.param(
-            'inherit_tools',
-            {'inherit_tools': True},
-            {'inherit_tools': False},
-            id='inherit_tools',
-            marks=pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning'),
-        ),
         pytest.param('tool_name', {'tool_name': 'delegate_task'}, {'tool_name': 'ask_specialist'}, id='tool_name'),
         pytest.param('forward_usage', {'forward_usage': False}, {'forward_usage': True}, id='forward_usage'),
-        pytest.param('tool_retries', {'tool_retries': 5}, {'tool_retries': 2}, id='tool_retries'),
+        pytest.param('max_retries', {'max_retries': 5}, {'max_retries': 2}, id='max_retries'),
         pytest.param('contain_errors', {'contain_errors': True}, {'contain_errors': False}, id='contain_errors'),
         # `None` disables disk loading entirely. The generic merge reads `None` as "not stated" and
         # would take the other value, re-enabling it in *either* order -- so an explicit disable
@@ -182,16 +179,8 @@ async def test_two_of_a_colliding_capability_still_raise(name: str, anyio_backen
         ),
         pytest.param(
             'shared_capabilities',
-            {
-                'shared_capabilities': [
-                    SummarizingCompaction(model=TestModel(settings={'temperature': 0.0}), max_messages=10)
-                ]
-            },
-            {
-                'shared_capabilities': [
-                    SummarizingCompaction(model=TestModel(settings={'temperature': 1.0}), max_messages=10)
-                ]
-            },
+            {'shared_capabilities': [SummarizingCompaction(model=TestModel(settings={'temperature': 0.0}))]},
+            {'shared_capabilities': [SummarizingCompaction(model=TestModel(settings={'temperature': 1.0}))]},
             id='shared_capabilities_model_settings',
         ),
     ],
@@ -243,6 +232,51 @@ def test_system_reminders_keep_two_llm_reminders_whose_models_differ_only_in_set
     assert list(merged.dynamic_reminders) == [first, second]
 
 
+def test_restate_changed_instructions_repeat_every_name_either_lists() -> None:
+    """Two lists of names union, in the order they were first named; `None` winning is the case's own check.
+
+    Not a VCR test: `combine` makes no request.
+    """
+    merged = RestateChangedInstructions[None].combine(
+        [
+            RestateChangedInstructions[None](names=['plan', 'mode']),
+            RestateChangedInstructions[None](names=['mode', 'tone']),
+        ]
+    )
+
+    assert isinstance(merged, RestateChangedInstructions)
+    assert list(merged.names or ()) == ['plan', 'mode', 'tone']
+
+
+def test_deny_unanswered_keeps_the_later_custom_message_over_a_plain_one() -> None:
+    """The later custom text wins, and a later plain `DenyUnanswered()` doesn't put the default text back.
+
+    Not a VCR test: `combine` makes no request.
+    """
+    merged = DenyUnanswered[None].combine(
+        [
+            DenyUnanswered[None](message='Nobody approved it.', question_message='Nobody can answer.'),
+            DenyUnanswered[None](message='No approver was on duty.'),
+            DenyUnanswered[None](),
+        ]
+    )
+
+    assert isinstance(merged, DenyUnanswered)
+    assert (merged.message, merged.question_message) == ('No approver was on duty.', 'Nobody can answer.')
+
+
+def test_deny_unanswered_keeps_the_default_messages_when_no_instance_changes_them() -> None:
+    """Two plain instances combine to one with the default texts.
+
+    Not a VCR test: `combine` makes no request.
+    """
+    plain = DenyUnanswered[None]()
+    merged = DenyUnanswered[None].combine([DenyUnanswered[None](), DenyUnanswered[None]()])
+
+    assert isinstance(merged, DenyUnanswered)
+    assert (merged.message, merged.question_message) == (plain.message, plain.question_message)
+
+
 def _child(name: str) -> Agent[Any, str]:
     return Agent(TestModel(), name=name)
 
@@ -254,6 +288,20 @@ def test_coder_composes_with_plain_sub_agents() -> None:
     assert len(sub_agents) == 1
     assert sub_agents[0].include_self
     assert [entry.agent.name for entry in sub_agents[0].agents] == ['worker']
+
+
+def test_coder_composes_with_its_own_repo_context_and_repair_tool_arguments() -> None:
+    """A `RepoContext` and a `RepairToolArguments` of your own beside `Coder` combine with the ones it bundles.
+
+    Not a VCR test: combining makes no request.
+    """
+    tree = CombinedCapability([Coder[None](), RepoContext[None](filenames=('CLAUDE.md',)), RepairToolArguments[None]()])
+    combined = combine_duplicate_capabilities(tree, [tree.capabilities])
+    leaves = leaf_capabilities(combined)
+    counts = Counter(type(leaf).__name__ for leaf in leaves)
+    assert (counts['RepoContext'], counts['RepairToolArguments']) == (1, 1)
+    repo_context = next(leaf for leaf in leaves if isinstance(leaf, RepoContext))
+    assert list(repo_context.filenames) == ['AGENTS.md', 'CLAUDE.md']
 
 
 @pytest.mark.skipif(

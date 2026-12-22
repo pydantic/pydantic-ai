@@ -4,7 +4,6 @@ import heapq
 import os
 import subprocess
 import time
-from collections import defaultdict
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,8 +11,10 @@ from pathlib import Path
 import anyio
 from anyio import to_thread
 
+from pydantic_ai_pax.builtin_plugins.web.locks import KeyedLocks
 from pydantic_ai_pax.builtin_plugins.web.protocol import CompletionInfo
 from pydantic_ai_pax.runtime.git_command import git_command
+from pydantic_ai_pax.runtime.processes import git_executable
 
 FILE_LIMIT = 20_000
 """Most files read from one folder, so the picker answers quickly in a huge one."""
@@ -32,19 +33,25 @@ class _Listing:
 
 
 class WorkspaceFiles:
-    """Each session folder's files and their folders, read once per `FRESH_FOR` however many browsers ask."""
+    """Each session folder's files and their folders, read once per `FRESH_FOR` however many browsers ask.
+
+    A listing gone stale is dropped as another folder is read.
+    """
 
     def __init__(self) -> None:
         self._listings: dict[Path, _Listing] = {}
-        self._reading: defaultdict[Path, anyio.Lock] = defaultdict(anyio.Lock)
+        self._reading = KeyedLocks[Path]()
         """One per folder, so requests that find its listing stale wait for one read instead of starting their own."""
 
     async def find(self, folder: Path, query: str) -> list[CompletionInfo]:
         """The best `MATCH_LIMIT` paths in `folder` for `query`, the text after `@`, each replacing `@query`."""
-        async with self._reading[folder]:
+        async with self._reading.hold(folder):
             listing = self._listings.get(folder)
             if listing is None or time.monotonic() - listing.read_at > FRESH_FOR:
                 listing = _Listing(read_at=time.monotonic(), paths=await list_paths(folder))
+                self._listings = {
+                    path: kept for path, kept in self._listings.items() if listing.read_at - kept.read_at <= FRESH_FOR
+                }
                 self._listings[folder] = listing
         found = await to_thread.run_sync(best, listing.paths, query)
         return [_completion(path, query) for path in found]
@@ -66,8 +73,9 @@ async def list_paths(folder: Path) -> tuple[str, ...]:
 async def _git_files(folder: Path) -> list[str] | None:
     """The first `FILE_LIMIT` files Git tracks or would add in `folder`, stopping Git there; `None` outside a checkout."""
     try:
+        git = await to_thread.run_sync(git_executable)
         process = await anyio.open_process(
-            git_command('-C', str(folder), 'ls-files', '--cached', '--others', '--exclude-standard', '-z'),
+            git_command(git, '-C', str(folder), 'ls-files', '--cached', '--others', '--exclude-standard', '-z'),
             stdin=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )

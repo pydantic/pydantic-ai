@@ -7,6 +7,7 @@ from inline_snapshot import snapshot
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, RunContext
@@ -232,10 +233,11 @@ Continue within the supplied constraints; do not bypass approvals or fabricate s
         )
         assert (await agent.run('Start')).output == 'done'
         rejected, accepted = (dict(span.attributes or {}) for span in _goal_spans(exporter))
-        content = {'goal.description': 'Finish'} if include_content else {}
-        gap = {'goal.gap': 'Produce the completed work.'} if include_content else {}
-        assert rejected == {'goal.met': False, **content, **gap}
-        assert accepted == {'goal.met': True, **content}
+        capability = {'pydantic_ai.capability.id': 'goal', 'pydantic_ai.capability.namespace': 'goal'}
+        content = {'pydantic_ai.goal.description': 'Finish'} if include_content else {}
+        gap = {'pydantic_ai.goal.gap': 'Produce the completed work.'} if include_content else {}
+        assert rejected == {**capability, **content, 'pydantic_ai.goal.met': False, **gap}
+        assert accepted == {**capability, **content, 'pydantic_ai.goal.met': True}
 
     @pytest.mark.parametrize('include_content', [False, True])
     async def test_verifier_error_telemetry_follows_content_setting(self, include_content: bool) -> None:
@@ -250,12 +252,16 @@ Continue within the supplied constraints; do not bypass approvals or fabricate s
         with pytest.raises(ValueError):
             await agent.run('Start')
         (span,) = _goal_spans(exporter)
+        assert span.status.status_code is StatusCode.ERROR
+        assert (span.attributes or {})['error.type'] == 'ValueError'
         if include_content:
             assert span.status.description == 'ValueError: Evidence unavailable for secret'
             assert [event.name for event in span.events] == ['exception']
         else:
-            assert span.status.description is None
-            assert span.events == ()
+            assert (span.status.description, [dict(event.attributes or {}) for event in span.events]) == (
+                None,
+                [{'exception.type': 'ValueError', 'exception.escaped': 'False'}],
+            )
 
     async def test_partial_streamed_output_is_not_verified(self) -> None:
         checked: list[object] = []

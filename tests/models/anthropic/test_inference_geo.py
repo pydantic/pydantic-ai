@@ -18,6 +18,7 @@ import pytest
 from pydantic_ai import Agent, ModelHTTPError, ModelMessage, ModelResponse
 from pydantic_ai.profiles import ModelProfile
 
+from ...cassette_utils import sse_event
 from ...conftest import RequestCapture, try_import
 from ..conftest import AnthropicModelFactory
 
@@ -54,30 +55,26 @@ _MESSAGE_JSON = {
 }
 
 
-def _sse(event: str, data: dict[str, Any]) -> str:
-    return f'event: {event}\ndata: {json.dumps(data)}\n\n'
-
-
 _STREAM = ''.join(
     [
-        _sse(
+        sse_event(
             'message_start',
             {'type': 'message_start', 'message': {**_MESSAGE_JSON, 'content': [], 'stop_reason': None}},
         ),
-        _sse(
+        sse_event(
             'content_block_start',
             {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}},
         ),
-        _sse(
+        sse_event(
             'content_block_delta',
             {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': 'OK'}},
         ),
-        _sse('content_block_stop', {'type': 'content_block_stop', 'index': 0}),
-        _sse(
+        sse_event('content_block_stop', {'type': 'content_block_stop', 'index': 0}),
+        sse_event(
             'message_delta',
             {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}, 'usage': {'output_tokens': 1}},
         ),
-        _sse('message_stop', {'type': 'message_stop'}),
+        sse_event('message_stop', {'type': 'message_stop'}),
     ]
 ).encode()
 

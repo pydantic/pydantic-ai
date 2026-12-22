@@ -1,12 +1,14 @@
 import json
 import re
+import warnings
 from typing import Any
 
 import httpx2
 import pytest
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, UnsupportedSettingWarning
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.profiles.moonshotai import moonshotai_model_profile
 from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer
 from pydantic_ai.settings import ModelSettings
 
@@ -145,6 +147,32 @@ def test_moonshotai_model_profile_thinking():
         assert profile.get('openai_chat_thinking_field') == 'reasoning_content'
 
 
+def test_moonshotai_model_profile_sampling_params():
+    """K3's fixed `temperature`/`top_p` are declared unsupported on the direct provider only, so the other hosts
+    that share the family profile keep sending them; non-K3 models declare nothing.
+
+    Unit (not VCR): a cassette records the wire round-trip, not the resolved profile, and our matchers aren't
+    body-sensitive, so a regression moving the declaration into the shared family profile could still replay an
+    existing recording green. A direct profile assertion is what catches it."""
+    provider = MoonshotAIProvider(api_key='api-key')
+
+    # The shared family profile carries no such declaration for K3 ids, so gateway hosts keep sending both.
+    for model_name in ('kimi-k3', 'kimi-k3.1-pro'):
+        family_profile = moonshotai_model_profile(model_name)
+        assert family_profile is not None
+        assert 'openai_unsupported_model_settings' not in family_profile
+
+    for model_name in ('kimi-k3', 'kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed', 'Kimi-K3'):
+        profile = provider.model_profile(model_name)
+        assert profile is not None
+        assert profile.get('openai_unsupported_model_settings') == ('temperature', 'top_p')
+
+    for model_name in ('kimi-k2.5', 'kimi-k2.6', 'kimi-k2.7-code', 'moonshot-v1-8k', 'kimi-latest'):
+        profile = provider.model_profile(model_name)
+        assert profile is not None
+        assert 'openai_unsupported_model_settings' not in profile
+
+
 _COMPLETION = {
     'id': 'chatcmpl-1',
     'object': 'chat.completion',
@@ -209,3 +237,41 @@ async def test_moonshotai_thinking_request_fields(
     Kimi's docs and the live checks in #6208."""
     body = await _request_body(model_name, model_settings)
     assert {key: body[key] for key in ('thinking', 'reasoning_effort') if key in body} == expected_fields
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'extra_body', 'expected_sampling'),
+    [
+        # Kimi K3 fixes `temperature` at 1.0 and `top_p` at 0.95 and rejects any other value (Moonshot's model
+        # parameter reference), so the direct provider's profile declares both unsupported and the drop path omits
+        # them. The drop is silent: both are tuning knobs, not guarantees.
+        pytest.param('kimi-k3', None, {}, id='k3'),
+        pytest.param('kimi-k3.1-pro', None, {}, id='k3.1-pro'),
+        # The drop reads `ModelSettings` keys only, so a value the caller put in `extra_body` is still sent.
+        pytest.param(
+            'kimi-k3', {'temperature': 0.5, 'top_p': 0.5}, {'temperature': 0.5, 'top_p': 0.5}, id='k3-extra-body'
+        ),
+        # The declaration is K3-scoped: a non-K3 Moonshot model keeps receiving both.
+        pytest.param('kimi-k2.5', None, {'temperature': 0.2, 'top_p': 0.9}, id='k2.5'),
+    ],
+)
+async def test_moonshotai_k3_drops_fixed_sampling_params(
+    allow_model_requests: None,
+    model_name: str,
+    extra_body: dict[str, float] | None,
+    expected_sampling: dict[str, float],
+):
+    """Mocked transport, not VCR: the claim is about the outbound body the request builds, which our cassette
+    matchers don't compare, so a replayed recording would stay green if the fields came back. Dropping the fixed
+    sampling params must not reach the caller's mapping, which may serve other models."""
+    settings: ModelSettings = {'temperature': 0.2, 'top_p': 0.9}
+    if extra_body is not None:
+        settings['extra_body'] = extra_body
+    caller_settings = dict(settings)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', UnsupportedSettingWarning)
+        body = await _request_body(model_name, settings)
+
+    assert {key: body[key] for key in ('temperature', 'top_p') if key in body} == expected_sampling
+    assert settings == caller_settings

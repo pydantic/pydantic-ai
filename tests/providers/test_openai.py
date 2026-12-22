@@ -1,5 +1,6 @@
 import httpx2
 import pytest
+from pydantic import SecretStr
 
 from pydantic_ai import Agent
 
@@ -19,6 +20,13 @@ def test_init_with_base_url():
     provider = OpenAIProvider(base_url='https://example.com/v1', api_key='foobar')
     assert provider.base_url == 'https://example.com/v1/'
     assert provider.client.api_key == 'foobar'
+
+
+def test_init_with_secret_str_api_key():
+    """The API key can be a `SecretStr`, which is how an agent spec gives it, read from an environment variable."""
+    # Unit (not VCR): this only constructs the provider, which sends no request.
+    provider = OpenAIProvider(api_key=SecretStr('openai-key'))
+    assert provider.client.api_key == 'openai-key'
 
 
 def test_init_with_no_api_key_will_still_setup_client():

@@ -17,7 +17,16 @@ except ImportError as _import_error:
 
 from ._durability import HatchetDurability
 from ._event_stream import HatchetAgentRunEvents, HatchetEventStream
+from ._external_events import fail_external_event, resolve_external_event
 from ._operation_backend import HatchetTaskConfig
 from ._run_context import HatchetRunContext
 
-__all__ = ['HatchetAgentRunEvents', 'HatchetDurability', 'HatchetEventStream', 'HatchetRunContext', 'HatchetTaskConfig']
+__all__ = [
+    'HatchetAgentRunEvents',
+    'HatchetDurability',
+    'HatchetEventStream',
+    'HatchetRunContext',
+    'HatchetTaskConfig',
+    'fail_external_event',
+    'resolve_external_event',
+]

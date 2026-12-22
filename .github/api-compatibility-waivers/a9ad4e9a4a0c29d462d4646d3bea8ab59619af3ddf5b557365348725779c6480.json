@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "A compaction focus now comes from core (`CompactionRequest.focus`, set by `compact=`, `ctx.request_compaction(focus=...)` or `CompactOnRequest`), so the per-strategy `with_focus` copy is removed (#16582).",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16582"
+}

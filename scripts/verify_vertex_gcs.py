@@ -2,7 +2,7 @@
 
 Usage:
     unset GOOGLE_API_KEY GEMINI_API_KEY
-    GOOGLE_PROJECT=gen-lang-client-0498264908 GOOGLE_LOCATION=global uv run python scripts/verify_vertex_gcs.py
+    GOOGLE_PROJECT=<your-project> GOOGLE_LOCATION=global uv run python scripts/verify_vertex_gcs.py
 """
 
 from __future__ import annotations
