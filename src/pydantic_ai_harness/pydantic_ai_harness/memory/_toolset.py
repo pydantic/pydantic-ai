@@ -67,10 +67,6 @@ _READ_TRUNCATION_MARKER = (
 WITHHELD_SNIPPET = '[withheld: an artifact scan flagged this file]'
 
 
-MEMORY_DATA_PREFIX = '<pyai:data kind="memory.snapshot">\n'
-MEMORY_DATA_SUFFIX = '\n</pyai:data>'
-
-
 MEMORY_ORIGIN = 'pydantic-ai-harness.memory.v1'
 """The `origin` in a snapshot's `TextContent.metadata`, next to its hashed scope and the capability's `id`."""
 
@@ -112,8 +108,14 @@ def directory_instruction(capability: Memory[AgentDepsT], store: MemoryStore, sc
 
 
 def snapshot_content_budget(max_tokens: int, guidance: str | None) -> int:
-    """Characters left for the injected snapshot once the guidance and its delimiters are counted."""
-    return max_tokens * 4 - len(guidance or '') - len(MEMORY_DATA_PREFIX) - len(MEMORY_DATA_SUFFIX)
+    """Characters left for the injected snapshot once the guidance and its frame are counted.
+
+    The frame is measured by core on a multi-line placeholder snapshot, as a snapshot's body has a heading and its
+    entries on lines of their own, so the count follows the frame the snapshot renders in.
+    """
+    from pydantic_ai_harness.memory._capability import snapshot_frame_overhead
+
+    return max_tokens * 4 - len(guidance or '') - snapshot_frame_overhead()
 
 
 def run_workspace_directory(store: MemoryStore, scope: str) -> str | None:

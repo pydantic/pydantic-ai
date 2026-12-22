@@ -633,6 +633,11 @@ async def _store_source(ctx: RunContext[AgentDepsT], store: MemoryStore, scope: 
     return _MEMORY_SOURCE if source.authority == 'operator' else source
 
 
+def snapshot_frame_overhead() -> int:
+    """The characters a snapshot's frame adds around its multi-line body, as core renders it."""
+    return MemorySnapshotPart(content='\n', source=_MEMORY_SOURCE, scope_hash='', memory_id='').frame_overhead()
+
+
 def _snapshot_part(content: str, metadata: dict[str, str], source: CapabilityPartSource) -> MemorySnapshotPart:
     """A snapshot as `Memory` records it: `content` is the frame's body, its line breaks included."""
     return MemorySnapshotPart(
