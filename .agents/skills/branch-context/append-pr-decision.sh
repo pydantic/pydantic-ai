@@ -11,7 +11,9 @@
 #     [--iter 3] [--supersedes "..."]
 #
 # Positional (compat):
-#   append-pr-decision.sh <title> <decision> <why> <source-url> [iteration] [supersedes]
+#   append-pr-decision.sh <title> <decision> <why> <source> [iteration] [supersedes]
+#
+# Source is a URL, or relay:<sender>@<YYYY-MM-DDTHH:MMZ> for a decision relayed in chat.
 #
 # Field order in the file is always: title, decision, why, source, iter.
 # Do NOT pass iteration as the second positional arg — that mangles the entry.
@@ -28,8 +30,13 @@ SUPERSEDES=""
 usage() {
     cat >&2 <<'EOF'
 Usage:
-  append-pr-decision.sh --title T --decision D --why W --source URL [--iter N] [--supersedes S]
-  append-pr-decision.sh <title> <decision> <why> <source-url> [iteration] [supersedes]
+  append-pr-decision.sh --title T --decision D --why W --source SOURCE [--iter N] [--supersedes S]
+  append-pr-decision.sh <title> <decision> <why> <source> [iteration] [supersedes]
+
+SOURCE is a URL, or relay:<sender>@<YYYY-MM-DDTHH:MMZ> for a decision relayed in chat.
+<sender> is the GitHub login of the person who made the decision, or the role
+maintainer when no login is available. Never use an internal agent or session
+name: the PR body publishes it.
 
 Named flags are preferred. Positional order is title, decision, why, source
 (NOT title, iter, decision, ...).
@@ -148,10 +155,20 @@ fi
 
 # Source is the load-bearing field — an entry whose link doesn't resolve can't be traced back,
 # and it's the field prose lands in when positional args go in the wrong order.
+# A relayed decision has no URL; the sender and UTC time let a later agent find the session.
+RELAY_FORM='relay:<sender>@<YYYY-MM-DDTHH:MMZ>'
 case "$SOURCE" in
     http://*|https://*) ;;
+    relay:*)
+        if [[ ! "$SOURCE" =~ ^relay:[A-Za-z0-9._-]+@[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z$ ]]; then
+            echo "error: a relay source must read $RELAY_FORM, with the UTC time, got: $SOURCE" >&2
+            exit 1
+        fi
+        ;;
     *)
-        echo "error: source must be a URL, got: $SOURCE" >&2
+        echo "error: source must be a URL or $RELAY_FORM, got: $SOURCE" >&2
+        echo "       Cite a decision relayed in chat as $RELAY_FORM." >&2
+        echo "       Never put a local path in any field: the PR body publishes this log." >&2
         echo "       Prose here usually means the fields landed out of order." >&2
         echo "       Positional order is: title, decision, why, source." >&2
         exit 1

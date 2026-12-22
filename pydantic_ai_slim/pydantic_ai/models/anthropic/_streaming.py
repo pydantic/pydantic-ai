@@ -17,6 +17,7 @@ from anthropic.types.beta import (
     BetaCompactionBlock,
     BetaCompactionContentBlockDelta,
     BetaContentBlock,
+    BetaFallbackBlock,
     BetaInputJSONDelta,
     BetaMCPToolResultBlock,
     BetaMCPToolUseBlock,
@@ -202,6 +203,12 @@ class AnthropicStreamedResponse(StreamedResponse):
                     UserWarning,
                 )
                 self._ignored_block_indices.add(event.index)
+            case BetaFallbackBlock():
+                warnings.warn(
+                    f'Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: {current_block.type!r}',
+                    UserWarning,
+                )
+                self._ignored_block_indices.add(event.index)
             case BetaTextBlock() if current_block.text:
                 yield from self._parts_manager.handle_text_delta(vendor_part_id=event.index, content=current_block.text)
             case BetaThinkingBlock():
@@ -282,10 +289,9 @@ class AnthropicStreamedResponse(StreamedResponse):
                     vendor_part_id=event.index,
                     part=CompactionPart(
                         content=current_block.content,
+                        encrypted_content=current_block.encrypted_content,
                         provider_name=self.provider_name,
-                        provider_details=compaction_provider_details(
-                            current_block.encrypted_content, current_block.signature
-                        ),
+                        provider_details=compaction_provider_details(current_block.signature),
                     ),
                 )
             case _:
@@ -368,8 +374,8 @@ class AnthropicStreamedResponse(StreamedResponse):
                         vendor_part_id=event.index,
                         part=CompactionPart(
                             content=delta.content,
+                            encrypted_content=delta.encrypted_content,
                             provider_name=self.provider_name,
-                            provider_details=compaction_provider_details(delta.encrypted_content),
                         ),
                     )
             case BetaCitationsDelta():

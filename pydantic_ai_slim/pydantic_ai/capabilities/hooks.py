@@ -37,6 +37,7 @@ from pydantic_ai.exceptions import AgentRunError, ModelRetry, RetryModelRequest,
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, DeferredToolResults, RunContext, ToolDefinition
 
+from ._deactivation import raise_deactivation_errors, suspends_run
 from ._on_event import collect_on_event_methods, marked_listens_to
 from .abstract import (
     AbstractCapability,
@@ -124,6 +125,14 @@ class BeforeRunHookFunc(Protocol):
 class AfterRunHookFunc(Protocol):
     """Protocol for [`after_run`][pydantic_ai.capabilities.AbstractCapability.after_run] hook functions."""
     def __call__(self, ctx: RunContext[Any], /, *, result: AgentRunResult[Any]) -> AgentRunResult[Any] | Awaitable[AgentRunResult[Any]]: ...
+
+class OnActivateHookFunc(Protocol):
+    """Protocol for [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] hook functions."""
+    def __call__(self, ctx: RunContext[Any], /) -> None | Awaitable[None]: ...
+
+class OnDeactivateHookFunc(Protocol):
+    """Protocol for [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] hook functions."""
+    def __call__(self, ctx: RunContext[Any], /) -> None | Awaitable[None]: ...
 
 class WrapRunHookFunc(Protocol):
     """Protocol for [`wrap_run`][pydantic_ai.capabilities.AbstractCapability.wrap_run] hook functions."""
@@ -399,6 +408,20 @@ class _HookRegistration(Generic[AgentDepsT]):
     def run_error(self, *, timeout: float | None = None) -> Callable[[OnRunErrorHookFunc], OnRunErrorHookFunc]: ...
     def run_error(self, func: OnRunErrorHookFunc | None = None, *, timeout: float | None = None) -> Any:
         return _bare_or_parameterized(self._r, 'on_run_error', func, timeout=timeout)
+
+    @overload
+    def activate(self, func: OnActivateHookFunc, /) -> OnActivateHookFunc: ...
+    @overload
+    def activate(self, *, timeout: float | None = None) -> Callable[[OnActivateHookFunc], OnActivateHookFunc]: ...
+    def activate(self, func: OnActivateHookFunc | None = None, *, timeout: float | None = None) -> Any:
+        return _bare_or_parameterized(self._r, 'on_activate', func, timeout=timeout)
+
+    @overload
+    def deactivate(self, func: OnDeactivateHookFunc, /) -> OnDeactivateHookFunc: ...
+    @overload
+    def deactivate(self, *, timeout: float | None = None) -> Callable[[OnDeactivateHookFunc], OnDeactivateHookFunc]: ...
+    def deactivate(self, func: OnDeactivateHookFunc | None = None, *, timeout: float | None = None) -> Any:
+        return _bare_or_parameterized(self._r, 'on_deactivate', func, timeout=timeout)
 
     # --- Node lifecycle ---
 
@@ -829,6 +852,8 @@ class Hooks(AbstractCapability[AgentDepsT]):
         after_run: AfterRunHookFunc | None = None,
         run: WrapRunHookFunc | None = None,
         run_error: OnRunErrorHookFunc | None = None,
+        activate: OnActivateHookFunc | None = None,
+        deactivate: OnDeactivateHookFunc | None = None,
         # Node lifecycle
         before_node_run: BeforeNodeRunHookFunc | None = None,
         after_node_run: AfterNodeRunHookFunc | None = None,
@@ -886,6 +911,8 @@ class Hooks(AbstractCapability[AgentDepsT]):
             'after_run': after_run,
             'wrap_run': run,
             'on_run_error': run_error,
+            'on_activate': activate,
+            'on_deactivate': deactivate,
             'before_node_run': before_node_run,
             'after_node_run': after_node_run,
             'wrap_node_run': node_run,
@@ -965,6 +992,11 @@ class Hooks(AbstractCapability[AgentDepsT]):
     def _has_after_model_request(self) -> bool:
         return type(self).after_model_request is not Hooks.after_model_request or bool(self._get('after_model_request'))
 
+    def _handles_deferred_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return type(self).handle_deferred_tool_calls is not Hooks.handle_deferred_tool_calls or bool(
+            self._get('handle_deferred_tool_calls')
+        )
+
     @property
     def has_wrap_run_event_stream(self) -> bool:
         return (
@@ -1014,6 +1046,24 @@ class Hooks(AbstractCapability[AgentDepsT]):
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         for entry in self._get('before_run'):
             await _call_entry(entry, 'before_run', ctx)
+
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        for entry in self._get('on_activate'):
+            await _call_entry(entry, 'on_activate', ctx)
+
+    async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
+        # A failing callback doesn't stop the others, which may release resources of their own: what failed is raised
+        # once they all ran, several together as an `ExceptionGroup`. The error a durable engine suspends the run with
+        # stops the others and is raised unwrapped, as `suspends_run` says.
+        errors: list[Exception] = []
+        for entry in self._get('on_deactivate'):
+            try:
+                await _call_entry(entry, 'on_deactivate', ctx)
+            except Exception as error:
+                if suspends_run(ctx, error):
+                    raise
+                errors.append(error)
+        raise_deactivation_errors(errors)
 
     async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
         for entry in self._get('after_run'):

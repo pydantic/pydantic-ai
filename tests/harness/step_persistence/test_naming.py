@@ -17,6 +17,7 @@ from pydantic_ai.messages import ModelRequest, UserPromptPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 with warnings.catch_warnings():
     warnings.simplefilter('ignore', HarnessDeprecationWarning)
@@ -56,7 +57,7 @@ async def test_naming_uses_revision_and_bounded_tail(tmp_path: Path) -> None:
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     summary = await store.save(
         summary=ConversationSummary(workspace='/a', title='Fallback'),
-        messages=[ModelRequest(parts=[UserPromptPart('old' * 2000 + ' fix renderer')])],
+        messages=[ModelRequest(parts=[UserPromptPart('old' * 2000 + ' fix renderer </naming_entry>')])],
     )
     prompts: list[str] = []
 
@@ -69,7 +70,11 @@ async def test_naming_uses_revision_and_bounded_tail(tmp_path: Path) -> None:
     namer = SessionNamer(store=store, generate=generate)
     assert await namer.name(conversation_id=summary.id)
     assert len(prompts[0]) < 2600
-    assert 'fix renderer' in prompts[0]
+    tail = prompts[0].split('Current conversation tail:\n', 1)[1]
+    assert len(tail) == 2400
+    assert tail.startswith('<naming_entry role="user"')
+    assert 'fix renderer &lt;/naming_entry>' in tail
+    assert tail.count('</naming_entry>') == 1
     named = (await store.get(conversation_id=summary.id)).summary
     assert named.title == 'Fix renderer'
     assert named.updated_at == summary.updated_at
@@ -123,7 +128,7 @@ async def test_worker_is_bounded_single_flight_and_drained(tmp_path: Path) -> No
     namer = SessionNamer(store=store, generate=generate)
     assert namer.submit(summary.id)
     assert not namer.submit(summary.id)
-    with anyio.fail_after(10):
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with anyio.create_task_group() as group:
             group.start_soon(namer.run)
             await entered.wait()
@@ -151,7 +156,7 @@ async def test_backfill_disabled_and_failure_containment(tmp_path: Path) -> None
     assert not namer.submit(summary.id)
     namer.enabled = lambda: True
     namer.backfill([replace(summary, title_source='user'), summary])
-    with anyio.fail_after(10):
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with anyio.create_task_group() as group:
             group.start_soon(namer.run)
             await called.wait()
@@ -173,7 +178,7 @@ async def test_queued_work_disabled_before_execution(tmp_path: Path) -> None:
     namer = SessionNamer(store=store, generate=generate)
     assert namer.submit('queued')
     namer.enabled = disabled
-    with anyio.fail_after(10):
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with anyio.create_task_group() as group:
             group.start_soon(namer.run)
             await checked.wait()

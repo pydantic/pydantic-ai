@@ -46,7 +46,9 @@ def _decimal_string(value: object) -> int:
     return int(value)
 
 
-ItemNumber = Annotated[int, BeforeValidator(_decimal_string)]
+ItemNumber = Annotated[
+    int, BeforeValidator(_decimal_string, json_schema_input_type=Annotated[str, Field(pattern=r'^[1-9][0-9]*$')])
+]
 
 
 class AgentItem(BaseModel):

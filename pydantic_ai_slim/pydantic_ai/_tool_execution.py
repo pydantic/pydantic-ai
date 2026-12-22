@@ -2,6 +2,8 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import dataclasses
+import hashlib
+import json
 from abc import ABC, abstractmethod
 from collections import defaultdict, deque
 from collections.abc import (
@@ -13,7 +15,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from copy import deepcopy
 from functools import partial
 from itertools import chain
@@ -21,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, assert_never, cast
 
 from typing_extensions import TypeVar
 
+from pydantic_ai._instrumentation import record_denied_tool_call
 from pydantic_ai._run_context import EventStreamBuffer
 from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.tool_manager import ParallelExecutionMode, ToolManager, ValidatedToolCall
@@ -28,9 +31,10 @@ from pydantic_graph import GraphRunContext
 from pydantic_graph.basenode import NodeRunEndT
 
 from . import _output, exceptions, messages as _messages, result
-from ._deferred import jsonable_validated_args
+from ._cancel import claim_run_work_task
+from ._deferred import GATE_NAMESPACE_KEY, GATE_TOOL_KEY, GATED_INVOCATION_KEY, jsonable_validated_args
 from ._deferred_capabilities import LoadCapabilityCallPart
-from ._enqueue import within_ceiling
+from ._enqueue import run_queue, within_ceiling
 from ._tool_status import (
     DEFERRED_CALL_FINAL_ALREADY_PROCESSED,
     FINAL_RESULT_PROCESSED,
@@ -40,18 +44,23 @@ from ._tool_status import (
     OUTPUT_VALIDATION_FAILED,
     RETRY_WINS,
     TOOL_SKIPPED_FINAL_ALREADY_PROCESSED,
+    pending_output_refusal,
 )
+from ._usage_reservations import ToolCallReservation, reserved_tool_calls
 from .exceptions import ToolFailedError, ToolRetryError
 from .tools import (
     DeferredToolRequests,
     DeferredToolResult,
+    DeferredToolResults,
     ToolApproved,
     ToolDefinitionKind,
     ToolDenied,
 )
+from .toolsets._definition_gate import gate_group_of, project_gated_call
 
 if TYPE_CHECKING:
     from ._agent_graph import GraphAgentDeps, GraphAgentState
+    from ._run_context import RunContext
 
 DepsT = TypeVar('DepsT')
 TaskResultT = TypeVar('TaskResultT')
@@ -60,7 +69,7 @@ TaskResultT = TypeVar('TaskResultT')
 async def _iter_completed_or_buffered(
     tasks: Sequence[asyncio.Task[TaskResultT]],
     event_stream_buffer: list[_messages.AgentStreamEvent],
-) -> AsyncIterator[_messages.AgentStreamEvent | asyncio.Task[TaskResultT]]:
+) -> AsyncGenerator[_messages.AgentStreamEvent | asyncio.Task[TaskResultT], None]:
     """Yield tasks as they complete, interleaving run events buffered while waiting.
 
     Tasks that complete in the same wakeup are yielded in their order in `tasks`, not in the
@@ -112,6 +121,49 @@ async def _iter_completed_or_buffered(
         waiters.remove(signal)
 
 
+async def _iter_buffered_once_waiting(
+    task: asyncio.Task[TaskResultT],
+    event_stream_buffer: list[_messages.AgentStreamEvent],
+) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
+    """Yield nothing until `task` announces a wait, then yield the run's buffered events as they land.
+
+    Used for the deferred tool call handler chain. A chain that finishes without a wait leaves the buffer
+    for the caller to drain after it, as when the chain was simply awaited, so the order of events is
+    unchanged for runs that never wait. Once a `DeferredToolCallsWaitStartEvent` lands in the buffer, what
+    was buffered before it is yielded first and the rest follows live, so stream consumers see the wait
+    while the run is suspended in it.
+
+    A buffer that can't signal appends degrades to not yielding anything until `task` finishes.
+    """
+    if not isinstance(event_stream_buffer, EventStreamBuffer):
+        await asyncio.wait({task})  # workflow-nondeterminism-ok: waits on one task, so no completion order exists
+        return
+    waiters = event_stream_buffer.waiters
+    signal = asyncio.Event()  # noqa: TID251  (raced with an asyncio task in `asyncio.wait`)
+    waiters.append(signal)
+    try:
+        while not task.done() and not any(
+            isinstance(event, _messages.DeferredToolCallsWaitStartEvent) for event in event_stream_buffer
+        ):
+            signal.clear()
+            signal_wait: asyncio.Task[Any] = asyncio.ensure_future(signal.wait())
+            try:
+                await asyncio.wait(  # workflow-nondeterminism-ok: discards `done` and checks task and buffer state
+                    {task, signal_wait},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                signal_wait.cancel()
+    finally:
+        waiters.remove(signal)
+    if task.done():
+        return
+    async with aclosing(_iter_completed_or_buffered([task], event_stream_buffer)) as items:
+        async for item in items:
+            if not isinstance(item, asyncio.Task):
+                yield item
+
+
 def cancelled_sub_agent_return(
     call: _messages.ToolCallPart, error: exceptions.RunCancelled
 ) -> _messages.ToolReturnPart:
@@ -136,6 +188,111 @@ def cancelled_sub_agent_return(
         ui_visibility=call.ui_visibility,
         outcome='failed',
     )
+
+
+def _user_content_items(content: str | Sequence[_messages.UserContent]) -> list[_messages.UserContent]:
+    return [content] if isinstance(content, str) else list(content)
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class NestedCallSegment:
+    """One nested call's extra content, before any hook edits or model-facing grouping."""
+
+    capability_id: str | None
+    content: str | Sequence[_messages.UserContent]
+    """The called tool's `ToolReturn.content`."""
+
+
+class NestedCallContent(list[_messages.UserContent]):
+    """The `ToolReturn.content` of the tools a tool called, keeping the capability each of those tools came from.
+
+    A tool that runs other tools, such as a sandbox's `run_code`, returns this as its own `ToolReturn.content`. Each
+    tool's content then reaches the model held to its own capability's authority, as it would if the model had called
+    that tool, and then to the calling tool's.
+
+    The capabilities travel on this object only. Content that replaces it, such as `list(content)` or a hook's
+    `replace(result, content=[...])`, is held to the calling tool's capability alone. Content edited in place is held to
+    every capability that contributed to it. Equality compares the items, not their capabilities.
+    """
+
+    segments: tuple[NestedCallSegment, ...]
+    """Each called tool's content in dispatch order, as it was before any in-place edit of the items."""
+
+    def __init__(self, segments: Sequence[NestedCallSegment]) -> None:
+        self.segments = tuple(segments)
+        super().__init__(chain.from_iterable(_user_content_items(segment.content) for segment in self.segments))
+
+    def matches_segments(self) -> bool:
+        """Whether the items are still the segments' content, rather than edited in place, such as by a hook."""
+        return self == NestedCallContent(self.segments)
+
+    def owned_segments(self) -> Iterator[tuple[tuple[str | None, ...], str | Sequence[_messages.UserContent]]]:
+        """Each called tool's content, after the run id of the capability that contributed the tool, if any.
+
+        Content edited in place is one segment, after the run id of every capability that contributed to it, in the
+        order the content came, so the edit is held to each of them. Only a capability at `'none'` frames the content
+        as data, so the note on the result names the first of them at `'none'`.
+        """
+        if not self.matches_segments():
+            contributors = dict.fromkeys(
+                segment.capability_id for segment in self.segments if segment.capability_id is not None
+            )
+            yield tuple(contributors), list(self)
+            return
+        for segment in self.segments:
+            yield (segment.capability_id,), segment.content
+
+
+def tool_user_parts(
+    tool_manager: ToolManager[Any], call: _messages.ToolCallPart, content: str | Sequence[_messages.UserContent]
+) -> list[_messages.ModelRequestPart]:
+    """The user-channel parts for a tool's `ToolReturn.content`, held to its owning capability's authority.
+
+    A tool a capability contributes speaks with no more authority than the capability, as what it enqueues does: at
+    `'none'`, its content is data naming the capability. Content a tool gathered from the tools it called keeps
+    each one's capability, so it's held to that capability's authority first, and then to this tool's.
+    """
+    tool_def = tool_manager.get_tool_def(call.tool_name)
+    capability_id = None if tool_def is None else tool_def.capability_id
+    if not isinstance(content, NestedCallContent):
+        return [_within_capability_ceiling(tool_manager, _messages.UserPromptPart(content=content), capability_id)]
+    parts: list[_messages.ModelRequestPart] = []
+    for run in _nested_content_runs(tool_manager, content):
+        if isinstance(run, list):
+            joined = list(chain.from_iterable(_user_content_items(each) for each in run))
+            run = _messages.UserPromptPart(content=joined)
+        parts.append(_within_capability_ceiling(tool_manager, run, capability_id))
+    return parts
+
+
+def _nested_content_runs(
+    tool_manager: ToolManager[Any], content: NestedCallContent
+) -> list[_messages.ModelRequestPart | list[str | Sequence[_messages.UserContent]]]:
+    """Each called tool's content held to the capabilities it passed through, with neighbouring user text grouped."""
+    runs: list[_messages.ModelRequestPart | list[str | Sequence[_messages.UserContent]]] = []
+    for capability_ids, nested_content in content.owned_segments():
+        part = _messages.UserPromptPart(content=nested_content)
+        lowered: _messages.ModelRequestPart = part
+        for nested_capability_id in capability_ids:
+            lowered = _within_capability_ceiling(tool_manager, lowered, nested_capability_id)
+        if lowered is not part:
+            runs.append(lowered)
+        elif runs and isinstance(unchanged := runs[-1], list):
+            unchanged.append(nested_content)
+        else:
+            runs.append([nested_content])
+    return runs
+
+
+def _within_capability_ceiling(
+    tool_manager: ToolManager[Any], part: _messages.ModelRequestPart, capability_id: str | None
+) -> _messages.ModelRequestPart:
+    """`part` as the run's capability `capability_id` may send it, or as it is when no capability owns it."""
+    run_ctx = tool_manager.ctx
+    owner = None if capability_id is None or run_ctx is None else run_ctx.capabilities.get(capability_id)
+    if owner is None or capability_id is None:
+        return part
+    return within_ceiling(part, capability_id, owner._effective_authority)  # pyright: ignore[reportPrivateUsage]
 
 
 def build_tool_return_part(
@@ -282,6 +439,61 @@ def tool_bound_retry_part(error: ToolRetryError) -> _messages.ToolReturnPart:
     return part
 
 
+def output_tool_retries_exceeded(
+    error: exceptions.UnexpectedModelBehavior, tool_name: str, max_retries: int
+) -> exceptions.UnexpectedModelBehavior:
+    """The error an output tool call ends the run with once the tool manager refuses to retry it.
+
+    The tool manager counts an output tool's retries like any other tool's, so it reports them as
+    `ToolRetriesExceeded`; to the caller they are output retries, so it becomes `OutputRetriesExceeded`.
+    Any other `UnexpectedModelBehavior` isn't a retry limit and stays a plain one. Both keep the message
+    output-tool exhaustion has always had.
+    """
+    if isinstance(error, exceptions.ToolRetriesExceeded):
+        # The message and the field take the count from the same place.
+        wrapped = exceptions.OutputRetriesExceeded(
+            f'Exceeded maximum output retries ({error.max_retries})',
+            tool_name=tool_name,
+            max_retries=error.max_retries,
+            last_cause=error.last_cause,
+        )
+    else:
+        wrapped = exceptions.UnexpectedModelBehavior(f'Exceeded maximum output retries ({max_retries})')
+    wrapped.__cause__ = error.__cause__ or error
+    return wrapped
+
+
+@dataclasses.dataclass(frozen=True)
+class PendingOutput:
+    """What an output can't be used without: `'drain'` work still running, or content queued for the model."""
+
+    work: int
+    queued: bool
+    refused_for: frozenset[str] | None
+    """The pending work's IDs when nothing was queued, for the registry's hold (`InFlightRegistry._record_refusal`)."""
+
+    def refusal(self, tool_name: str | None) -> str:
+        return pending_output_refusal(self.work, queued=self.queued, tool_name=tool_name)
+
+
+async def pending_output(deps: GraphAgentDeps[Any, Any], run_context: RunContext[Any]) -> PendingOutput | None:
+    """What an output made now would be made without, if anything, so it isn't used, under every `end_strategy`.
+
+    `None` when nothing is pending, or when a durable engine that recorded this run accepting the output replays it
+    that way. Otherwise the queued content is released to reach the model with the next request, `'when_idle'`
+    content too, since the run would otherwise have ended here.
+    """
+    draining = deps.in_flight._draining()  # pyright: ignore[reportPrivateUsage]
+    queue = run_queue(run_context)
+    if not draining and not queue:
+        return None
+    if not await deps.root_capability._refuses_output_while_pending(run_context):  # pyright: ignore[reportPrivateUsage]
+        return None
+    queued = bool(queue)
+    queue.release_when_idle()
+    return PendingOutput(len(draining), queued, None if queued else frozenset(work.id for work in draining))
+
+
 @dataclasses.dataclass
 class _OutputCallResult(Generic[NodeRunEndT]):
     """Result of validating and executing one output tool call.
@@ -319,8 +531,8 @@ class _CallResults:
     """
 
     function_parts: dict[int, _FunctionCallParts] = dataclasses.field(default_factory=dict[int, _FunctionCallParts])
-    user_parts: dict[int, _messages.ModelRequestPart] = dataclasses.field(
-        default_factory=dict[int, _messages.ModelRequestPart]
+    user_parts: dict[int, list[_messages.ModelRequestPart]] = dataclasses.field(
+        default_factory=dict[int, list[_messages.ModelRequestPart]]
     )
     deferrals: dict[int, tuple[_DeferredBucket, dict[str, object] | None]] = dataclasses.field(
         default_factory=dict[int, tuple[_DeferredBucket, dict[str, object] | None]]
@@ -382,7 +594,7 @@ def _reject_unloaded_capability_reveals(
 
 
 def _prune_duplicate_tool_reveals(
-    parts_by_index: dict[int, _FunctionCallParts], discovered_tool_names: set[str]
+    parts_by_index: dict[int, _FunctionCallParts], discovered_tool_names: set[str], removed_tool_names: set[str]
 ) -> None:
     """Keep only the first emitted-history reveal of each tool name across a step's tool calls.
 
@@ -392,16 +604,21 @@ def _prune_duplicate_tool_reveals(
     (index) order — the first call to name a tool in history owns its reveal, later duplicates
     are dropped, and already-discovered names from earlier steps are removed the same way.
     `discovered_tool_names` is updated here so the durable set always matches the emitted deltas
-    deterministically. Must run exactly once per executor pass: it is not idempotent (a second
-    pass would see every name as already discovered and drop the deltas it just kept).
+    deterministically. A tool a capability's unload recorded as removed isn't already discovered: a reveal of it, from
+    the capability's reload, is recorded again, and `removed_tool_names` (which this updates) forgets it. Must run
+    exactly once per executor pass: it is not idempotent (a second pass would see every name as already discovered
+    and drop the deltas it just kept).
     """
     for index in sorted(parts_by_index):
         parts = parts_by_index[index]
         for i, part in enumerate(parts):
             if not isinstance(part, _messages.ToolAvailabilityDeltaPart):
                 continue
-            newly_discovered = [name for name in part.tools_added if name not in discovered_tool_names]
+            newly_discovered = [
+                name for name in part.tools_added if name not in discovered_tool_names or name in removed_tool_names
+            ]
             discovered_tool_names.update(newly_discovered)
+            removed_tool_names.difference_update(newly_discovered)
             if not newly_discovered:
                 del parts[i]
             elif newly_discovered != part.tools_added:
@@ -464,6 +681,7 @@ async def process_tool_calls(
     tool_calls: list[_messages.ToolCallPart],
     tool_call_results: dict[str, DeferredToolResult | Literal['skip']] | None,
     tool_call_metadata: dict[str, dict[str, Any]] | None,
+    tool_call_answered_by: dict[str, str] | None,
     final_result: result.FinalResult[NodeRunEndT] | None,
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
     output_parts: list[_messages.ModelRequestPart],
@@ -496,6 +714,9 @@ async def process_tool_calls(
     by `Agent.run_stream` (the streamed output is already committed) or under `'early'`
     (function tools never run alongside a successful output).
 
+    Under every strategy, a final output tool result is then refused while `'drain'` work runs or content is
+    queued for the model (`_refuse_output_while_pending`).
+
     Deferred tools (`external`, `unapproved`) without supplied results are collected during
     the walk and resolved as a single batch at the end of the step.
 
@@ -518,6 +739,7 @@ async def process_tool_calls(
         tool_calls=tool_calls,
         tool_call_results=tool_call_results,
         tool_call_metadata=tool_call_metadata,
+        tool_call_answered_by=dict(tool_call_answered_by or {}),
         ctx=ctx,
         output_parts=output_parts,
         final_result=final_result,
@@ -527,6 +749,27 @@ async def process_tool_calls(
             yield event
     if processor.final_result:
         output_final_result.append(processor.final_result)
+
+
+def _record_supplied_denials(
+    tool_manager: ToolManager[DepsT],
+    tool_calls: list[_messages.ToolCallPart],
+    tool_call_results: dict[str, DeferredToolResult],
+) -> None:
+    """Record the denial of every call in a batch that its supplied result denies.
+
+    The results supplied with the batch — on resume, or from an inline
+    `HandleDeferredToolCalls` handler — are the decisions for these calls, and they
+    are applied before any call in the batch runs. Record each denial now: a denied
+    call never executes, so nothing later would record it, and recording after the
+    batch would let a sibling's failure drop the event and would timestamp it only
+    once the other calls had finished.
+    """
+    run_ctx = tool_manager.ctx
+    assert run_ctx is not None  # A step's tool manager is always bound to the run.
+    for call in tool_calls:
+        if isinstance(tool_call_results.get(call.tool_call_id), ToolDenied):
+            record_denied_tool_call(run_ctx, call)
 
 
 @dataclasses.dataclass
@@ -549,6 +792,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     output_parts: list[_messages.ModelRequestPart]
     final_result: result.FinalResult[NodeRunEndT] | None
+    tool_call_answered_by: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
+    """Who answered each deferred call, keyed by `tool_call_id`, recorded on its `ToolReturnPart.answered_by`."""
 
     # Derived from the inputs in `__post_init__`.
     call_kinds: list[ToolDefinitionKind | Literal['unknown']] = dataclasses.field(init=False)
@@ -577,12 +822,22 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     # `submission_exhausted`: the first `RunContext.submit_output` (by emission order) that ran out of
     # output retries, raised once the strategy has run if no output became the final result.
     submission_exhausted: exceptions.UnexpectedModelBehavior | None = dataclasses.field(default=None, init=False)
+    # `refused_for`: the work an output was refused for in this step with nothing queued, for the registry's hold
+    # (`InFlightRegistry._record_refusal`); `None` if no output was refused, or one was for queued content.
+    refused_for: frozenset[str] | None = dataclasses.field(default=None, init=False)
+    # `refused_submissions`: the returns of tool calls whose `RunContext.submit_output` was refused, with the refusal
+    # that replaces their content.
+    refused_submissions: list[tuple[_messages.ToolReturnPart, str]] = dataclasses.field(
+        default_factory=list[tuple[_messages.ToolReturnPart, str]], init=False
+    )
     deferred_calls: dict[_DeferredBucket, list[_messages.ToolCallPart]] = dataclasses.field(init=False)
     deferred_metadata: dict[str, dict[str, Any]] = dataclasses.field(init=False)
     deferred_validated_args: dict[str, dict[str, Any]] = dataclasses.field(init=False)
     # The validated calls whose tool deferred them as questions, so an answer given during the run
     # passes the tool's result hooks, as it did when the tool waited for the answer itself.
     question_calls: dict[str, ValidatedToolCall[DepsT]] = dataclasses.field(init=False)
+    # The function calls approved against `tool_calls_limit` that are still running or yet to run.
+    tool_call_reservation: ToolCallReservation | None = dataclasses.field(default=None, init=False)
 
     def __post_init__(self) -> None:
         self.final_result_was_set_externally = self.final_result is not None
@@ -662,14 +917,34 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     def is_executable_function(self, index: int) -> bool:
         return self.call_kinds[index] in self.executable_function_kinds and self._is_resume_eligible(index)
 
+    def _reserve_tool_calls(self, calls: Sequence[_messages.ToolCallPart]) -> None:
+        """Raise if running `calls` would exceed `tool_calls_limit`, before any of them runs, else reserve them.
+
+        The check also counts the calls other runs sharing this usage (delegates, or the run that delegated to
+        this one) have reserved but not finished. A gate call counts as two, as it does once it has run.
+        """
+        if self.ctx.deps.usage_limits.tool_calls_limit is None or not calls:
+            return
+        usage = self.ctx.state.usage
+        if self.tool_call_reservation is None:
+            self.tool_call_reservation = ToolCallReservation(usage)
+        self.tool_call_reservation.release_calls(calls)
+        projected_usage = deepcopy(usage)
+        # usage-attribution: a deepcopy, projected forward to check a limit before the calls run
+        projected_usage.tool_calls += reserved_tool_calls(usage) + sum(self._limit_weight(call) for call in calls)
+        self.ctx.deps.usage_limits.check_before_tool_call(projected_usage)
+        # Only the calls themselves are held: a gate call's gated call is reserved once it starts.
+        self.tool_call_reservation.hold(calls)
+
+    def _limit_weight(self, call: _messages.ToolCallPart) -> int:
+        """How many calls `call` counts as against `tool_calls_limit`: a gate call also runs the call it names."""
+        tool = (self.tool_manager.tools or {}).get(call.tool_name)
+        return 2 if tool is not None and gate_group_of(tool) is not None else 1
+
     async def run(self) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
         """Run the configured strategy, then apply retry-wins and resolve deferred calls."""
         # Check tool-call usage limits up front for the full count of function-kind calls.
-        if self.ctx.deps.usage_limits.tool_calls_limit is not None and self.function_indices:
-            projected_usage = deepcopy(self.ctx.state.usage)
-            # usage-attribution: a deepcopy, projected forward to check a limit before the calls run
-            projected_usage.tool_calls += len(self.function_indices)
-            self.ctx.deps.usage_limits.check_before_tool_call(projected_usage)
+        self._reserve_tool_calls([self.tool_calls[i] for i in self.function_indices])
 
         try:
             async with aclosing(self._run_strategy()) as events:
@@ -678,6 +953,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             self._raise_if_submission_exhausted()
 
             self._apply_retry_wins()
+            # Before the deferred calls are closed for the final result, so a refused output leaves them pending.
+            await self._refuse_output_while_pending()
             async with aclosing(self._finalize_deferred()) as events:
                 async for event in events:
                     yield event
@@ -686,7 +963,14 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             if self.final_result is not None and not isinstance(self.final_result.output, DeferredToolRequests):
                 self._apply_retry_wins()
             self._raise_if_submission_exhausted()
+            # After the deferred calls are resolved, so a tool a handler approved inline that submitted is covered.
+            for part, refusal in self.refused_submissions:
+                self.output_parts[self.output_parts.index(part)] = dataclasses.replace(part, content=refusal)
+            await self._refuse_output_while_pending()
+            self.ctx.deps.in_flight._record_refusal(self.refused_for)  # pyright: ignore[reportPrivateUsage]
         finally:
+            if self.tool_call_reservation is not None:
+                self.tool_call_reservation.release_all()
             # Each submission is taken by the call that made it. Drop any a call made without settling
             # (it raised, or a sibling did), so a later step can't mistake them for its own. Not done
             # up front: Code Mode's eager execution submits while the response is still streaming.
@@ -703,7 +987,9 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
 
     # --- Output tool helpers ------------------------------------------------
 
-    def _status_part(self, call: _messages.ToolCallPart, content: str) -> _messages.ToolReturnPart:
+    def _status_part(
+        self, call: _messages.ToolCallPart, content: str, *, outcome: Literal['success', 'skipped'] = 'success'
+    ) -> _messages.ToolReturnPart:
         """Build a status `ToolReturnPart` for an output tool call (success or skip). No side effects."""
         return _messages.ToolReturnPart(
             tool_name=call.tool_name,
@@ -711,6 +997,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             tool_call_id=call.tool_call_id,
             tool_kind=call.tool_kind,
             ui_visibility=call.ui_visibility,
+            outcome=outcome,
         )
 
     def _record_output_part(
@@ -734,6 +1021,17 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         rather than raised inline so the caller can decide whether to re-raise (no other output
         produced a valid result) or absorb it as a skip.
         """
+        if (pending := await self._pending(call)) is not None:
+            # Refused before it runs, so an output function with side effects doesn't run for an output not used.
+            refusal = _output.build_retried_tool_return(
+                exceptions.ModelRetry(pending.refusal(call.tool_name)),
+                tool_name=call.tool_name,
+                tool_call_id=call.tool_call_id,
+                tool_kind=call.tool_kind,
+                ui_visibility=call.ui_visibility,
+                cause='unavailable_tool',
+            )
+            return _OutputCallResult(call=call, retry_part=refusal)
         max_output_retries = self.ctx.deps.max_output_retries
         try:
             validated = await self.tool_manager.validate_output_tool_call(call, schema=self.schema)
@@ -742,8 +1040,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             # Defensive: an output tool is always present in the toolset, so the `None` fallback to
             # the agent-level budget isn't expected in normal operation.
             max_retries = tool.max_retries if tool is not None else max_output_retries
-            wrapped = exceptions.UnexpectedModelBehavior(f'Exceeded maximum output retries ({max_retries})')
-            wrapped.__cause__ = e.__cause__ or e
+            wrapped = output_tool_retries_exceeded(e, call.tool_name, max_retries)
             return _OutputCallResult(call=call, args_valid=False, raise_exc=wrapped)
 
         if not validated.args_valid:
@@ -767,8 +1064,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             result_data: Any = await self.tool_manager.execute_output_tool_call(validated, schema=self.schema)
         except exceptions.UnexpectedModelBehavior as e:
             max_retries = validated.tool.max_retries if validated.tool else max_output_retries
-            wrapped = exceptions.UnexpectedModelBehavior(f'Exceeded maximum output retries ({max_retries})')
-            wrapped.__cause__ = e.__cause__ or e
+            wrapped = output_tool_retries_exceeded(e, call.tool_name, max_retries)
             return _OutputCallResult(call=call, args_valid=True, raise_exc=wrapped)
         except ToolRetryError as e:
             self.output_retries_increment += 1
@@ -792,11 +1088,12 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             for event in self._emit_winning_output(call):
                 yield event
         elif self.final_result is not None:
-            part = self._status_part(call, OUTPUT_SKIPPED_FINAL_ALREADY_PROCESSED)
+            part = self._status_part(call, OUTPUT_SKIPPED_FINAL_ALREADY_PROCESSED, outcome='skipped')
             for event in self._record_output_part(call, part, args_valid=None):
                 yield event
         else:
-            r = await self._run_output_tool_call(call)
+            async with self.tool_manager.acquire_tool_call_capacity(call.tool_name):
+                r = await self._run_output_tool_call(call)
             if r.raise_exc is not None:
                 self.ctx.state.output_retries_used += self.output_retries_increment
                 self.ctx.state.check_incomplete_tool_call()  # pragma: lax no cover
@@ -846,6 +1143,13 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             return
         if submission.exhausted is not None and self.submission_exhausted is None:
             self.submission_exhausted = submission.exhausted
+        if submission.status == 'refused':
+            if isinstance(part, _messages.ToolReturnPart) and part.outcome == 'success':
+                assert submission.refusal is not None
+                self.refused_submissions.append((part, submission.refusal))
+                if submission.refused_for is not None:
+                    self.refused_for = submission.refused_for
+            return
         if submission.status != 'accepted':
             return
         if not (isinstance(part, _messages.ToolReturnPart) and part.outcome == 'success'):
@@ -880,6 +1184,11 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         ):
             raise exceptions.IncompleteToolCall(_output.incomplete_tool_call_message(self.ctx.state.last_max_tokens))
 
+    def _release_unrun_call(self, call: _messages.ToolCallPart) -> None:
+        """Release `call`'s reservation once it's settled without running, so other runs sharing the usage stop counting it."""
+        if self.tool_call_reservation is not None:
+            self.tool_call_reservation.release(call.tool_call_id)
+
     def _skip_function_call(self, call: _messages.ToolCallPart) -> Iterator[_messages.HandleResponseEvent]:
         """Record a 'not executed' stub for a call skipped because a final result was already processed.
 
@@ -887,11 +1196,13 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         `_record_output_part` does for a skipped output tool, so event-stream consumers (e.g. UI adapters)
         see the same result the message history records.
         """
+        self._release_unrun_call(call)
         part = _messages.ToolReturnPart(
             tool_name=call.tool_name,
             content=TOOL_SKIPPED_FINAL_ALREADY_PROCESSED,
             tool_call_id=call.tool_call_id,
             ui_visibility=call.ui_visibility,
+            outcome='skipped',
         )
         self.output_parts.append(part)
         yield _messages.FunctionToolCallEvent(call)
@@ -922,7 +1233,12 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             try:
                 if isinstance(deferred_result, ToolApproved):
                     metadata = self.tool_call_metadata.get(call.tool_call_id) if self.tool_call_metadata else None
-                    validated = await self._validate_approved_call(call, approved=deferred_result, metadata=metadata)
+                    validated = await self._validate_approved_call(
+                        call,
+                        approved=deferred_result,
+                        metadata=metadata,
+                        answered_by=self.tool_call_answered_by.get(call.tool_call_id),
+                    )
                 else:
                     validated = await self.tool_manager.validate_tool_call(call)
             except exceptions.UnexpectedModelBehavior:
@@ -933,21 +1249,96 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             validated_calls[call.tool_call_id] = validated
             yield _messages.FunctionToolCallEvent(call, args_valid=validated.args_valid)
 
+    def _gate_binding(self, call: _messages.ToolCallPart) -> str | None:
+        tool = (self.tool_manager.tools or {}).get(call.tool_name)
+        if tool is None or (group := gate_group_of(tool)) is None:
+            return None
+        history = self.ctx.state.message_history
+        index = last_response_index(history)
+        assert index is not None
+        response = history[index]
+        assert isinstance(response, _messages.ModelResponse)
+        # Distinct capabilities or toolsets can be offered through gate tools of the same name.
+        invocation = (
+            group.namespace,
+            response.run_id,
+            response.timestamp.isoformat(),
+            call.tool_call_id,
+            call.tool_name,
+            call.args_as_dict(),
+        )
+        return hashlib.sha256(json.dumps(invocation, sort_keys=True).encode()).hexdigest()
+
+    async def _present_requests(self, requests: DeferredToolRequests) -> DeferredToolRequests:
+        # Keep the original gate calls in the execution queue and history. Only project the request sent to the app.
+        metadata = requests.metadata.copy()
+        validated = requests.validated_args.copy()
+
+        async def present(call: _messages.ToolCallPart, *, approval: bool) -> _messages.ToolCallPart:
+            binding = self._gate_binding(call)
+            if binding is None:
+                return call
+            assert self.tool_manager.tools is not None and self.tool_manager.ctx is not None
+            tool = self.tool_manager.tools[call.tool_name]
+            group = gate_group_of(tool)
+            assert group is not None
+            if approval:
+                metadata[call.tool_call_id] = {
+                    **metadata.get(call.tool_call_id, {}),
+                    GATED_INVOCATION_KEY: binding,
+                    GATE_TOOL_KEY: call.tool_name,
+                    GATE_NAMESPACE_KEY: group.namespace,
+                }
+            projected, server_args = project_gated_call(
+                call,
+                tool,
+                self.tool_manager._deferred_inner_args.get(call.tool_call_id),  # pyright: ignore[reportPrivateUsage]
+            )
+            validated[call.tool_call_id] = deepcopy(server_args)
+            return projected
+
+        return dataclasses.replace(
+            requests,
+            approvals=[await present(c, approval=True) for c in requests.approvals],
+            calls=[await present(c, approval=False) for c in requests.calls],
+            metadata=metadata,
+            validated_args=validated,
+        )
+
     async def _validate_approved_call(
         self,
         call: _messages.ToolCallPart,
         *,
         approved: ToolApproved,
         metadata: dict[str, Any] | None,
+        answered_by: str | None,
     ) -> ValidatedToolCall[DepsT]:
         """Validate an approved tool call, applying any handler-supplied `override_args`.
 
         Shared by the upfront function-call validation and the inline deferred-resolution path.
         """
+        binding = self._gate_binding(call)
+        supplied = (metadata or {}).get(GATED_INVOCATION_KEY)
+        # An approval built from the request carries its binding, which must match: it can't move to a changed call
+        # or another capability or toolset. One built by ID alone is the application's, as it is for any tool.
+        if supplied is not None and supplied != binding:
+            raise exceptions.UserError(
+                'The approval was built for a different gated call: the call in the history, or the capability or '
+                'toolset it reaches, changed since the request was built.'
+            )
+        if binding is not None and approved.override_args is not None:
+            raise exceptions.UserError(
+                "`override_args` isn't supported for a call through a gate tool: approve or deny the call as the "
+                'model made it.'
+            )
         validate_call = call
         if approved.override_args is not None:
             validate_call = dataclasses.replace(call, args=approved.override_args)
-        return await self.tool_manager.validate_tool_call(validate_call, approved=True, metadata=metadata)
+        validated = await self.tool_manager.validate_tool_call(validate_call, approved=True, metadata=metadata)
+        if answered_by is None:
+            return validated
+        # Carried on the call's context for the `execute_tool` span, which a denied call never opens.
+        return dataclasses.replace(validated, ctx=dataclasses.replace(validated.ctx, _answered_by=answered_by))
 
     async def _run_function_calls(
         self, calls: list[_messages.ToolCallPart]
@@ -984,18 +1375,37 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 if self._is_retry_wins_trigger(part, kind=kind):
                     self.retry_wins_triggered = True
 
+    async def _call_tool_stamped(
+        self,
+        tool_call: ValidatedToolCall[DepsT] | _messages.ToolCallPart,
+        *,
+        tool_call_result: DeferredToolResult | None,
+    ) -> _FunctionCallResult:
+        """Run the call, and stamp who answered it, if anyone, on its return so the history and the result event agree."""
+        tool_parts, user_content = await self._call_tool(tool_call, tool_call_result=tool_call_result)
+        call = tool_call.call if isinstance(tool_call, ValidatedToolCall) else tool_call
+        if (answerer := self.tool_call_answered_by.get(call.tool_call_id)) is not None:
+            tool_parts = [
+                dataclasses.replace(part, answered_by=answerer) if isinstance(part, _messages.ToolReturnPart) else part
+                for part in tool_parts
+            ]
+        return tool_parts, user_content
+
     async def _call_tool(
         self,
         tool_call: ValidatedToolCall[DepsT] | _messages.ToolCallPart,
         *,
         tool_call_result: DeferredToolResult | None,
-    ) -> tuple[_FunctionCallParts, str | Sequence[_messages.UserContent] | None]:
+    ) -> _FunctionCallResult:
+        claim_run_work_task()
         if isinstance(tool_call, ValidatedToolCall):
             validated = tool_call
             call = tool_call.call
         else:
             validated = None
             call = tool_call
+        if not isinstance(tool_call_result, ToolApproved | None):
+            self._release_unrun_call(call)
 
         tool_result: Any
         try:
@@ -1078,23 +1488,6 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             )
         return parts, tool_user_content
 
-    def _tool_user_part(
-        self, call: _messages.ToolCallPart, content: str | Sequence[_messages.UserContent]
-    ) -> _messages.ModelRequestPart:
-        """The user-channel part for a tool's `ToolReturn.content`, held to its owning capability's authority.
-
-        A tool a capability contributes speaks with no more authority than the capability, as what it enqueues does: at
-        `'none'`, its content is data naming the capability.
-        """
-        part = _messages.UserPromptPart(content=content)
-        tool_def = self.tool_manager.get_tool_def(call.tool_name)
-        capability_id = None if tool_def is None else tool_def.capability_id
-        run_ctx = self.tool_manager.ctx
-        owner = None if capability_id is None or run_ctx is None else run_ctx.capabilities.get(capability_id)
-        if owner is None or capability_id is None:
-            return part
-        return within_ceiling(part, capability_id, owner._effective_authority)  # pyright: ignore[reportPrivateUsage]
-
     def _segment_calls(
         self, indices: list[int], tool_calls: list[_messages.ToolCallPart], *, mode: ParallelExecutionMode
     ) -> list[list[int]]:
@@ -1114,19 +1507,31 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         tool_parts, tool_user_content = result
         results.function_parts[index] = tool_parts
         if tool_user_content:
-            results.user_parts[index] = self._tool_user_part(call, tool_user_content)
+            results.user_parts[index] = tool_user_parts(self.tool_manager, call, tool_user_content)
 
     def _append_remaining_parts(self, results: _CallResults) -> None:
         """Append every call's parts still in `results` to `output_parts` in emission order, then their user content."""
         self._prune_reveals(results)
         for index in sorted(results.function_parts):
             self.output_parts.extend(results.function_parts[index])
-        self.output_parts.extend([results.user_parts[index] for index in sorted(results.user_parts)])
+        self.output_parts.extend(chain.from_iterable(results.user_parts[index] for index in sorted(results.user_parts)))
 
     def _prune_reveals(self, results: _CallResults) -> None:
         """Drop the duplicate reveals in `results`, unless that was already done."""
         if not results.reveals_pruned:
-            _prune_duplicate_tool_reveals(results.function_parts, self.ctx.deps.discovered_tool_names)
+            # Imported here: the toolsets package imports this module's dependencies.
+            from .toolsets._tool_search import removed_tool_names
+
+            revealing = any(
+                isinstance(part, _messages.ToolAvailabilityDeltaPart)
+                for parts in results.function_parts.values()
+                for part in parts
+            )
+            _prune_duplicate_tool_reveals(
+                results.function_parts,
+                self.ctx.deps.discovered_tool_names,
+                removed_tool_names(self.ctx.state.message_history) if revealing else set(),
+            )
             results.reveals_pruned = True
 
     async def _call_tools(
@@ -1139,6 +1544,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         deferred_metadata: dict[str, dict[str, Any]],
         deferred_validated_args: dict[str, dict[str, Any]],
     ) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
+        _record_supplied_denials(self.tool_manager, tool_calls, tool_call_results)
         results = _CallResults()
         mode = self.tool_manager.get_parallel_execution_mode()
         ordered_events = mode == 'parallel_ordered_events'
@@ -1179,7 +1585,11 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 except BaseException as e:
                     # Cancel any still-running sibling tasks so they don't become orphaned asyncio tasks
                     # when cancellation or an exception (e.g. RuntimeError) propagates out of `_settle_call`.
-                    await cancel_and_drain(*tasks_by_index.values(), msg=_cancel_message(e))
+                    await cancel_and_drain(
+                        *tasks_by_index.values(),
+                        msg=_cancel_message(e),
+                        already_cancelled=self.ctx.deps.cancellation.issued_tasks(),
+                    )
                     self._record_completed_calls(tasks_by_index, tool_calls, results)
                     # Drop task owners from the escaping traceback after preserving partial results.
                     tasks_by_index.clear()
@@ -1220,13 +1630,25 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         for index in segment:
             call = tool_calls[index]
             tasks_by_index[index] = asyncio.create_task(
-                self._call_tool(
+                self._call_tool_with_capacity(
+                    call.tool_name,
                     validated_calls.get(call.tool_call_id, call),
                     tool_call_result=tool_call_results.get(call.tool_call_id),
                 ),
                 name=call.tool_name,
             )
         return tasks_by_index
+
+    async def _call_tool_with_capacity(
+        self,
+        tool_name: str,
+        call: ValidatedToolCall[DepsT] | _messages.ToolCallPart,
+        *,
+        tool_call_result: DeferredToolResult | None,
+    ) -> _FunctionCallResult:
+        """Call a tool once the run's tool-concurrency limit has room for it."""
+        async with self.tool_manager.acquire_tool_call_capacity(tool_name):
+            return await self._call_tool_stamped(call, tool_call_result=tool_call_result)
 
     def _settle_call(
         self,
@@ -1341,6 +1763,61 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         self.output_parts[idx] = dataclasses.replace(self.winning_output_part, content=RETRY_WINS)
         self.final_result = None
 
+    async def _pending(self, call: _messages.ToolCallPart | None = None) -> PendingOutput | None:
+        """What an output can't be used without right now; `None` for an output `run_stream()` already committed.
+
+        With `call`, checked for that output tool call as it runs, so alongside its siblings: the context carries its
+        `tool_call_id`, which tells a durable engine that its tool steps may still be starting.
+        """
+        if self.final_result_was_set_externally:
+            return None
+        run_context = self.tool_manager.ctx
+        assert run_context is not None  # A step's tool manager is always bound to the run.
+        if call is not None:
+            run_context = dataclasses.replace(run_context, tool_call_id=call.tool_call_id)
+        pending = await pending_output(self.ctx.deps, run_context)
+        if pending is not None and pending.refused_for is not None:
+            self.refused_for = pending.refused_for
+        return pending
+
+    async def _refuse_output_while_pending(self) -> None:
+        """Refuse the winning output if work the run waits for was started, or content queued, after it was made.
+
+        An output tool call is refused before it runs when that's already the case (`_run_output_tool_call`). This
+        catches the rest: work a sibling call in the same response started, and an output a function tool submitted
+        with `RunContext.submit_output`. The model gets a free `'unavailable_tool'` retry, as a sibling's retry wins
+        over the output (retry-wins). A submitting function's return is kept, with its content replaced as
+        retry-wins does, so it isn't presented as a call to make again.
+
+        The first refusal goes back at once, so the model can do something else meanwhile. The registry holds the
+        request after a second refusal in a row for work still pending (`InFlightRegistry._record_refusal`), as
+        refusals are free and repeating them would be an unbounded retry loop.
+        Doesn't apply to an output `run_stream()` already committed, which checks before committing.
+        """
+        if self.final_result is None or isinstance(self.final_result.output, DeferredToolRequests):
+            return
+        if (pending := await self._pending()) is None:
+            return
+        part = self.winning_output_part
+        assert part is not None
+        submitted = all(self.tool_calls[i].tool_call_id != part.tool_call_id for i in self.output_indices)
+        message = pending.refusal(None if submitted else part.tool_name)
+        refusal = (
+            dataclasses.replace(part, content=message)
+            if submitted
+            else _output.build_retried_tool_return(
+                exceptions.ModelRetry(message),
+                tool_name=part.tool_name,
+                tool_call_id=part.tool_call_id,
+                tool_kind=part.tool_kind,
+                ui_visibility=part.ui_visibility,
+                cause='unavailable_tool',
+            )
+        )
+        self.output_parts[self.output_parts.index(part)] = refusal
+        self.winning_output_part = refusal
+        self.final_result = None
+
     async def _finalize_deferred(self) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
         """Stub, collect, or inline-resolve deferred (`external`/`unapproved`) tool calls."""
         # Collect deferred calls (unless they were already included in the run because results were provided).
@@ -1360,8 +1837,13 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 # tool-call order as `run()` reports them.
                 _with_deferred_tool_requests(
                     self.final_result.output,
-                    _deferred_tool_requests(
-                        self.deferred_calls, self.deferred_metadata, self.deferred_validated_args, order=self.tool_calls
+                    await self._present_requests(
+                        _deferred_tool_requests(
+                            self.deferred_calls,
+                            self.deferred_metadata,
+                            self.deferred_validated_args,
+                            order=self.tool_calls,
+                        )
                     ),
                     order=self.tool_calls,
                 )
@@ -1383,6 +1865,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 content=DEFERRED_CALL_FINAL_ALREADY_PROCESSED,
                 tool_call_id=call.tool_call_id,
                 ui_visibility=call.ui_visibility,
+                outcome='skipped',
             )
             self.output_parts.append(part)
             yield _messages.FunctionToolResultEvent(part)
@@ -1446,8 +1929,10 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
 
     async def _execute_tool_call(self, validated: ValidatedToolCall[DepsT]) -> Any:
         """Execute a validated call, remembering it when its tool defers it as a question."""
+        reservation = self.tool_call_reservation
         try:
-            return await self.tool_manager.execute_tool_call(validated)
+            with reservation.running(validated.call) if reservation is not None else nullcontext():
+                return await self.tool_manager.execute_tool_call(validated)
         except exceptions.CallDeferred as e:
             if e.kind == 'question':
                 self.question_calls[validated.call.tool_call_id] = validated
@@ -1517,37 +2002,20 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         # The run's `conversation` is built from its own record of the messages it appended, so it gets the copy too.
         self.ctx.state.appended_messages.replace(response, shown)
 
-    async def _resolve_deferred_calls(self) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
-        """Resolve collected deferred calls via capability handlers, else set the `DeferredToolRequests` result."""
-        self._show_private_deferred_calls_redacted()
-        # Deferred calls are returned to the caller and later matched back to results by `tool_call_id`.
-        # Duplicate ids would make that matching ambiguous, so reject them before handing the requests out.
-        if duplicate_ids := _duplicate_tool_call_ids(
-            [call for bucket in _DEFERRED_BUCKETS for call in self.deferred_calls[bucket]]
-        ):
-            raise exceptions.UnexpectedModelBehavior(
-                f'Deferred tool calls must have unique tool_call_id values; duplicate ids: {duplicate_ids}'
-            )
-
-        deferred_tool_requests: DeferredToolRequests | None = _deferred_tool_requests(
-            self.deferred_calls, self.deferred_metadata, self.deferred_validated_args, order=self.tool_calls
-        )
-
-        # Emit the batch of deferred requests so stream consumers can observe the pending
-        # interactions without coupling to the resolution handler. (Each deferred call already
-        # emitted its own `FunctionToolCallEvent`.)
-        yield _messages.DeferredToolRequestsEvent(deferred_tool_requests)
-
-        # Let capability handlers resolve deferred calls inline (one shot).
-        # Results are fed back through the existing tool-execution pipeline so that
-        # approvals, denials, retries, and ToolReturn unwrapping all behave identically
-        # to the UserPromptNode resume path.
-        handler_results = await self.tool_manager.resolve_deferred_tool_calls(deferred_tool_requests)
-        if handler_results is None:
-            self._end_on_deferred_tool_requests(deferred_tool_requests)
-            return
-        yield _messages.DeferredToolResultsEvent(handler_results)
+    async def _run_handler_results(
+        self,
+        handler_results: DeferredToolResults,
+        new_deferred_calls: dict[_DeferredBucket, list[_messages.ToolCallPart]],
+        new_deferred_metadata: dict[str, dict[str, Any]],
+        new_deferred_validated_args: dict[str, dict[str, Any]],
+    ) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
+        """Execute the calls a handler resolved, filling the `new_deferred_*` mappings with the ones that defer again."""
         handler_tool_call_results = handler_results.to_tool_call_results()
+        # A call this handler resolves is attributed only by this resolution: an earlier answerer of the same call
+        # (say, the approver of a tool that then asked a question) mustn't carry over to an answer that names none.
+        for tool_call_id in handler_tool_call_results:
+            self.tool_call_answered_by.pop(tool_call_id, None)
+        self.tool_call_answered_by.update(handler_results.answered_by)
         resolved_calls = [
             call
             for call in [
@@ -1566,7 +2034,10 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             call_metadata = handler_results.metadata.get(call.tool_call_id)
             try:
                 handler_validated_calls[call.tool_call_id] = await self._validate_approved_call(
-                    call, approved=handler_result, metadata=call_metadata
+                    call,
+                    approved=handler_result,
+                    metadata=call_metadata,
+                    answered_by=handler_results.answered_by.get(call.tool_call_id),
                 )
             except exceptions.UnexpectedModelBehavior:  # pragma: no cover
                 # Defensive: only reached if the handler's override_args fail validation after
@@ -1575,9 +2046,12 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 yield _messages.FunctionToolCallEvent(call, args_valid=False)
                 raise
 
-        new_deferred_calls: dict[_DeferredBucket, list[_messages.ToolCallPart]] = defaultdict(list)
-        new_deferred_metadata: dict[str, dict[str, Any]] = {}
-        new_deferred_validated_args: dict[str, dict[str, Any]] = {}
+        # The calls the handler approved run now, so they count against `tool_calls_limit` up front, as they do
+        # when approved on resume.
+        self._reserve_tool_calls(
+            [call for call in resolved_calls if isinstance(handler_tool_call_results[call.tool_call_id], ToolApproved)]
+        )
+
         async with aclosing(
             self._call_tools(
                 resolved_calls,
@@ -1586,6 +2060,64 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 deferred_calls=new_deferred_calls,
                 deferred_metadata=new_deferred_metadata,
                 deferred_validated_args=new_deferred_validated_args,
+            )
+        ) as events:
+            async for event in events:
+                yield event
+
+    async def _resolve_deferred_calls(self) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
+        """Resolve collected deferred calls via capability handlers, else set the `DeferredToolRequests` result."""
+        self._show_private_deferred_calls_redacted()
+        # Deferred calls are returned to the caller and later matched back to results by `tool_call_id`.
+        # Duplicate ids would make that matching ambiguous, so reject them before handing the requests out.
+        if duplicate_ids := _duplicate_tool_call_ids(
+            [call for bucket in _DEFERRED_BUCKETS for call in self.deferred_calls[bucket]]
+        ):
+            raise exceptions.UnexpectedModelBehavior(
+                f'Deferred tool calls must have unique tool_call_id values; duplicate ids: {duplicate_ids}'
+            )
+
+        deferred_tool_requests: DeferredToolRequests | None = await self._present_requests(
+            _deferred_tool_requests(
+                self.deferred_calls, self.deferred_metadata, self.deferred_validated_args, order=self.tool_calls
+            )
+        )
+
+        # Emit the batch of deferred requests so stream consumers can observe the pending
+        # interactions without coupling to the resolution handler. (Each deferred call already
+        # emitted its own `FunctionToolCallEvent`.)
+        yield _messages.DeferredToolRequestsEvent(deferred_tool_requests)
+
+        # Let capability handlers resolve deferred calls inline (one shot).
+        # Results are fed back through the existing tool-execution pipeline so that
+        # approvals, denials, retries, and ToolReturn unwrapping all behave identically
+        # to the UserPromptNode resume path.
+        # The chain runs as a task so that, once a handler's wait is announced, events reach stream
+        # consumers while the run is suspended in it. Without a wait they are drained after the chain, as always.
+        resolve = asyncio.create_task(
+            self.tool_manager.resolve_deferred_tool_calls(
+                deferred_tool_requests,
+                bridged_calls=[call for bucket in _DEFERRED_BUCKETS for call in self.deferred_calls[bucket]],
+            ),
+            name='resolve_deferred_tool_calls',
+        )
+        try:
+            async with aclosing(_iter_buffered_once_waiting(resolve, self.ctx.state.event_stream_buffer)) as items:
+                async for item in items:
+                    yield item
+            handler_results = await resolve
+        finally:
+            await cancel_and_drain(resolve)
+        if handler_results is None:
+            self._end_on_deferred_tool_requests(deferred_tool_requests)
+            return
+        yield _messages.DeferredToolResultsEvent(handler_results)
+        new_deferred_calls: dict[_DeferredBucket, list[_messages.ToolCallPart]] = defaultdict(list)
+        new_deferred_metadata: dict[str, dict[str, Any]] = {}
+        new_deferred_validated_args: dict[str, dict[str, Any]] = {}
+        async with aclosing(
+            self._run_handler_results(
+                handler_results, new_deferred_calls, new_deferred_metadata, new_deferred_validated_args
             )
         ) as events:
             async for event in events:
@@ -1600,8 +2132,10 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             # pending batch still surfaces as the run's `DeferredToolRequests` output below.
             deferred_tool_requests = _with_deferred_tool_requests(
                 deferred_tool_requests,
-                _deferred_tool_requests(
-                    new_deferred_calls, new_deferred_metadata, new_deferred_validated_args, order=self.tool_calls
+                await self._present_requests(
+                    _deferred_tool_requests(
+                        new_deferred_calls, new_deferred_metadata, new_deferred_validated_args, order=self.tool_calls
+                    )
                 ),
             )
 
@@ -1714,6 +2248,7 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
         ordered_events = mode == 'parallel_ordered_events'
         task_indices = sorted(set(executable_indices) - results.output_results.keys())
         segments = self._segment_calls(task_indices, self.tool_calls, mode=mode)
+        _record_supplied_denials(self.tool_manager, self.tool_calls, self.calls_to_run_results)
 
         try:
             for segment in segments:
@@ -1730,7 +2265,11 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
                         elif event := self._settle_payload(*item.result(), results, ordered_events=ordered_events):
                             yield event
                 except BaseException as e:
-                    await cancel_and_drain(*tasks, msg=_cancel_message(e))
+                    await cancel_and_drain(
+                        *tasks,
+                        msg=_cancel_message(e),
+                        already_cancelled=self.ctx.deps.cancellation.issued_tasks(),
+                    )
                     self._record_completed_results(tasks, results)
                     # Drop task owners from the escaping traceback after preserving partial results.
                     tasks.clear()
@@ -1776,15 +2315,16 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
     ) -> tuple[int, _ToolCallPayload[NodeRunEndT]]:
         """Run one output or function call, returning its deferral instead of raising it."""
         call = self.tool_calls[index]
-        if self.call_kinds[index] == 'output':
-            return index, await self._run_output_tool_call(call)
-        try:
-            return index, await self._call_tool(
-                validated_calls.get(call.tool_call_id, call),
-                tool_call_result=self.calls_to_run_results.get(call.tool_call_id),
-            )
-        except (exceptions.CallDeferred, exceptions.ApprovalRequired) as e:
-            return index, e
+        async with self.tool_manager.acquire_tool_call_capacity(call.tool_name):
+            if self.call_kinds[index] == 'output':
+                return index, await self._run_output_tool_call(call)
+            try:
+                return index, await self._call_tool_stamped(
+                    validated_calls.get(call.tool_call_id, call),
+                    tool_call_result=self.calls_to_run_results.get(call.tool_call_id),
+                )
+            except (exceptions.CallDeferred, exceptions.ApprovalRequired) as e:
+                return index, e
 
     def _settle_payload(
         self,

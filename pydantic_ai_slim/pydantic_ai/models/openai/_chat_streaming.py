@@ -112,6 +112,11 @@ class OpenAIStreamedResponse(StreamedResponse):
             if not self._has_finish_reason and not self._has_refusal and not self.cancelled:
                 # Some OpenAI-compatible providers never send a finish reason.
                 self.finish_reason = self._missing_finish_reason()
+            # Release text held back as a possible thinking tag first, so the annotations see all of the text.
+            for event in self._parts_manager.flush_text_tags():
+                if isinstance(event, PartStartEvent):
+                    self._start_content_part(event)
+                yield event
             for event in self._flush_pending_chat_annotations():
                 yield event
 
@@ -302,6 +307,7 @@ class OpenAIStreamedResponse(StreamedResponse):
                     UserWarning,
                 )
                 continue
+            yield from self._release_held_text()
             for event in self._parts_manager.handle_thinking_delta(
                 vendor_part_id=('reasoning', field_name, self._reasoning_generation),
                 id=field_name,
@@ -345,6 +351,16 @@ class OpenAIStreamedResponse(StreamedResponse):
         if isinstance(raw_annotations, list):
             self._pending_raw_annotations.extend(cast(list[object], raw_annotations))
 
+    def _release_held_text(self) -> Iterator[ModelResponseStreamEvent]:
+        """Release content text held back as a possible tag start, before another part starts.
+
+        Its part must be set up before the other part's vendor ID, which depends on the part boundaries, is computed.
+        """
+        for event in self._parts_manager.release_held_text():
+            if isinstance(event, PartStartEvent):
+                self._start_content_part(event)
+            yield event
+
     def _start_content_part(self, event: PartStartEvent) -> None:
         """Set up a part the `content` field starts, before its `PartStartEvent` is yielded."""
         self._advance_part_boundary('content')
@@ -361,6 +377,7 @@ class OpenAIStreamedResponse(StreamedResponse):
         This method may be overridden by subclasses of `OpenAIStreamResponse` to customize the mapping.
         """
         for dtc in choice.delta.tool_calls or []:
+            yield from self._release_held_text()
             provider_details = map_tool_call_provider_details(dtc)
             tool_call_id = dtc.id and stored_tool_call_id(
                 dtc.id,

@@ -12,19 +12,21 @@ import math
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import anyio
 from opentelemetry import context as otel_context
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, AgentRunResult, Choices, RunContext, StructuredContent
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai_harness._inherited_settings import inherited_run_settings
 from pydantic_ai_harness._models import host_instrumentation, is_request_response_model
+from pydantic_ai_harness._standalone_toolset import recording_ctx
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
-from pydantic_ai_harness._usage import has_request_room, reserved_usage_limits, run_with_count_tokens_fallback
+from pydantic_ai_harness._usage import has_request_room, limits_before_parent_request, run_with_count_tokens_fallback
 from pydantic_ai_harness.cdp_browser._client import CLOSED_ERRORS, CDPClient, CDPError, CDPSession
 from pydantic_ai_harness.cdp_browser._driver_actions import (
     ClickAction,
@@ -105,6 +107,15 @@ class _StepFailed(Exception):
         self.detail = detail
 
 
+class _StandaloneCDPBrowser(AbstractCapability[Any]):
+    """Stands in as the capability a directly registered toolset's drive span is recorded for, as no capability contributed it."""
+
+    telemetry_namespace = 'cdp_browser'
+
+
+_STANDALONE_CDP_BROWSER = _StandaloneCDPBrowser()
+
+
 class PageDriver:
     """Runs one `browser_drive` session against a live `CDPSession`."""
 
@@ -153,7 +164,7 @@ class PageDriver:
         """
         return await run_with_count_tokens_fallback(
             lambda limits: agent.run(prompt, usage=self.ctx.usage, usage_limits=limits),
-            reserved_usage_limits(self.ctx.usage_limits),
+            limits_before_parent_request(self.ctx.usage_limits),
             self.ctx.usage,
         )
 
@@ -568,19 +579,19 @@ class PageDriver:
         """
         # The configured limit is a ceiling: the model can ask for fewer steps, never more.
         limit = self.config.max_steps if max_steps is None else min(max_steps, self.config.max_steps)
-        with self.ctx.tracer.start_as_current_span('cdp_browser.drive') as span:
+        with recording_ctx(self.ctx, _STANDALONE_CDP_BROWSER).instrumentation.open_span(
+            'cdp_browser.drive',
+            attributes={'pydantic_ai.cdp_browser.drive.max_steps': limit},
+            content={'pydantic_ai.cdp_browser.drive.goal': self.goal},
+        ) as span:
             self._trace_context = otel_context.get_current()
             status, report = await self._drive(url, limit)
-            if span.is_recording():
-                span.set_attributes(
-                    {
-                        'cdp_browser.drive.status': status,
-                        'cdp_browser.drive.steps': len(self._history),
-                        'cdp_browser.drive.max_steps': limit,
-                    }
-                )
-                if self.ctx.trace_include_content:
-                    span.set_attribute('cdp_browser.drive.goal', self.goal)
+            span.set_attributes(
+                {
+                    'pydantic_ai.cdp_browser.drive.status': status,
+                    'pydantic_ai.cdp_browser.drive.steps': len(self._history),
+                }
+            )
         return report
 
     async def _drive(self, url: str | None, limit: int) -> tuple[ReportStatus, str]:
