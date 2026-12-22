@@ -330,6 +330,8 @@ async def test_for_run_warns_when_it_reads_or_changes_state() -> None:
             "`StartsFromState.seed` shouldn't be used in `for_run`. Capability state lives on the run, held for each capability instance, and the run can copy the instance `for_run` returns, such as when it merges capabilities with the same `id`, so the copy the hooks run on wouldn't see it. Set up state in `before_run`, `on_activate` or another hook, and keep values `for_run` computes as fields on the instance it returns. This will raise a `UserError` in the next major version."
         ]
     )
+    # It points at the `for_run` that read the state.
+    assert [warning.filename for warning in warned] == [__file__]
 
 
 @dataclass
