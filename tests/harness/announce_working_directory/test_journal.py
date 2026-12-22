@@ -10,29 +10,16 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.tools import RunContext
 from pydantic_ai_harness import AnnounceWorkingDirectory
-from pydantic_ai_harness.announce_working_directory import _capability
 from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
 
 
-async def test_the_line_survives_a_tool_unit_and_a_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    journal: dict[tuple[str, int], object] = {}
+async def test_the_line_survives_a_tool_unit_and_a_recovery(tmp_path: Path) -> None:
     lines: list[list[str]] = []
-    asked: list[str | None] = []
     tool_runs: list[str] = []
     crash = True
-    # One instance for both attempts, as a worker's agent would hold: the recovery must not see the first attempt's line.
+    # One instance for every run, as a worker's agent would hold: no run may see another run's line.
     announce = AnnounceWorkingDirectory[None]()
-
-    # The durable workspace remembers its directory once journaled, so the asks are counted where the line is worked out.
-    ask = _capability._ask_working_directory  # pyright: ignore[reportPrivateUsage]
-
-    async def counting_ask(ctx: RunContext[None]) -> str | None:
-        asked.append(line := await ask(ctx))
-        return line
-
-    monkeypatch.setattr(_capability, '_ask_working_directory', counting_ask)
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         parts = info.model_request_parameters.instruction_parts or []
@@ -43,12 +30,12 @@ async def test_the_line_survives_a_tool_unit_and_a_recovery(tmp_path: Path, monk
             raise RuntimeError('worker crashed')
         return ModelResponse(parts=[TextPart('done')])
 
-    def build() -> Agent[None, str]:
+    def build(journal: dict[tuple[str, int], object], working_dir: Path) -> Agent[None, str]:
         agent = Agent(
             FunctionModel(model),
             name='announce_working_directory_journal',
             deps_type=type(None),
-            capabilities=[LocalWorkspace(tmp_path), announce, JournalDurability(journal)],
+            capabilities=[LocalWorkspace(working_dir), announce, JournalDurability(journal)],
         )
 
         @agent.tool_plain
@@ -58,20 +45,29 @@ async def test_the_line_survives_a_tool_unit_and_a_recovery(tmp_path: Path, monk
 
         return agent
 
-    line = f'The working directory is "{tmp_path.resolve()}".'
+    first_dir, second_dir = tmp_path / 'first', tmp_path / 'second'
+    first_dir.mkdir()
+    second_dir.mkdir()
+    first_line = f'The working directory is "{first_dir.resolve()}".'
+    second_line = f'The working directory is "{second_dir.resolve()}".'
+    journal: dict[tuple[str, int], object] = {}
 
     # The worker crashes on the request after the tool unit, which still carries the line worked out before it.
     with pytest.raises(RuntimeError, match='worker crashed'):
-        await build().run('go')
-    assert lines == [[line], [line]]
-    assert asked == [line]
+        await build(journal, first_dir).run('go')
+    assert lines == [[first_line], [first_line]]
 
     crash = False
-    result = await build().run('go')
+    result = await build(journal, first_dir).run('go')
 
     assert result.output == 'done'
-    # The recovery took the first response and the tool call from the journal, worked the line out again once rather
-    # than reusing the first attempt's, and sent it on the request that crashed.
+    # The recovery took the first response, the workspace's answer and the tool call from the journal, and sent the
+    # line on the request that crashed.
     assert tool_runs == ['probe']
-    assert lines == [[line], [line], [line]]
-    assert asked == [line, line]
+    assert lines == [[first_line], [first_line], [first_line]]
+
+    # A new run in another directory works its own line out, rather than reusing the line the earlier run kept.
+    lines.clear()
+    result = await build({}, second_dir).run('go')
+    assert result.output == 'done'
+    assert lines == [[second_line], [second_line]]
