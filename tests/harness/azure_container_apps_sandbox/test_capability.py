@@ -122,6 +122,14 @@ async def test_the_run_closes_the_client_it_opened_and_keeps_the_sandbox(fake_az
     assert len(fake_azure.groups) > 1 and all(group.closed for group in fake_azure.groups)
     assert fake_azure.deleted == []
 
+    # Calling get_sandbox() on a post-run backend with an owned client fails fast instead of returning a closed client.
+    from pydantic_ai_harness._workspace import innermost_backend
+
+    backend = innermost_backend(result.workspace)
+    assert isinstance(backend, AzureContainerAppsSandboxBackend)
+    with pytest.raises(UserError, match='Cannot return a live SandboxClient'):
+        await backend.get_sandbox()
+
 
 async def test_the_run_leaves_a_supplied_client_open(fake_azure: FakeAzure) -> None:
     group = fake_azure.group()

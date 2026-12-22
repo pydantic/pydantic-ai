@@ -14,7 +14,7 @@ import pytest
 from azure.containerapps.sandbox.aio import SandboxGroupClient
 from azure.containerapps.sandbox.models import ExecResult
 from azure.core.credentials import AccessToken
-from azure.core.exceptions import ResourceNotFoundError, ServiceRequestError
+from azure.core.exceptions import HttpResponseError, ResourceNotFoundError, ServiceRequestError, ServiceResponseError
 from azure.core.pipeline.transport import AsyncHttpTransport
 from azure.core.rest import AsyncHttpResponse, HttpRequest
 
@@ -268,11 +268,55 @@ class TestCreate:
         assert directory.is_dir()
         await backend.aclose()
 
+        # A 409 during pending working_dir creation resumes once and succeeds; persistent 409 becomes WorkspaceError.
+        dir2 = fake_azure.root / 'work2'
+        backend2 = AzureContainerAppsSandboxBackend(working_dir=str(dir2))
+        fake_azure.fail('exec', http_error(409, 'sandbox is not running'))
+        assert await backend2.working_dir() == str(dir2)
+        await backend2.aclose()
+
+        backend3 = AzureContainerAppsSandboxBackend(working_dir=str(fake_azure.root / 'work3'))
+        fake_azure.fail('exec', http_error(409, 'sandbox is not running'), http_error(409, 'sandbox is not running'))
+        with pytest.raises(WorkspaceError, match='is not running'):
+            await backend3.get_sandbox()
+        await backend3.aclose()
+
         (fake_azure.root / 'file').write_bytes(b'')
         bad = AzureContainerAppsSandboxBackend(working_dir=str(fake_azure.root / 'file' / 'work'))
         with pytest.raises(WorkspaceError, match='Could not create working_dir'):
             await bad.run(['true'])
         await bad.aclose()
+
+    async def test_ambiguous_create_reconciles_existing_sandbox_by_label(self, fake_azure: FakeAzure) -> None:
+        other_id = fake_azure.add()
+        group = fake_azure.group()
+        real_create = group.create_sandbox
+
+        async def create_then_timeout(**kwargs: Any) -> Any:
+            # Simulate Azure creating the sandbox before the response times out.
+            await real_create(**kwargs)
+            raise TimeoutError('response timed out')
+
+        group.create_sandbox = create_then_timeout
+        backend = AzureContainerAppsSandboxBackend(client=group)
+        with pytest.raises(TimeoutError):
+            await backend.get_sandbox()
+        assert len(fake_azure.sandboxes) == 2 and backend.ref is None
+
+        # Retry reconciles by label (ignoring unrelated sandboxes) instead of creating a duplicate.
+        sandbox = await backend.get_sandbox()
+        assert len(fake_azure.sandboxes) == 2 and sandbox.sandbox_id != other_id
+        assert backend.ref == _ref(sandbox.sandbox_id)
+
+        # If reconciliation listing fails, it falls back cleanly to a fresh create.
+        backend2 = AzureContainerAppsSandboxBackend()
+        fake_azure.fail('create_sandbox', TimeoutError('timed out'))
+        with pytest.raises(TimeoutError):
+            await backend2.get_sandbox()
+        fake_azure.fail('list_sandboxes', RuntimeError('list failed'))
+        await backend2.get_sandbox()
+        assert backend2.ref is not None
+        await backend2.aclose()
 
 
 class TestAttachAndLifecycle:
@@ -325,6 +369,40 @@ class TestAttachAndLifecycle:
         fake_azure.fail('ensure_running', RuntimeError('administratively disabled'))
         with pytest.raises(WorkspaceUnavailableError, match='administratively disabled'):
             await AzureContainerAppsSandboxBackend(ref=_ref(sandbox_id)).get_sandbox()
+
+    async def test_ensure_running_racing_transitional_state_keeps_polling(
+        self, fake_azure: FakeAzure, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(_backend, '_STATE_POLL_INTERVAL', 0.01)
+        sandbox_id = fake_azure.add('Suspended')
+        fake_azure.fail('ensure_running', RuntimeError("Sandbox is in unexpected state 'Starting'."))
+        backend = AzureContainerAppsSandboxBackend(ref=_ref(sandbox_id))
+        await backend.get_sandbox()
+        assert fake_azure.sandboxes[sandbox_id].resumes == 1
+        await backend.aclose()
+
+    async def test_problem_details_409_triggers_resume(self, fake_azure: FakeAzure) -> None:
+        sandbox_id = fake_azure.add('Running')
+        backend = AzureContainerAppsSandboxBackend(ref=_ref(sandbox_id))
+        await backend.get_sandbox()
+
+        req = HttpRequest('POST', 'https://management.westeurope.azuredevcompute.io/exec')
+        # ProblemDetails with `detail: sandbox is stopped` triggers resume (non-string fields ignored).
+        err = HttpResponseError(
+            message='Conflict', response=_StubResponse(req, 409, b'{"detail": "sandbox is stopped", "title": 123}')
+        )
+        fake_azure.sandboxes[sandbox_id].state = 'Suspended'
+        fake_azure.fail('exec', err)
+        assert await backend.exists('/')
+        assert fake_azure.sandboxes[sandbox_id].resumes == 1
+
+        # Non-JSON and non-object 409 responses do not crash error inspection.
+        for payload in (b'not json', b'[]'):
+            bad_json = HttpResponseError(message='Conflict', response=_StubResponse(req, 409, payload))
+            fake_azure.fail('exec', bad_json)
+            with pytest.raises(WorkspaceError):
+                await backend.exists('/')
+        await backend.aclose()
 
     async def test_suspended_sandbox_resumes_on_idle_and_on_409_conflict(
         self, fake_azure: FakeAzure, monkeypatch: pytest.MonkeyPatch
@@ -500,6 +578,12 @@ class TestClient:
             assert not fake_azure.groups[0].closed
             release.write_bytes(b'')
         assert fake_azure.groups[0].close_calls == 1
+        # Deferred close is one-shot: a later `get_sandbox()` on a standalone backend stays open until `aclose()`.
+        sandbox = await backend.get_sandbox()
+        assert not fake_azure.groups[-1].closed
+        assert (await sandbox.get()).state == 'Running'
+        await backend.aclose()
+        assert fake_azure.groups[-1].close_calls == 1
 
     async def test_trio_is_refused(self, fake_azure: FakeAzure) -> None:
         backend = AzureContainerAppsSandboxBackend()
@@ -591,7 +675,11 @@ class TestCommands:
         # Wait returning 'running' polls again until the command exits.
         assert (await backend.run('sleep 0.2; echo finished', shell=True)).stdout == 'finished\n'
 
-        failures: list[Exception] = [ServiceRequestError('connection reset'), http_error(503, 'retry')]
+        failures: list[Exception] = [
+            ServiceRequestError('connection reset'),
+            ServiceResponseError('read timeout'),
+            http_error(503, 'retry'),
+        ]
 
         async def flaky_poll(command: str, **kwargs: Any) -> ExecResult:
             if 'echo running' in command and failures:
@@ -601,6 +689,16 @@ class TestCommands:
         monkeypatch.setattr(sandbox, 'exec', flaky_poll)
         result = await backend.run(['echo', 'recovered'])
         assert not failures and result.stdout == 'recovered\n'
+
+        # Snapshot failure (nonzero exit from poll script) surfaces as WorkspaceError instead of truncated output.
+        async def fail_snapshot(command: str, **kwargs: Any) -> ExecResult:
+            if 'echo running' in command:
+                return ExecResult(exit_code=1, stdout='', stderr='disk full', execution_time_ms=0)
+            return await real_exec(command, **kwargs)
+
+        monkeypatch.setattr(sandbox, 'exec', fail_snapshot)
+        with pytest.raises(WorkspaceError, match='Could not snapshot command output'):
+            await backend.run(['echo', 'x'])
 
         # Non-transient error during polling stops the command and propagates.
         async def bad_poll(command: str, **kwargs: Any) -> ExecResult:
@@ -781,9 +879,11 @@ class TestFiles:
         (fake_azure.root / 'target').write_bytes(b'hi')
         (fake_azure.root / 'link').symlink_to(fake_azure.root / 'target')
         (fake_azure.root / 'dangling').symlink_to(fake_azure.root / 'missing_target')
+        (fake_azure.root / 'notdir_link').symlink_to(fake_azure.root / 'target' / 'child')
         backend = AzureContainerAppsSandboxBackend()
         entries = {e.name: e for e in await backend.list_dir(str(fake_azure.root))}
         assert entries['dangling'].size is None and not entries['dangling'].is_dir
+        assert entries['notdir_link'].size is None and not entries['notdir_link'].is_dir
 
         sandbox = await backend.get_sandbox()
         real_stat = sandbox.stat_file
@@ -815,19 +915,10 @@ class TestFiles:
 
         real_exec = sandbox.exec
 
-        async def bad_parent(command: str, **kwargs: Any) -> ExecResult:
-            if 'pwd -P' in command:
-                return ExecResult(exit_code=1, stdout='', stderr='cd: permission denied', execution_time_ms=0)
-            return await real_exec(command, **kwargs)  # pragma: no cover
-
-        monkeypatch.setattr(sandbox, 'exec', bad_parent)
-        with pytest.raises(PermissionError):
-            await backend.remove(str(fake_azure.root / 'f'))
-
         async def bad_rm(command: str, **kwargs: Any) -> ExecResult:
             if 'rm -rf' in command:
                 return ExecResult(exit_code=1, stdout='', stderr='rm: cannot remove: device busy', execution_time_ms=0)
-            return await real_exec(command, **kwargs)
+            return await real_exec(command, **kwargs)  # pragma: no cover
 
         monkeypatch.setattr(sandbox, 'exec', bad_rm)
         with pytest.raises(WorkspaceError, match='Could not remove'):

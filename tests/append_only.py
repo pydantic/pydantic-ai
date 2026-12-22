@@ -1098,7 +1098,13 @@ def skip_unless_installed(name: str, module: str | None) -> None:
     (`TID253`). Only a case that names its module in `requires` may be skipped: any other `ImportError` fails
     the test.
     """
-    if module is not None and importlib.util.find_spec(module) is None:  # pragma: lax no cover
+    if module is None:
+        return
+    try:
+        found = importlib.util.find_spec(module) is not None
+    except ModuleNotFoundError:  # pragma: lax no cover - missing parent namespace (e.g. `azure`)
+        found = False
+    if not found:  # pragma: lax no cover
         pytest.skip(f'`{name}` needs `{module}`, from an optional dependency group that is not installed')
 
 

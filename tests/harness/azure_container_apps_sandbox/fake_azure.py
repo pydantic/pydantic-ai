@@ -194,6 +194,16 @@ class FakeGroupClient(SandboxGroupClient):
     def get_sandbox_client(self, sandbox_id: str, **kwargs: Any) -> FakeSandboxClient:
         return FakeSandboxClient(self._fake, sandbox_id, group=self)
 
+    def list_sandboxes(self, *, labels: dict[str, str] | None = None, **kwargs: Any) -> Any:
+        async def _iter() -> Any:
+            self._fake.raise_queued('list_sandboxes')
+            for state in self._fake.sandboxes.values():
+                sbx_labels: dict[str, str] = state.create_kwargs.get('labels') or {}
+                if not labels or all(sbx_labels.get(k) == v for k, v in labels.items()):
+                    yield Sandbox({'id': state.id, 'state': state.state})
+
+        return _iter()
+
     async def delete_sandbox(self, sandbox_id: str, **kwargs: Any) -> None:
         await anyio.lowlevel.checkpoint()
         self._fake.raise_queued('delete_sandbox')
