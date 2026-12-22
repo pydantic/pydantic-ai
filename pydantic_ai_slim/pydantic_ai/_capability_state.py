@@ -69,7 +69,10 @@ as a tool, gets:
   replay or recovery writes back the same change; a unit that fails has no result to carry one, hence the rule.
   Code the call starts that outlives it, such as a task the tool doesn't await, raises a
   [`UserError`][pydantic_ai.exceptions.UserError] if it reads the state after the call has written its change back.
-  The value must be serializable by Pydantic. Two calls running at the same time that change the same state raise:
+  The value must be serializable by Pydantic. Two capabilities of the same class that both hold such state need
+  distinct `id`s, with or without durable execution: instances without an `id` aren't combined, and a tool call
+  raises a [`UserError`][pydantic_ai.exceptions.UserError] if it can't tell their values apart. Two calls running at
+  the same time that change the same state raise:
   see [`CapabilityState`][pydantic_ai.capabilities.CapabilityState]. A tool that changes such state should be
   `sequential`, unless each parallel call writes its own state.
 """
