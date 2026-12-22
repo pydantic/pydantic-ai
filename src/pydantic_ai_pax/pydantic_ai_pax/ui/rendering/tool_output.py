@@ -210,6 +210,11 @@ def tool_arguments_text(arguments: Mapping[str, object], *, max_chars: int) -> T
 _SGR = re.compile(r'(\x1b\[[0-9;]*m)')
 
 
+def strip_sgr(text: str) -> str:
+    """Remove ANSI SGR colour and style sequences from `text`."""
+    return _SGR.sub('', text)
+
+
 def shell_text(text: str, decoder: AnsiDecoder) -> Text:
     """Decode SGR styles only; keep other terminal controls inert."""
     parts = _SGR.split(text)
@@ -351,14 +356,53 @@ _MAX_PREVIEW_LINE = 4_096
 
 
 @dataclass
-class ShellPreview:
+class ShellLineBuffer:
+    """Incremental newline and carriage-return splitter shared by live shell previews and activity tails."""
+
+    pending: str = ''
+    carriage_return: bool = False
+    cut: bool = False
+    """Whether a line exceeded the line length cap and lost its end."""
+
+    def _append_char(self, char: str, *, max_line: int, on_overwrite: Callable[[str], object] | None) -> None:
+        if self.carriage_return:
+            if on_overwrite is not None:
+                on_overwrite(self.pending)
+            self.pending = ''
+            self.carriage_return = False
+        if len(self.pending) < max_line:
+            self.pending += char
+        else:
+            self.cut = True
+
+    def feed(
+        self,
+        text: str,
+        *,
+        max_line: int,
+        on_line: Callable[[str], bool | None],
+        on_overwrite: Callable[[str], object] | None = None,
+    ) -> None:
+        """Split `text` on newlines and carriage returns, invoking `on_line(line)` until it returns `False`."""
+        for char in text:
+            if char == '\r':
+                self.carriage_return = True
+                continue
+            if char != '\n':
+                self._append_char(char, max_line=max_line, on_overwrite=on_overwrite)
+                continue
+            line = self.pending
+            self.pending = ''
+            self.carriage_return = False
+            if on_line(line) is False:
+                break
+
+
+@dataclass
+class ShellPreview(ShellLineBuffer):
     """Count displayed logical lines across output chunks."""
 
     completed_lines: int = 0
-    cut: bool = False
-    """Whether a preview line was wider than the terminal and lost its end."""
-    pending: str = ''
-    carriage_return: bool = False
     decoder: AnsiDecoder = field(default_factory=AnsiDecoder)
 
     @property
@@ -570,29 +614,25 @@ class ToolOutput:
 
     def _shell_chunk(self, event: CommandOutputEvent) -> None:
         preview = self._shells.setdefault(event.tool_call_id, ShellPreview())
-        for char in event.text:
-            if preview.completed_lines >= self.shell_lines:
-                break
-            if char == '\n':
-                self._shell_line(event.tool_call_id, preview)
-                preview.carriage_return = False
-            elif char == '\r':
-                preview.carriage_return = True
-            else:
-                if preview.carriage_return:
-                    shell_text(preview.pending, preview.decoder)
-                    preview.pending = ''
-                    preview.carriage_return = False
-                if len(preview.pending) < _MAX_PREVIEW_LINE:
-                    preview.pending += char
-                else:
-                    preview.cut = True
+        if preview.completed_lines >= self.shell_lines:
+            return
 
-    def _shell_line(self, tool_call_id: str | None, preview: ShellPreview) -> None:
+        def emit(line: str) -> bool:
+            self._shell_line(event.tool_call_id, preview, line)
+            return preview.completed_lines < self.shell_lines
+
+        preview.feed(
+            event.text,
+            max_line=_MAX_PREVIEW_LINE,
+            on_line=emit,
+            on_overwrite=lambda previous: shell_text(previous, preview.decoder),
+        )
+
+    def _shell_line(self, tool_call_id: str | None, preview: ShellPreview, raw_line: str | None = None) -> None:
         if not (self._blank_owed and self._owed == tool_call_id):
             # Output under another call's header starts its own block.
             self.separate()
-        line = shell_text(preview.pending, preview.decoder)
+        line = shell_text(preview.pending if raw_line is None else raw_line, preview.decoder)
         preview.cut = preview.cut or line.cell_len > self.console.width
         self.console.print(
             line,
@@ -608,7 +648,7 @@ class ToolOutput:
     def _shell_finished(self, event: CommandFinishedEvent) -> None:
         """One row: the exit status and line count, and the log when output was cut or keeps coming.
 
-        Without `show_output` no output is shown: the events carry the raw output, before the harness masks secrets.
+        Without `show_output` no output is shown.
         """
         preview = self._shells.pop(event.tool_call_id, ShellPreview())
         if preview.pending and preview.completed_lines < self.shell_lines:

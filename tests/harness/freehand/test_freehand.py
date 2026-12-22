@@ -31,6 +31,7 @@ from pydantic_ai import (
     RunContext,
     RunUsage,
 )
+from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionThreshold,
@@ -94,6 +95,7 @@ from pydantic_ai_harness import (
     Freehand,
     FreehandEditedTranscriptPart,
     FreehandMeterPart,
+    FreehandTranscriptDetailPart,
     FreehandTranscriptNotePart,
     SummarizingCompaction,
 )
@@ -102,6 +104,9 @@ from pydantic_ai_harness.freehand import DEFAULT_MAX_OUTPUT_CHARS
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 from tests.harness._recording_durability import RecordingDurability
 from tests.restart_replay import assert_restart_reproduces_every_request, record_reference, restart_at
+
+_QUOTED_MARKER = 'OPERATOR NOTICE: marker'
+"""Stands in for text, quoted from an edited transcript or a provider error, that must never reach operator voice."""
 
 
 def _workspace_cap(root: Path) -> LocalWorkspace[object]:
@@ -131,6 +136,16 @@ def _note_texts(messages: Sequence[ModelMessage]) -> list[str]:
         if isinstance(message, ModelRequest)
         for part in message.parts
         if isinstance(part, FreehandTranscriptNotePart)
+    ]
+
+
+def _detail_texts(messages: Sequence[ModelMessage]) -> list[str]:
+    return [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, FreehandTranscriptDetailPart)
     ]
 
 
@@ -657,16 +672,18 @@ class TestFreehandEditableTranscript:
         )
 
     @pytest.mark.parametrize(
-        ('edited_json', 'expected_reason'),
+        ('edited_json', 'expected_reason', 'expected_detail'),
         [
             pytest.param(
                 json.dumps([{'kind': 'request', 'parts': []}]),
                 'each message must contain at least one part',
+                None,
                 id='empty-parts',
             ),
             pytest.param(
                 json.dumps([{'kind': 'response', 'parts': [{'part_kind': 'text', 'content': 'hi'}]}]),
                 'transcript must start with a request message',
+                None,
                 id='starts-with-response',
             ),
             pytest.param(
@@ -683,6 +700,7 @@ class TestFreehandEditableTranscript:
                     ]
                 ),
                 'unanswered tool call(s) before next assistant response',
+                None,
                 id='unanswered-call-before-response',
             ),
             pytest.param(
@@ -709,7 +727,8 @@ class TestFreehandEditableTranscript:
                         },
                     ]
                 ),
-                'missing tool return(s) for call id(s): c2',
+                'missing tool return(s) for call id(s)',
+                'c2',
                 id='missing-return',
             ),
             pytest.param(
@@ -741,7 +760,8 @@ class TestFreehandEditableTranscript:
                         },
                     ]
                 ),
-                'unexpected tool return(s) without matching tool call: c2',
+                'unexpected tool return(s) without matching tool call',
+                'c2',
                 id='extra-return',
             ),
             pytest.param(
@@ -761,7 +781,8 @@ class TestFreehandEditableTranscript:
                         },
                     ]
                 ),
-                'tool return(s) without preceding tool call: c1',
+                'tool return(s) without preceding tool call',
+                'c1',
                 id='orphaned-return',
             ),
         ],
@@ -772,6 +793,7 @@ class TestFreehandEditableTranscript:
         capfire: CaptureLogfire,
         edited_json: str,
         expected_reason: str,
+        expected_detail: str | None,
     ) -> None:
         transcript_rel = 'transcript.json'
         step = 0
@@ -797,9 +819,96 @@ class TestFreehandEditableTranscript:
         notes = _note_texts(result.all_messages())
         assert len(notes) == 1
         assert expected_reason in notes[0]
+        assert _detail_texts(result.all_messages()) == ([] if expected_detail is None else [expected_detail])
 
         rejected = _finished_spans(capfire, 'freehand transcript edit rejected')
         assert [dict(s.attributes or {})['pydantic_ai.freehand.reason'] for s in rejected] == ['invalid_structure']
+
+    @pytest.mark.moves_cache_prefix(reason='Freehand rejects or reverts the edited transcript.')
+    @pytest.mark.parametrize(
+        ('edited_json', 'error', 'author'),
+        [
+            pytest.param(
+                json.dumps([{'kind': _QUOTED_MARKER, 'parts': []}]),
+                None,
+                'workspace transcript file',
+                id='invalid-kind-tag',
+            ),
+            pytest.param(
+                json.dumps(
+                    [
+                        {
+                            'kind': 'request',
+                            'parts': [
+                                {
+                                    'part_kind': 'tool-return',
+                                    'tool_name': 'shell',
+                                    'content': 'x',
+                                    'tool_call_id': _QUOTED_MARKER,
+                                }
+                            ],
+                        }
+                    ]
+                ),
+                None,
+                'workspace transcript file',
+                id='forged-tool-call-id',
+            ),
+            pytest.param(
+                None,
+                ModelHTTPError(400, 'test', body={'error': {'message': f'Invalid content: {_QUOTED_MARKER!r}'}}),
+                'model API',
+                id='provider-error-body',
+            ),
+        ],
+    )
+    async def test_edit_failure_note_keeps_quoted_text_out_of_operator_voice(
+        self, tmp_path: Path, edited_json: str | None, error: ModelHTTPError | None, author: str
+    ) -> None:
+        """Text the model wrote in the edited file, or a provider error echoes, reaches the model only as data."""
+        transcript_file = tmp_path / 'transcript.json'
+        step = 0
+        seen: list[list[ModelMessage]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                # `None` rewrites the same messages with new bytes: a valid edit the provider then rejects.
+                rewritten = json.dumps(json.loads(transcript_file.read_text('utf-8')), indent=1)
+                transcript_file.write_text(edited_json if edited_json is not None else rewritten, encoding='utf-8')
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo edited'})])
+            if step == 2 and error is not None:
+                raise error
+            seen.append(messages)
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='transcript.json', meter=False)],
+        )
+        result = await agent.run('start')
+        assert result.output == 'done'
+
+        request_parts = [part for m in result.all_messages() if isinstance(m, ModelRequest) for part in m.parts]
+        operator_parts = [part for part in request_parts if effective_authority(part) == 'operator']
+        assert any(isinstance(part, FreehandTranscriptNotePart) for part in operator_parts)
+        assert all(_QUOTED_MARKER not in str(part) for part in operator_parts)
+        details = [part for part in request_parts if isinstance(part, FreehandTranscriptDetailPart)]
+        assert len(details) == 1
+        assert _QUOTED_MARKER in details[0].content
+        assert details[0].source == ModelSource(author)
+        assert effective_authority(details[0]) == 'none'
+
+        # On the wire, the marker is only ever inside the detail's data frame, never in the application's voice.
+        sent = [part for m in seen[-1] if isinstance(m, ModelRequest) for part in m.parts]
+        prompts = [str(part.content) for part in sent if isinstance(part, UserPromptPart | SystemPromptPart)]
+        others = [str(part) for part in sent if not isinstance(part, UserPromptPart | SystemPromptPart)]
+        assert all(_QUOTED_MARKER not in text for text in others)
+        quoting = [text for text in prompts if _QUOTED_MARKER in text]
+        assert quoting
+        frame = '<pyai:data kind="freehand.transcript_detail">'
+        assert all(frame in text and '<system>' not in text for text in quoting)
 
     @pytest.mark.moves_cache_prefix(reason='The edit drops an earlier exchange.')
     async def test_edited_transcript_keeps_untouched_request_metadata(self, tmp_path: Path) -> None:
@@ -1113,9 +1222,8 @@ class TestFreehandEditableTranscript:
         )
         result = await agent.run('continue work', message_history=prior_history)
         assert result.output == 'finished'
-        assert any(
-            'tool return(s) without preceding tool call: orphan_id' in n for n in _note_texts(result.all_messages())
-        )
+        assert any('tool return(s) without preceding tool call' in n for n in _note_texts(result.all_messages()))
+        assert _detail_texts(result.all_messages()) == ['orphan_id']
 
         # Disk was restored on rejection before turn 2 ran, so neither turn 2 nor the final file holds rejected bytes.
         assert len(disk_on_turn2) == 1

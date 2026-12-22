@@ -121,6 +121,14 @@ class CommandOutputEvent(CapabilityEvent, namespace=SHELL_EVENTS):
 
 
 @dataclass(kw_only=True)
+class CommandProgressEvent(CapabilityEvent, namespace=SHELL_EVENTS):
+    """The command's output log grew after its `CommandOutputEvent` budget was spent."""
+
+    log_bytes: int
+    """The log's size in bytes."""
+
+
+@dataclass(kw_only=True)
 class CommandFinishedEvent(CapabilityEvent, namespace=SHELL_EVENTS):
     """The tool stopped waiting for the command, which may still be running.
 

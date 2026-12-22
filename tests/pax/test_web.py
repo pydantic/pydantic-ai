@@ -1257,12 +1257,42 @@ def test_archiving_a_worktree_archives_every_session_in_it(make_web: 'MakeWeb') 
     assert listed() == ['New session']
 
 
+def _install_legacy_git_worktree_wrapper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    real_git = shutil.which('git')
+    assert real_git is not None
+    wrapper_dir = tmp_path / 'git-wrapper'
+    wrapper_dir.mkdir()
+    calls = tmp_path / 'git-wrapper.log'
+    wrapper = wrapper_dir / 'git'
+    wrapper.write_text(
+        '#!/bin/sh\n'
+        'case "$*" in\n'
+        '  *"worktree list --porcelain -z")\n'
+        '    printf "%s\\n" "rejected -z" >> "$PAX_GIT_CALLS"\n'
+        '    exit 129\n'
+        '    ;;\n'
+        '  *"worktree list --porcelain")\n'
+        '    printf "%s\\n" "retried without -z" >> "$PAX_GIT_CALLS"\n'
+        '    if [ "${PAX_GIT_REJECT_RETRY:-}" = "1" ]; then exit 129; fi\n'
+        '    ;;\n'
+        'esac\n'
+        'exec "$PAX_REAL_GIT" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv('PAX_REAL_GIT', real_git)
+    monkeypatch.setenv('PAX_GIT_CALLS', str(calls))
+    monkeypatch.setenv('PATH', f'{wrapper_dir}{os.pathsep}{os.environ.get("PATH", "")}')
+    return calls
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='A POSIX shell is required for the planted Git wrapper.')
 def test_new_session_offers_every_worktree_of_a_known_repository(
     make_web: 'MakeWeb', tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """New session lists a known repository's other worktrees before any session runs there; the sidebar does not.
 
     One whose folder was deleted behind Git's back is not offered, nor is any during a search, or when Git fails.
+    Git older than 2.36 rejects `-z`; the same listing is asserted through the retry without it.
     """
     web_ = make_web(Agent(TestModel()))
     repo, feature, deleted = tmp_path / 'repo', tmp_path / 'wt' / 'feature', tmp_path / 'wt' / 'deleted'
@@ -1280,9 +1310,16 @@ def test_new_session_offers_every_worktree_of_a_known_repository(
         return [(w['label'], w['root'], [entry['title'] for entry in w['sessions']]) for w in project['worktrees']]
 
     main = ('main', str(repo.resolve()), ['Main'])
-    assert shown('include_worktrees=true') == [main, ('feature', str(feature.resolve()), [])]
+    offered: list[tuple[str, str, list[str]]] = [main, ('feature', str(feature.resolve()), [])]
+    assert shown('include_worktrees=true') == offered
+    git_calls = _install_legacy_git_worktree_wrapper(tmp_path, monkeypatch)
+    assert shown('include_worktrees=true') == offered, 'Git older than 2.36 rejects `-z`'
     assert shown('q=') == [main], 'the sidebar lists checkouts with sessions only'
     assert shown('q=Main&include_worktrees=true') == [main]
+    assert {'rejected -z', 'retried without -z'} <= set(git_calls.read_text().splitlines())
+    monkeypatch.setenv('PAX_GIT_REJECT_RETRY', '1')
+    assert shown('include_worktrees=true') == [main]
+    monkeypatch.delenv('PAX_GIT_REJECT_RETRY')
     monkeypatch.setenv('PATH', '')
     assert shown('include_worktrees=true') == [main]
 
@@ -1357,11 +1394,15 @@ def test_new_session_checks_out_a_new_worktree(make_web: 'MakeWeb', tmp_path: Pa
     assert add({'repo': 'relative'}) == (400, "Choose a directory by its absolute path, not 'relative'.")
 
 
-def test_new_session_completes_a_typed_path_with_its_repository_worktrees(make_web: 'MakeWeb', tmp_path: Path) -> None:
+@pytest.mark.skipif(os.name == 'nt', reason='A POSIX shell is required for the planted Git wrapper.')
+def test_new_session_completes_a_typed_path_with_its_repository_worktrees(
+    make_web: 'MakeWeb', tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """New session completes a typed path to directories, listing each repository's worktrees before any session.
 
     A subfolder of a checkout is offered as itself, hidden folders only when typed, and a relative,
-    unreadable, or empty path offers nothing.
+    unreadable, or empty path offers nothing. Git older than 2.36 rejects `-z`; the same listing is
+    asserted through the retry without it.
     """
     web_ = make_web(Agent(TestModel()))
     fresh, linked = tmp_path / 'fresh', tmp_path / 'fresh-wt'
@@ -1397,6 +1438,11 @@ def test_new_session_completes_a_typed_path_with_its_repository_worktrees(make_w
     for index in range(13):
         (tmp_path / f'z{index:02}').mkdir()
     assert [name for name, _ in completed(at('z'))] == [f'z{index:02}' for index in range(12)]
+    git_calls = _install_legacy_git_worktree_wrapper(tmp_path, monkeypatch)
+    assert completed(at('fr')) == [repo, ('frozen', [('frozen', at('frozen'))])], 'Git older than 2.36 rejects `-z`'
+    assert {'rejected -z', 'retried without -z'} <= set(git_calls.read_text().splitlines())
+    [found] = web_.get(f'/api/directories?path={quote(at("fresh-"))}').json()
+    assert (at('gone'), True) in [(w['root'], w['missing']) for w in found['worktrees']]
 
 
 def test_a_bare_repository_is_not_a_worktree(tmp_path: Path) -> None:

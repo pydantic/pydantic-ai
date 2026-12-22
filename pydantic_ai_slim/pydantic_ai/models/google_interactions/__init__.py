@@ -7,7 +7,7 @@ from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import cached_property
-from typing import TYPE_CHECKING, Literal, assert_never
+from typing import Literal, assert_never
 
 import anyio
 import httpx2
@@ -16,7 +16,7 @@ from typing_extensions import TypedDict
 
 from ... import _model_errors, _utils
 from ..._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, files_outside_media_types
-from ..._http import DEFAULT_HTTP_TIMEOUT, legacy_httpx
+from ..._http import DEFAULT_HTTP_TIMEOUT, LegacyHTTPStatusError as _LegacyHTTPStatusError
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
 from ...exceptions import ModelHTTPError, UnexpectedModelBehavior, UserError
@@ -61,9 +61,11 @@ from ...native_tools import (
 )
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ...profiles.google import (
+    _IGNORED_SAMPLING_PARAMS,  # pyright: ignore[reportPrivateUsage]
     _OFFICE_DOCUMENT_MEDIA_TYPES,  # pyright: ignore[reportPrivateUsage]
     GoogleModelProfile,
     _google_cloud_rejects_office_documents,  # pyright: ignore[reportPrivateUsage]
+    _with_google_cloud_sampling_params,  # pyright: ignore[reportPrivateUsage]
     google_interactions_model_profile,
 )
 from ...providers import Provider, infer_provider
@@ -103,15 +105,6 @@ from ..google import LatestGoogleModelNames
 from ._replay import replay_step, step_index
 from ._response import JSON_OBJECT, media_kind, process_response, replay_steps
 from ._streaming import GoogleInteractionsStreamedResponse
-
-# A deprecated legacy `httpx.AsyncClient` raises its own status error, which google-genai wraps in an
-# `APIConnectionError`.
-# TODO(v3): drop this, along with legacy `httpx.AsyncClient` support.
-if TYPE_CHECKING:
-    from httpx import HTTPStatusError as _LegacyHTTPStatusError
-else:
-    # google-genai 3 doesn't require legacy `httpx`. Without it no error is its class, so `httpx2`'s stands in.
-    _LegacyHTTPStatusError = legacy_httpx.HTTPStatusError if legacy_httpx is not None else httpx2.HTTPStatusError
 
 __all__ = (
     'GoogleInteractionsModel',
@@ -155,6 +148,7 @@ class GoogleInteractionsModelSettings(ModelSettings, total=False):
 
     Sampling settings unsupported by this API (`top_k`, penalties, `logit_bias` and
     `parallel_tool_calls`) are ignored, and so is `max_retries`: the SDK has no per-request retry option.
+    On the models `google_ignores_sampling_params` covers, `temperature` and `top_p` are ignored too.
     Explicit caching and token counting are unavailable.
     Models that use thinking budgets retain their default effort: Interactions exposes only thinking levels.
 
@@ -259,6 +253,11 @@ class GoogleInteractionsModel(Model[Client]):
         documents as reading them there.
         `supports_system_prompts_before_user_turn` is turned off there too: a `system_input` step is verified only on
         the Gemini API.
+
+        On Google Cloud, Gemini 3.5 Flash and Flash-Lite keep sending `temperature` and `top_p`, as Google Cloud
+        documents the sampling parameters ignored only from Gemini 3.6 Flash on
+        (<https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/content-generation-parameters>).
+        A user who has checked a model on Google Cloud can turn the omission back on with `profile=`.
         """
         profile = merge_profile(profile, google_interactions_model_profile(self.model_name))
         google_cloud = bool(self.client.vertexai)
@@ -279,7 +278,15 @@ class GoogleInteractionsModel(Model[Client]):
                     supported_document_media_types=document_media_types & readable_documents,
                 ),
             )
+            profile = _with_google_cloud_sampling_params(profile, self.model_name)
         return _google_common.with_deprecation(self.model_name, profile, google_cloud=google_cloud)
+
+    def _unsupported_settings(self) -> frozenset[str]:
+        """Extend the class-level ignores with the sampling params this model ignores (see the profile)."""
+        unsupported = self.unsupported_settings
+        if self.profile.get('google_ignores_sampling_params', False):
+            unsupported = unsupported | _IGNORED_SAMPLING_PARAMS
+        return unsupported
 
     @cached_property
     def profile(self) -> GoogleModelProfile:
@@ -462,6 +469,8 @@ class GoogleInteractionsModel(Model[Client]):
                     self.model_name, redact_echoed_header_value(str(error)), error, timeout=True
                 ) from exc
             elif isinstance(error, APIConnectionError):
+                # A deprecated legacy `httpx.AsyncClient` raises its own status error, which google-genai wraps
+                # in an `APIConnectionError`. TODO(v3): drop it, along with legacy `httpx.AsyncClient` support.
                 if isinstance(error.__cause__, httpx2.HTTPStatusError | _LegacyHTTPStatusError):
                     response = error.__cause__.response
                     body, _, text = _model_errors.transport_error_body(response)
@@ -623,8 +632,9 @@ class GoogleInteractionsModel(Model[Client]):
 
     def _generation_config(self, settings: ModelSettings, params: ModelRequestParameters) -> gi.GenerationConfigParam:
         config: gi.GenerationConfigParam = {}
+        ignored = self._unsupported_settings()
         for key in ('temperature', 'top_p', 'max_tokens', 'stop_sequences', 'seed'):
-            if key in settings:
+            if key in settings and key not in ignored:
                 native_key = 'max_output_tokens' if key == 'max_tokens' else key
                 config.update(_GENERATION_CONFIG.validate_python({native_key: settings.get(key)}))
         config.update(self._thinking_config(params.thinking, settings.get('thinking_summary')))
