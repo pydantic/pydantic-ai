@@ -3265,7 +3265,22 @@ def test_cache_policy_key_of_a_capability_part_without_a_survival_policy_is_pinn
         if Version(importlib.metadata.version('prefect')) >= Version('3.9.3')
         else snapshot('193d7a543120168544c75c9d202d7a08')
     )
-    assert key_for(replace(part, compaction_survival=CompactionSurvival(keep_latest_by=()))) != key_for(part)
+    surviving = replace(part, compaction_survival=CompactionSurvival(keep_latest_by=()))
+    assert key_for(surviving) != key_for(part)
+    # A part kept only for its run keys apart from one kept for the conversation, but the run a compaction stamped
+    # on it never reaches the model, so it doesn't fork the key.
+    per_run = replace(part, compaction_survival=CompactionSurvival(keep_latest_by=(), lifetime='run'))
+    assert key_for(per_run) != key_for(surviving)
+    assert key_for(replace(per_run, origin_run_id='first')) == key_for(per_run)
+
+    # The default lifetime stays out of the projected policy, so a part kept for the conversation keys as it did
+    # before `lifetime` existed; only `keep_latest_by` is in it.
+    def projected_policy(part: CapabilityPart) -> dict[str, Any]:
+        [projected] = projected_cache_inputs({'messages': [ModelRequest(parts=[part])]})['messages']
+        return projected['parts'][0]['compaction_survival']
+
+    assert projected_policy(surviving) == {'keep_latest_by': ()}
+    assert projected_policy(per_run) == {'keep_latest_by': (), 'lifetime': 'run'}
 
 
 def test_cache_policy_normalizes_a_synthetic_capability_id_on_a_source():

@@ -238,6 +238,8 @@ def mode() -> str:
 - **With a capability that redacts instructions:** `RestateChangedInstructions` sits innermost (see [ordering constraints](../capabilities/custom.md#ordering)), so a capability that rewrites or redacts instructions in `before_model_request` runs before the text is copied, whatever the list order. The exception is another innermost capability listed after it.
 - **With [`ModelFallback`][pydantic_ai.capabilities.ModelFallback]:** the reminder is built once per request, from the instructions as resolved for the first candidate, and every candidate the request falls back to gets that same reminder. An instruction whose text depends on `ctx.model` is repeated with the first candidate's value.
 
+Two `RestateChangedInstructions` on one agent share the default `id` `'restate_changed_instructions'` and combine into one, so a changed instruction is repeated once. The combined one repeats every name either lists, and every instruction when either leaves `names` unset. A `RestateChangedInstructions` passed to a run replaces the agent's.
+
 ## Observing reminders
 
 Subscribe to `ReminderFiredEvent` to observe reminders after they are appended. Its `text` is what the model is sent: for an `LLMReminder`'s `GeneratedReminder`, the note and the framed text:

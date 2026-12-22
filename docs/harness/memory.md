@@ -54,7 +54,7 @@ agent = Agent(
 )
 ```
 
-`FileMemoryStore` keeps the notes as Markdown files in the run's [workspace](../workspace.md), so the model can also open them with its file tools. A run without a workspace fails at its start. With a read-only run workspace, the write and delete tools are hidden; a store with its own workspace follows that workspace's permissions instead. Workspace refusals during mutations become tool failures. To keep them on your machine while the agent works in a sandbox, pass a backend: `FileMemoryStore('.', workspace=LocalWorkspaceBackend('/var/lib/myapp/memory'))`.
+`FileMemoryStore` keeps the notes as Markdown files in the run's [workspace](../workspace.md), so the model can also open them with its file tools. A run without a workspace fails at its start, or, for a `Memory` with `defer_loading=True`, when it's loaded. With a read-only run workspace, the write and delete tools are hidden; a store with its own workspace follows that workspace's permissions instead. Workspace refusals during mutations become tool failures. To keep them on your machine while the agent works in a sandbox, pass a backend: `FileMemoryStore('.', workspace=LocalWorkspaceBackend('/var/lib/myapp/memory'))`.
 
 The namespace is resolved by application code, not supplied to the tools. The model therefore cannot select another user's namespace in a tool call.
 
