@@ -880,9 +880,8 @@ async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
 
     def lstat(path: str | os.PathLike[str]) -> os.stat_result:
         result = real_lstat(path)
-        if os.fspath(path).endswith('-wal'):
-            return os.stat_result((*result[:4], result.st_uid + 1, *result[5:10]))
-        return result
+        owner = result.st_uid + 1 if os.fspath(path).endswith('-wal') else result.st_uid
+        return os.stat_result((*result[:4], owner, *result[5:10]))
 
     monkeypatch.setattr(os, 'lstat', lstat)
     with pytest.raises(UserError, match='file not owned by current user'):
