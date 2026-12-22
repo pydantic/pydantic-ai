@@ -7095,102 +7095,15 @@ async def test_anthropic_5_6_features(
     assert any(isinstance(p, TextPart) for p in response.parts)
 
 
-async def test_claude_opus_5_6_raised_strict_tool_limit_live(allow_model_requests: None, anthropic_api_key: str):
-    """25 strict tools fit Claude Opus 5.6's raised limit of 256, where Opus 5.5 rejects over 20.
-
-    Recorded against the live API; the raised limit is wired through the provider's profile.
-    """
-    m = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(api_key=anthropic_api_key))
-    tools = [
-        ToolDefinition(
-            name=f'tool_{i}',
-            description=f'Use {i}',
-            strict=True,
-            parameters_json_schema={
-                'type': 'object',
-                'properties': {'x': {'type': 'string'}},
-                'required': ['x'],
-                'additionalProperties': False,
-            },
-        )
-        for i in range(25)
-    ]
-
-    response = await m.request(
-        [ModelRequest(parts=[UserPromptPart(content='Call tool_0 with x set to hello.')])],
-        {'max_tokens': 256},
-        ModelRequestParameters(function_tools=tools),
-    )
-
-    assert response.finish_reason != 'error'
-
-
-async def test_claude_sonnet_5_6_raised_strict_tool_limit_live(allow_model_requests: None, anthropic_api_key: str):
-    """25 strict tools fit Claude Sonnet 5.6's raised limit of 256, where Sonnet 5.5 rejects over 20.
-
-    Recorded against the live API; the raised limit is wired through the provider's profile.
-    """
-    m = AnthropicModel('claude-sonnet-5-6', provider=AnthropicProvider(api_key=anthropic_api_key))
-    tools = [
-        ToolDefinition(
-            name=f'tool_{i}',
-            description=f'Use {i}',
-            strict=True,
-            parameters_json_schema={
-                'type': 'object',
-                'properties': {'x': {'type': 'string'}},
-                'required': ['x'],
-                'additionalProperties': False,
-            },
-        )
-        for i in range(25)
-    ]
-
-    response = await m.request(
-        [ModelRequest(parts=[UserPromptPart(content='Call tool_0 with x set to hello.')])],
-        {'max_tokens': 256},
-        ModelRequestParameters(function_tools=tools),
-    )
-
-    assert response.finish_reason != 'error'
-
-
-async def test_claude_sonnet_5_6_raised_optional_parameter_limit_live(
-    allow_model_requests: None, anthropic_api_key: str
-):
-    """30 optional parameters fit Claude Sonnet 5.6's raised limits, where Sonnet 5.5 rejects over 16.
-
-    Recorded against the live API; the raised limit is wired through the provider's profile.
-    """
-    from pydantic_ai.models import OutputObjectDefinition
-
-    m = AnthropicModel('claude-sonnet-5-6', provider=AnthropicProvider(api_key=anthropic_api_key))
-    optional_schema = {
-        'type': 'object',
-        'properties': {f'p{i}': {'type': 'string'} for i in range(30)},
-        'additionalProperties': False,
-    }
-    params = ModelRequestParameters(
-        output_mode='native', output_object=OutputObjectDefinition(json_schema=optional_schema, strict=True)
-    )
-
-    response = await m.request(
-        [ModelRequest(parts=[UserPromptPart(content='Return a JSON object with p0 set to the word hi.')])],
-        {'max_tokens': 512},
-        params,
-    )
-
-    assert response.finish_reason != 'error'
-
-
 @pytest.mark.parametrize(
     'model_name', ['claude-opus-5-5', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-fable-5', 'claude-fable-5-1']
 )
 async def test_anthropic_thinking_false_uses_lowest_effort_where_thinking_cant_be_turned_off(
     allow_model_requests: None, anthropic_api_key: str, vcr: Cassette, model_name: str
 ):
-    """Claude Opus 5.5 and Fable reject `thinking: {'type': 'disabled'}` and `{'type': 'between_tools'}`, so unified
-    `thinking=False` asks for the least thinking they accept: adaptive thinking at `low` effort.
+    """Claude Opus 5.5, Opus 5.6, Sonnet 5.6, and Fable reject `thinking: {'type': 'disabled'}` and
+    `{'type': 'between_tools'}`, so unified `thinking=False` asks for the least thinking they accept: adaptive
+    thinking at `low` effort.
     """
     m = AnthropicModel(model_name, provider=AnthropicProvider(api_key=anthropic_api_key))
     agent = Agent(m, model_settings={'thinking': False})

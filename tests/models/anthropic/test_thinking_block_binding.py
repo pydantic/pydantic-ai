@@ -1395,11 +1395,12 @@ async def test_anthropic_explicit_error_rejects_a_stale_thinking_block_on_bindin
     model_name: str,
     binds: bool,
 ):
-    """Claude Opus 5.5 and Sonnet 5.5 bind thinking blocks like Claude Fable 5.1, and Claude Opus 5 does not.
+    """Claude Opus 5.5, Opus 5.6, Sonnet 5.5, and Sonnet 5.6 bind thinking blocks like Claude Fable 5.1, and
+    Claude Opus 5 does not.
 
     This is the recorded evidence behind `anthropic_binds_thinking_blocks`. The account these were
-    recorded against predates enforcement, so asking for `'error'` is what runs the check: Opus 5.5 and
-    Sonnet 5.5 reject the replay after the instructions change, while Opus 5 accepts it. An explicit `'error'`
+    recorded against predates enforcement, so asking for `'error'` is what runs the check: Opus 5.5, Opus 5.6,
+    Sonnet 5.5, and Sonnet 5.6 reject the replay after the instructions change, while Opus 5 accepts it. An explicit `'error'`
     is a caller asking to fail, so it is never retried.
     """
     m = anthropic_model(model_name, capture=True)

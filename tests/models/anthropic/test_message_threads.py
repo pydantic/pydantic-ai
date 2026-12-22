@@ -573,6 +573,8 @@ async def test_schema_enforcement_failed_starts_a_new_thread(allow_model_request
         await agent.run('Again', message_history=first.all_messages())
 
     assert api.bodies[1]['thread'] == {'type': 'create'}
+    # The follow-up run continues the valid retry response, not the discarded one before it.
+    assert api.bodies[2]['thread'] == {'type': 'continue', 'previous_message_id': 'msg_valid'}
 
 
 async def test_paused_turn_is_resumed_in_a_full_history_create(allow_model_requests: None):

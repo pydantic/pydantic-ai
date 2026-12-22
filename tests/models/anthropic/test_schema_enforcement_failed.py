@@ -13,7 +13,7 @@ from pydantic import BaseModel
 
 from pydantic_ai import Agent, NativeOutput, ToolDefinition, ToolOutput
 from pydantic_ai.exceptions import UnexpectedModelBehavior
-from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.messages import ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters
 
 from ...conftest import message, try_import
@@ -275,7 +275,8 @@ async def test_anthropic_schema_enforcement_failed_live(
 
     assert response.finish_reason == 'error'
     assert response.provider_details == {'finish_reason': 'schema_enforcement_failed'}
-    assert not any(isinstance(part, TextPart) for part in response.parts)
+    # The recordings carry a thinking block, so empty parts prove the discard ran.
+    assert response.parts == []
 
 
 async def test_anthropic_schema_enforcement_failed_live_streaming(allow_model_requests: None, anthropic_api_key: str):
@@ -307,7 +308,8 @@ async def test_anthropic_schema_enforcement_failed_live_streaming(allow_model_re
         response = streamed.get()
 
     assert response.finish_reason == 'error'
-    assert not any(isinstance(part, TextPart) for part in response.parts)
+    # The recordings carry a thinking block, so empty parts prove the discard ran.
+    assert response.parts == []
 
 
 def _failed_stream(content_block: object, delta: object) -> Sequence[MockRawMessageStreamEvent]:
