@@ -218,7 +218,8 @@ class Peers(AbstractCapability[AgentDepsT]):
         @overload
         @deprecated(
             '`Peers(network, handle=...)` and `Peers(network, inbox=...)` are deprecated; '
-            'use `Peers(network, address=...)` instead. They will be removed in a future major release.',
+            'drop `inbox=` and pass `Peers(network, address=...)` (or `Peers(SqlitePeerNetwork(path), address=...)` '
+            'for disk persistence). They will be removed in a future major release.',
             category=HarnessDeprecationWarning,
         )
         def __init__(
@@ -241,7 +242,8 @@ class Peers(AbstractCapability[AgentDepsT]):
         @overload
         @deprecated(
             'Passing a `PeerConnection` and `inbox=` to `Peers` is deprecated; '
-            'pass a `PeerNetwork` instead. It will be removed in a future major release.',
+            'implement `PeerNetwork` (`endpoint(address) -> PeerEndpoint`) and pass `Peers(network, address=...)` '
+            'instead. It will be removed in a future major release.',
             category=HarnessDeprecationWarning,
         )
         def __init__(
@@ -315,8 +317,9 @@ class Peers(AbstractCapability[AgentDepsT]):
             raise UserError('`inbox=` cannot be passed with a `PeerNetwork`; the network owns each address inbox.')
         if self.inbox is not None:
             warnings.warn(
-                '`Peers(network, inbox=...)` is deprecated; use a `PeerNetwork` implementation '
-                '(such as `SqlitePeerNetwork`) directly. It will be removed in a future major release.',
+                '`Peers(network, inbox=...)` is deprecated; drop `inbox=` and pass `Peers(network, address=...)` '
+                '(or `Peers(SqlitePeerNetwork(path), address=...)` for disk persistence). '
+                'It will be removed in a future major release.',
                 category=HarnessDeprecationWarning,
                 stacklevel=4,
             )
@@ -335,8 +338,8 @@ class Peers(AbstractCapability[AgentDepsT]):
         if not self._enabled_tools and self.inbox is None:
             raise UserError('`Peers(connection, tools=())` requires an `inbox=` to receive messages.')
         warnings.warn(
-            'Passing a `PeerConnection` and `inbox=` to `Peers` is deprecated; pass a `PeerNetwork` '
-            'implementing `endpoint(address) -> PeerEndpoint` instead. '
+            'Passing a `PeerConnection` and `inbox=` to `Peers` is deprecated; implement `PeerNetwork` '
+            '(`endpoint(address) -> PeerEndpoint`) and pass `Peers(network, address=...)` instead. '
             'It will be removed in a future major release.',
             category=HarnessDeprecationWarning,
             stacklevel=4,

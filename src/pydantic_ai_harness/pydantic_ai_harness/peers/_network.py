@@ -315,8 +315,9 @@ class InMemoryPeerNetwork:
             await self._prune_mailbox_if_idle(address, member)
 
     @deprecated(
-        '`InMemoryPeerNetwork.join()` is deprecated; use `Peers(network, address=...)` or '
-        '`network.register()` / `network.endpoint()` instead. It will be removed in a future major release.',
+        '`InMemoryPeerNetwork.join()` is deprecated; pass `Peers(network, address=...)` directly '
+        '(or call `await network.register(address)` / `network.endpoint(address)`). '
+        'It will be removed in a future major release.',
         category=HarnessDeprecationWarning,
     )
     def join(

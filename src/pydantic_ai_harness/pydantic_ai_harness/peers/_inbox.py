@@ -165,7 +165,8 @@ class _LocalPeerInbox(PeerInbox):  # pyright: ignore[reportDeprecated]
 
 
 @deprecated(
-    '`LocalPeerInbox` is deprecated; use `InMemoryPeerNetwork` or `SqlitePeerNetwork` instead. '
+    '`LocalPeerInbox` is deprecated; pass `SqlitePeerNetwork(path)` (for disk persistence) or '
+    '`InMemoryPeerNetwork()` to `Peers(network, address=...)` instead. '
     'It will be removed in a future major release.',
     category=HarnessDeprecationWarning,
 )

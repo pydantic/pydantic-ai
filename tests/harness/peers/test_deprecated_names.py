@@ -23,7 +23,8 @@ async def test_legacy_join_and_connection_inbox_emit_deprecation_warnings() -> N
     with pytest.warns(
         HarnessDeprecationWarning,
         match=re.escape(
-            '`LocalPeerInbox` is deprecated; use `InMemoryPeerNetwork` or `SqlitePeerNetwork` instead. '
+            '`LocalPeerInbox` is deprecated; pass `SqlitePeerNetwork(path)` (for disk persistence) or '
+            '`InMemoryPeerNetwork()` to `Peers(network, address=...)` instead. '
             'It will be removed in a future major release.'
         ),
     ):
@@ -32,8 +33,9 @@ async def test_legacy_join_and_connection_inbox_emit_deprecation_warnings() -> N
     with pytest.warns(
         HarnessDeprecationWarning,
         match=re.escape(
-            '`InMemoryPeerNetwork.join()` is deprecated; use `Peers(network, address=...)` or '
-            '`network.register()` / `network.endpoint()` instead. It will be removed in a future major release.'
+            '`InMemoryPeerNetwork.join()` is deprecated; pass `Peers(network, address=...)` directly '
+            '(or call `await network.register(address)` / `network.endpoint(address)`). '
+            'It will be removed in a future major release.'
         ),
     ):
         connection = network.join(handle='alice', inbox=inbox)  # pyright: ignore[reportDeprecated]
@@ -41,8 +43,8 @@ async def test_legacy_join_and_connection_inbox_emit_deprecation_warnings() -> N
     with pytest.warns(
         HarnessDeprecationWarning,
         match=re.escape(
-            'Passing a `PeerConnection` and `inbox=` to `Peers` is deprecated; pass a `PeerNetwork` '
-            'implementing `endpoint(address) -> PeerEndpoint` instead. '
+            'Passing a `PeerConnection` and `inbox=` to `Peers` is deprecated; implement `PeerNetwork` '
+            '(`endpoint(address) -> PeerEndpoint`) and pass `Peers(network, address=...)` instead. '
             'It will be removed in a future major release.'
         ),
     ):
@@ -72,8 +74,9 @@ async def test_deprecated_handle_and_inbox_kwargs_on_network_warn() -> None:
     with pytest.warns(
         HarnessDeprecationWarning,
         match=re.escape(
-            '`Peers(network, inbox=...)` is deprecated; use a `PeerNetwork` implementation '
-            '(such as `SqlitePeerNetwork`) directly. It will be removed in a future major release.'
+            '`Peers(network, inbox=...)` is deprecated; drop `inbox=` and pass `Peers(network, address=...)` '
+            '(or `Peers(SqlitePeerNetwork(path), address=...)` for disk persistence). '
+            'It will be removed in a future major release.'
         ),
     ):
         Peers(network, inbox=inbox)  # pyright: ignore[reportDeprecated]

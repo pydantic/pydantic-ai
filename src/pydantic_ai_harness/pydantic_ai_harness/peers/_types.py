@@ -158,7 +158,8 @@ class PeerNetwork(Protocol):
 
 
 @deprecated(
-    '`PeerConnection` is deprecated; implement `PeerNetwork` and `PeerEndpoint` instead. It will be removed in a future major release.',
+    '`PeerConnection` is deprecated; implement `PeerNetwork` (`endpoint(address) -> PeerEndpoint`) and '
+    'pass `Peers(network, address=...)` instead. It will be removed in a future major release.',
     category=None,
 )
 class PeerConnection(Protocol):
@@ -177,7 +178,8 @@ class PeerConnection(Protocol):
 
 
 @deprecated(
-    '`PeerInbox` is deprecated; implement `PeerNetwork` and `PeerEndpoint` instead. It will be removed in a future major release.',
+    '`PeerInbox` is deprecated; implement `PeerNetwork` (`endpoint(address) -> PeerEndpoint`) and '
+    'pass `Peers(network, address=...)` instead. It will be removed in a future major release.',
     category=None,
 )
 class PeerInbox(Protocol):
