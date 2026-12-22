@@ -3,16 +3,18 @@
 The opt-in built-in `peers` plugin wraps harness `Peers` over either `SqlitePeerNetwork` (default:
 works on macOS, Linux, and Windows and keeps unread messages across restarts and conversation
 switches) or `LocalSocketPeerNetwork` (Linux and macOS Unix sockets: live-only presence with
-instant push wake-up). Inactive in headless `-p` runs and non-TTY line-mode sessions (`host.can_wake`
-is `False`).
+instant push wake-up). Inactive in headless `-p` runs, non-TTY line-mode sessions (`host.can_wake`
+is `False`), and sandboxed `/workspace` conversations.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import secrets
 import sqlite3
+import sys
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -25,6 +27,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CombinedCapability
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import ModelMessage
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.peers import (
@@ -106,15 +109,65 @@ def _sqlite_stamp(db_path: Path) -> _SqliteStamp:
     return _stat_pair(db_path), _stat_pair(Path(f'{db_path}-wal'))
 
 
+def _dir_mtime_ns(path: Path) -> int | None:
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+def _peer_lock_path(db_path: Path, address: str) -> Path:
+    digest = hashlib.sha256(address.encode('utf-8')).hexdigest()[:16]
+    return db_path.parent / f'{db_path.name}.{digest}.lock'
+
+
+def _try_acquire_lock(lock_path: Path, *, create: bool) -> int | None:
+    """Acquire a non-blocking exclusive POSIX flock on `lock_path` with inode verification."""
+    if sys.platform == 'win32':  # pragma: no cover -- `fcntl` is POSIX only.
+        return None
+    import fcntl
+
+    flags = os.O_RDWR | (os.O_CREAT if create else 0) | getattr(os, 'O_NOFOLLOW', 0)
+    for _ in range(2):
+        try:
+            fd = os.open(lock_path, flags, 0o600)
+        except OSError:
+            return None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return None
+        try:
+            if os.fstat(fd).st_ino == os.lstat(lock_path).st_ino:  # pragma: no branch -- race with concurrent unlink
+                return fd
+        except OSError:  # pragma: no cover -- lock file unlinked between flock and lstat
+            pass
+        os.close(fd)  # pragma: no cover -- only reached on inode race
+    return None  # pragma: no cover -- lock file replaced on both attempts
+
+
+def _release_lock(fd: int, lock_path: Path) -> None:
+    """Unlink `lock_path` while still holding `LOCK_EX`, then close `fd`."""
+    try:
+        with suppress(OSError):
+            os.unlink(lock_path)
+    finally:
+        with suppress(OSError):
+            os.close(fd)
+
+
 @dataclass(kw_only=True)
 class _GatedEndpoint:
-    """Wraps a `PeerEndpoint` to check live `accept_messages` on every `take()` while keeping sends working."""
+    """Wraps a `PeerEndpoint` to check live `accept_messages` on `take()` and reap dead peers on `list_peers()`."""
 
     inner: PeerEndpoint
     accepts: Callable[[], bool]
+    reap: Callable[[Sequence[PeerInfo]], Awaitable[list[PeerInfo]]] | None = None
 
     async def list_peers(self) -> Sequence[PeerInfo]:
-        return await self.inner.list_peers()
+        peers = await self.inner.list_peers()
+        return await self.reap(peers) if self.reap is not None else peers
 
     async def send(
         self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
@@ -139,9 +192,10 @@ class _GatedPeerNetwork:
 
     inner: PeerNetwork
     accepts: Callable[[], bool]
+    reap: Callable[[Sequence[PeerInfo]], Awaitable[list[PeerInfo]]] | None = None
 
     def endpoint(self, address: str) -> PeerEndpoint:
-        return _GatedEndpoint(inner=self.inner.endpoint(address), accepts=self.accepts)
+        return _GatedEndpoint(inner=self.inner.endpoint(address), accepts=self.accepts, reap=self.reap)
 
 
 class PeersPlugin(Plugin[PeersSettings, DepsT]):
@@ -160,10 +214,14 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
         self._wake_after_run: bool = False
         self._last_accepts: bool = True
         self._last_sqlite_stamp: _SqliteStamp | None = None
+        self._last_socket_mtime: int | None = None
         self._seen_pending_ids: set[str] = set()
         self._known_pending_ids: set[str] = set()
         self._pending_count: int = 0
         self._other_peers_count: int = 0
+        self._lock_fd: int | None = None
+        self._lock_path: Path | None = None
+        self._reg_lock: anyio.Lock = anyio.Lock()
         self._socket_stop: anyio.Event | None = None
         self._socket_runner: asyncio.Task[None] | None = None
         self._watcher_stop: anyio.Event | None = None
@@ -215,6 +273,12 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
     def settings_menu(self) -> SettingsMenu:
         return SettingsMenu(source=settings_source(self.host))
 
+    def _is_sandboxed(self, messages: Sequence[ModelMessage] | None = None) -> bool:
+        """Whether the conversation is attached to a remote/sandboxed `/workspace` provider."""
+        source = self.host.conversation.messages if messages is None else messages
+        ref = latest_workspace_ref(source)
+        return ref is not None and ref.provider != local_workspace_provider()
+
     def _effective_accepts_messages(self) -> bool:
         if not (self.settings.accept_messages and self.host.can_wake):
             return False
@@ -249,6 +313,8 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
             )
             await self._register_conversation(conv_id, self.host.conversation.title or '', wake_if_new=True)
             self._last_sqlite_stamp = stamp_before
+            if self.settings.backend == 'socket':
+                self._last_socket_mtime = await anyio.to_thread.run_sync(_dir_mtime_ns, self.storage_path)
             self._start_watcher()
         except BaseException:
             with anyio.CancelScope(shield=True):
@@ -265,10 +331,7 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
                 await self._stop_watcher()
             finally:
                 try:
-                    address = self._address
-                    if address is not None and self.network is not None:  # pragma: no branch
-                        with suppress(*_STORAGE_ERRORS):
-                            await self.network.unregister(address)
+                    await self._unregister_current()
                 finally:
                     self._reset_state()
                     try:
@@ -276,19 +339,23 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
                     finally:
                         self.network = None
 
+    def _clear_conversation_state(self) -> None:
+        self._seen_pending_ids.clear()
+        self._known_pending_ids.clear()
+        self._pending_count = 0
+        self._wake_pending = False
+        self._wake_after_run = False
+        self._consecutive_peer_wakes = 0
+
     def _reset_state(self) -> None:
         self._address = None
         self._handle = None
         self._custom_handle = False
         self._active_runs = 0
-        self._consecutive_peer_wakes = 0
-        self._wake_pending = False
-        self._wake_after_run = False
         self._last_sqlite_stamp = None
-        self._seen_pending_ids.clear()
-        self._known_pending_ids.clear()
-        self._pending_count = 0
+        self._last_socket_mtime = None
         self._other_peers_count = 0
+        self._clear_conversation_state()
 
     async def on_turn_start(self, event: TurnStart) -> None:
         if not event.automated:
@@ -319,26 +386,35 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
         if self.network is None:
             return
+        if self._is_sandboxed():
+            await self._unregister_current()
+            self._clear_conversation_state()
+            return
         if event.conversation_id == self._address:
             await self._safe_update(title=event.title or '')
             return
         await self._unregister_current()
-        self._seen_pending_ids.clear()
-        self._known_pending_ids.clear()
-        self._pending_count = 0
-        self._wake_pending = False
-        self._wake_after_run = False
-        self._consecutive_peer_wakes = 0
+        self._clear_conversation_state()
         await self._register_conversation(event.conversation_id, event.title or '', wake_if_new=True)
 
+    async def _release_own_lock(self) -> None:
+        fd, self._lock_fd = self._lock_fd, None
+        lock_path, self._lock_path = self._lock_path, None
+        if fd is not None and lock_path is not None:
+            await anyio.to_thread.run_sync(_release_lock, fd, lock_path)
+
     async def _unregister_current(self) -> None:
-        old_address = self._address
-        self._address = None
-        if not self._custom_handle:
-            self._handle = None
-        if old_address is not None and self.network is not None:
-            with suppress(*_STORAGE_ERRORS):
-                await self.network.unregister(old_address)
+        async with self._reg_lock:
+            old_address = self._address
+            self._address = None
+            if not self._custom_handle:
+                self._handle = None
+            try:
+                if old_address is not None and self.network is not None:
+                    with suppress(*_STORAGE_ERRORS):
+                        await self.network.unregister(old_address)
+            finally:
+                await self._release_own_lock()
 
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
         if self.network is None:
@@ -407,7 +483,33 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
 
         self._watcher_task = asyncio.create_task(_watch(), name='pax-peers-watcher')
 
+    async def _poll_backend(self) -> None:
+        if self.settings.backend == 'socket':
+            mtime = await anyio.to_thread.run_sync(_dir_mtime_ns, self.storage_path)
+            if mtime != self._last_socket_mtime:
+                self._last_socket_mtime = mtime
+                await self._refresh_other_peers()
+            return
+        stamp = await anyio.to_thread.run_sync(_sqlite_stamp, self.storage_path)
+        if self._active_runs > 0:  # pragma: no cover -- run started while stating DB
+            return
+        if stamp == self._last_sqlite_stamp:
+            if self._other_peers_count > 0:
+                await self._refresh_other_peers()
+            return
+        if await self._refresh_counts(wake_if_new=True):
+            self._last_sqlite_stamp = stamp
+
     async def _watcher_tick(self) -> None:
+        if self._is_sandboxed():
+            if self._address is not None:
+                await self._unregister_current()
+                self._clear_conversation_state()
+            return
+        if self._address is None and not await self._register_conversation(
+            self.host.conversation.conversation_id, self.host.conversation.title or '', wake_if_new=True
+        ):
+            return
         accepts = self._effective_accepts_messages()
         re_enabled = accepts and not self._last_accepts
         if accepts != self._last_accepts:
@@ -416,13 +518,7 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
             return
         if re_enabled and self.settings.auto_wake:
             await self._refresh_counts(wake_if_new=True, wake_if_pending=True)
-        if self.settings.backend != 'sqlite':
-            return
-        stamp = await anyio.to_thread.run_sync(_sqlite_stamp, self.storage_path)
-        if self._active_runs > 0 or stamp == self._last_sqlite_stamp:
-            return
-        if await self._refresh_counts(wake_if_new=True):
-            self._last_sqlite_stamp = stamp
+        await self._poll_backend()
 
     async def _stop_watcher(self) -> None:
         task, self._watcher_task = self._watcher_task, None
@@ -459,39 +555,115 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
         short = SLUG_UNSAFE.sub('', conversation_id.lower()).strip('.-')[:6] or secrets.token_hex(3)
         return [base, f'{prefix}-{short}', f'{prefix}-{secrets.token_hex(3)}']
 
-    async def _register_conversation(self, conversation_id: str, title: str, *, wake_if_new: bool) -> None:
+    async def _reap_dead_peers(self, peers: Sequence[PeerInfo]) -> list[PeerInfo]:
+        if self.settings.backend != 'sqlite' or self.network is None or sys.platform == 'win32':
+            return list(peers)
+        live: list[PeerInfo] = []
+        for peer in peers:
+            lock_path = _peer_lock_path(self.storage_path, peer.id)
+            fd = await anyio.to_thread.run_sync(lambda lp=lock_path: _try_acquire_lock(lp, create=False))
+            if fd is None:
+                live.append(peer)
+                continue
+            try:
+                with suppress(*_STORAGE_ERRORS):
+                    await self.network.unregister(peer.id)
+            finally:
+                await anyio.to_thread.run_sync(_release_lock, fd, lock_path)
+        return live
+
+    async def _live_peers(self, address: str) -> list[PeerInfo]:
         assert self.network is not None
-        accepts = self._effective_accepts_messages()
-        status: Literal['idle', 'running'] = 'running' if self._active_runs > 0 else 'idle'
-        candidates = self._handle_candidates(conversation_id)
-        try:
-            for candidate in candidates:
-                workspace, safe_title = bounded_metadata(conversation_id, candidate, str(self.host.directory), title)
-                try:
-                    await self.network.register(
-                        conversation_id,
-                        handle=candidate,
-                        workspace=workspace,
-                        title=safe_title,
-                        status=status,
-                        accepts_messages=accepts,
-                    )
-                except UserError as exc:
-                    if 'already in use' in str(exc):
+        peers = await self.network.endpoint(address).list_peers()
+        return await self._reap_dead_peers(peers)
+
+    async def _refresh_other_peers(self) -> None:
+        address = self._address
+        if self.network is None or address is None:  # pragma: no cover
+            return
+        with suppress(*_STORAGE_ERRORS):
+            live = await self._live_peers(address)
+            if self._address == address:  # pragma: no branch
+                self._other_peers_count = len(live)
+
+    async def _acquire_sqlite_lock(self, conversation_id: str) -> bool:
+        """Initialize the SQLite DB, reap dead peers, and claim the per-address flock on POSIX."""
+        await self._live_peers(conversation_id)
+        if sys.platform == 'win32':  # pragma: no cover -- `fcntl` is POSIX only.
+            return True
+        lock_path = _peer_lock_path(self.storage_path, conversation_id)
+        fd = await anyio.to_thread.run_sync(lambda: _try_acquire_lock(lock_path, create=True))
+        if fd is None:
+            return False
+        self._lock_fd = fd
+        self._lock_path = lock_path
+        return True
+
+    async def _register_with_handle(
+        self,
+        conversation_id: str,
+        candidate: str,
+        title: str,
+        status: Literal['idle', 'running'],
+        accepts: bool,
+    ) -> Literal['ok', 'handle_taken', 'address_busy']:
+        assert self.network is not None
+        workspace, safe_title = bounded_metadata(conversation_id, candidate, str(self.host.directory), title)
+        for attempt in range(2):
+            try:
+                await self.network.register(
+                    conversation_id,
+                    handle=candidate,
+                    workspace=workspace,
+                    title=safe_title,
+                    status=status,
+                    accepts_messages=accepts,
+                )
+                return 'ok'
+            except UserError as exc:
+                message = str(exc)
+                if 'already in use' in message:
+                    return 'handle_taken'
+                if 'already registered' in message:
+                    if attempt == 0 and self.settings.backend == 'sqlite' and self._lock_fd is not None:
+                        await self.network.unregister(conversation_id)
                         continue
-                    raise
-                self._address = conversation_id
-                self._handle = candidate
-                if candidate != candidates[0]:
-                    self._custom_handle = False
-                self._last_accepts = accepts
-                await self._refresh_counts(wake_if_new=wake_if_new)
-                return
-            raise UserError(f'Could not claim an unused peer handle for {conversation_id!r}.')  # pragma: no cover
-        except BaseException:
-            self._handle = None
-            self._custom_handle = False
-            raise
+                    return 'address_busy'
+                raise
+        return 'address_busy'  # pragma: no cover -- unreachable after unregister retry
+
+    async def _register_conversation(self, conversation_id: str, title: str, *, wake_if_new: bool) -> bool:
+        async with self._reg_lock:
+            if self.network is None or self._is_sandboxed():
+                return False
+            if self._address == conversation_id:  # pragma: no cover -- concurrent ensure_registered race
+                return True
+            if self.settings.backend == 'sqlite' and not await self._acquire_sqlite_lock(conversation_id):
+                return False
+            accepts = self._effective_accepts_messages()
+            status: Literal['idle', 'running'] = 'running' if self._active_runs > 0 else 'idle'
+            candidates = self._handle_candidates(conversation_id)
+            try:
+                for candidate in candidates:
+                    outcome = await self._register_with_handle(conversation_id, candidate, title, status, accepts)
+                    if outcome == 'handle_taken':
+                        continue
+                    if outcome == 'address_busy':
+                        await self._release_own_lock()
+                        return False
+                    self._address = conversation_id
+                    self._handle = candidate
+                    if candidate != candidates[0]:
+                        self._custom_handle = False
+                    self._last_accepts = accepts
+                    await self._refresh_counts(wake_if_new=wake_if_new)
+                    return True
+                raise UserError(f'Could not claim an unused peer handle for {conversation_id!r}.')  # pragma: no cover
+            except BaseException:
+                self._handle = None
+                self._custom_handle = False
+                await self._release_own_lock()
+                raise
 
     async def _safe_update(
         self,
@@ -518,7 +690,13 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
                 self._last_accepts = accepts_messages
 
     def _wake_eligible(self) -> bool:
-        return self.settings.auto_wake and self._effective_accepts_messages() and self._active_runs == 0
+        return (
+            self._address is not None
+            and not self._is_sandboxed()
+            and self.settings.auto_wake
+            and self._effective_accepts_messages()
+            and self._active_runs == 0
+        )
 
     def _maybe_wake(self) -> None:
         if self._wake_pending:
@@ -549,6 +727,7 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
             return False
         try:
             pending = await self.network.list_pending(address)
+            live_peers = await self._live_peers(address)
         except _STORAGE_ERRORS:
             return False
         if self._address != address:  # pragma: no cover
@@ -558,6 +737,7 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
         new_ids = ids - self._seen_pending_ids
         self._known_pending_ids = set(ids)
         self._pending_count = len(pending)
+        self._other_peers_count = len(live_peers)
         if (wake_if_new or wake_if_pending) and self._wake_eligible():
             self._seen_pending_ids |= ids
             if pending and ((wake_if_new and new_ids) or wake_if_pending):
@@ -573,7 +753,17 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
             return f'peer:{self._handle}'
         return ''
 
+    async def _ensure_registered(self, conversation_id: str | None = None, *, wake_if_new: bool = False) -> None:
+        if self.network is None or self._address is not None or self._is_sandboxed():
+            return
+        conv_id = self.host.conversation.conversation_id
+        if conversation_id is not None and conversation_id != conv_id:
+            return
+        with suppress(*_STORAGE_ERRORS):
+            await self._register_conversation(conv_id, self.host.conversation.title or '', wake_if_new=wake_if_new)
+
     async def _peers_command(self, args: list[str]) -> str:
+        await self._ensure_registered()
         if self.network is None or self._address is None or self._handle is None:
             return 'Peers plugin is not active in this session.'
         action, arg1, arg2 = parse_peers_command(args)
@@ -594,7 +784,7 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
     async def _list_command(self) -> str:
         assert self.network is not None and self._address is not None and self._handle is not None
         try:
-            peers = list(await self.network.endpoint(self._address).list_peers())
+            peers = await self._live_peers(self._address)
         except _STORAGE_ERRORS as exc:
             raise ValueError(str(exc)) from exc
         self._other_peers_count = len(peers)
@@ -610,7 +800,7 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
         assert self.network is not None and self._address is not None
         ep = self.network.endpoint(self._address)
         try:
-            peers = list(await ep.list_peers())
+            peers = await self._live_peers(self._address)
         except _STORAGE_ERRORS as exc:
             raise ValueError(str(exc)) from exc
         self._other_peers_count = len(peers)
@@ -631,13 +821,11 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
             or self.network is None
             or self._address is None
             or ctx.conversation_id != self._address
+            or self._is_sandboxed(ctx.messages)
         ):
             return None
-        # Sandboxed `/workspace` runs must not discover or message host sessions across the sandbox boundary.
-        ref = latest_workspace_ref(ctx.messages)
-        if ref is not None and ref.provider != local_workspace_provider():
-            return None
-        network = _GatedPeerNetwork(inner=self.network, accepts=self._effective_accepts_messages)
+        reap = self._reap_dead_peers if self.settings.backend == 'sqlite' else None
+        network = _GatedPeerNetwork(inner=self.network, accepts=self._effective_accepts_messages, reap=reap)
         return Peers[DepsT](
             network,
             address=self._address,
@@ -683,6 +871,12 @@ class _RunPeers(AbstractCapability[DepsT]):
     id: str | None = field(default='pax_peers', kw_only=True)
 
     async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
+        if self.plugin._is_sandboxed(ctx.messages):  # pyright: ignore[reportPrivateUsage]
+            if self.plugin._address is not None:  # pyright: ignore[reportPrivateUsage]
+                await self.plugin._unregister_current()  # pyright: ignore[reportPrivateUsage]
+                self.plugin._clear_conversation_state()  # pyright: ignore[reportPrivateUsage]
+            return self
+        await self.plugin._ensure_registered(ctx.conversation_id)  # pyright: ignore[reportPrivateUsage]
         peers = self.plugin.run_peers(ctx)
         if peers is None:
             return self

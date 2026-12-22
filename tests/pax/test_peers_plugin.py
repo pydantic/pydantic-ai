@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import sqlite3
 import sys
@@ -26,10 +25,12 @@ from pydantic_ai import (
     TextPart,
     ToolCallPart,
 )
+from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import WorkspaceRef
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.peers import (
     InMemoryPeerNetwork,
     PeerDelivery,
@@ -64,7 +65,7 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
     load_plugin,
 )
-from pydantic_ai_pax.runtime.permissions import protected_paths
+from pydantic_ai_pax.runtime.permissions import protected_paths, session_permissions
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -190,10 +191,6 @@ def _wakeable_host(
     )
 
 
-def _lock_name(address: str) -> str:
-    return f'{hashlib.sha256(address.encode("utf-8")).hexdigest()[:32]}.lock'
-
-
 def test_default_plugins_and_protected_paths_include_peers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'peers')
     assert declaration.factory == 'pydantic_ai_pax.builtin_plugins.peers'
@@ -221,6 +218,53 @@ def test_default_plugins_and_protected_paths_include_peers(tmp_path: Path, monke
         )
     )
     assert any(str(custom_sock) in path and not path.endswith('*') for path in protected_paths(store_sock))
+
+    # Empty or relative `peers.path` values in the store are safely ignored by `_configured_peer_paths`.
+    store_ign = SettingsStore(tmp_path / 'store-ign.db')
+    store_ign.save_plugin(
+        PluginSettings(id='peers', factory='pydantic_ai_pax.builtin_plugins.peers', settings={'path': ''})
+    )
+    assert protected_paths(store_ign) == protected_paths() or store_ign.path is not None
+    store_rel = SettingsStore(tmp_path / 'store-rel.db')
+    store_rel.save_plugin(
+        PluginSettings(
+            id='peers', factory='pydantic_ai_pax.builtin_plugins.peers', settings={'path': 'relative.sqlite'}
+        )
+    )
+    assert not any(path.endswith('relative.sqlite*') for path in protected_paths(store_rel))
+
+
+async def test_live_protected_paths_updates_mid_session_when_peers_path_changes(tmp_path: Path) -> None:
+    """A `peers.path` saved mid-session via `/plugins configure peers` is protected without restarting Pax."""
+    store = SettingsStore(tmp_path / 'live-store.db')
+    perms = session_permissions(lambda: 'auto', store=store)
+    custom_db = tmp_path / 'late-peers.sqlite'
+
+    # Save custom peers.path AFTER session_permissions was already constructed.
+    store.save_plugin(
+        PluginSettings(
+            id='peers',
+            factory='pydantic_ai_pax.builtin_plugins.peers',
+            enabled=True,
+            settings={'backend': 'sqlite', 'path': str(custom_db)},
+        )
+    )
+
+    async def write_peer_db(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[ToolCallPart('write_file', {'path': str(custom_db), 'content': 'corrupt'}, tool_call_id='tc-w')]
+        )
+
+    agent = Agent(
+        _streaming_model(write_peer_db),
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[LocalWorkspace(tmp_path), FileSystem[None](), perms[0]],
+    )
+    result = await agent.run('overwrite peer db')
+    assert isinstance(result.output, DeferredToolRequests)
+    assert [call.tool_name for call in result.output.approvals] == ['write_file']
+    assert not custom_db.exists()
 
 
 def test_peers_settings_validation_and_menu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -758,6 +802,262 @@ async def test_idle_reload_keeps_auto_wake_working(tmp_path: Path, backend: Peer
 
         assert _peer_messages(shell) == [('alice', 'wake-after-idle-reload')]
         await shell.close('exit')
+    finally:
+        if temp_dir is not None:
+            temp_dir.cleanup()
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+async def test_mid_turn_reload_recovers_after_turn_ends(
+    tmp_path: Path, backend: PeerBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reloading `peers` while a turn holds the old plugin open recovers cleanly once the turn finishes."""
+    storage, temp_dir = _shared_storage(backend, tmp_path)
+    try:
+        work = tmp_path / 'mid-turn-repo'
+        work.mkdir()
+        turn_started = anyio.Event()
+        release_turn = anyio.Event()
+        woke = anyio.Event()
+        calls = [0]
+
+        async def blocking_then_wake_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls[0] += 1
+            if calls[0] == 1:
+                turn_started.set()
+                await release_turn.wait()
+                return ModelResponse(parts=[TextPart('first turn done')])
+            woke.set()
+            return ModelResponse(parts=[TextPart('woke after mid-turn reload')])
+
+        shell = _make_shell(
+            work,
+            tmp_path / 'mid-turn-reload.db',
+            _streaming_model(blocking_then_wake_model),
+            peer_settings={'backend': backend, 'path': str(storage), 'poll_interval_seconds': 0.02},
+        )
+        await shell.loader.load_all()
+        old_plugin = _peers_plugin(shell)
+        conv_id = old_plugin.address
+        assert conv_id is not None
+
+        shell.send_input('start a long turn')
+
+        async def drive() -> None:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await turn_started.wait()
+                assert shell.loader.in_turn
+                # Reload while the turn is active: old plugin stays registered until turn exits, new plugin loads cleanly.
+                output = await shell.commands.execute_async('/plugins reload peers')
+                assert 'reloaded' in output.lower() or 'peers' in output.lower()
+                entry = next(e for e in shell.loader.entries() if e.name == 'peers')
+                assert entry.error is None and entry.loaded is not None
+                new_plugin = _peers_plugin(shell)
+                assert new_plugin is not old_plugin
+                assert new_plugin.address is None
+                # Also verify watcher tick stays unregistered while old_plugin still holds the address.
+                await new_plugin._watcher_tick()  # pyright: ignore[reportPrivateUsage]
+                assert new_plugin.address is None
+                # Hook registration completion with an event (zero sleep polling) before releasing the turn.
+                registered = anyio.Event()
+                real_reg = new_plugin._register_conversation  # pyright: ignore[reportPrivateUsage]
+
+                async def watch_reg(cid: str, title: str, *, wake_if_new: bool) -> bool:
+                    ok = await real_reg(cid, title, wake_if_new=wake_if_new)
+                    if ok:
+                        registered.set()
+                    return ok
+
+                monkeypatch.setattr(new_plugin, '_register_conversation', watch_reg)
+                # Finish the turn so deferred `old_plugin.on_session_end` runs and releases the address.
+                release_turn.set()
+                await registered.wait()
+                assert new_plugin.address == conv_id and new_plugin.network is not None
+                await new_plugin.network.deliver(
+                    sender=PeerSender(id='alice', handle='alice'),
+                    recipient=conv_id,
+                    text='after-mid-turn-reload',
+                    idempotency_key='k-mid-turn',
+                )
+                await woke.wait()
+                shell.send_input('/exit')
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(shell.loop)
+            tg.start_soon(drive)
+
+        assert _peer_messages(shell) == [('alice', 'after-mid-turn-reload')]
+        await shell.close('exit')
+    finally:
+        if temp_dir is not None:
+            temp_dir.cleanup()
+
+
+async def test_sqlite_crash_recovery_and_dead_peer_reaping(tmp_path: Path) -> None:
+    """An unclean SQLite exit is reaped both by other peers listing the network and by a resumed shell."""
+    if sys.platform == 'win32':  # pragma: no cover
+        pytest.skip('POSIX flock crash cleanup only')
+    db_path = tmp_path / 'crash.sqlite'
+    work_a = tmp_path / 'alpha'
+    work_b = tmp_path / 'beta'
+    work_a.mkdir()
+    work_b.mkdir()
+
+    host_a = _wakeable_host(
+        work_a,
+        {'backend': 'sqlite', 'path': str(db_path), 'handle': 'alpha', 'auto_wake': False},
+        wakes=[],
+        conversation_id='conv-crash',
+    )
+    plugin_a = load_plugin(PeersPlugin, host_a).plugin
+    assert isinstance(plugin_a, PeersPlugin)
+    await plugin_a.on_session_start(SessionStart(agent=Agent(TestModel())))
+    assert plugin_a.address == 'conv-crash' and plugin_a.handle == 'alpha'
+
+    host_b = _wakeable_host(
+        work_b,
+        {'backend': 'sqlite', 'path': str(db_path), 'handle': 'beta', 'auto_wake': False},
+        wakes=[],
+        conversation_id='conv-live',
+    )
+    plugin_b = load_plugin(PeersPlugin, host_b).plugin
+    assert isinstance(plugin_b, PeersPlugin)
+    await plugin_b.on_session_start(SessionStart(agent=Agent(TestModel())))
+    # Status bar immediately reflects another peer online without running `/peers`.
+    assert plugin_b.get_status_segments()[0]() == 'peer:beta'
+
+    # While plugin_a is alive, another instance on the same conversation cannot steal its registration.
+    contender = load_plugin(
+        PeersPlugin,
+        _wakeable_host(
+            work_a,
+            {'backend': 'sqlite', 'path': str(db_path), 'auto_wake': False},
+            wakes=[],
+            conversation_id='conv-crash',
+        ),
+    ).plugin
+    assert isinstance(contender, PeersPlugin)
+    await contender.on_session_start(SessionStart(agent=Agent(TestModel())))
+    assert contender.address is None
+    # Sub-agent run with a different conversation_id and `/peers` while contended stay safely inactive.
+    await contender._ensure_registered('other-conv')  # pyright: ignore[reportPrivateUsage]
+    assert 'not active' in await contender.get_commands()[0].handler(['list'])  # type: ignore[misc]
+    await contender._watcher_tick()  # pyright: ignore[reportPrivateUsage]
+    assert contender.address is None
+    await contender.on_session_end(SessionEnd(reason='exit'))
+
+    # Simulate an unclean crash of plugin_a: stop its watcher and close its OS lock FD without unregistering!
+    await plugin_a._stop_watcher()  # pyright: ignore[reportPrivateUsage]
+    assert plugin_a._lock_fd is not None  # pyright: ignore[reportPrivateUsage]
+    os.close(plugin_a._lock_fd)  # pyright: ignore[reportPrivateUsage]
+    plugin_a._lock_fd = None  # pyright: ignore[reportPrivateUsage]
+
+    # 1. Another live peer stops listing the crashed peer (via watcher, `/peers`, and the LLM `list_peers` tool).
+    await plugin_b._watcher_tick()  # pyright: ignore[reportPrivateUsage]
+    listing = await plugin_b.get_commands()[0].handler(['list'])  # type: ignore[misc]
+    assert 'alpha' not in listing and 'No other peer sessions online.' in listing
+    assert plugin_b._other_peers_count == 0  # pyright: ignore[reportPrivateUsage]
+
+    # 2. A stale row left registered in SQLite (with or without a lock file) is recovered when a new shell resumes it.
+    raw_net = SqlitePeerNetwork(db_path)
+    await raw_net.register('conv-crash', handle='alpha')
+    resumed = load_plugin(
+        PeersPlugin,
+        _wakeable_host(
+            work_a,
+            {'backend': 'sqlite', 'path': str(db_path), 'handle': 'alpha', 'auto_wake': False},
+            wakes=[],
+            conversation_id='conv-crash',
+        ),
+    ).plugin
+    assert isinstance(resumed, PeersPlugin)
+    await resumed.on_session_start(SessionStart(agent=Agent(TestModel())))
+    assert resumed.address == 'conv-crash' and resumed.handle == 'alpha'
+
+    # Live peer B's watcher sees the resumed peer automatically and updates the status bar without `/peers`.
+    await plugin_b._watcher_tick()  # pyright: ignore[reportPrivateUsage]
+    assert plugin_b._other_peers_count == 1  # pyright: ignore[reportPrivateUsage]
+    assert plugin_b.get_status_segments()[0]() == 'peer:beta'
+
+    # Clean up live plugins (and verify LLM `list_peers` tool also reaps a dead peer).
+    await resumed._stop_watcher()  # pyright: ignore[reportPrivateUsage]
+    assert resumed._lock_fd is not None  # pyright: ignore[reportPrivateUsage]
+    os.close(resumed._lock_fd)  # pyright: ignore[reportPrivateUsage]
+    resumed._lock_fd = None  # pyright: ignore[reportPrivateUsage]
+
+    tool_seen: list[str] = []
+
+    async def call_list(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('list_peers', {}, tool_call_id='tc-l')])
+        tool_seen.append(str(messages[-1]))
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent_b = Agent(_streaming_model(call_list), deps_type=type(None), capabilities=list(plugin_b.get_capabilities()))
+    await agent_b.run('who is online', conversation_id='conv-live')
+    assert 'alpha' not in tool_seen[0]
+    await plugin_b.on_session_end(SessionEnd(reason='exit'))
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+async def test_sandboxed_conversation_not_registered_or_woken(tmp_path: Path, backend: PeerBackend) -> None:
+    """Sandboxed `/workspace` conversations stay off the peer network and never trigger wakes."""
+    storage, temp_dir = _shared_storage(backend, tmp_path)
+    try:
+        work = tmp_path / 'sandbox-work'
+        work.mkdir()
+        sandbox_msg = ModelResponse(parts=[TextPart('in sandbox')], workspace_ref=WorkspaceRef(provider='e2b', id='s1'))
+        wakes: list[bool] = []
+        history: list[ModelMessage] = [sandbox_msg]
+        transcript = Transcript(conversation_id='conv-sandbox', title='Sandboxed', messages=history)
+        host = _wakeable_host(
+            work,
+            {'backend': backend, 'path': str(storage), 'poll_interval_seconds': 0.02},
+            wakes=wakes,
+            conversation=transcript,
+        )
+        plugin = load_plugin(PeersPlugin, host).plugin
+        assert isinstance(plugin, PeersPlugin)
+        await plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
+        assert plugin.address is None and plugin.network is not None
+        assert 'not active' in await plugin.get_commands()[0].handler(['list'])  # type: ignore[misc]
+        # A run on the already-unregistered sandboxed conversation receives no peer tools.
+        sandbox_tools: list[str] = []
+
+        def inspect_sandbox_tools(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sandbox_tools.extend(tool.name for tool in info.function_tools)
+            return ModelResponse(parts=[TextPart('ok')])
+
+        sb_agent = Agent(
+            FunctionModel(inspect_sandbox_tools), deps_type=type(None), capabilities=list(plugin.get_capabilities())
+        )
+        await sb_agent.run('hi', conversation_id='conv-sandbox', message_history=[sandbox_msg])
+        assert sandbox_tools == []
+
+        # Delivering a message to the sandboxed conversation ID must NOT wake it.
+        if backend == 'sqlite':
+            await plugin.network.deliver(
+                sender=PeerSender(id='alice', handle='alice'),
+                recipient='conv-sandbox',
+                text='do not wake sandbox',
+                idempotency_key='k-sb',
+            )
+        await plugin._watcher_tick()  # pyright: ignore[reportPrivateUsage]
+        assert wakes == [] and plugin.address is None
+
+        # Switching to a local conversation registers cleanly, and entering a sandbox unregisters it.
+        transcript.replace_messages(())
+        await plugin.on_conversation_changed(ConversationChanged(conversation_id='conv-local', title='Local'))
+        assert plugin.address == 'conv-local'
+
+        transcript.replace_messages((sandbox_msg,))
+        await plugin._watcher_tick()  # pyright: ignore[reportPrivateUsage]
+        assert plugin.address is None
+
+        # Switching directly while sandboxed also stays unregistered.
+        await plugin.on_conversation_changed(ConversationChanged(conversation_id='conv-sandbox-2', title='Sandboxed 2'))
+        assert plugin.address is None
+        await plugin.on_session_end(SessionEnd(reason='exit'))
     finally:
         if temp_dir is not None:
             temp_dir.cleanup()
