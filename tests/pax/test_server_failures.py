@@ -14,12 +14,13 @@ from pydantic_ai.mcp import MCPError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, AgentToolset, FunctionToolset
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
+from pydantic_ai_pax.runtime.server_failures import ServerFailures, ToleratedServer
 
 WARNING = (
     "Flaky tools are off for this prompt: Flaky's MCP server failed "
@@ -55,6 +56,26 @@ class Flaky(AbstractCapability[None]):
         return toolset
 
 
+@dataclass(kw_only=True)
+class FlakyFunction(AbstractCapability[None]):
+    """`Flaky`, contributing its toolset as a function of the run context."""
+
+    id: str | None = 'flaky'
+    description: str | None = 'Flaky tools.'
+    defer_loading: bool = True
+
+    def get_toolset(self) -> AgentToolset[None]:
+        def build(ctx: RunContext[None]) -> AbstractToolset[None]:
+            return Flaky().get_toolset()
+
+        return build
+
+
+@dataclass
+class Toolless(AbstractCapability[None]):
+    """A capability with no toolset."""
+
+
 class FlakyServer(Plugin):
     """Names its server and binds the capability itself."""
 
@@ -74,6 +95,15 @@ class FlakyPerRun(Plugin):
             return Flaky()
 
         return (flaky,)
+
+
+class FlakyFunctionServer(Plugin):
+    """Names its server, whose capability builds its toolset with a function."""
+
+    _mcp_server = 'Flaky'
+
+    def get_capabilities(self) -> Sequence[AgentCapability[None]]:
+        return (FlakyFunction(),)
 
 
 class Unflagged(Plugin):
@@ -107,7 +137,7 @@ def flaky_tools(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     return ModelResponse(parts=[TextPart(', '.join(names) or 'none')])
 
 
-@pytest.mark.parametrize('factory', ['FlakyServer', 'FlakyPerRun'])
+@pytest.mark.parametrize('factory', ['FlakyServer', 'FlakyPerRun', 'FlakyFunctionServer'])
 async def test_a_failing_server_costs_later_prompts_its_tools_with_one_warning(
     monkeypatch: pytest.MonkeyPatch, factory: str
 ) -> None:
@@ -132,6 +162,14 @@ async def test_a_failing_server_costs_later_prompts_its_tools_with_one_warning(
     monkeypatch.setattr(Flaky, 'down', True)
     assert await prompt() == 'none'
     assert output.getvalue().splitlines() == [WARNING, WARNING], 'it warns again once it connected in between'
+
+
+def test_a_capability_without_a_toolset_has_none_to_tolerate() -> None:
+    warnings: list[str] = []
+    tolerated = ServerFailures('Flaky', warn=warnings.append).tolerate(Toolless())
+    assert isinstance(tolerated, ToleratedServer)
+    assert tolerated.get_toolset() is None
+    assert warnings == []
 
 
 async def test_a_plugin_that_names_no_server_is_bound_as_it_is() -> None:

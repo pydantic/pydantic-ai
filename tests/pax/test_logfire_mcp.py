@@ -27,7 +27,6 @@ from pydantic_ai.messages import (
     LoadCapabilityReturnPart,
     ModelMessage,
     ModelResponse,
-    RetryPromptPart,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -546,10 +545,14 @@ async def test_a_load_while_the_server_fails_still_tells_the_model_why(
         return unavailable_server(methods)
 
     def load(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        retries = [part for part in messages[-1].parts if isinstance(part, RetryPromptPart)]
-        if not retries:
+        """Load the Logfire tools once, then answer with what the load returned."""
+        returns = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if not returns:
             return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'logfire-mcp'})])
-        return ModelResponse(parts=[TextPart(str(retries[0].content))])
+        [load_return] = returns
+        # A failed load is a retry: the model reads why in the `load_capability` return, as a retried outcome.
+        assert (load_return.tool_name, load_return.outcome) == ('load_capability', 'retried')
+        return ModelResponse(parts=[TextPart(str(load_return.content))])
 
     monkeypatch.setattr(LogfireMCP, '_connect', connect)
     monkeypatch.setenv('LOGFIRE_API_KEY', 'env-key')

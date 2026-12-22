@@ -16,7 +16,7 @@ from typing import Self, cast
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapperCapability
 from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai.toolsets import AbstractToolset, AgentToolset, ToolsetTool, WrapperToolset
+from pydantic_ai.toolsets import AbstractToolset, AgentToolset, DynamicToolset, ToolsetTool, WrapperToolset
 
 
 class ServerFailures:
@@ -66,9 +66,16 @@ class ToleratedServer(WrapperCapability[AgentDepsT]):
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         toolset = self.wrapped.get_toolset()
-        assert isinstance(toolset, AbstractToolset), 'a hosted MCP capability builds its toolset itself'
-        # Pyright can't narrow the toolset function's type alias out of the union.
-        return _ToleratedToolset(cast('AbstractToolset[AgentDepsT]', toolset), report=self.report)
+        if toolset is None:
+            return None
+        if isinstance(toolset, AbstractToolset):
+            # Pyright can't narrow the toolset function's type alias out of the union.
+            built = cast('AbstractToolset[AgentDepsT]', toolset)
+        else:
+            # A toolset function, built once for each run so that its toolset connects as the run enters it, where
+            # `_ToleratedToolset` catches a failure; built for each step, it would connect inside the step instead.
+            built = DynamicToolset[AgentDepsT](toolset, per_run_step=False)
+        return _ToleratedToolset(built, report=self.report)
 
 
 @dataclass(kw_only=True)
