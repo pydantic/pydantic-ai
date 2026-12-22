@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import io
 import sys
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import ClassVar
 
 import pytest
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 from rich.console import Console
 
 from pydantic_ai import Agent
@@ -23,13 +24,25 @@ from pydantic_ai_harness.freehand import Freehand, FreehandMeterPart
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.freehand import FreehandPlugin, FreehandSettings
+from pydantic_ai_pax.cli.command_context import CODE_MODE_SETTINGS
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
+from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionEnd, SessionStart, load_plugin, loader as loader_module
+from pydantic_ai_pax.plugins import (
+    Plugin,
+    PluginHost,
+    SessionEnd,
+    SessionStart,
+    TurnStart,
+    load_plugin,
+    loader as loader_module,
+)
 from pydantic_ai_pax.plugins.factories import shapes_context
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
 
 
 def test_builtin_declaration_is_opt_in_and_ordered_before_coder() -> None:
@@ -413,3 +426,132 @@ async def test_a_shared_plugin_another_session_keeps_stays_there(tmp_path: Path)
         await keeping.disable('hub')
         assert Hub.ended == []
     assert Hub.ended == ['exit']
+
+
+Seen = list[tuple[list[str], str]]
+"""Each model request's tool names and instructions."""
+
+
+def _shell(store: SettingsStore, workspace: Path, seen: Seen) -> SessionRuntime[None, str]:
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(([tool.name for tool in info.function_tools], info.instructions or ''))
+        yield 'ok'
+
+    return create_shell(
+        Agent(FunctionModel(stream_function=respond)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=store.load(),
+        store=store,
+        builtin_plugins=(FREEHAND,),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=workspace,
+    )
+
+
+async def _sent(shell: SessionRuntime[None, str], seen: Seen) -> tuple[list[str], str]:
+    ended = await shell.run_turn(TurnStart(text='go'), headless=True)
+    assert ended.outcome == 'completed', ended.error
+    return seen[-1]
+
+
+def _store(tmp_path: Path, saved: dict[str, JsonValue]) -> SettingsStore:
+    store = SettingsStore(tmp_path / 'config.db')
+    for key, value in {'model': None, 'run.permissions': 'full', **saved}.items():
+        store.set(key, value)
+    return store
+
+
+@pytest.mark.parametrize(
+    'saved',
+    [
+        pytest.param({'run.code_mode': True}, id='code-mode-on'),
+        pytest.param({'run.code_mode': False}, id='code-mode-off'),
+        pytest.param({'run.code_mode': False, 'run.speculative_code_mode': True}, id='speculative'),
+        pytest.param(
+            {'run.code_mode': True, 'run.code_mode_backend': 'ipython'},
+            marks=pytest.mark.skipif(importlib.util.find_spec('ipykernel') is None, reason='ipykernel not installed'),
+            id='ipython',
+        ),
+    ],
+)
+@pytest.mark.parametrize('restart', [False, True])
+@pytest.mark.moves_cache_prefix(reason='turning Freehand on and off swaps the tools')
+async def test_freehand_holds_code_mode_off_and_restores_it(
+    tmp_path: Path, saved: dict[str, JsonValue], restart: bool
+) -> None:
+    """Not a VCR test: a `FunctionModel` records the tools and instructions each request is sent."""
+    store = _store(tmp_path, saved)
+    settings = store.overrides()
+    seen: Seen = []
+    shell = _shell(store, tmp_path, seen)
+    await shell.loader.load_all()
+    tools, _ = await _sent(shell, seen)
+    assert ('run_code' in tools) is any(saved[key] is True for key in CODE_MODE_SETTINGS if key in saved)
+
+    await shell.loader.enable('freehand')
+    if restart:
+        await shell.close('exit')
+        shell = _shell(store, tmp_path, seen)
+        await shell.loader.load_all()
+    held, instructions = await _sent(shell, seen)
+    assert held == ['shell']
+    assert 'run_code' not in instructions
+    assert shell.speculation._ipython_kernel is None  # pyright: ignore[reportPrivateUsage]
+    assert store.overrides() == settings
+
+    await shell.loader.disable('freehand')
+    assert (await _sent(shell, seen))[0] == tools
+    await shell.close('exit')
+
+
+@pytest.mark.moves_cache_prefix(reason='turning Freehand on and off swaps the tools')
+async def test_code_mode_switches_read_off_under_freehand(tmp_path: Path) -> None:
+    """Not a VCR test: `/set`, the settings menu and the chord make no model request."""
+    store = _store(tmp_path, {'run.code_mode': True, 'run.speculative_code_mode': True})
+    seen: Seen = []
+    shell = _shell(store, tmp_path, seen)
+    await shell.loader.load_all()
+    await shell.loader.enable('freehand')
+    context = shell.context
+
+    for key in CODE_MODE_SETTINGS:
+        assert context.setting(key) is False
+        assert context.set_setting([key]) == 'False'
+        source = SettingsSource(context, keys={key})
+        assert source.current(source.rows()[0]) == 'false'
+        with pytest.raises(ValueError, match=f'{key} is held off by freehand; disable freehand to use it'):
+            context.set_setting([key, 'true'])
+    assert (
+        shell.speculation.toggle() == 'run.speculative_code_mode is held off by freehand; disable freehand to use it.'
+    )
+
+    with pytest.raises(ValueError, match='Code mode is off, so there is no Monty sandbox'):
+        await shell.monty_command(['1 + 1'])
+    await shell.loader.disable('freehand')
+    assert await shell.monty_command(['1 + 1']) == '2'
+    await shell.loader.enable('freehand')
+
+    context.set_setting(['run.code_mode', 'false'])
+    context.set_setting(['run.speculative_code_mode', 'false'])
+    await shell.loader.disable('freehand')
+    assert context.setting('run.code_mode') is False
+    assert 'run_code' not in (await _sent(shell, seen))[0]
+    await shell.close('exit')
+
+
+async def test_a_session_without_freehand_keeps_code_mode(tmp_path: Path) -> None:
+    """Not a VCR test: a `FunctionModel` records the tools each request is sent."""
+    store = _store(tmp_path, {'run.code_mode': True})
+    seen: Seen = []
+    freehand, other = _shell(store, tmp_path, seen), _shell(store, tmp_path, seen)
+    await freehand.loader.load_all()
+    await other.loader.load_all()
+    await freehand.loader.enable('freehand')
+    assert (await _sent(freehand, seen))[0] == ['shell']
+    assert 'run_code' in (await _sent(other, seen))[0]
+    await freehand.close('exit')
+    await other.close('exit')
