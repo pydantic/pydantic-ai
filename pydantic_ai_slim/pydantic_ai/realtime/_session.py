@@ -34,6 +34,7 @@ from opentelemetry.context import Context
 from typing_extensions import TypeAliasType
 
 from .. import _agent_graph, _instructions, _run_user, _system_prompt
+from .._capability_activation import activate_capabilities
 from .._capability_parts import render_capability_parts_for_live_channel
 from .._deferred import ToolApproved
 from .._deferred_capabilities import (
@@ -64,7 +65,6 @@ from .._tool_execution import (
     tool_bound_retry_part,
     tool_user_parts,
 )
-from .._capability_activation import activate_capabilities
 from .._utils import aclose_all, cancel_and_drain, dataclasses_no_defaults_repr, fill_run_metadata, now_utc
 from ..capabilities._dynamic import (
     has_per_step_capabilities,
