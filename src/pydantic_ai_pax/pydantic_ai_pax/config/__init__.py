@@ -283,6 +283,10 @@ class Settings(BaseModel):
             '/system-prompt edits them.'
         ),
     )
+    interrupt_note: str = Field(
+        default='',
+        description="User-only: what Pax tells the model after you interrupt a turn; empty uses Pax's own note.",
+    )
     repo_context_walk_up_roots: list[_UserPath] = Field(
         default=['~'],
         description=(
@@ -523,6 +527,7 @@ SETTING_FIELDS = {
     'run.speculative_code_mode': 'speculative_code_mode',
     'run.permissions': 'permissions',
     'run.instructions': 'instructions',
+    'run.interrupt_note': 'interrupt_note',
     'accounts.pool': 'pool_accounts',
     'accounts.list': 'accounts',
     'models.chains': 'chains',
@@ -563,6 +568,7 @@ USER_ONLY_SETTINGS = frozenset(
         'update_channel',
         'acp_sub_agents',
         'session_accept_messages',
+        'interrupt_note',
     }
 )
 """`Settings` fields a project file cannot set, even with approval; a file that sets one stops startup."""
@@ -571,6 +577,7 @@ STRING_SETTINGS = frozenset(
     {
         'model',
         'run.instructions',
+        'run.interrupt_note',
         'input.keyboard_labels',
         'input.question_submit',
         'input.questions',
@@ -671,7 +678,8 @@ class PluginSettings(BaseModel):
     def _renamed_package(cls, factory: str) -> str:
         """Name a module of `pydantic_clai2`, this package's name before `pydantic_ai_pax`, by its current path.
 
-        `pydantic_clai2` still imports, so without this one module would pass checks that compare factories.
+        Older builds store and import factories under `pydantic_clai2`, so without this one module would pass checks
+        that compare factories.
         Saved drop-in plugin namespaces (`pydantic_clai2_plugins_*`) are also mapped to `pax_plugins_*`.
         """
         return _FORMER_FOLDER_PACKAGE.sub('pax_plugins_', _FORMER_PACKAGE.sub('pydantic_ai_pax', factory))

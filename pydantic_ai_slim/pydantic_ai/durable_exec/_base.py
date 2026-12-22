@@ -520,11 +520,17 @@ class _ResolvedRequestModel(NamedTuple):
 
 class _ModelRequestCacheIdentity(CacheIdentity[ModelRequestParams]):
     def project(self, params: ModelRequestParams) -> tuple[object, ...]:
+        # A same-model retry changes none of the other projected values: the rejected response never enters
+        # the history. Key a later attempt on its attempt number too, ahead of the run context, so a
+        # hash-keyed engine doesn't replay the rejected response and the run context stays last, as the
+        # compaction projection keeps it. The first attempt keeps its key, so a recorded first attempt
+        # still replays.
         return (
             params.model_id,
             params.messages,
             params.model_settings,
             params.model_request_parameters,
+            *((params.attempt,) if params.attempt > 1 else ()),
             params.run_context,
         )
 
@@ -2022,12 +2028,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         if not self.in_durable_context:
             return await handler()
         agent = self._agent
-        # Without a durable timer, the waits stay as they are outside the durable context, including a sleep
-        # registered with `Agent.using_sleep`.
+        # Register the container sleep when the engine has a durable timer, and also when it has none but no
+        # sleeper is registered yet: an engine whose loop records plain sleeps (the default `durable_sleep` is a
+        # plain sleep) must still record the wait, and a sleeper registered with `Agent.using_sleep` wins.
         has_timer = type(self).durable_sleep is not BaseDurabilityCapability.durable_sleep
-        sleep_scope = (
-            set_agent_graph_sleep(partial(self._sleep_in_container, ctx.run_id)) if has_timer else nullcontext()
-        )
+        sleep_scope = set_agent_graph_sleep(partial(self._sleep_in_container, ctx.run_id), replace=has_timer)
         waiter = self.external_event_waiter()
         waiter_scope = (
             external_event_scope(waiter)

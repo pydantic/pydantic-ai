@@ -138,7 +138,8 @@ from pydantic_ai_harness import (
 def file_key(call: ToolCallPart) -> str | None:
     if call.tool_name != 'read_file':
         return None
-    return call.args_as_dict().get('path')
+    path = call.args_as_dict().get('path')
+    return path if isinstance(path, str) else None
 
 
 agent = Agent(
@@ -229,7 +230,8 @@ retry, reasoning, enabled tool, and conversation-state settings are not inherite
 (for example a decision model) needs `model=` set or the first compaction raises `UserError`.
 Useful keyword options: `model_settings`, `summarization_capabilities` (outer capabilities do not
 run on the summary call), `retries=1`, `incremental=True` (update the previous summary rather than
-re-summarize), `incremental_instruction` (notes appended to the built-in update instruction, also between
+re-summarize, carrying the user's requirements over, when the summary prompt has a Requirements section,
+until they lift or replace one), `incremental_instruction` (notes appended to the built-in update instruction, also between
 chunks; `summary_prompt` and `instructions` are unchanged), `keep_user_messages=False`, `tool_return_max_chars=None` (renders tool results whole; set an `int` to cap summarizer input size and cost, reduce chunking on a smaller-window `model`, or protect a summarizer with an unknown window), `summary_prompt` (must
 contain `{messages}` and no other replacement field; any other prompt emits a `HarnessDeprecationWarning`
 and will raise `ValueError` in a future release; a custom prompt replaces the default's rule that instructions
@@ -494,9 +496,11 @@ events. Span and receipt strategy values are stable snake-case ids (`summarizing
   `PinnedPart` (a data capability part with a `ToolResultSource` or `ModelSource`) that reaches the model
   as `<pinned>` data behind a note, in the application's voice, naming who wrote it, rather than as the
   user's words. Use `is_pinned(part)` to find pins of any kind: a search for `UserPromptPart` alone misses
-  these. `Memory`'s `MemorySnapshotPart` counts as
-  pinned too: harness strategies keep it, and core adds the latest one back after any other compaction,
-  provider-native included.
+  these. `is_pinned` also recognizes any capability part whose kind declares `compaction_survival`
+  (such as `Memory`'s `MemorySnapshotPart`): the harness strategies keep the latest part of each key,
+  chosen by core's rule, and core adds it back after any other compaction, provider-native included. A
+  `MemorySnapshotPart` stored by an earlier release, without that policy, is still kept by the harness
+  strategies (the latest one of its scope); core doesn't add it back.
 - On-demand capability loads and tool search discoveries a compaction drops are recorded again right
   after it by core, whichever handler compacted, as a `CapabilityLoadDeltaPart` plus a
   `ToolAvailabilityDeltaPart`, so their tools and instructions come back. Summaries leave load records out.

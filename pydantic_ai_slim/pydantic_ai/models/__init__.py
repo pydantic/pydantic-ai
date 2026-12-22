@@ -41,8 +41,10 @@ from typing import (
     Annotated,
     Any,
     ClassVar,
+    Final,
     Generic,
     Literal,
+    LiteralString,
     NamedTuple,
     ParamSpec,
     Self,
@@ -137,6 +139,7 @@ from .._ssrf import (
     safe_download as safe_download,
 )
 from .._state_parts import project_state
+from .._system_voice import system_voice
 from .._tool_status import TOOL_STATUS_TEXTS
 from .._unsupported_settings import (
     PREPARE_WARNINGS_SUPPRESSED,
@@ -159,6 +162,7 @@ from ..messages import (
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CompactionPart,
+    DataCapabilityPart,
     DocumentUrl,
     FilePart,
     FileUrl,
@@ -180,12 +184,14 @@ from ..messages import (
     MultiModalContent,
     NativeToolCallPart,
     NativeToolSearchReturnPart as NativeToolSearchReturnPart,
+    OperatorText,
     PartEndEvent,
     PartStartEvent,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
     StatePart,
+    StructuredContent,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -457,6 +463,11 @@ class ModelRequestParameters:
         default=None, repr=False, compare=False
     )
     """The request's `ModelSettings['framing_announcement']`, for `Model.prepare_messages`; `None` when unset."""
+    _unforced_tool_choice: Annotated[bool, Field(exclude_if=lambda unforced: not unforced)] = field(
+        default=False, repr=False, compare=False
+    )
+    """Whether the run found this model rejects a forced `tool_choice` that Pydantic AI resolved itself, such as an
+    output tool's, so `resolve_tool_choice` leaves it unforced."""
     tool_visibility: dict[str, ToolVisibility] | None = None
     """Maps each function tool name to its resolved [`ToolVisibility`][pydantic_ai.models.ToolVisibility].
 
@@ -2849,11 +2860,12 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         if pending is None or frame_at is None or (pending is _StateAnnouncement and other_frame):
             return pending
         timestamp = request.timestamp or _utils.now_utc()
+        # The framework's fixed wording.
         parts.insert(
             frame_at,
-            _FrameworkNote(content=lookalike_note_announcement(system_role=True), timestamp=timestamp)
+            _FrameworkNote(content=OperatorText(lookalike_note_announcement(system_role=True)), timestamp=timestamp)
             if pending is _FrameworkNote
-            else _StateAnnouncement(content=self._system_prompt_announcement(), timestamp=timestamp),
+            else _StateAnnouncement(content=OperatorText(self._system_prompt_announcement()), timestamp=timestamp),
         )
         return None
 
@@ -3149,19 +3161,23 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         kinds of data a copied `<pyai:data>` frame imitates.
         """
         naming = naming or LookalikeNaming()
+        # The framework's wording; the tool and author names in it are held to identifiers and note-shaped names by
+        # `lookalike_frame_note` and `_lookalike_naming`.
         return _FrameworkNote(
-            content=lookalike_frame_note(
-                source,
-                preceding=preceding,
-                tags=found.tags,
-                system_role=self.profile.get('supports_inline_system_prompts', False),
-                genuine_change=genuine_change,
-                sealed=source != 'tool' and self._seals_system_blocks,
-                system_prompts_before_user_turn=self._sends_system_prompts_before_user_turn,
-                user_note_wording=self.profile.get('user_lookalike_note_wording', 'not_instructions'),
-                tool_name=naming.get('tool_name', tool_name),
-                author_name=naming.get('author_name'),
-                imitated=framed_kinds.imitated(found.kinds),
+            content=OperatorText(
+                lookalike_frame_note(
+                    source,
+                    preceding=preceding,
+                    tags=found.tags,
+                    system_role=self.profile.get('supports_inline_system_prompts', False),
+                    genuine_change=genuine_change,
+                    sealed=source != 'tool' and self._seals_system_blocks,
+                    system_prompts_before_user_turn=self._sends_system_prompts_before_user_turn,
+                    user_note_wording=self.profile.get('user_lookalike_note_wording', 'not_instructions'),
+                    tool_name=naming.get('tool_name', tool_name),
+                    author_name=naming.get('author_name'),
+                    imitated=framed_kinds.imitated(found.kinds),
+                )
             ),
             timestamp=request.timestamp or _utils.now_utc(),
         )
@@ -3457,6 +3473,15 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """
         return False
 
+    def _classifies_rejected_tool_choice(self) -> bool:
+        """Whether this model raises `ModelFeatureUnsupportedError` when the provider rejects a request's forced `tool_choice`.
+
+        Only for such a model does a run attempt a request again with `tool_choice='auto'` when the provider rejects
+        a forced choice Pydantic AI resolved itself, and open a stream that sends one before handing it over, to see
+        the rejection.
+        """
+        return False
+
     def _instance_profile_defaults(self, profile: ModelProfile) -> ModelProfile:
         """Adjust the provider's profile defaults for this model instance, before the user's `profile=` is applied.
 
@@ -3595,8 +3620,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         first_request_idx, first_request = next(
             (i, message) for i, message in enumerate(messages) if isinstance(message, ModelRequest)
         )
+        # The framework's fixed wording.
         announcement = _FrameworkNote(
-            content=self._system_prompt_announcement(), timestamp=first_request.timestamp or _utils.now_utc()
+            content=OperatorText(self._system_prompt_announcement()),
+            timestamp=first_request.timestamp or _utils.now_utc(),
         )
         parts = [announcement, *first_request.parts]
         return [*messages[:first_request_idx], replace(first_request, parts=parts), *messages[first_request_idx + 1 :]]
@@ -5638,7 +5665,8 @@ def _insert_instruction_restatement(
     if found is None:
         return messages
     request_index, request = found
-    restatement = SystemPromptPart(content=instructions, timestamp=request.timestamp or _utils.now_utc())
+    # The instruction prefix the run already sends at operator authority, restated as it is.
+    restatement = system_voice(OperatorText(instructions), timestamp=request.timestamp or _utils.now_utc())
     at = next(
         (index for index, part in enumerate(request.parts) if isinstance(part, InstructionDeltaPart)),
         len(request.parts),
@@ -6451,16 +6479,18 @@ def _replace_unsupported_tool_return_files(messages: list[ModelMessage], profile
     changes: the file stays on the `ToolReturnPart` in history, so the same history sent to a model that
     reads that kind of file carries it as before.
 
+    The same goes for a file in a `DataCapabilityPart` from a source with no authority, such as a background
+    tool's result or the content a capability at `'none'` authority sent: nobody who could choose to send it
+    did. The note replaces the file inside the part, which is rendered after this, so it stays in that part's
+    frame. A data part the user or the operator attached is left for the adapter, as a user prompt is.
+
     Returns the original list when nothing changed.
     """
     new_messages: list[ModelMessage] = []
     changed = False
     for message in messages:
         if isinstance(message, ModelRequest):
-            parts = [
-                _without_unsupported_files(part, profile) if isinstance(part, ToolReturnPart) else part
-                for part in message.parts
-            ]
+            parts = [_without_unsupported_files(part, profile) for part in message.parts]
             if any(new is not old for new, old in zip(parts, message.parts)):
                 message = replace(message, parts=parts)
                 changed = True
@@ -6468,14 +6498,31 @@ def _replace_unsupported_tool_return_files(messages: list[ModelMessage], profile
     return new_messages if changed else messages
 
 
-def _without_unsupported_files(part: ToolReturnPart, profile: ModelProfile) -> ToolReturnPart:
-    if not part.files:
-        return part
-    items = part.content_items()
+def _without_unsupported_files(part: ModelRequestPart, profile: ModelProfile) -> ModelRequestPart:
+    items = _tool_sourced_file_content(part)
     new_items = [_note_if_unsupported(item, profile) for item in items]
     if all(new is old for new, old in zip(new_items, items)):
         return part
-    return replace(part, content=new_items if isinstance(part.content, (list, tuple)) else new_items[0])
+    if isinstance(part, ToolReturnPart):
+        return replace(part, content=new_items if isinstance(part.content, (list, tuple)) else new_items[0])
+    return replace(part, content=new_items)
+
+
+def _tool_sourced_file_content(part: ModelRequestPart) -> Sequence[object]:
+    """The items of `part` that can hold a file nobody chose to send, or none.
+
+    That's a tool result that carries files, and a `DataCapabilityPart` whose source has no authority and whose
+    content is a sequence of user content. A data kind that overrides `model_content` is skipped: the model reads what
+    that method derives from `content`, so replacing items in `content` could duplicate, drop or re-wrap what it sees.
+    """
+    if isinstance(part, ToolReturnPart):
+        return part.content_items() if part.files else ()
+    # Checked before narrowing, since a narrowed `DataCapabilityPart` has an unknown content type parameter.
+    keeps_base_model_content = getattr(type(part), 'model_content', None) is DataCapabilityPart.model_content
+    if not (isinstance(part, DataCapabilityPart) and keeps_base_model_content and part.source.authority == 'none'):
+        return ()
+    content = part.model_content()
+    return () if isinstance(content, str | StructuredContent) else content
 
 
 def _narrowed_media_types(listed: frozenset[str] | None, adapter_media_types: frozenset[str]) -> frozenset[str]:
@@ -6589,8 +6636,9 @@ def _project_instruction_state(
             elif in_loads_window and loaded.tracks(part):
                 # A statement of a loaded capability's block, which no instruction window restates, so it stays in
                 # effect until the compaction that ends the load.
-                text = part.render(inline_system=inline_system, previous=loaded.apply(part))
-                parts.append(SystemPromptPart(content=text, timestamp=message.timestamp or _utils.now_utc()))
+                # A block below operator authority went to `_project_lowered_statement` above: this one is operator's.
+                text = OperatorText(part.render(inline_system=inline_system, previous=loaded.apply(part)))
+                parts.append(system_voice(text, timestamp=message.timestamp or _utils.now_utc()))
             elif not isinstance(part, InstructionDeltaPart):
                 if in_loads_window:
                     loaded.observe(part)
@@ -6599,8 +6647,9 @@ def _project_instruction_state(
             # A change a newer version wrote, which this one can't address, is superseded by the window the next
             # request opens.
             elif index >= current_start and part_index > opened_at and part.id is not None:
-                text = part.render(inline_system=inline_system, previous=values.apply(part))
-                parts.append(SystemPromptPart(content=text, timestamp=message.timestamp or _utils.now_utc()))
+                # As above: a change below operator authority was projected as a lowered statement.
+                text = OperatorText(part.render(inline_system=inline_system, previous=values.apply(part)))
+                parts.append(system_voice(text, timestamp=message.timestamp or _utils.now_utc()))
         instructions = message.instructions
         if (
             window is not None
@@ -6662,7 +6711,8 @@ def _request_parts_without_load_deltas(parts: Sequence[ModelRequestPart], ended:
     for part in parts:
         if isinstance(part, CapabilityLoadDeltaPart):
             if notes := capability_unload_notes(part):
-                result.append(SystemPromptPart(content='\n'.join(notes)))
+                # Fixed wording around ids `capability_unload_notes` checked to be identifier-shaped.
+                result.append(system_voice(OperatorText('\n'.join(notes))))
         elif id(part) not in ended:
             result.append(part)
     return result
@@ -7098,8 +7148,8 @@ def _unconverted_speech_part_error() -> UserError:  # pyright: ignore[reportUnus
     )
 
 
-TOOL_AVAILABILITY_ANNOUNCEMENT = 'The following tool(s) are now available: {names}'
-TOOL_REMOVAL_ANNOUNCEMENT = 'The following tool(s) are no longer available: {names}'
+TOOL_AVAILABILITY_ANNOUNCEMENT: Final = 'The following tool(s) are now available: {names}'
+TOOL_REMOVAL_ANNOUNCEMENT: Final = 'The following tool(s) are no longer available: {names}'
 """What a tool-availability change says to a model whose API can't express one itself.
 
 Deliberately states only the fact. The tools appear in the request's `tools` list on this path, so
@@ -7157,7 +7207,8 @@ def _translate_retry_parts(messages: list[ModelMessage], *, keep_feedback: bool,
             return UserPromptPart(content=text, timestamp=part.timestamp)
         if in_standing_run:
             return UserPromptPart(content=system_frame(text, sealed=sealed), timestamp=part.timestamp)
-        return SystemPromptPart(content=text, timestamp=part.timestamp)
+        # `_retry_feedback_speaks_for_the_harness` said the harness wrote this feedback, not a tool or the model.
+        return system_voice(OperatorText(text), timestamp=part.timestamp)
 
     first_request = next((message for message in messages if isinstance(message, ModelRequest)), None)
     transformed: list[ModelMessage] = []
@@ -7308,7 +7359,7 @@ def _replace_tool_search_exchanges_with_deltas(
     return transformed
 
 
-def _tool_change_announcement(announcement: str, names: Sequence[str]) -> list[SystemPromptPart]:
+def _tool_change_announcement(announcement: LiteralString, names: Sequence[str]) -> list[SystemPromptPart]:
     """`announcement` naming `names`, or nothing if there are none.
 
     A name can come from a remote MCP server or a history a client supplied, so only an identifier-shaped one is named
@@ -7318,7 +7369,8 @@ def _tool_change_announcement(announcement: str, names: Sequence[str]) -> list[S
     named = [name for name in names if _TOOL_NAME_IDENTIFIER.fullmatch(name)]
     if not named:
         return []
-    return [SystemPromptPart(content=announcement.format(names=', '.join(f'`{name}`' for name in named)))]
+    # Fixed wording around names the check above held to identifiers.
+    return [system_voice(OperatorText(announcement.format(names=', '.join(f'`{name}`' for name in named))))]
 
 
 def _tool_removal_announcements(part: ToolAvailabilityDeltaPart) -> list[ModelRequestPart] | None:
@@ -7368,7 +7420,8 @@ def _tool_availability_announcement(
         sentences.append(TOOL_AVAILABILITY_ANNOUNCEMENT.format(names=', '.join(f'`{name}`' for name in named)))
     if unnamed := len(added) - len(named):
         sentences.append(_TOOL_AVAILABILITY_COUNT_ANNOUNCEMENT.format(count=unnamed))
-    return SystemPromptPart(content='. '.join(sentences)) if sentences else None
+    # Fixed wording around a count and names the check above held to identifiers.
+    return system_voice(OperatorText('. '.join(sentences))) if sentences else None
 
 
 def _announce_tool_availability_delta_messages(

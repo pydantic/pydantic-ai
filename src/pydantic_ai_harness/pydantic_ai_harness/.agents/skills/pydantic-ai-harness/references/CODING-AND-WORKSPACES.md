@@ -70,6 +70,32 @@ except UserError as e:
   `.pydantic-ai-harness/` under the working directory, with a `.gitignore` of `*`. Spills are never
   pruned. `FileSystem` keeps that directory read-only.
 
+## Freehand
+
+Minimal coding-agent alternative to `Coder` with zero extra dependencies: a short descriptive prompt, one
+`Shell(denied_commands=[], tools=['shell'])` tool, self-managed `transcript.json` inside `ctx.workspace`
+(`.pydantic-ai-harness/freehand/<conversation_id>/transcript.json`, git-ignored by default; custom paths are not
+git-ignored and should include `{conversation_id}` when multiple conversations share a workspace), a per-turn
+`FreehandMeterPart` status meter, spill-on-overflow `ToolOutputLimits` (40,000 chars, no extra spill-query tool), and
+prompt caching (`cache=True`). Automatic compaction is off by default.
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+
+from pydantic_ai_harness import Freehand
+
+agent = Agent(
+    'test',  # e.g. 'anthropic:claude-opus-5-5'
+    capabilities=[LocalWorkspace('.'), Freehand()],
+)
+```
+
+Keyword-only options: `working_dir=None`, `instructions=None`, `transcript_path=None`,
+`default_timeout=MAX_FOREGROUND_WAIT`, `max_output_chars=40_000`, `meter=True`, `context_window=None`,
+`caching=True`, `strict=False`. Also ships as an opt-in Pax built-in plugin (`freehand`, off by default;
+enabling it replaces `coder` and `compaction`).
+
 ## Coder
 
 Combined capability: default instructions + `FileSystem` + `Shell` + `RepoContext` + `SubAgents` +
@@ -257,6 +283,7 @@ downscaled first, in its own format; the header adds a `Shown downscaled from Wx
 and keeps the file's own size and hash; one over 25 megapixels at its decoding scale is described as too
 large. It needs Pillow (the `coder` extra); setting `max_image_side` without it raises `ImportError`. A
 file over 64 MiB is described by its size instead of read: find the lines with `search_files` or `grep`.
+`edit_file` refuses such a file, and an `expected_hash` for one is refused.
 
 `read_file` has the tool kind `READ_FILE_KIND` (`file_system.read_file`). `ToolOutputLimits`'
 `read_tool_result` and `grep_tool_result`, `Memory`'s `read_memory` and `RepoContext`'s inventory tool step aside for it when

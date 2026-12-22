@@ -109,7 +109,7 @@ class Shell(AbstractCapability[AgentDepsT]):
     """
 
     denied_operators: Sequence[str] = field(default_factory=list[str])
-    """Shell operators that are blocked (e.g. '>', '>>', '|' for restrictive mode)."""
+    """Shell operators that are blocked (e.g. '>', '>>', '|' for restrictive mode). Empty entries are ignored."""
 
     default_timeout: float = 30.0
     """Default timeout in seconds for command execution."""

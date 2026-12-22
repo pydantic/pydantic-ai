@@ -10,8 +10,6 @@ description: "Make Pydantic AI agents durable with Prefect, running model reques
 
 Import [`PrefectDurability`][pydantic_ai.durable_exec.prefect.PrefectDurability] and its supporting types from `pydantic_ai_harness.prefect`, and install the `pydantic-ai-harness[prefect]` extra. The code lives in `pydantic_ai.durable_exec.prefect` until Pydantic AI v3, when it moves to the harness. Both paths give the same objects, so imports from `pydantic_ai.durable_exec.prefect` keep working until v3, and switching between them doesn't change any recorded flow or task name. The deprecated `PrefectAgent`, `PrefectFunctionToolset`, and `PrefectMCPToolset` are not re-exported here; they stay importable from the core path until v3.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ## Durable Execution
 
 Prefect 3.0 brings [transactional semantics](https://www.prefect.io/blog/transactional-ml-pipelines-with-prefect-3-0) to your Python workflows: every task runs within a transaction that governs when and where its result record is persisted.
@@ -470,11 +468,11 @@ prompt to different models.
     `conversation_id=` explicitly if your application requires a particular format or existing
     externally stored IDs.
 
-    If stored records or durable capability/workspace tasks must retain their current IDs, let
-    in-flight flows finish before upgrading. Retrying across the upgrade recomputes defaults and
-    can re-execute tasks keyed by those IDs. Model and tool caches keep their existing input
-    projection. Explicit IDs, conversation IDs inherited from message history, and execution
-    outside a flow keep their existing behavior.
+    If stored records or durable capability/workspace tasks must retain their current IDs, let in-flight
+    flows finish before upgrading. Retrying across the upgrade recomputes defaults and can re-execute
+    tasks keyed by those IDs. Model and tool caches keep their existing input projection for that change.
+    Explicit IDs, conversation IDs inherited from message history, and execution outside a flow keep their
+    existing behavior.
 
 ## Caching and Idempotency
 
@@ -487,15 +485,21 @@ Prefect 3.0 provides built-in caching and transactional semantics. A task whose 
     Task keys now hash `bytes` and `bytearray` values that aren't valid UTF-8, such as an image in the message history, by value. A task whose inputs hold such a value directly, as a dict value, or in a list, tuple or dataclass misses once after upgrading and runs again, as does one whose dependencies, `metadata`, `validation_context` or tool definition hold it in a Pydantic model that Prefect can't hash, for example because it also holds a lock. Ordinary dictionary keys starting with `__pydantic_ai_binary__` are escaped to keep those inputs distinct from the internal binary encoding; tasks with such keys also miss once, even if their values are only text. Let in-flight flows with either kind of affected input finish before upgrading. Other tasks with only text or UTF-8 bytes keep their keys. No manual cache deletion is required.
 
 !!! warning "Model request cache keys after a server-side compaction changed"
-    A model request task whose history holds a [compaction the provider did on its side](../capabilities/compaction.md#provider-native-compaction) is now given only the history from the compaction on, and keys on that. Such a task misses once after upgrading and sends its request again. Let in-flight flows that compact this way finish before upgrading. Other model request tasks keep their keys. No manual cache deletion is required.
+    A model request task whose history holds a [compaction the provider did on its side](../capabilities/compaction.md#provider-native-compaction) is now given only the history from the compaction on, and keys on that. Such a task misses once after upgrading and sends its request again. Let in-flight flows that compact this way finish before upgrading. First-attempt model request tasks without such a compaction keep their keys. No manual cache deletion is required.
+
+!!! warning "Model request cache keys for later attempts changed"
+    A model request task for an attempt after the first in a request step — a same-model [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest], a [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] move, or any other retry — now keys on the attempt number, so a flow run started before the upgrade that makes a later attempt misses its recorded task once and sends that request again instead of replaying the rejected response. First attempts keep their keys. Let in-flight flows that retry a request step finish before upgrading if re-execution matters to you. No manual cache deletion is required.
 
 !!! warning "`Tool` instance cache keys changed"
     A [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] now applies its `strict`, `include_return_schema`, `sequential=True` and `defer_loading=True` to the [`Tool`][pydantic_ai.tools.Tool] instances it holds, and model request and tool call tasks key on the tool definitions those values are part of. A flow retried across the upgrade re-executes the model requests and tool calls of runs holding such a tool, which can repeat their external effects, and under `defer_loading=True` the retried run hides those tools until tool search reveals them. Let in-flight flows holding such tools finish before upgrading. No manual cache deletion is required.
 
+!!! warning "Content item cache keys changed"
+    Task keys now include the type of a content item: a file item ([`ImageUrl`][pydantic_ai.messages.ImageUrl], [`AudioUrl`][pydantic_ai.messages.AudioUrl], [`VideoUrl`][pydantic_ai.messages.VideoUrl], [`DocumentUrl`][pydantic_ai.messages.DocumentUrl], [`BinaryContent`][pydantic_ai.messages.BinaryContent] or [`UploadedFile`][pydantic_ai.messages.UploadedFile]), a [`TextContent`][pydantic_ai.messages.TextContent] or [`StructuredContent`][pydantic_ai.messages.StructuredContent], or a [`CachePoint`][pydantic_ai.messages.CachePoint]. A dictionary with the same fields no longer shares its key. A task whose inputs hold such an item, directly or in the message history a model request or tool call task keys on, misses once after upgrading and runs again, which can repeat its external effects. Let in-flight flows with such inputs finish before upgrading. Other tasks keep their keys. No manual cache deletion is required.
+
 !!! warning "Streamed responses `ModelFallback` rejects"
     With [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] and a response handler in `fallback_on`, a streamed response the handlers reject now makes another attempt instead of being accepted, which runs another model request task. A flow retried across the upgrade that streams with such a `ModelFallback` can therefore run that task and end with another model's answer. Let in-flight flows that stream with such a `ModelFallback` finish before upgrading.
 
-* **Task inputs**: A model request's messages, settings and parameters; a tool call's name, arguments, definition and [`tool_call_id`][pydantic_ai.tools.RunContext.tool_call_id] (so two parallel calls to the same tool with the same arguments each execute); the prefixes and renames a dynamic toolset is listed under (so one dynamic toolset under two prefixes keeps a result per prefix); and the run state the task's work can depend on: dependencies, [`metadata`][pydantic_ai.tools.RunContext.metadata], [`validation_context`][pydantic_ai.tools.RunContext.validation_context], the prompt, and the message history.
+* **Task inputs**: A model request's messages, settings and parameters, plus its attempt number for an attempt after the first in its request step (so a same-model retry runs the model again instead of replaying the response it rejected); a tool call's name, arguments, definition and [`tool_call_id`][pydantic_ai.tools.RunContext.tool_call_id] (so two parallel calls to the same tool with the same arguments each execute); the prefixes and renames a dynamic toolset is listed under (so one dynamic toolset under two prefixes keeps a result per prefix); and the run state the task's work can depend on: dependencies, [`metadata`][pydantic_ai.tools.RunContext.metadata], [`validation_context`][pydantic_ai.tools.RunContext.validation_context], the prompt, and the message history.
 
 Model and tool task cache keys deliberately leave out per-run identifiers like [`run_id`][pydantic_ai.tools.RunContext.run_id] and [`conversation_id`][pydantic_ai.tools.RunContext.conversation_id], and message timestamps, so identical inputs can reuse results across agent runs in the same flow. A run with a [`timeout=`](#run-timeouts) is the exception: its tool tasks key on the run's [`deadline`][pydantic_ai.tools.RunContext.deadline], so a tool that sizes its work to the time left doesn't replay a result computed under a different budget. A run with a [`user_id`][pydantic_ai.tools.RunContext.user_id] is another: its tool tasks key on it, so one user's result isn't replayed for another. A flow retry keeps the deadline, so its tool results still replay. The default cache policy does include the Prefect flow run ID, so a separate flow run has its own cache scope and executes its tasks afresh.
 

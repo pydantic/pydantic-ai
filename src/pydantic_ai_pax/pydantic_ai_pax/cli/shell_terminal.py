@@ -127,22 +127,46 @@ def ctrl_c_as_key(terminal: Terminal, interrupt: Callable[[], object]) -> Genera
             loop.remove_reader(terminal.input)
 
 
+def _reads_secret(fd: int) -> bool:
+    """Whether the pseudo-terminal reads a line with echo off, as a password prompt does."""
+    import termios
+
+    try:
+        lflag = termios.tcgetattr(fd)[3]
+    except termios.error:  # pragma: no cover -- the command closed its end
+        return False
+    return bool(lflag & termios.ICANON) and not lflag & termios.ECHO
+
+
 class PtyRun:
     """One command's pseudo-terminal, and the relay between it and Pax's terminal.
 
     Until the command goes full screen, its output goes to `capture` and keys go to it, except Ctrl+C,
     which calls `interrupt` so Pax interrupts the command as it does any other. Once it goes full
     screen, `full_terminal()` takes Pax's display off the screen and the relay passes everything through.
+    Without `keys`, keys stay with Pax's editor: a command going full screen waits, with `wants_terminal` set, until
+    `take_terminal`, and one reading a password gets them only inside `keys_relayed`.
     """
 
     def __init__(
-        self, *, terminal: Terminal, capture: Callable[[bytes], None], interrupt: Callable[[], object]
+        self,
+        *,
+        terminal: Terminal,
+        capture: Callable[[bytes], None],
+        interrupt: Callable[[], object],
+        keys: bool = True,
     ) -> None:
         """Open the pseudo-terminal at the size of Pax's terminal."""
         self.terminal = terminal
         self.capture = capture
         self.interrupt = interrupt
         self.handed_over = False
+        self.keys = keys
+        self.wants_terminal = asyncio.Event()
+        self._held = b''
+        """Output from the command's switch to full screen on, until it has the terminal."""
+        self._discard = False
+        """Whether output is dropped: the command went full screen with no terminal to go to."""
         self._alternate = False
         self._switch = b''
         """The start of a screen switch split across reads."""
@@ -163,19 +187,47 @@ class PtyRun:
         return f'exec 3<>{shlex.quote(os.ttyname(self.follower))} 3>&-\n{command}'
 
     def start(self) -> None:
-        """Relay output and keys, with Pax's terminal in raw mode so each key reaches the command."""
-        from prompt_toolkit.input.vt100 import raw_mode
-
+        """Relay output, and with `keys` keys too, with Pax's terminal in raw mode so each key reaches the command."""
         loop = self._loop = asyncio.get_running_loop()
         self._close_follower()
-        self._stack.enter_context(raw_mode(self.terminal.input))
         self._stack.enter_context(resize_notifications(self._resize_soon))
         # The terminal may have been resized while the command started, before anything listened.
         self._resize()
         loop.add_reader(self.leader, self._output)
         self._stack.callback(loop.remove_reader, self.leader)
-        loop.add_reader(self.terminal.input, self._key)
-        self._stack.callback(loop.remove_reader, self.terminal.input)
+        if self.keys:
+            self._relay_keys()
+
+    def _relay_keys(self) -> None:
+        self._stack.enter_context(self.keys_relayed())
+
+    @contextlib.contextmanager
+    def keys_relayed(self) -> Generator[None]:
+        """Send typed keys to the command, with Pax's terminal in raw mode, while still capturing its output."""
+        from prompt_toolkit.input.vt100 import raw_mode
+
+        with raw_mode(self.terminal.input):
+            self._loop.add_reader(self.terminal.input, self._key)
+            try:
+                yield
+            finally:
+                self._loop.remove_reader(self.terminal.input)
+
+    def reading_secret(self) -> bool:
+        """Whether the command reads a line with echo off, as a password prompt does."""
+        return self.leader >= 0 and _reads_secret(self.leader)
+
+    def discard_screen(self) -> None:
+        """Keep reading a full-screen command that cannot have the terminal, dropping its output."""
+        self._discard = True
+        self._loop.add_reader(self.leader, self._output)
+
+    def take_terminal(self) -> None:
+        """Give a command that went full screen Pax's terminal and its keys, once the editor is off the screen."""
+        self.keys = True
+        self._relay_keys()
+        self._hand_over(self._held, 0)
+        self._loop.add_reader(self.leader, self._output)
 
     def pass_through(self, data: bytes) -> None:
         """Write `data` to Pax's terminal as it is."""
@@ -189,7 +241,9 @@ class PtyRun:
             await asyncio.wait_for(self.closed.wait(), _DRAIN_GRACE)
 
     def close(self) -> None:
-        """Stop relaying, give Pax's display its screen back, and restore the terminal's modes."""
+        """Stop relaying, give Pax's display its screen back, and restore the terminal's modes; once only."""
+        if self.leader < 0:
+            return
         if not self.handed_over:
             self.capture(self._text.feed(b'', final=True))
         elif self._alternate:
@@ -219,10 +273,19 @@ class PtyRun:
         if not data:
             asyncio.get_running_loop().remove_reader(self.leader)
             self.closed.set()
+        elif self._discard:
+            pass
         elif self.handed_over:
             self._relay(data)
         elif full := FULL_SCREEN.search(data := self._text.release(data)):
-            self._hand_over(data, full.start())
+            if self.keys:
+                self._hand_over(data, full.start())
+            else:
+                # Captured up to the switch; the rest waits, and nothing more is read, until `take_terminal`.
+                self.capture(self._text.feed(data[: full.start()], final=True))
+                self._held = data[full.start() :]
+                asyncio.get_running_loop().remove_reader(self.leader)
+                self.wants_terminal.set()
         else:
             self.capture(self._text.feed(data))
 
