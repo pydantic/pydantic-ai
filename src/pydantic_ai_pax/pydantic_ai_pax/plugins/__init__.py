@@ -438,8 +438,6 @@ class PluginInfo:
     """Saved settings this build ignored at the last load."""
     provides: str = ''
     """What it contributes while loaded, such as `2 commands, 1 capability`."""
-    has_menu: bool = False
-    """Whether it has a settings menu, which it declares with `settings_menu`."""
     settings_menu: bool = False
     """Whether it declares its settings menu, which `PluginCatalog.edit_settings` can edit from anywhere."""
     settings_model: type[BaseModel] | None = None

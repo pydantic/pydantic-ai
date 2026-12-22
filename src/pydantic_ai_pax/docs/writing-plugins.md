@@ -516,8 +516,8 @@ prompt the keyboard does:
 - `self.host.plugins` is what `/plugins` manages, or `None` on a host built outside the loader:
   `listing()` returns a `PluginInfo` per plugin (name, description, origin, source, status,
   `included_in` the plugin that includes it, `yielded_to` the one it yields a capability to, error,
-  `notice` about saved settings this build ignored, what it provides, whether it has a settings menu
-  (`has_menu`) and whether it declares one (`settings_menu`), and, while it is on, its settings model
+  `notice` about saved settings this build ignored, what it provides, whether it declares a settings
+  menu (`settings_menu`), and, while it is on, its settings model
   and saved settings); `enable(NAME)`, `disable(NAME)`, and `reload(NAME)` act as the `/plugins`
   subcommands do, saved at once, but `enable` opens no settings menu; and
   `save_settings(NAME, SETTINGS)` saves a loaded plugin's settings, an instance of its own settings

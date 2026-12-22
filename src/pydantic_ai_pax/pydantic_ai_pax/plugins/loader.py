@@ -2036,7 +2036,6 @@ def _info(entry: PluginEntry[DepsT], *, yielded_to: str | None = None) -> Plugin
         error=entry.error,
         notice=entry.ignored,
         provides=plugin_summary(loaded) if loaded is not None else '',
-        has_menu=declared,
         settings_menu=declared,
         settings_model=None if settings is None else model,
         settings=settings,
