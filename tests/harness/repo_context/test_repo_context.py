@@ -914,6 +914,7 @@ class TestToolset:
         with pytest.raises(UserError, match='`RepoContext` needs a workspace'):
             await agent.run('go')
 
+
 class TestScanAssets:
     async def test_full_shape(self, tmp_path: Path, workspace: Workspace) -> None:
         _write(tmp_path / '.claude' / 'skills' / 'foo' / 'SKILL.md', 's')
