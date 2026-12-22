@@ -1835,8 +1835,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
 
         stdio doesn't link a server's sampling request to the request it was sent during, so this is the run making
         requests when it's the only caller with requests in flight, and otherwise the run that opened the session.
-        When requests from several callers are in flight, that may not be the caller whose request sent it, so the
-        first time it happens the toolset warns, and the second element is `True`: the pick may be the wrong run.
+        The second element is `True` whenever that pick may be the wrong run: no caller had a request in flight, the
+        only caller was outside a run, or several callers did. The first time several callers are in flight, the
+        toolset warns.
         """
         calling = self._calling_run_contexts or []
         # A run's requests can each carry their own `RunContext`, all with the run's `run_id`.
@@ -1849,8 +1850,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             warnings.warn(
                 f'{self.label} got a sampling request while more than one agent run, or an agent run and code outside '
                 "any run, had requests in flight over one kept-alive stdio connection, which doesn't say which "
-                'request sent it, so it was served in the run that opened the connection. Give each concurrent run '
-                'its own stdio `MCPToolset`, or connect over Streamable HTTP.',
+                'request sent it, so it may be served in the run that opened the connection, or refused if it '
+                "carries a system prompt and a capability below `'operator'` connects to the server. Give each "
+                'concurrent run its own stdio `MCPToolset`, or connect over Streamable HTTP.',
                 UserWarning,
                 stacklevel=2,
             )
