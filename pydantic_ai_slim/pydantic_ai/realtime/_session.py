@@ -3215,7 +3215,8 @@ class RealtimeSession:
         self._tool_manager = await self._tool_manager.for_run_step(step_ctx)
         # As the graph does after each step's `for_run_step`: a capability a per-step factory started returning is
         # activated once its toolsets are entered, as the refresh above deactivated one it stopped returning.
-        await activate_capabilities(step_ctx)
+        if has_per_step_capabilities(step_ctx.capabilities.values()):
+            await activate_capabilities(step_ctx)
 
     async def _reveal_tools(
         self,

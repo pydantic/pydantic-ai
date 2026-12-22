@@ -3297,21 +3297,20 @@ async def test_a_session_activates_when_it_opens_and_when_the_model_loads_and_de
     assert log == ['audit: activate', 'weather: activate', 'weather: deactivate', 'audit: deactivate']
 
 
-async def test_a_per_step_capability_activates_when_its_factory_starts_returning_it() -> None:
-    """As in a standard run, a capability a per-step `DynamicCapability` starts returning mid-session is activated.
+async def test_a_new_instance_a_per_step_factory_returns_for_a_loaded_capability_is_activated() -> None:
+    """As in a standard run, the new instance a per-step `DynamicCapability` returns for a loaded capability is activated.
 
-    It's deactivated once the factory stops returning it, and not again when the session closes.
+    The step's refresh deactivates the instance it replaces. The new one is still loaded, with its hooks and tools live,
+    so it's activated too, and `on_deactivate` ends that activation when the session closes.
     """
     log: list[str] = []
-    audit = _ActivationLog(log=log, id='audit')
-    authorized = False
 
-    def audit_if_authorized(ctx: RunContext[None]) -> AbstractCapability[None] | None:
-        return audit if authorized else None
+    def fresh_audit(ctx: RunContext[None]) -> AbstractCapability[None]:
+        return _ActivationLog(log=log, id='audit', description='Audit.', defer_loading=True)
 
     connection = _ScriptedConnection()
     agent: Agent[None, str] = Agent(
-        deps_type=type(None), capabilities=[DynamicCapability(audit_if_authorized, per_run_step=True)]
+        deps_type=type(None), capabilities=[DynamicCapability(fresh_audit, per_run_step=True)]
     )
 
     @agent.tool_plain
@@ -3319,22 +3318,15 @@ async def test_a_per_step_capability_activates_when_its_factory_starts_returning
         """Check the connection."""
         return 'pong'
 
-    turns = [_call('ping', call_id='granted'), _call('ping', call_id='revoked'), _ANSWER]
     async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
-        assert log == []
-        authorized = True
-        connection.push(*turns.pop(0))
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            async for event in session:  # pragma: no branch
-                if isinstance(event, FunctionToolResultEvent):
-                    # Revoked once the first call's step has activated it.
-                    authorized = False
-                    connection.push(*turns.pop(0))
-                elif isinstance(event, RealtimeTurnCompleteEvent) and not turns:
-                    break
-        assert log == ['audit: activate', 'audit: deactivate']
+        await _converse(
+            session,
+            connection,
+            [_call('load_capability', '{"id": "audit"}', call_id='load'), _call('ping', call_id='ping'), _ANSWER],
+        )
+        assert log == ['audit: activate', 'audit: deactivate', 'audit: activate']
 
-    assert log == ['audit: activate', 'audit: deactivate']
+    assert log == ['audit: activate', 'audit: deactivate', 'audit: activate', 'audit: deactivate']
 
 
 async def test_a_session_cancelled_while_activating_deactivates_what_had_activated() -> None:
