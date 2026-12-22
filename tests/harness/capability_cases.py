@@ -1317,7 +1317,9 @@ CASES: dict[str, CapabilityCase] = {
         Combines(
             'one budget report per request; two would each report the run limits',
             lambda: (
-                ReportRemainingBudget[None](spend_limits=SpendLimits[None](budgets=[Budget(tokens=100, window='day')])),
+                ReportRemainingBudget[None](
+                    spend_limits=SpendLimits[None](budgets=[Budget(tokens=100_000, window='day')])
+                ),
                 ReportRemainingBudget[None](),
             ),
             _check_report_remaining_budget,

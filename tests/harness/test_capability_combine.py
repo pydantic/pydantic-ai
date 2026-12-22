@@ -246,8 +246,8 @@ def test_restate_changed_instructions_repeat_every_name_either_lists() -> None:
     """
     merged = RestateChangedInstructions.combine(
         [
-            RestateChangedInstructions[Any](names=['plan', 'mode']),
-            RestateChangedInstructions[Any](names=['mode', 'tone']),
+            RestateChangedInstructions[None](names=['plan', 'mode']),
+            RestateChangedInstructions[None](names=['mode', 'tone']),
         ]
     )
 
@@ -262,8 +262,8 @@ def test_deny_unanswered_keeps_a_custom_message_stated_before_a_plain_one() -> N
     """
     merged = DenyUnanswered.combine(
         [
-            DenyUnanswered[Any](message='Nobody approved it.', question_message='Nobody can answer.'),
-            DenyUnanswered[Any](),
+            DenyUnanswered[None](message='Nobody approved it.', question_message='Nobody can answer.'),
+            DenyUnanswered[None](),
         ]
     )
 
@@ -278,7 +278,9 @@ def test_repo_context_keeps_sniffing_custom_traversal_tools_after_combining() ->
     The combined one is a copy of the later, plain instance, whose `__post_init__` decided not to sniff.
     Not a VCR test: `combine` makes no request.
     """
-    merged = RepoContext.combine([RepoContext[Any](traversal_tool_names=frozenset({'open_file'})), RepoContext[Any]()])
+    merged = RepoContext.combine(
+        [RepoContext[None](traversal_tool_names=frozenset({'open_file'})), RepoContext[None]()]
+    )
 
     assert isinstance(merged, RepoContext)
     assert 'open_file' in merged.traversal_tool_names
@@ -300,7 +302,7 @@ def test_coder_composes_with_plain_sub_agents() -> None:
 
 def test_coder_composes_with_its_own_repo_context_and_repair_tool_arguments() -> None:
     """A `RepoContext` and a `RepairToolArguments` of your own beside `Coder` combine with the ones it bundles."""
-    tree = CombinedCapability([Coder[Any](), RepoContext[Any](filenames=('CLAUDE.md',)), RepairToolArguments[Any]()])
+    tree = CombinedCapability([Coder[None](), RepoContext[None](filenames=('CLAUDE.md',)), RepairToolArguments[None]()])
     combined = combine_duplicate_capabilities(tree, [tree.capabilities])
     leaves = leaf_capabilities(combined)
     counts = Counter(type(leaf).__name__ for leaf in leaves)
