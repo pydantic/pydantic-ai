@@ -493,8 +493,9 @@ class PendingMessageQueue(list[PendingMessage]):
         # them before the calls of the response it's handling, and refuses calls not yet started once one is queued
         # after that. Held here rather than on the record, which reaches history; not pickled either.
         self._host_records: dict[int, CapabilityLoadRecord] = {}
-        # The capabilities history loaded at the last step boundary, which the application's loads and unloads are
-        # answered against: the run's own set changes while a step runs, in another thread than theirs.
+        # The capabilities history loaded at the last step boundary, plus the queued changes a step has taken off the
+        # queue but not yet recorded (see `_apply_to_boundary`), which the application's loads and unloads are answered
+        # against: the run's own set changes while a step runs, in another thread than theirs.
         self._loaded_at_boundary: frozenset[str] = frozenset()
         self._closed = False
         self._lock = threading.Lock()
