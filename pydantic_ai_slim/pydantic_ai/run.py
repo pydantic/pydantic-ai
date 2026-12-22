@@ -615,7 +615,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         if isinstance(result, End):
             # An ending run records the unloads still queued at the end of its history.
             await _agent_graph.record_queued_unload_tools(self.ctx)
-        result = drain_pending_messages_at_end(run_context, result)
+        result = await drain_pending_messages_at_end(run_context, result)
 
         # If a capability hook or the pending-message drain changed the result, sync the graph
         # runner state so agent_run.result correctly reflects whether the run is finished.
@@ -718,7 +718,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             if isinstance(result, End):
                 # An ending run records the unloads still queued at the end of its history.
                 await _agent_graph.record_queued_unload_tools(self.ctx)
-            result = drain_pending_messages_at_end(run_context, result)
+            result = await drain_pending_messages_at_end(run_context, result)
             if not self._graph_reflects(result):
                 self._sync_graph_state(result)
             await self._deliver_leftover_events(result, events_handler)

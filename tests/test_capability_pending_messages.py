@@ -22,6 +22,7 @@ from pydantic import BaseModel, TypeAdapter
 from pydantic_ai import _agent_graph, capture_run_messages
 from pydantic_ai._enqueue import EnqueueGuard, PendingMessage, PendingMessagePriority, PendingMessageQueue
 from pydantic_ai._run_context import RunContext
+from pydantic_ai._run_durability import RunDurability
 from pydantic_ai.agent import Agent
 from pydantic_ai.capabilities import (
     ProcessHistory,
@@ -114,6 +115,15 @@ def test_pending_message_queue_state_and_copy_round_trip():
     for queue in queues:
         assert isinstance(queue, PendingMessageQueue)
         assert queue == [pending]
+
+
+def test_pickling_a_queue_keeps_the_held_parts_no_copy_matched_yet():
+    """A run resumed at a step boundary doesn't match a held copy again that a copy matched before it."""
+    held = UserPromptPart(content='held')
+    queue = PendingMessageQueue(held_at_start=[held])
+    for restored in (pickle.loads(pickle.dumps(queue)), copy.deepcopy(queue)):
+        assert restored._held_at_start == [held]  # pyright: ignore[reportPrivateUsage]
+    assert pickle.loads(pickle.dumps(PendingMessageQueue()))._held_at_start is None  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize('at_end', [False, True], ids=['between-nodes', 'run-ending'])
@@ -3839,6 +3849,36 @@ async def test_content_held_when_the_run_would_end_does_not_continue_it(priority
     assert calls == 1
     assert len(_wake_ups(result.all_messages())) == 1
     assert owner.events == [EnqueuedMessagesEvent(enqueue_id=IsStr(), messages=(), already_in_history=True)]
+
+
+async def test_a_run_recorded_redirecting_on_held_content_at_the_end_replays_that_way(monkeypatch: pytest.MonkeyPatch):
+    """A durable run recorded before the final drain skipped held content redirected with it, and replays that way.
+
+    Its next recorded unit is that model request, so the patch is asked, and on `False` the run redirects with the
+    content rather than ending, delivering it as it did then.
+    """
+    asked: list[str] = []
+
+    async def patched(durability: RunDurability, patch_id: str) -> bool:
+        asked.append(patch_id)
+        return False
+
+    history = await _failed_run_history()
+    monkeypatch.setattr(RunDurability, '_patched', patched)
+    calls = 0
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        yield 'done'
+
+    owner = _WakeUpOwner(at_end='when_idle')
+    result = await Agent(FunctionModel(stream_function=stream_fn), capabilities=[owner]).run(message_history=history)
+
+    assert asked == ['pydantic_ai:skip_already_held_at_end']
+    assert calls == 2
+    assert len(_wake_ups(result.all_messages())) == 2
+    assert [event.already_in_history for event in owner.events] == [False]
 
 
 async def test_content_held_at_a_deferred_tool_pause_is_not_recorded_again():

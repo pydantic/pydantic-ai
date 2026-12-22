@@ -437,6 +437,15 @@ model request. The same units follow, but the request carries a refusal in place
 with a patch primitive (Temporal, DBOS) refuse only where it is set. Probed only when the refusal would apply.
 """
 
+SKIP_ALREADY_HELD_AT_END_PATCH = 'pydantic_ai:skip_already_held_at_end'
+"""Patch ID marking durable histories in which the final drain ends the run when all it drained is already held.
+
+That's content the history the run started from already holds, which a failed run took into the request a host saved
+and its owner enqueued again. A history recorded before redirected the run to another model request with that
+content, so its next recorded unit is that request's. Asked through `replay_patched`, only when everything the final
+drain took would be skipped.
+"""
+
 _CONVERSATION_ID_NAMESPACE = uuid.UUID('b4a5470b-7dc5-4744-b6d4-27f7c81a3775')
 """Namespace for the UUID5 a durable run derives its default `conversation_id` from."""
 

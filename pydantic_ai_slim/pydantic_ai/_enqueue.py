@@ -479,7 +479,10 @@ class PendingMessageQueue(list[PendingMessage]):
     """A run's pending messages with thread-safe append and drain operations."""
 
     def __init__(
-        self, messages: Iterable[PendingMessage] = (), capability_loads: Iterable[CapabilityLoadRecord] = ()
+        self,
+        messages: Iterable[PendingMessage] = (),
+        capability_loads: Iterable[CapabilityLoadRecord] = (),
+        held_at_start: Iterable[ModelRequestPart] | None = None,
     ) -> None:
         super().__init__(messages)
         # Kept apart from the list items: a capability load rides along with the next model request
@@ -503,13 +506,15 @@ class PendingMessageQueue(list[PendingMessage]):
         self._call_order: dict[str, tuple[int, int]] = {}
         self._delivered_requests: list[ModelRequest] = []
         # The parts of the unanswered requests the run's history ended in when it started, which no copy of an
-        # enqueued message has matched yet (`skip_already_held`). `None` until the first drain reads them.
-        self._held_at_start: list[ModelRequestPart] | None = None
+        # enqueued message has matched yet (`skip_already_held`). `None` until the first drain reads them. Pickled with
+        # the queue, so a run resumed at a step boundary doesn't match a copy again that one matched before it.
+        self._held_at_start: list[ModelRequestPart] | None = None if held_at_start is None else list(held_at_start)
 
-    def __reduce_ex__(
-        self, protocol: SupportsIndex
-    ) -> tuple[type[PendingMessageQueue], tuple[list[PendingMessage], list[CapabilityLoadRecord]]]:
-        return PendingMessageQueue, (list(self), list(self._capability_loads))
+    def __reduce_ex__(self, protocol: SupportsIndex) -> tuple[
+        type[PendingMessageQueue],
+        tuple[list[PendingMessage], list[CapabilityLoadRecord], list[ModelRequestPart] | None],
+    ]:
+        return PendingMessageQueue, (list(self), list(self._capability_loads), self._held_at_start)
 
     def append(self, pending: PendingMessage) -> None:
         with self._lock:
@@ -1164,10 +1169,7 @@ def skip_already_held(ctx: RunContext[Any], drained: list[PendingMessage]) -> li
     """
     if not drained:
         return drained
-    queue = run_queue(ctx)
-    if queue._held_at_start is None:  # pyright: ignore[reportPrivateUsage]
-        queue._held_at_start = _unanswered_capability_parts(ctx)  # pyright: ignore[reportPrivateUsage]
-    held = queue._held_at_start  # pyright: ignore[reportPrivateUsage]
+    held = _held_at_start(ctx)
     if not held:
         return drained
     kept: list[PendingMessage] = []
@@ -1179,6 +1181,20 @@ def skip_already_held(ctx: RunContext[Any], drained: list[PendingMessage]) -> li
         else:
             kept.append(pending)
     return kept
+
+
+def all_already_held(ctx: RunContext[Any], drained: Sequence[PendingMessage]) -> bool:
+    """Whether `skip_already_held` would skip every one of `drained`, without skipping any or telling their owners."""
+    held = list(_held_at_start(ctx))
+    return bool(drained) and all(_take_held(pending, held) for pending in drained)
+
+
+def _held_at_start(ctx: RunContext[Any]) -> list[ModelRequestPart]:
+    """The held capability parts no enqueued copy has matched yet, read from the run's starting history once."""
+    queue = run_queue(ctx)
+    if queue._held_at_start is None:  # pyright: ignore[reportPrivateUsage]
+        queue._held_at_start = _unanswered_capability_parts(ctx)  # pyright: ignore[reportPrivateUsage]
+    return queue._held_at_start  # pyright: ignore[reportPrivateUsage]
 
 
 def _unanswered_capability_parts(ctx: RunContext[Any]) -> list[ModelRequestPart]:
