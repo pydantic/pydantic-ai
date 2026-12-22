@@ -322,6 +322,19 @@ def test_a_bot_request_for_changes_blocks_until_dismissed_or_superseded():
     assert pr_readiness.evaluate(superseded, acks(superseded, 1, 5))['verdict'] == 'READY'
 
 
+def test_a_douwebot_request_for_changes_points_at_the_maintainer_rule():
+    douwebot_asks = review(
+        8, bot('github-actions'), 'CHANGES_REQUESTED', f'High: y\n\n{MARKER}', when='2026-12-08T12:00:00Z'
+    )
+    with_douwebot = snap(reviews=[*snap()['reviews'], douwebot_asks])
+    result = pr_readiness.evaluate(with_douwebot, acks(with_douwebot, 8))
+    assert 'bot_changes' in checks(result)
+    detail = next(item['detail'] for item in result['blocking'] if item['check'] == 'bot_changes')
+    assert detail.startswith('douwebot requests changes')
+    assert 'leave it for a maintainer to dismiss' in detail
+    assert '--decision-url <url>' in detail
+
+
 def test_review_bodies_and_comments_must_be_acknowledged_once_read():
     reviews = snap()['reviews'] + [
         review(5, bot('macroscopeapp'), 'APPROVED', '#### Approvability\n\nLooks fine, but x.')
