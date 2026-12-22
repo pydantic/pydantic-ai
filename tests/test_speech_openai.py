@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import struct
 import wave
 
 import httpx2
@@ -59,9 +60,12 @@ async def test_openai_tts1_wav_repairs_header_and_counts_chars(openai_api_key: s
     assert result.output_format == 'wav'
     assert result.usage.input_characters == len('Hi.')
     assert result.cost().total_price > 0
+    assert struct.unpack_from('<I', result.audio.data, 4)[0] == len(result.audio.data) - 8
+    assert result.audio.data[36:40] == b'data'
+    assert struct.unpack_from('<I', result.audio.data, 40)[0] == len(result.audio.data) - 44
     with wave.open(io.BytesIO(result.audio.data), 'rb') as wav:
         assert wav.getframerate() == 24000
-        assert wav.getnframes() > 0
+        assert wav.getnframes() == (len(result.audio.data) - 44) // (wav.getsampwidth() * wav.getnchannels())
 
     body = request_capture.body('/audio/speech')
     assert 'stream_format' not in body

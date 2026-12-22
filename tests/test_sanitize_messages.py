@@ -2100,6 +2100,7 @@ _USAGE = RequestUsage(
     cache_audio_read_tokens=1,
     output_audio_tokens=1,
     audio_seconds=1.5,
+    input_characters=5,
     details={'extra': 1},
     cost=Decimal('0.01'),
 )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import struct
 import wave
 
 import httpx2
@@ -36,9 +37,12 @@ async def test_fishaudio_generate_wav_repairs_header(fishaudio_api_key: str, req
     assert result.sample_rate == 44100
     assert result.duration_seconds is not None and result.duration_seconds > 0
     assert result.usage.details == {'input_utf8_bytes': len(b'Hi.')}
+    assert struct.unpack_from('<I', result.audio.data, 4)[0] == len(result.audio.data) - 8
+    assert result.audio.data[36:40] == b'data'
+    assert struct.unpack_from('<I', result.audio.data, 40)[0] == len(result.audio.data) - 44
     with wave.open(io.BytesIO(result.audio.data), 'rb') as wav:
         assert wav.getframerate() == 44100
-        assert wav.getnframes() > 0
+        assert wav.getnframes() == (len(result.audio.data) - 44) // (wav.getsampwidth() * wav.getnchannels())
 
     assert request_capture.headers[0]['model'] == 's3-pro'
     assert request_capture.body('/v1/tts')['format'] == 'wav'

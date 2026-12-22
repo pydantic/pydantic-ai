@@ -9,14 +9,9 @@ import wave
 from contextlib import aclosing
 from copy import deepcopy
 from decimal import Decimal
-from typing import Any
+from typing import NoReturn
 
 import pytest
-from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.metrics.export import InMemoryMetricReader
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from pydantic_ai import (
     AudioUrl,
@@ -52,6 +47,15 @@ from pydantic_ai.speech._audio import (
 )
 from pydantic_ai.usage import RequestUsage
 
+from .conftest import try_import
+
+with try_import() as otel_imports_successful:
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
 pytestmark = [pytest.mark.usefixtures('allow_model_requests')]
 
 
@@ -69,6 +73,7 @@ def _placeholder_wav(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes:
 
 
 async def test_speech_generator_generate_and_override():
+    """Not a VCR test: verifies `SpeechGenerator.override()` and `TestSpeechModel` in-process contract."""
     test_model = TestSpeechModel('custom-model', provider_name='custom')
     generator = SpeechGenerator('openai:gpt-4o-mini-tts', settings={'voice': 'alloy'})
 
@@ -95,6 +100,7 @@ async def test_speech_generator_generate_and_override():
 
 
 def test_speech_generator_generate_sync():
+    """Not a VCR test: verifies sync wrapper delegation on `TestSpeechModel` in process."""
     test_model = TestSpeechModel()
     generator = SpeechGenerator(test_model)
     result = generator.generate_sync('Hi there.')
@@ -103,6 +109,7 @@ def test_speech_generator_generate_sync():
 
 
 async def test_speech_generator_stream_and_retain_audio():
+    """Not a VCR test: verifies `retain_audio` buffer semantics and draining on `TestSpeechModel`."""
     test_model = TestSpeechModel()
     generator = SpeechGenerator(test_model)
 
@@ -133,6 +140,7 @@ async def test_speech_generator_stream_and_retain_audio():
 
 
 def test_speech_generator_stream_sync():
+    """Not a VCR test: verifies `SyncStreamedSpeechResult` bridge behavior on `TestSpeechModel`."""
     test_model = TestSpeechModel()
     generator = SpeechGenerator(test_model)
     with generator.generate_stream_sync('Sync stream.', retain_audio=True) as stream:
@@ -143,6 +151,7 @@ def test_speech_generator_stream_sync():
 
 
 async def test_stream_double_consume_and_incomplete_get_result():
+    """Not a VCR test: exercises client-side double-consume and early-break guard errors."""
     test_model = TestSpeechModel()
     async with test_model.generate_stream('Hello') as resp:
         stream = StreamedSpeechResult(resp, retain_audio=True)
@@ -157,6 +166,7 @@ async def test_stream_double_consume_and_incomplete_get_result():
 
 
 async def test_stream_repairs_placeholder_wav_header():
+    """Not a VCR test: exercises split-chunk WAV header repair across synthetic chunk boundaries."""
     pcm = b'\x01\x00' * 2400  # 0.1s at 24 kHz
     bad_wav = _placeholder_wav(pcm, 24000)
 
@@ -182,6 +192,7 @@ async def test_stream_repairs_placeholder_wav_header():
 
 
 def test_deepcopy_wrapper_and_instrumented_model():
+    """Not a VCR test: verifies in-process `deepcopy` and attribute delegation on wrapper models."""
     base = TestSpeechModel()
     wrapped = WrapperSpeechModel(base)
     copied_wrapped = deepcopy(wrapped)
@@ -200,9 +211,10 @@ def test_deepcopy_wrapper_and_instrumented_model():
 
 
 def test_infer_speech_model_validates_before_factory():
+    """Not a VCR test: checks pre-request provider validation fails before invoking `provider_factory`."""
     calls: list[str] = []
 
-    def factory(name: str) -> Any:
+    def factory(name: str) -> NoReturn:
         calls.append(name)
         raise AssertionError('provider_factory should not be called for unsupported providers')
 
@@ -219,6 +231,8 @@ def test_infer_speech_model_validates_before_factory():
 
 
 async def test_speech_model_default_stream_unsupported():
+    """Not a VCR test: verifies default `SpeechModel.generate_stream` raises for batch-only subclasses."""
+
     class _BatchOnlySpeechModel(SpeechModel):
         @property
         def model_name(self) -> str:
@@ -240,6 +254,7 @@ async def test_speech_model_default_stream_unsupported():
 
 
 async def test_validate_speech_settings_and_text():
+    """Not a VCR test: verifies pre-request validation rejects invalid text and settings locally."""
     model = TestSpeechModel()
     with pytest.raises(UserError, match='non-empty string'):
         await model.generate('   ')
@@ -254,6 +269,7 @@ async def test_validate_speech_settings_and_text():
 
 
 def test_profile_and_settings_merge():
+    """Not a VCR test: verifies pure in-process dict merge helpers for profiles and settings."""
     assert DEFAULT_SPEECH_PROFILE.get('supports_streaming') is False
     merged = merge_speech_profile(DEFAULT_SPEECH_PROFILE, {'supports_streaming': True})
     assert merged.get('supports_streaming') is True
@@ -268,6 +284,7 @@ def test_profile_and_settings_merge():
 
 
 def test_speech_result_to_wav_and_cost():
+    """Not a VCR test: verifies local WAV wrapping, error guards, and `genai-prices` cost calculation."""
     pcm = b'\x00\x00' * 2400
     pcm_result = SpeechResult(
         audio=BinaryAudio(data=pcm, media_type='audio/pcm'),
@@ -334,6 +351,7 @@ def test_speech_result_to_wav_and_cost():
 
 
 def test_repair_wav_header_and_helpers():
+    """Not a VCR test: verifies binary WAV header patching (including JUNK chunks) and MIME parsing helpers."""
     pcm = b'\x02\x00' * 1200  # 0.05s at 24 kHz
     bad = _placeholder_wav(pcm, 24000)
     with wave.open(io.BytesIO(bad), 'rb') as wav:
@@ -373,18 +391,21 @@ def test_repair_wav_header_and_helpers():
     ],
 )
 def test_parameterized_audio_media_types(media_type: str, expected_format: str):
+    """Not a VCR test: verifies pure MIME-type parameter stripping and format lookup."""
     assert BinaryAudio(data=b'bytes', media_type=media_type).format == expected_format
     assert BinaryContent(data=b'bytes', media_type=media_type).format == expected_format
     assert AudioUrl(url='https://example.com/a', media_type=media_type).format == expected_format
 
 
 def test_binary_content_narrow_type_unchanged_for_audio():
+    """Not a VCR test: verifies `BinaryContent.narrow_type` leaves audio content unchanged in process."""
     item = BinaryContent(data=b'bytes', media_type='audio/wav')
     narrowed = BinaryContent.narrow_type(item)
     assert type(narrowed) is BinaryContent
 
 
 def test_usage_input_characters_serialization_and_arithmetic():
+    """Not a VCR test: verifies `RequestUsage.input_characters` Pydantic serialization and arithmetic."""
     from pydantic import TypeAdapter
 
     adapter = TypeAdapter(RequestUsage)
@@ -405,13 +426,16 @@ def test_usage_input_characters_serialization_and_arithmetic():
 
 
 async def test_test_speech_model_custom_audio_duration():
+    """Not a VCR test: verifies `TestSpeechModel` computes duration from caller-supplied PCM bytes."""
     custom_pcm = b'\x00\x00' * 4800  # 0.2s at 24 kHz
     model = TestSpeechModel(audio=custom_pcm, output_format='pcm', sample_rate=24000)
     result = await model.generate('Hi.')
     assert result.duration_seconds == pytest.approx(0.2)
 
 
+@pytest.mark.skipif(not otel_imports_successful(), reason='opentelemetry-sdk not installed')
 async def test_instrumented_speech_model_spans_and_metrics():
+    """Not a VCR test: captures in-memory OTel spans and metrics to verify redaction, cost, and TTFC."""
     exporter = InMemorySpanExporter()
     tracer_provider = TracerProvider()
     tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -490,7 +514,9 @@ async def test_instrumented_speech_model_spans_and_metrics():
     assert 'gen_ai.client.operation.time_to_first_chunk' in metric_names
 
 
+@pytest.mark.skipif(not otel_imports_successful(), reason='opentelemetry-sdk not installed')
 async def test_instrumented_speech_model_redacts_error_when_include_content_false():
+    """Not a VCR test: triggers a synthetic exception to verify OTel error redaction."""
     exporter = InMemorySpanExporter()
     tracer_provider = TracerProvider()
     tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
