@@ -4962,7 +4962,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             verdict.attempt.awaited and verdict.reattempts and response.state != 'interrupted'
         )
         try:
-            return await _after_streamed_model_request(ctx.deps.root_capability, run_context, request_context, response)
+            return _validate_model_request_response(
+                await _after_streamed_model_request(ctx.deps.root_capability, run_context, request_context, response)
+            )
         except exceptions.RetryModelRequest as retry:
             failed.record(request_context, response, start, retry)
             verdict.reject(
