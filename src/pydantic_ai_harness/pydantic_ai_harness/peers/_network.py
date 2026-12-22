@@ -118,6 +118,11 @@ class InMemoryPeerNetwork:
     mailbox while the address is registered, holds an active run claim, or has pending messages.
     Once an unregistered address is unclaimed and has no pending messages, its mailbox and dedup
     history are reclaimed so dynamic per-conversation addresses stay bounded in memory.
+
+    `claim_ttl_seconds` defaults to `None`. When using `InMemoryPeerNetwork` with a durable engine
+    that suspends or evicts by cancelling the run (`keeps_tasks_across_waits=False`, such as
+    Hatchet, AWS Lambda, Absurd, or pgtask), pass a finite `claim_ttl_seconds` so a cancelled run
+    does not hold a mailbox claim indefinitely.
     """
 
     def __init__(

@@ -158,24 +158,53 @@ async def test_control_flow_suspension_preserves_inbox_claim_while_terminal_erro
     await err_net.endpoint('bob').release('next-run', claim_token=next_batch.claim_token)
 
 
-async def test_hatchet_eviction_cancelled_error_preserves_claim() -> None:
-    net = InMemoryPeerNetwork()
-    await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='held', idempotency_key='k1')
+async def test_hatchet_eviction_cancelled_error_preserves_claim_until_claim_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = {'t': 1_000.0}
+    monkeypatch.setattr('pydantic_ai_harness.peers._network._monotonic', lambda: clock['t'])
 
     def cancel_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         raise asyncio.CancelledError('evicted while waiting')
 
-    agent = Agent(
+    # With default `claim_ttl_seconds=None`, a CancelledError on a `keeps_tasks_across_waits=False` engine
+    # keeps the claim indefinitely (the engine cannot distinguish eviction from terminal cancellation).
+    no_ttl_net = InMemoryPeerNetwork()
+    await no_ttl_net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='held', idempotency_key='k1')
+    no_ttl_agent = Agent(
         FunctionModel(cancel_model, stream_function=_stream_fn(cancel_model)),
         name='bob',
-        capabilities=[Peers(net, address='bob', tools=()), _HatchetLikeEvictingDurability()],
+        capabilities=[Peers(no_ttl_net, address='bob', tools=()), _HatchetLikeEvictingDurability()],
     )
     with pytest.raises(asyncio.CancelledError):
-        await agent.run('go', run_id='run-evicted')
+        await no_ttl_agent.run('go', run_id='run-evicted')
 
-    blocked = await net.endpoint('bob').take('other-run', read_key='1')
-    assert list(blocked.messages) == [] and blocked.claim_token is None
-    assert [m.text for m in await net.list_pending('bob')] == ['held']
+    clock['t'] += 10_000.0
+    still_blocked = await no_ttl_net.endpoint('bob').take('other-run', read_key='1')
+    assert list(still_blocked.messages) == [] and still_blocked.claim_token is None
+    assert [m.text for m in await no_ttl_net.list_pending('bob')] == ['held']
+
+    # With a finite `claim_ttl_seconds`, the claim stays held while within TTL and is reaped once TTL elapses.
+    ttl_net = InMemoryPeerNetwork(claim_ttl_seconds=10.0)
+    await ttl_net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='held', idempotency_key='k1')
+    ttl_agent = Agent(
+        FunctionModel(cancel_model, stream_function=_stream_fn(cancel_model)),
+        name='bob',
+        capabilities=[Peers(ttl_net, address='bob', tools=()), _HatchetLikeEvictingDurability()],
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await ttl_agent.run('go', run_id='run-cancelled')
+
+    early = await ttl_net.endpoint('bob').take('next-run', read_key='1')
+    assert list(early.messages) == [] and early.claim_token is None
+
+    clock['t'] += 15.0
+    reaped = await ttl_net.endpoint('bob').take('next-run', read_key='1')
+    assert reaped.claim_token is not None
+    assert [m.text for m in reaped.messages] == ['held']
+    await ttl_net.endpoint('bob').acknowledge('next-run', [reaped.messages[0].id], claim_token=reaped.claim_token)
+    await ttl_net.endpoint('bob').release('next-run', claim_token=reaped.claim_token)
+    assert await ttl_net.list_pending('bob') == []
 
 
 async def test_abandoned_orchestration_cleanup_error_does_not_mask_cancellation_but_nondeterminism_surfaces(
