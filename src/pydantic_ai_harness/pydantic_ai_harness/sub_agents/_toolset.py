@@ -237,7 +237,12 @@ def _apply_limits_above(
 
 
 class _ParentUsageLimitExceeded(UsageLimitExceeded):
-    """A run above a delegation is out of budget, so the whole tree stops, not only the delegate."""
+    """A run above a delegation is out of budget, so everything below that run stops, not only the delegate."""
+
+    def __init__(self, message: str, *, usage: RunUsage) -> None:
+        super().__init__(message)
+        self.usage = usage
+        """The usage the exceeded limits belong to: where the delegation whose own budget they are settles softly."""
 
 
 class _ParentLimits(AbstractCapability[Any]):
@@ -268,7 +273,7 @@ class _ParentLimits(AbstractCapability[Any]):
             try:
                 limits.check_before_request(_live_usage(usage) - own)
             except UsageLimitExceeded as exc:
-                raise _ParentUsageLimitExceeded(str(exc)) from None
+                raise _ParentUsageLimitExceeded(str(exc), usage=usage) from None
         return request_context
 
 
@@ -2055,6 +2060,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 sub_agent,
                 run,
                 own_budget=own_budget,
+                child_usage=child_usage,
                 serving_model=serving_model,
                 messages=messages,
                 forwarding=_Forwarding(task, ctx.tool_call_id) if forward_deferred else None,
@@ -2311,6 +2317,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         run: Coroutine[Any, Any, AgentRunResult[Any]],
         *,
         own_budget: bool,
+        child_usage: RunUsage | None,
         serving_model: ServingModelRecorder,
         messages: Sequence[ModelMessage],
         forwarding: _Forwarding | None = None,
@@ -2340,7 +2347,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 serving_model.output_tools,
             )
         except UsageLimitExceeded as exc:
-            if own_budget and not isinstance(exc, _ParentUsageLimitExceeded):
+            # A limit of a run above the child stops the tree up to the delegation whose own budget it is.
+            if own_budget and (not isinstance(exc, _ParentUsageLimitExceeded) or exc.usage is child_usage):
                 return self._stopped(
                     'budget',
                     sub_agent,

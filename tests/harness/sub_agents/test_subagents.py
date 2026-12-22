@@ -1034,6 +1034,30 @@ class TestRunControls:
             await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=4))
         assert usage.requests == 4
 
+    async def test_nested_child_reaching_its_parents_own_budget_is_soft_for_that_parent(self) -> None:
+        # The leaf reaches the middle delegate's own budget, not the top-level run's: the middle delegation stops
+        # softly, and the top-level run carries on.
+        leaf = _endless_worker('leaf')
+        middle = Agent(
+            _delegate_then_finish('leaf'),
+            name='middle',
+            capabilities=[SubAgents(agents=[SubAgent(leaf, usage_limits=UsageLimits(request_limit=50))])],
+        )
+        parent: Agent[object, str] = Agent(
+            _delegate_then_finish('middle'),
+            capabilities=[SubAgents(agents=[SubAgent(middle, usage_limits=UsageLimits(request_limit=3))])],
+        )
+        usage = RunUsage()
+        result = await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=100))
+        assert result.output == 'all done'
+        assert _delegate_returns(result) == snapshot(
+            [
+                "Sub-agent 'middle' reached its usage budget. Treat this as a recoverable observation and decide from existing evidence."
+            ]
+        )
+        # The top-level run's two requests, the middle delegate's one and the two of the leaf's its budget left.
+        assert usage.requests == 5
+
     async def test_shared_usage_limit_still_propagates(self) -> None:
         # No per-child limit -> the child shares accounting and a parent-level usage
         # limit remains a hard stop for the whole tree.
