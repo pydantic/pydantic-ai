@@ -2378,7 +2378,6 @@ class TestRewrittenStateIsNotRecalled:
         # Narrowed to one run, the other conversation's runs aren't loaded to decide replacements.
         assert 'OLDSECRET token' in await _search(source, 'OLDSECRET', context_lines=0, run_id='r1')
 
-
     async def test_a_value_stored_by_a_kind_this_process_has_not_imported_is_replaced(self) -> None:
         """A statement of a `StatePart` kind this process hasn't imported loads as an unknown part, and still counts."""
 
