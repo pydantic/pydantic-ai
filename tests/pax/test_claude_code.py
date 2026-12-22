@@ -7,11 +7,11 @@ import asyncio
 import io
 import json
 import os
+import queue
 import subprocess
 import sys
 from collections.abc import Awaitable, Callable
 from functools import partial
-from importlib.metadata import version
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import cast
@@ -25,11 +25,15 @@ from pydantic_ai_pax.auth import CodexAuth, login_command
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import SignInCancelled, claude_code
 from pydantic_ai_pax.plugins.menus import Dialogs
+from tests.conftest import try_import
+
+with try_import() as sdk_available:
+    from pydantic_ai.providers._claude_agent_sessions import _ENV  # pyright: ignore[reportPrivateUsage]
 
 pytestmark = pytest.mark.subprocess(reason='drives a fake `claude` CLI as a real child process')
 
 FAKE_CLAUDE = """
-import json, os, sys, time
+import json, os, sys
 from pathlib import Path
 
 CONFIG = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path(__file__).parent)
@@ -61,9 +65,6 @@ if ARGS[:2] == ['auth', 'logout']:
 if ARGS[:2] == ['auth', 'login']:
     if os.environ.get('FAKE_NO_URL'):
         print('no link here')
-        sys.exit(1)
-    if os.environ.get('FAKE_SILENT'):
-        time.sleep(30)
         sys.exit(1)
     print('Opening browser to sign in...')
     print('If the browser didn\\'t open, visit: https://claude.com/cai/oauth/authorize?code=true&state=x')
@@ -207,9 +208,9 @@ async def test_login_command_records_and_saves_the_claude_code_models(
     message = await login_command([name], codex=auth, store=store)
     who = 'Claude Code' if profile is None else f'Claude Code profile {profile}'
     assert message == f'{who} connected (user@example.com max). Use {prefix}MODEL. Added 7 Claude Code models.'
-    models = store.models()
-    assert len(models) == 7 and all(model.startswith(prefix) for model in models)
-    assert f'{prefix}claude-opus-5-5' in models
+    from pydantic_ai_pax.models.model_catalog import CLAUDE_AGENT_MODELS
+
+    assert sorted(store.models()) == sorted(prefix + name.partition(':')[2] for name in CLAUDE_AGENT_MODELS)
     assert [(row.plugin_login, row.profile) for row in store.accounts()] == [('claude-agent', profile)]
 
 
@@ -278,16 +279,11 @@ def test_a_profile_keeps_other_sign_ins_out_of_claude_codes_environment(monkeypa
     assert profile_env['CLAUDE_CONFIG_DIR'] == str(claude_code.profile_config_dir('work'))
 
 
+@pytest.mark.skipif(not sdk_available(), reason='Claude Agent SDK not installed')
 def test_other_login_blanks_what_core_blanks() -> None:
     """Core's `_ENV` blanks every variable it overrides with an empty string; Pax removes the same ones."""
-    from pydantic_ai.providers._claude_agent_sessions import _ENV  # pyright: ignore[reportPrivateUsage]
-
     core = {name for name, value in _ENV.items() if value == ''}
     assert set(claude_code._OTHER_LOGIN) == core  # pyright: ignore[reportPrivateUsage]
-
-
-def test_sdk_requirement_is_this_pax_s_pydantic_ai_slim_extra() -> None:
-    assert claude_code.sdk_requirement() == f'pydantic-ai-slim[claude-agent]=={version("pydantic-ai-slim")}'
 
 
 def test_add_sdk_path_puts_sdk_dir_last_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -366,8 +362,7 @@ def test_sdk_requirements_are_what_this_python_lacks(tmp_path: Path, monkeypatch
         },
     )
     missing = claude_code.sdk_requirements()
-    assert len(missing) == 2
-    assert {name.split('<')[0].split('>')[0].split('=')[0] for name in missing} == {'claude-agent-sdk', 'mcp'}
+    assert sorted(missing) == ['claude-agent-sdk<0.3,>=0.2.185', 'mcp<3,>=2.0.0']
 
 
 def test_sdk_requirements_follows_what_is_installed_to_what_it_needs(
@@ -444,20 +439,23 @@ async def test_ensure_sdk_reinstalls_an_sdk_installed_for_another_pydantic_ai_sl
     monkeypatch.setitem(sys.modules, 'pydantic_ai.models.claude_agent', ModuleType('pydantic_ai.models.claude_agent'))
     monkeypatch.setattr(sys, 'path', [*sys.path])
     monkeypatch.setattr(claude_code, 'sdk_dir', lambda: site_packages)
-    missing = iter([['claude-agent-sdk>=0.2.185,<0.3'], []])
-    monkeypatch.setattr(claude_code, 'sdk_requirements', lambda: next(missing))
-    installed = iter([False, True])
-    monkeypatch.setattr(claude_code, 'sdk_installed', lambda: next(installed))
+    found = {
+        'anthropic': FakeDistribution('1.15.0'),
+        'mcp': FakeDistribution('2.0.0'),
+        'claude-agent-sdk': FakeDistribution('0.2.184'),
+    }
+    _distributions(monkeypatch, found)
     monkeypatch.setattr(claude_code, 'install_command', lambda: ['uv', 'pip', 'install', '--no-deps'])
-    calls: list[list[str]] = []
 
     def run(command: list[str], **kwargs: object) -> object:
-        calls.append(command)
+        assert command == ['uv', 'pip', 'install', '--no-deps', 'claude-agent-sdk<0.3,>=0.2.185']
+        found['claude-agent-sdk'] = FakeDistribution('0.2.185')
         return SimpleNamespace(returncode=0, stdout='', stderr='')
 
     monkeypatch.setattr(claude_code.subprocess, 'run', run)
-    await claude_code.ensure_sdk(Console(file=io.StringIO()))
-    assert calls == [['uv', 'pip', 'install', '--no-deps', 'claude-agent-sdk>=0.2.185,<0.3']]
+    with pytest.raises(UserError, match='Restart Pax'):
+        await claude_code.ensure_sdk(Console(file=io.StringIO()))
+    assert found['claude-agent-sdk'].version == '0.2.185'
 
 
 def test_install_sdk_says_when_the_environment_s_own_sdk_shadows_the_folder(
@@ -467,7 +465,7 @@ def test_install_sdk_says_when_the_environment_s_own_sdk_shadows_the_folder(
     monkeypatch.setattr(claude_code, 'sdk_requirements', lambda: ['claude-agent-sdk>=0.2.185,<0.3'])
     monkeypatch.setattr(claude_code, 'install_command', lambda: ['uv', 'pip', 'install'])
     monkeypatch.setattr(claude_code.subprocess, 'run', returning_run(returncode=0, stdout='', stderr=''))
-    with pytest.raises(UserError, match=r'does not match.*uv pip install --upgrade claude-agent-sdk'):
+    with pytest.raises(UserError, match=r'does not match.*uv pip install --upgrade .*claude-agent-sdk'):
         claude_code.install_sdk()
 
 
@@ -551,15 +549,21 @@ async def test_a_terminal_sign_in_without_a_link_reports_it(tmp_path: Path, monk
 
 def test_authorization_url_gives_up_when_the_process_exited() -> None:
     exited = claude_code.RunningLogin(process=cast(subprocess.Popen[str], SimpleNamespace(poll=lambda: 1)))
-    assert claude_code.authorization_url(exited, timeout=0.12) is None
+
+    class EmptyOutput(queue.Queue[str | None]):
+        def get(self, block: bool = True, timeout: float | None = None) -> str | None:
+            raise queue.Empty
+
+    exited.output = EmptyOutput()
+    assert claude_code.authorization_url(exited) is None
     closed = claude_code.RunningLogin(process=cast(subprocess.Popen[str], SimpleNamespace(poll=lambda: 0)))
     closed.output.put(None)
-    assert claude_code.authorization_url(closed, timeout=0.12) is None
+    assert claude_code.authorization_url(closed) is None
 
 
 def test_authorization_url_times_out_when_no_link_is_printed() -> None:
     running = claude_code.RunningLogin(process=cast(subprocess.Popen[str], SimpleNamespace(poll=lambda: None)))
-    assert claude_code.authorization_url(running, timeout=0.12) is None
+    assert claude_code.authorization_url(running, timeout=0) is None
 
 
 def test_claude_command_finds_the_bundled_cli(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -592,14 +596,13 @@ def test_bundled_cli_is_found_in_the_sdk_package(tmp_path: Path, monkeypatch: py
     package = ModuleType('claude_agent_sdk')
     package.__file__ = str(tmp_path / '__init__.py')
     monkeypatch.setitem(sys.modules, 'claude_agent_sdk', package)
-    assert claude_code._bundled_cli() == bundled  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(claude_code, 'windows_program', which_claude)
+    monkeypatch.setattr(claude_code.shutil, 'which', which_claude)
+    assert claude_code.claude_command() == [str(bundled)]
     bundled.unlink()
-    assert claude_code._bundled_cli() is None  # pyright: ignore[reportPrivateUsage]
-
-
-def test_bundled_cli_is_none_without_the_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert claude_code.claude_command() == ['/bin/claude']
     monkeypatch.setitem(sys.modules, 'claude_agent_sdk', None)
-    assert claude_code._bundled_cli() is None  # pyright: ignore[reportPrivateUsage]
+    assert claude_code.claude_command() == ['/bin/claude']
 
 
 def test_status_says_when_claude_code_does_not_answer(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -679,17 +682,6 @@ async def test_the_paste_prompt_keeps_going_while_claude_code_works(
     assert message == 'Claude Code connected (user@example.com max). Use claude-agent:MODEL.'
 
 
-async def test_wait_times_out_and_closes_the_paste_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_claude(tmp_path, monkeypatch)
-    monkeypatch.setenv('FAKE_SILENT', '1')
-    monkeypatch.setattr(claude_code.line_input, 'read_line', pasted([]))
-    running = await to_thread.run_sync(claude_code.start_login, None)
-    try:
-        assert await claude_code._wait(running, timeout=0.2, console=Console(file=io.StringIO())) == 'timeout'  # pyright: ignore[reportPrivateUsage]
-    finally:
-        await to_thread.run_sync(claude_code._stop, running.process)  # pyright: ignore[reportPrivateUsage]
-
-
 async def test_finished_reports_a_status_pax_cannot_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_claude(tmp_path, monkeypatch)
     monkeypatch.setenv('FAKE_AUTO', '1')
@@ -718,27 +710,49 @@ async def test_finished_fails_when_claude_code_is_not_logged_in(
         await claude_code.login(console=Console(file=io.StringIO()))
 
 
-async def test_a_login_that_shows_no_link_times_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_claude(tmp_path, monkeypatch)
-    monkeypatch.setenv('FAKE_SILENT', '1')
-    monkeypatch.setattr(claude_code, 'URL_TIMEOUT', 0.2)
-    with pytest.raises(UserError, match=r'showed no sign-in link within 0\.2 seconds'):
-        await claude_code.login(console=Console(file=io.StringIO()))
+class PendingLogin:
+    stdin = None
+    terminated = False
+
+    def poll(self) -> int | None:
+        return 0 if self.terminated else None
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
 
 
-async def test_a_login_that_never_finishes_times_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_claude(tmp_path, monkeypatch)
-    monkeypatch.setattr(claude_code, 'LOGIN_TIMEOUT', 0.2)
-    monkeypatch.setattr(claude_code.line_input, 'read_line', pasted([]))
-    with pytest.raises(UserError, match='Claude Code login timed out'):
-        await claude_code.login(console=Console(file=io.StringIO()))
+@pytest.mark.parametrize('mode', ['no-link', 'terminal', 'dialogs'])
+async def test_login_timeout_stops_claude(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    process = PendingLogin()
+    running = claude_code.RunningLogin(cast(subprocess.Popen[str], process))
+    if mode != 'no-link':
+        running.output.put('https://example.com/login')
+    monkeypatch.setattr(claude_code, 'URL_TIMEOUT', 0 if mode == 'no-link' else claude_code.URL_TIMEOUT)
+    monkeypatch.setattr(claude_code, 'LOGIN_TIMEOUT', 0)
+    monkeypatch.setattr(claude_code, 'sdk_installed', lambda: True)
+    closed = asyncio.Event()
 
+    async def read_line(prompt: str, *, console: Console, hidden: bool = False) -> str | None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
 
-async def test_a_dialogs_login_that_never_finishes_times_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_claude(tmp_path, monkeypatch)
-    monkeypatch.setattr(claude_code, 'LOGIN_TIMEOUT', 0.2)
-    with pytest.raises(UserError, match='Claude Code login timed out'):
-        await claude_code.login(console=Console(file=io.StringIO()), dialogs=cast(Dialogs, FakeDialogs()))
+    monkeypatch.setattr(claude_code.line_input, 'read_line', read_line)
+
+    def start(profile: str | None) -> claude_code.RunningLogin:
+        return running
+
+    monkeypatch.setattr(claude_code, 'start_login', start)
+    dialogs = cast(Dialogs, FakeDialogs()) if mode == 'dialogs' else None
+    error = 'showed no sign-in link' if mode == 'no-link' else 'Claude Code login timed out'
+    with pytest.raises(UserError, match=error):
+        await claude_code.login(console=Console(file=io.StringIO()), dialogs=dialogs)
+    assert process.terminated
+    assert closed.is_set() == (mode == 'terminal')
 
 
 def test_strip_removes_osc8_links_and_control_sequences() -> None:
@@ -772,12 +786,6 @@ def test_stop_kills_a_process_that_does_not_exit() -> None:
     assert stubborn.killed
 
 
-def test_stop_ends_a_process_without_stdin() -> None:
-    process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
-    claude_code._stop(cast(subprocess.Popen[str], process))  # pyright: ignore[reportPrivateUsage]
-    assert process.poll() is not None
-
-
 def test_model_uses_core_claude_agent_provider(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: dict[str, object] = {}
 
@@ -801,17 +809,22 @@ def test_model_uses_core_claude_agent_provider(monkeypatch: pytest.MonkeyPatch) 
 
     claude_code.model('claude-agent@work:claude-opus-5-5')
     assert calls['name'] == 'claude-opus-5-5'
+    assert isinstance(calls['provider'], FakeProvider)
     assert calls['settings'] == {'claude_agent_config_dir': claude_code.profile_config_dir('work')}
     claude_code.model('claude-agent:claude-opus-5-5')
+    assert isinstance(calls['provider'], FakeProvider)
     assert calls['settings'] is None
 
 
-def test_sign_out_of_claude_agent_logs_claude_code_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize('profile', [None, 'work'])
+def test_sign_out_of_claude_agent_logs_claude_code_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str | None
+) -> None:
     from pydantic_ai_pax.config.settings_store import StoredAccount
     from pydantic_ai_pax.models.accounts import Account, sign_out
 
     store = SettingsStore(tmp_path / 'config.db')
-    store.add_account(StoredAccount(provider='claude-agent', profile=None, plugin_login='claude-agent'))
+    store.add_account(StoredAccount(provider='claude-agent', profile=profile, plugin_login='claude-agent'))
     calls: list[str | None] = []
 
     def logout(profile: str | None = None) -> str:
@@ -819,9 +832,9 @@ def test_sign_out_of_claude_agent_logs_claude_code_out(tmp_path: Path, monkeypat
         return 'Signed out.'
 
     monkeypatch.setattr(claude_code, 'logout', logout)
-    item = Account(provider='claude-agent', profile=None, label=None, plugin_login='claude-agent', signed_in=True)
+    item = Account(provider='claude-agent', profile=profile, label=None, plugin_login='claude-agent', signed_in=True)
     assert sign_out(store, item) == 'Signed out.'
-    assert calls == [None]
+    assert calls == [profile]
 
 
 def test_sign_out_of_claude_agent_reports_a_logout_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -868,6 +881,21 @@ def test_model_has_credentials_knows_a_claude_agent_account(tmp_path: Path) -> N
     assert not model_has_credentials(store, 'claude-agent:claude-opus-5-5')
     store.add_account(StoredAccount(provider='claude-agent', profile=None, plugin_login='claude-agent'))
     assert model_has_credentials(store, 'claude-agent:claude-opus-5-5')
+
+
+@pytest.mark.parametrize(
+    ('key', 'value', 'error'),
+    [('base_url', 'https://example.test', 'has no endpoint'), ('api_key', 'TEAM_KEY', 'takes no API key')],
+)
+async def test_claude_agent_refuses_connection_overrides(tmp_path: Path, key: str, value: str, error: str) -> None:
+    from pydantic_ai_pax.models.resolver import ModelResolver
+
+    name = 'claude-agent:claude-opus-5-5'
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings(name, {key: value})
+    resolver = ModelResolver(console=Console(file=io.StringIO()), store=store)
+    with pytest.raises(UserError, match=f'claude-agent {error}'):
+        await resolver.resolve(name)
 
 
 async def test_resolver_builds_a_claude_agent_model(monkeypatch: pytest.MonkeyPatch) -> None:

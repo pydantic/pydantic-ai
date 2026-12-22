@@ -1,4 +1,4 @@
-"""Plugins add `/login NAME` sign-ins next to Pax's own `openai-codex` and `github-copilot`."""
+"""Plugins add `/login NAME` sign-ins next to Pax's own `openai-codex`, `github-copilot`, and `claude-agent`."""
 
 import io
 from collections.abc import Sequence

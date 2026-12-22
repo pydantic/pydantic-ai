@@ -1515,13 +1515,16 @@ Core owns inference and its telemetry; Pax adds no login-specific spans.
 
 ### Claude Code subscriptions
 
-In Pax, run `/login claude-agent`. It runs the Claude Code executable's own
-`claude auth login` (the one bundled with `pydantic-ai-slim[claude-agent]`, else
-the `claude` installed for you) and shows the link it prints, and it takes the
-code Claude Code asks for when the browser cannot reach this machine. Pax never
-reads, stores, or forwards Claude credentials, and neither does core:
-`claude-agent:` models run through Pydantic AI's Claude Agent provider, which
-starts that same signed-in Claude Code through the Claude Agent SDK.
+Run `/login claude-agent` to start `claude auth login` on your machine. Pax uses
+the Claude Code executable bundled with `pydantic-ai-slim[claude-agent]` if
+available, otherwise the `claude` installed for you. Pax shows the link Claude
+Code prints. If the browser cannot reach this machine, Pax passes the code you
+paste back to that process. Claude Code stores the login, not Pax. The
+`claude-agent:` models use that login through Pydantic AI's Claude Agent provider.
+
+Use your own account. Requests count against your plan's limits and are subject
+to [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance).
+For products you distribute to others, use `anthropic:` with an API key instead.
 
 Login adds Claude's models to `/model` (`claude-agent@PROFILE:MODEL` for a
 profile). Each profile signs in to its own Claude Code configuration directory,

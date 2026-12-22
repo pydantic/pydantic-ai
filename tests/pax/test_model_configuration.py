@@ -89,7 +89,7 @@ def test_anthropic_effort_and_budget() -> None:
                 {'anthropic_thinking_mode': 'disabled', 'anthropic_effort': 'max'},
                 'requires thinking',
             )
-            for provider in ('anthropic', 'anthropic-compatible', 'gateway/anthropic', 'claude-code')
+            for provider in ('anthropic', 'anthropic-compatible', 'gateway/anthropic', 'claude-agent', 'claude-code')
         ),
     ],
 )
@@ -393,3 +393,11 @@ async def test_claude_native_thinking_reaches_request(name: str, mode: str) -> N
     )
     if mode == 'enabled':
         assert bodies[0]['max_tokens'] == 64000
+
+
+def test_claude_agent_thinking_settings() -> None:
+    from pydantic_ai_pax.models.model_settings import claude_defaults
+
+    model = 'claude-agent:claude-opus-5-5'
+    assert 'anthropic_effort' in model_options(model=model)
+    assert claude_defaults(model=model) == {'thinking': True}

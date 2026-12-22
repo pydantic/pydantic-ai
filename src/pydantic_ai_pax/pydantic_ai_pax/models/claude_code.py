@@ -86,17 +86,13 @@ _OTHER_LOGIN = frozenset(
 """Environment variables that would make Claude Code use an API key or another endpoint instead of its login."""
 
 
+_RESTART = (
+    'The Claude Agent SDK was installed, but this Pax process cannot import it yet. '
+    'Restart Pax and run /login claude-agent again.'
+)
+"""Raised when an install replaced the SDK this process already imported, which it keeps using until it restarts."""
 _LATEST_FAMILIES = ('claude-fable-', 'claude-opus-')
 """Claude model families twice as new as the rest: the newest of these is the one a sign-in selects."""
-
-
-def sdk_requirement() -> str:
-    """What installing the Claude Agent SDK for `claude-agent:` models installs: this Pax's `pydantic-ai-slim` extra.
-
-    Core's `claude-agent` extra declares the Claude Agent SDK at the floor core was built against, and every other
-    package the model imports, so a running Pax installs the requirements it was built with.
-    """
-    return f'pydantic-ai-slim[claude-agent]=={importlib.metadata.version("pydantic-ai-slim")}'
 
 
 def sdk_dir() -> Path:
@@ -174,6 +170,8 @@ def sdk_requirements() -> list[str]:
         seen.add(requirement.name.lower())
         found = _installed(requirement)
         if found is None:
+            # The marker was evaluated above. pip and uv see no active extra for a standalone requirement.
+            requirement.marker = None
             missing.append(str(requirement))
             continue
         pending.extend(_dependencies(found))
@@ -208,6 +206,8 @@ def install_sdk() -> None:
     """Install what `sdk_dir()` lacks, raising `UserError` when that fails."""
     add_sdk_path()
     requirements = sdk_requirements()
+    # A copy of the SDK this process already imported stays in `sys.modules` when its files are replaced.
+    loaded = bool(requirements) and sys.modules.get('claude_agent_sdk') is not None and _sdk_from_pax()
     while requirements:
         try:
             # A neutral directory, so a checkout's `uv.toml` config or `pip.py` cannot redirect or shadow the install.
@@ -228,19 +228,25 @@ def install_sdk() -> None:
         still = sdk_requirements()
         if still == requirements:
             # The environment's own copy comes before `sdk_dir()` on `sys.path`, so this install cannot help.
-            named = ' '.join(requirements)
+            named = _quoted(requirements)
             raise UserError(
                 'The Claude Agent SDK in the Python Pax runs on does not match the pydantic-ai-slim Pax runs with: '
                 f'{named}. Upgrade it with `uv pip install --upgrade {named}`, then run /login claude-agent again.'
             )
         requirements = still
+    if loaded:
+        raise UserError(_RESTART)
+
+
+def _quoted(requirements: Sequence[str]) -> str:
+    return ' '.join(f'"{item}"' for item in requirements)
 
 
 def _install_failed(reason: str, requirements: Sequence[str]) -> str:
     detail = f': {reason}' if reason else ''
     return (
         f'Installing the Claude Agent SDK failed{detail}. '
-        f'Install it yourself with `uv pip install --no-deps --target "{sdk_dir()}" {" ".join(requirements)}`, '
+        f'Install it yourself with `uv pip install --no-deps --target "{sdk_dir()}" {_quoted(requirements)}`, '
         'then run /login claude-agent again.'
     )
 
@@ -259,10 +265,7 @@ async def ensure_sdk(console: Console) -> None:
     )
     await to_thread.run_sync(install_sdk)
     if not await to_thread.run_sync(sdk_installed):
-        raise UserError(
-            'The Claude Agent SDK was installed, but this Pax process cannot import it yet. '
-            'Restart Pax and run /login claude-agent again.'
-        )
+        raise UserError(_RESTART)
 
 
 class AuthStatus(BaseModel):
