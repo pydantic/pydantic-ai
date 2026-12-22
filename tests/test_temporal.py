@@ -223,6 +223,9 @@ async def temporal_env() -> AsyncIterator[WorkflowEnvironment]:
     async with await WorkflowEnvironment.start_local(  # pyright: ignore[reportUnknownMemberType]
         port=TEMPORAL_PORT,
         ui=True,
+        # CLI v1.10.4+ bundles Server 1.33.0, against which `temporalio` 1.24 workers take ~60s to
+        # shut down and these tests hang in CI: https://github.com/pydantic/pydantic-ai/issues/19309
+        dev_server_download_version='v1.10.0',
         dev_server_extra_args=['--dynamic-config-value', 'frontend.enableServerVersionCheck=false'],
     ) as env:
         yield env
