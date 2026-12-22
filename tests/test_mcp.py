@@ -5966,7 +5966,9 @@ class TestMCPToolResultMetadata:
         toolset = MCPToolset(meta_server)
         async with toolset:
             assert await toolset.direct_call_tool('echo', {'message': 'hi'}) == 'Echo: hi'
-            assert await toolset.direct_call_tool('returns_none', {}) == []
+            # FastMCP before 4.2.6 wraps a postponed `-> None` annotation as `{'result': None}`.
+            wraps_none = Version(importlib.metadata.version('fastmcp-slim')) < Version('4.2.6')
+            assert await toolset.direct_call_tool('returns_none', {}) == (None if wraps_none else [])
             assert await toolset.direct_call_tool('empty_tool_result', {}) == []
             assert await toolset.direct_call_tool('reserved_meta_only', {}) == 'bare'
             non_reserved = await toolset.direct_call_tool('non_reserved_prefixed_meta', {})
