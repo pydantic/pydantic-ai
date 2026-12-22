@@ -3937,6 +3937,17 @@ def test_model_json_schema_with_capabilities():
     )
 
 
+@pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
+def test_model_json_schema_rejects_non_mapping_extra_body():
+    """`ModelSettings.extra_body` is typed `Mapping[str, object] | None`, so the generated spec schema rejects a non-mapping value while accepting a mapping or `None`."""
+    schema = AgentSpec.model_json_schema_with_capabilities()
+    validator = validator_for(schema)(schema)
+
+    assert list(validator.iter_errors({'model_settings': {'extra_body': ['not-a-mapping']}}))
+    assert list(validator.iter_errors({'model_settings': {'extra_body': {'key': 1}}})) == []
+    assert list(validator.iter_errors({'model_settings': {'extra_body': None}})) == []
+
+
 def test_model_json_schema_with_custom_capabilities():
     schema = AgentSpec.model_json_schema_with_capabilities(
         custom_capability_types=[CustomCapability],
