@@ -440,6 +440,7 @@ class Relaunch(SystemExit):
         launch_plugins: Sequence[str] = (),
         only_plugins: Collection[str] | None = None,
         workspace: str | None = None,
+        model: str | None = None,
     ) -> None:
         """Resume `session_id` when set, or else start the new conversation under `new_session_id`; serve `web` again.
 
@@ -447,6 +448,8 @@ class Relaunch(SystemExit):
         `only_plugins` are the plugins a `--minimal` launch may load by now, with those enabled or added since, which
         the new build's `--minimal` launch may load too.
         `workspace` is the directory to start in, when the session may have left the one Pax started in.
+        `model` replaces the launch's `--model` flag with the model the session switched to, and only when the
+        launch passed `--model`.
         """
         super().__init__(0)
         self.executable = executable
@@ -456,6 +459,7 @@ class Relaunch(SystemExit):
         self.launch_plugins = tuple(launch_plugins)
         self.only_plugins = None if only_plugins is None else frozenset(only_plugins)
         self.workspace = workspace
+        self.model = model
 
 
 async def _tool_dir(uv: str, *options: str) -> Path | None:

@@ -20,9 +20,10 @@ from typing_extensions import TypedDict
 from pydantic_ai._enqueue import register_acted_on_metadata
 from pydantic_ai._run_context import set_permission_layers  # Private core waiver, #18151.
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import leaf_capabilities
 from pydantic_ai.durable_exec import DurableRunContext
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
 from pydantic_ai.messages import (
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -43,28 +44,29 @@ from pydantic_ai.tools import (
     matches_tool_selector,
 )
 from pydantic_ai.toolsets import DynamicToolset
+from pydantic_ai.workspaces import Workspace, WorkspaceError, WorkspacePaths, WorkspaceRef
 from pydantic_ai_harness._capabilities import wrapper_chain
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness._judge import SerializableToolSelector
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
 from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 from pydantic_ai_harness._warn import warn_deferred_control
-from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
+from pydantic_ai_harness.file_system._tool_kinds import FILE_SYSTEM_TOOL_KINDS, WRITE_TOOL_KINDS
 from pydantic_ai_harness.permissions._protected import (
     ProtectedMatch,
     command_locations,
     command_names_variable,
     protected_matches,
     working_dir,
-    write_locations,
+    write_matches,
 )
 from pydantic_ai_harness.permissions._rules import (
     COMMAND_LIMIT,
     PermissionRule,
     PermissionRuleSpec,
     PermissionVerdict,
-    command_matches,
     decide,
+    matching_rule,
     tool_names,
 )
 
@@ -81,6 +83,16 @@ PermissionMode = Literal['full', 'auto', 'read-only']
 """
 
 _STRICTNESS: dict[PermissionMode, int] = {'full': 0, 'auto': 1, 'read-only': 2}
+
+_FILE_SYSTEM_KINDS = frozenset(kind.id for kind in FILE_SYSTEM_TOOL_KINDS.values())
+"""The kinds of `FileSystem`'s tools, whose `path` argument names a file in the workspace."""
+
+_RESOLVED_PATHS_PATCH = 'pydantic_ai_harness.permissions.resolved_paths'
+"""Matching `'ask'` and `'deny'` path rules against the file a call reaches.
+
+That looks up the workspace, in durable units a run recorded before doesn't have: such a run replays matching the path
+as given, as it ran.
+"""
 
 
 PermissionAction = Literal['command', 'write', 'tool']
@@ -120,6 +132,7 @@ class _Asked(BaseModel):
     reason: str
     person_only: bool = False
     protected_matches: tuple[ProtectedMatch, ...] = ()
+    protected_command: str | None = None
 
 
 class _PersonOnly(BaseModel):
@@ -173,6 +186,8 @@ class _ApprovalMetadata(BaseModel):
 class _Remembered(BaseModel):
     conversation_id: str | None
     subject: str
+    workspace: WorkspaceRef | None = None
+    """The workspace the call ran in; `None` for none, and on an entry recorded before it was kept."""
 
 
 class _RememberedMetadata(BaseModel):
@@ -199,7 +214,24 @@ class RememberedApproval(NamedTuple):
     """The tool approved."""
 
     subject: str
-    """The command, the path written, or the tool call as `name(args)`, approved."""
+    """The command, the path written as the call gave it, or the tool call as `name(args)`, approved."""
+
+    workspace: WorkspaceRef | None = None
+    """The workspace the approval holds in, `None` for a run without one.
+
+    Also `None` for a tool call that is neither a command nor a file write, whose approval doesn't depend on the
+    workspace.
+
+    An approval doesn't carry over to another workspace, even one with a file at the same path.
+    """
+
+    target: str | None = None
+    """Where a file write landed: the path resolved against the working directory, symlinks followed.
+
+    `None` for any other call. A write to the same path that lands elsewhere, such as through a link since pointed
+    at another folder, asks again. Inside durable execution, where approvals are remembered in the message history,
+    the target isn't kept: looking it up would add a durable unit that a run recorded before doesn't have.
+    """
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -229,6 +261,13 @@ class PermissionRequest:
 
     Empty for a call held for another reason, for one of `protected_commands`, for a command whose paths can't be
     checked, which counts as protected, or for one naming an environment variable, which may hold a secret.
+    """
+
+    protected_command: str | None = None
+    """The one of `protected_commands` this command matched, as given; `None` for any other call.
+
+    Also `None` for a command too long to check, which counts as protected whatever it runs. When several entries
+    match, this is only one of them.
     """
 
 
@@ -385,6 +424,15 @@ class Permissions(AbstractCapability[AgentDepsT]):
             raise UserError(f'Permissions.ask_commands has an invalid pattern: {error}') from error
         self._protected_rules = tuple(PermissionRule[AgentDepsT]('ask', command=c) for c in self.protected_commands)
 
+    def durable_traits(self) -> DurableTraits:
+        """The replay patch for resolved paths, asked when a rule globs `path`, before any call is decided."""
+        return DurableTraits(replay_patches=(_RESOLVED_PATHS_PATCH,) if self._resolves_paths else ())
+
+    @property
+    def _resolves_paths(self) -> bool:
+        """Whether an `'ask'` or `'deny'` rule globs `path`, so a `FileSystem` call's resolved file is matched too."""
+        return any(rule.verdict != 'allow' and 'path' in rule.args for rule in (*self.managed_rules, *self.rules))
+
     @classmethod
     def get_serialization_name(cls) -> str | None:
         """Return the stable name used in agent specs."""
@@ -489,7 +537,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         person, ceiling = self._modes(ctx)
         decision = await self._decide(ctx, person, ceiling, call=call, tool_def=tool_def, args=args)
         mode = _stricter(person, ceiling)
-        decision = self._settle(ctx, call.tool_name, decision)
+        decision = await self._settle(ctx, call.tool_name, decision)
         if (
             decision.verdict == 'ask'
             and decision.review
@@ -520,7 +568,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         decided = await self._decide(ctx, person, ceiling, call=call, tool_def=tool_def, args=args)
         return decided.review and self._modes(ctx) == (person, ceiling)
 
-    def _settle(self, ctx: RunContext[AgentDepsT], tool_name: str, decision: _Decision) -> _Decision:
+    async def _settle(self, ctx: RunContext[AgentDepsT], tool_name: str, decision: _Decision) -> _Decision:
         """Allow a call asked about that was approved, remembering it if asked to, or was remembered before."""
         asked = decision.asked
         if decision.verdict != 'ask':
@@ -537,20 +585,35 @@ class Permissions(AbstractCapability[AgentDepsT]):
                 and not ctx.durability.active
                 and _remember(ctx.tool_call_metadata)
             ):
-                self.remembered.add(RememberedApproval(ctx.conversation_id, tool_name, asked.subject))
+                workspace, target = await _remembered_as(ctx, asked)
+                self.remembered.add(
+                    RememberedApproval(ctx.conversation_id, tool_name, asked.subject, workspace, target)
+                )
             return decision._replace(verdict='allow', source='approved')
         # A protected change is approved one call at a time: no remembered approval covers it.
-        if asked is not None and not person_only and self._remembered(ctx, tool_name, asked.subject):
+        if asked is not None and not person_only and await self._remembered(ctx, tool_name, asked):
             return decision._replace(verdict='allow', source='remembered')
         return decision
 
-    def _remembered(self, ctx: RunContext[AgentDepsT], tool_name: str, subject: str) -> bool:
+    async def _remembered(self, ctx: RunContext[AgentDepsT], tool_name: str, asked: _Asked) -> bool:
+        # Read the workspace only when an approval of this tool in this conversation could hold.
+        if not self._may_remember(ctx, tool_name):
+            return False
         if ctx.durability.active:
             # In-process memory would not survive a replay or a move to another worker; history does.
-            return _remembered_in(
-                ctx.messages, _Remembered(conversation_id=ctx.conversation_id, subject=subject), tool_name
-            )
-        return RememberedApproval(ctx.conversation_id, tool_name, subject) in self.remembered
+            return _remembered_in(ctx.messages, _remembered_entry(ctx, asked), tool_name)
+        workspace, target = await _remembered_as(ctx, asked)
+        return RememberedApproval(ctx.conversation_id, tool_name, asked.subject, workspace, target) in self.remembered
+
+    def _may_remember(self, ctx: RunContext[AgentDepsT], tool_name: str) -> bool:
+        """Whether an approval of `tool_name` is remembered in this conversation, on any subject."""
+        conversation_id = ctx.conversation_id
+        if ctx.durability.active:
+            found = (_remembered_by(part, tool_name) for message in ctx.messages for part in message.parts)
+            return any(entry is not None and entry.conversation_id == conversation_id for entry in found)
+        return any(
+            entry.conversation_id == conversation_id and entry.tool_name == tool_name for entry in self.remembered
+        )
 
     async def after_tool_execute(
         self,
@@ -574,12 +637,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
         namespace: object = existing.get(_PYDANTIC_AI_METADATA_KEY, {})
         if not is_str_dict(namespace) or 'permissions' in namespace:
             return tool_return
-        remembered = _RememberedMetadata(
-            permissions=_Remembered(conversation_id=ctx.conversation_id, subject=asked.subject)
-        )
-        return replace(
-            tool_return, metadata={**existing, _PYDANTIC_AI_METADATA_KEY: {**namespace, **remembered.model_dump()}}
-        )
+        remembered = _RememberedMetadata(permissions=_remembered_entry(ctx, asked))
+        # Without a workspace, the entry keeps the shape it had before the workspace was recorded.
+        dumped = remembered.model_dump(exclude_defaults=True)
+        return replace(tool_return, metadata={**existing, _PYDANTIC_AI_METADATA_KEY: {**namespace, **dumped}})
 
     async def _decide(
         self,
@@ -595,11 +656,22 @@ class Permissions(AbstractCapability[AgentDepsT]):
         command = shell_command(tool_def, args)
         posix = ctx.workspace.platform != 'windows'
         sent = _with_defaults(call.args_as_dict(), tool_def, args)
+        resolved = await self._resolved(ctx, tool_def, args)
         # A managed deny inside quotes stays a deny: the person it restricts mustn't approve their way past it.
         managed = await _decided(
-            ctx, self.managed_rules, tool_def=tool_def, args=args, sent=sent, command=command, posix=posix, strict=True
+            ctx,
+            self.managed_rules,
+            tool_def=tool_def,
+            args=args,
+            sent=sent,
+            resolved=resolved,
+            command=command,
+            posix=posix,
+            strict=True,
         )
-        rule = await _decided(ctx, self.rules, tool_def=tool_def, args=args, sent=sent, command=command, posix=posix)
+        rule = await _decided(
+            ctx, self.rules, tool_def=tool_def, args=args, sent=sent, resolved=resolved, command=command, posix=posix
+        )
         subject = _subject(tool_def, args, command)
         # Every deny before any ask: a person approving a managed ask must not run a call a rule denies.
         action = None if subject is None else subject[0]
@@ -630,6 +702,41 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if allowing is not None:
             return _Decision('allow', 'rule', reason=allowing.reason)
         return self._undecided(_stricter(person, ceiling), command, tool_def=tool_def, args=args)
+
+    async def _resolved(
+        self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, list[tuple[str, str]]]:
+        """Where a `FileSystem` tool's `path` leads, for an `'ask'` or `'deny'` rule on it to match too.
+
+        Resolved against the working directory and with symlinks followed, so a relative path, `..` or a link
+        doesn't get past a rule on the file it reaches. Each location is paired with its absolute form, for an
+        absolute glob; for any other glob, one inside the working directory is relative to it, so the rule doesn't
+        match the names of the folders the workspace itself is in. Read only when such a rule globs `path`.
+
+        Symlinks are followed only from a location inside the working directory: looking up one outside it, such
+        as a Windows network share, would reach it before `FileSystem` refuses the call.
+        """
+        path = args.get('path')
+        workspace = ctx.workspace
+        if (
+            tool_def.tool_kind not in _FILE_SYSTEM_KINDS
+            or not isinstance(path, str)
+            or not self._resolves_paths
+            or not await replay_patched(ctx, _RESOLVED_PATHS_PATCH)
+            or not await self._globs_path(ctx, tool_def)
+            or (root := await working_dir(workspace)) is None
+        ):
+            return {}
+        locations = await _reached(workspace, path, root)
+        return {'path': [(_from_root(workspace.paths, location, root), location) for location in locations]}
+
+    async def _globs_path(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
+        """Whether an `'ask'` or `'deny'` rule that applies to `tool_def` globs `path`."""
+        for rule in (*self.managed_rules, *self.rules):
+            globs = rule.verdict != 'allow' and 'path' in rule.args
+            if globs and await matches_tool_selector(rule.tools, ctx, tool_def):
+                return True
+        return False
 
     def _held_by_mode(self, asked: _Asked, person: PermissionMode) -> _Decision:
         """What the person's mode asks; in `'auto'`, `review` decides a tool that is not read-only first."""
@@ -667,35 +774,35 @@ class Permissions(AbstractCapability[AgentDepsT]):
         # `protected_paths` and `protected_commands` don't reach a tool call's subject.
         if action == 'tool' or (matched := await self._protects(ctx, subject, posix=posix)) is None:
             return None
+        matches, command = ((), matched) if isinstance(matched, str) else (matched, None)
         return _Asked(
             action=action,
             subject=text,
             reason=_PROTECTED_REASONS[action],
             person_only=True,
-            protected_matches=matched,
+            protected_matches=matches,
+            protected_command=command,
         )
 
     async def _protects(
         self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str], *, posix: bool
-    ) -> tuple[ProtectedMatch, ...] | None:
+    ) -> tuple[ProtectedMatch, ...] | str | None:
         """The `protected_paths` a protected file write or command matched, `None` when it isn't protected.
 
-        Empty for one of `protected_commands`, a command that can't be checked and so counts as protected, or one
-        naming a variable, whose value, maybe a secret, the request's metadata would otherwise hold.
+        For one of `protected_commands`, that command, as given. Empty for a command that can't be checked and so
+        counts as protected, one naming a variable, whose value, maybe a secret, the request's metadata would
+        otherwise hold, or a file write whose location can't be checked without connecting to a Windows network share.
         """
         action, text = subject
         if not (self.protected_paths or self.protected_commands):
             return None
-        if action == 'command' and (
-            # Too long to check in reasonable time: it counts as protected.
-            len(text) > COMMAND_LIMIT or command_matches(self._protected_rules, text, posix=posix)
-        ):
-            return ()
+        if action == 'command' and (held := self._protected_command(text, posix=posix)) is not None:
+            return held
         if not self.protected_paths:
             return None
         durable = ctx.durability.active
         if action == 'write':
-            found = protected_matches(await write_locations(ctx.workspace, text), self.protected_paths, posix=posix)
+            found = await write_matches(ctx.workspace, text, self.protected_paths, posix=posix)
         else:
             cwd = await working_dir(ctx.workspace)
             # Inside a durable run, expanding `~` or a variable from this process's environment could decide
@@ -712,6 +819,14 @@ class Permissions(AbstractCapability[AgentDepsT]):
             if found and command_names_variable(text, posix=posix):
                 return ()
         return () if found is None else tuple(found) or None
+
+    def _protected_command(self, text: str, *, posix: bool) -> tuple[()] | str | None:
+        """The one of `protected_commands` command `text` runs, `()` when it is too long to check, else `None`."""
+        # Too long to check in reasonable time: it counts as protected.
+        if len(text) > COMMAND_LIMIT:
+            return ()
+        rule = matching_rule(self._protected_rules, text, posix=posix)
+        return None if rule is None else rule.command or ()
 
     def _mode_asks(
         self,
@@ -789,11 +904,15 @@ async def _decided(
     tool_def: ToolDefinition,
     args: dict[str, Any],
     sent: dict[str, Any],
+    resolved: dict[str, list[tuple[str, str]]],
     command: str | None,
     posix: bool,
     strict: bool = False,
 ) -> PermissionRule[AgentDepsT] | None:
-    """The rule among `rules` deciding a call, or `None` when none applies; see `decide` for `sent` and `strict`."""
+    """The rule among `rules` deciding a call, or `None` when none applies.
+
+    See `decide` for `sent`, `resolved` and `strict`.
+    """
     applying = [rule for rule in rules if await matches_tool_selector(rule.tools, ctx, tool_def)]
     offered = ctx.tools
 
@@ -809,6 +928,7 @@ async def _decided(
         args=args,
         sent=sent,
         takes=takes,
+        resolved=resolved,
         posix=posix,
         strict=strict,
     )
@@ -1026,8 +1146,66 @@ def _nests_tool_return(result: object) -> bool:
     return isinstance(result, list) and any(isinstance(item, ToolReturn) for item in cast(list[object], result))
 
 
+async def _remembered_as(ctx: RunContext[Any], asked: _Asked) -> tuple[WorkspaceRef | None, str | None]:
+    """The workspace an approval of `asked` holds in, and where a file write lands, besides its subject.
+
+    The subject stays the path as written: a tool such as an editor's `write_file` may resolve it against another
+    directory than the workspace's, so the target alone mustn't let a differently written path run unasked.
+    """
+    workspace = ctx.workspace
+    # A tool's approval doesn't depend on the workspace, which may not exist yet when it is given.
+    if asked.action == 'tool':
+        return None, None
+    # A workspace has its ref once it exists: name the one the call runs in, not none.
+    root = await working_dir(workspace)
+    if asked.action != 'write' or root is None:
+        return workspace.ref, None
+    return workspace.ref, (await _reached(workspace, asked.subject, root))[-1]
+
+
+async def _reached(workspace: Workspace, path: str, root: str) -> list[str]:
+    """Where `path` leads from the working directory `root`: joined to it, then with symlinks followed.
+
+    Symlinks are followed only from a location inside the working directory: looking up one outside it, such as a
+    Windows network share, would reach it before `FileSystem` refuses the call.
+    """
+    written = await workspace.resolve(path, base=root)
+    if _from_root(workspace.paths, written, root) == written:
+        return [written]
+    try:
+        return [written, await workspace.realpath(written)]
+    # `ValueError`: the host can't look up a path holding a NUL, which the model's arguments can.
+    except (WorkspaceError, OSError, ValueError):
+        return [written]
+
+
+def _remembered_entry(ctx: RunContext[Any], asked: _Asked) -> _Remembered:
+    """The entry a durable run remembers an approval of `asked` by in history: with the workspace the run names.
+
+    Without looking the workspace up, which would add a durable unit that a run recorded before doesn't have, so
+    without a write's target either. An approval given before the workspace exists names none, and so holds in any,
+    like an entry recorded before approvals named a workspace (see `_remembered_in`).
+    """
+    workspace = None if asked.action == 'tool' else ctx.workspace.ref
+    return _Remembered(conversation_id=ctx.conversation_id, subject=asked.subject, workspace=workspace)
+
+
+def _from_root(paths: WorkspacePaths, location: str, root: str) -> str:
+    """`location` relative to the working directory `root` when inside it, else as it is."""
+    inside = location == root or location.startswith(paths.join(root, ''))
+    return paths.relpath(location, root) if inside else location
+
+
 def _remembered_in(messages: Sequence[ModelMessage], remembered: _Remembered, tool_name: str) -> bool:
-    return any(_remembered_by(part, tool_name) == remembered for message in messages for part in message.parts)
+    """Whether `messages` remember `remembered`; an entry recorded before approvals named a workspace holds in any."""
+    for message in messages:
+        for part in message.parts:
+            found = _remembered_by(part, tool_name)
+            if found is not None and found.workspace is None:
+                found = found.model_copy(update={'workspace': remembered.workspace})
+            if found == remembered:
+                return True
+    return False
 
 
 def _remembered_by(part: object, tool_name: str) -> _Remembered | None:
@@ -1114,6 +1292,7 @@ def permission_requests(requests: DeferredToolRequests) -> list[PermissionReques
                 reason=asked.reason,
                 person_only=asked.person_only,
                 protected_matches=asked.protected_matches,
+                protected_command=asked.protected_command,
             )
         )
     return found

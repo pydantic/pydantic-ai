@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import sqlite3
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
@@ -33,11 +34,17 @@ from pydantic_ai_harness.sub_agents import DelegationTasks, DelegationWorkspaceR
 from pydantic_ai_pax import open_stock_agent
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource
-from pydantic_ai_pax.config import SETTING_FIELDS, Settings, api_keys, credential_store
+from pydantic_ai_pax.commands import Commands
+from pydantic_ai_pax.config import SETTING_FIELDS, AccountSettings, PluginSettings, Settings, api_keys, credential_store
+from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
+from pydantic_ai_pax.models import compatible, key_profiles, openrouter
 from pydantic_ai_pax.models.chains import settings_model
+from pydantic_ai_pax.models.connections import save_token_connection
 from pydantic_ai_pax.models.resolver import ModelResolver, model_has_credentials
-from pydantic_ai_pax.plugins import ModelProvider, PluginHost
+from pydantic_ai_pax.plugins import ModelProvider, NoSettings, Plugin, PluginHost, SessionStart
+from pydantic_ai_pax.plugins.loader import SessionPlugins
+from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
 from pydantic_ai_pax.runtime.session import (
     ClampOversizedParts,
     InheritedSelectionFallback,
@@ -46,6 +53,8 @@ from pydantic_ai_pax.runtime.session import (
     SessionModels,
 )
 from pydantic_ai_pax.runtime.tasks import review_workspace, specialists
+from pydantic_ai_pax.ui.menus.model_picker import build_model_picker
+from tests.pax.menu_script import make_context, preview
 from tests.pax.pretend_windows import pretend_windows
 
 
@@ -779,6 +788,8 @@ def test_delegate_model_credentials_follow_pooling_and_plugin_logins(tmp_path: P
     assert not model_has_credentials(store, 'claude-code@work:sonnet')
     store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
     assert model_has_credentials(store, 'claude-code@work:sonnet')
+    store.add_account(StoredAccount(provider='openai-codex', profile='plugin', plugin_login='codex'))
+    assert model_has_credentials(store, 'openai-codex@plugin:gpt-x')
 
 
 async def _async_value(value: str | None) -> str | None:
@@ -908,3 +919,459 @@ async def test_delegate_without_options_or_fallback_keeps_model_defaults_off(tmp
     (delegation,) = [cap for cap in coder.capabilities if isinstance(cap, SubAgents)]
     assert not any(isinstance(cap, (SessionModels, ModelDefaults)) for cap in delegation.shared_capabilities)
     assert any(isinstance(cap, InheritedSelectionFallback) for cap in delegation.shared_capabilities)
+
+
+async def test_saved_models_expands_signed_in_provider_profiles_and_skips_signed_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Signed-in provider profiles expand bare saved models, keep already-qualified ones, and ignore signed-out profiles.
+
+    Not a VCR test: inspects the `delegate_task` schema produced from local account and settings metadata.
+    """
+    host, _ = _saved_models_host(
+        tmp_path,
+        [
+            'claude-code:claude-opus-5-5',
+            'claude-code:claude-sonnet-4-5',
+            'claude-code@work:claude-sonnet-4-5',
+        ],
+        active='claude-code@work:claude-haiku-4-5',
+    )
+    store = SettingsStore(tmp_path / 'config.db')
+    store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
+    store.add_account(StoredAccount(provider='claude-code', profile='expired'))
+    store.add_account(StoredAccount(provider='claude-code', profile=None, plugin_login='claude'))
+    # A login only the credential store holds is not looked up, so reading the menu saves no account.
+    credential_store.save_credentials(account='claude-code@unsaved', value='tok')
+    saved_accounts = store.accounts()
+    enum_values: list[str] = []
+
+    def inspect(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        delegation = next(tool for tool in info.function_tools if tool.name == 'delegate_task')
+        enum_values.extend(delegation.parameters_json_schema['properties']['model']['enum'])
+        return ModelResponse(parts=[TextPart('checked')])
+
+    agent = await _stock_agent(host, FunctionModel(inspect))
+    await agent.run('inspect', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+    assert 'claude-code@work:claude-opus-5-5' in enum_values
+    assert 'claude-code@work:claude-sonnet-4-5' in enum_values
+    assert enum_values.count('claude-code@work:claude-sonnet-4-5') == 1
+    assert 'claude-code@expired:claude-opus-5-5' not in enum_values
+    assert 'claude-code@unsaved:claude-opus-5-5' not in enum_values
+    assert 'claude-code@work:claude-haiku-4-5' in enum_values
+    assert store.accounts() == saved_accounts
+
+
+def test_cooldowns_keep_working_when_the_settings_database_is_locked(tmp_path: Path) -> None:
+    """A locked `config.db` is logged and skipped: recording and clearing a cooldown never raise.
+
+    Not a VCR test: exercises `ModelCooldowns` against a `SettingsStore` whose writes fail.
+    """
+
+    class LockedStore(SettingsStore):
+        def model_cooldowns(self) -> dict[str, float]:
+            raise sqlite3.OperationalError('database is locked')
+
+        def save_model_cooldown(self, model: str, resets_at: float) -> None:
+            raise sqlite3.OperationalError('database is locked')
+
+        def clear_model_cooldown(self, model: str) -> None:
+            raise sqlite3.OperationalError('database is locked')
+
+    cooldowns = ModelCooldowns(store=LockedStore(tmp_path / 'config.db'), clock=lambda: 1_000.0)
+    exc = ModelQuotaExceededError('a:m', 'limit', body={'resets_in_seconds': 60})
+    assert cooldowns.record_error('a:m', exc) == pytest.approx(1_060.0)
+    assert cooldowns.notice_label('a:m') == 'quota exhausted until 1970-01-01 00:17:40 UTC'
+    cooldowns.clear('a:m')
+    assert cooldowns.remaining('a:m') is None
+
+    # A reset time a provider reported out of `datetime`'s range still yields a notice.
+    far = ModelQuotaExceededError('b:m', 'limit', body={'resets_in_seconds': 1e15})
+    cooldowns.record_error('b:m', far)
+    assert cooldowns.notice_label('b:m') == 'quota exhausted'
+
+
+async def test_quota_cooldown_marks_picker_rejects_exhausted_aliases_and_persists_across_reload(
+    tmp_path: Path,
+) -> None:
+    """Quota cooldowns persist across store reload, mark `/model`, reject exhausted models/aliases, and expire on reset.
+
+    Not a VCR test: exercises local `ModelCooldowns`, `SettingsStore`, `build_model_picker`, and in-process delegation.
+    """
+    now = [10_000.0]
+    context, _ = make_context(tmp_path)
+    store = context.store
+    store.add_model(name='openai-codex:gpt-5.4')
+    store.add_model(name='anthropic:claude-opus-5-5')
+    cooldowns = ModelCooldowns(store=store, clock=lambda: now[0])
+    context.cooldowns = cooldowns
+
+    # Non-quota errors, missing model IDs, and already-passed `resets_at` do not start a cooldown.
+    assert cooldowns.record_error(None, RuntimeError('boom')) is None
+    assert cooldowns.record_error('openai-codex:gpt-5.4', RuntimeError('boom')) is None
+    past_err = ModelQuotaExceededError('openai-codex:gpt-5.4', 'usage limit reached', body={'resets_at': 9_000.0})
+    assert cooldowns.record_error('openai-codex:gpt-5.4', past_err) is None
+    assert cooldowns.remaining('openai-codex:gpt-5.4') is None
+
+    # A future quota error persists to the store and shows in the `/model` picker; default fallback applies when no reset is given.
+    quota_err = ModelQuotaExceededError('openai-codex:gpt-5.4', 'usage limit reached', body={'resets_in_seconds': 7200})
+    assert cooldowns.record_error('openai-codex:gpt-5.4', quota_err) == pytest.approx(17_200.0)
+    fallback_err = ModelQuotaExceededError('google:gemini-2.5-pro', 'usage limit reached')
+    assert cooldowns.record_error('google:gemini-2.5-pro', fallback_err) == pytest.approx(10_900.0)
+    assert cooldowns.active() == {
+        'openai-codex:gpt-5.4': pytest.approx(7200.0),
+        'google:gemini-2.5-pro': pytest.approx(900.0),
+    }
+
+    picker = build_model_picker(context, focus='openai-codex:gpt-5.4')
+    assert picker.highlighted is not None
+    assert 'quota exhausted, resets in 2 hours' in picker.highlighted.label
+    assert 'Warning: quota exhausted, resets in 2 hours.' in ' '.join(preview(picker, picker.highlighted).split())
+
+    # `bind_store` loads active entries and prunes already-expired ones; `clear` removes stored entries.
+    store.save_model_cooldown('stale:model', 5_000.0)
+    reloaded_cooldowns = ModelCooldowns(clock=lambda: now[0])
+    reloaded_cooldowns.bind_store(store)
+    reloaded_cooldowns.bind_store(store)
+    assert reloaded_cooldowns.remaining('stale:model') is None
+    assert reloaded_cooldowns.status_label('openai-codex:gpt-5.4') == 'quota exhausted, resets in 2 hours'
+    reloaded_cooldowns.clear(None)
+    reloaded_cooldowns.clear('google:gemini-2.5-pro')
+    assert reloaded_cooldowns.remaining('google:gemini-2.5-pro') is None
+    assert 'google:gemini-2.5-pro' not in store.model_cooldowns()
+
+    resolved: list[str] = []
+
+    exhausted: set[str] = set()
+
+    async def out_of_quota(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise ModelQuotaExceededError('anthropic:claude-opus-5-5', 'usage limit', body={'resets_in_seconds': 600})
+        yield ''  # pragma: no cover
+
+    async def resolve(name: str) -> Model | str:
+        resolved.append(name)
+        if name in exhausted:
+            return FunctionModel(stream_function=out_of_quota, model_name=name)
+        return TestModel(call_tools=[], custom_output_text=f'ran on {name}')
+
+    host = PluginHost[object](
+        name='coder',
+        console=Console(file=io.StringIO()),
+        settings={
+            'repo_context': False,
+            'skill_folders': [],
+            'agent_folders': [],
+            'sub_agents': True,
+            'delegate_models': {
+                'fast': {'model': 'openai-codex:gpt-5.4'},
+                'safe': {'model': 'anthropic:claude-opus-5-5'},
+            },
+        },
+        settings_database=store.path,
+        resolve_model=resolve,
+        default_model_name=lambda: _async_value('anthropic:claude-opus-5-5'),
+    )
+
+    seen_instructions: list[str] = []
+    tool_outputs: list[str] = []
+
+    def parent_for_aliases(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_instructions.append(info.instructions or '')
+        returns = [str(part.content) for m in messages for part in m.parts if isinstance(part, ToolReturnPart)]
+        tool_outputs[:] = returns
+        if not returns:
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': 'self', 'task': 't1', 'model': 'fast'})]
+            )
+        if len(returns) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': 'self', 'task': 't2', 'model': 'safe'})]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = await _stock_agent(host, FunctionModel(parent_for_aliases))
+    async with DelegationTasks().opened() as owner:
+        with owner.bind():
+            result = await agent.run('go', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+    assert result.output == 'done'
+    notices = {instr for instr in seen_instructions if '- `fast` (quota exhausted until ' in instr}
+    assert len(notices) == 1
+    assert 'resets in' not in next(iter(notices))
+    assert any(
+        "Model 'openai-codex:gpt-5.4' is unavailable" in msg and 'Try one of: safe.' in msg for msg in tool_outputs
+    )
+    assert resolved == ['anthropic:claude-opus-5-5']
+
+    # Past `resets_at`, reads drop expired entries from memory without writing; the next load prunes the store.
+    reloaded_cooldowns.record_error(
+        'extra:model', ModelQuotaExceededError('extra:model', 'limit', body={'resets_in_seconds': 100})
+    )
+    now[0] = 20_000.0
+    assert reloaded_cooldowns.remaining('extra:model') is None
+    assert reloaded_cooldowns.active() == {}
+    assert set(store.model_cooldowns()) == {'extra:model', 'openai-codex:gpt-5.4'}
+    reloaded_cooldowns = ModelCooldowns(store=store, clock=lambda: now[0])
+    assert store.model_cooldowns() == {}
+    # Also exercise `active()` with a non-expired model remaining in memory.
+    reloaded_cooldowns.record_error(
+        'extra:model', ModelQuotaExceededError('extra:model', 'limit', body={'resets_in_seconds': 100})
+    )
+    assert reloaded_cooldowns.active() == {'extra:model': pytest.approx(100.0)}
+    reloaded_cooldowns.clear('extra:model')
+
+    # Also exercise expiry on an in-memory `ModelCooldowns` without a backing store.
+    memory_clock = [100.0]
+    memory_only = ModelCooldowns(clock=lambda: memory_clock[0])
+    memory_only.record_error('a:m', ModelQuotaExceededError('a:m', 'limit', body={'resets_in_seconds': 10}))
+    memory_only.record_error('b:m', ModelQuotaExceededError('b:m', 'limit', body={'resets_in_seconds': 10}))
+    memory_clock[0] = 200.0
+    assert memory_only.remaining('a:m') is None
+    assert memory_only.active() == {}
+
+    def parent_after_reset(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': 'self', 'task': 't3', 'model': 'fast'})]
+            )
+        return ModelResponse(parts=[TextPart('recovered')])
+
+    agent_after = await _stock_agent(host, FunctionModel(parent_after_reset))
+    async with DelegationTasks().opened() as owner:
+        with owner.bind():
+            after = await agent_after.run('go again', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+    assert after.output == 'recovered'
+    assert resolved == ['anthropic:claude-opus-5-5', 'openai-codex:gpt-5.4']
+
+    # A delegate whose model runs out of quota puts that model in cooldown.
+    exhausted.add('anthropic:claude-opus-5-5')
+
+    def parent_hits_quota(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': 'self', 'task': 't4', 'model': 'safe'})]
+            )
+        return ModelResponse(parts=[TextPart('noted')])
+
+    agent_quota = await _stock_agent(host, FunctionModel(parent_hits_quota))
+    async with DelegationTasks().opened() as owner:
+        with owner.bind():
+            await agent_quota.run('go once more', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+    assert reloaded_cooldowns.remaining('anthropic:claude-opus-5-5') == pytest.approx(600.0)
+
+
+class _AcmeModelPlugin(Plugin[NoSettings, object]):
+    def get_model_providers(self) -> list[ModelProvider]:
+        return [
+            ModelProvider(prefix='acme', models=('fast',), resolve=lambda name: TestModel()),
+            ModelProvider(
+                prefix='claude-code',
+                models=('sonnet',),
+                resolve=lambda name: TestModel(),
+                resolve_profile=lambda name, profile: TestModel(),
+            ),
+        ]
+
+
+async def test_delegation_hides_plugin_models_with_saved_base_url_or_api_key(tmp_path: Path) -> None:
+    """Plugin models with a saved `base_url` or `api_key` are omitted.
+
+    A core-provider model keeps its saved `api_key` even when a stale `plugin_login` row names its profile.
+    Not a VCR test: local `FunctionModel` tool-schema assembly and the credential predicate against an isolated
+    settings database, with no provider requests.
+    """
+    api_keys.save_key(name='WORK_KEY', value='work-secret')
+    store = SettingsStore(tmp_path / 'config.db')
+    store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
+    store.add_account(StoredAccount(provider='openai', profile='stale', plugin_login='old-plugin'))
+    store.save_model_settings('claude-code@work:sonnet-url', {'base_url': 'https://llm.test/v1'})
+    store.save_model_settings('claude-code@work:sonnet-key', {'api_key': 'WORK_KEY'})
+    store.save_model_settings('acme:with-url', {'base_url': 'https://llm.test/v1'})
+    store.save_model_settings('acme:with-key', {'api_key': 'WORK_KEY'})
+    store.save_model_settings('openai@stale:gpt-5', {'api_key': 'WORK_KEY'})
+    store.save_chain(name='plugin-url', models=['fixture:active', 'acme:with-url'])
+    for name in (
+        'fixture:active',
+        'claude-code@work:sonnet',
+        'claude-code@work:sonnet-url',
+        'claude-code@work:sonnet-key',
+        'acme:fast',
+        'acme:with-url',
+        'acme:with-key',
+        'chain:plugin-url',
+        'openai@stale:gpt-5',
+    ):
+        store.add_model(name=name)
+
+    loader = SessionPlugins[object](
+        store=store,
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent()),
+        builtin=(
+            PluginSettings(
+                id='coder',
+                factory='pydantic_ai_pax.builtin_plugins.coder',
+                settings={'repo_context': False, 'skill_folders': [], 'agent_folders': [], 'sub_agents': True},
+            ),
+            PluginSettings(id='acme', factory=f'{__name__}:{_AcmeModelPlugin.__name__}'),
+        ),
+        default_model_name=lambda: _async_value('fixture:active'),
+    )
+    await loader.load_all()
+    try:
+
+        async def offered_enum() -> list[str]:
+            schemas: list[dict[str, JsonValue]] = []
+
+            def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                delegation = next(tool for tool in info.function_tools if tool.name == 'delegate_task')
+                schemas.append(delegation.parameters_json_schema['properties']['model'])
+                return ModelResponse(parts=[TextPart('done')])
+
+            agent = Agent(FunctionModel(parent), deps_type=object, capabilities=loader.capabilities())
+            await agent.run('go', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+            assert len(schemas) == 1
+            enum = schemas[0]['enum']
+            assert isinstance(enum, list)
+            return [item for item in enum if isinstance(item, str)]
+
+        assert await offered_enum() == [
+            'acme:fast',
+            'claude-code@work:sonnet',
+            'fixture:active',
+            'openai@stale:gpt-5',
+        ]
+    finally:
+        await loader.close('exit')
+
+
+async def test_delegation_hides_accounts_with_deleted_key_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Profiles and connections whose saved token references a deleted `/keys` entry are omitted, read once per account.
+
+    Not a VCR test: exercises local `FunctionModel` tool-schema assembly and saved-model filtering against an
+    isolated settings database and credential store without making provider requests.
+    """
+    api_keys.save_key(name='WORK_KEY', value='work-secret')
+    api_keys.save_key(name='OR_KEY', value='or-secret')
+    api_keys.save_key(name='COMPAT_KEY', value='compat-secret')
+    api_keys.save_key(name='LIVE_KEY', value='live-secret')
+
+    save_token_connection(key_profiles.KeyConnection(token=KeyReference(name='WORK_KEY')), account='openai@work')
+    save_token_connection(openrouter.Connection(token=KeyReference(name='OR_KEY')), account='openrouter')
+    save_token_connection(
+        compatible.Connection(url='https://llm.test/v1', token=KeyReference(name='COMPAT_KEY')),
+        account='openai-compatible',
+    )
+
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings('openai-compatible:overridden', {'api_key': 'LIVE_KEY'})
+    for name in (
+        'fixture:active',
+        'openai@work:gpt-5',
+        'openai@work:gpt-5-mini',
+        'openai@*:gpt-5',
+        'openrouter:model-a',
+        'openrouter:model-b',
+        'openai-compatible:plain',
+        'openai-compatible:overridden',
+    ):
+        store.add_model(name=name)
+
+    async def offered_enum() -> list[str]:
+        host = PluginHost[object](
+            name='coder',
+            console=Console(file=io.StringIO()),
+            settings={'repo_context': False, 'skill_folders': [], 'agent_folders': []},
+            settings_database=store.path,
+            default_model_name=lambda: _async_value('fixture:active'),
+        )
+        schemas: list[dict[str, JsonValue]] = []
+
+        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            delegation = next(tool for tool in info.function_tools if tool.name == 'delegate_task')
+            schemas.append(delegation.parameters_json_schema['properties']['model'])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = await _stock_agent(host, FunctionModel(parent))
+        await agent.run('go', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+        assert len(schemas) == 1
+        enum = schemas[0]['enum']
+        assert isinstance(enum, list)
+        return [item for item in enum if isinstance(item, str)]
+
+    reads: list[str] = []
+    real_load = credential_store.load_credentials
+
+    def counted_load(*, account: str = 'openai-codex', fallback: Path | None = None) -> str | None:
+        reads.append(account)
+        return real_load(account=account, fallback=fallback)
+
+    monkeypatch.setattr(credential_store, 'load_credentials', counted_load)
+
+    # Baseline: every key exists, so every saved model is offered, and each distinct account is read at most once.
+    assert await offered_enum() == [
+        'fixture:active',
+        'openai-compatible:overridden',
+        'openai-compatible:plain',
+        'openai@*:gpt-5',
+        'openai@work:gpt-5',
+        'openai@work:gpt-5-mini',
+        'openrouter:model-a',
+        'openrouter:model-b',
+    ]
+    assert reads.count('openai@work') == 1
+    assert reads.count('openrouter') == 1
+    assert reads.count('openai-compatible') == 1
+
+    # Deleting the referenced keys hides the profile, pooled profile, and connection models,
+    # while keeping a compatible model whose `/model settings` `api_key` overrides the connection's token.
+    api_keys.delete_key(name='WORK_KEY')
+    api_keys.delete_key(name='OR_KEY')
+    api_keys.delete_key(name='COMPAT_KEY')
+    reads.clear()
+
+    assert await offered_enum() == [
+        'fixture:active',
+        'openai-compatible:overridden',
+    ]
+    assert reads.count('openai@work') == 1
+    assert reads.count('openrouter') == 1
+    assert reads.count('openai-compatible') == 1
+
+    # A pooled model stays usable when each member's pinned model overrides the deleted account key with a live key.
+    store.save_model_settings('openai@work:gpt-5-override', {'api_key': 'LIVE_KEY'})
+    assert model_has_credentials(store, 'openai@*:gpt-5-override')
+    store.save_model_settings('openai-compatible:pool-overridden', {'api_key': 'LIVE_KEY'})
+    assert model_has_credentials(store, 'openai-compatible@*:pool-overridden')
+
+    # Inline (non-`KeyReference`) connections stay usable, hosted default accounts fail closed when their
+    # referenced key is deleted, env-backed pooled default accounts stay usable, and unreadable credentials fail closed.
+    save_token_connection(compatible.Connection(url='https://llm.test/v1'), account='anthropic-compatible')
+    assert model_has_credentials(store, 'anthropic-compatible:claude')
+
+    api_keys.save_key(name='HOSTED_KEY', value='hosted-secret')
+    save_token_connection(key_profiles.KeyConnection(token=KeyReference(name='HOSTED_KEY')), account='deepinfra')
+    assert model_has_credentials(store, 'deepinfra:model')
+    api_keys.delete_key(name='HOSTED_KEY')
+    assert not model_has_credentials(store, 'deepinfra:model')
+
+    monkeypatch.setenv('OPENAI_API_KEY', 'env-secret')
+    assert model_has_credentials(store, 'openai@*:gpt-5', listed_accounts=[AccountSettings(account='openai')])
+
+    # Unreadable or corrupt credential files fail closed without blocking unrelated models.
+    credential_store.credentials_path(account='openai@corrupt').write_bytes(b'\xff\xfe')
+    store.add_model(name='openai@corrupt:gpt-5')
+    credential_store.credentials_path(account='openai@truncated').write_text('{"token":')
+    store.add_model(name='openai@truncated:gpt-5')
+    assert await offered_enum() == [
+        'fixture:active',
+        'openai-compatible:overridden',
+    ]
+
+    def unreadable(*, account: str = 'openai-codex', fallback: Path | None = None) -> str | None:
+        raise OSError('Permission denied')
+
+    monkeypatch.setattr(credential_store, 'load_credentials', unreadable)
+    assert not model_has_credentials(store, 'anthropic-compatible:claude')

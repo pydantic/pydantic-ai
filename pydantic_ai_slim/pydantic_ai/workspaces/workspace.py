@@ -761,13 +761,13 @@ class Workspace(WorkspaceBackend):
             # leads, so it's at `'operator'`.
             return 'operator'
         resolved_layers = await self._resolved_authority_layers(root)
-        locations = {written.casefold(), target.casefold()}
         levels: list[Authority] = [await self._authority_at(written, target, root, resolved_layers)]
         for _, resolved in resolved_layers:
+            # Any spelling of the directory counts, ignoring case and Unicode normalization as `authority_of` does.
             levels.extend(
                 entry_level
                 for entry, entry_level in resolved.items()
-                if any(is_within(entry.casefold(), location, sep=paths.sep) for location in locations)
+                if any(is_within_any_spelling(entry, location, sep=paths.sep) for location in (written, target))
             )
         return lowest_authority(levels)
 
@@ -1358,8 +1358,8 @@ async def lowest_authority_under(workspace: Workspace, directory: str) -> Author
     there or a check that decides whether to trust the files under it: every file it reads there gets no more than
     `workspace` gives it. It's [`authority_of(directory)`][pydantic_ai.workspaces.Workspace.authority_of], lowered by
     every wrapper's `authority` mapping entry at or under `directory`, both where the entry is written and where it
-    leads, at the level `authority_of` caps a link's target at. Entries match ignoring case, as `authority_of` does,
-    keeping the lower level.
+    leads, at the level `authority_of` caps a link's target at. Entries match ignoring case and Unicode normalization,
+    as `authority_of` does, keeping the lower level.
 
     A directory outside the working directory that no mapping entry contains is outside the workspace, at
     `'none'`, as `authority_of` puts it. Symlinks under `directory` that no entry names aren't followed: the answer

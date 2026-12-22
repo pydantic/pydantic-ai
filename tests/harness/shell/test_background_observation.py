@@ -16,11 +16,11 @@ import anyio
 import pytest
 from pydantic import TypeAdapter
 
-from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart, capture_run_messages
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, WrapRunHandler, on_event
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent
-from pydantic_ai.models import ModelRequestParameters, StreamedResponse
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.run import AgentRunResult
@@ -1252,6 +1252,46 @@ class TestShellJobWatcherAndReports:
                 'hi', conversation_id='conv-a'
             )
             assert [part.tool_call_id for part in _job_notices(result.all_messages())] == ['call_1']
+            assert not watcher.waiting('conv-a')
+
+    async def test_notice_a_failed_run_saved_in_its_request_is_not_queued_again(self) -> None:
+        """Not a VCR test: a notice a failed run took into its request reaches the next run once (#19163).
+
+        The run takes the queued notice into its first request, then fails in `before_model_request`, so the notice
+        returns to the queue unacknowledged. A host that continues from the failed run's messages would otherwise get
+        it again from the queue, next to the copy its history holds.
+        """
+
+        async def status_done() -> tuple[bool, int | None]:
+            return False, 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('ok')])
+
+        class _FailRequest(AbstractCapability[object]):
+            async def before_model_request(
+                self, ctx: RunContext[object], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                raise RuntimeError('request preparation failed')
+
+        watcher = ShellJobWatcher(conversation_id=lambda: 'conv-a', can_wake=lambda: True, wake=lambda: None)
+        async with watcher.opened():
+            watcher.on_job_started(_fake_job(job_id='8' * 32, conversation_id='conv-a', status=status_done))
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                while not watcher.waiting('conv-a'):
+                    await anyio.lowlevel.checkpoint()
+
+            failing = Agent(streamed(respond), capabilities=[watcher.reports(), _FailRequest()])
+            with capture_run_messages() as messages:
+                with pytest.raises(RuntimeError, match='request preparation failed'):
+                    await failing.run('hi', conversation_id='conv-a')
+            assert [part.job_id for part in _job_notices(messages)] == ['8' * 32]
+            assert watcher.waiting('conv-a')
+
+            result = await Agent(streamed(respond), capabilities=[watcher.reports()]).run(
+                None, message_history=list(messages), conversation_id='conv-a'
+            )
+            assert [part.job_id for part in _job_notices(result.all_messages())] == ['8' * 32]
             assert not watcher.waiting('conv-a')
 
     async def test_events_skipped_where_they_cannot_reach_the_run(

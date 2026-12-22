@@ -13,7 +13,7 @@ import re
 import sys
 import threading
 import warnings as _warnings
-from collections.abc import AsyncIterator, Awaitable, Callable, Generator
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace as dc_replace
 from datetime import datetime
@@ -109,6 +109,7 @@ from pydantic_ai.toolsets._tool_search import (
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.toolsets.combined import CombinedToolset
 from pydantic_ai.toolsets.function import FunctionToolset
+from pydantic_ai.toolsets.wrapper import WrapperToolset
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness import CodeMode, HarnessDeprecationWarning, ToolBridge, ToolOutputLimits
@@ -3706,6 +3707,83 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
         """`CodeMode` can be passed via `Agent(capabilities=[...])` without raising."""
         Agent(TestModel(), capabilities=[CodeMode[object]()])
 
+    async def test_run_code_is_attributed_to_code_mode_under_another_wrapper(self) -> None:
+        """`run_code` carries `CodeMode`'s run id inside another capability's wrapper; the tools it folds don't.
+
+        Not a VCR test: `capability_id` is in-process run state, which a recorded provider exchange doesn't carry.
+        """
+        seen: dict[str, str | None] = {}
+
+        @dataclass
+        class Outer(WrapperToolset[None]):
+            async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+                seen['outer'] = ctx.attributed_capability_id
+                [seen['code_mode']] = [run_id for run_id, cap in ctx.capabilities.items() if isinstance(cap, CodeMode)]
+                return await super().get_tools(ctx)
+
+        @dataclass
+        class OuterCapability(AbstractCapability[None]):
+            id: str | None = 'outer'
+
+            def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+                return Outer(toolset)
+
+        async def prepare(ctx: RunContext[None], tool_def: ToolDefinition) -> ToolDefinition:
+            seen['folded_tool'] = ctx.attributed_capability_id
+            return tool_def
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen['run_code'] = next(t.capability_id for t in info.function_tools if t.name == 'run_code')
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(model_fn), deps_type=type(None), capabilities=[OuterCapability(), CodeMode()])
+
+        @agent.tool_plain(prepare=prepare)
+        def lookup() -> str:
+            return 'ok'  # pragma: no cover
+
+        await agent.run('go')
+
+        assert seen['outer'] == 'outer'
+        # `run_code` names the run id `CodeMode` was registered under, not the wrapper's.
+        assert seen['run_code'] == seen['code_mode'] != 'outer'
+        assert seen['folded_tool'] is None
+
+    async def test_run_code_under_prefix_tools_is_attributed_to_the_wrapper(self) -> None:
+        """Under `PrefixTools`, `run_code` carries the wrapper's run id, the one `CodeMode`'s hooks see.
+
+        The run registers only `PrefixTools`, so that's the capability `CodeMode`'s code runs as.
+
+        Not a VCR test: `capability_id` is in-process run state, which a recorded provider exchange doesn't carry.
+        """
+        seen: dict[str, str | None] = {}
+
+        @dataclass
+        class ProbingCodeMode(CodeMode[None]):
+            async def before_run(self, ctx: RunContext[None]) -> None:
+                seen['hook'] = ctx.attributed_capability_id
+                [seen['registered']] = [
+                    run_id for run_id, cap in ctx.capabilities.items() if isinstance(cap, PrefixTools)
+                ]
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen['run_code'] = next(t.capability_id for t in info.function_tools if t.name == 'run_code')
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(model_fn),
+            deps_type=type(None),
+            capabilities=[PrefixTools(ProbingCodeMode(), prefix='sandboxed')],
+        )
+
+        @agent.tool_plain
+        def lookup() -> str:
+            return 'ok'  # pragma: no cover
+
+        await agent.run('go')
+
+        assert seen['run_code'] == seen['hook'] == seen['registered']
+
     # ---------------------------------------------------------------------------
     # Tool name sanitization
     # ---------------------------------------------------------------------------
@@ -4809,6 +4887,72 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
             run_code,
         )
         assert result.return_value == 'recovered'
+
+    async def test_tool_passed_as_value_to_a_helper(self) -> None:
+        """A tool bound as a callable value runs through the helper as a direct call does (#19083)."""
+
+        def list_items(cursor: str | None = None) -> dict[str, object]:
+            if cursor is None:
+                return {'items': [1, 2], 'next_cursor': 'p2'}
+            return {'items': [3], 'next_cursor': None}
+
+        returns, _ = await _run_snippets(
+            "r = await list_items(cursor=None)\nr['items']",
+            'async def all_pages(fn):\n'
+            '    out = []; cursor = None\n'
+            '    while True:\n'
+            '        r = await fn(cursor=cursor)\n'
+            "        out.extend(r['items'])\n"
+            "        if r['next_cursor'] is None:\n"
+            '            return out\n'
+            "        cursor = r['next_cursor']\n"
+            'await all_pages(list_items)',
+            tools=[Tool(list_items)],
+        )
+        assert returns == [[1, 2], [1, 2, 3]]
+
+    async def test_tool_alias_bound_in_one_snippet_calls_in_a_later_one(self) -> None:
+        """An alias bound to a tool in one feed still calls the tool in a later feed (#19083)."""
+
+        def list_items(cursor: str | None = None) -> dict[str, object]:
+            return {'items': [7], 'next_cursor': None}
+
+        returns, _ = await _run_snippets('f = list_items', 'await f(cursor=None)', tools=[Tool(list_items)])
+        assert returns[-1] == {'items': [7], 'next_cursor': None}
+
+    async def test_sequential_tool_passed_as_value_to_a_helper(self) -> None:
+        """A `sequential=True` tool passed as a value is settled per call, as a direct call is."""
+
+        def list_items(cursor: str | None = None) -> dict[str, object]:
+            return {'items': [1, 2], 'next_cursor': None}
+
+        returns, _ = await _run_snippets(
+            'async def call_it(fn):\n    return await fn(cursor=None)\nawait call_it(list_items)',
+            tools=[Tool(list_items, sequential=True)],
+        )
+        assert returns == [{'items': [1, 2], 'next_cursor': None}]
+
+    async def test_tool_passed_as_value_still_rejects_positional_args(self) -> None:
+        """Calling a tool through a value with positional args raises the direct call's `TypeError`."""
+        returns, _ = await _run_snippets(
+            'async def call_it(fn):\n'
+            '    try:\n'
+            '        await fn(1)\n'
+            '    except TypeError as e:\n'
+            '        return str(e)\n'
+            'await call_it(add)',
+            tools=[Tool(add)],
+        )
+        assert returns == ['add() does not accept positional arguments; use keyword arguments']
+
+    async def test_bound_tool_as_result_and_argument_renders_as_its_name(self) -> None:
+        """Returning a bound tool, or passing one to another tool, gives the model its name (#19083)."""
+
+        def describe(what: object) -> str:
+            return f'described {type(what).__name__}: {what!r}'
+
+        returns, _ = await _run_snippets('record', 'await describe(what=record)', tools=[Tool(describe)])
+        assert returns == ['record', "described str: 'record'"]
 
     async def test_print_output_preserved_in_runtime_error(self) -> None:
         """When sandbox code prints before crashing, the print output is included
@@ -7280,7 +7424,9 @@ def _dumped(item: object) -> dict[str, object]:
     return TypeAdapter(ToolReturnContent).dump_python(item)
 
 
-async def _run_snippets(*codes: str, data: object = None) -> tuple[list[object], list[ModelMessage]]:
+async def _run_snippets(
+    *codes: str, data: object = None, tools: Sequence[Tool[None]] = ()
+) -> tuple[list[object], list[ModelMessage]]:
     """Run each snippet in its own `run_code` call; return what each call returned and what the model saw last."""
     seen: list[ModelMessage] = []
 
@@ -7291,7 +7437,9 @@ async def _run_snippets(*codes: str, data: object = None) -> tuple[list[object],
         seen.extend(messages)
         return ModelResponse(parts=[TextPart('done')])
 
-    agent = Agent(FunctionModel(model_fn), capabilities=[CodeMode()])
+    agent: Agent[None, str] = Agent(
+        FunctionModel(model_fn), deps_type=type(None), tools=list(tools), capabilities=[CodeMode()]
+    )
 
     @agent.tool_plain
     def record() -> object:
