@@ -1704,13 +1704,18 @@ def test_recursive_schema_any_of_fallback_when_required_key_is_unproductive():
     assert result.output == _RecursiveAnyOfFallback(x='a')
 
 
-def test_recursive_schema_generation_step_budget():
-    defs = {f'D{i}': {'anyOf': [{'$ref': f'#/$defs/D{(i + 1) % 14}'} for _ in range(3)]} for i in range(14)}
-    with pytest.raises(UserError, match='within 10000 steps'):
+def test_recursive_schema_generation_step_budget(monkeypatch: pytest.MonkeyPatch):
+    """Drive the private generator directly: this hand-written `$defs` cycle has no typed-model equivalent, no
+    request is involved, and an agent run would only wrap the same call in retries."""
+    monkeypatch.setattr('pydantic_ai.models.test._MAX_GENERATION_STEPS', 5)
+    defs = {f'D{i}': {'anyOf': [{'$ref': f'#/$defs/D{(i + 1) % 6}'} for _ in range(3)]} for i in range(6)}
+    with pytest.raises(UserError, match='within 5 steps'):
         _JsonSchemaTestData({'$defs': defs, '$ref': '#/$defs/D0'}).generate()
 
 
 def test_recursive_schema_generation_stops_at_unproductive_branches():
+    """Drive the private generator directly: these hand-written schemas pin raw generator results (sentinel
+    propagation as `UserError`, valid empty containers) that no request is involved in producing."""
     recursive_any_of: JsonSchema = {
         '$defs': {'Node': {'anyOf': [{'$ref': '#/$defs/Node'}]}},
         '$ref': '#/$defs/Node',
@@ -1759,8 +1764,24 @@ def test_recursive_schema_generation_stops_at_unproductive_branches():
     }
     assert _JsonSchemaTestData(prefix_then_items).generate() == []
 
+    # Every `oneOf` member is unproductive, so generation ends with no finite instance.
+    recursive_one_of: JsonSchema = {
+        '$defs': {
+            'Node': {
+                'type': 'object',
+                'required': ['a'],
+                'properties': {'a': {'$ref': '#/$defs/Node'}},
+            }
+        },
+        'oneOf': [{'$ref': '#/$defs/Node'}],
+    }
+    with pytest.raises(UserError, match='no finite instance'):
+        _JsonSchemaTestData(recursive_one_of).generate()
+
 
 def test_percent_encoded_ref_cycle_falls_back_to_as_written_reading():
+    """Drive the private generator directly: the percent-encoded property names are a hand-written schema shape
+    with no typed-model equivalent, and no request is involved in pinning the fallback reading."""
     schema: JsonSchema = {
         'type': 'object',
         'properties': {
@@ -1774,22 +1795,21 @@ def test_percent_encoded_ref_cycle_falls_back_to_as_written_reading():
     assert _JsonSchemaTestData(schema).generate() == {'x': 'a'}
 
 
-def test_generation_step_budget_does_not_cap_finite_schemas():
-    schema: JsonSchema = {'type': 'array', 'items': {'type': 'integer'}, 'minItems': 10001}
+@pytest.mark.parametrize(
+    'items',
+    [
+        pytest.param({'type': 'integer'}, id='plain'),
+        pytest.param({'anyOf': [{'type': 'integer'}, {'type': 'string'}]}, id='anyOf'),
+    ],
+)
+def test_generation_step_budget_does_not_cap_finite_schemas(monkeypatch: pytest.MonkeyPatch, items: JsonSchema):
+    """Drive the private generator directly: pinning the budget against first-choice evaluations needs a patched
+    limit and a shrunk input, which no agent run can express; no request is involved."""
+    monkeypatch.setattr('pydantic_ai.models.test._MAX_GENERATION_STEPS', 5)
+    schema: JsonSchema = {'type': 'array', 'items': items, 'minItems': 6}
     generated = _JsonSchemaTestData(schema).generate()
 
-    assert len(generated) == 10001
-
-
-def test_generation_step_budget_does_not_cap_finite_unions():
-    schema: JsonSchema = {
-        'type': 'array',
-        'minItems': 10001,
-        'items': {'anyOf': [{'type': 'integer'}, {'type': 'string'}]},
-    }
-    generated = _JsonSchemaTestData(schema).generate()
-
-    assert len(generated) == 10001
+    assert len(generated) == 6
 
 
 @pytest.mark.parametrize(
