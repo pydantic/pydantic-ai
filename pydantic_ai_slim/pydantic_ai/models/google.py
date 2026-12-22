@@ -17,6 +17,7 @@ from .. import UnexpectedModelBehavior, _model_errors, _utils, usage
 from .._context_size import mark_context_input_tokens
 from .._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, files_outside_media_types
 from .._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
+from .._http import legacy_httpx
 from .._run_context import RunContext
 from ..computer_use import COMPUTER_KIND, ComputerCallPart
 from ..exceptions import (
@@ -167,6 +168,30 @@ from . import _google_computer
 
 if TYPE_CHECKING:
     from .batch import Batch, BatchRequest, BatchResult, BatchResultStatus, EncodedBatchRequest
+
+# A deprecated legacy `httpx.AsyncClient` raises its own exceptions, which `google.genai` lets through unwrapped too.
+# TODO(v3): drop these, along with legacy `httpx.AsyncClient` support.
+if TYPE_CHECKING:
+    from httpx import (
+        HTTPStatusError as _LegacyHTTPStatusError,
+        TimeoutException as _LegacyTimeoutException,
+        TransportError as _LegacyTransportError,
+    )
+else:
+    # google-genai 3 doesn't require legacy `httpx`. Without it no error is one of its classes, so the `httpx2` ones,
+    # caught anyway, stand in.
+    _LegacyHTTPStatusError = legacy_httpx.HTTPStatusError if legacy_httpx is not None else httpx2.HTTPStatusError
+    _LegacyTransportError = legacy_httpx.TransportError if legacy_httpx is not None else httpx2.TransportError
+    _LegacyTimeoutException = legacy_httpx.TimeoutException if legacy_httpx is not None else httpx2.TimeoutException
+
+_API_ERRORS = (
+    errors.APIError,
+    httpx2.TransportError,
+    httpx2.HTTPStatusError,
+    _LegacyTransportError,
+    _LegacyHTTPStatusError,
+)
+"""What `_map_api_error` maps: `google.genai`'s own errors, and the transport errors it lets through unwrapped."""
 
 
 _FILE_SEARCH_QUERY_PATTERN = re.compile(r'file_search\.query\(query=(["\'])((?:\\.|(?!\1)[^\\])*)\1\)')
@@ -444,12 +469,16 @@ def _resolve_google_cloud_service_tier(model_settings: GoogleModelSettings) -> G
 
 
 def _map_api_error(
-    e: errors.APIError | httpx2.TransportError | httpx2.HTTPStatusError,
+    e: errors.APIError
+    | httpx2.TransportError
+    | httpx2.HTTPStatusError
+    | _LegacyTransportError
+    | _LegacyHTTPStatusError,
     model_name: str,
     model_id_namespace: str = 'google',
 ) -> ModelAPIError:
     """Map a `google.genai` API error or a transport failure to the pydantic-ai exception to raise in its place."""
-    if isinstance(e, httpx2.HTTPStatusError):
+    if isinstance(e, httpx2.HTTPStatusError | _LegacyHTTPStatusError):
         # A retrying transport raises this for a status it gave up on, and `google.genai` lets it through unwrapped.
         body, status, message = _model_errors.google_transport_error_fields(e.response)
         return _http_error(
@@ -461,9 +490,9 @@ def _map_api_error(
             body=body,
             headers=dict(e.response.headers),
         )
-    if isinstance(e, httpx2.TransportError):
+    if isinstance(e, httpx2.TransportError | _LegacyTransportError):
         # `google.genai` doesn't wrap connection errors and timeouts in its own exceptions.
-        timeout = isinstance(e, httpx2.TimeoutException)
+        timeout = isinstance(e, httpx2.TimeoutException | _LegacyTimeoutException)
         return _model_errors.connection_error(model_name, transport_error_message(e), e, timeout=timeout)
     if (status_code := e.code) >= 400:
         headers = dict(e.response.headers) if e.response is not None else None  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
@@ -524,7 +553,7 @@ def _http_error(
 def _map_api_errors(model_name: str, model_id_namespace: str) -> Generator[None]:
     try:
         yield
-    except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
+    except _API_ERRORS as e:
         raise _map_api_error(e, model_name, model_id_namespace) from e
 
 
@@ -1031,7 +1060,7 @@ class GoogleModel(Model[Client]):
                     contents=contents,
                     config=config,
                 )
-        except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
+        except _API_ERRORS as e:
             raise _map_api_error(e, self._model_name, self._provider.model_id_namespace) from e
         if response.total_tokens is None:
             raise UnexpectedModelBehavior(  # pragma: no cover
@@ -1266,7 +1295,7 @@ class GoogleModel(Model[Client]):
         try:
             with map_decode_errors(self._model_name, errors.UnknownApiResponseError):
                 return await func(model=self._model_name, contents=contents, config=config)  # pyright: ignore[reportReturnType]
-        except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
+        except _API_ERRORS as e:
             raise _map_api_error(e, self._model_name, self._provider.model_id_namespace) from e
 
     def _settings_overriding_thinking(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
@@ -1485,7 +1514,7 @@ class GoogleModel(Model[Client]):
         try:
             with map_decode_errors(self._model_name, errors.UnknownApiResponseError):
                 first_chunk = await peekable_response.peek()
-        except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
+        except _API_ERRORS as e:
             raise _map_api_error(e, self._model_name, self._provider.model_id_namespace) from e
         if isinstance(first_chunk, _utils.Unset):
             raise ModelEmptyResponseError(self.model_name, 'Streamed response ended without content or tool calls')
@@ -1864,7 +1893,7 @@ class GeminiStreamedResponse(StreamedResponse):
             # Same fallback and exclusion as in `GoogleModel._process_response`.
             if self._grounding_metadata is None and not self._web_search_billed_per_prompt:
                 _set_web_search_usage(self._usage, self._stream_search_queries, False, billed_per_prompt=False)
-        except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
+        except _API_ERRORS as e:
             raise _map_api_error(e, self._model_name, self._model_id_namespace) from e
 
     def _map_chunk(self, chunk: GenerateContentResponse) -> Iterator[ModelResponseStreamEvent]:

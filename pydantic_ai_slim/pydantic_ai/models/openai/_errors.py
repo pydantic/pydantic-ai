@@ -4,7 +4,7 @@ from __future__ import annotations as _annotations
 
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx2
 from openai import (
@@ -20,6 +20,7 @@ from openai.types import responses
 from pydantic import BaseModel, ValidationError
 
 from ... import ModelAPIError, ModelHTTPError, _model_errors, _utils
+from ..._http import legacy_httpx
 from ..._utils import is_str_dict as _is_str_dict
 from ...exceptions import (
     ModelConnectionError,
@@ -32,6 +33,14 @@ from .. import (
     _suggest_known_model_id_from_provider_error,  # pyright: ignore[reportPrivateUsage]
 )
 from .._transport_errors import transport_error_message
+
+# A deprecated legacy `httpx.AsyncClient` raises its own status error, which `openai` lets through unwrapped too.
+# TODO(v3): drop this, along with legacy `httpx.AsyncClient` support.
+if TYPE_CHECKING:
+    from httpx import HTTPStatusError as _LegacyHTTPStatusError
+else:
+    # Without legacy `httpx` no error is its class, so `httpx2`'s, caught anyway, stands in.
+    _LegacyHTTPStatusError = legacy_httpx.HTTPStatusError if legacy_httpx is not None else httpx2.HTTPStatusError
 
 
 @contextmanager
@@ -51,7 +60,7 @@ def map_api_errors(
         # The SDK raises the base `APIError` for an error object inside a stream, after the HTTP 200 has already
         # been received; it gets the status the same error has before a stream opens.
         raise _model_errors.stream_error(model_name, e.message, e.body) from e
-    except httpx2.HTTPStatusError as e:
+    except (httpx2.HTTPStatusError, _LegacyHTTPStatusError) as e:
         raise map_transport_status_error(
             e, model_name, model_id_namespace, forced_tool_choice=forced_tool_choice
         ) from e
@@ -88,7 +97,11 @@ def map_status_error(
 
 
 def map_transport_status_error(
-    e: httpx2.HTTPStatusError, model_name: str, model_id_namespace: str, *, forced_tool_choice: bool = False
+    e: httpx2.HTTPStatusError | _LegacyHTTPStatusError,
+    model_name: str,
+    model_id_namespace: str,
+    *,
+    forced_tool_choice: bool = False,
 ) -> ModelHTTPError:
     """The error for a status a retrying transport gave up on, which `openai` lets through unwrapped."""
     body, error, text = _model_errors.transport_error_body(e.response)
