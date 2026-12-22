@@ -1362,7 +1362,7 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__shell.call_tool:shell',
             ),
             azure_durable_task=(
-                *('capability__workspace.call',) * 30,
+                *('capability__workspace.call',) * 31,
                 'function_toolset__file_system.call_tool',
                 *('capability__workspace.call',) * 4,
                 'function_toolset__shell.call_tool',
@@ -1782,7 +1782,7 @@ CASES: dict[str, CapabilityCase] = {
                 *('capability__workspace.call',) * 10,
             ),
             azure_durable_task=(
-                *('capability__workspace.call',) * 15,
+                *('capability__workspace.call',) * 16,
                 'function_toolset__file_system.call_tool',
                 *('capability__workspace.call',) * 10,
             ),
