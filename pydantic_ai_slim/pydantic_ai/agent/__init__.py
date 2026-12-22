@@ -86,6 +86,7 @@ from .._cancel import (
     take_run_binding,
 )
 from .._capability_activation import activate_capabilities, deactivate_capabilities
+from .._capability_code import CONVERSATION_OWNER_VAR, running_capability
 from .._capability_loads import deferred_capability_ids, keep_revocations_after_processing
 from .._capability_state import CapabilityStateValues
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
@@ -399,11 +400,15 @@ class _WrapRunHandoff:
     """The caller's context once the run body finished, to bring back into the `wrap_run` task."""
     step_values: RunStepValues = dataclasses.field(default_factory=RunStepValues)
     """This run's `wrap_run` and `before_run` values, as its steps last left them (see `run_step_scope`)."""
+    conversation_owner: tuple[str, _messages.Authority] | None = None
+    """The capability whose code started the run, which holds the run's conversation (see `conversation_owner`)."""
 
     async def do_run(self) -> AgentRunResult[Any]:
         with set_current_run_context(self.run_ctx):
             # Carried into the caller's task with what `before_run` sets: which run's values that task holds.
             RUN_STEP_VALUES_VAR.set(self.step_values)
+            # Carried into the caller's task and each of the run's steps the same way: whose conversation the run is.
+            CONVERSATION_OWNER_VAR.set(self.conversation_owner)
             # A load from code in `before_run` takes effect on the run's first request. When that only continues a
             # suspended response, an unload can't, as from that request's `before_model_request`.
             continues_suspended = _ends_in_suspended_response(self.run_ctx.messages)
@@ -504,6 +509,20 @@ def _ends_in_suspended_response(messages: Sequence[_messages.ModelMessage]) -> b
     return bool(messages) and isinstance(messages[-1], _messages.ModelResponse) and messages[-1].state == 'suspended'
 
 
+def _conversation_owner(run_ctx: RunContext[Any]) -> tuple[str, _messages.Authority] | None:
+    """The capability whose code starts this run, which holds the run's conversation (see `conversation_owner`).
+
+    `None` for a run the application starts, and for one that registers a capability with the owner's id: what that
+    capability builds would carry the owner's stamp, so the run frames every system prompt below `'operator'`, the
+    owner's own included.
+    """
+    running = running_capability()
+    # Read via `__dict__`: a durable unit's context doesn't carry the registry and raises on regular attribute access.
+    if running is None or running[0] in (run_ctx.__dict__.get('capabilities') or {}):
+        return None
+    return running
+
+
 def _step_context_values(wrap_context: ContextValues) -> list[tuple[ContextVar[Any], Any]]:
     """The values `wrap_run` and `before_run` set, to apply again for each of the run's steps.
 
@@ -563,6 +582,7 @@ async def _run_lifecycle_hooks(
         extract_error=extract_error,
         result_ready=result_ready,
         outer_context=contextvars.copy_context(),
+        conversation_owner=_conversation_owner(run_ctx),
     )
     # Teardown after the run body returns, raises, or exits early waits for `wrap_run` through `ScopedTask`, so a
     # cancellation of the caller reaches it in the form it arrived: shielded cleanup in `wrap_run` finishes under a
@@ -602,6 +622,10 @@ async def _run_lifecycle_hooks(
     try:
         try:
             handoff.step_values[:] = _step_context_values(handoff.wrap_context)
+            if all(var is not CONVERSATION_OWNER_VAR for var, _ in handoff.step_values):
+                # Unchanged from the caller's, so not among what `wrap_run` and `before_run` set, but still the run's
+                # own for a step taken while another run's values are current.
+                handoff.step_values.append((CONVERSATION_OWNER_VAR, handoff.conversation_owner))
             yield _RunLifecycle(short_circuited=short_circuited, context_values=handoff.step_values)
         except BaseException as exc:
             handoff.run_error = handoff.extract(exc)
