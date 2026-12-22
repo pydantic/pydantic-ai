@@ -592,7 +592,10 @@ def without_client_loads_of_revoked(messages: Sequence[ModelMessage] | None) -> 
 
 
 def without_client_loads_of_host_only(
-    messages: list[ModelMessage], capabilities: Mapping[str, AbstractCapability[Any]]
+    messages: list[ModelMessage],
+    capabilities: Mapping[str, AbstractCapability[Any]],
+    *,
+    keep_positions: bool = False,
 ) -> list[ModelMessage]:
     """`messages` without the loads a client's history holds of capabilities only application code can load.
 
@@ -601,11 +604,15 @@ def without_client_loads_of_host_only(
     host-only capability (see `is_host_only`) once its capabilities are resolved, before it reads which are loaded,
     as it drops those of a revoked one. Returns `messages` itself when there is nothing to drop, so a run that checks
     again on each step (see `refresh_per_step_capabilities`) doesn't replace its messages when nothing changed.
+
+    With `keep_positions`, for a run that has already started, every message keeps its place: one left with nothing
+    is kept empty rather than dropped, since the run has noted positions in its history, like where its new messages
+    start.
     """
     host_only = host_only_capability_ids(capabilities)
     if not host_only or not any(_holds_client_loads(message) for message in messages):
         return messages
-    filtered = filter_revoked_loads(messages, set(host_only))
+    filtered = filter_revoked_loads(messages, set(host_only), keep_emptied_responses=keep_positions)
     unchanged = len(filtered) == len(messages) and all(
         len(new.parts) == len(old.parts) and all(kept is part for kept, part in zip(new.parts, old.parts))
         for new, old in zip(filtered, messages)
@@ -614,12 +621,18 @@ def without_client_loads_of_host_only(
 
 
 def filter_revoked_loads(
-    messages: Sequence[ModelMessage], revoked: set[str], *, client_start: int | None = None
+    messages: Sequence[ModelMessage],
+    revoked: set[str],
+    *,
+    client_start: int | None = None,
+    keep_emptied_responses: bool = False,
 ) -> list[ModelMessage]:
     """Filter sanitized history, or return just the client suffix for a UI adapter before sanitization.
 
     Observe calls in order, like `LoadExchanges.observe`. An id can be reused, so each return belongs to the
     most recent parseable call with that id. A trusted call can disallow a client's return, never the reverse.
+    With `keep_emptied_responses`, a sanitized response left with no parts is kept empty instead of dropped, so the
+    history keeps its length, as an emptied request does.
     """
     blocked: set[str] = set()
     start = client_start or 0
@@ -636,6 +649,8 @@ def filter_revoked_loads(
         elif client_start is None and isinstance(message, ModelRequest):
             # After sanitization, dropping a request could expose an earlier tool call to promptless resume.
             result.append(replace(message, parts=[CapabilityLoadDeltaPart(loaded=[])]))
+        elif client_start is None and keep_emptied_responses:
+            result.append(replace(message, parts=[]))
     return result
 
 

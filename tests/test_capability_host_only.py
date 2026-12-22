@@ -432,6 +432,46 @@ async def test_a_clients_load_of_a_host_only_capability_a_later_step_registers_i
     assert not any(_RUNBOOK in text for text in _texts(script.seen[0]))
 
 
+@dataclass
+class _Answer:
+    n: int
+
+
+async def test_dropping_a_clients_load_a_later_step_registers_keeps_the_new_messages() -> None:
+    """A response left with nothing once the load is dropped mid-run keeps its place, empty.
+
+    The run has noted where its new messages start by then; here it ends from the history's output tool call without
+    reaching another request that would note it again.
+    """
+    client_messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hello')]),
+        ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'ops'}, tool_call_id='client')]),
+        ModelRequest(parts=[LoadCapabilityReturnPart(content={'message': 'Loaded.'}, tool_call_id='client')]),
+        ModelResponse(parts=[TextPart('Loaded.')]),
+        ModelRequest(parts=[UserPromptPart('Answer.')]),
+        ModelResponse(parts=[ToolCallPart('final_result', {'n': 3}, tool_call_id='answer')]),
+    ]
+    script = Script([])
+    ops = DynamicCapability[None](lambda ctx: _ops() if ctx.run_step >= 1 else None, per_run_step=True)
+    agent = Agent(FunctionModel(script), output_type=_Answer, capabilities=[_refunds(), ops])
+    history = sanitize_messages(client_messages, resolved_tool_call_ids=['answer'])
+    result = await agent.run(message_history=history)
+
+    assert result.output == _Answer(n=3)
+    assert script.tools == []
+    [new] = result.new_messages()
+    assert isinstance(new, ModelRequest)
+    assert [(part.tool_name, part.tool_call_id) for part in new.parts if isinstance(part, ToolReturnPart)] == [
+        ('final_result', 'answer')
+    ]
+    messages = result.all_messages()
+    assert len(messages) == len(history) + 1
+    assert messages[1].parts == []
+    assert not any(
+        isinstance(part, LoadCapabilityCallPart | LoadCapabilityReturnPart) for m in messages for part in m.parts
+    )
+
+
 @pytest.mark.skipif(not starlette_import_successful(), reason='starlette not installed')
 async def test_a_ui_clients_load_of_a_host_only_capability_is_dropped() -> None:
     """A UI client's record of a load of a capability only application code can load doesn't load it."""

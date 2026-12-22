@@ -519,8 +519,9 @@ async def refresh_per_step_capabilities(ctx: RunContext[AgentDepsT]) -> None:
     # A capability only application code can load can join the registry on any step, so a client's load of it is
     # dropped from the history here, as the run drops those of the ones registered when it starts, before what's
     # loaded is read from it. On every step, not only one that changed the registry: a realtime session reads its
-    # history afresh before each. In place: every copy of the context shares the history.
-    filtered = without_client_loads_of_host_only(ctx.messages, ctx.capabilities)
+    # history afresh before each. In place: every copy of the context shares the history. Keeping every message in
+    # its place: the run has noted positions in it, like where its new messages start.
+    filtered = without_client_loads_of_host_only(ctx.messages, ctx.capabilities, keep_positions=True)
     if filtered is not ctx.messages:
         ctx.messages[:] = filtered
 
