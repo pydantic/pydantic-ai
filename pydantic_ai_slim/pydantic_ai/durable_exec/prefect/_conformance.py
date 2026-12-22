@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from .._support import Recovery, Support
+from .._support import Recovery, Support, fell_back
 
 __all__ = ('RECOVERY', 'SUPPORT')
 
@@ -24,10 +24,10 @@ SUPPORT: Mapping[str, Support] = {
         issue=14494,
     ),
     'ModelFallback': Support(
-        'broken',
-        "recovery works: the fallback model's request is a task of its own, named after that model, which the suite "
-        "can't count as the run's model request yet",
-        match=r'^the run recorded 1 `Model Request: function:respond:stream_response` units, not one per call',
+        'limited',
+        "the fallback model's request is a task of its own, named after that model, in place of one of the step "
+        "model's",
+        check=fell_back('Model Request: function:respond:stream_response', 'Model Request: conformance:fallback'),
         issue=15912,
     ),
     'Timers': Support(

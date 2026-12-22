@@ -1583,7 +1583,7 @@ async def test_a_provider_stream_the_handlers_reject_is_followed_by_the_next_mod
                         )
                     ],
                     usage=RequestUsage(
-                        details={'reasoning_tokens': 0}, output_tokens=5, input_tokens=14, cost=Decimal('0.000156')
+                        details={'reasoning_tokens': 0}, output_tokens=5, input_tokens=14, cost=Decimal('0.00022')
                     ),
                     model_name='gpt-5.6-sol',
                     model_id='openai:gpt-5.6-sol',
@@ -1606,7 +1606,7 @@ async def test_a_provider_stream_the_handlers_reject_is_followed_by_the_next_mod
                     timestamp=IsDatetime(),
                     duration=IsInstance(timedelta),
                     usage=RequestUsage(
-                        details={'reasoning_tokens': 0}, output_tokens=5, input_tokens=14, cost=Decimal('0.000156')
+                        details={'reasoning_tokens': 0}, output_tokens=5, input_tokens=14, cost=Decimal('0.00022')
                     ),
                 ),
                 run_step=1,
@@ -1642,7 +1642,7 @@ async def test_a_provider_stream_the_handlers_reject_is_followed_by_the_next_mod
                         timestamp=IsDatetime(),
                         duration=IsInstance(timedelta),
                         usage=RequestUsage(
-                            details={'reasoning_tokens': 0}, output_tokens=5, input_tokens=14, cost=Decimal('0.000156')
+                            details={'reasoning_tokens': 0}, output_tokens=5, input_tokens=14, cost=Decimal('0.00022')
                         ),
                     )
                 ],

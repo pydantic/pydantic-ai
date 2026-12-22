@@ -181,7 +181,8 @@ class RemoteSubAgent:
     task_authority: TaskAuthority = 'none'
     """How much authority the delegating model's task and messages carry with the agent, as `SubAgent.task_authority`.
 
-    The worker applies it to the run it serves; a worker from before this setting sends them as plain user prompts."""
+    The worker applies it to the run it serves. At `'none'`, only a worker that applies task authority picks the task
+    up: a worker from before this setting is never sent it, so the task fails after `TaskControl.accept_timeout`."""
 
     def __post_init__(self) -> None:
         if (problem := validate_agent_name(self.name)) is not None:
@@ -292,8 +293,9 @@ class DynamicAgents(Generic[AgentDepsT]):
     instructions_authority: InstructionsAuthority = 'none'
     """How much authority the instructions the model writes for a created sub-agent carry with it.
 
-    `'none'`: `SubAgents` delivers them as the delegating agent's message, data in an `<agent_message>` frame, at the start of
-    each conversation ahead of the task, and the default factory's agent has no instructions of its own. They arrive
+    `'none'`: `SubAgents` delivers them as the delegating agent's message, data in a
+    `<pyai:data kind="subagents.parent_message">` frame, at the start of each conversation ahead of the task, and the
+    default factory's agent has no instructions of its own. They arrive
     once, in the conversation's opening message, so history trimming or compaction applied to a stored task
     conversation can drop them from a later resume.
     `'operator'`: the default factory makes them the agent's own instructions, which the sub-agent follows as the
@@ -324,6 +326,8 @@ def operator_factory(spec: DynamicAgentSpec) -> AbstractAgent[object, str]:
 
 class TaskLink(AbstractCapability[Any], ABC):
     """Joins a sub-agent's run to its delegating run: an `ask_parent` tool, and stopping when asked to."""
+
+    _telemetry_internal = True
 
     def __init__(self, *, can_ask: bool) -> None:
         self.can_ask = can_ask

@@ -843,6 +843,7 @@ def test_call_tool_result_carries_every_tool_manager_control_flow_exception() ->
         'ToolRetryError',  # core's own wrapper, raised once an unwrapped `ModelRetry` or `ValidationError` is handled
         'ToolFailedError',  # core's own wrapper, raised once an unwrapped `ToolFailed` is handled
         '_ValidationDeferral',  # core's own wrapper for a deferral its argument validator raised
+        '_ToolWithdrawn',  # raised and handled while resolving the called tool, before any durable unit runs
     }
     core_handled = _caught_exception_names(_source_tree(ToolManager)) | _caught_exception_names(
         _source_tree(_ToolCallProcessor[Any, Any]._call_tool)  # pyright: ignore[reportPrivateUsage]
@@ -1619,6 +1620,12 @@ def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it()
         durability.waits_for_external_events,
         durability.keeps_tasks_across_waits,
     ) == (True, False, False, True, True, (Diverged,), 'Unusual journal stub', 'ledger', True, False)
+
+    assert not outside.is_suspension_error(Suspended())
+    assert not inactive.is_suspension_error(Suspended())
+    assert not plain.is_suspension_error(Suspended())
+    assert durability.is_suspension_error(Suspended())
+    assert not durability.is_suspension_error(RuntimeError('ordinary'))
 
 
 async def test_run_durability_patched_asks_the_engine_only_in_its_container() -> None:

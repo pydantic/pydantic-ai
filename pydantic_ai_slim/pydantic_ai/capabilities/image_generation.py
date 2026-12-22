@@ -651,9 +651,9 @@ class ImageGeneration(NativeOrLocalTool[AgentDepsT]):
         `ImageGeneration(...)` directly but cannot be represented in an agent spec. A direct image
         model name is serializable and can be passed as `fallback_image_model='provider:model'`.
         """
-        # JSON and YAML have no tuple, so a spec always spells `dimensions` as a list, and spec
-        # kwargs reach here unvalidated — the annotation above is what the published spec schema
-        # advertises, not something that coerces or rejects on the way in.
+        # JSON and YAML have no tuple, so a spec spells `dimensions` as a list. A spec's two-item list
+        # arrives validated into a tuple, but one of another length is left to this check for its
+        # message, and a direct caller may pass a list too.
         if isinstance(dimensions, list):
             if len(dimensions) != 2:
                 raise UserError('Image generation `dimensions` must contain exactly two integers')

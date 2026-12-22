@@ -45,6 +45,7 @@ from pydantic_ai import (
     DeprecatedModelWarning,
     Embedder,
     ImageGenerator,
+    Transcriber,
 )
 from pydantic_ai._cache_health import ConversationCacheMarkStore
 from pydantic_ai.capabilities import Instrumentation, instrumentation as instrumentation_capability
@@ -58,6 +59,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
+    OperatorText,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]
     SystemPromptPart,
@@ -66,7 +68,9 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    UserSource,
     VideoUrl,
+    _CapabilityInstructionPart,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -79,7 +83,7 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
-from . import cassette_hooks, cost_guards, gc_isolation, span_schema
+from . import cassette_hooks, cost_guards, gc_isolation, io_reinit_probe, span_schema
 from ._inline_snapshot import Builder, Custom, customize
 from ._ports import reserve_loopback_port
 from ._timeouts import READINESS_WAIT_TIMEOUT
@@ -141,6 +145,7 @@ __all__ = (
     'remove_schema_descriptions',
     'message',
     'message_part',
+    'lowered_system_prompt',
 )
 
 pydantic_ai.models.ALLOW_MODEL_REQUESTS = False
@@ -166,6 +171,7 @@ def pytest_configure(config: pytest.Config) -> None:
     config.pluginmanager.register(cost_guards, cost_guards.PLUGIN_NAME)
     config.pluginmanager.register(gc_isolation, gc_isolation.PLUGIN_NAME)
     config.pluginmanager.register(span_schema, span_schema.PLUGIN_NAME)
+    config.pluginmanager.register(io_reinit_probe, io_reinit_probe.PLUGIN_NAME)
     config.addinivalue_line(
         'markers',
         'moves_cache_prefix(reason): recorded conversation deliberately moves the cache prefix; reason required',
@@ -193,6 +199,33 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
     """
     if hasattr(session.config, 'workerinput') and (coverage := Coverage.current()) is not None:
         coverage.save()
+
+
+def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+    """On Windows, report the dynamic TCP port range and how much of it is spent, for #19426.
+
+    A Windows job ran out of ephemeral ports (`WinError 10055`) creating an event loop. Each test's loop takes
+    loopback ports for its self-pipe, which wait in `TIME_WAIT` after it closes. This shows whether that, or a
+    small dynamic range left by excluded port ranges, is what ran out.
+    """
+    if sys.platform != 'win32':
+        return
+    import subprocess
+
+    terminalreporter.section('Windows dynamic TCP ports (#19426)')
+    for command in (
+        ['netsh', 'int', 'ipv4', 'show', 'dynamicport', 'tcp'],
+        ['netsh', 'int', 'ipv4', 'show', 'excludedportrange', 'protocol=tcp'],
+    ):
+        shown = subprocess.run(command, capture_output=True, encoding='oem', errors='replace', check=False)
+        terminalreporter.write_line(f'$ {" ".join(command)}\n{shown.stdout.strip()}')
+    connections = subprocess.run(
+        ['netstat', '-ano', '-p', 'tcp'], capture_output=True, encoding='oem', errors='replace', check=False
+    )
+    terminalreporter.write_line(f'TCP connections in TIME_WAIT: {connections.stdout.count("TIME_WAIT")}')
+    # Sockets this process still holds open, which a leak would grow; the last column is the owner's process ID.
+    held = sum(line.split()[-1:] == [str(os.getpid())] for line in connections.stdout.splitlines())
+    terminalreporter.write_line(f'TCP connections held by this process: {held}')
 
 
 if TYPE_CHECKING:
@@ -615,7 +648,7 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     # process for each, on the first `config_dir()` or `state_dir()` call, which may be in async code.
     ('os.stat', 'pydantic_ai_pax/paths.py', 'pax_dir'),
     # Spawning a Monty worker pool locates the worker binary, once per pool.
-    ('os.stat', 'pydantic_monty/_binary.py', 'find_monty_binary'),
+    *((func, 'pydantic_monty/_binary.py', 'find_monty_binary') for func in ('os.stat', 'os.access')),
     # Inside a Temporal workflow, Code Mode reaches Monty through a blocking portal, the only way to reach it
     # there, so starting and stopping the portal and each call through it wait on the portal thread.
     (
@@ -1157,6 +1190,7 @@ def no_instrumentation_by_default():
     Agent.instrument_all(False)
     Embedder.instrument_all(False)
     ImageGenerator.instrument_all(False)
+    Transcriber.instrument_all(False)
 
 
 @pytest.fixture(autouse=True)
@@ -1918,6 +1952,16 @@ def elevenlabs_api_key() -> str:
 
 
 @pytest.fixture(scope='session')
+def deepgram_api_key() -> str:
+    return os.getenv('DEEPGRAM_API_KEY', 'mock-api-key')
+
+
+@pytest.fixture(scope='session')
+def fishaudio_api_key() -> str:
+    return os.getenv('FISH_API_KEY', 'mock-api-key')
+
+
+@pytest.fixture(scope='session')
 def tavily_api_key() -> str:
     return os.getenv('TAVILY_API_KEY', 'mock-api-key')
 
@@ -2276,6 +2320,13 @@ def message_part(
     part = msg.parts[part_index]
     assert isinstance(part, part_type)
     return part
+
+
+def lowered_system_prompt(text: str) -> _CapabilityInstructionPart:
+    """What `sanitize_messages` makes of a client's system prompt at its default ceiling: the text as framed user-level data."""
+    return _CapabilityInstructionPart(
+        content=OperatorText(text), source=UserSource(), timestamp=IsDatetime(), record_id=IsStr()
+    )
 
 
 def conversation_view(messages: Sequence[ModelMessage]) -> list[str]:

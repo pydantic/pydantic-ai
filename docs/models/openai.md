@@ -514,7 +514,7 @@ print(result.output)
 #> We planned the Q3 launch and agreed to ship the beta first.
 ```
 
-When a response belongs to a conversation, Pydantic AI stores the returned ID in `ModelResponse.provider_details['conversation_id']`. Setting `openai_conversation_id='auto'` uses the most recent same-provider conversation ID from the message history and sends only the new input items after that response. OpenAI keeps the conversation itself, so it can't be rewritten from the client: changes to the messages before that response, by a [history processor](../message-history.md#processing-message-history) or [compaction](../capabilities/compaction.md) for instance, don't reach the model. Unlike [`openai_previous_response_id`](#referencing-earlier-responses), which falls back to sending the full history, there is no conversation to fall back to without duplicating its items.
+When a response belongs to a conversation, Pydantic AI stores the returned ID in `ModelResponse.provider_details['conversation_id']`. Setting `openai_conversation_id='auto'` uses the most recent same-provider conversation ID from the message history and sends only the new input items after that response. OpenAI keeps the conversation itself, so it can't be rewritten from the client: changes to the messages before that response, by a [history processor](../message-history.md#processing-message-history) or [compaction](../capabilities/compaction.md) for instance, don't reach the model. Unlike [`openai_previous_response_id`](#referencing-earlier-responses), which falls back to sending the full history, there is no conversation to fall back to without duplicating its items. The same goes for a [state](../capabilities/custom.md#state) key with `on_change='rewrite'`: an earlier statement OpenAI has stored stays in the conversation, and a withdrawn key isn't withdrawn there, so use `on_change='append'` with a conversation.
 
 OpenAI adds a response to its conversation only once the response completes. If a response's stream drops, is cancelled, or ends before OpenAI reports that the response finished, the next request first lists the conversation's newest 100 items and looks for the response's output items there, to check whether OpenAI completed that response anyway. If they're found, only the input after that response is sent. If the listed items are the whole conversation and none of them is the response's, the response is sent again, with the messages since the last response the conversation holds, so a tool call it made reaches the conversation together with its result.
 
@@ -652,6 +652,16 @@ When the response comes back still pending (`'queued'` or `'in_progress'`), Pyda
 
 Because the request is queued server-side, the time to the first token is higher than for a synchronous request. While a background response is still pending, Pydantic AI polls for completion at a fixed interval.
 
+A background response that Pydantic AI polls for carries no encrypted reasoning (a streamed one does). If any of its reasoning has no summary either, Pydantic AI sends that reasoning back by its ID for 5 minutes after the response completed, because OpenAI requires that while it stores the response. OpenAI [documents](https://developers.openai.com/api/docs/guides/your-data) storing background responses for roughly 10 minutes unless `store=true` is set. After 5 minutes, the response goes back without item IDs and without that reasoning:
+
+- Web search calls are still sent.
+- A code interpreter call is sent as a function call with its code and status, but not its output.
+- File search, image generation, and MCP calls are left out, because Pydantic AI can only send them back by ID.
+
+The limit is the same with [`openai_store=True`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_store], because the message history doesn't record that setting. All of this applies to models that use `OpenAIProvider`, not to Azure. To turn it off for another server behind `OpenAIProvider(base_url=...)`, set [`openai_responses_background_items_expire`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_background_items_expire] to `False` in the profile: `profile=OpenAIModelProfile(openai_responses_background_items_expire=False)`. The empty reasoning item is then dropped and the response's other items always go back by their IDs, which OpenAI rejects, so only do this for a server that accepts it.
+
+If all of a polled response's reasoning has a summary, the reasoning always goes back by its ID, so resuming the conversation after OpenAI has dropped the response fails with a 404. To send every response without item IDs instead, set [`openai_send_reasoning_ids=False`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_send_reasoning_ids].
+
 To end the run instead of waiting, add [`PendingModelResponse`][pydantic_ai.output.PendingModelResponse] to the agent's `output_type`: the run then ends with a `PendingModelResponse` as soon as the background response is queued (when streaming, the response streams until it's finished, unless the stream drops before then), and running the agent again with the run's message history checks on the same background response. See [Ending a run while it waits](../batch.md#ending-a-run-while-it-waits).
 
 !!! note
@@ -735,7 +745,7 @@ In WebSocket mode, these requests use HTTP instead. The warning column refers to
 | When a request uses HTTP | Warns? |
 | --- | --- |
 | No agent run, `async with agent:` or `async with model:` keeps a socket open, as with a direct [`model.request()`][pydantic_ai.models.Model.request]. | No |
-| A [durable execution](../durable_execution/overview.md) activity, step or task has no explicit model or agent context that outlives the unit on its event loop. See [worker-owned Temporal connections](../durable_execution/temporal.md#responses-websocket-connections). | No |
+| A [durable execution](../durable_execution/overview.md) activity, step or task has no explicit model or agent context that outlives the unit on its event loop. See [worker-owned Temporal connections](../harness/temporal.md#responses-websocket-connections). | No |
 | The request uses [background mode](#background-mode) or resumes a suspended response. | No |
 | No lane is free, or 16 responses are already running on the socket. | No |
 | The model settings' [`extra_headers`][pydantic_ai.settings.ModelSettings.extra_headers] or SDK client's default headers differ from the socket's handshake headers. | No |

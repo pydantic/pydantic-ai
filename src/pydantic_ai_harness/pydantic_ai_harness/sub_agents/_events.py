@@ -110,6 +110,8 @@ class DelegationFinishedEvent(CapabilityEvent, namespace=SUB_AGENTS_EVENTS, name
     """The task whose run started this one, or `None` when the top-level run did."""
     duration_ms: float
     """Wall-clock milliseconds from just after the start event was emitted until the delegation settled."""
+    error_summary: str | None = None
+    """Framework-authored one-line summary for a classified model/provider error, or `None`."""
 
     @model_validator(mode='before')
     @classmethod
@@ -183,17 +185,18 @@ class SubAgentMessageEvent(CapabilityEvent, namespace=SUB_AGENTS_EVENTS, dispatc
     def mailbox(self) -> str:
         """The address a transport delivers this message to.
 
-        `agent:<agent_name>` for a message that starts a run, `task:<task_id>:worker` for one the running
-        task receives, and `task:<task_id>:parent` for one its parent receives.
+        `task:<task_id>:worker` for a message the running task receives, and `task:<task_id>:parent` for one its
+        parent receives. A message that starts a run goes to its agent's mailbox, as `TaskRequestEvent.mailbox` says.
         """
-        if self.recipient == 'worker':
-            return agent_mailbox(self.agent_name)
         return task_mailbox(self.task_id, 'worker' if self.recipient == 'task' else 'parent')
 
 
-def agent_mailbox(agent_name: str) -> str:
-    """The mailbox of the worker serving `agent_name`, which receives the messages that start a run."""
-    return f'agent:{agent_name}'
+def agent_mailbox(agent_name: str, *, applies_task_authority: bool) -> str:
+    """The mailbox of the workers serving `agent_name` that receives the messages starting a run.
+
+    Only a worker that applies task authority serves the one for `applies_task_authority=True`.
+    """
+    return f'agent:{agent_name}:task-authority' if applies_task_authority else f'agent:{agent_name}'
 
 
 def task_mailbox(task_id: str, side: Literal['worker', 'parent']) -> str:
@@ -241,6 +244,12 @@ class TaskRequestEvent(ParentMessageEvent, abstract=True):
 
     A listener can change it, such as to `'user'` for a prompt the application sends on the user's behalf."""
 
+    steering_authority: TaskAuthority = 'none'
+    """How much authority the delegating model's later messages to the task carry, as `TaskSteeredEvent.task_authority`:
+    the delegate's `task_authority`, which a listener can change.
+
+    A listener that raises `task_authority` to `'user'` raises the prompt alone, so this stays at `'none'`."""
+
     forward_events: bool = False
     """Whether the sub-agent's stream events are forwarded as `TaskProgressEvent`s."""
 
@@ -249,6 +258,16 @@ class TaskRequestEvent(ParentMessageEvent, abstract=True):
 
     trace_context: dict[str, str] = field(default_factory=dict[str, str])
     """W3C trace context of the delegation, so a worker in another process continues the delegating run's trace."""
+
+    @property
+    def mailbox(self) -> str:
+        """`agent:<agent_name>` if `task_authority` and `steering_authority` are `'user'`, else with `:task-authority`.
+
+        Only a worker that applies task authority serves the second. A worker from before it reads only the first and
+        runs the prompt and every later message as its user's own words, so it gets only a task that is all `'user'`.
+        """
+        all_user = self.task_authority == self.steering_authority == 'user'
+        return agent_mailbox(self.agent_name, applies_task_authority=not all_user)
 
 
 @dataclass(kw_only=True)

@@ -917,6 +917,7 @@ async def test_anonymous_file_change_dedup_refusal_and_orphan_results() -> None:
     compact.add_note('   ')
     compact.note_sandbox_parent('already__0')
     compact.add_tool_call(_call('run_code', 'already', code='pass'))
+    compact.add_tool_result(_result('read_file', 'untracked'))
     assert not compact.has_entries
 
 

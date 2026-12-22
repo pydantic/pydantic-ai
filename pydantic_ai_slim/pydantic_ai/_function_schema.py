@@ -7,6 +7,7 @@ from __future__ import annotations as _annotations
 
 import warnings
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from inspect import Parameter, Signature, signature
@@ -34,7 +35,11 @@ from ._utils import (
     run_in_executor,
     takes_run_context,
 )
-from .messages import ToolReturn, _keeps_set_file_fields  # pyright: ignore[reportPrivateUsage]
+from .messages import (
+    ToolReturn,
+    _keeps_set_file_fields,  # pyright: ignore[reportPrivateUsage]
+    _validating_tool_args,  # pyright: ignore[reportPrivateUsage]
+)
 
 if TYPE_CHECKING:
     from .tools import DocstringFormat, ObjectJsonSchema
@@ -109,6 +114,8 @@ class FunctionSchema:
     """A serializer for each parameter whose schema has computed fields, for a `round_trip` `dump_json_parameters`."""
     computed_kwargs_serializer: SchemaSerializer | None = None
     """A serializer for the arguments `**kwargs` takes, when its schema has computed fields."""
+    computed_field_names: frozenset[str] = frozenset()
+    """The name and any alias of each computed field in the arguments' schemas, for `without_rejected_computed_fields`."""
     warned_of_masked_secret: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether `dump_json_parameters` warned about a secret it sent masked, so it warns once per tool."""
 
@@ -155,6 +162,25 @@ class FunctionSchema:
             if self.revalidator is None:
                 raise
             return self.revalidator.validate_python(args_dict, context=context)
+
+    def without_rejected_computed_fields(
+        self, args_dict: dict[str, Any], error: ValidationError
+    ) -> dict[str, Any] | None:
+        """`args_dict` without the computed fields `revalidate` rejected with `error`, or `None` if it rejected more.
+
+        Arguments dumped without `round_trip` carry each value's computed fields, which a model with
+        `extra='forbid'` rejects as extra inputs. Only those inputs are left out: a computed field the schema
+        accepts, like a file item's `identifier`, is kept, and so is every argument `error` doesn't point into.
+        """
+        prefix: tuple[int | str, ...] = () if self.single_arg_name is None else (self.single_arg_name,)
+        locs: list[tuple[int | str, ...]] = []
+        for detail in error.errors():
+            loc = detail['loc']
+            if detail['type'] != 'extra_forbidden' or not loc or loc[-1] not in self.computed_field_names:
+                return None
+            locs.append((*prefix, *loc))
+        stripped = deepcopy(args_dict)
+        return stripped if all(_removed_at(stripped, loc) for loc in locs) else None
 
     def dump_json_parameters(
         self, args_dict: dict[str, Any], *, by_alias: bool | None, round_trip: bool
@@ -310,6 +336,7 @@ def function_schema(
     docstring_format: DocstringFormat = 'auto',
     require_parameter_descriptions: bool = False,
     attribute_docstrings: bool = True,
+    resets_file_url_force_download: bool = True,
 ) -> FunctionSchema:
     """Build a Pydantic validator and JSON schema from a tool function.
 
@@ -321,6 +348,10 @@ def function_schema(
         require_parameter_descriptions: Whether to require descriptions for all tool function parameters.
         schema_generator: The JSON schema generator class to use.
         attribute_docstrings: Whether a field's attribute docstring becomes its description in the JSON schema.
+        resets_file_url_force_download: Whether the validators reset the `force_download` of each `FileUrl` in the
+            arguments to `False`, at any depth, as `sanitize_messages` does. On by default, for a function tool's
+            arguments and an output function's, which the model chooses; other callers whose files should keep it pass
+            `False`.
 
     Returns:
         A `FunctionSchema` instance.
@@ -376,9 +407,21 @@ def function_schema(
     )
     schema = gen_schema.clean_schema(schema)
     parameter_fields, definitions = _cleaned_fields(schema)
-    schema_validator = _schema_validator(schema, function, core_config, config_wrapper.plugin_settings)
+    schema_validator = _schema_validator(
+        schema,
+        function,
+        core_config,
+        config_wrapper.plugin_settings,
+        resets_file_url_force_download=resets_file_url_force_download,
+    )
     json_schema = schema_generator().generate(schema)
-    revalidator = _by_name_revalidator(schema, function, core_config, config_wrapper.plugin_settings)
+    revalidator = _by_name_revalidator(
+        schema,
+        function,
+        core_config,
+        config_wrapper.plugin_settings,
+        resets_file_url_force_download=resets_file_url_force_download,
+    )
     arguments = _ArgumentSchemas.of(schema, single_arg_name)
     json_parameter_serializers, json_kwargs_serializer = _argument_serializers(
         arguments, core_config, lambda node: node.get('type') == 'json'
@@ -462,6 +505,7 @@ def function_schema(
         ),
         computed_parameter_serializers=computed_parameter_serializers,
         computed_kwargs_serializer=computed_kwargs_serializer,
+        computed_field_names=_computed_field_names(arguments),
     )
 
 
@@ -483,8 +527,13 @@ def _schema_validator(
     function: Callable[..., Any],
     core_config: core_schema.CoreConfig,
     plugin_settings: dict[str, object] | None,
+    *,
+    resets_file_url_force_download: bool,
 ) -> SchemaValidator:
-    """A validator for `function`'s arguments `schema`, which installed pydantic plugins observe."""
+    """A validator for `function`'s arguments `schema`, which installed pydantic plugins observe.
+
+    With `resets_file_url_force_download`, it is a `_ModelChosenValueValidator`.
+    """
     # noinspection PyUnresolvedReferences
     validator = create_schema_validator(
         schema,
@@ -496,7 +545,44 @@ def _schema_validator(
         plugin_settings,
     )
     # PluggableSchemaValidator is api compatible with SchemaValidator
-    return cast(SchemaValidator, validator)
+    schema_validator = cast(SchemaValidator, validator)
+    if not resets_file_url_force_download:
+        return schema_validator
+    return resetting_file_url_force_download(schema_validator)
+
+
+def resetting_file_url_force_download(validator: SchemaValidator) -> SchemaValidator:
+    """`validator`, validating with `_validating_tool_args` set, so a `FileUrl` the model chose is reset."""
+    # `_ModelChosenValueValidator` is only compatible with `SchemaValidatorProt`, its `validate_python` and
+    # `validate_json`, which are all that tool argument and output validation call.
+    return cast(SchemaValidator, _ModelChosenValueValidator(validator))
+
+
+@dataclass(frozen=True)
+class _ModelChosenValueValidator:
+    """A validator for what the model chose, such as a tool's arguments, validating with `_validating_tool_args` set.
+
+    So each `FileUrl` in the arguments, which the model chose, has its `force_download` reset. A `ContextVar` set
+    around the call rather than a schema of our own: a model or dataclass in the arguments validates with the
+    validator its class already built, which no change to the arguments schema reaches, and a wrap validator around
+    the arguments would read JSON arguments with Python's rules, which strict fields reject.
+    """
+
+    validator: SchemaValidator
+
+    def validate_python(self, input: Any, **kwargs: Any) -> Any:
+        token = _validating_tool_args.set(True)
+        try:
+            return self.validator.validate_python(input, **kwargs)
+        finally:
+            _validating_tool_args.reset(token)
+
+    def validate_json(self, input: str | bytes | bytearray, **kwargs: Any) -> Any:
+        token = _validating_tool_args.set(True)
+        try:
+            return self.validator.validate_json(input, **kwargs)
+        finally:
+            _validating_tool_args.reset(token)
 
 
 def _by_name_revalidator(
@@ -504,12 +590,20 @@ def _by_name_revalidator(
     function: Callable[..., Any],
     core_config: core_schema.CoreConfig,
     plugin_settings: dict[str, object] | None,
+    *,
+    resets_file_url_force_download: bool,
 ) -> SchemaValidator | None:
     """Build `FunctionSchema.revalidator` from the validated arguments' `schema`."""
     by_name_schema = _read_arguments_by_name(schema)
     if by_name_schema is None:
         return None
-    return _schema_validator(by_name_schema, function, core_config, plugin_settings)
+    return _schema_validator(
+        by_name_schema,
+        function,
+        core_config,
+        plugin_settings,
+        resets_file_url_force_download=resets_file_url_force_download,
+    )
 
 
 def _read_arguments_by_name(schema: core_schema.CoreSchema) -> core_schema.CoreSchema | None:
@@ -832,6 +926,84 @@ def _argument_serializers(
         else None
     )
     return parameter_serializers, kwargs_serializer
+
+
+def _removed_at(value: Any, loc: tuple[int | str, ...]) -> bool:
+    """Remove the key at `loc` from `value`, returning whether `loc` was a path to a key in it.
+
+    A location through a union member's tag, for example, isn't one.
+    """
+    *path, name = loc
+    for key in path:
+        if is_str_dict(value) and isinstance(key, str) and key in value:
+            value = value[key]
+        elif is_list(value) and isinstance(key, int) and 0 <= key < len(value):
+            value = value[key]
+        else:
+            return False
+    if not (is_str_dict(value) and name in value):
+        return False
+    del value[name]
+    return True
+
+
+def _computed_field_names(arguments: _ArgumentSchemas) -> frozenset[str]:
+    """The name and any alias of each computed field in the schema of a parameter or of `**kwargs`.
+
+    A name that is also an ordinary field's name or alias anywhere in those schemas is left out, as an extra input
+    with that name may be that field's, dumped under a name its model doesn't accept, rather than a computed field.
+    """
+    names: set[str] = set()
+    field_names: set[str] = set()
+
+    def collect(node: dict[str, Any]) -> bool:
+        names.update(_own_computed_field_names(node))
+        field_names.update(_own_field_names(node))
+        # Never a match, so every schema is visited.
+        return False
+
+    for schema in (*arguments.parameters.values(), arguments.kwargs):
+        arguments.contains(schema, collect)
+    return frozenset(names - field_names)
+
+
+def _own_computed_field_names(node: dict[str, Any]) -> set[str]:
+    """The name and any alias of each computed field of a model or dataclass schema."""
+    names: set[str] = set()
+    # Only a model or dataclass schema's list of them: a `fields` mapping can have a field named `computed_fields`.
+    if not isinstance(computed_fields := node.get('computed_fields'), list):
+        return names
+    for computed in cast(list[dict[str, Any]], computed_fields):
+        names.add(computed['property_name'])
+        if (alias := computed.get('alias')) is not None:
+            names.add(alias)
+    return names
+
+
+def _own_field_names(node: dict[str, Any]) -> set[str]:
+    """The name and each alias of each field of a model's, typed dict's or dataclass's fields schema."""
+    names: set[str] = set()
+    if node.get('type') not in ('model-fields', 'typed-dict', 'dataclass-args'):
+        return names
+    fields: list[dict[str, Any]] | dict[str, dict[str, Any]] = node['fields']
+    # A dataclass's arguments are a list of fields with a `name`, the others a mapping by name.
+    named_fields = [(arg['name'], arg) for arg in fields] if isinstance(fields, list) else fields.items()
+    for name, field_schema in named_fields:
+        names.add(name)
+        names.update(_alias_names(field_schema.get('validation_alias')))
+        names.update(_alias_names(field_schema.get('serialization_alias')))
+    return names
+
+
+def _alias_names(alias: Any) -> set[str]:
+    """Each string in a field's alias: a name, an alias path's keys or the keys of each of its alias choices."""
+    if isinstance(alias, str):
+        return {alias}
+    names: set[str] = set()
+    if isinstance(alias, list):
+        for item in cast(list[Any], alias):
+            names |= _alias_names(item)
+    return names
 
 
 def _secret_moving_arguments(arguments: _ArgumentSchemas) -> tuple[frozenset[str], bool]:

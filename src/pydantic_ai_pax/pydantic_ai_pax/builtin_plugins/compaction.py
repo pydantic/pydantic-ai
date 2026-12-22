@@ -68,9 +68,12 @@ from pydantic_ai_harness.compaction import (
     estimate_context_tokens,
     estimate_message_tokens,
 )
-from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
-from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource, SnapshotStore
+from pydantic_ai_harness.compaction._fallback_window import (
+    _FallbackWindowThreshold,  # pyright: ignore[reportPrivateUsage]
+)
+from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotStore
 from pydantic_ai_harness.work_log import FileWorkLogStore, InMemoryWorkLogStore, WorkLog
+from pydantic_ai_pax.builtin_plugins.coder_recall import conversation_source
 from pydantic_ai_pax.builtin_plugins.work_logs import WORK_LOGS, SessionWorkLogStore, tasks_folder
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.models.decision_model import decision_model
@@ -477,7 +480,7 @@ def _native(config: CompactionSettings) -> bool:
     return config.native and config.strategy == 'summarization'
 
 
-def build_threshold(config: CompactionSettings) -> CompactionThreshold | FallbackWindowThreshold:
+def build_threshold(config: CompactionSettings) -> CompactionThreshold | _FallbackWindowThreshold:
     """Request compaction at `threshold_tokens` when set, else at `threshold` of the window.
 
     The window is `context_window` when set, else the model's, or 200k for a model that doesn't know its own.
@@ -486,7 +489,7 @@ def build_threshold(config: CompactionSettings) -> CompactionThreshold | Fallbac
         return CompactionThreshold(tokens=config.threshold_tokens)
     if config.context_window is not None:
         return CompactionThreshold(fraction=config.threshold, context_window=config.context_window)
-    return FallbackWindowThreshold(fraction=config.threshold)
+    return _FallbackWindowThreshold(fraction=config.threshold)
 
 
 def configured_settings(plugins: PluginCatalog | None) -> CompactionSettings:
@@ -650,7 +653,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         store = self.host.conversation.step_store
         if not self.settings.search_history or not isinstance(store, SnapshotStore):
             return ()
-        return (ConversationSearch(SnapshotHistorySource(store), scope='conversation'),)
+        return (ConversationSearch(conversation_source(store), scope='conversation'),)
 
     def get_commands(self) -> Sequence[Command]:
         return (

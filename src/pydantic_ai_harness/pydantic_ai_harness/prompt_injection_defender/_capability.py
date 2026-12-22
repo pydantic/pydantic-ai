@@ -7,9 +7,10 @@ import sys
 from collections.abc import Awaitable, Callable
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import anyio.to_thread
+from opentelemetry.util.types import AttributeValue
 from pydantic_core import to_jsonable_python
 
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
@@ -83,30 +84,41 @@ def _diagnostics(verdict: DefenseResult) -> dict[str, object]:
 
 
 def _trace(ctx: RunContext[Any], call: ToolCallPart, verdict: DefenseResult) -> None:
-    """Mark a flagged verdict with a zero-duration span.
-
-    Sanitized field names come from the tool result, so they are only recorded with `trace_include_content`.
-    """
-    span = ctx.tracer.start_span('prompt_injection flagged')
-    if span.is_recording():
-        attributes: dict[str, str | float | list[str]] = {
-            'gen_ai.tool.name': call.tool_name,
-            'gen_ai.tool.call.id': call.tool_call_id,
-            'prompt_injection.action': 'reported' if verdict.allowed else 'blocked',
-            'prompt_injection.risk_level': verdict.risk_level,
-            'prompt_injection.detections': list(verdict.detections),
-        }
-        if verdict.tier2_score is not None:
-            attributes['prompt_injection.tier2_score'] = verdict.tier2_score
-        if ctx.trace_include_content:
-            attributes['prompt_injection.fields_sanitized'] = list(verdict.fields_sanitized)
-        span.set_attributes(attributes)
-    span.end()
+    """Record a flagged verdict as a decision."""
+    attributes: dict[str, AttributeValue] = {
+        'gen_ai.tool.name': call.tool_name,
+        'gen_ai.tool.call.id': call.tool_call_id,
+        'pydantic_ai.prompt_injection.action': 'reported' if verdict.allowed else 'blocked',
+        'pydantic_ai.prompt_injection.risk_level': verdict.risk_level,
+        'pydantic_ai.prompt_injection.detections': list(verdict.detections),
+    }
+    if verdict.tier2_score is not None:
+        attributes['pydantic_ai.prompt_injection.tier2_score'] = verdict.tier2_score
+    ctx.instrumentation.record_decision(
+        'prompt_injection flagged',
+        attributes=attributes,
+        # Sanitized field names come from the tool result.
+        content={'pydantic_ai.prompt_injection.fields_sanitized': list(verdict.fields_sanitized)},
+    )
 
 
 def _payload(value: object) -> object:
-    """Put a bare string under Defender's standard `content` field."""
-    return {'content': value} if isinstance(value, str) else to_jsonable_python(value, fallback=str)
+    """Put each string outside a mapping under Defender's standard `content` field."""
+    return _label_strings(to_jsonable_python(value, fallback=str))
+
+
+def _label_strings(value: object) -> object:
+    """Label a bare string, and the strings in a list, as `content`; leave mappings as they are.
+
+    Tier 1 only checks a string that is the direct value of a risky field, so a string list
+    under `content` would still go unchecked: each string is labelled on its own.
+    """
+    if isinstance(value, str):
+        return {'content': value}
+    if isinstance(value, list):
+        # `isinstance` narrows to `list[Unknown]`; the items are JSON values from `to_jsonable_python`.
+        return [_label_strings(item) for item in cast(list[object], value)]
+    return value
 
 
 def _model_visible_values(result: object) -> list[object]:
@@ -145,8 +157,8 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
 
     Pass `semantic_detection=True` to add the local ML classifier, which is what catches
     injection in text under unrecognized fields (pattern detection inspects known risky
-    fields, bare string results, and `ToolReturn` content). Pass a fully configured
-    `defense` for anything beyond the defaults.
+    fields, bare string results, the strings in a list result, and `ToolReturn` content).
+    Pass a fully configured `defense` for anything beyond the defaults.
 
     Provider-native tools (for example hosted web search) run server-side and never transit
     the client, so they are not classified here.

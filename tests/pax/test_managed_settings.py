@@ -10,6 +10,7 @@ import sys
 import warnings
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from pathlib import Path
+from typing import BinaryIO
 
 import acp
 import anyio
@@ -17,7 +18,8 @@ import logfire
 import pytest
 from acp import schema
 from logfire.testing import TestExporter
-from opentelemetry import propagate
+from opentelemetry import baggage, propagate
+from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from pydantic import JsonValue
 
@@ -46,6 +48,7 @@ from pydantic_ai_pax.config.managed import (
 )
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime import permissions as permissions_module
 from pydantic_ai_pax.runtime.permissions import (
     APPROVE,
     DENY,
@@ -189,8 +192,7 @@ def test_a_valid_file_loads_with_a_fingerprint(tmp_path: Path) -> None:
     assert managed.span_attributes() == {
         'pax.managed.source': f'file:{path}',
         'pax.managed.fingerprint': managed.fingerprint,
-        # Left out on Windows, where Pax can't tell whether the file is locked down.
-        **({} if managed.locked_down is None else {'pax.managed.locked_ok': str(managed.locked_down).lower()}),
+        'pax.managed.locked_ok': str(managed.locked_down).lower(),
         'pax.managed.version': 'v1',
     }
     assert managed.listing() == [
@@ -238,15 +240,141 @@ def test_the_file_is_locked_down_unless_a_user_can_write_it_or_its_folder(
     assert managed.locked_down is (euid == 0 or not (file_writable or folder_writable))
 
 
-def test_windows_does_not_claim_whether_the_file_is_locked_down(
-    tmp_path: Path, store: SettingsStore, monkeypatch: pytest.MonkeyPatch
+SYSTEM, ADMINS = 'S-1-5-18', 'S-1-5-32-544'
+STANDARD_USER, USERS = 'S-1-5-21-1-2-3-1001', 'S-1-5-32-545'
+FULL, READ, ADD_FILE = 0x1F01FF, 0x1200A9, 0x2
+
+
+def acl(owner: str, *aces: tuple[str, int], inherit_only: bool = False) -> managed_module._WindowsAcl:  # pyright: ignore[reportPrivateUsage]
+    return managed_module._WindowsAcl(  # pyright: ignore[reportPrivateUsage]
+        owner=owner,
+        aces=tuple(managed_module._WindowsAce(sid=sid, mask=mask, inherit_only=inherit_only) for sid, mask in aces),  # pyright: ignore[reportPrivateUsage]
+    )
+
+
+LOCKED = acl(ADMINS, (SYSTEM, FULL), (ADMINS, FULL), (USERS, READ))
+
+
+@pytest.mark.parametrize(
+    ('windows_acl', 'expected'),
+    [
+        pytest.param(LOCKED, True, id='only-privileged-write'),
+        pytest.param(acl(SYSTEM, (SYSTEM, FULL)), True, id='system-only'),
+        pytest.param(acl(STANDARD_USER, (SYSTEM, FULL), (ADMINS, FULL)), False, id='owner-can-rewrite-the-acl'),
+        pytest.param(acl(ADMINS, (SYSTEM, FULL), (STANDARD_USER, FULL)), False, id='user-has-full-control'),
+        pytest.param(acl(ADMINS, (ADMINS, FULL), (USERS, ADD_FILE)), False, id='users-can-add-files'),
+        pytest.param(acl(ADMINS, (ADMINS, FULL), (USERS, 0x40000)), False, id='users-can-change-the-acl'),
+        pytest.param(acl(ADMINS, (ADMINS, FULL), (USERS, 0x40000000)), False, id='generic-write'),
+        pytest.param(acl(ADMINS, (ADMINS, FULL), (USERS, FULL), inherit_only=True), True, id='inherit-only-entries'),
+        pytest.param(managed_module._WindowsAcl(owner=ADMINS, aces=None), False, id='no-dacl'),  # pyright: ignore[reportPrivateUsage]
+    ],
+)
+def test_only_privileged_accounts_may_own_or_write_a_locked_down_windows_file(
+    windows_acl: managed_module._WindowsAcl,  # pyright: ignore[reportPrivateUsage]
+    expected: bool,
 ) -> None:
-    """`os.access` ignores ACLs on Windows and calls every folder writable, so Pax neither warns nor records it."""
+    assert managed_module._privileged_only(windows_acl, managed_module._WRITE_RIGHTS) is expected  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_folder_inheriting_the_default_programdata_acl_is_locked_down() -> None:
+    """`Users` may add files and folders there, which does not let them replace an administrator's file."""
+    inherited = acl(ADMINS, (SYSTEM, FULL), (ADMINS, FULL), (USERS, READ), (USERS, 0x116))
+    assert managed_module._privileged_only(inherited, managed_module._REPLACE_RIGHTS)  # pyright: ignore[reportPrivateUsage]
+    assert not managed_module._privileged_only(inherited, managed_module._WRITE_RIGHTS)  # pyright: ignore[reportPrivateUsage]
+    assert not managed_module._privileged_only(  # pyright: ignore[reportPrivateUsage]
+        acl(ADMINS, (USERS, 0x40)),
+        managed_module._REPLACE_RIGHTS,  # pyright: ignore[reportPrivateUsage]
+    )
+
+
+@pytest.mark.parametrize('file_acl', [LOCKED, acl(STANDARD_USER, (STANDARD_USER, FULL))])
+@pytest.mark.parametrize('folder_acl', [LOCKED, acl(STANDARD_USER, (STANDARD_USER, FULL))])
+def test_windows_reads_the_acls_of_the_file_and_its_folder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    file_acl: managed_module._WindowsAcl,  # pyright: ignore[reportPrivateUsage]
+    folder_acl: managed_module._WindowsAcl,  # pyright: ignore[reportPrivateUsage]
+) -> None:
+    """Who runs Pax does not matter: an administrator gets the same answer as anyone."""
+    path = write_managed(tmp_path, {})
+    seen: list[Path] = []
+
+    def read_file(file: BinaryIO, target: Path) -> managed_module._WindowsAcl:  # pyright: ignore[reportPrivateUsage]
+        assert Path(file.name) == target == path
+        seen.append(target)
+        return file_acl
+
+    def read_folder(folder: Path) -> managed_module._WindowsAcl:  # pyright: ignore[reportPrivateUsage]
+        seen.append(folder)
+        return folder_acl
+
     monkeypatch.setattr(sys, 'platform', 'win32')
+    monkeypatch.setattr(managed_module, '_windows_file_acl', read_file)
+    monkeypatch.setattr(managed_module, '_windows_folder_acl', read_folder)
+    managed = load_managed_settings(path)
+    assert managed is not None
+    assert managed.locked_down is (file_acl is LOCKED and folder_acl is LOCKED)
+    assert seen[0] == path
+    assert seen[1:] == ([path.parent] if file_acl is LOCKED else [])
+
+
+@pytest.mark.parametrize('unreadable', ['file', 'folder'])
+def test_a_windows_acl_that_cannot_be_read_is_not_locked_down(
+    tmp_path: Path, store: SettingsStore, monkeypatch: pytest.MonkeyPatch, unreadable: str
+) -> None:
+    def refuse_file(_file: BinaryIO, _target: Path) -> managed_module._WindowsAcl:  # pyright: ignore[reportPrivateUsage]
+        raise OSError(5, 'denied')
+
+    def refuse_folder(_folder: Path) -> managed_module._WindowsAcl:  # pyright: ignore[reportPrivateUsage]
+        raise OSError(5, 'denied')
+
+    def locked_file(_file: BinaryIO, _target: Path) -> managed_module._WindowsAcl:  # pyright: ignore[reportPrivateUsage]
+        return LOCKED
+
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    monkeypatch.setattr(managed_module, '_windows_file_acl', refuse_file if unreadable == 'file' else locked_file)
+    monkeypatch.setattr(managed_module, '_windows_folder_acl', refuse_folder)
     managed = loaded(tmp_path, {})
-    assert managed.locked_down is None
-    assert 'pax.managed.locked_ok' not in managed.span_attributes()
-    assert 'not locked down' not in config_command(store, ['show'], managed=managed)
+    assert managed.span_attributes()['pax.managed.locked_ok'] == 'false'
+    assert 'can be changed by an account other than Administrators, SYSTEM or TrustedInstaller' in config_command(
+        store, ['show'], managed=managed
+    )
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='reads a real Windows ACL')
+def test_the_windows_api_reads_the_owner_and_entries_of_a_real_file(tmp_path: Path) -> None:
+    path = write_managed(tmp_path.resolve(), {})
+    with path.open('rb') as file:
+        windows_acl = managed_module._windows_file_acl(file, path)  # pyright: ignore[reportPrivateUsage]
+    assert windows_acl.owner.startswith('S-1-5-')
+    assert windows_acl.aces
+    assert all(ace.sid.startswith('S-1-') for ace in windows_acl.aces)
+    assert managed_module._windows_folder_acl(path.parent).aces  # pyright: ignore[reportPrivateUsage]
+    # `System32` is owned by `TrustedInstaller`, and only privileged accounts can write it.
+    system = managed_module._windows_folder_acl(Path(os.environ['SystemRoot']) / 'System32')  # pyright: ignore[reportPrivateUsage]
+    assert managed_module._privileged_only(system, managed_module._WRITE_RIGHTS)  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(OSError):
+        managed_module._windows_folder_acl(tmp_path.resolve() / 'missing')  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='makes a real junction')
+def test_a_junction_to_the_managed_folder_is_not_locked_down(tmp_path: Path) -> None:
+    """The permissions of whatever a junction leads to say nothing about the file at the path Pax was given."""
+    import _winapi
+
+    real = write_managed(tmp_path.resolve(), {}).parent
+    junction = tmp_path.resolve() / 'pax'
+    _winapi.CreateJunction(str(real), str(junction))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+    through = junction / 'managed-settings.json'
+    with through.open('rb') as file, pytest.raises(OSError, match='leads to'):
+        managed_module._windows_file_acl(file, through)  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(OSError, match='leads to'):
+        managed_module._windows_folder_acl(junction)  # pyright: ignore[reportPrivateUsage]
+    managed = load_managed_settings(through)
+    assert managed is not None
+    assert not managed.locked_down
+    with (real / 'managed-settings.json').open('rb') as file:
+        managed_module._windows_file_acl(file, real / 'managed-settings.json')  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize(
@@ -566,6 +694,12 @@ async def test_the_managed_file_is_a_protected_path(tmp_path: Path, store: Setti
     assert RAN == []
 
 
+def test_the_managed_path_is_protected_when_there_is_no_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / 'Pax' / managed_module.FILE_NAME
+    monkeypatch.setattr(permissions_module, 'managed_settings_path', lambda: path)
+    assert {str(path.absolute()), str(path.resolve())} <= set(protected_paths(None, None))
+
+
 async def test_a_protected_path_hold_gives_one_of_the_reasons_pax_recognises(tmp_path: Path) -> None:
     """If the harness rewords a protected-path reason, `approval_reason` would stop saying `PROTECTED`."""
     (tmp_path / '.pax').mkdir()
@@ -837,7 +971,7 @@ def _delegate_then_run(messages: list[ModelMessage], info: AgentInfo) -> ModelRe
 # Audit
 
 
-async def test_every_span_of_a_run_carries_the_managed_attributes(tmp_path: Path) -> None:
+async def test_a_run_span_carries_the_managed_attributes_and_no_baggage_leaves_the_process(tmp_path: Path) -> None:
     managed = await anyio.to_thread.run_sync(loaded, tmp_path, {'version': 'v7'})
     exporter = TestExporter()
     propagator = propagate.get_global_textmap()
@@ -860,23 +994,32 @@ async def test_every_span_of_a_run_carries_the_managed_attributes(tmp_path: Path
             tracer_provider=instance.config.get_tracer_provider(), meter_provider=instance.config.get_meter_provider()
         )
     )
-    agent = Agent(TestModel(), deps_type=type(None), tools=[Tool(run_command)], capabilities=[tracing, instrumentation])
+    seen: list[Mapping[str, object]] = []
+
+    def peek() -> str:
+        """Record the baggage an outgoing request would carry."""
+        seen.append(baggage.get_all())
+        return 'ok'
+
+    agent = Agent(TestModel(), deps_type=type(None), tools=[Tool(peek)], capabilities=[tracing, instrumentation])
     try:
         await agent.run('go')
     finally:
         instance.shutdown(timeout_millis=3000)
-    spans = [
-        span
-        for span in exporter.exported_spans
-        if (span.attributes or {}).get('gen_ai.operation.name') in {'invoke_agent', 'chat', 'execute_tool'}
+    assert seen
+    assert not attributes.keys() & seen[0].keys()
+    finished = [
+        span for span in exporter.exported_spans if (span.attributes or {}).get('logfire.span_type') != 'pending_span'
     ]
-    assert {str((span.attributes or {}).get('gen_ai.operation.name')) for span in spans} == {
-        'invoke_agent',
-        'chat',
-        'execute_tool',
-    }
-    for span in spans:
-        assert dict(span.attributes or {}).items() >= attributes.items(), span.name
+
+    def named(operation: str) -> list[ReadableSpan]:
+        return [span for span in finished if (span.attributes or {}).get('gen_ai.operation.name') == operation]
+
+    assert named('invoke_agent') and named('chat') and named('execute_tool')
+    for span in named('invoke_agent'):
+        assert dict(span.attributes or {}).items() >= attributes.items()
+    for span in [*named('chat'), *named('execute_tool')]:
+        assert not attributes.keys() & (span.attributes or {}).keys(), span.name
 
 
 def test_the_attributes_name_the_file_the_fingerprint_and_whether_it_is_locked_down(

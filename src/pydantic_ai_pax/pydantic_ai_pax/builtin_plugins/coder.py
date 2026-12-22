@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import unicodedata
 import warnings
 from collections.abc import Awaitable, Callable, Sequence
@@ -26,7 +27,7 @@ from pydantic import (
 )
 from rich.console import RenderableType
 
-from pydantic_ai import Agent, AgentStreamEvent
+from pydantic_ai import Agent, AgentStreamEvent, ModelRetry
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
@@ -34,7 +35,8 @@ from pydantic_ai.capabilities import (
     WrapperCapability,
 )
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.models import Model, ModelResolutionContext
+from pydantic_ai.messages import InstructionPart, ModelResponse
+from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness.coder import MAX_IMAGE_SIDE, Coder
@@ -47,26 +49,32 @@ from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, Tas
 from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent, WarnOnCacheBusts
 from pydantic_ai_pax.builtin_plugins.coder_cache_notices import cache_footer_label, cache_notice_row
 from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is_folder_name
-from pydantic_ai_pax.builtin_plugins.coder_recall import recall_capabilities
+from pydantic_ai_pax.builtin_plugins.coder_recall import recall_capabilities, search_index
 from pydantic_ai_pax.builtin_plugins.coder_skill_commands import SkillCommands
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
+from pydantic_ai_pax.builtin_plugins.repo_context import CODEX_GLOBAL_OVERRIDE_FILE
 from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.config import INSTRUCTION_FILENAMES, AccountSettings
 from pydantic_ai_pax.config.project_settings import repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.accounts import Account, signed_in_profiles
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
     DepsT,
     Plugin,
     PluginHost,
+    SessionEnd,
     SessionStart,
     TaskProgress,
     TurnEnd,
     TurnStart,
 )
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
+from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns, cooldowns_for
 from pydantic_ai_pax.runtime.session import (
     ClampOversizedParts,
+    InheritedSelectionFallback,
     LocalBackend,
     ModelDefaults,
     SessionModels,
@@ -220,9 +228,9 @@ class CoderSettings(BaseModel):
         default=True,
         validation_alias=AliasChoices('conversation_search', 'session_recall'),
         description=(
-            'Let the model search this conversation and earlier saved sessions in this repository. By default only '
-            'sessions held with the current model are searched; once saved, even as true, every unarchived session '
-            'in this repository is.'
+            'Let the model search this conversation and earlier saved sessions: in any repository once the search '
+            'index is built, and in this repository until then. By default only sessions held with the current model '
+            'are searched; once saved, even as true, every unarchived session is.'
         ),
     )
     cache_notices: bool = Field(
@@ -302,6 +310,37 @@ class CoderSettings(BaseModel):
             if relative:
                 libraries.extend((parent / folder).as_posix() for parent in parents for folder in folders)
         return list(dict.fromkeys(libraries))
+
+
+def _below_home(value: str, *, home: Path) -> bool:
+    """Whether `value` is a `~/` folder inside `home`: not `home` itself (`~/`), nor outside it (`~/../shared`)."""
+    if not value.startswith('~/'):
+        return False
+    folder = Path(os.path.normpath(home / value[2:]))
+    return folder != home and folder.is_relative_to(home)
+
+
+def operator_paths(settings: CoderSettings, *, home: Path) -> list[str]:
+    """The files in your home that an untrusted folder's `LocalWorkspace` keeps at `'operator'` authority.
+
+    That is the skill and agent folders `settings` names under `home`, the instruction files in `home` itself
+    (`INSTRUCTION_FILENAMES`: `~/AGENTS.override.md`, `~/AGENTS.md`, `~/CLAUDE.md`, `~/.claude/CLAUDE.md`), and
+    Codex's global `~/.codex/AGENTS.override.md`. The folders between the repository and `home` are not on it: they
+    belong to whoever put them there.
+    """
+    # The skill and agent folders under `home`, which are yours whatever the folder you work in.
+    skills = [_expand_home(value, home=home) for value in settings.skill_folders if _below_home(value, home=home)]
+    agents = [_expand_home(value, home=home) for value in settings.agent_folders if _below_home(value, home=home)] + [
+        (home / f'{prefix}/{value}').as_posix()
+        for value in settings.agent_folders
+        if is_folder_name(value)
+        for prefix in ('.agents', '.claude', '.codex')
+    ]
+    return [
+        *dict.fromkeys([*skills, *agents]),
+        *(str(home / name) for name in INSTRUCTION_FILENAMES),
+        str(home / Path(CODEX_GLOBAL_OVERRIDE_FILE).relative_to('~')),
+    ]
 
 
 def _description(key: str) -> str:
@@ -592,24 +631,56 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             return self._skills
         return self._model_skills(await self._skill_libraries(directories))
 
+    def _host_setting(self, key: str) -> JsonValue:
+        try:
+            return self.host.setting(key)
+        except KeyError:
+            return None
+
+    def _model_filter_options(self) -> tuple[bool, list[AccountSettings], dict[str, list[str]]]:
+        pool_raw = self._host_setting('accounts.pool')
+        pool_accounts = pool_raw if isinstance(pool_raw, bool) else False
+        accounts_raw = self._host_setting('accounts.list')
+        listed_accounts = (
+            [AccountSettings.model_validate(item) for item in accounts_raw] if isinstance(accounts_raw, list) else []
+        )
+        chains_raw = self._host_setting('models.chains')
+        configured_chains = (
+            {
+                k: [m for m in v if isinstance(m, str)]
+                for k, v in chains_raw.items()
+                if isinstance(k, str) and isinstance(v, list)
+            }
+            if isinstance(chains_raw, dict)
+            else {}
+        )
+        return pool_accounts, listed_accounts, configured_chains
+
     async def _offered_models(self) -> tuple[str, ...]:
         """What `/model` lists, for delegation to offer, when it holds a model besides the active one.
 
         Empty when `sub_agent_models` is configured, so that menu stays the only one, or when sub-agents are off.
+        Excludes saved models whose signed-in account or profile credentials are missing.
         Read when the plugin loads, so the menu in the tool schema changes only when the saved models do and
         `/reload` or a new session reads them.
         """
         database = self.host.settings_database
         if self.settings.sub_agent_models or not self.settings.sub_agents or database is None:
             return ()
-        names = await anyio.to_thread.run_sync(SettingsStore(database).models)
-        names = [name for name in names if _is_clean_name(name)]
-        try:
-            configured = self.host.setting('model')
-        except KeyError:
-            configured = None
+        options = self._model_filter_options()
+        configured = self._host_setting('model')
         active = configured if isinstance(configured, str) else await self.host.default_model_name()
+        names = await anyio.to_thread.run_sync(lambda: _usable_saved_models(SettingsStore(database), active, *options))
         return tuple(names) if any(name != active for name in names) else ()
+
+    def _cooldowns(self) -> ModelCooldowns | None:
+        database = self.host.settings_database
+        return None if database is None else cooldowns_for(database)
+
+    def _offered_model_targets(self) -> tuple[tuple[str, str], ...]:
+        if self.settings.sub_agent_models:
+            return tuple((key, option.model) for key, option in self.settings.sub_agent_models.items())
+        return tuple((name, name) for name in self._saved_models)
 
     def _sub_agents(self) -> SubAgents[DepsT] | None:
         settings = self.settings
@@ -654,6 +725,9 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             if has_options
             else []
         )
+        if (cooldowns := self._cooldowns()) is not None:
+            shared.append(_DelegateCooldownTracker[DepsT](cooldowns))
+        shared.append(InheritedSelectionFallback(None if has_options else self.host.resolve_model))
         shared.append(ClampOversizedParts[DepsT]())
         if self._cache_monitor is not None:
             shared.append(self._cache_monitor)
@@ -681,6 +755,10 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             detect_loops=False,
         )
         capabilities: list[AgentCapability[DepsT]] = [coder]
+        if sub_agents is not None:
+            offered = self._offered_model_targets()
+            if offered:
+                capabilities.append(_CooldownNotice[DepsT](self._cooldowns, offered, id='pax.delegate_model_cooldowns'))
         if self._cache_monitor is not None:
             capabilities.append(self._cache_monitor)
         if settings.require_verification:
@@ -705,6 +783,16 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         return capabilities
 
     async def _resolve_delegate_model(self, ctx: ModelResolutionContext[DepsT], name: str) -> Model | None:
+        if (cooldowns := self._cooldowns()) is not None and (label := cooldowns.status_label(name)) is not None:
+            alternatives = [
+                key
+                for key, target in self._offered_model_targets()
+                if target != name and cooldowns.remaining(target) is None
+            ]
+            alt_text = (
+                f' Try one of: {", ".join(alternatives)}.' if alternatives else ' Omit `model` or handle directly.'
+            )
+            raise ModelRetry(f'Model {name!r} is unavailable ({label}).{alt_text}')
         return await resolve_model_name(self.host.resolve_model, name)
 
     def get_commands(self) -> Sequence[Command]:
@@ -763,6 +851,14 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
     async def on_session_start(self, event: SessionStart) -> None:
         for notice in self._skill_notices:
             self.host.warn(terminal_text(notice))
+        if self.settings.conversation_search and (index := search_index(self.host.conversation.step_store)) is not None:
+            # Searches scan this repository's sessions until the index of every session is built.
+            # Sessions in this process share the build; it is cancelled only once the last of them ends.
+            index.start(self)
+
+    async def on_session_end(self, event: SessionEnd) -> None:
+        if (index := search_index(self.host.conversation.step_store)) is not None:
+            await index.stop(self)
 
     async def on_turn_start(self, event: TurnStart) -> None:
         if not event.automated:
@@ -794,3 +890,114 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                 'instructions': source.edit_instructions,
             },
         )
+
+
+def _usable_saved_models(
+    store: SettingsStore,
+    active: str | None,
+    pool_accounts: bool,
+    listed_accounts: list[AccountSettings],
+    configured_chains: dict[str, list[str]],
+) -> list[str]:
+    """Saved models, their signed-in profile variants and the active model, kept only when their credentials work."""
+    from pydantic_ai_pax.models.resolver import model_has_credentials, saved_key_names
+
+    saved = [name for name in store.models() if _is_clean_name(name)]
+    if not saved:
+        return []
+    candidates = _expand_profile_models(saved, signed_in_profiles(store))
+    if active and _is_clean_name(active) and active not in candidates:
+        candidates.append(active)
+    all_chains = {**store.chains(), **configured_chains}
+    keys = saved_key_names()
+    checked_accounts: dict[str, bool] = {}
+    return [
+        name
+        for name in candidates
+        if model_has_credentials(
+            store,
+            name,
+            pool_accounts=pool_accounts,
+            listed_accounts=listed_accounts,
+            chains=all_chains,
+            keys=keys,
+            checked_accounts=checked_accounts,
+        )
+    ]
+
+
+def _expand_profile_models(names: Sequence[str], profiles: Sequence[Account]) -> list[str]:
+    """Return `names` plus signed-in named profile variants for bare saved models."""
+    expanded = list(names)
+    seen = set(expanded)
+    by_provider: dict[str, list[Account]] = {}
+    for acct in profiles:
+        by_provider.setdefault(acct.provider, []).append(acct)
+    for name in names:
+        try:
+            ref = parse_model(name)
+        except ValueError:
+            continue
+        if not ref.provider or ref.profile is not None:
+            continue
+        for acct in by_provider.get(ref.provider, ()):
+            qualified = acct.model(ref.name)
+            if _is_clean_name(qualified) and qualified not in seen:
+                seen.add(qualified)
+                expanded.append(qualified)
+    return expanded
+
+
+@dataclass
+class _DelegateCooldownTracker(AbstractCapability[DepsT]):
+    """Record `ModelQuotaExceededError` cooldowns from sub-agents and clear them on success."""
+
+    cooldowns: ModelCooldowns
+
+    async def after_model_request(
+        self,
+        ctx: RunContext[DepsT],
+        *,
+        request_context: ModelRequestContext,
+        response: ModelResponse,
+    ) -> ModelResponse:
+        self.cooldowns.clear_after(response, ctx.model_id or response.model_name)
+        return response
+
+    async def on_model_request_error(
+        self,
+        ctx: RunContext[DepsT],
+        *,
+        request_context: ModelRequestContext,
+        error: Exception,
+    ) -> ModelResponse:
+        self.cooldowns.record_error(ctx.model_id or ctx.model.model_id, error)
+        raise error
+
+
+@dataclass
+class _CooldownNotice(AbstractCapability[DepsT]):
+    """Append a dynamic notice naming offered delegation models currently in quota cooldown."""
+
+    get_cooldowns: Callable[[], ModelCooldowns | None]
+    offered: tuple[tuple[str, str], ...]
+
+    def get_instructions(self) -> Callable[[RunContext[DepsT]], InstructionPart]:
+        def _instructions(ctx: RunContext[DepsT]) -> InstructionPart:
+            del ctx
+            cooldowns = self.get_cooldowns()
+            if cooldowns is None:
+                return InstructionPart(name='delegate_model_cooldowns', content='', on_change='append')
+            unavailable = [
+                f'- `{key}` ({label})'
+                for key, target in self.offered
+                if (label := cooldowns.notice_label(target)) is not None
+            ]
+            if not unavailable:
+                return InstructionPart(name='delegate_model_cooldowns', content='', on_change='append')
+            body = 'Currently quota-exhausted delegation models (do not delegate to these until reset):\n' + '\n'.join(
+                unavailable
+            )
+            return InstructionPart(name='delegate_model_cooldowns', content=body, on_change='append')
+
+        return _instructions

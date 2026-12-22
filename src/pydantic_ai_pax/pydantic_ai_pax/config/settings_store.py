@@ -27,13 +27,64 @@ _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 _JSON_OBJECT: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
 _CHAIN: TypeAdapter[list[str]] = TypeAdapter(list[str])
 # Keep the original IDs on disk so older builds share the same preferences, without loading a second plugin.
-_PLUGIN_NAMES = {'logfire': 'observability', 'workspaces': 'worktrees', 'sandbox': 'workspace'}
+_PLUGIN_NAMES = {
+    'logfire': 'observability',
+    'workspaces': 'worktrees',
+    'sandbox': 'workspace',
+    'cdp_browser': 'browser',
+}
 _STORED_PLUGIN_NAMES = {name: stored for stored, name in _PLUGIN_NAMES.items()}
 _CURRENT_PACKAGE = re.compile(r'^pydantic_ai_pax(?=[.:]|$)')
 """Factories are stored under `pydantic_clai2`, which older builds import too; `PluginSettings` renames it on read."""
 _LOGFIRE_FACTORY = re.compile(r'pydantic_(?:clai2|ai_pax)\.builtin_plugins\.logfire(?::\w+)?')
 _LOGFIRE_SERVICE_NAME = 'logfire-service-name'
 """The `applied_migrations` row recording that a saved Logfire `service_name` left the old default."""
+_SCHEMA: dict[str, str] = {
+    'settings': 'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)',
+    'plugins': 'CREATE TABLE IF NOT EXISTS plugins (id TEXT PRIMARY KEY, declaration TEXT NOT NULL)',
+    'model_settings': 'CREATE TABLE IF NOT EXISTS model_settings (model TEXT PRIMARY KEY, settings_json TEXT NOT NULL)',
+    'models': 'CREATE TABLE IF NOT EXISTS models (name TEXT PRIMARY KEY)',
+    # Older builds ignore pending loads in this separate table, so user_version stays unchanged.
+    'deferred_plugins': (
+        'CREATE TABLE IF NOT EXISTS deferred_plugins (conversation TEXT, plugin TEXT, '
+        'PRIMARY KEY (conversation, plugin))'
+    ),
+    # Older builds never read cleanup preferences, so this table needs no schema version bump.
+    'kept_worktrees': 'CREATE TABLE IF NOT EXISTS kept_worktrees (path TEXT PRIMARY KEY, checkout TEXT NOT NULL)',
+    # Requirement tags sit beside `plugins`, never inside a declaration: older builds validate
+    # declarations strictly and never look at this table. It needs no schema version bump,
+    # which those builds would refuse.
+    'plugin_requirements': (
+        'CREATE TABLE IF NOT EXISTS plugin_requirements (id TEXT PRIMARY KEY, requirements_json TEXT NOT NULL)'
+    ),
+    # The contents `/plugins enable` approved for each project file, by absolute path, sit beside
+    # `plugins` for the same reason: builds that do not check contents never read them.
+    'approved_files': 'CREATE TABLE IF NOT EXISTS approved_files (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL)',
+    # The project-file values `/project approve` approved, by the absolute folder holding `.pax` (or `.clai`) and
+    # `/set` key, sit beside the rest for the same reason: builds that do not ask never read them.
+    'approved_project_settings': (
+        'CREATE TABLE IF NOT EXISTS approved_project_settings (root TEXT NOT NULL, key TEXT NOT NULL, '
+        'value_json TEXT NOT NULL, PRIMARY KEY (root, key))'
+    ),
+    # Fallback chains are their own table for the same reason: builds without chains never read it.
+    'model_chains': 'CREATE TABLE IF NOT EXISTS model_chains (name TEXT PRIMARY KEY, models_json TEXT NOT NULL)',
+    # Accounts hold no secrets: their order, label, and the plugin sign-in that owns them. The
+    # default account's profile is ''.
+    'accounts': (
+        'CREATE TABLE IF NOT EXISTS accounts (provider TEXT NOT NULL, profile TEXT NOT NULL, label TEXT, '
+        'plugin_login TEXT, position INTEGER NOT NULL, PRIMARY KEY (provider, profile))'
+    ),
+    # Folder trust decisions, by the absolute folder they were made for, sit beside the rest for the
+    # same reason. A repository's own files never reach this table: only `/trust` and the trust prompt write it.
+    'workspace_trust': ('CREATE TABLE IF NOT EXISTS workspace_trust (path TEXT PRIMARY KEY, trusted INTEGER NOT NULL)'),
+    # Quota cooldowns sit beside `model_settings`: older builds ignore this table, so user_version stays 1.
+    'model_cooldowns': 'CREATE TABLE IF NOT EXISTS model_cooldowns (model TEXT PRIMARY KEY, resets_at REAL NOT NULL)',
+    # Data migrations are recorded here, not by raising `user_version`: `config.db` is shared with older
+    # installs, which refuse to open any version but 0 and 1. Older builds never read this table.
+    'applied_migrations': 'CREATE TABLE IF NOT EXISTS applied_migrations (name TEXT PRIMARY KEY)',
+}
+"""Every settings table by name; a database missing any is behind and gets the schema transaction."""
+_PLAYWRIGHT_BROWSER_FACTORY = re.compile(r'pydantic_(?:clai2|ai_pax)\.builtin_plugins\.browser(?::\w+)?')
 _EXTENDED_BINDINGS_KEY = 'input.bindings.v2'
 """Companion settings row for binding actions and keys added after v2.78/v2.79, which older builds ignore."""
 MODEL_PREFERENCES = ('model', 'sessions.naming_model', 'run.decision_model')
@@ -83,9 +134,24 @@ def canonical_plugin_id(plugin_id: str) -> str:
     return _PLUGIN_NAMES.get(plugin_id, plugin_id)
 
 
+def _is_retired_playwright_browser(factory: object) -> bool:
+    return isinstance(factory, str) and _PLAYWRIGHT_BROWSER_FACTORY.fullmatch(factory) is not None
+
+
 def canonical_plugin_declarations(plugins: Iterable[PluginSettings]) -> dict[str, PluginSettings]:
-    """Keep declaration order, preferring an explicit current name over its old alias."""
+    """Keep declaration order, preferring an explicit current name over its old alias.
+
+    When both `cdp_browser` and a retired Playwright `browser` declaration exist, `cdp_browser` wins: both
+    built-ins existed side by side before `cdp_browser` became `browser`, and an older build can still write a
+    Playwright `browser` row beside `cdp_browser`.
+    """
     declarations = {plugin.id: plugin for plugin in plugins}
+    if (
+        'cdp_browser' in declarations
+        and (browser := declarations.get('browser')) is not None
+        and _is_retired_playwright_browser(browser.factory)
+    ):
+        del declarations['browser']
     renamed: dict[str, PluginSettings] = {}
     for plugin in declarations.values():
         current = canonical_plugin_id(plugin.id)
@@ -158,58 +224,45 @@ class SettingsStore:
             version = connection.execute('PRAGMA user_version').fetchone()[0]
             if version not in (0, 1):
                 raise ValueError(f'Unsupported settings schema version: {version}')
-            connection.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)')
-            connection.execute('CREATE TABLE IF NOT EXISTS plugins (id TEXT PRIMARY KEY, declaration TEXT NOT NULL)')
-            connection.execute(
-                'CREATE TABLE IF NOT EXISTS model_settings (model TEXT PRIMARY KEY, settings_json TEXT NOT NULL)'
-            )
-            connection.execute('CREATE TABLE IF NOT EXISTS models (name TEXT PRIMARY KEY)')
-            # Older builds never read cleanup preferences, so this table needs no schema version bump.
-            connection.execute(
-                'CREATE TABLE IF NOT EXISTS kept_worktrees (path TEXT PRIMARY KEY, checkout TEXT NOT NULL)'
-            )
-            # Requirement tags sit beside `plugins`, never inside a declaration: older builds validate
-            # declarations strictly and never look at this table. It needs no schema version bump,
-            # which those builds would refuse.
-            connection.execute(
-                'CREATE TABLE IF NOT EXISTS plugin_requirements (id TEXT PRIMARY KEY, requirements_json TEXT NOT NULL)'
-            )
-            # The contents `/plugins enable` approved for each project file, by absolute path, sit beside
-            # `plugins` for the same reason: builds that do not check contents never read them.
-            connection.execute(
-                'CREATE TABLE IF NOT EXISTS approved_files (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL)'
-            )
-            # The project-file values `/project approve` approved, by the absolute folder holding `.pax` (or `.clai`) and
-            # `/set` key, sit beside the rest for the same reason: builds that do not ask never read them.
-            connection.execute(
-                'CREATE TABLE IF NOT EXISTS approved_project_settings (root TEXT NOT NULL, key TEXT NOT NULL, '
-                'value_json TEXT NOT NULL, PRIMARY KEY (root, key))'
-            )
-            # Fallback chains are their own table for the same reason: builds without chains never read it.
-            connection.execute(
-                'CREATE TABLE IF NOT EXISTS model_chains (name TEXT PRIMARY KEY, models_json TEXT NOT NULL)'
-            )
-            # Accounts hold no secrets: their order, label, and the plugin sign-in that owns them. The
-            # default account's profile is ''.
-            connection.execute(
-                'CREATE TABLE IF NOT EXISTS accounts (provider TEXT NOT NULL, profile TEXT NOT NULL, label TEXT, '
-                'plugin_login TEXT, position INTEGER NOT NULL, PRIMARY KEY (provider, profile))'
-            )
-            # Folder trust decisions, by the absolute folder they were made for, sit beside the rest for the
-            # same reason. A repository's own files never reach this table: only `/trust` and the trust prompt write it.
-            connection.execute(
-                'CREATE TABLE IF NOT EXISTS workspace_trust (path TEXT PRIMARY KEY, trusted INTEGER NOT NULL)'
-            )
-            connection.execute('PRAGMA user_version = 1')
-            # Data migrations are recorded here, not by raising `user_version`: `config.db` is shared with older
-            # installs, which refuse to open any version but 0 and 1. Older builds never read this table.
-            connection.execute('CREATE TABLE IF NOT EXISTS applied_migrations (name TEXT PRIMARY KEY)')
-            connection.execute('BEGIN IMMEDIATE')
-            if not connection.execute(
+            self._initialize_schema(connection, version)
+
+    def _initialize_schema(self, connection: sqlite3.Connection, version: int) -> None:
+        """Bring a behind database current: schema transaction, then the Logfire migration.
+
+        An already-current database (version 1, every table, migration row present) returns
+        before either write transaction, so reopening it is read-only. The migration keeps
+        its own transaction, re-checked under the lock so a process that loses a race to
+        record it does not rerun it.
+        """
+        tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        migrated = (
+            'applied_migrations' in tables
+            and connection.execute(
                 'SELECT 1 FROM applied_migrations WHERE name = ?', (_LOGFIRE_SERVICE_NAME,)
-            ).fetchone():
-                _migrate_logfire_service_name(connection)
-                connection.execute('INSERT INTO applied_migrations VALUES (?)', (_LOGFIRE_SERVICE_NAME,))
+            ).fetchone()
+            is not None
+        )
+        if version == 1 and _SCHEMA.keys() <= tables and migrated:
+            return
+        self._create_schema(connection)
+        connection.execute('BEGIN IMMEDIATE')
+        if not connection.execute(
+            'SELECT 1 FROM applied_migrations WHERE name = ?', (_LOGFIRE_SERVICE_NAME,)
+        ).fetchone():
+            _migrate_logfire_service_name(connection)
+            connection.execute('INSERT INTO applied_migrations VALUES (?)', (_LOGFIRE_SERVICE_NAME,))
+
+    @staticmethod
+    def _create_schema(connection: sqlite3.Connection) -> None:
+        """Create every settings table and stamp `user_version`, in one transaction.
+
+        One transaction: in autocommit every CREATE commits (and fsyncs) on its own.
+        """
+        connection.execute('BEGIN IMMEDIATE')
+        for statement in _SCHEMA.values():
+            connection.execute(statement)
+        connection.execute('PRAGMA user_version = 1')
+        connection.commit()
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
@@ -428,6 +481,22 @@ class SettingsStore:
             if key == 'input.bindings':
                 connection.execute('DELETE FROM settings WHERE key = ?', (_EXTENDED_BINDINGS_KEY,))
 
+    def defer_plugin(self, conversation: str, plugin: str) -> None:
+        """Remember a mid-conversation load even before the next request records it."""
+        with self._connect() as connection:
+            connection.execute('INSERT OR IGNORE INTO deferred_plugins VALUES (?, ?)', (conversation, plugin))
+
+    def clear_deferred_plugins(self, conversation: str) -> None:
+        """Forget plugin modes when a conversation is deleted or its ID reused."""
+        with self._connect() as connection:
+            connection.execute('DELETE FROM deferred_plugins WHERE conversation = ?', (conversation,))
+
+    def deferred_plugins(self, conversation: str) -> frozenset[str]:
+        """Plugins loaded after this conversation began."""
+        with self._connect() as connection:
+            rows = connection.execute('SELECT plugin FROM deferred_plugins WHERE conversation = ?', (conversation,))
+            return frozenset(row[0] for row in rows)
+
     def plugins(self) -> list[PluginSettings]:
         """Return declarations in stable identifier order without importing code."""
         with self._connect() as connection:
@@ -463,6 +532,8 @@ class SettingsStore:
             old = connection.execute('SELECT declaration FROM plugins WHERE id = ?', (declared_id,)).fetchone()
             if old is not None and not overwrite:
                 raise ValueError(f'Plugin {current_id} already exists; it has not been changed.')
+            if not plugin.enabled:
+                connection.execute('DELETE FROM deferred_plugins WHERE plugin = ?', (current_id,))
             saved = _saved_declaration(old[0]) if old is not None else {}
             # Tags without a declaration were left by a build that deleted it without knowing this table,
             # and tags on another factory's declaration describe that plugin, not this one.
@@ -539,6 +610,7 @@ class SettingsStore:
         current_id = canonical_plugin_id(plugin_id)
         stored_id = _stored_plugin_id(current_id)
         with self._connect() as connection:
+            connection.execute('DELETE FROM deferred_plugins WHERE plugin = ?', (current_id,))
             connection.execute('DELETE FROM plugins WHERE id IN (?, ?)', (current_id, stored_id))
             connection.execute('DELETE FROM plugin_requirements WHERE id IN (?, ?)', (current_id, stored_id))
 
@@ -627,6 +699,26 @@ class SettingsStore:
                 (model, _JSON_OBJECT.dump_json(settings).decode()),
             )
 
+    def model_cooldowns(self) -> dict[str, float]:
+        """Persisted quota cooldown reset timestamps by model ID."""
+        with self._connect() as connection:
+            rows = connection.execute('SELECT model, resets_at FROM model_cooldowns').fetchall()
+        return {model: float(resets_at) for model, resets_at in rows}
+
+    def save_model_cooldown(self, model: str, resets_at: float) -> None:
+        """Persist a model's quota cooldown reset timestamp."""
+        with self._connect() as connection:
+            connection.execute(
+                'INSERT INTO model_cooldowns VALUES (?, ?) '
+                'ON CONFLICT(model) DO UPDATE SET resets_at = excluded.resets_at',
+                (model, float(resets_at)),
+            )
+
+    def clear_model_cooldown(self, model: str) -> None:
+        """Remove any persisted quota cooldown for `model`."""
+        with self._connect() as connection:
+            connection.execute('DELETE FROM model_cooldowns WHERE model = ?', (model,))
+
     @property
     def plugins_dir(self) -> Path:
         """Folder scanned for drop-in plugins, next to the settings database."""
@@ -634,11 +726,23 @@ class SettingsStore:
 
 
 def _declared_plugin_id(connection: sqlite3.Connection, plugin_id: str) -> str:
-    """The row `plugins()` reads for a plugin: its current ID over the legacy alias new rows are stored under."""
+    """The row `plugins()` reads for a plugin: its current ID over the legacy alias new rows are stored under.
+
+    Matches `canonical_plugin_declarations`: when both `cdp_browser` and a retired Playwright `browser` row exist,
+    `cdp_browser` is the active row.
+    """
     current_id = canonical_plugin_id(plugin_id)
     stored_id = _stored_plugin_id(current_id)
-    row = connection.execute('SELECT 1 FROM plugins WHERE id = ?', (current_id,)).fetchone()
-    return current_id if row is not None else stored_id
+    row = connection.execute('SELECT declaration FROM plugins WHERE id = ?', (current_id,)).fetchone()
+    if row is None:
+        return stored_id
+    if (
+        current_id == 'browser'
+        and _is_retired_playwright_browser(_saved_declaration(row[0]).get('factory'))
+        and connection.execute('SELECT 1 FROM plugins WHERE id = ?', (stored_id,)).fetchone() is not None
+    ):
+        return stored_id
+    return current_id
 
 
 def _model_in_use(connection: sqlite3.Connection, name: str) -> bool:
