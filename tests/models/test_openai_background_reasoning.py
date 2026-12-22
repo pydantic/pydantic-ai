@@ -15,7 +15,7 @@ import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from typing import Any, cast, get_args, get_type_hints
 
 import pytest
 from cassetter import Cassette, RecordMode
@@ -54,13 +54,14 @@ from .test_openai_responses import _function_call_item, _text_response, _trackin
 with try_import() as imports_successful:
     from openai import AsyncAzureOpenAI
     from openai.types import responses as resp
-    from openai.types.responses import ResponseFunctionWebSearch
+    from openai.types.responses import ResponseFunctionWebSearch, ResponseFunctionWebSearchParam
     from openai.types.responses.response_function_web_search import ActionSearch
     from openai.types.responses.response_output_message import ResponseOutputMessage
     from openai.types.responses.response_output_text import ResponseOutputText
     from openai.types.responses.response_reasoning_item import ResponseReasoningItem
 
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+    from pydantic_ai.models.openai._responses_model import _WEB_SEARCH_STATUSES  # pyright: ignore[reportPrivateUsage]
     from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.openai import OpenAIProvider
@@ -1194,12 +1195,6 @@ async def test_signed_empty_reasoning_not_sent_by_id_at_any_age(allow_model_requ
 
 def test_expired_web_search_statuses_match_sdk_literal():
     """The expired-replay status set stays equal to the SDK's web-search status Literal."""
-    from typing import get_args, get_type_hints
-
-    from openai.types.responses import ResponseFunctionWebSearchParam
-
-    from pydantic_ai.models.openai._responses_model import _WEB_SEARCH_STATUSES  # pyright: ignore[reportPrivateUsage]
-
     assert set(_WEB_SEARCH_STATUSES) == set(get_args(get_type_hints(ResponseFunctionWebSearchParam)['status']))
 
 

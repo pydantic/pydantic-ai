@@ -21,8 +21,6 @@ from typing import (
     Self,
     assert_never,
     cast,
-    get_args,
-    get_type_hints,
     overload,
 )
 
@@ -281,10 +279,14 @@ if TYPE_CHECKING:
 
 _OPENAI_BACKGROUND_POLL_INTERVAL = 2.0
 
-# Derived from the SDK's web-search status Literal; the annotation is the same literal set, and a
-# test pins the two equal so an SDK change fails CI until this is updated.
-_WEB_SEARCH_STATUSES: tuple[Literal['in_progress', 'searching', 'completed', 'failed', 'incomplete'], ...] = get_args(
-    get_type_hints(responses.ResponseFunctionWebSearchParam)['status']
+# The statuses the SDK accepts for a web search; a test pins this tuple equal to the SDK's
+# Literal so an SDK change fails CI until this is updated.
+_WEB_SEARCH_STATUSES: tuple[Literal['in_progress', 'searching', 'completed', 'failed', 'incomplete'], ...] = (
+    'in_progress',
+    'searching',
+    'completed',
+    'failed',
+    'incomplete',
 )
 
 
@@ -3879,24 +3881,20 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 tool_search_output['id'] = output_id
             context.openai_messages.append(tool_search_output)
         elif should_send_item_id:  # pragma: no branch
-            self._stamp_recorded_native_status(item, response_context)
-
-    def _stamp_recorded_native_status(
-        self, item: NativeToolReturnPart, response_context: _ResponsesMapModelResponseContext
-    ) -> None:
-        """Stamp a builtin tool item's status from its recorded return, exactly as recorded.
-
-        Image generation and MCP results need no status sent back, just the fields off of the
-        `NativeToolCallPart`.
-        """
-        status = item.content.get('status') if _is_str_dict(item.content) else None
-        kind_to_item = {
-            CodeExecutionTool.kind: response_context.code_interpreter_item,
-            WebSearchTool.kind: response_context.web_search_item,
-            FileSearchTool.kind: response_context.file_search_item,
-        }
-        if status and (builtin_item := kind_to_item.get(item.tool_name)) is not None:
-            builtin_item['status'] = status
+            status = item.content.get('status') if _is_str_dict(item.content) else None
+            kind_to_item = {
+                CodeExecutionTool.kind: response_context.code_interpreter_item,
+                WebSearchTool.kind: response_context.web_search_item,
+                FileSearchTool.kind: response_context.file_search_item,
+            }
+            if status and (builtin_item := kind_to_item.get(item.tool_name)) is not None:
+                builtin_item['status'] = status
+            elif item.tool_name == ImageGenerationTool.kind:
+                # Image generation result does not need to be sent back, just the `id` off of `NativeToolCallPart`.
+                pass
+            elif item.tool_name.startswith(MCPServerTool.kind):
+                # MCP call result does not need to be sent back, just the fields off of `NativeToolCallPart`.
+                pass
 
     def _map_response_thinking_part(
         self,
