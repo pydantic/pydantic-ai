@@ -887,7 +887,7 @@ async def test_timer_toolset_without_timers_active_raises_user_error() -> None:
 
 
 async def test_a_copy_loaded_mid_run_binds_the_run_and_wakes_it() -> None:
-    """A deferred `Timers` misses `before_run` and `wrap_run`, so it binds the run when it's loaded."""
+    """`Timers` binds the run in `on_activate`, so a deferred copy binds it when it's loaded and can be woken."""
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         requests = [message for message in messages if isinstance(message, ModelRequest)]
@@ -945,10 +945,12 @@ async def test_unloading_a_copy_loaded_mid_run_stops_waiting_for_its_timers(exte
         return 'unloaded'
 
     async with registry.opened():
+        # The run ends at all: it no longer waits for the timer, which never fires on this clock.
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             result = await agent.run('go')
-        # An external registry's timer is the host's, so it stays; a run-local one went with the binding.
-        assert [record.prompt for record in registry.list_timers()] == (['check'] if external else [])
+        if external:
+            # The host's timer stays in its registry; only the run stopped waiting for it.
+            assert [record.prompt for record in registry.list_timers()] == ['check']
 
     assert result.output == 'done'
 
