@@ -900,6 +900,9 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         - `RetryPromptPart` is dumped as the part it always meant, so a tool-bound one becomes a
           `ToolMessage` and reloads as a `ToolReturnPart` with `outcome='retried'`, and a tool-less
           one takes the `RetryFeedbackPart` path above.
+        - A `SystemPromptPart` with a `context_id` or `dynamic_ref` is dumped as its own `SystemMessage`, with
+          both in its `encrypted_value`, from `ag_ui_version='0.1.11'`. Below that it's merged into the
+          shared `SystemMessage` and reloads without them.
         - Each `UserPromptPart` is dumped as its own `UserMessage`, so a request's prompts reload as the
           same separate parts rather than merged into one.
         - A `NativeToolReturnPart` is always emitted directly after its `NativeToolCallPart`, so any

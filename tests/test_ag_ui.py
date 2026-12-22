@@ -81,7 +81,13 @@ from pydantic_ai import (
 from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
 from pydantic_ai._run_context import RunContext, get_current_run_context
 from pydantic_ai.agent import Agent, AgentRunResult
-from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, WrapModelRequestHandler
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    PrepareTools,
+    ReinjectSystemPrompt,
+    WrapModelRequestHandler,
+)
 from pydantic_ai.computer_use import COMPUTER_KIND, ComputerCallPart
 from pydantic_ai.durable_exec import JSON_CODEC
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ToolFailed, UserError
@@ -15785,3 +15791,113 @@ async def test_builtin_tool_search_return_from_previous_request() -> None:
             },
         ]
     )
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.parametrize('manage_system_prompt', ['server', 'client'])
+async def test_appending_system_prompt_keeps_its_identity_through_client_held_history(
+    manage_system_prompt: Literal['server', 'client'],
+) -> None:
+    """An `on_change='append'` system prompt keeps its link to its function when the client holds the history (#19349).
+
+    The client sends back request 1's messages as `dump_messages` wrote them, with the prompt's `context_id` and
+    `dynamic_ref` in its own `SystemMessage`'s `encrypted_value`. With `manage_system_prompt='client'` (and
+    `ReinjectSystemPrompt`, so the agent's prompt is sent at all), the reloaded statement is still the prompt's, so
+    its changed value is appended as its replacement. With `'server'`, the reloaded copy is recognized as a stale
+    rendering of the agent's own prompt and replaced by the current one, rather than sent to the model as user text.
+    """
+    sent: list[list[ModelMessage]] = []
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        sent.append(messages)
+        yield 'Noted.'
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_function, profile=ModelProfile(supports_inline_system_prompts=True)),
+        deps_type=str,
+        capabilities=[ReinjectSystemPrompt()] if manage_system_prompt == 'client' else [],
+    )
+
+    @agent.system_prompt(on_change='append')
+    def user_name(ctx: RunContext[str]) -> str:
+        return f"The user's name is {ctx.deps}."
+
+    async def turn(messages: list[Message], deps: str) -> list[ModelMessage]:
+        adapter = AGUIAdapter(
+            agent=agent,
+            run_input=create_input(*messages),
+            manage_system_prompt=manage_system_prompt,
+            ag_ui_version='0.1.11',
+        )
+        results: list[AgentRunResult[str]] = []
+        async for _ in adapter.encode_stream(adapter.run_stream(deps=deps, on_complete=results.append)):
+            pass
+        [result] = results
+        return result.all_messages()
+
+    def model_view(messages: list[ModelMessage]) -> list[tuple[str, str]]:
+        return [
+            (part.part_kind, part.content)
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, SystemPromptPart | UserPromptPart) and isinstance(part.content, str)
+        ]
+
+    def statements(messages: list[ModelMessage]) -> list[tuple[str, str | None, str | None]]:
+        return [
+            (part.content, part.context_id, part.dynamic_ref)
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, SystemPromptPart)
+        ]
+
+    first = await turn([UserMessage(id='u1', content='Hi!')], 'Frank')
+    dumped = AGUIAdapter.dump_messages(first, ag_ui_version='0.1.11')
+    identity = {'context_id': 'system_prompt:user_name', 'dynamic_ref': user_name.__qualname__}
+    assert [
+        (message.content, json.loads(message.encrypted_value or 'null'))
+        for message in dumped
+        if isinstance(message, SystemMessage)
+    ] == [("The user's name is Frank.", {'pydantic_ai': {'system_prompt': identity}})]
+
+    second_input = [*dumped, UserMessage(id='u2', content='Hi again!')]
+    rule = (
+        'A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced '
+        'again.'
+    )
+    if manage_system_prompt == 'client':
+        second = await turn(second_input, 'Bob')
+        # The statement the client sent back keeps its identity, and the change is appended after it.
+        assert statements(second) == [
+            ("The user's name is Frank.", 'system_prompt:user_name', user_name.__qualname__),
+            ("The user's name is Bob.", 'system_prompt:user_name', user_name.__qualname__),
+        ]
+        assert model_view(sent[-1]) == [
+            (
+                'system-prompt',
+                f'<pyai:context id="system_prompt:user_name">\nThe user\'s name is Frank.\n</pyai:context>\n{rule}',
+            ),
+            ('user-prompt', 'Hi!'),
+            ('system-prompt', '<pyai:context id="system_prompt:user_name">\nThe user\'s name is Bob.\n</pyai:context>'),
+            ('user-prompt', 'Hi again!'),
+        ]
+    else:
+        # The client's copy is still a client-sent system message, so it's lowered with the usual warning.
+        with pytest.warns(UserWarning, match='System prompts in the client-submitted messages were lowered'):
+            second = await turn(second_input, 'Bob')
+        # Its `dynamic_ref` marks it as a rendering of the agent's own prompt, so the current rendering replaces it.
+        assert statements(second) == [
+            ("The user's name is Bob.", 'system_prompt:user_name', user_name.__qualname__),
+        ]
+        assert model_view(sent[-1]) == [
+            (
+                'system-prompt',
+                f'<pyai:context id="system_prompt:user_name">\nThe user\'s name is Bob.\n</pyai:context>\n{rule}',
+            ),
+            ('user-prompt', 'Hi!'),
+            ('user-prompt', 'Hi again!'),
+        ]
+        # The stale copy doesn't reach the model in any form, framed user text included.
+        assert 'Frank' not in repr(sent[-1])
