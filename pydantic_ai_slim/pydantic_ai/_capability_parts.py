@@ -32,7 +32,6 @@ from ._framing import (
     resembles_frame,
 )
 from ._system_voice import system_voice
-from ._utils import replace_no_init
 from .exceptions import UserError
 from .messages import (
     _FRAME_PLACEHOLDER,  # pyright: ignore[reportPrivateUsage]
@@ -156,8 +155,7 @@ def demote_operator_lookalike_state(part: StatePart, capability_id: str) -> Stat
 def _demoted_source(source: CapabilityPartSource, capability_id: str) -> CapabilityPartSource:
     match source:
         case WorkspaceSource():
-            # Frozen, with no generated `__init__`: copied with its fields set the way `from_workspace` sets them.
-            return replace_no_init(source, authority='none')
+            return source.lowered('none')
         case _:
             return CapabilitySource(capability_id, authority='none')
 
