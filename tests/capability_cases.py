@@ -497,7 +497,7 @@ ECHO_STEPS = DurableSteps(
     aws_lambda=('function_toolset__echo.call_tool:echo',),
     absurd=('function_toolset__echo.call_tool:echo',),
     pgtask=('function_toolset__echo.call_tool:echo',),
-    azure_durable_task=('function_toolset__echo.call_tool:echo',),
+    azure_durable_task=('function_toolset__echo.call_tool',),
 )
 """What a call to the `echo` tool records under each durable engine: `echo` does no I/O, so only the activity Temporal
 runs it in, the task Prefect does, the step AWS Lambda, Absurd and pgtask do, and the activity Azure Durable Task

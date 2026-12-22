@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from pydantic_ai.durable_exec._support import Recovery, Support, fell_back
+from pydantic_ai.durable_exec._support import Recovery, Support
 
 __all__ = ('RECOVERY', 'SUPPORT')
 
@@ -28,6 +28,18 @@ SUPPORT: Mapping[str, Support] = {
     'BackgroundTools.runs_in_background': Support('supported'),
     'BackgroundTools.reports_in_call_order': Support('supported'),
     'BackgroundTools.survives_approval_wait': Support('refused', _PLAIN_HANDLER, match=_PLAIN_HANDLER_REFUSED),
+    'CodeMode': Support(
+        'refused',
+        'a snippet in orchestrator code has no time limit, so each turn needs an activity of its own, which takes '
+        '`monty_sandbox` set to a Monty server that stores sessions',
+        match="`CodeMode` can't run snippets in this Azure Durable Task orchestration",
+    ),
+    'Freehand': Support(
+        'broken',
+        'adopting an edited transcript parses it on a worker thread, which orchestrator code refuses',
+        match=r'returned UserError: Agent code awaited non-durable work inside a Durable Task orchestration',
+        issue=19458,
+    ),
     'IPythonCodeMode': Support(
         'refused',
         "it refuses durable execution, as an engine can't replay a kernel's state",
@@ -35,11 +47,11 @@ SUPPORT: Mapping[str, Support] = {
         issue=14494,
     ),
     'ModelFallback': Support(
-        'limited',
-        "the fallback model's request is an activity of its own, named after that model, in place of one of the "
-        "agent model's",
-        check=fell_back('model.request', 'model.request.conformance:fallback'),
-        issue=15912,
+        'broken',
+        "a failed model request reaches the orchestrator as `TaskFailedError`, not as the model's error, so "
+        "`FallbackModel` doesn't fall back",
+        match=r'TaskFailedError: \w+: Activity task #\d+ failed: the step model is unavailable',
+        issue=13318,
     ),
     'Timers': Support(
         'refused',

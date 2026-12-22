@@ -105,9 +105,10 @@ class AzureDurableTaskEngine:
         return AzureDurableTaskDurability[None]()
 
     async def run(self, agent: Agent[None, str], prompt: str) -> EngineRun:
-        self.registrations.close()
+        # Registering starts, and closing stops, the thread the activities' event loop runs on, which blocks.
+        await anyio.to_thread.run_sync(self.registrations.close)
         worker = InMemoryWorker()
-        self.registrations.enter_context(registered_agent(worker, agent))
+        await anyio.to_thread.run_sync(self.registrations.enter_context, registered_agent(worker, agent))
         results: list[AgentRunResult[str]] = []
         orchestrator = agent_orchestrator(agent, prompt, deps=None, results=results)
         worker.add_orchestrator(orchestrator)
