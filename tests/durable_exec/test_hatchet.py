@@ -1623,6 +1623,7 @@ async def test_run_scoped_goal_subclass_not_taken_by_a_run_recorded_before_it(
     assert 'Write a haiku about penguins.' in goal_section
     assert 'Calculate the invoice total for PO-17.' not in goal_section
 
+    calls_before_reset = len(scenario.calls)
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
     log = sorted(await durable_event_log(app.hatchet, task_run.external_id), key=lambda entry: entry.node_id)
@@ -1630,6 +1631,14 @@ async def test_run_scoped_goal_subclass_not_taken_by_a_run_recorded_before_it(
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
     assert outputs['pydantic_ai_test_run_scoped_goal_subclass'] == first
+    # The replay regenerates the reminder inline (it is no durable operation), so its prompts are recorded
+    # anew: each must still name the window goal the run recorded before the patch.
+    replay_prompts = scenario.calls[calls_before_reset:]
+    assert replay_prompts
+    for prompt in replay_prompts:
+        replay_goal_section = prompt.split('Recent activity:')[0]
+        assert 'Write a haiku about penguins.' in replay_goal_section
+        assert 'Calculate the invoice total for PO-17.' not in replay_goal_section
 
 
 async def test_run_scoped_goal_hook_not_taken_by_a_run_recorded_before_it(app: App, monkeypatch: pytest.MonkeyPatch):
@@ -1658,6 +1667,7 @@ async def test_run_scoped_goal_hook_not_taken_by_a_run_recorded_before_it(app: A
     assert 'Write a haiku about penguins.' in goal_section
     assert 'Calculate the invoice total for PO-17.' not in goal_section
 
+    calls_before_reset_hook = len(scenario.calls)
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
     log = sorted(await durable_event_log(app.hatchet, task_run.external_id), key=lambda entry: entry.node_id)
@@ -1665,6 +1675,14 @@ async def test_run_scoped_goal_hook_not_taken_by_a_run_recorded_before_it(app: A
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
     assert outputs['pydantic_ai_test_run_scoped_goal_hook'] == first
+    # The replay calls the reminder inline again (it is no durable operation), so its prompts are recorded
+    # anew: each must still name the window goal the run recorded before the patch.
+    replay_prompts = scenario.calls[calls_before_reset_hook:]
+    assert replay_prompts
+    for prompt in replay_prompts:
+        replay_goal_section = prompt.split('Recent activity:')[0]
+        assert 'Write a haiku about penguins.' in replay_goal_section
+        assert 'Calculate the invoice total for PO-17.' not in replay_goal_section
 
 
 async def test_replay_patch_added_before_a_recorded_marker_is_not_taken(app: App, monkeypatch: pytest.MonkeyPatch):
