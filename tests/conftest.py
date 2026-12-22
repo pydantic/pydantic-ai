@@ -5,6 +5,7 @@ import asyncio
 import dataclasses
 import importlib.util
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -1260,6 +1261,25 @@ def ignore_deprecated_models_in_recordings(record_mode: str | None) -> None:
 @pytest.fixture(autouse=True)
 def replay_deprecated_models(request: pytest.FixtureRequest) -> None:
     ignore_deprecated_models_in_recordings(request.config.getoption('record_mode'))
+
+
+def drop_root_log_handlers_on_closed_streams() -> None:
+    """Remove the root logger's handlers whose stream is closed, which can never write a record again.
+
+    Importing `prefect.main` adds a console handler to the root logger that writes to whatever `sys.stderr` is
+    then. When a test that uses `capsys`, or runs an in-process pytest session, is the first to import Prefect,
+    that is a capture stream closed when the test ends, and every later warning that reaches the root logger
+    prints a `--- Logging error ---` traceback into the `sys.stderr` of whichever test is running.
+    """
+    for handler in logging.root.handlers[:]:
+        if getattr(getattr(handler, 'stream', None), 'closed', False):
+            logging.root.removeHandler(handler)
+
+
+@pytest.fixture(autouse=True)
+def no_root_log_handlers_on_closed_streams() -> Iterator[None]:
+    yield
+    drop_root_log_handlers_on_closed_streams()
 
 
 @pytest.fixture
