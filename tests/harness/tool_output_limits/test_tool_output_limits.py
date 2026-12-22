@@ -129,6 +129,9 @@ def _make_ctx(
         # The run's capability state, which the hook keeps its spill names in, taken from a hand-built `RunContext`.
         _run_state: object = dataclasses.field(default_factory=_fresh_capability_state)
         instrumentation: _UntracedInstrumentation = dataclasses.field(default_factory=_UntracedInstrumentation)
+        # No resolved capabilities, like a context outside an instrumented run: the summarizer follows the global
+        # instrumentation.
+        root_capability: None = None
 
         def tool_name_for_kind(self, kind: object) -> str | None:
             return None

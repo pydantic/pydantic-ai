@@ -246,6 +246,9 @@ def _make_ctx(
         conversation_id: str | None = None
         tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
         trace_include_content: bool = False
+        # No resolved capabilities, like a context outside an instrumented run: the summarizer follows the global
+        # instrumentation.
+        root_capability: None = None
         # Like a context outside an agent run's event stream, so no compaction events are emitted.
         _event_stream_buffer: None = None
         # A declared field, like the real `RunContext`: a strategy reached from
