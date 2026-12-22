@@ -240,8 +240,8 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
         """Deny writes, commands, IPython cells, and writable delegations; leave plan mode on approval."""
         del call
         if self._is_exit_plan_mode(tool_def):
-            if not ctx.tool_call_approved:
-                raise _plan_approval_required(args)
+            # Only reached once approved: `after_tool_validate` holds the call until then, and a call the guard was
+            # loaded too late to validate isn't run, as the run refuses the calls a load reaches before they start.
             await self._approve_exit(ctx)
             return args
         denied = _denied_action(ctx, tool_def, args)

@@ -132,7 +132,9 @@ def prompt_of(messages: Sequence[ModelMessage]) -> str:
         for message in reversed(messages)
         if isinstance(message, ModelRequest)
         for part in reversed(message.parts)
-        if isinstance(part, UserPromptPart) and isinstance(part.content, str) and not part.content.startswith('<system>')
+        if isinstance(part, UserPromptPart)
+        and isinstance(part.content, str)
+        and not part.content.startswith('<system>')
     )
 
 
