@@ -1573,7 +1573,7 @@ agent = Agent('test', deps_type=int)
 
 
 @agent.tool
-def ctx_tool(x: int, ctx: Ctx) -> int:  # pragma: no cover
+def ctx_tool(x: int, ctx: Ctx) -> int:
     return x
     """)
 

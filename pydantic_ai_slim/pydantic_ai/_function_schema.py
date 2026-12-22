@@ -29,9 +29,9 @@ from ._utils import (
     await_maybe,
     check_object_json_schema,
     is_async_callable,
+    is_call_ctx,
     is_list,
     is_model_like,
-    is_run_context_annotation,
     is_str_dict,
     run_in_executor,
     takes_run_context,
@@ -1306,11 +1306,6 @@ def extract_return_schema_type(return_annotation: Any, function: Callable[..., A
         inner_type = type_args[0] if type_args else Any
         return inner_type
     return return_annotation
-
-
-def is_call_ctx(annotation: Any) -> bool:
-    """Return whether the annotation is the `RunContext` class, parameterized or not."""
-    return is_run_context_annotation(annotation)
 
 
 def find_typed_parameter(

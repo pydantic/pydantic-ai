@@ -3192,3 +3192,32 @@ def drop_first(ctx: RunContext[None], messages: list[ModelMessage]) -> list[Mode
         match=r"Unable to resolve the type annotations of 'drop_first': name 'RunContext' is not defined\.",
     ):
         await agent.run('Hello')
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+async def test_history_processor_with_unresolvable_type_alias(
+    function_model: FunctionModel, create_module: Callable[[str], Any]
+):
+    """A processor whose message type is an alias with an unresolvable value still runs.
+
+    The alias is not a `RunContext`, and its value cannot be resolved because `ModelMessage` is
+    imported only under `if TYPE_CHECKING:`, so the processor keeps being called with just the
+    messages, as it was before aliases were unwrapped when checking for `RunContext`.
+    """
+    mod = create_module("""
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pydantic_ai import ModelMessage
+
+type History = list[ModelMessage]
+
+
+def keep_recent(messages: History) -> History:
+    return messages[-5:]
+""")
+    agent = Agent(function_model, capabilities=[ProcessHistory(mod.keep_recent)])
+
+    result = await agent.run('Hello')
+
+    assert result.output == 'Provider response'

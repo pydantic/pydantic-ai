@@ -1135,10 +1135,10 @@ def takes_run_context(callable_obj: Callable[..., Any]) -> bool:
     first_param_type = get_first_param_type(callable_obj)
     if first_param_type is None:
         return False
-    return is_run_context_annotation(first_param_type)
+    return is_call_ctx(first_param_type)
 
 
-def is_run_context_annotation(annotation: Any) -> bool:
+def is_call_ctx(annotation: Any) -> bool:
     """Return whether the annotation is `RunContext`, parameterized or through a type alias."""
     from ._run_context import RunContext
 
@@ -1147,7 +1147,10 @@ def is_run_context_annotation(annotation: Any) -> bool:
         if id(alias) in seen_aliases:  # A circular alias never resolves to a concrete type.
             return False
         seen_aliases.add(id(alias))
-        annotation = alias.__value__
+        try:
+            annotation = alias.__value__
+        except NameError:  # An alias whose value can't be resolved is not a `RunContext`.
+            return False
     return annotation is RunContext or get_origin(annotation) is RunContext
 
 
