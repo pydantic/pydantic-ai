@@ -9,10 +9,11 @@ resetting its durable task to a branch after the first few recorded child tasks,
 `tests/harness/_durable_cases.py` lists the same suite under the other engines.
 
 Unlike the in-process engines (AWS Lambda's `FakeDurableContext`, Azure Durable Task's `InMemoryWorker`), Hatchet
-has no in-memory worker, so this suite drives a real embedded engine: it registers each case's agent on a worker of
-its own (Hatchet registers a worker's tasks before it starts, so a per-case agent needs a per-case worker) and waits
-for the engine to serve the run. That bends the suite's "start the engine once per class, no real waits" guidance
-(`durable_exec/AGENTS.md`), which an in-memory Hatchet worker (#16507) would restore.
+has no in-memory worker, so this suite drives a real embedded engine. A Hatchet worker registers its tasks with the
+engine when it starts and runs them in a child process it spawns, and it can't register more afterwards, so the
+suite starts a worker of its own for each case, with that case's agent's tasks (hence the `subprocess` mark). The
+worker is created and started off the event loop, as creating one touches `multiprocessing`, which blocks. The
+agent's name identifies the case, so its durable task and child tasks get names of their own.
 
 The ordered unit names come from the workflow run's task tree (`aio_get_details(...).tasks`), whose child
 `V1TaskSummary.display_name` is each child task's operation name; the durable event log only numbers the entries by
@@ -21,11 +22,12 @@ The ordered unit names come from the workflow run's task tree (`aio_get_details(
 
 from __future__ import annotations
 
+import asyncio
 import threading
-import uuid
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
+from uuid import uuid4
 
 import anyio.to_thread
 import pytest
@@ -40,11 +42,18 @@ from ._durable_cases import BuiltInEngineSuite, suite_cases
 
 pytest.importorskip('hatchet_sdk')
 
-from hatchet_sdk import DurableContext, Hatchet, Worker
+from hatchet_sdk import ClientConfig, DurableContext, Hatchet, Worker, embedded
+from hatchet_sdk.config import EmbeddedHatchetConfig
 
 from pydantic_ai.durable_exec.hatchet import HatchetDurability
 
 from ..durable_exec.hatchet_worker import Prompt, durable_event_log, finished_in_olap, start
+
+@dataclass
+class _Result:
+    """Stands in for an `AgentRunResult` so `_engine_run` reads `.output` the same way for a run and a recovery."""
+
+    output: str
 
 
 @dataclass
@@ -55,6 +64,14 @@ class _Run:
     task_external_id: str
     agent: Agent[None, str]
     result: _Result | BaseException
+
+
+@dataclass
+class _WorkerHandle:
+    """A running Hatchet worker and the thread its event loop runs on."""
+
+    worker: Worker
+    thread: threading.Thread
 
 
 def _agent_durability(agent: Agent[None, str]) -> HatchetDurability[None]:
@@ -71,39 +88,41 @@ class HatchetEngine:
     hatchet: Hatchet
     name: str = 'hatchet'
     latest: _Run | None = None
-    """The latest run, the only one the suite recovers: its worker stays up until the next run starts."""
-    _worker: Worker | None = None
-    _thread: threading.Thread | None = None
-    _durability: HatchetDurability[None] | None = None
+    """The latest run, the only one the suite recovers; its worker stays up until the next run starts."""
+    _handle: _WorkerHandle | None = field(default=None)
 
     def durability(self) -> HatchetDurability[None]:
-        durability = self._durability = HatchetDurability[None](self.hatchet)
-        return durability
+        return HatchetDurability[None](self.hatchet)
 
     async def run(self, agent: Agent[None, str], prompt: str) -> EngineRun:
-        await self._stop_worker()
+        assert agent.name is not None
         durability = _agent_durability(agent)
-
-        name = f'suite_{uuid.uuid4().hex}'
+        name = agent.name
 
         @self.hatchet.durable_task(name=name, input_validator=Prompt)
         async def run_agent(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
             result = await agent.run(input.prompt)
             return {'output': result.output}
 
-        await self._start_worker(name, [run_agent, *durability.workflows])
+        workflows = [run_agent, *durability.workflows]
+        # Creating and starting a worker touches `multiprocessing` and installs signal handlers, which block, so the
+        # previous worker is stopped and the new one started off the event loop.
+        await anyio.to_thread.run_sync(self._restart_worker, workflows)
+
+        _DISPATCHED.clear()
         ref = await start(run_agent, prompt)
         await finished_in_olap(self.hatchet, ref.workflow_run_id)
         task_external_id = await self._task_external_id(ref.workflow_run_id)
-        result: AgentRunResult[str] | _Result | BaseException
+        result: _Result | BaseException
         try:
             # A refusal (`IPythonCodeMode`, `Timers`) surfaces as the durable task's failure, which the suite reads
             # as the run's output and matches against the cell's `Support`, so it's returned, not raised.
             result = _Result((await ref.aio_result())['output'])
         except Exception as error:
             result = _unwrap(error)
+        dispatched = list(_DISPATCHED)
         run = self.latest = _Run(ref.workflow_run_id, task_external_id, agent, result)
-        return await self._engine_run(run)
+        return self._engine_run(run, dispatched)
 
     async def recover(self, run: EngineRun, *, after: int | None = None) -> EngineRun:
         """Reset the durable task to a branch and replay it, as Hatchet does after a crash.
@@ -116,38 +135,42 @@ class HatchetEngine:
         log = sorted(await durable_event_log(self.hatchet, started.task_external_id), key=lambda e: e.node_id)
         runs = [entry.node_id for entry in log if entry.kind.value == 'RUN']
         node_id = (log[-1].node_id + 1) if after is None else (runs[after - 1] + 1 if after else runs[0])
+        _DISPATCHED.clear()
         await self.hatchet.runs.aio_reset_durable_task(started.task_external_id, node_id=node_id, branch_id=1)
         outputs = await self.hatchet.runs.get_run_ref(started.workflow_run_id).aio_result()
-        key = next(iter(outputs))
-        started.result = _Result(outputs[key]['output'])  # type: ignore[assignment]
-        return await self._engine_run(started)
+        # The workflow run's result maps each task to its output; the durable task is the only top-level one.
+        (durable_output,) = [value for value in outputs.values() if isinstance(value, dict) and 'output' in value]
+        started.result = _Result(durable_output['output'])
+        return self._engine_run(started, list(_DISPATCHED))
 
-    async def _engine_run(self, run: _Run) -> EngineRun:
-        units, failed = await self._units(run.workflow_run_id)
+    def _engine_run(self, run: _Run, dispatched: list[tuple[str, bool]]) -> EngineRun:
+        """An `EngineRun` from what the durable task dispatched: each operation call is one recorded child task.
+
+        Hatchet exposes no per-child-task names through its run APIs (the task tree and task runs hold only the
+        durable task, and the event log numbers entries by `node_id` under the durable task's display name), so the
+        units are recorded in process as each operation is dispatched — see `_install_dispatch_recorder`. A replay re-runs the
+        durable task's code, dispatching each operation again (served from the log), so recovery records the same.
+        """
+        prefix = f'{run.agent.name}__'
+        units = [name.removeprefix(prefix) for name, failed in dispatched if not failed]
+        failed = [name.removeprefix(prefix) for name, failed in dispatched if failed]
         output = run.result.output if isinstance(run.result, _Result) else run.result
         return EngineRun(run.workflow_run_id, output, units, failed=failed)
-
-    async def _units(self, workflow_run_id: str) -> tuple[list[str], list[str]]:
-        """The child tasks the run recorded, by `display_name`, in start order, with the agent prefix stripped.
-
-        The run's own durable task is left out; its child tasks are the units. A child whose latest run failed goes
-        in `failed`. The suite filters the model-request units by name.
-        """
-        details = await self.hatchet.runs.aio_get_details(workflow_run_id)
-        children = [task for task in details.tasks if task.parent_task_external_id is not None]
-        children.sort(key=lambda task: task.started_at or task.created_at)
-        prefix = f'{self.latest.agent.name}__' if self.latest and self.latest.agent.name else ''
-        units = [t.display_name.removeprefix(prefix) for t in children if t.status.value == 'COMPLETED']
-        failed = [t.display_name.removeprefix(prefix) for t in children if t.status.value == 'FAILED']
-        return units, failed
 
     async def _task_external_id(self, workflow_run_id: str) -> str:
         details = await self.hatchet.runs.aio_get_details(workflow_run_id)
         (task_run,) = details.task_runs.values()
         return task_run.external_id
 
-    async def _start_worker(self, name: str, workflows: list[Any]) -> None:
-        worker = self._worker = self.hatchet.worker(f'suite-{name}', workflows=workflows)
+    def _restart_worker(self, workflows: list[Any]) -> None:
+        """Stop the previous worker and start one serving `workflows`. Runs off the event loop.
+
+        The worker is created here, off the loop, because constructing one touches `multiprocessing`, which blocks;
+        its signal setup is neutered in the fixture so it doesn't need the main thread.
+        """
+        self.stop_worker()
+        # A fresh worker name each time, so the engine never routes a case's tasks to the drained previous worker.
+        worker: Worker = self.hatchet.worker(f'pai-suite-{uuid4().hex[:12]}', workflows=workflows)
         started = threading.Event()
         start_listener = worker._start_action_listener  # pyright: ignore[reportPrivateUsage]
 
@@ -157,31 +180,58 @@ class HatchetEngine:
             return process
 
         worker._start_action_listener = start_action_listener  # pyright: ignore[reportPrivateUsage]
-        thread = self._thread = threading.Thread(target=worker.start, daemon=True)
+        thread = threading.Thread(target=worker.start, daemon=True)
         thread.start()
-        await anyio.to_thread.run_sync(started.wait)
+        # real-wait: waits for the worker thread to start its action listener before the case's run is triggered
+        assert started.wait(READINESS_WAIT_TIMEOUT), f'Hatchet worker did not start: {worker.status}'
+        self._handle = _WorkerHandle(worker, thread)
 
-    async def _stop_worker(self) -> None:
-        worker, thread = self._worker, self._thread
-        self._worker = self._thread = None
-        if worker is None or thread is None:
+    def stop_worker(self) -> None:
+        """Stop the current worker, terminating its processes if a graceful exit doesn't finish. Runs off the loop."""
+        handle = self._handle
+        self._handle = None
+        if handle is None:
             return
-
-        def stop() -> None:
-            loop = worker._loop  # pyright: ignore[reportPrivateUsage]
-            if loop is not None and loop.is_running():  # pragma: no branch
+        loop = handle.worker._loop  # pyright: ignore[reportPrivateUsage]
+        if loop is not None and loop.is_running():
+            exiting = asyncio.run_coroutine_threadsafe(
+                handle.worker._exit_gracefully(),  # pyright: ignore[reportPrivateUsage]
+                loop,
+            )
+            try:
+                exiting.result(timeout=10)  # real-wait: a graceful exit's budget before the worker is forced down
+            except TimeoutError:  # pragma: no cover
+                handle.worker._terminate_processes()  # pyright: ignore[reportPrivateUsage]
                 loop.call_soon_threadsafe(loop.stop)
-            # real-wait: how long the previous run's worker thread gets to stop before the next run starts
-            thread.join(timeout=READINESS_WAIT_TIMEOUT)
-
-        await anyio.to_thread.run_sync(stop)
+        handle.thread.join(timeout=READINESS_WAIT_TIMEOUT)
 
 
-@dataclass
-class _Result:
-    """Stands in for an `AgentRunResult` so `_engine_run` can read `.output` the same way for a run and a recovery."""
+_DISPATCHED: list[tuple[str, bool]] = []
+"""Each durable operation the current run or recovery dispatched, by task name, and whether it raised.
 
-    output: str
+Hatchet runs the durable task's code in the worker thread of this process, so wrapping the operation call records
+the units in order; see `HatchetEngine._engine_run`. One list is enough because the suite runs one cell at a time.
+"""
+
+
+def _install_dispatch_recorder(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Record each durable operation the durable task dispatches, so the suite can read the units it recorded."""
+    from pydantic_ai.durable_exec.hatchet._operation_backend import (  # pyright: ignore[reportPrivateUsage]
+        HatchetBoundOperation,
+    )
+
+    original = HatchetBoundOperation.__call__
+
+    async def recording_call(self: Any, params: Any, *, config: Any = None) -> Any:
+        try:
+            result = await original(self, params, config=config)
+        except BaseException:
+            _DISPATCHED.append((self._name, True))  # pyright: ignore[reportPrivateUsage]
+            raise
+        _DISPATCHED.append((self._name, False))  # pyright: ignore[reportPrivateUsage]
+        return result
+
+    monkeypatch.setattr(HatchetBoundOperation, '__call__', recording_call, raising=True)
 
 
 def _unwrap(error: BaseException) -> BaseException:
@@ -193,6 +243,9 @@ def _unwrap(error: BaseException) -> BaseException:
 
 
 class TestHatchet(BuiltInEngineSuite):
+    # Each case starts a Hatchet worker, which spawns a child process; the cost guard needs every test to say so.
+    pytestmark = [pytest.mark.anyio, pytest.mark.subprocess(reason='Hatchet starts a worker subprocess per case')]
+
     support = engine_table('hatchet').support
     recovery = engine_table('hatchet').recovery
     cases = suite_cases(DURABLE_HATCHET, 'hatchet')
@@ -202,9 +255,6 @@ class TestHatchet(BuiltInEngineSuite):
     @pytest.fixture(scope='class')
     @classmethod
     def engine(cls, tmp_path_factory: pytest.TempPathFactory) -> Iterator[HatchetEngine]:
-        from hatchet_sdk import ClientConfig, embedded
-        from hatchet_sdk.config import EmbeddedHatchetConfig
-
         from ..hatchet_utils import EMBEDDED_ENGINE_CHECKSUMS, EMBEDDED_ENGINE_VERSION
 
         data_dir = tmp_path_factory.mktemp('hatchet') / 'postgres'
@@ -216,12 +266,23 @@ class TestHatchet(BuiltInEngineSuite):
                 postgres_data_dir=str(data_dir),
             )
             hatchet = Hatchet.from_embedded(ClientConfig(embedded=config))
+        # Each case's worker is created off the event loop (creating one blocks), so its signal setup, which only
+        # works on the main thread and only matters for a standalone worker process's graceful shutdown, is neutered.
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(Worker, '_setup_signal_handlers', lambda self: None, raising=True)
+        _install_dispatch_recorder(monkeypatch)
         engine = HatchetEngine(hatchet)
         try:
             yield engine
         finally:
-            engine._worker = engine._thread = None  # pyright: ignore[reportPrivateUsage]
+            monkeypatch.undo()
+            engine.stop_worker()
+            sidecars = list(embedded._active_sidecars)  # pyright: ignore[reportPrivateUsage]
             hatchet.stop_embedded()
+            # TODO: `EmbeddedSidecar.stop()` leaves the sidecar's stdin pipe open; drop this once a release closes it.
+            for sidecar in sidecars:
+                if sidecar.process.stdin is not None:  # pragma: no branch
+                    sidecar.process.stdin.close()
 
     @pytest.fixture
     def can_fork_mid_run(self) -> bool:
