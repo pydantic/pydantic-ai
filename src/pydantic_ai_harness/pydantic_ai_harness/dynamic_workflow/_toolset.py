@@ -1198,8 +1198,8 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             usage=ctx.usage if self.forward_usage else None,
             usage_limits=usage_limits,
             capabilities=[
-                # The parent model wrote the task, so the sub-agent reads it as that agent's message, not its user's
-                # words, as with `SubAgents`. First, so the capabilities after it see the task as the sub-agent reads it.
+                # The parent model wrote the task, so the sub-agent reads it as that agent's message, not its
+                # user's words, as with `SubAgents`. First, so the capabilities after it see the task that way.
                 DelegatedTask(task, task_authority='none'),
                 serving_model,
                 *([deny] if deny is not None else []),
