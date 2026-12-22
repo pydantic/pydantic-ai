@@ -858,10 +858,12 @@ async def test_mcp_result_meta_and_user_content_respect_content_controls(
                 EmbeddedResource(
                     type='resource',
                     annotations=Annotations(audience=['user']),
-                    resource=BlobResourceContents(
-                        uri='resource://private-report',
-                        blob=resource_b64,
-                        mimeType='application/octet-stream',
+                    resource=BlobResourceContents.model_validate(
+                        {
+                            'uri': 'resource://private-report',
+                            'blob': resource_b64,
+                            'mimeType': 'application/octet-stream',
+                        }
                     ),
                 ),
                 # `_meta` by alias via validate: the `meta=` kwarg only reaches the field on MCP SDK v2;
