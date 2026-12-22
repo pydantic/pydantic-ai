@@ -942,9 +942,13 @@ class TestToolset:
         assert workspace.calls == []
         assert ['Always answer in haiku.' in text for text in seen] == [False, False]
 
-    @pytest.mark.parametrize('defer_loading', [True, False], ids=['deferred', 'always-on'])
+    @pytest.mark.parametrize(
+        ('defer_loading', 'nested_traversal'),
+        [(True, True), (False, True), (True, False)],
+        ids=['deferred', 'always-on', 'deferred-without-nested-traversal'],
+    )
     async def test_only_a_deferred_copy_asks_its_patch_as_the_run_starts(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defer_loading: bool
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defer_loading: bool, nested_traversal: bool
     ) -> None:
         """Asked before the first step, so on pgtask a load after the run suspended finds the first attempt's answer."""
         asked: list[str] = []
@@ -960,7 +964,12 @@ class TestToolset:
             seen_asked.append(list(asked))
             yield 'done'
 
-        repo = RepoContext[object](id='repo', description='Repository context.', defer_loading=defer_loading)
+        repo = RepoContext[object](
+            id='repo',
+            description='Repository context.',
+            defer_loading=defer_loading,
+            nested_traversal=nested_traversal,
+        )
         agent = Agent(FunctionModel(stream_function=respond), capabilities=[repo])
         await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
 
@@ -969,9 +978,14 @@ class TestToolset:
             'pydantic_ai_harness:repo_context_nested_file_authority',
             'pydantic_ai_harness:repo_context_gitmodules_submodules',
         }
-        # An always-on copy asks the nested patches in `before_run`, and never the prepare one.
-        assert {prepare, *nested} <= set(seen_asked[0]) if defer_loading else nested <= set(seen_asked[0])
-        assert asked.count(prepare) == (1 if defer_loading else 0)
+        if not defer_loading:
+            # An always-on copy asks the nested patches in `before_run`, and never the prepare one.
+            assert nested <= set(seen_asked[0]) and prepare not in asked
+        elif nested_traversal:
+            assert {prepare, *nested} <= set(seen_asked[0]) and asked.count(prepare) == 1
+        else:
+            # Without nested traversal, the load asks only the prepare patch, so that's all the run asks.
+            assert seen_asked[0] == asked == [prepare]
 
     async def test_a_copy_loaded_mid_run_finds_every_patch_answer_recorded_as_the_run_started(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
