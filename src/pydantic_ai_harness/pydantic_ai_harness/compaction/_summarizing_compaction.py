@@ -55,7 +55,7 @@ from pydantic_ai_harness._inherited_settings import (
     inherited_settings_adapter,
 )
 from pydantic_ai_harness._message_text import with_text
-from pydantic_ai_harness._usage import request_step_usage_limits
+from pydantic_ai_harness._usage import request_step_usage_limits, run_with_count_tokens_fallback
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
     positional_args_deprecated,
@@ -66,6 +66,7 @@ from pydantic_ai_harness.compaction._handler import (
     TRIGGER_FIELDS,
     context_for_compaction,
     count_failed_nested_usage,
+    current_standing,
     declines_for_request_limit,
     handler_result,
     is_manual,
@@ -810,7 +811,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         if cutoff is None:
             return None
 
-        # The standing system prompt as core counts it, verbatim: a history from an earlier release can hold its
+        # The standing system prompt as core counts it: a history from an earlier release can hold its
         # summaries there as `SystemPromptPart`s, which stay (they are already sent on every request) until a reset.
         system_parts, after_standing = split_standing_prompt(messages)
         # Same length as `messages`: only parts inside a message are split.
@@ -849,12 +850,14 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         # on. So only the standing system prompt goes ahead of it; the recent user turns `keep_user_messages` keeps
         # follow it.
         summary_message = summary_request(summary, created_at)
-        standing: list[ModelMessage] = [ModelRequest(parts=system_parts)] if system_parts else []
 
         if previous_summary is not None:
             # The new summary was written as an update of the newest earlier one, so it supersedes any
             # the cutoff kept. Without an anchor the new summary never saw them, so they stay.
             preserved = without_legacy_summaries(preserved)
+        # An appended prompt reads as its latest statement, so a superseded or withdrawn one isn't sent again.
+        current = current_standing(system_parts, messages, [*extra, *preserved])
+        standing: list[ModelMessage] = [ModelRequest(parts=current)] if current else []
         result: list[ModelMessage] = [*standing, summary_message, *extra, *preserved]
         result = reinject_pinned(messages, result, protected_tail=len(preserved))
         if self.receipts:
@@ -1157,13 +1160,18 @@ async def write_summary(
             if calls:
                 usage = usage.following(ctx, uncounted=uncounted_usage)
             with second_model_prompt():
-                result = await agent.run(
-                    prompt,
-                    model_settings=run_settings,
-                    conversation_id=ctx.conversation_id,
-                    usage=usage.usage,
-                    usage_limits=request_step_usage_limits(ctx),
-                    event_stream_handler=summarizer.event_stream_handler,
+                # The summarizer's model can differ from the run's, and may not count tokens ahead of a request.
+                result = await run_with_count_tokens_fallback(
+                    lambda limits: agent.run(
+                        prompt,
+                        model_settings=run_settings,
+                        conversation_id=ctx.conversation_id,
+                        usage=usage.usage,
+                        usage_limits=limits,
+                        event_stream_handler=summarizer.event_stream_handler,
+                    ),
+                    request_step_usage_limits(ctx),
+                    usage.usage,
                 )
             summary = result.output
             calls += 1

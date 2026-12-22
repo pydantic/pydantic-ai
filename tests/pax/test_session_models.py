@@ -15,7 +15,7 @@ from rich.console import Console
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Capability
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import ModelHTTPError, ModelQuotaExceededError
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -25,6 +25,7 @@ from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime import session_runtime
+from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
 from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.prompt_overrides import PromptOverrides
 from pydantic_ai_pax.runtime.session import Session
@@ -233,6 +234,33 @@ async def test_models_of_a_turn_whose_task_runs_close_once_none_does() -> None:
         await session.prompt('hello')
     await session.close_models()
     assert build.closed == [True] * 3
+
+
+async def test_a_fallback_answer_keeps_the_exhausted_models_cooldown() -> None:
+    """A turn the selection's fallback answers after the selected model hit its quota leaves that model in cooldown."""
+
+    def exhausted() -> ModelQuotaExceededError:
+        return ModelQuotaExceededError('a:x', 'usage limit reached', body={'resets_in_seconds': 3600})
+
+    async def failing(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise exhausted()
+        yield ''  # pragma: no cover
+
+    async def answering(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    async def build(name: str) -> FunctionModel:
+        return FunctionModel(stream_function=failing if name == 'a:x' else answering, model_name=name)
+
+    cooldowns = ModelCooldowns(clock=lambda: 1_000.0)
+    cooldowns.record_error('a:x', exhausted())
+    session = Session(create_stock_agent(TestModel()), deps=None)
+    session.resolve_model, session.expand_model, session.model = build, lambda _: ['a:x', 'b:y'], 'a:x'
+    session.model_cooldowns = cooldowns
+    result = await session.prompt('go')
+    await session.close_models()
+    assert result.output == 'done'
+    assert cooldowns.remaining('a:x') == 3600.0
 
 
 async def test_a_task_keeps_a_model_it_falls_back_to_until_it_settles() -> None:
