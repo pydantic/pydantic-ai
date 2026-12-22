@@ -23,11 +23,7 @@ from pydantic_ai._enqueue import (
     says_the_same,
     snapshot_messages,
 )
-from pydantic_ai._history_mirroring import (
-    HistoryMirroringMessages,
-    keep_mirroring,
-    validate_before_model_request_context,
-)
+from pydantic_ai._history_mirroring import HistoryMirroringMessages, keep_mirroring
 from pydantic_ai._instructions import (
     AgentInstruction,
     AgentInstructions,
@@ -36,7 +32,7 @@ from pydantic_ai._instructions import (
     validate_instruction_id_segment,
 )
 from pydantic_ai._request_settings import merge_request_settings
-from pydantic_ai._utils import aclose_all, await_maybe, gather, replace_no_init
+from pydantic_ai._utils import aclose_all, await_maybe, gather, replace_no_init, validate_before_model_request_context
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, SkipModelRequest, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -1063,9 +1059,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 messages = request_context.messages
-                request_context = validate_before_model_request_context(
-                    await _request_hook_held('before_model_request', capability, cap_ctx, request_context)
-                )
+                request_context = await _request_hook_held('before_model_request', capability, cap_ctx, request_context)
                 keep_mirroring(messages, request_context)
         return request_context
 

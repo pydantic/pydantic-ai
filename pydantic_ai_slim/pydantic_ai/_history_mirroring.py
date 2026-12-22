@@ -7,8 +7,7 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING, Self
 
 from ._warnings import PydanticAIDeprecationWarning
-from .exceptions import UserError
-from .messages import ModelMessage, ModelResponse
+from .messages import ModelMessage
 
 if TYPE_CHECKING:
     from ._appended_messages import AppendedMessages
@@ -73,26 +72,6 @@ class HistoryMirroringMessages(list[ModelMessage]):
         super().extend(messages)
         self._add_to_history(messages)
         return self
-
-
-def validate_model_response(response: ModelResponse | None) -> ModelResponse:
-    """Return `response`, raising `UserError` when a model-request hook returned `None` instead of one."""
-    if response is None:
-        raise UserError(
-            'A `wrap_model_request` or `after_model_request` hook returned None instead of a `ModelResponse`. '
-            'Return a `ModelResponse`.'
-        )
-    return response
-
-
-def validate_before_model_request_context(request_context: ModelRequestContext | None) -> ModelRequestContext:
-    """Return `request_context`, raising `UserError` when a `before_model_request` hook returned `None`."""
-    if request_context is None:
-        raise UserError(
-            'A `before_model_request` hook returned None instead of a `ModelRequestContext`. '
-            'Return a `ModelRequestContext`.'
-        )
-    return request_context
 
 
 def keep_mirroring(previous: list[ModelMessage], request_context: ModelRequestContext) -> None:

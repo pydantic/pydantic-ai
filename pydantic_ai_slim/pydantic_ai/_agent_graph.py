@@ -80,6 +80,7 @@ from pydantic_ai._utils import (
     fill_run_metadata,
     is_str_dict,
     now_utc,
+    validate_model_response,
 )
 from pydantic_ai._uuid import uuid7
 from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader, lowered_catalog_block_id
@@ -164,7 +165,7 @@ from ._deferred_capabilities import (
 from ._durable_replay import in_replay_scope, replaying
 from ._enqueue import held_part
 from ._genai_prices import best_effort_price, fill_response_cost
-from ._history_mirroring import HistoryMirroringMessages, MirroredHistory, validate_model_response
+from ._history_mirroring import HistoryMirroringMessages, MirroredHistory
 from ._instructions import (
     LoadedInstructionValues,
     instruction_window,

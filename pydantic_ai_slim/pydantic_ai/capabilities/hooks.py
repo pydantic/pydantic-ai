@@ -30,8 +30,9 @@ import anyio
 from pydantic import ValidationError
 
 from pydantic_ai import _utils
-from pydantic_ai._history_mirroring import keep_mirroring, validate_before_model_request_context
+from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._run_context import dispatched_immediately
+from pydantic_ai._utils import validate_before_model_request_context
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.exceptions import AgentRunError, ModelRetry, RetryModelRequest
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse, ToolCallPart

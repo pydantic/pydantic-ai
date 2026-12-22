@@ -15,7 +15,6 @@ from pydantic_core import ValidationError, to_json
 from pydantic_ai import _usage_attribution
 from pydantic_ai._cache_health import CacheHealthDetector, CollapseReason, ConversationCacheMarkStore
 from pydantic_ai._durable_replay import start_as_current_span
-from pydantic_ai._history_mirroring import validate_model_response
 from pydantic_ai._instrumentation import (
     AGENT_NAME_BAGGAGE_KEY,
     CONVERSATION_ID_BAGGAGE_KEY,
@@ -52,7 +51,7 @@ from pydantic_ai._instrumentation import (
 )
 from pydantic_ai._output import build_retried_tool_return
 from pydantic_ai._telemetry import bind_run_span, bind_tool_call_span
-from pydantic_ai._utils import UNSET, Unset
+from pydantic_ai._utils import UNSET, Unset, validate_model_response
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
