@@ -1569,7 +1569,7 @@ The response a wrapper's handler returns isn't necessarily the one the provider 
 
 To skip the model call entirely and provide a replacement response, raise [`SkipModelRequest(response)`][pydantic_ai.exceptions.SkipModelRequest] from `before_model_request` or `wrap_model_request`.
 
-A `before_model_request`, `after_model_request`, or `wrap_model_request` hook that returns `None` raises a [`UserError`][pydantic_ai.exceptions.UserError] where the agent uses the result, while a `compact_history()` run, which discards the response, does not validate it.
+A `before_model_request` hook that returns `None`, or an `after_model_request` or `wrap_model_request` hook whose `None` is the request's final response, raises a `UserError`.
 
 `before_model_request` hooks see the full `request_context.messages` list, including any [message history](../message-history.md) passed to `agent.run()`. See [Changing what the model sees](#steering-messages-and-reminders) for how to add steering messages and reminders, and how to change only what one request sends.
 

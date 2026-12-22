@@ -23,7 +23,11 @@ from pydantic_ai._enqueue import (
     says_the_same,
     snapshot_messages,
 )
-from pydantic_ai._history_mirroring import HistoryMirroringMessages, keep_mirroring
+from pydantic_ai._history_mirroring import (
+    HistoryMirroringMessages,
+    keep_mirroring,
+    validate_before_model_request_context,
+)
 from pydantic_ai._instructions import (
     AgentInstruction,
     AgentInstructions,
@@ -1059,12 +1063,9 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 messages = request_context.messages
-                request_context = await _request_hook_held('before_model_request', capability, cap_ctx, request_context)
-                if request_context is None:  # pyright: ignore[reportUnnecessaryComparison]
-                    raise UserError(
-                        'A `before_model_request` hook returned None instead of a `ModelRequestContext`. '
-                        'Return a `ModelRequestContext`.'
-                    )
+                request_context = validate_before_model_request_context(
+                    await _request_hook_held('before_model_request', capability, cap_ctx, request_context)
+                )
                 keep_mirroring(messages, request_context)
         return request_context
 
@@ -2196,7 +2197,8 @@ async def _request_hook_held(
     held = _held_to_ceiling(cap_ctx, hook)
     run_hook = capability.prepare_model_request if hook == 'prepare_model_request' else capability.before_model_request
     if held is None or getattr(type(capability), hook) is getattr(AbstractCapability, hook):
-        return await run_hook(cap_ctx, request_context)
+        result = await run_hook(cap_ctx, request_context)
+        return validate_before_model_request_context(result) if hook == 'before_model_request' else result
     snapshot = snapshot_messages(request_context.messages)
     history = _RunHistory.of(cap_ctx, held, request_context.messages)
     instructions = _InstructionsSaid.of(request_context)
@@ -2225,6 +2227,8 @@ async def _request_hook_held(
         # An outer `wrap_model_request` can recover from the error, and the run then keeps what the hook added.
         hold_added()
         raise
+    if hook == 'before_model_request':
+        request_context = validate_before_model_request_context(request_context)
     hold_added()
     _check_instructions_unchanged(held, instructions, request_context)
     return request_context

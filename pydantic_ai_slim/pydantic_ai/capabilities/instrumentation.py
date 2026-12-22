@@ -60,6 +60,7 @@ from pydantic_ai.exceptions import (
     SkipToolExecution,
     ToolFailedError,
     ToolRetryError,
+    validate_model_response,
 )
 from pydantic_ai.messages import (
     ModelMessage,
@@ -578,7 +579,7 @@ class Instrumentation(AbstractCapability[Any]):
                 observe_continuation_segments(request_context, segments.append),
             ):
                 try:
-                    response = await handler(request_context)
+                    response = validate_model_response(await handler(request_context))
                 except BaseException:
                     if captured_response is None:
                         # Preserve the entry state for the enclosing run span. The chat span records

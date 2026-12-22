@@ -334,6 +334,16 @@ class UserError(RuntimeError):
         super().__init__(message)
 
 
+def validate_model_response(response: ModelResponse | None) -> ModelResponse:
+    """Return `response`, raising `UserError` when a model-request hook returned `None` instead of one."""
+    if response is None:
+        raise UserError(
+            'A `wrap_model_request` or `after_model_request` hook returned None instead of a `ModelResponse`. '
+            'Return a `ModelResponse`.'
+        )
+    return response
+
+
 class _TokenCountingUnavailableError(UserError, NotImplementedError):  # pyright: ignore[reportUnusedClass]
     """Raised by a model's `count_tokens` when its provider serves no token counting.
 
