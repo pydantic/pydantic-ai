@@ -27,7 +27,7 @@ from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callab
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC
-from typing import Any, Literal
+from typing import Any, Literal, assert_never
 
 import anyio
 import pytest
@@ -3685,10 +3685,11 @@ async def test_claiming_run_work_without_an_asyncio_task_runs_unclaimed():
         assert await node() == 'ran'
 
 
-_STREAMED_SURFACES = ['event_stream_handler', 'run_stream', 'run_stream_events']
+_StreamedSurface = Literal['event_stream_handler', 'run_stream', 'run_stream_events']
+_STREAMED_SURFACES: list[_StreamedSurface] = ['event_stream_handler', 'run_stream', 'run_stream_events']
 
 
-async def _drive_streamed(agent: Agent[None, str], surface: str) -> None:
+async def _drive_streamed(agent: Agent[None, str], surface: _StreamedSurface) -> None:
     async def handler(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
         async for _ in events:
             pass
@@ -3701,8 +3702,10 @@ async def _drive_streamed(agent: Agent[None, str], surface: str) -> None:
             async with agent.run_stream_events('go') as events:
                 async for _ in events:
                     pass
-        else:
+        elif surface == 'event_stream_handler':
             await agent.run('go', event_stream_handler=handler)
+        else:
+            assert_never(surface)
 
 
 def _streamed_agent(capability: AbstractCapability[None], calls: list[int], *, fail: bool = False) -> Agent[None, str]:
@@ -3718,7 +3721,9 @@ def _streamed_agent(capability: AbstractCapability[None], calls: list[int], *, f
 class _CancelAtNextAwait(AbstractCapability[None]):
     """Cancel at a hook position, recording whether the await after `ctx.cancel()` raised."""
 
-    def __init__(self, position: str, raised: list[bool]) -> None:
+    position: Literal['before', 'wrap-pre', 'on-error']
+
+    def __init__(self, position: Literal['before', 'wrap-pre', 'on-error'], raised: list[bool]) -> None:
         self.position = position
         self.raised = raised
 
@@ -3734,15 +3739,23 @@ class _CancelAtNextAwait(AbstractCapability[None]):
     async def before_model_request(
         self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        if self.position == 'before':
-            await self._stop(ctx)
+        position = self.position
+        match position:
+            case 'before':
+                await self._stop(ctx)
+            case 'wrap-pre' | 'on-error':
+                pass
         return request_context
 
     async def wrap_model_request(
         self, ctx: RunContext[None], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
     ) -> ModelResponse:
-        if self.position == 'wrap-pre':
-            await self._stop(ctx)
+        position = self.position
+        match position:
+            case 'wrap-pre':
+                await self._stop(ctx)
+            case 'before' | 'on-error':
+                pass
         return await handler(request_context)
 
     async def on_model_request_error(
@@ -3754,7 +3767,9 @@ class _CancelAtNextAwait(AbstractCapability[None]):
 
 @pytest.mark.parametrize('surface', _STREAMED_SURFACES)
 @pytest.mark.parametrize('position', ['before', 'wrap-pre'])
-async def test_cancel_from_a_streamed_request_hook_is_delivered_at_its_next_await(surface: str, position: str):
+async def test_cancel_from_a_streamed_request_hook_is_delivered_at_its_next_await(
+    surface: _StreamedSurface, position: Literal['before', 'wrap-pre']
+):
     """On streamed paths a request hook runs in the `wrap` task; `RunContext.cancel()` is delivered at its next
     `await` there, as under `agent.run()` (#16497)."""
     raised: list[bool] = []
@@ -3769,7 +3784,7 @@ async def test_cancel_from_a_streamed_request_hook_is_delivered_at_its_next_awai
 
 
 @pytest.mark.parametrize('surface', _STREAMED_SURFACES)
-async def test_cancel_from_streamed_on_model_request_error_is_delivered_at_its_next_await(surface: str):
+async def test_cancel_from_streamed_on_model_request_error_is_delivered_at_its_next_await(surface: _StreamedSurface):
     """`on_model_request_error` on a stream that failed to open runs in the `wrap` task too (#16497)."""
     raised: list[bool] = []
     calls: list[int] = []
@@ -3783,7 +3798,7 @@ async def test_cancel_from_streamed_on_model_request_error_is_delivered_at_its_n
 
 
 @pytest.mark.parametrize('surface', _STREAMED_SURFACES)
-async def test_cancel_without_awaiting_from_a_streamed_hook_sends_no_request(surface: str):
+async def test_cancel_without_awaiting_from_a_streamed_hook_sends_no_request(surface: _StreamedSurface):
     """A streamed hook that cancels and returns without awaiting still sends no request (#16497)."""
     calls: list[int] = []
     agent = _streamed_agent(_CancelBeforeRequest(), calls)
@@ -3796,7 +3811,7 @@ async def test_cancel_without_awaiting_from_a_streamed_hook_sends_no_request(sur
 
 @pytest.mark.parametrize('surface', _STREAMED_SURFACES)
 @pytest.mark.parametrize('shielded', [False, True])
-async def test_a_streamed_hooks_cleanup_finishes_once_cancellation_lands(surface: str, shielded: bool):
+async def test_a_streamed_hooks_cleanup_finishes_once_cancellation_lands(surface: _StreamedSurface, shielded: bool):
     """The streamed `wrap` task is cancelled once, natively: cleanup after the cancel lands finishes, shielded or
     not, and no second cancel from teardown cuts it (#16497)."""
     log: list[str] = []
@@ -3830,7 +3845,7 @@ async def test_a_streamed_hooks_cleanup_finishes_once_cancellation_lands(surface
 
 
 @pytest.mark.parametrize('surface', _STREAMED_SURFACES)
-async def test_a_task_started_by_a_streamed_hook_is_left_running(surface: str):
+async def test_a_task_started_by_a_streamed_hook_is_left_running(surface: _StreamedSurface):
     """A task the streamed hook starts itself isn't cancelled by the hook's `RunContext.cancel()`, which is still
     delivered to the hook itself (#16497)."""
     raised: list[bool] = []
@@ -3876,9 +3891,11 @@ class _PostHandlerStopper(AbstractCapability[None]):
     """Cancel after `handler()` (or in `after_model_request`) and clean up behind a gate, while the consumer
     unwinds behind another gate."""
 
+    position: Literal['wrap-post', 'after']
+
     def __init__(
         self,
-        position: str,
+        position: Literal['wrap-post', 'after'],
         *,
         shielded: bool,
         long_await: bool,
@@ -3925,25 +3942,36 @@ class _PostHandlerStopper(AbstractCapability[None]):
         self, ctx: RunContext[None], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
     ) -> ModelResponse:
         response = await handler(request_context)
-        if self.position == 'wrap-post':
-            await self._act(ctx)
+        position = self.position
+        match position:
+            case 'wrap-post':
+                await self._act(ctx)
+            case 'after':
+                pass
         return response  # pragma: no cover
 
     async def after_model_request(
         self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
-        if self.position == 'after':
-            await self._act(ctx)
+        position = self.position
+        match position:
+            case 'after':
+                await self._act(ctx)
+            case 'wrap-post':
+                pass
         return response
 
 
-async def _drive_slow_consumer(agent: Agent[None, str], surface: str, consumer_gate: anyio.Event) -> None:
+async def _drive_slow_consumer(
+    agent: Agent[None, str], surface: _StreamedSurface, consumer_gate: anyio.Event, unwound: anyio.Event
+) -> None:
     async def handler(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
         try:
             async for _ in events:
                 pass
         finally:
             await consumer_gate.wait()
+            unwound.set()
 
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         if surface == 'run_stream':
@@ -3952,15 +3980,26 @@ async def _drive_slow_consumer(agent: Agent[None, str], surface: str, consumer_g
                     await result.get_output()
                 finally:
                     await consumer_gate.wait()
-        else:
+                    unwound.set()
+        elif surface == 'run_stream_events':
+            async with agent.run_stream_events('go') as events:
+                try:
+                    async for _ in events:
+                        pass
+                finally:
+                    await consumer_gate.wait()
+                    unwound.set()
+        elif surface == 'event_stream_handler':
             await agent.run('go', event_stream_handler=handler)
+        else:
+            assert_never(surface)
 
 
-@pytest.mark.parametrize('surface', ['event_stream_handler', 'run_stream'])
+@pytest.mark.parametrize('surface', _STREAMED_SURFACES)
 @pytest.mark.parametrize('position', ['wrap-post', 'after'])
 @pytest.mark.parametrize('shielded', [False, True])
 async def test_a_post_handler_hooks_cleanup_survives_a_slow_consumer_unwind(
-    surface: str, position: str, shielded: bool
+    surface: _StreamedSurface, position: Literal['wrap-post', 'after'], shielded: bool
 ):
     """A hook that cancels after `handler()` and awaits for a long time is cancelled at that await, and its
     cleanup finishes because teardown doesn't cancel the `wrap` task again while the consumer unwinds (#16497)."""
@@ -3969,6 +4008,7 @@ async def test_a_post_handler_hooks_cleanup_survives_a_slow_consumer_unwind(
     hook_started, hook_gate = anyio.Event(), anyio.Event()
     cleanup_started, cleanup_gate = anyio.Event(), anyio.Event()
     consumer_gate = anyio.Event()
+    unwound = anyio.Event()
     calls: list[int] = []
     agent = _streamed_agent(
         _PostHandlerStopper(
@@ -3989,13 +4029,17 @@ async def test_a_post_handler_hooks_cleanup_survives_a_slow_consumer_unwind(
         await hook_started.wait()
         consumer_gate.set()
         await cleanup_started.wait()
-        for _ in range(20):
+        # On `run_stream_events` the consumer unwinds only once the stream closes, which waits for the cleanup
+        # itself, so there is no consumer-unwind point to wait for while the cleanup is parked.
+        if surface != 'run_stream_events':
+            await unwound.wait()
+        for _ in range(5):
             await anyio.lowlevel.checkpoint()
         cleanup_gate.set()
 
     orchestrator = asyncio.create_task(orchestrate())
     with pytest.raises(RunCancelled):
-        await _drive_slow_consumer(agent, surface, consumer_gate)
+        await _drive_slow_consumer(agent, surface, consumer_gate, unwound)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await orchestrator
 
@@ -4003,11 +4047,11 @@ async def test_a_post_handler_hooks_cleanup_survives_a_slow_consumer_unwind(
     assert calls == [1]
 
 
-@pytest.mark.parametrize('surface', ['event_stream_handler', 'run_stream'])
+@pytest.mark.parametrize('surface', _STREAMED_SURFACES)
 @pytest.mark.parametrize('position', ['wrap-post', 'after'])
 @pytest.mark.parametrize('shielded', [False, True])
 async def test_a_post_handler_hooks_short_await_cancels_and_cleanup_survives_a_slow_consumer_unwind(
-    surface: str, position: str, shielded: bool
+    surface: _StreamedSurface, position: Literal['wrap-post', 'after'], shielded: bool
 ):
     """With a short await after `ctx.cancel()`, the claim cancels the post-`handler()` hook at that await, and
     its cleanup still finishes while the consumer unwinds (#16497)."""
@@ -4016,6 +4060,7 @@ async def test_a_post_handler_hooks_short_await_cancels_and_cleanup_survives_a_s
     hook_started, hook_gate = anyio.Event(), anyio.Event()
     cleanup_started, cleanup_gate = anyio.Event(), anyio.Event()
     consumer_gate = anyio.Event()
+    unwound = anyio.Event()
     calls: list[int] = []
     agent = _streamed_agent(
         _PostHandlerStopper(
@@ -4035,13 +4080,15 @@ async def test_a_post_handler_hooks_short_await_cancels_and_cleanup_survives_a_s
     async def orchestrate() -> None:
         await cleanup_started.wait()
         consumer_gate.set()
-        for _ in range(20):
+        if surface != 'run_stream_events':
+            await unwound.wait()
+        for _ in range(5):
             await anyio.lowlevel.checkpoint()
         cleanup_gate.set()
 
     orchestrator = asyncio.create_task(orchestrate())
     with pytest.raises(RunCancelled):
-        await _drive_slow_consumer(agent, surface, consumer_gate)
+        await _drive_slow_consumer(agent, surface, consumer_gate, unwound)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await orchestrator
 
@@ -4050,14 +4097,56 @@ async def test_a_post_handler_hooks_short_await_cancels_and_cleanup_survives_a_s
     assert calls == [1]
 
 
-@pytest.mark.parametrize('surface', ['event_stream_handler', 'run_stream'])
-async def test_a_streamed_wrappers_cleanup_after_cancelling_survives_a_slow_consumer_unwind(surface: str):
+async def test_a_shielded_await_after_ctx_cancel_in_a_hook_is_still_cancelled():
+    """A hook that cancels and then awaits inside a shielded scope: the native claim cancel is not held off by
+    the shield, so the await raises `CancelledError` (#16497)."""
+    log: list[str] = []
+    done = anyio.Event()
+
+    class ShieldedAwait(AbstractCapability[None]):
+        async def wrap_model_request(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            response = await handler(request_context)
+            ctx.cancel()
+            try:
+                with anyio.CancelScope(shield=True):
+                    await anyio.Event().wait()
+            except asyncio.CancelledError:
+                log.append('shielded cancelled')
+            else:
+                log.append('shielded completed')  # pragma: no cover
+            done.set()
+            return response
+
+    agent = _streamed_agent(ShieldedAwait(), [])
+
+    async def drive() -> None:
+        with pytest.raises(RunCancelled):
+            async with agent.run_stream('go') as result:
+                await result.get_output()
+
+    async def orchestrate() -> None:
+        await done.wait()
+
+    driver = asyncio.create_task(drive())
+    orchestrator = asyncio.create_task(orchestrate())
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await orchestrator
+        await driver
+
+    assert log == ['shielded cancelled']
+
+
+@pytest.mark.parametrize('surface', _STREAMED_SURFACES)
+async def test_a_streamed_wrappers_cleanup_after_cancelling_survives_a_slow_consumer_unwind(surface: _StreamedSurface):
     """A `wrap_model_request` that runs its handler in a task of its own, then cancels from the wrapper task after
     the stream reached the consumer: the claimed cancel lands in the wrapper, and teardown doesn't cancel the
     `wrap` task again while the consumer unwinds, so the wrapper's cleanup finishes (#16497)."""
     log: list[str] = []
     handed_over, cleanup_started, cleanup_gate = anyio.Event(), anyio.Event(), anyio.Event()
     consumer_gate = anyio.Event()
+    unwound = anyio.Event()
     calls: list[int] = []
 
     class Wrapper(AbstractCapability[None]):
@@ -4084,7 +4173,9 @@ async def test_a_streamed_wrappers_cleanup_after_cancelling_survives_a_slow_cons
     async def orchestrate() -> None:
         await cleanup_started.wait()
         consumer_gate.set()
-        for _ in range(20):
+        if surface != 'run_stream_events':
+            await unwound.wait()
+        for _ in range(5):
             await anyio.lowlevel.checkpoint()
         cleanup_gate.set()
 
@@ -4094,6 +4185,7 @@ async def test_a_streamed_wrappers_cleanup_after_cancelling_survives_a_slow_cons
                 handed_over.set()
         finally:
             await consumer_gate.wait()
+            unwound.set()
 
     orchestrator = asyncio.create_task(orchestrate())
     with pytest.raises(RunCancelled):
@@ -4106,8 +4198,19 @@ async def test_a_streamed_wrappers_cleanup_after_cancelling_survives_a_slow_cons
                         await consumer_gate.wait()
                     finally:
                         await consumer_gate.wait()
-            else:
+                        unwound.set()
+            elif surface == 'run_stream_events':
+                async with agent.run_stream_events('go') as events:
+                    try:
+                        async for _ in events:
+                            handed_over.set()
+                    finally:
+                        await consumer_gate.wait()
+                        unwound.set()
+            elif surface == 'event_stream_handler':
                 await agent.run('go', event_stream_handler=handler)
+            else:
+                assert_never(surface)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await orchestrator
 
