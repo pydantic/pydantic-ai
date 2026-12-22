@@ -147,7 +147,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `sessions.naming` | `true` | Name saved sessions in the background using a model, at extra cost. By default only sessions held with the current model are named; once saved, even as true, every session from any workspace is. |
 | `sessions.naming_model` | `null` | Naming model override; null uses the current model. |
 | `sessions.import_external` | `true` | List Claude Code and Codex sessions in the /resume browser next to saved ones. Off, /resume claude and /resume codex still import them. |
-| `sessions.accept_messages` | `true` | User-only: let other local processes, such as `pax sessions send` or another agent, message your live sessions. Their messages reach the model as a named peer's words, never as yours. |
+| `sessions.accept_messages` | `true` | User-only: let other local processes, such as `pax sessions send` or another agent, and the web UI's orchestrator message your live sessions. Their messages reach the model as a named peer's words, never as yours. |
 | `run.decision_model` | `null` | Decision model, such as system-one:nimble or typesafe:jev-latest, that judges smart_search and relevance compaction and answers the system_one tool; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A decision model](#a-decision-model). |
 | `updates.channel` | `stable` | Where /update looks: stable PyPI releases, or main for the newest Pax commit on main. |
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
@@ -2951,9 +2951,11 @@ function inside one harness `CodeMode` `run_code` tool, `shell` included. Other
 tools that run a program passed as a string, such as a workflow plugin, stay
 native as `CodeMode` keeps them by default.
 
-`run_code` is a persistent Python sandbox with isolated environment variables,
-the host clock (through `datetime`), and no network. The model writes one snippet that calls many tools, and Pax runs it while the model
-is still writing.
+By default, `run_code` runs in [Monty](https://github.com/pydantic/monty), a sandboxed Python interpreter that keeps
+its state between calls, with isolated environment variables, the host clock (through `datetime`), and no network.
+Its `pathlib` can also reach a local workspace folder, within the limits described below. The tools a snippet calls,
+`shell` included, run where they would outside code mode and follow `/permissions`. The model writes one snippet that
+calls many tools, and Pax runs it while the model is still writing.
 
 To run `run_code` in a persistent local IPython kernel instead of Monty, install
 Pax with the `ipython` extra (`uv tool install 'pydantic-ai-pax[ipython]'`),
@@ -3146,7 +3148,8 @@ text and the remembered question preference never approve a tool. A custom text 
 same tool on the same command, the same file, or, for a tool that is not read-only, the same arguments, without asking for the rest of the conversation, and **Deny** tells
 the model the call did not run, with the reason you type, if any. The web UI's orchestrator reports a workspace
 session's approvals, of tool calls and plans, to you as waiting for your answer, and its `session_answer` returns
-a message saying only you can give them. The web UI shows the mode as a chip by the
+a message saying only you can give them. The session's model reads the orchestrator's answers to its other
+questions as the orchestrator's, never as yours. The web UI shows the mode as a chip by the
 prompt box and changes it there too. A change applies from the next tool call, also during a turn, except
 that code mode's sandbox keeps the folder as the turn mounted it until the next prompt.
 
@@ -3339,7 +3342,10 @@ It uses harness's `FallbackCompaction` with
 (the `reset` strategy works differently: [below](#resetting-the-conversation)).
 It protects the most recent 50,000 tokens (`protected_tokens`) from summarising and
 truncation, counted as the provider reported them, thinking included. `coder`'s own tool-result clearing is separate: above 70% of the window it
-empties tool results older than its last three tool calls; past the `compaction` threshold the `compaction` chain (native compaction first, where the model has it), listed
+empties tool results older than its last three tool calls once that frees at least a quarter of the
+history, or the history passes 90% of the window. If there's too little to clear, `coder` waits.
+It doesn't trigger a summary before the threshold you set with `/auto-compact`.
+Past the `compaction` threshold the `compaction` chain (native compaction first, where the model has it), listed
 before `coder`, answers first, and clearing runs there only where the chain declines. `ModelAPIError`,
 `FallbackExceptionGroup`, and `UsageLimitExceeded` during summarisation fall
 back to truncation; other exceptions propagate. The summary request is billed
@@ -4053,6 +4059,11 @@ takes it, and again after `/resume`.
 A line-mode or headless session, and every session while the user-only
 `sessions.accept_messages` is off, refuses messages. Any process running as you can send one,
 as it can type into your terminal. Outside `full`, the agent asks before running it from its shell.
+
+The web UI's orchestrator gives the sessions it runs in workspaces their prompts the same way, from
+the peer `orchestrator`: `session_start` and `session_send` start a turn or reach the running one as
+`started` and `queued` do. Its prompts don't title a session, and the session's web page doesn't
+show them yet; its terminal does.
 
 `pax sessions prune --older-than DAYS` deletes the step checkpoints, events and tool effects of runs,
 delegated ones included, that finished more than DAYS ago, from the `sessions.db` beside the settings
