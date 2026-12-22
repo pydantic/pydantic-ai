@@ -1723,7 +1723,7 @@ async def test_a_session_that_fails_to_continue_is_closed(monkeypatch: pytest.Mo
     model, fake = claude_agent(FakeResponse([text('One.')]), FakeResponse([text('Two.')]))
     agent = Agent(model)
 
-    async def fail(self: object, message: object) -> bool:
+    async def fail(self: object, message: object, *, midturn_system_text_count: int) -> bool:
         raise RuntimeError('unexpected')
 
     async with agent:
