@@ -1,9 +1,9 @@
 """An empty response a provider ended with an error falls back in `ModelFallback`, whatever the provider calls it.
 
 Each provider has its own way to end a response with an error, which its adapter maps to `finish_reason='error'`:
-Mistral's and OpenRouter's `"error"`, Bedrock's `malformed_model_output` and `malformed_tool_use`, and Gemini's
-`MALFORMED_FUNCTION_CALL`. Not VCR tests: providers don't send these responses on demand, so each case replays the
-response's shape through the provider SDK with a mocked client.
+Anthropic's `schema_enforcement_failed`, Mistral's and OpenRouter's `"error"`, Bedrock's `malformed_model_output` and
+`malformed_tool_use`, and Gemini's `MALFORMED_FUNCTION_CALL`. Not VCR tests: providers don't send these responses on
+demand, so each case replays the response's shape through the provider SDK with a mocked client.
 """
 
 from __future__ import annotations as _annotations
@@ -24,6 +24,7 @@ from ..conftest import try_import
 
 with try_import() as imports_successful:
     import boto3
+    from anthropic.types.beta import BetaMessage, BetaTextBlock, BetaUsage
     from botocore.stub import Stubber
     from google.genai.types import FinishReason as GoogleFinishReason, GenerateContentResponse
     from mistralai.client.models import AssistantMessage as MistralAssistantMessage
@@ -32,19 +33,38 @@ with try_import() as imports_successful:
     from openai.types.chat.chat_completion import Choice
     from openai.types.chat.chat_completion_message import ChatCompletionMessage
 
+    from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.models.bedrock import BedrockConverseModel
     from pydantic_ai.models.google import GoogleModel
     from pydantic_ai.models.mistral import MistralModel
     from pydantic_ai.models.openrouter import OpenRouterModel
+    from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.bedrock import BedrockProvider
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.mistral import MistralProvider
     from pydantic_ai.providers.openrouter import OpenRouterProvider
 
     from .mock_openai import MockOpenAI
+    from .test_anthropic import MockAnthropic
     from .test_mistral import MockMistralAI, completion_message
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='provider SDKs not installed')
+
+
+def _anthropic(monkeypatch: pytest.MonkeyPatch) -> Model:
+    response = BetaMessage.model_construct(
+        id='msg_schema_failed',
+        content=[BetaTextBlock(text='{"x": }', type='text')],
+        model='claude-opus-5-6',
+        role='assistant',
+        stop_reason='schema_enforcement_failed',
+        stop_sequence=None,
+        type='message',
+        usage=BetaUsage(input_tokens=10, output_tokens=2),
+    )
+    return AnthropicModel(
+        'claude-opus-5-6', provider=AnthropicProvider(anthropic_client=MockAnthropic.create_mock(response))
+    )
 
 
 def _mistral(monkeypatch: pytest.MonkeyPatch) -> Model:
@@ -122,6 +142,11 @@ class Case:
 
 
 CASES = [
+    Case(
+        'anthropic-schema-enforcement-failed',
+        _anthropic,
+        expected_attempts=snapshot([('claude-opus-5-6', 'rejected')]),
+    ),
     Case('mistral', _mistral, expected_attempts=snapshot([('mistral-large-123', 'rejected')])),
     Case(
         'bedrock-malformed-model-output',

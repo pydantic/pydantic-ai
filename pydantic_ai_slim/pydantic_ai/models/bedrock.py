@@ -249,6 +249,8 @@ def _map_api_errors(
 
 def _model_error_category(e: ClientError, message: str | None) -> _model_errors.HTTPErrorCategory:
     """A 424 `ModelErrorException` is the model failing; the model's own status, when present, says more than the 424."""
+    if _model_errors.is_bedrock_schema_enforcement_failed_error(message):
+        return ModelServerError
     original_status_code = e.response.get('originalStatusCode')
     category = (
         _model_errors.http_status_category(original_status_code, message)

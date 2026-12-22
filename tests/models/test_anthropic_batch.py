@@ -37,6 +37,7 @@ from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.usage import RequestUsage
 
 from ..batch_utils import UNRUN_MESSAGES
 from ..conftest import try_import
@@ -538,6 +539,38 @@ async def test_anthropic_batch_results_read_every_result_type(allow_model_reques
     for status in ('canceled', 'expired'):
         with pytest.raises(ModelAPIError, match=UNRUN_MESSAGES[status]):
             model.batch_decode(results[status], requests[status])
+
+
+async def test_anthropic_batch_decodes_schema_enforcement_failed(allow_model_requests: None) -> None:
+    """A succeeded batch item with `stop_reason='schema_enforcement_failed'` decodes to an empty error response.
+
+    Message Batches reports Structured Outputs v2 schema enforcement failures as `succeeded` results with
+    `stop_reason: 'schema_enforcement_failed'`, which isn't in the pinned SDK's `BetaStopReason` literal yet.
+    Decoding must not fail with a Pydantic validation error, must discard every content part, and must keep usage:
+    https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches#where-the-result-differs
+    """
+    failed = _message(
+        [
+            {'type': 'thinking', 'thinking': 'hmm', 'signature': 'sig'},
+            {'type': 'tool_use', 'id': 'toolu_1', 'name': 'lookup', 'input': {'q': 'x'}},
+            {'type': 'text', 'text': '{"x": '},
+        ],
+        stop_reason='schema_enforcement_failed',
+        usage={'input_tokens': 15, 'output_tokens': 6},
+    )
+    api = _FakeBatchAPI(results=[{'failed': {'type': 'succeeded', 'message': failed}}])
+    model = _fake_model(api)
+    request = _request('failed')
+    batch = await model.batch_create([await model.batch_encode(request)])
+    results = {result.custom_id: result for result in await model.batch_results(await model.batch_status(batch))}
+
+    response = model.batch_decode(results['failed'], request)
+    assert response.parts == []
+    assert response.finish_reason == 'error'
+    assert response.provider_details == {'finish_reason': 'schema_enforcement_failed', 'processing': 'batch'}
+    assert response.usage == RequestUsage(
+        input_tokens=15, output_tokens=6, details={'input_tokens': 15, 'output_tokens': 6}
+    )
 
 
 async def test_anthropic_batch_result_reports_inference_geo(allow_model_requests: None) -> None:

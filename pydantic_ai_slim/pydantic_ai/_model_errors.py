@@ -423,6 +423,17 @@ def google_status_error(
 _BEDROCK_CONTEXT_WINDOW_MESSAGES = ('input is too long', 'input tokens exceeded', 'prompt is too long')
 """Bedrock reports a context window overflow as a `ValidationException`, identifiable only by its message."""
 
+_BEDROCK_SCHEMA_ENFORCEMENT_FAILED_MESSAGE = 'the response could not be completed to match the schema'
+"""On Amazon Bedrock, Claude 5.6+ Structured Outputs v2 reports an output that could not match the schema as a 400
+error instead of Anthropic's 200 `schema_enforcement_failed` stop reason; the valid request can succeed on retry:
+https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches#where-the-result-differs
+"""
+
+
+def is_bedrock_schema_enforcement_failed_error(message: object) -> bool:
+    """Whether `message` is Amazon Bedrock's 400 error for Claude Structured Outputs v2 schema enforcement failure."""
+    return isinstance(message, str) and _BEDROCK_SCHEMA_ENFORCEMENT_FAILED_MESSAGE in message.lower()
+
 
 def bedrock_code_category(code: str | None, message: object) -> HTTPErrorCategory | None:
     """The error category for a Bedrock error code, which is capitalized in an HTTP error and not in a stream."""
@@ -447,6 +458,10 @@ def bedrock_code_category(code: str | None, message: object) -> HTTPErrorCategor
             m in message.lower() for m in _BEDROCK_CONTEXT_WINDOW_MESSAGES
         ):
             return ModelContextWindowExceededError
+        case 'validationexception' if is_bedrock_schema_enforcement_failed_error(message):
+            # Transient despite its 400: Bedrock reports Claude 5.6+ schema enforcement failure as a
+            # `ValidationException`, and Anthropic documents that the valid request can succeed on retry.
+            return ModelServerError
         case (
             'accessdeniedexception'
             | 'unrecognizedclientexception'

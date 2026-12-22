@@ -172,7 +172,11 @@ async def batch_cancel(model: AnthropicModel, batch: Batch) -> Batch:
 def batch_decode(model: AnthropicModel, result: BatchResult, request: BatchRequest) -> ModelResponse:
     if result.status == 'succeeded':
         assert result.body is not None
-        message = BetaMessageBatchSucceededResult.model_validate_json(result.body).message
+        # Use Anthropic's non-validating `construct` — as the SDK itself does when decoding Messages and
+        # Message Batches responses — so a `stop_reason` newer than the installed SDK's `BetaStopReason`
+        # literal (like `schema_enforcement_failed` from Structured Outputs v2) still decodes:
+        # https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches#where-the-result-differs
+        message = BetaMessageBatchSucceededResult.construct(**json.loads(result.body)).message
         prepared_settings, model_request_parameters = prepare_decode(model, request)
         response = model._process_response(  # pyright: ignore[reportPrivateUsage]
             message,
