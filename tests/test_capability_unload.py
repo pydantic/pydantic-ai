@@ -88,6 +88,7 @@ from .capability_models import make_text_response
 from .conftest import IsDatetime
 from .continuation_utils import ScriptedContinuationModel, scripted_response
 from .function_model_prefix import COMPACTION_REWRITES_HISTORY
+from .restart_replay import assert_restart_reproduces_every_request
 
 _REFUNDS_BLOCK = InstructionId(source=CapabilityInstructionSource(id='refunds'))
 _WITHDRAWN = InstructionDeltaPart(id=_REFUNDS_BLOCK, content=None)
@@ -301,6 +302,58 @@ async def test_unload_from_a_tool_call() -> None:
     assert parse_loaded_capabilities(messages) == set()
     # The tool is offered on every request after its load, the unload's included: the tools array doesn't move.
     assert script.tools[1:] == [['load_capability', 'close_case', 'close_for_good', 'open_case', 'refund_status']] * 4
+
+
+_REFUNDS_GATE = 'call_toolset_4fdc1db8_tool'
+"""The gate tool `refunds` lowered below `'operator'` offers `refund_status` through."""
+
+
+def _lowered_refunds_agent(model: FunctionModel) -> Agent[object, str]:
+    agent = Agent(model, capabilities=[_refunds().with_authority('none')])
+    _with_unloading_tool(agent)
+    return agent
+
+
+def _call_through_the_gate_around_an_unload(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Load `refunds`, call `refund_status` through its gate, unload it from a tool, then call through the gate again."""
+    gated_call = {'tool_name': 'refund_status', 'args_json': '{"order_id": "A1"}'}
+    calls = [
+        ('load_capability', {'id': 'refunds'}),
+        (_REFUNDS_GATE, gated_call),
+        ('close_case', {}),
+        (_REFUNDS_GATE, gated_call),
+    ]
+    step = sum(isinstance(message, ModelResponse) for message in messages)
+    if step >= len(calls):
+        return make_text_response('done')
+    name, args = calls[step]
+    return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id=f'call-{step}')])
+
+
+async def test_unload_from_a_tool_call_keeps_the_gate_tool_of_a_lowered_capability() -> None:
+    """Below `'operator'`, the gate tool the capability's tools are offered through stays after the unload, as they do.
+
+    The tools array doesn't move, and a call through the gate is refused as a call to the tool itself is, without
+    running it. A restart from any point sends the same request.
+    """
+    reference = await assert_restart_reproduces_every_request(
+        _lowered_refunds_agent, _call_through_the_gate_around_an_unload, ['Was I refunded?']
+    )
+
+    always = ['load_capability', 'close_case', 'close_for_good', 'open_case']
+    assert [[tool.name for tool in request.function_tools] for request in reference.requests] == [always] + [
+        [*always, _REFUNDS_GATE]
+    ] * 4
+    assert all(request.function_tools == reference.requests[1].function_tools for request in reference.requests[1:])
+    messages = reference.history
+    assert code_unloaded_capability_ids(messages) == {'refunds': True}
+    assert [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == _REFUNDS_GATE
+    ] == ['A1: refunded', _REFUSED]
 
 
 async def test_unloaded_capability_stays_unloaded_when_the_conversation_resumes() -> None:

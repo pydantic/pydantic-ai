@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Final, Generic, NotRequired, cast
 from pydantic_core import PydanticCustomError, SchemaValidator, core_schema
 from typing_extensions import TypedDict
 
+from .._deferred_capabilities import context_code_unloaded_capability_ids
 from .._instructions import lowered_block_id
 from .._json_schema_validation import json_schema_validator
 from .._run_context import AgentDepsT, RunContext
@@ -91,6 +92,19 @@ def _gets_gate(tool_def: ToolDefinition) -> bool:
     no `unless_native`.
     """
     return tool_def.description_authority != 'operator' and tool_def.unless_native is None
+
+
+def _kept_after_code_unload(tool_def: ToolDefinition, ctx: RunContext[Any]) -> bool:
+    """Whether `tool_def` is a revealed tool of a capability the application unloaded, which stays offered.
+
+    Its definition stays in what the model is given, so the cached prefix holds, and calls to it are refused: an
+    operator definition stays revealed (`_revealed_tool_names`), and a gated one keeps its gate tool, through which a
+    call is refused as a call to an operator definition is. The load revealed the gate
+    tool's name, not the tool's (see `visible_tool_names`), so that's the reveal it stays offered on.
+    """
+    if tool_def.capability_id not in context_code_unloaded_capability_ids(ctx):
+        return False
+    return any(name in ctx.discovered_tool_names for name in visible_tool_names([tool_def], ctx))
 
 
 def _gate_tool_def(name: str, wording: GateWording) -> ToolDefinition:
@@ -211,7 +225,9 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         for name, tool in tools.items():
             # A tool not offered yet (deferred, and not loaded or discovered) isn't in any catalog or gate: its
             # definition is hidden, and revealing it brings it in here.
-            if not _gets_gate(tool.tool_def) or not ctx.is_tool_available(tool.tool_def):
+            if not _gets_gate(tool.tool_def) or not (
+                ctx.is_tool_available(tool.tool_def) or _kept_after_code_unload(tool.tool_def, ctx)
+            ):
                 continue
             namespace, owner = _namespace(tool.tool_def, ctx)
             if namespace is None:
