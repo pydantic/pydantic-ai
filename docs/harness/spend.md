@@ -28,8 +28,6 @@ flowchart TB
     classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
 ```
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ## The problem
 
 A loop that calls a model until a condition it never reaches keeps calling until something stops it. Pydantic AI's [`UsageLimits`][pydantic_ai.usage.UsageLimits] caps tokens, requests and cost for a `run()`, counting on from the usage the run carries in with `conversation=` or `usage=`. It does not cover a time period such as a day, a per-tenant share of an allowance, or a counter shared by several workers: with a daily ceiling spread across a queue, each worker sees only its own spend.
@@ -393,7 +391,7 @@ Prefer it to `any(s.exhausted for s in await limits.status(...))`: `status` omit
 
 For a ceiling on one run, or on a whole conversation carried with `conversation=`, Pydantic AI's own [`UsageLimits`](../agent.md#usage-limits) works in-process with no store, and adds input-token limits (cumulative and per request) that `SpendLimits` lacks. `Budget(window='run')` instead counts only what each run adds, even when the run continues a conversation. Use `Budget(tokens=..., window='run')` when the same configuration also needs a longer window, a tenant scope, or a counter shared between processes.
 
-## Tracing
+## Telemetry
 
 A refusal emits a `spend budget exhausted` span with `pydantic_ai.spend.budget`, `pydantic_ai.spend.window`, and the ceiling that refused, with a key per unit so each has one type: `pydantic_ai.spend.limit_usd` and `pydantic_ai.spend.spent_usd` as floats, or `pydantic_ai.spend.limit_tokens` and `pydantic_ai.spend.spent_tokens` as integers. When both ceilings of one budget are reached, its dollar one is checked first and is the one recorded. Accrual emits nothing: a span per model request would double a trace without recording a decision. `pydantic_ai.spend.scope` is attached only when `RunContext.trace_include_content` is set, since a scope is usually a tenant or user id and traces have a wider audience than the application.
 

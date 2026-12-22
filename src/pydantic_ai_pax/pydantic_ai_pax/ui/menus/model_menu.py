@@ -18,7 +18,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.api_keys import load_keys
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import COMPATIBLE, compatible, github_copilot, openrouter
+from pydantic_ai_pax.models import COMPATIBLE, CONNECTIONS, compatible, github_copilot, openrouter
 from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.key_profiles import key_variables
@@ -111,13 +111,15 @@ class ModelSettingsSource:
         return options
 
     def _environment_key(self) -> str:
-        """Where the key comes from without one saved: the environment variable, when it is set and used."""
+        """Where the key comes from without one saved: the connection, sign-in, or environment variable."""
         ref = parse_model(self.model)
         if ref.profile not in (None, DEFAULT):
             return f'from the {ref.account} sign-in'
         plain = base_model(self.model)
         if ref.profile == DEFAULT and isinstance(inherited := self._store.model_settings(plain).get('api_key'), str):
             return f'from {inherited}, saved for {plain}'
+        if ref.provider in CONNECTIONS:
+            return f'from the {ref.provider} connection'
         variable = next((name for name in key_variables(ref.provider) if os.environ.get(name)), None)
         return f'from {variable} in the environment' if variable else ''
 

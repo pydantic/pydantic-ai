@@ -663,7 +663,7 @@ async def test_shell_passthrough_holds_fork_output(tmp_path: Path, monkeypatch: 
         return '!make test'
 
     async def run_shell_command(
-        command: str, *, console: Console, interrupts: object, cwd: Path
+        command: str, *, console: Console, interrupts: object, cwd: Path, **kwargs: object
     ) -> list[UserPromptPart]:
         # The fork finishes while the command owns the terminal; its output must wait.
         model.release.set()
@@ -680,7 +680,7 @@ async def test_shell_passthrough_holds_fork_output(tmp_path: Path, monkeypatch: 
         for _ in range(20):  # pragma: no branch
             if 'FORK #1' in output.getvalue():
                 break
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0.01)  # pragma: lax no cover -- the banner may print first.
         return '/exit'
 
     Script(['/fork block', after_fork_started, after_command]).install(monkeypatch)
@@ -934,6 +934,9 @@ async def test_an_ended_fork_closes_its_models_and_keeps_no_session_alive(
     await asyncio.gather(record.task, return_exceptions=True)
     assert logged == ([] if failing_hook is None else ['fork #1 failed reporting its end'])
     monkeypatch.undo()
+    # AnyIO can deliver `Session._user_instructions`' result before its worker drops the call.
+    # Reusing the worker guarantees its preceding work item has been released.
+    await anyio.to_thread.run_sync(lambda: None)
     gc.collect()
     assert sessions[0]() is None
     assert closed == [prompt]

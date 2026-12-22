@@ -26,6 +26,7 @@ RECOVERY = Recovery(
 SUPPORT: Mapping[str, Support] = {
     'FunctionToolset.returns_file_shaped_data': Support('supported'),
     'BackgroundTools.runs_in_background': Support('supported'),
+    'BackgroundTools.reports_in_call_order': Support('supported'),
     'BackgroundTools.survives_approval_wait': Support('refused', _NO_DURABLE_WAIT, match=_WAIT_REFUSED),
     'Timers': Support(
         'refused',

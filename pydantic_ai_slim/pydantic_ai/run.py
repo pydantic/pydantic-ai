@@ -30,7 +30,6 @@ from ._compaction_requests import RequestedCompaction
 from ._enqueue import (
     EnqueueContent,
     PendingMessage,
-    PendingMessagePlacement,
     PendingMessagePriority,
     PendingMessageQueue,
 )
@@ -38,10 +37,12 @@ from ._instrumentation import current_otel_traceparent
 from ._run_context import (
     CustomEventT,
     no_workspace,
+    run_step_scope,
 )
 from ._run_conversation import conversation_from_state, full_history, keep_full_history
 from .capabilities._pending_messages import drain_pending_messages_at_end
 from .conversation import Conversation
+from .messages import PendingMessagePlacement as PendingMessagePlacement
 from .output import OutputDataT
 from .tools import AgentDepsT, DeferredToolRequests
 
@@ -532,7 +533,11 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         try:
             task = [self._node_to_task(node)]
             try:
-                task = await self._graph_run.next(task)
+                # The tasks of the model request and tool call nodes, and the function tool tasks the latter starts,
+                # claim the step's run work (`claim_run_work()`), so a `RunContext.cancel()` from them lands at the
+                # caller's next `await`; other tasks they start are left alone.
+                with self.ctx.deps.cancellation.running_work():
+                    task = await self._graph_run.next(task)
             except StopAsyncIteration:
                 pass
             return self._task_to_node(task)
@@ -550,9 +555,15 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         ],
         events_handler: EventStreamHandler[AgentDepsT] | None = None,
     ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
-        """Run the post-stream portion of the node lifecycle with this run's `user_id` bound, as `_run_node_with_hooks` does."""
+        """Run the post-stream portion of the node lifecycle with this run's `user_id` bound, as a step of the run.
+
+        As `_run_node_with_hooks` does.
+        """
         try:
-            with _run_user.bind_user_id(self.ctx.state.user_id):
+            with (
+                _run_user.bind_user_id(self.ctx.state.user_id),
+                run_step_scope(run_context, self.ctx.deps.step_context_values),
+            ):
                 return await self._wrap_and_advance_streaming_unbound(run_context, node, step_fn, events_handler)
         finally:
             # See _node_error: cached tracebacks must not retain this run or bound callbacks.
@@ -601,6 +612,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         pre_hook_result = result
         result = await cap.after_node_run(run_context, node=node, result=result)
         result = await self.ctx.deps.in_flight._after_step(run_context, result)  # pyright: ignore[reportPrivateUsage]
+        if isinstance(result, End):
+            # An ending run records the unloads still queued at the end of its history.
+            await _agent_graph.record_queued_unload_tools(self.ctx)
         result = drain_pending_messages_at_end(run_context, result)
 
         # If a capability hook or the pending-message drain changed the result, sync the graph
@@ -626,17 +640,24 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         """Run the node's lifecycle with this run's `user_id` as what a run started from it inherits.
 
         Bound for the node alone rather than for the run's lifetime, so interleaved runs, or one driven from
-        another task, each start nested runs as their own user.
+        another task, each start nested runs as their own user. The node is a step of the run (see `run_step_scope`):
+        its run context, and what the run's `wrap_run` and `before_run` set, are current for the node alone too, so
+        each step of each run sees that run's own, and the caller's code between steps sees its own.
         """
+        run_context = _agent_graph.build_run_context(self.ctx)
         try:
-            with _run_user.bind_user_id(self.ctx.state.user_id):
-                return await self._run_node_with_hooks_unbound(node, step_fn, events_handler)
+            with (
+                _run_user.bind_user_id(self.ctx.state.user_id),
+                run_step_scope(run_context, self.ctx.deps.step_context_values),
+            ):
+                return await self._run_node_with_hooks_unbound(run_context, node, step_fn, events_handler)
         finally:
             # See _node_error: cached tracebacks must not retain this run or bound callbacks.
-            del self, node, step_fn, events_handler
+            del self, run_context, node, step_fn, events_handler
 
     async def _run_node_with_hooks_unbound(
         self,
+        run_context: RunContext[AgentDepsT],
         node: _agent_graph.AgentNode[AgentDepsT, Any],
         step_fn: Callable[
             [_agent_graph.AgentNode[AgentDepsT, Any]],
@@ -656,7 +677,6 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         # (idempotently) for the `run_stream()` path, which fires `before_node_run` separately.
         try:
             self.ctx.deps.cancellation.bind()
-            run_context = _agent_graph.build_run_context(self.ctx)
             cap = self.ctx.deps.root_capability
 
             async def lifecycle(
@@ -695,6 +715,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             # the run was ending still gets its turn instead of being lost. In-flight work the run waits for
             # before it ends queues its results first.
             result = await self.ctx.deps.in_flight._after_step(run_context, result)  # pyright: ignore[reportPrivateUsage]
+            if isinstance(result, End):
+                # An ending run records the unloads still queued at the end of its history.
+                await _agent_graph.record_queued_unload_tools(self.ctx)
             result = drain_pending_messages_at_end(run_context, result)
             if not self._graph_reflects(result):
                 self._sync_graph_state(result)
@@ -843,13 +866,16 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         capability = self.ctx.deps.root_capability
         if events_handler is None and not (capability.has_wrap_run_event_stream or capability.has_on_event):
             return
-        stream = _agent_graph.leftover_event_stream(self.ctx)
-        try:
-            events = [event async for event in stream]
-        finally:
-            await _utils.aclose_if_supported(stream)
-        if events_handler is not None:
-            await events_handler(_agent_graph.build_run_context(self.ctx), _agent_graph.buffered_events(events))
+        run_context = _agent_graph.build_run_context(self.ctx)
+        # Delivered from a node's lifecycle, or as an error ends the run: a step of the run either way.
+        with run_step_scope(run_context, self.ctx.deps.step_context_values):
+            stream = _agent_graph.leftover_event_stream(self.ctx)
+            try:
+                events = [event async for event in stream]
+            finally:
+                await _utils.aclose_if_supported(stream)
+            if events_handler is not None:
+                await events_handler(run_context, _agent_graph.buffered_events(events))
 
     async def _stream_and_advance(
         self,
@@ -941,9 +967,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             )
         if isinstance(event, _messages.CapabilityEvent):
             raise exceptions.UserError(
-                'Capability events belong to capabilities and can only be emitted from a capability hook or '
-                'capability-contributed tool. Application code should emit a `CustomEvent`; it can re-emit a '
-                'received capability event as one.'
+                'Capability events belong to capabilities and can only be emitted from a capability hook, '
+                "capability-contributed tool or capability's wrapper toolset. Application code should emit a "
+                '`CustomEvent`; it can re-emit a received capability event as one.'
             )
         self._graph_run.state.event_stream_buffer.append(event)
         return event
@@ -1104,7 +1130,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         Raises:
             UserError: If the run's event loop can't be reached from the calling thread or loop, as
                 with a run inside a Temporal workflow cancelled from outside it (see
-                [Temporal cancellation](../durable_execution/temporal.md#cancellation)). The run is
+                [Temporal cancellation](../harness/temporal.md#cancellation)). The run is
                 left untouched.
         """
         self.ctx.deps.cancellation.cancel()

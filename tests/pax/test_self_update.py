@@ -57,7 +57,6 @@ from pydantic_ai_pax.cli.self_update import (
     installed,
     latest,
     powershell,
-    required_extras,
     running,
     tool_build,
     tool_executable,
@@ -229,30 +228,10 @@ def test_install_commands_keep_extras(tmp_path: Path, monkeypatch: pytest.Monkey
     # An override replaces every requirement on its package, extras included, so each names what the extras need.
     assert update.overrides() == (
         f'pydantic-ai-pax[e2b,groq,local] @ {release}/pydantic_ai_pax-{NEWER}.tar.gz\n'
-        f'pydantic-clai2 @ {release}/pydantic_clai2-{NEWER}.tar.gz\n'
         f'pydantic-ai-harness[boxlite,coder,e2b,skills,smol] @ {release}/pydantic_ai_harness-{NEWER}.tar.gz\n'
         f'pydantic-ai-slim[anthropic,google,groq,mcp,openai] @ {release}/pydantic_ai_slim-{NEWER}.tar.gz\n'
         f'pydantic-graph @ {release}/pydantic_graph-{NEWER}.tar.gz\n'
     )
-
-
-def test_overrides_skip_packages_not_installed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Outside its own environment the `pydantic-clai2` shim is not installed, so its requirements add nothing."""
-    requires = metadata.requires
-
-    def installed_only(name: str) -> list[str] | None:
-        if name == 'pydantic-clai2':
-            raise metadata.PackageNotFoundError(name)
-        return requires(name)
-
-    monkeypatch.setattr(self_update.metadata, 'requires', installed_only)
-    assert required_extras({'pydantic-ai-pax': {'groq'}})['pydantic-ai-slim'] == {
-        'anthropic',
-        'google',
-        'groq',
-        'mcp',
-        'openai',
-    }
 
 
 def test_labels() -> None:
@@ -316,8 +295,9 @@ def test_checked_latest_asks_the_version_check_once_a_day(announced: Path, monke
     assert str(request.url) == VERSION_CHECK_URL
     pax = f'pydantic-ai-pax/{running().version}'
     assert request.headers['user-agent'].startswith('pydantic-ai/')
-    # Pax is named because it's installed, last of the products, and the coding agent always ends the header.
-    assert request.headers['user-agent'].split()[-2:] == [pax, 'agent/codex']
+    # Pax itself makes this request, even when launched from Codex.
+    assert request.headers['user-agent'].split()[-2:] == [pax, 'agent/pax']
+    assert 'agent/codex' not in request.headers['user-agent']
     # The banner reads what Pax found, and counts Pax's request as the day's check.
     cache = json.loads(announced.read_text(encoding='utf-8'))
     assert cache['latest'] == {'pydantic-ai': '99.0.0', 'pydantic-ai-harness': '98.0.0'}
@@ -434,7 +414,6 @@ def test_install_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     ]
     assert update.overrides() == (
         f'pydantic-ai-pax @ {release}/pydantic_ai_pax-{NEWER}.tar.gz\n'
-        f'pydantic-clai2 @ {release}/pydantic_clai2-{NEWER}.tar.gz\n'
         f'pydantic-ai-harness[coder,skills] @ {release}/pydantic_ai_harness-{NEWER}.tar.gz\n'
         f'pydantic-ai-slim[anthropic,google,mcp,openai] @ {release}/pydantic_ai_slim-{NEWER}.tar.gz\n'
         f'pydantic-graph @ {release}/pydantic_graph-{NEWER}.tar.gz\n'
@@ -459,8 +438,6 @@ def test_archive_overrides_preserve_declared_extras() -> None:
         for requirement in map(Requirement, Update(channel='main', target=NEWER).overrides().splitlines())
     }
     # Graph is a transitive dependency, so read each overridden package's requirements.
-    # The `pydantic-clai2` shim, which only pins `pydantic-ai-pax`, is not installed in every test cell.
-    del overrides['pydantic-clai2']
     declared_extras: dict[str, set[str]] = {}
     for name in overrides:
         for requirement in map(Requirement, metadata.requires(name) or []):
@@ -1438,6 +1415,25 @@ def test_relaunch_argv(tmp_path: Path) -> None:
         '5',
         '--database',
         str(tmp_path / 'c.db'),
+        '--resume',
+        'abc',
+    ]
+    # Passing `model=` replaces a launch `--model` with the switched model, and omits `--model` when launch had none.
+    assert relaunch_argv(full, executable='/b/pax', session_id='abc', model='anthropic:claude-opus-5-5') == [
+        '/b/pax',
+        '--agent',
+        'm:a',
+        '--model',
+        'anthropic:claude-opus-5-5',
+        '--request-limit',
+        '5',
+        '--database',
+        str(tmp_path / 'c.db'),
+        '--resume',
+        'abc',
+    ]
+    assert relaunch_argv(bare, executable='/b/pax', session_id='abc', model='anthropic:claude-opus-5-5') == [
+        '/b/pax',
         '--resume',
         'abc',
     ]

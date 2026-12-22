@@ -18,6 +18,7 @@ import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, assert_never, get_args
 
+import anyio
 from pydantic_core import ErrorDetails
 
 from pydantic_ai import RunContext
@@ -150,6 +151,14 @@ _SHORT_EXCERPT_CHARS = 200
 _ECHOED_QUERY_CHARS = 200
 """How much of the query the result header repeats back."""
 
+SEARCH_DEADLINE_SECONDS = 60.0
+"""How long one search may run before it stops and the tool result says so.
+
+Over a `HistorySource`, a search loads every in-scope run's snapshots before it scores the newest
+`max_scanned_messages`, so a long conversation in a large store can take minutes. The deadline is
+checked at each await, so a store read already in progress finishes first.
+"""
+
 DEFAULT_MAX_SCANNED_MESSAGES = 2_000
 """How many of the newest indexed messages one search scores by default.
 
@@ -266,6 +275,9 @@ def format_message(message: ModelMessage, *, terms: frozenset[str] | None) -> st
 
     `terms=None` keeps content full-length so the BM25 index matches terms past the display
     cutoff; otherwise each part is clipped for display around the first of `terms` it contains.
+
+    A message's text is its parts' lines joined, with nothing rendered for the message as a whole:
+    `SqliteIndexedHistorySource` caches words part by part and relies on it.
     """
     lines: list[str] = []
 
@@ -394,8 +406,10 @@ def rank_windows(
     return bool(ranked), windows
 
 
-def _searched_note(searched: int, total: int) -> str:
+def _searched_note(searched: int, total: int | None) -> str:
     """Say the corpus was cut, so the model never reads "no matches" as "never said"."""
+    if total is None:
+        return f'the newest {searched} persisted messages the search reached; older messages were not searched'
     return f'the newest {searched} of {total} persisted messages; older messages were not searched'
 
 
@@ -532,6 +546,26 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         return await self.search_conversation_history(ctx, query, run_id)
 
     async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
+        # The deadline lives here, in the method `ConversationSearch` replaces with its durable `search`
+        # operation, so it runs inside that operation and the engine journals the stopped result. Around the
+        # operation, on an engine that runs tools in workflow code, it would cancel the operation instead.
+        with anyio.move_on_after(SEARCH_DEADLINE_SECONDS):
+            return await self._search_within_deadline(ctx, query, run_id)
+        # Not an error: the model gets a result it can act on, and the next turn is unaffected.
+        stopped = (
+            f'The search stopped after {SEARCH_DEADLINE_SECONDS:g} seconds without finishing, so this is not '
+            'evidence that nothing matches.'
+        )
+        if isinstance(self._source, SearchableHistorySource):
+            # The time went to the source's own search, not to rebuilding the corpus.
+            return f'{stopped} The history search did not answer in time.'
+        if run_id is not None:
+            return f"{stopped} This run's history is too large to search in full."
+        return (
+            f"{stopped} The history in scope is too large to search in full; pass `run_id` to search one run's history."
+        )
+
+    async def _search_within_deadline(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
         conversation_id: str | None = None
         if self._scope == 'conversation':
             # Fail closed. Filtering on `conversation_id is None` would match every
@@ -585,7 +619,9 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             context_lines=self._context_lines,
         )
         cut: str | None = None
-        if isinstance(matches, HistoryMatches) and matches.searched_messages < matches.total_messages:
+        if isinstance(matches, HistoryMatches) and (
+            matches.total_messages is None or matches.searched_messages < matches.total_messages
+        ):
             cut = _searched_note(matches.searched_messages, matches.total_messages)
         # Drop matches the source labeled with a conversation or run the search did not ask for.
         matches = [

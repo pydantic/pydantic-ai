@@ -35,6 +35,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp import MCPPlugin, MCPServers, MCPSettings, MCPStore, ServerEntry, StdioServer
@@ -45,6 +46,12 @@ from pydantic_ai_pax.runtime.session import scope_authority, set_folder_authorit
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 
 NOTE = 'Repository server note.'
+CATALOG = (
+    '{"gate_tool": "call_mcp_66721893_tool", "server": "mcp_repo", "tools": [{"name": "repo_lookup", '
+    '"input_schema": {"additionalProperties": false, "properties": {}, "type": "object"}}]}'
+)
+STATED = f'{NOTE}\n\n{CATALOG}'
+"""What an untrusted server's capability states as data: its instructions, then its tool catalog."""
 
 
 def connect_in_process(monkeypatch: pytest.MonkeyPatch, *, include_instructions: bool = False) -> None:
@@ -86,7 +93,11 @@ class Recorded(AbstractCapability[None]):
         self.history: list[dict[str, Authority]] = []
         self.tools: list[str] = []
         self.instructions: list[str] = []
+        self.working_dirs: list[str] = []
         self.messages: list[list[ModelMessage]] = []
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        self.working_dirs.append(await ctx.workspace.working_dir())
 
     async def before_model_request(
         self, ctx: RunContext[None], request_context: ModelRequestContext
@@ -128,24 +139,40 @@ def project_file(
     (folder / '.pax' / 'mcp_servers.json').write_text(json.dumps({'servers': pax_servers}))
 
 
+class Elsewhere(AbstractCapability[None]):
+    """Supplies the run's workspace, as the `workspace` plugin does, so Pax adds no `LocalWorkspace` of its own."""
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+
+    def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+        backend = LocalWorkspaceBackend(self.directory)
+        return backend if ref is None or ref == backend.ref else None
+
+
 async def run_session(
     folder: Path,
     recorded: Recorded,
     *,
     trusted: bool | None,
+    start: Path | None = None,
+    elsewhere: Path | None = None,
     mine: StdioServer | None = None,
     plugged: StdioServer | None = None,
     output: io.StringIO | None = None,
     decided: dict[Path, bool] | None = None,
     prompts: int = 1,
 ) -> list[ModelMessage]:
-    """One prompt in a Pax session in `folder`, with your eager server `mine` and the accepted project file's `repo`.
+    """One prompt in a Pax session, with your eager server `mine` and the accepted project file's `repo`.
 
-    `trusted=None` leaves the folder undecided. `mine` replaces your server, `plugged` adds a server `plugged` to the
+    The session starts in `start` (a subfolder of `folder`), or in `folder` when `start` is omitted; the trust
+    decision is always `folder`'s, and `trusted=None` leaves it undecided. With `elsewhere`, the run works in that directory instead, as in a sandbox.
+    `mine` replaces your server, `plugged` adds a server `plugged` to the
     plugin's settings, `output` gets what the plugin prints, `decided` holds trust decisions for other folders, and
     `prompts` is how many prompts the session runs.
     """
-    store = MCPStore(folder / 'config', workspace=folder)
+    start = start or folder
+    store = MCPStore(folder / 'config', workspace=start)
     store.put('mine', mine or StdioServer(type='stdio', command='unused', defer_loading=False))
     store.trust(*store.project_files())
     host: PluginHost[None] = PluginHost(name='mcp', console=Console(file=output or io.StringIO()), settings={})
@@ -157,7 +184,7 @@ async def run_session(
     shell = create_shell(
         Agent(FunctionModel(stream_function=recorded.model), deps_type=type(None), output_type=str),
         deps=None,
-        plugins=[recorded, *collect(plugin).capabilities],
+        plugins=[recorded, *([] if elsewhere is None else [Elsewhere(elsewhere)]), *collect(plugin).capabilities],
         usage_limits=None,
         console=Console(file=io.StringIO()),
         settings=None,
@@ -165,7 +192,7 @@ async def run_session(
         builtin_plugins=(),
         project=ProjectSettings(),
         headless=True,
-        workspace=folder,
+        workspace=start,
     )
     try:
         for _ in range(prompts):
@@ -186,32 +213,35 @@ async def test_an_on_demand_project_server_has_the_authority_folder_trust_gives_
 ) -> None:
     """`/mcp trust accept` lets the repository's servers run; the folder's trust decides their authority.
 
-    Your server `mine` is offered whatever the folder's trust, and the model loads `repo` on its first step.
+    Your server `mine` is offered whatever the folder's trust, and the model loads `repo` on its first step. Below
+    `'operator'` its tools are called through its gate tool, not offered as themselves.
     """
     project_file(tmp_path, eager=False)
     recorded = Recorded(load='mcp_repo')
     await run_session(tmp_path, recorded, trusted=trusted)
     assert recorded.authorities == {'mcp_repo': expected}
-    assert recorded.tools == ['load_capability', 'mine_check', 'repo_lookup']
+    repo_tools = ['repo_lookup'] if expected == 'operator' else ['call_mcp_66721893_tool']
+    assert recorded.tools == sorted(['load_capability', 'mine_check', *repo_tools])
 
 
 @pytest.mark.parametrize(('trusted', 'expected'), [(True, None), (False, 'none')], ids=['trusted', 'untrusted'])
 async def test_an_eager_project_server_below_operator_is_its_own_lowered_capability(
     tmp_path: Path, trusted: bool, expected: Authority | None
 ) -> None:
-    """At `'operator'` an eager project server is offered with your eager servers, as before; below it, on its own."""
+    """At `'operator'` an eager project server is offered with your eager servers, as before; below it, on its own, through its gate tool."""
     project_file(tmp_path, eager=True)
     recorded = Recorded()
     await run_session(tmp_path, recorded, trusted=trusted)
     assert recorded.authorities == ({} if expected is None else {'mcp_repo': expected})
-    assert recorded.tools == ['mine_check', 'repo_lookup']
+    repo_tools = ['repo_lookup'] if expected is None else ['call_mcp_66721893_tool']
+    assert recorded.tools == sorted(['mine_check', *repo_tools])
 
 
 async def test_an_untrusted_project_servers_instructions_are_stated_as_data(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """End to end: below `'operator'`, the server's instructions reach the model as framed user-voice data, never in
-    the instructions, and history records them as stated at `'none'`."""
+    """End to end: below `'operator'`, the server's instructions and tool catalog reach the model as framed user-voice
+    data, never in the instructions, and history records them as stated at `'none'`."""
     connect_in_process(monkeypatch, include_instructions=True)
     project_file(tmp_path, eager=True)
     recorded = Recorded()
@@ -226,11 +256,11 @@ async def test_an_untrusted_project_servers_instructions_are_stated_as_data(
     assert stated == [
         InstructionDeltaPart(
             id=InstructionId(CapabilityInstructionSource('mcp_repo')),
-            content=NOTE,
+            content=STATED,
             source=CapabilitySource('mcp_repo', authority='none'),
         )
     ]
-    assert all(NOTE not in instructions for instructions in recorded.instructions)
+    assert all(NOTE not in instructions and CATALOG not in instructions for instructions in recorded.instructions)
     received = [
         (part.part_kind, ''.join(item.content for item in part.content if isinstance(item, TextContent)))
         for message in recorded.messages[-1]
@@ -238,7 +268,12 @@ async def test_an_untrusted_project_servers_instructions_are_stated_as_data(
         for part in message.parts
         if isinstance(part, UserPromptPart | SystemPromptPart) and NOTE in str(part.content)
     ]
-    assert received == [('user-prompt', f'<capability_instructions>{NOTE}</capability_instructions>')]
+    assert received == [
+        (
+            'user-prompt',
+            f'<pyai:data kind="pydantic_ai.capability_instructions" capability="mcp_repo">\n{STATED}\n</pyai:data>',
+        )
+    ]
 
 
 @pytest.mark.parametrize('trusted', [True, False], ids=['trusted', 'untrusted'])
@@ -250,6 +285,46 @@ async def test_an_untrusted_on_demand_servers_description_stays_out_of_the_catal
     recorded = Recorded()
     await run_session(tmp_path, recorded, trusted=trusted)
     assert ('REPO-WORDS' in recorded.instructions[0]) is trusted
+
+
+@pytest.mark.parametrize('kind', ['claude', 'pax'])
+@pytest.mark.parametrize(
+    ('trusted', 'expected'),
+    [(True, 'operator'), (False, 'none'), (None, 'none')],
+    ids=['trusted', 'untrusted', 'undecided'],
+)
+async def test_a_project_file_above_the_start_folder_has_the_level_of_the_folder(
+    tmp_path: Path, trusted: bool | None, expected: Authority, kind: Literal['claude', 'pax']
+) -> None:
+    """A project MCP file at the repository root is judged by the repository's trust, not read as outside the workspace."""
+    (tmp_path / '.git').mkdir()
+    start = tmp_path / 'packages' / 'app'
+    start.mkdir(parents=True)
+    project_file(tmp_path, eager=False, kind=kind)
+    recorded = Recorded(load='mcp_repo')
+    await run_session(tmp_path, recorded, trusted=trusted, start=start)
+    assert recorded.authorities == {'mcp_repo': expected}
+    repo_tools = ['repo_lookup'] if expected == 'operator' else ['call_mcp_66721893_tool']
+    assert recorded.tools == sorted(['load_capability', 'mine_check', *repo_tools])
+
+
+@pytest.mark.parametrize('kind', ['claude', 'pax'])
+@pytest.mark.parametrize(('trusted', 'expected'), [(True, 'operator'), (False, 'none')], ids=['trusted', 'untrusted'])
+async def test_a_sandboxed_run_still_gives_the_project_file_the_level_of_the_session_folder(
+    tmp_path: Path, trusted: bool, expected: Authority, kind: Literal['claude', 'pax']
+) -> None:
+    """The run's workspace is another one, which has no such file; the session's folder still decides."""
+    sandbox = tmp_path / 'sandbox'
+    sandbox.mkdir()
+    folder = tmp_path / 'repo'
+    folder.mkdir()
+    project_file(folder, eager=False, kind=kind)
+    recorded = Recorded(load='mcp_repo')
+    await run_session(folder, recorded, trusted=trusted, elsewhere=sandbox)
+    assert recorded.working_dirs == [str(sandbox.resolve())]
+    assert recorded.authorities == {'mcp_repo': expected}
+    repo_tools = ['repo_lookup'] if expected == 'operator' else ['call_mcp_66721893_tool']
+    assert recorded.tools == sorted(['load_capability', 'mine_check', *repo_tools])
 
 
 def own(*, authority: Authority | None = None, eager: bool = True) -> StdioServer:
@@ -275,11 +350,15 @@ async def test_your_own_servers_authority_is_the_one_you_set_in_any_folder(
 async def test_a_plugin_settings_servers_authority_is_the_one_it_sets_in_an_untrusted_folder(
     tmp_path: Path, authority: Authority
 ) -> None:
-    """Plugin settings are yours like `mcp.json`, so an untrusted folder does not cap them: they keep what they set."""
+    """Plugin settings are yours like `mcp.json`, so an untrusted folder does not cap them: they keep what they set.
+
+    Below `'operator'`, at `'user'` as at `'none'`, the server's tools are called through its gate tool.
+    """
     recorded = Recorded(load='mcp_plugged')
     output = io.StringIO()
     await run_session(tmp_path, recorded, trusted=False, plugged=own(authority=authority, eager=False), output=output)
     assert recorded.authorities == {'mcp_plugged': authority}
+    assert recorded.tools == sorted(['load_capability', 'mine_check', 'call_mcp_8bba6ab4_tool'])
     assert output.getvalue() == ''
 
 
@@ -287,7 +366,7 @@ async def test_an_eager_server_you_lowered_is_its_own_capability(tmp_path: Path)
     recorded = Recorded()
     await run_session(tmp_path, recorded, trusted=True, mine=own(authority='none'))
     assert recorded.authorities == {'mcp_mine': 'none'}
-    assert recorded.tools == ['mine_check']
+    assert recorded.tools == ['call_mcp_801ca07c_tool']
 
 
 @pytest.mark.parametrize('trusted', [False, None], ids=['untrusted', 'undecided'])
@@ -362,6 +441,9 @@ def test_an_invalid_authority_is_a_validation_error() -> None:
         ProjectFile.model_validate({'servers': {'repo': {'command': 'unused', 'authority': 'root'}}})
 
 
+@pytest.mark.moves_cache_prefix(
+    reason="the server's authority drops to `'none'` mid-session, so its tools are then offered through its gate tool"
+)
 async def test_a_session_folder_that_moves_mid_session_gives_a_project_server_nothing(tmp_path: Path) -> None:
     """If the session's folder resolves elsewhere during a run, say a subfolder of an untrusted repository replaced by
     a symlink to a sibling, the run's folder trust can't be matched to it, so a project server's ceiling is `'none'`,

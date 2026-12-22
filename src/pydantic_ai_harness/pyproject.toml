@@ -5,15 +5,24 @@ build-backend = "hatchling.build"
 [tool.hatch.version]
 source = "uv-dynamic-versioning"
 
-# Harness stays on 0.x and follows pydantic-ai's minor and patch: pydantic-ai 2.51.0 ships
-# pydantic-ai-harness 0.51.0. The dependency templates below pin `pydantic-ai-slim` to the release
-# it was built with, spelled out rather than `{{ version }}`, which ignores `bump` once `format-jinja`
-# is set and would not match slim's own off-tag version.
+# Harness 1.x is pydantic-ai's version less a fixed minor offset K: Harness 1.0.0 ships with
+# pydantic-ai 2.K.0, and pydantic-ai 2.(K+N).P ships pydantic-ai-harness 1.N.P. K is the number in
+# `[minor - K, 0]` below. `src/pydantic_ai_pax/pyproject.toml` repeats this `format-jinja` and pins the
+# harness with it, and the version policy in `docs/harness/index.md` and `README.md` names K;
+# `tests/pax/test_provider_extras.py` and `tests/harness/test_docs_parity.py` fail if they disagree.
+# K is 84: Harness and Pax 1.0.0 ship with Pydantic AI `v2.84.0`, the release after the final 0.x
+# `v2.83.0`. The minor is clamped at 0 (`| max`): a checkout without tags (CI's shallow clones) has
+# minor 0, and any tag below K would render a negative minor that fails the build's PEP 440 check.
+# A build from a tag below K therefore renders 1.0.x too, so no 0.x release can be cut from a commit
+# that has this offset.
+# The dependency templates below pin `pydantic-ai-slim` to the release it was built with, spelled out
+# rather than `{{ version }}`, which ignores `bump` once `format-jinja` is set and would not match
+# slim's own off-tag version.
 [tool.uv-dynamic-versioning]
 vcs = "git"
 style = "pep440"
 bump = true
-format-jinja = "0.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"
+format-jinja = "1.{{ [minor - 84, 0] | max }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"
 
 [project]
 name = "pydantic-ai-harness"
@@ -29,7 +38,7 @@ authors = [
     { name = "Aditya Vardhan", email = "aditya@pydantic.dev" },
 ]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",

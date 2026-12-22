@@ -9,8 +9,6 @@ Coordinate sub-agents in parallel, chain their results, or retry them in one too
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/dynamic_workflow/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart LR
     accTitle: Dynamic Workflow: coordinate sub-agents with one script
@@ -304,7 +302,7 @@ Attach `TemporalDurability` to the orchestrating agent alongside `DynamicWorkflo
 ## Running under other durable engines
 
 Inside a DBOS workflow, each call to a sub-agent that carries `DBOSDurability` runs in a
-[workflow of its own](../durable_execution/dbos.md#parallel-tool-execution), so concurrent calls' steps
+[workflow of its own](dbos.md#parallel-tool-execution), so concurrent calls' steps
 recover apart. The same goes for `AbsurdDurability` and `PGTaskDurability`, whose steps are named
 after each call. That takes the orchestrator carrying the same durability: when it doesn't, or in a
 DBOS workflow recorded before units existed, calls to those sub-agents run one at a time, and the
