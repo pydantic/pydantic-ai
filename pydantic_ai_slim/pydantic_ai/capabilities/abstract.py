@@ -1231,7 +1231,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         must be deterministic: read values from the run's `deps`, or fetch them through a
         [durable operation][pydantic_ai.capabilities.durable_operation], and don't read a clock, use randomness or do
         I/O directly. A capability that
-        [defers loading][pydantic_ai.capabilities.AbstractCapability.defer_loading] states its state once it's loaded.
+        [defers loading][pydantic_ai.capabilities.AbstractCapability.defer_loading] states its state once it's loaded,
+        and its keys are withdrawn while it isn't, as after it's unloaded.
         Capabilities are asked first to last, so when two state the same key, the later one's value is the one
         recorded.
 
@@ -1777,7 +1778,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         The toolsets the capability contributes are entered before this runs, so the hook can use them. If it raises
         for a capability the model loads, the load fails like a toolset that can't be entered: the model reads why in
-        the `load_capability` result, the capability stays unloaded, and `on_deactivate` isn't called for it.
+        the `load_capability` result, the capability stays unloaded, and `on_deactivate` isn't called for it. A
+        [`UserError`][pydantic_ai.exceptions.UserError] or [`AgentRunError`][pydantic_ai.exceptions.AgentRunError],
+        which the model can't fix, is raised as it is instead, as it would be for a capability that's always on.
         If it raises at the run's first model request, or for a load from code, the exception is raised from that step's
         node, like any other error there: [`on_node_run_error`][pydantic_ai.capabilities.AbstractCapability.on_node_run_error]
         and [`on_run_error`][pydantic_ai.capabilities.AbstractCapability.on_run_error] see it and can recover the run.
