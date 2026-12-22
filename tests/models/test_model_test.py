@@ -204,8 +204,9 @@ TEXT_ALLOWING_OUTPUT_TYPES: dict[str, OutputSpec[str | _TextOrStructured]] = {
 
 @pytest.mark.parametrize('output_type', TEXT_ALLOWING_OUTPUT_TYPES.values(), ids=TEXT_ALLOWING_OUTPUT_TYPES.keys())
 def test_custom_output_text_text_allowing_union(output_type: OutputSpec[str | _TextOrStructured]):
-    """Regression test for #17700: an output type that also accepts text reaches `TestModel` as
-    `output_mode='tool'` with `allow_text_output=True`, so `custom_output_text` is a valid response."""
+    """Regression test for https://github.com/pydantic/pydantic-ai/issues/17700: an output type that also
+    accepts text reaches `TestModel` as `output_mode='tool'` with `allow_text_output=True`, so
+    `custom_output_text` is a valid response."""
     agent = Agent(TestModel(custom_output_text='custom'), output_type=output_type)
     assert agent.run_sync('x').output == 'custom'
 
