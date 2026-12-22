@@ -21,6 +21,7 @@ import httpx
 import httpx2
 import pytest
 from opentelemetry.trace import StatusCode
+from pydantic import TypeAdapter, ValidationError
 from pytest_mock import MockerFixture
 
 from pydantic_ai._utils import BaseExceptionGroup
@@ -3105,8 +3106,6 @@ def test_embedding_models_that_differ_only_in_settings_are_not_equal():
 
 def test_embedding_settings_type_adapter_rejects_non_mapping_extra_body():
     """`EmbeddingSettings.extra_body` is typed `Mapping[str, object] | None`, so pydantic validation rejects a non-mapping value. Not a VCR test: settings validation makes no request."""
-    from pydantic import TypeAdapter, ValidationError
-
     adapter = TypeAdapter(EmbeddingSettings)
     with pytest.raises(ValidationError, match='extra_body'):
         adapter.validate_python({'extra_body': ['not-a-mapping']})
