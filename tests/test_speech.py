@@ -658,8 +658,18 @@ async def test_speech_core_edge_cases():
     assert el_model.system == 'elevenlabs'
     fa_model = infer_speech_model('fishaudio:s3-pro', provider_factory=lambda _: FishAudioProvider(api_key='k'))
     assert fa_model.system == 'fishaudio'
-    with gen_override_check(model):
-        pass
+    other_model = TestSpeechModel('other')
+    gen = SpeechGenerator(model)
+    with gen.override(model=other_model):
+        assert gen._resolve_model() is other_model  # pyright: ignore[reportPrivateUsage]
+    assert gen._resolve_model() is model  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(UserError, match='timeout'):
+        await model.generate('Hi.', settings={'timeout': float('nan')})
+    with pytest.raises(UserError, match='timeout'):
+        await model.generate('Hi.', settings={'timeout': float('inf')})
+    with pytest.raises(UserError, match='timeout'):
+        await model.generate('Hi.', settings={'timeout': 0})
+    assert (await model.generate('Hi.', settings={'timeout': 5})).output_format == 'mp3'
 
     # TestSpeechModel pcm without custom audio, SpeechResult without provider_response_id, StreamedSpeechResponse branches.
     assert (await TestSpeechModel(output_format='pcm').generate('Hi.')).output_format == 'pcm'
@@ -707,10 +717,6 @@ def test_sync_stream_properties_and_events():
             raise RuntimeError('abort')
 
 
-def gen_override_check(model: TestSpeechModel):
-    return SpeechGenerator(model).override()
-
-
 @pytest.mark.skipif(not optional_speech_providers_installed(), reason='openai and google-genai not installed')
 @pytest.mark.parametrize(
     ('spec', 'expected_provider', 'expected_model_name', 'expected_system'),
@@ -754,12 +760,21 @@ def test_infer_speech_model_optional_providers(
 @pytest.mark.skipif(not otel_imports_successful(), reason='opentelemetry-sdk not installed')
 async def test_instrumented_speech_model_edge_cases():
     """Not a VCR test: exercises OTel span attributes for timestamps, missing IDs, and non-string code settings."""
+    ts_exporter = InMemorySpanExporter()
+    ts_provider = TracerProvider()
+    ts_provider.add_span_processor(SimpleSpanProcessor(ts_exporter))
     inst_ts = InstrumentedSpeechModel(
         TestSpeechModel(),
-        options=InstrumentationSettings(tracer_provider=TracerProvider(), include_content=False),
+        options=InstrumentationSettings(tracer_provider=ts_provider, include_content=False),
     )
     async with inst_ts.generate_stream('Hi.', settings={'timestamps': True}) as inst_resp:
         assert [e async for e in inst_resp.stream_events()]
+    ts_spans = ts_exporter.get_finished_spans()
+    assert len(ts_spans) == 1
+    assert ts_spans[0].name == 'speech_generation test'
+    assert ts_spans[0].attributes is not None
+    assert ts_spans[0].attributes.get('pydantic_ai.request.timestamps') is True
+    assert 'pydantic_ai.speech.input_text' not in ts_spans[0].attributes
 
     class _NoIdTestSpeechModel(TestSpeechModel):
         async def generate(self, text: str, *, settings: SpeechSettings | None = None) -> SpeechResult:
@@ -767,9 +782,22 @@ async def test_instrumented_speech_model_edge_cases():
             res.provider_response_id = None
             return res
 
+    mp3_exporter = InMemorySpanExporter()
+    mp3_provider = TracerProvider()
+    mp3_provider.add_span_processor(SimpleSpanProcessor(mp3_exporter))
     inst_mp3 = InstrumentedSpeechModel(
         _NoIdTestSpeechModel(output_format='mp3'),
-        options=InstrumentationSettings(tracer_provider=TracerProvider(), include_content=False),
+        options=InstrumentationSettings(tracer_provider=mp3_provider, include_content=False),
     )
     await inst_mp3.generate('Hi.', settings={'voice': 123, 'speed': 1.0, 'output_format': 'mp3'})  # type: ignore[typeddict-item]
     await inst_mp3.generate('Hi.', settings={'output_format': 'mp3'})
+    mp3_spans = mp3_exporter.get_finished_spans()
+    assert len(mp3_spans) == 2
+    assert mp3_spans[0].attributes is not None
+    assert mp3_spans[0].attributes.get('pydantic_ai.request.voice') == 123
+    assert mp3_spans[0].attributes.get('pydantic_ai.request.speed') == 1.0
+    assert mp3_spans[0].attributes.get('pydantic_ai.speech.output_format') == 'mp3'
+    assert 'gen_ai.response.id' not in mp3_spans[0].attributes
+    assert mp3_spans[1].attributes is not None
+    assert mp3_spans[1].attributes.get('pydantic_ai.speech.output_format') == 'mp3'
+    assert 'gen_ai.response.id' not in mp3_spans[1].attributes

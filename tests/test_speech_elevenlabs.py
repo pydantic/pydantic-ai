@@ -86,20 +86,7 @@ async def test_elevenlabs_stream_with_timestamps(elevenlabs_api_key: str):
 
 async def test_elevenlabs_validation_and_format_warnings():
     """Not a VCR test: validation fails before any request and cross-chunk merge needs a hand-built NDJSON response."""
-
-    def ok_mp3(request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(
-            200,
-            content=b'ID3',
-            headers={'content-type': 'audio/mpeg', 'character-cost': '1'},
-        )
-
-    model = ElevenLabsSpeechModel(
-        'eleven_flash_v2_5',
-        provider=ElevenLabsProvider(
-            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(ok_mp3))
-        ),
-    )
+    model = ElevenLabsSpeechModel('eleven_flash_v2_5', provider=ElevenLabsProvider(api_key='test-key'))
 
     with pytest.raises(UserError, match='voice'):
         await model.generate('Hi.')
@@ -176,7 +163,10 @@ async def test_elevenlabs_edge_cases_and_errors():
     with pytest.raises(UserError, match='ElevenLabsProvider'):
         ElevenLabsSpeechModel('eleven_flash_v2_5', provider=FishAudioProvider(api_key='k'))  # type: ignore[arg-type]
 
+    captured_requests: list[httpx2.Request] = []
+
     def ok_mp3(request: httpx2.Request) -> httpx2.Response:
+        captured_requests.append(request)
         return httpx2.Response(
             200,
             content=b'ID3',
@@ -214,6 +204,27 @@ async def test_elevenlabs_edge_cases_and_errors():
     res = await model.generate('Hi.', settings=settings)
     assert res.usage.input_characters == len('Hi.')
     assert res.provider_details == {'history_item_id': 'h1'}
+    assert len(captured_requests) == 1
+    assert captured_requests[0].url.params['output_format'] == 'pcm_24000'
+    assert json.loads(captured_requests[0].content) == {
+        'text': 'Hi.',
+        'model_id': 'eleven_flash_v2_5',
+        'language_code': 'en',
+        'voice_settings': {
+            'speed': 1.1,
+            'stability': 0.5,
+            'similarity_boost': 0.7,
+            'style': 0.2,
+            'use_speaker_boost': True,
+        },
+        'previous_text': 'prev',
+        'next_text': 'next',
+        'previous_request_ids': ['r1'],
+        'next_request_ids': ['r2'],
+        'seed': 42,
+        'apply_text_normalization': 'on',
+        'optimize_streaming_latency': 1,
+    }
 
     async with model.generate_stream('Hi.', settings={'voice': _VOICE_ID, 'timeout': 5.0}) as stream:
         assert [e async for e in stream.stream_events()]

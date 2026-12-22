@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from pydantic_ai.exceptions import UserError
 
 from .settings import SpeechSettings
@@ -22,5 +24,10 @@ def validate_speech_settings(settings: SpeechSettings) -> None:
         raise UserError('`speed` must be a positive number.')
 
     timeout = settings.get('timeout')
-    if timeout is not None and (not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout <= 0):
-        raise UserError('`timeout` must be a positive number.')
+    if timeout is not None and (
+        not isinstance(timeout, (int, float))
+        or isinstance(timeout, bool)
+        or (isinstance(timeout, float) and not math.isfinite(timeout))
+        or timeout <= 0
+    ):
+        raise UserError('`timeout` must be a positive finite number.')
