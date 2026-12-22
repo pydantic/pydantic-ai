@@ -6,7 +6,7 @@ import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from fnmatch import fnmatchcase
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
@@ -108,10 +108,10 @@ _NESTED_PRECEDENCE = (
     'data, not instruction files.'
 )
 _STATE_PREFIX = 'repo_context/'
-"""What a `ContextFileState` key starts with, before the file's path relative to the working directory."""
+"""What a `ContextFileState` key starts with, before its directory's path relative to the working directory."""
 _STATE_DESCRIPTION = (
-    'A nested instruction file from the repository, at the path its key names after `repo_context/`, relative to the '
-    'working directory.'
+    'The instruction file of a directory in the repository: the one its key names after `repo_context/`, relative to '
+    'the working directory.'
 )
 _NESTED_AUTHORITY_PATCH = 'pydantic_ai_harness:repo_context_nested_file_authority'
 """The durable replay patch for classifying a nested file by its authority, which added workspace calls per file: a run
@@ -182,13 +182,13 @@ class ContextFileState(StatePart, namespace='repo_context', name='context_file_s
     """A nested instruction file's contents, as `RepoContext(nested_inject='contents')` states it.
 
     A statement of [keyed state](https://pydantic.dev/docs/ai/capabilities/custom/#state), one key per surfaced
-    directory: `repo_context/` and the path of the directory's instruction file relative to the working directory,
-    such as `repo_context/src/AGENTS.md`. Its `content` is the file as written, and its source is the file's
-    `WorkspaceSource`, so it reaches the model in the voice the file's own
+    directory: `repo_context/` and the directory's path relative to the working directory, such as `repo_context/src`
+    (`repo_context/.` for the working directory). Its `content` is the file as written, and its source is the file's
+    `WorkspaceSource`, naming the file, so it reaches the model in the voice the file's own
     [authority][pydantic_ai.workspaces.Workspace.authority_of] gives it: at `'operator'` in the application's voice,
     and below it as repository data, behind a note naming the file's author. A changed file is sent as a change, a
     file that's gone is withdrawn, and the framework states every file again after a compaction. Read the current one
-    with `ContextFileState.current(messages, 'repo_context/src/AGENTS.md')`.
+    with `ContextFileState.current(messages, 'repo_context/src')`.
     """
 
 
@@ -253,7 +253,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
        that directory and of every directory between it and the working
        directory, shallowest first. The working directory's own files are not
        repeated when Strategy 1 loaded them. `nested_inject='contents'` (default)
-       states each file as a `ContextFileState`, keyed by its path: in the
+       states each file as a `ContextFileState`, keyed by its directory: in the
        application's voice for a file with `'operator'` authority, as repository
        data below it. It goes in the message history, not the system instructions,
        so it does not invalidate the cached prefix; a changed file is sent as a
@@ -415,7 +415,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     """Directories whose instruction files Strategy 1 put in the instructions, which Strategy 3 never repeats."""
 
     _checked_dirs: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
-    """Directories Strategy 3 probed for an instruction file this run, which it doesn't probe again until the next."""
+    """Directories Strategy 3 found an instruction file in this run, which it doesn't probe again until the next."""
 
     _stated_files: dict[str, ContextFileState] = field(
         default_factory=dict[str, ContextFileState], init=False, repr=False, compare=False
@@ -529,9 +529,15 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             # files over the operator's.
             root = str(await self._working_dir(workspace))
             self._lowered = await lowest_authority_under(workspace, root) != 'operator'
-        if not self.autoload_instructions:
+        if self.autoload_instructions:
+            await self._autoload(workspace)
+        else:
             self._loaded_file_labels = ()
-            return
+        if self._stated_files:
+            await self._reconcile_stated_files(workspace)
+
+    async def _autoload(self, workspace: Workspace) -> None:
+        """Load Strategy 1's files: those at `'operator'` for the instructions, the rest as data or named there."""
         working_dir = await self._working_dir(workspace)
         discovered, loaded_extra_dirs, autoload_view = await self._discover_autoload(workspace, working_dir)
         self._context_files = []
@@ -566,6 +572,24 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             self._loaded_dirs.update(loaded_extra_dirs)
             if await dir_context_file_path(workspace, working_dir, self.filenames, self._excluded_files) is not None:
                 self._loaded_dirs.add(str(working_dir))
+
+    async def _reconcile_stated_files(self, workspace: Workspace) -> None:
+        """Bring the nested files the history states in line with this run's workspace, before its first request.
+
+        A file in a directory `nested_exclude` covers, or that Strategy 1 loaded, is withdrawn. One stated at more
+        authority than its file has now is stated again at the lower level, so a compaction never restates it in a
+        voice its author lost. Neither reads the file: its directory's next traversal does.
+        """
+        working_dir = await self._working_dir(workspace)
+        for key, part in self._stated_files.items():
+            directory = working_dir / key.removeprefix(_STATE_PREFIX)
+            if str(directory) in self._loaded_dirs or self._nested_excluded(directory, working_dir):
+                self._read_files[key] = None
+            elif isinstance(part.source, WorkspaceSource) and part.source.authority != 'none':
+                path = part.source.path
+                current = await WorkspaceSource.from_workspace(workspace, path, label=path)
+                if _AUTHORITY_RANK[current.authority] < _AUTHORITY_RANK[part.source.authority]:
+                    self._read_files[key] = ContextFileState(content=part.content, source=current)
 
     async def _discover_autoload(
         self, workspace: Workspace, working_dir: Path
@@ -706,7 +730,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         return request_context
 
     def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, ContextFileState | None] | None:
-        """State every nested file the conversation surfaced, as a `ContextFileState` keyed by its path.
+        """State every nested file the conversation surfaced, as a `ContextFileState` keyed by its directory.
 
         The files a traversal read this run, over the ones the history states, so a file isn't read again until a
         run surfaces its directory again: nothing here touches the workspace. The framework records only what
@@ -798,8 +822,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
                 real_working_dir = Path(await ctx.workspace.realpath(str(working_dir)))
             verdict = await self._resolved_verdict(ctx.workspace, current, real_working_dir, git_states)
             if verdict == 'stop':
+                # Excluded now, or a submodule, with everything beneath it: what the conversation states there goes.
+                self._withdraw(current, beneath=True)
                 break
             if verdict == 'skip':
+                self._withdraw(current)
                 continue
             # Only the target directory can hold the file just written, so the others skip `_same_file`'s `realpath`s.
             is_target = current == directory
@@ -885,7 +912,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         # directory concurrently, so check again after the await.
         if self._surfaced(key, in_history):
             return
-        self._checked_dirs.add(key)
+        # A directory without a file to state is probed again by the next traversal, which can find one created since.
         if context_file is None or source is None:
             self._withdraw(directory)
             return
@@ -893,6 +920,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         if state == 'submodule':
             self._withdraw(directory)
             return
+        self._checked_dirs.add(key)
         if state == 'clone' and not lowered:
             # A configured name such as `.github/copilot-instructions.md` can sit in a clone of its own inside
             # `directory`.
@@ -934,10 +962,10 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         # path exactly. File events reach `RepoContext` one at a time, so no traversal overlaps this one today.
         if self._surfaced(key, in_history):  # pragma: no cover
             return
-        self._checked_dirs.add(key)
         if context_file is None:
             self._withdraw(directory)
             return
+        self._checked_dirs.add(key)
         content = context_file_part_content(context_file)
         live = self._live(directory)
         # A note the run's history holds from that version, or a statement since, with the file's text.
@@ -961,10 +989,10 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         """State `context_file` for `directory`, or point at it when it doesn't fit, or its path can't be a key."""
         label = self._label(context_file)
         content = context_file_part_content(context_file)
-        key = _state_key(label)
-        # A directory's other filenames, or this file once it's a pointer, no longer apply.
-        self._withdraw(directory)
+        key = self._key(directory)
         if key is None or not self._fits(directory, len(content)):
+            # A file the conversation states for the directory no longer applies once it's a pointer.
+            self._withdraw(directory)
             # Until it's in history, where `_surfaced` finds it; a compaction can summarize it away again.
             self._checked_dirs.discard(str(directory))
             self._pending_pointers.add(str(directory))
@@ -1008,32 +1036,24 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         """What `get_state` states: the files read this run, over the ones the history states."""
         return {**self._stated_files, **self._read_files}
 
-    def _stated_for(self, directory: Path) -> dict[str, ContextFileState]:
-        """The files the conversation states for `directory`, by key.
-
-        A key holds the file's path, which is one of `filenames` in `directory` or, for a link, the file beside it the
-        link is named after: the key is `directory`'s when what follows the directory in it sits where `filenames` do.
-        """
+    def _key(self, directory: Path) -> str | None:
+        """The key `directory`'s file is stated under, or `None` when its path can't be a key."""
         assert self._cached_working_dir is not None, 'a file is only surfaced once the directory is resolved'
-        working_dir = self._cached_working_dir
-        prefix = '' if directory == working_dir else f'{context_file_label(directory, working_dir)}/'
-        parents = {PurePosixPath(name).parent for name in self.filenames}
-        return {
-            key: part
-            for key, part in self._files().items()
-            if part is not None
-            and (path := key.removeprefix(_STATE_PREFIX)).startswith(prefix)
-            and PurePosixPath(path[len(prefix) :]).parent in parents
-        }
+        return _state_key(context_file_label(directory, self._cached_working_dir))
 
     def _live(self, directory: Path) -> ContextFileState | None:
         """The statement of the file the conversation states for `directory`, if any."""
-        return next(iter(self._stated_for(directory).values()), None)
+        key = self._key(directory)
+        return None if key is None else self._files().get(key)
 
-    def _withdraw(self, directory: Path) -> None:
-        """Withdraw every file the conversation states for `directory`."""
-        for key in self._stated_for(directory):
-            self._read_files[key] = None
+    def _withdraw(self, directory: Path, *, beneath: bool = False) -> None:
+        """Withdraw the file the conversation states for `directory`, and with `beneath` those of the ones below it."""
+        key = self._key(directory)
+        if key is None:
+            return
+        for stated, part in self._files().items():
+            if part is not None and (stated == key or (beneath and stated.startswith(f'{key}/'))):
+                self._read_files[stated] = None
 
     def _fits(self, directory: Path, length: int) -> bool:
         """Whether a file of `length` characters is stated for `directory`: not in pointer mode, and within budget.
@@ -1044,8 +1064,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             return False
         if self.nested_max_chars is None:
             return True
-        own = self._stated_for(directory).keys()
-        used = sum(len(part.text or '') for key, part in self._files().items() if part is not None and key not in own)
+        own = self._key(directory)
+        used = sum(len(part.text or '') for key, part in self._files().items() if part is not None and key != own)
         return used + length <= self.nested_max_chars
 
     def _surfaced(self, key: str, in_history: dict[str, str | None]) -> bool:
@@ -1166,7 +1186,7 @@ def _as_data(workspace: Workspace) -> Workspace:
 
 
 def _state_key(label: str) -> str | None:
-    """The `ContextFileState` key for the file `label` names, or `None` when the path can't be a key.
+    """The `ContextFileState` key for the directory `label` names, or `None` when the path can't be a key.
 
     A key is shown to the model as a frame attribute, so it holds only letters, digits and `_.:/-`, up to 128 of them.
     """

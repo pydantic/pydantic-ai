@@ -52,6 +52,13 @@ _DEFINITION_FROM_WORKSPACE = (
     "as framed data, and at `'user'` a file over the size limit is skipped; nothing is raised"
 )
 
+_RESTATED_AT_THE_LOWER_LEVEL = (
+    "builds a carried-over nested file's record: of the `WorkspaceSource` history stored and the one `authority_of` "
+    "gives its path now, it keeps the lower, and skips the check for one already at `'none'`; it can only lower the "
+    'record, never lift it'
+)
+
+
 DECISION_SITES: dict[Site, str] = {
     (CORE + 'capability.py', 'Capability._collect_state', AUTHORITY_READ): _STATE_CEILING,
     (CORE + 'capability.py', 'Capability._state_authority', AUTHORITY_READ): _STATE_CEILING,
@@ -91,7 +98,7 @@ DECISION_SITES: dict[Site, str] = {
         '`effective_authority` then applies, and never raises what the file may do'
     ),
     (HARNESS + 'repo_context/_capability.py', 'RepoContext.for_run', AUTHORITY_READ): _BUILDS_A_WORKSPACE,
-    (HARNESS + 'repo_context/_capability.py', 'RepoContext.before_run', AUTHORITY_READ): (
+    (HARNESS + 'repo_context/_capability.py', 'RepoContext._autoload', AUTHORITY_READ): (
         "UNVERIFIED: loads an instruction file into the operator's instructions only when its path is at "
         "`'operator'` in the workspace when it is read; the level comes from `authority_of`, as a `WorkspaceSource` "
         "would record it, not from the file's text (#18167 moves this onto one workspace primitive)"
@@ -99,6 +106,15 @@ DECISION_SITES: dict[Site, str] = {
     (HARNESS + 'repo_context/_capability.py', 'RepoContext._inventory_loaded_files', AUTHORITY_READ): (
         'UNVERIFIED: lists the files `before_run` loads, by the same path level, so the label list matches what '
         'was loaded'
+    ),
+    (HARNESS + 'repo_context/_capability.py', 'RepoContext._reconcile_stated_files', AUTHORITY_READ): (
+        _RESTATED_AT_THE_LOWER_LEVEL
+    ),
+    (HARNESS + 'repo_context/_capability.py', 'RepoContext._reconcile_stated_files#2', AUTHORITY_READ): (
+        _RESTATED_AT_THE_LOWER_LEVEL
+    ),
+    (HARNESS + 'repo_context/_capability.py', 'RepoContext._reconcile_stated_files#3', AUTHORITY_READ): (
+        _RESTATED_AT_THE_LOWER_LEVEL
     ),
     (HARNESS + 'repo_context/_capability.py', '_lower_source', AUTHORITY_READ): (
         "UNVERIFIED: builds a nested file's record: of the `WorkspaceSource`s for the path it was found by and the "

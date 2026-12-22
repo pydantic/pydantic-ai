@@ -829,13 +829,14 @@ display labels.
 `nested_traversal=True` (the default) surfaces the instruction files between the working directory and
 whatever `FileSystem` reads, lists, writes or edits in, shallowest first, in message history so the cached prefix
 stays stable. With `nested_inject='contents'` (the default) each file is keyed state from `get_state()`: a
-`ContextFileState` (from `pydantic_ai_harness.repo_context`) keyed `repo_context/<path>`, such as
-`repo_context/src/AGENTS.md`, with the file as written and its `WorkspaceSource`, so its voice follows the file's own
+`ContextFileState` (from `pydantic_ai_harness.repo_context`) keyed `repo_context/<directory>`, such as
+`repo_context/src`, with the file as written and its `WorkspaceSource`, so its voice follows the file's own
 authority (`Workspace.authority_of`): a `<pyai:context>` element in the application's voice at `'operator'`, else
 `<pyai:data kind="repo_context.context_file_state">` data naming its author (a file whose text looks like a framework
 frame is data too, and a file in a nested clone is stated at `'none'`). A run's first traversal of a stated file's
-directory reads it again, so a change is sent as a change and a deleted file is withdrawn; Pydantic AI states every
-file again after a compaction. Read the latest with `ContextFileState.current(messages, key)`. `'pointer'`, and a file
+directory reads it again, so a change is sent as a change and a deleted file is withdrawn; each run's start withdraws
+one whose directory is now excluded or walk-up loaded and lowers one whose file lost authority; Pydantic AI states
+every file again after a compaction. Read the latest with `ContextFileState.current(messages, key)`. `'pointer'`, and a file
 whose path no key can hold, enqueue a `ContextFilePathPart` (`<pyai:data kind="repo_context.context_file_path">`)
 event instead, once while it is in the conversation. With it on, the
 instructions also gain one static sentence: each instruction file applies to its subtree, the deeper file
