@@ -130,13 +130,7 @@ class AnthropicStreamedResponse(StreamedResponse):
     def get(self) -> ModelResponse:
         response = super().get()
         if self.provider_details and self.provider_details.get('finish_reason') == 'schema_enforcement_failed':
-            response.parts = discard_schema_enforcement_failed_parts(
-                response.parts,
-                structured=self.model_request_parameters.output_mode != 'text'
-                or self.model_request_parameters.output_object is not None
-                or bool(self.model_request_parameters.output_tools),
-                model_name=self._model_name,
-            )
+            response.parts = discard_schema_enforcement_failed_parts(response.parts)
         if self._thread_record is None:
             return response
         return self._thread_record.stamp(response, from_fallback_model=self._from_fallback_model)

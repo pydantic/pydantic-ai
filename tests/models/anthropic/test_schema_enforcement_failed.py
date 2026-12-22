@@ -10,7 +10,6 @@ import pytest
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, ToolDefinition
-from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters
 
@@ -202,11 +201,11 @@ async def test_anthropic_schema_enforcement_failed_output_is_retried(allow_model
 
 
 async def test_anthropic_schema_enforcement_failed_tool_call_is_not_executed(allow_model_requests: None):
-    """A non-structured run never runs the failed response's tool calls: it raises instead of discarding.
+    """A non-structured run never runs the failed response's tool calls: the discarded response retries.
 
-    Anthropic's recovery guidance is to discard the response outright; with no output schema to validate
-    against there's nothing to retry into, so the run raises `UnexpectedModelBehavior` and the tool the
-    failed response asked for is not executed.
+    Anthropic's recovery guidance is to discard the response outright. What survives is an `error` finish
+    with no actionable output, so the agent sends its retry prompt and the run only returns the second
+    response; the tool the failed response asked for is not executed.
     """
     calls: list[str] = []
 
@@ -220,7 +219,8 @@ async def test_anthropic_schema_enforcement_failed_tool_call_is_not_executed(all
         type='message',
         usage=BetaUsage(input_tokens=8, output_tokens=0),
     )
-    mock_client = MockAnthropic.create_mock(failed)
+    valid = completion_message([BetaTextBlock(text='done', type='text')], BetaUsage(input_tokens=8, output_tokens=10))
+    mock_client = MockAnthropic.create_mock([failed, valid])
     m = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(anthropic_client=mock_client))
     agent = Agent(m)
 
@@ -229,9 +229,9 @@ async def test_anthropic_schema_enforcement_failed_tool_call_is_not_executed(all
         calls.append(value)
         return 'found'
 
-    with pytest.raises(UnexpectedModelBehavior, match='schema_enforcement_failed'):
-        await agent.run('look up x')
+    result = await agent.run('look up x')
 
+    assert result.output == 'done'
     assert calls == []
 
 

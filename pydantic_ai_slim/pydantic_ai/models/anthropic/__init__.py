@@ -2794,21 +2794,12 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         return await client.beta.messages.count_tokens(**params)
 
     def _discard_schema_enforcement_failed(
-        self,
-        items: list[ModelResponsePart],
-        raw_finish_reason: str | None,
-        model_request_parameters: ModelRequestParameters,
+        self, items: list[ModelResponsePart], raw_finish_reason: str | None
     ) -> list[ModelResponsePart]:
         """Discard a `schema_enforcement_failed` response's parts, per Anthropic's recovery guidance."""
         if not is_schema_enforcement_failed(raw_finish_reason):
             return items
-        return discard_schema_enforcement_failed_parts(
-            items,
-            structured=model_request_parameters.output_mode != 'text'
-            or model_request_parameters.output_object is not None
-            or bool(model_request_parameters.output_tools),
-            model_name=self._model_name,
-        )
+        return discard_schema_enforcement_failed_parts(items)
 
     def _process_response(  # noqa: C901
         self,
@@ -2923,7 +2914,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     )
 
         raw_finish_reason = response.stop_reason
-        items = self._discard_schema_enforcement_failed(items, raw_finish_reason, model_request_parameters)
+        items = self._discard_schema_enforcement_failed(items, raw_finish_reason)
         finish_reason = FINISH_REASON_MAP.get(raw_finish_reason) if raw_finish_reason else None
         model_response = ModelResponse(
             parts=items,
