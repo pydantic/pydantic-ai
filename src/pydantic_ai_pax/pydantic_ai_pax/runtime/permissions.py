@@ -79,6 +79,7 @@ from pydantic_ai_harness.permissions import (
     person_only_request,
 )
 from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests, plan_mode_guards
+from pydantic_ai_harness.plan_mode._capability import plan_mode_loaded
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
@@ -760,7 +761,7 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
         read-only after plan mode is switched on mid-turn) applies here too.
         """
         bound = list(ctx.capabilities.values())
-        if any(guard.id in ctx.active_capability_ids for guard in plan_mode_guards(bound)):
+        if any(plan_mode_loaded(guard, ctx) for guard in plan_mode_guards(bound)):
             return True
         modes = [capability.mode_for(ctx) for capability in capabilities_of_type(bound, Permissions)]
         return any(mode != 'full' for mode in modes or [self.permission_mode()])

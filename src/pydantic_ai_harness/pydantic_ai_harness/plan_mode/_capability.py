@@ -11,7 +11,7 @@ from pydantic import BaseModel, ValidationError
 from typing_extensions import deprecated
 
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CombinedCapability
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CombinedCapability, WrapperCapability
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
 from pydantic_ai.messages import (
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -165,11 +165,11 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
     )
     def is_active(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Deprecated: whether plan mode is on for `ctx`, which is whether this capability is active in it."""
-        return _is_loaded(self, ctx)
+        return plan_mode_loaded(self, ctx)
 
     def requires_read_only_mounts(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Downgrade writable `CodeMode` mounts while plan mode is on."""
-        return _is_loaded(self, ctx)
+        return plan_mode_loaded(self, ctx)
 
     def _is_exit_plan_mode(self, tool_def: ToolDefinition) -> bool:
         return tool_def.tool_kind == EXIT_PLAN_MODE_KIND.id or (
@@ -227,7 +227,7 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
         # From a tool hook, which runs outside durable units, so the unload is recorded on the next request, or at the
         # end of the history if the run ends first. The calls of this response that run after this one still run under
         # plan mode: the model made them before it knew the plan was approved.
-        ctx.unload_capability(self)
+        ctx.unload_capability(_registered_id(self, ctx) or self)
 
     async def before_tool_execute(
         self,
@@ -274,7 +274,7 @@ class _PlanModeStart(AbstractCapability[AgentDepsT]):
             self._follow(ctx, active(ctx), ctx.messages)
         elif (
             active
-            and not _is_loaded(self.guard, ctx)
+            and not plan_mode_loaded(self.guard, ctx)
             and (self.guard.id or '') not in ctx.unloaded_capability_ids
             and not _approved_in(ctx.messages)
         ):
@@ -291,7 +291,7 @@ class _PlanModeStart(AbstractCapability[AgentDepsT]):
 
     def _follow(self, ctx: RunContext[AgentDepsT], wanted: bool, messages: Sequence[ModelMessage]) -> None:
         """Load or unload `guard` as `wanted` says, with `messages` the history the next model request is made from."""
-        loaded = _is_loaded(self.guard, ctx)
+        loaded = plan_mode_loaded(self.guard, ctx)
         if wanted and not loaded and not _approved_in_run(ctx):
             ctx.load_capability(self.guard)
         elif not wanted and loaded and not _continues_suspended(messages):
@@ -499,9 +499,24 @@ def _denied_action(
     return None
 
 
-def _is_loaded(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> bool:
+def plan_mode_loaded(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> bool:
     """Whether `guard` is active in `ctx`, which is whether plan mode is on."""
-    return guard.id is not None and guard.id in ctx.active_capability_ids
+    capability_id = _registered_id(guard, ctx)
+    return capability_id is not None and capability_id in ctx.active_capability_ids
+
+
+def _registered_id(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> str | None:
+    """The id `guard` is registered under in `ctx`: that of a wrapper standing in for it, or its own.
+
+    A wrapper such as `PrefixTools` given an `id` of its own is registered in place of the deferred guard, so it's what
+    loads and unloads.
+    """
+    for capability_id, capability in ctx.capabilities.items():
+        while isinstance(capability, WrapperCapability):
+            capability = capability.wrapped
+            if capability is guard:
+                return capability_id
+    return guard.id
 
 
 def _approved_in_run(ctx: RunContext[Any]) -> bool:

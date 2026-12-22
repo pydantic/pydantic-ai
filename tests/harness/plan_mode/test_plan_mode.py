@@ -379,6 +379,12 @@ async def test_in_run_approval_and_revision_feedback(tmp_path: Path) -> None:
     assert 'Plan approved' in str(returns[4].content)
     # Declining kept plan mode loaded: the approval is its only unload.
     assert _plan_mode_records(result.all_messages()) == [_LOADED, _UNLOADED]
+    # The unload is the approval's only record: no `plan_mode_approved` marker, which earlier versions wrote.
+    assert not any(
+        'plan_mode_approved' in (message.metadata or {}).get('__pydantic_ai__', {})
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+    )
     assert (tmp_path / 'a.txt').read_text() == 'approved'
     assert ran_commands == ['pytest']
     assert [req.summary for req in seen_requests] == ['v1', 'v2', 'v3 with error handling']
@@ -672,6 +678,73 @@ async def test_prefix_tools_composition_and_plan_mode_guards(tmp_path: Path) -> 
     wrapped_cm_result = await wrapped_cm_agent.run('try write')
     assert 'blocked' in str(_returns(wrapped_cm_result.all_messages())[0].content)
     assert wrapped_target.read_text() == 'keep'
+
+
+async def test_plan_mode_guard_renamed_by_a_wrapper_is_switched_under_the_wrapper_id(tmp_path: Path) -> None:
+    """A wrapper with an `id` of its own is registered in the guard's place, so plan mode is on while it's loaded."""
+    target = tmp_path / 'file.txt'
+    target.write_text('keep')
+    snippet = (
+        'import pathlib\n'
+        'try:\n'
+        '    pathlib.Path("/w/file.txt").write_text("changed")\n'
+        '    out = "wrote"\n'
+        'except PermissionError:\n'
+        '    out = "blocked"\n'
+        'out\n'
+    )
+
+    async def approve_plan(request: PlanApprovalRequest) -> PlanApprovalDecision:
+        del request
+        return PlanApprovalDecision(approved=True)
+
+    agent = Agent(
+        _calls(
+            ('run_code', {'code': snippet}),
+            (f'pm_{EXIT_PLAN_MODE_TOOL_NAME}', {'summary': 'plan'}),
+            ('run_code', {'code': snippet}),
+        ),
+        deps_type=type(None),
+        capabilities=[
+            CodeMode(mount=MountDir(virtual_path='/w', host_path=str(tmp_path), mode='read-write')),
+            PrefixTools(PlanModeGuard[None](), prefix='pm', id='planning'),
+            HandleDeferredToolCalls(plan_approval_ask(approve_plan)),
+        ],
+    )
+    async with agent.iter('go') as run:
+        assert run.load_capability('planning') is True
+        async for _ in run:
+            pass
+    returns = _returns(run.all_messages())
+    # Loaded, it downgrades the `CodeMode` mount; approved, it unloads under the wrapper's `id`, which restores it.
+    assert 'blocked' in str(returns[0].content)
+    assert 'Plan approved' in str(returns[1].content)
+    assert 'wrote' in str(returns[2].content)
+    assert target.read_text() == 'changed'
+    assert _plan_mode_records(run.all_messages()) == [(['planning'], [], None), ([], ['planning'], False)]
+
+
+async def test_plan_mode_guard_on_its_own_waits_for_the_application_to_load_it() -> None:
+    """Without `PlanMode` to load it, a `PlanModeGuard` offers nothing until the application loads it."""
+    seen_tools: list[list[str]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages
+        seen_tools.append([tool.name for tool in info.function_tools])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[PlanModeGuard[None]()])
+    off = await agent.run('go')
+    assert _plan_instructions(off.all_messages()) == []
+    assert _plan_mode_records(off.all_messages()) == []
+
+    async with agent.iter('plan', message_history=off.all_messages()) as run:
+        assert run.load_capability('plan_mode') is True
+        async for _ in run:
+            pass
+    assert seen_tools == [[], [EXIT_PLAN_MODE_TOOL_NAME]]
+    assert _plan_instructions(run.new_messages()) == [DEFAULT_PLAN_MODE_INSTRUCTIONS]
+    assert _plan_mode_records(run.new_messages()) == [_LOADED]
 
 
 async def test_instructions_append_and_withdraw_without_rewriting_history(tmp_path: Path) -> None:
@@ -1501,6 +1574,16 @@ async def test_approval_under_durable_execution_is_recorded_in_workflow_code(tmp
 def test_is_active_is_deprecated() -> None:
     [guard] = plan_mode_guards([PlanMode[None](planning=False)])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    with pytest.warns(HarnessDeprecationWarning, match='active_capability_ids'):
+    loaded = RunContext[None](
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        capabilities={'plan_mode': guard},
+        loaded_capability_ids={'plan_mode'},
+    )
+    with pytest.warns(HarnessDeprecationWarning, match=r'PlanModeGuard\.is_active.*active_capability_ids'):
         assert guard.is_active(ctx) is False  # pyright: ignore[reportDeprecated]
+    with pytest.warns(HarnessDeprecationWarning, match=r'PlanModeGuard\.is_active.*active_capability_ids'):
+        assert guard.is_active(loaded) is True  # pyright: ignore[reportDeprecated]
     assert guard.requires_read_only_mounts(ctx) is False
+    assert guard.requires_read_only_mounts(loaded) is True
