@@ -483,8 +483,10 @@ You can also type a model name directly, such as `/model anthropic:claude-sonnet
 
 `/model add` lists every provider, then that provider's models, with the context size and
 price of each. Press <kbd>/</kbd> to search. Press <kbd>Enter</kbd> to use a model, or <kbd>Tab</kbd> to change its
-settings first, such as reasoning effort or thinking. Saved models, custom ones included, also appear under
-their provider. Choose **Custom model...** to enter a provider, its model ID, and an optional display label,
+settings first, such as reasoning effort or thinking. Saved models without an account prefix also appear under
+their provider, custom ones included; account-specific models are reached through the account choice. When
+authenticated discovery returns models for a provider, they replace that provider's list. Choose **Custom
+model...** to enter a provider, its model ID, and an optional display label,
 then configure its endpoint, API key, and request settings in the same flow.
 
 ![/model add showing Anthropic models with context size and prices](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/model-add.png)

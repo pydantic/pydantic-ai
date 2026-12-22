@@ -1126,8 +1126,10 @@ the merged catalog, including `openai-codex`. Its suggestions include
 depends on your account. Unknown prices and context limits are not inferred.
 
 The model catalog combines genai-prices' catalog
-filtered to providers Pydantic AI can run, plus core's own model list, plus
-whatever you have set now. Cloudflare suggestions use a representative verified set of native
+filtered to providers Pydantic AI can run, plus core's own model list, plus your saved
+models without an account prefix (custom ones included) and plugin models. When
+authenticated discovery returns models for a provider, they replace that provider's
+entries. Cloudflare suggestions use a representative verified set of native
 chat models and the Clef decision models, under `cloudflare-decisions:`; embedding and image IDs are excluded. The left side shows model names and marks the current
 model; token counts stay in the details. The right side shows the provider, context window,
 prices, and any settings you have saved for that model. Enter

@@ -5,6 +5,7 @@ Not a VCR test: the menu and store tests in this file drive scripted runners and
 
 import sqlite3
 import sys
+import threading
 from collections.abc import Callable, Iterable
 from contextlib import closing
 from dataclasses import replace
@@ -37,7 +38,7 @@ from pydantic_ai_pax.config.credential_store import save_credentials
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import model_catalog
-from pydantic_ai_pax.models.model_catalog import catalog, genai_prices_models, runnable_providers
+from pydantic_ai_pax.models.model_catalog import CatalogModel, catalog, genai_prices_models, runnable_providers
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm, model_settings_from_json
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.runtime.session_runtime import create_shell
@@ -307,6 +308,13 @@ def test_settings_shortcut_leaves_custom_model_row_open(
 ) -> None:
     context, _ = make_context(tmp_path)
     menu = ModelMenu(context)
+    monkeypatch.setattr(model_menu, 'preview_width', lambda: 37)
+    custom_details = menu.details(menu.items()[0])
+    assert all(len(line) <= 37 for line in custom_details.splitlines())
+    assert ' '.join(custom_details.split()) == (
+        'Add a model not listed in the catalog. Enter its provider model ID and an optional display label, '
+        'then configure its endpoint and settings.'
+    )
     keys = iter(['home', shortcut, Key.ESCAPE])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
     widget = menu.build()
@@ -375,6 +383,53 @@ async def test_browse_refocuses_the_just_edited_model(tmp_path: Path) -> None:
     assert await open_add_model_menu(context, console=QUIET, runners=script.runners) == 'No changes.'
     model_lists = [value for value in script.highlighted if isinstance(value, str) and value.startswith('anthropic:')]
     assert model_lists[1:] == [first.value, second.value]
+
+
+async def test_model_menu_rebuilds_stay_off_the_event_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    context, _ = make_context(tmp_path)
+    menu = ModelMenu(context, provider='anthropic')
+    anthropic = [item for item in menu.items() if isinstance(item.value, str)]
+    first_marker = menu.settings_marker(object(), anthropic[1])
+    second_marker = menu.settings_marker(object(), anthropic[3])
+    assert first_marker is not None and second_marker is not None
+    loop_thread = threading.get_ident()
+    built_on: list[int] = []
+    real_init = ModelMenu.__init__
+
+    def recording_init(
+        self: ModelMenu,
+        command_context: CommandContext,
+        *,
+        provider: str | None = None,
+        discovered: Iterable[CatalogModel] = (),
+    ) -> None:
+        built_on.append(threading.get_ident())
+        real_init(self, command_context, provider=provider, discovered=discovered)
+
+    monkeypatch.setattr(ModelMenu, '__init__', recording_init)
+    script = FocusScript(
+        lists=[pick('anthropic'), first_marker, CLOSE, second_marker, CLOSE, CLOSE, CLOSE],
+        choices=[],
+        texts=[],
+    )
+    assert await open_add_model_menu(context, console=QUIET, runners=script.runners) == 'No changes.'
+    assert built_on and loop_thread not in built_on
+
+    built_on.clear()
+
+    async def signed_in(*, console: Console) -> bool:
+        return True
+
+    async def copilot_models() -> list[CatalogModel]:
+        return [
+            CatalogModel(name='github-copilot:claude-haiku-4.5', provider='github-copilot', label='claude-haiku-4.5')
+        ]
+
+    monkeypatch.setattr(model_menu.github_copilot, 'ensure_login', signed_in)
+    monkeypatch.setattr(model_menu, 'github_copilot_models', copilot_models)
+    copilot_script = Script(lists=[pick('github-copilot'), CLOSE, CLOSE], choices=[], texts=[])
+    assert await open_add_model_menu(context, console=QUIET, runners=copilot_script.runners) == 'No changes.'
+    assert built_on and loop_thread not in built_on
 
 
 async def test_open_add_model_menu_and_settings_reach_the_run(tmp_path: Path) -> None:
@@ -1496,5 +1551,6 @@ def test_model_picker_preview_wraps_to_its_pane(
     pane = [line.partition(' \u2502 ')[2] for line in frame if ' \u2502 ' in line]
     assert name in ''.join(pane)
     assert ' '.join(' '.join(pane).split()).endswith('removes this model and its settings after confirmation.')
+    assert 'Enter selects this model for the next prompt.' in ' '.join(' '.join(pane).split())
     if columns == 120:
         assert any('Ctrl+D or Delete removes this model and its' in line for line in pane)

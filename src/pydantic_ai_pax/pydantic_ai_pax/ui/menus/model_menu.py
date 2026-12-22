@@ -37,7 +37,7 @@ from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMen
 from pydantic_ai_pax.ui.menus.accounts_menu import choose_account, choose_model_account
 from pydantic_ai_pax.ui.menus.custom_model_menu import create_custom_model
 from pydantic_ai_pax.ui.menus.custom_params import edit_custom_params
-from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, run_settings_menu
+from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, preview_width, run_settings_menu, wrap
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.key_menu import ADD, create_key, key_action
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
@@ -321,7 +321,13 @@ class ModelMenu:
     def details(self, item: MenuItem) -> str:
         """The right-hand panel: provider, context window, prices, saved overrides."""
         if item.value is AddModel.CUSTOM:
-            return 'Add a model not listed in the catalog.\nEnter its provider model ID and an optional display label, then configure its endpoint and settings.'
+            return '\n'.join(
+                wrap(
+                    'Add a model not listed in the catalog.\n\nEnter its provider model ID and an optional '
+                    'display label, then configure its endpoint and settings.',
+                    preview_width(),
+                )
+            )
         model = self.model_for(item.value)
         if model is None:
             return ''
