@@ -1403,7 +1403,7 @@ async def test_steering_a_cancelled_run_took_off_its_queue_reaches_the_next_prom
     class GateRedirect(AbstractCapability[None]):
         nodes = 0
 
-        async def before_node_run(self, ctx: RunContext[None], *, node: AgentNode[None]) -> AgentNode[None]:
+        async def before_node_run(self, ctx: RunContext[None], *, node: 'AgentNode[None]') -> 'AgentNode[None]':
             if isinstance(node, ModelRequestNode):
                 self.nodes += 1
                 if self.nodes == 2:
