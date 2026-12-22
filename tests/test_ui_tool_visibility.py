@@ -2025,6 +2025,7 @@ async def test_stream_leaves_out_a_private_tool_no_call_has_stamped(protocol: Pr
         assert dumped.count('gadget') == 1
 
 
+@pytest.mark.moves_cache_prefix(reason='the run reveals deferred tools mid-run')
 @pytest.mark.parametrize('protocol', PROTOCOLS)
 async def test_a_private_tool_revealed_by_a_tool_return_stays_out_of_a_dump(protocol: ProtocolName):
     """A `'private'` tool a tool return reveals is stamped on the reveal, so a dump leaves its name out.
@@ -2072,6 +2073,7 @@ async def test_a_private_tool_revealed_by_a_tool_return_stays_out_of_a_dump(prot
     assert dumped.count('gadget') == 1
 
 
+@pytest.mark.moves_cache_prefix(reason='the run reveals deferred tools mid-run')
 @pytest.mark.parametrize('protocol', PROTOCOLS)
 async def test_a_private_tool_of_a_capability_loaded_from_code_stays_out_of_a_dump(protocol: ProtocolName):
     """A capability loaded from code stamps its `'private'` tool on the reveal, so a dump leaves its name out."""
@@ -2117,6 +2119,7 @@ async def test_a_private_tool_of_a_capability_loaded_from_code_stays_out_of_a_du
     assert dumped.count('vault_gadget') == 1
 
 
+@pytest.mark.moves_cache_prefix(reason='the run reveals deferred tools mid-run')
 @pytest.mark.parametrize('protocol', PROTOCOLS)
 async def test_a_repeated_private_reveal_is_pruned_to_the_new_tools(protocol: ProtocolName):
     """A step's second reveal of a `'private'` tool is pruned to the tools it newly reveals, keeping the name out."""
@@ -2166,6 +2169,7 @@ async def test_a_repeated_private_reveal_is_pruned_to_the_new_tools(protocol: Pr
     assert dumped.count('gadget') == 1
 
 
+@pytest.mark.moves_cache_prefix(reason='the run reveals deferred tools mid-run')
 @pytest.mark.parametrize('protocol', PROTOCOLS)
 @pytest.mark.filterwarnings('ignore:ag-ui-protocol .* predates the `encrypted_value`')
 async def test_a_private_tool_revealed_by_load_capability_stays_out_of_a_dump(protocol: ProtocolName):
@@ -2212,6 +2216,7 @@ async def test_a_private_tool_revealed_by_load_capability_stays_out_of_a_dump(pr
     assert dumped.count('gadget') == 1
 
 
+@pytest.mark.moves_cache_prefix(reason='the run reveals deferred tools mid-run')
 @pytest.mark.parametrize('protocol', PROTOCOLS)
 @pytest.mark.filterwarnings('ignore:ag-ui-protocol .* predates the `encrypted_value`')
 async def test_a_private_tool_reconstructed_from_a_load_without_its_reveal_stays_stamped(protocol: ProtocolName):
@@ -2258,6 +2263,7 @@ async def test_a_private_tool_reconstructed_from_a_load_without_its_reveal_stays
     assert dumped.count('gadget') == 1
 
 
+@pytest.mark.moves_cache_prefix(reason='the run reveals deferred tools mid-run')
 async def test_a_load_capability_runs_prepare_tools_no_more_times_than_before():
     """A load runs `prepare_tools` for the loader's listing and the next request, with no extra pass to stamp its reveal.
 

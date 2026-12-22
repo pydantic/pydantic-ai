@@ -5,7 +5,7 @@ from __future__ import annotations as _annotations
 import re
 from bisect import bisect_left
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal, get_args
 
 from ._capability_parts import effective_authority
@@ -150,8 +150,9 @@ def render_history_as_data(
     [`FileUnderstanding`][pydantic_ai.capabilities.FileUnderstanding] recorded in the history follows the prompt as an
     element of its own, at authority `none`, and a file without one is named in the prompt's `omitted` attribute. A
     file a tool returned is named in its result as the model is told of it in a text-only one: `See file <identifier>.`
-    Instructions, system prompts (unless `include_system`) and reasoning aren't included. Give the model that reads
-    it [`HISTORY_AS_DATA_NOTE`][pydantic_ai.framing.HISTORY_AS_DATA_NOTE].
+    Instructions, system prompts (unless `include_system`) and reasoning aren't included. Of the system prompts that
+    share a `context_id`, only the latest is included, as it replaces the earlier ones, and none once an empty one
+    withdrew it. Give the model that reads it [`HISTORY_AS_DATA_NOTE`][pydantic_ai.framing.HISTORY_AS_DATA_NOTE].
 
     Args:
         messages: The conversation.
@@ -265,14 +266,53 @@ def _iter_elements(
     # Statements of `on_change='rewrite'` keys the model isn't sent stay out, so the reader isn't shown a value the
     # application kept from the model. One message for each of `messages`, so the indices still name the originals.
     shown = drop_rewritten_state(list(messages))
+    replaced: set[int] = _replaced_context_prompts(messages) if include_system else set()
     step = 0
     for index, message in enumerate(shown):
         if isinstance(message, ModelResponse):
             step += 1
         for part in message.parts:
+            if id(part) in replaced:
+                continue
             group = _group(part, tag, step, include_system, include, part_max_chars, describe, descriptions)
             if group is not None:
                 yield index, group
+
+
+def _replaced_context_prompts(messages: Sequence[ModelMessage]) -> set[int]:
+    """The ids of the system prompts with a `context_id` that the reader isn't shown, as no longer in effect.
+
+    The model is told that a later prompt with the same `context_id` replaces an earlier one, and an empty one
+    withdraws it, so only the latest prompt of each id is in effect, and none once it's withdrawn. A request-scoped
+    prompt applied to its own request only, so it replaces nothing for the reader, and it isn't shown either.
+    """
+    prompts = [
+        part
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, SystemPromptPart) and part.context_id is not None and part.scope != 'request'
+    ]
+    latest = {part.context_id: part for part in prompts}
+    return {id(part) for part in prompts if part is not latest[part.context_id] or not part.content}
+
+
+def drop_replaced_context_prompts(
+    messages: Sequence[ModelMessage], *, history: Sequence[ModelMessage]
+) -> list[ModelMessage]:
+    """*messages*, a part of *history*, without the `context_id` system prompts no longer in effect in *history*.
+
+    For a reader handed part of a history, such as the older messages a compaction summarizes: rendered alone, a
+    prompt that a later one outside them replaced or withdrew would read as the one in effect. Private: Pydantic AI
+    Harness uses it. One message for each of *messages*, so an index into them names the same message.
+    """
+    replaced = _replaced_context_prompts(history)
+    return [
+        replace(message, parts=[part for part in message.parts if id(part) not in replaced])
+        if isinstance(message, ModelRequest) and any(id(part) in replaced for part in message.parts)
+        else message
+        for message in messages
+    ]
 
 
 def _opening_request(messages: Sequence[ModelMessage], *, asking: set[int]) -> range:
