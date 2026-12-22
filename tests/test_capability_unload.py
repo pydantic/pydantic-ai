@@ -42,6 +42,7 @@ from pydantic_ai.capabilities import (
     CompactionRequest,
     CompactionResult,
     ProcessHistory,
+    WrapperCapability,
 )
 from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.exceptions import UserError
@@ -3107,17 +3108,23 @@ async def test_loading_an_unloaded_capability_again_states_its_state_again() -> 
     assert current is not None and current.content == 'open'
 
 
-async def test_unloading_a_deferred_group_withdraws_its_members_state() -> None:
-    """The keys a member of a deferred group stated are withdrawn with the group, which is what's unloaded."""
+@pytest.mark.parametrize('container', ['group', 'wrapper'])
+async def test_unloading_a_deferred_container_withdraws_the_state_inside_it(container: str) -> None:
+    """The keys a capability inside a deferred group or wrapper stated are withdrawn with the container, which is what's
+    unloaded."""
     member = Capability[object](id='case')
 
     @member.state(authority='operator')
     def refund_case() -> str:
         return 'open'
 
-    group = CombinedCapability[object]([member], id='refunds', description='Refund tools.', defer_loading=True)
+    deferred: AbstractCapability[object] = (
+        CombinedCapability[object]([member], id='refunds', description='Refund tools.', defer_loading=True)
+        if container == 'group'
+        else WrapperCapability[object](member, id='refunds', description='Refund tools.', defer_loading=True)
+    )
     script = Script(['load_capability', 'close_case'])
-    agent = Agent(FunctionModel(script), capabilities=[group])
+    agent = Agent(FunctionModel(script), capabilities=[deferred])
     _with_unloading_tool(agent)
 
     result = await agent.run('Was I refunded?')
