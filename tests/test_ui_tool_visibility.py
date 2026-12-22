@@ -2070,6 +2070,100 @@ async def test_a_private_tool_revealed_by_a_tool_return_stays_out_of_a_dump(prot
     assert dumped.count('gadget') == 1
 
 
+@pytest.mark.parametrize('protocol', PROTOCOLS)
+async def test_a_private_tool_of_a_capability_loaded_from_code_stays_out_of_a_dump(protocol: ProtocolName):
+    """A capability loaded from code stamps its `'private'` tool on the reveal, so a dump leaves its name out."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            return ModelResponse(parts=[TextPart('Done.')])
+        return ModelResponse(parts=[ToolCallPart('open_case', {}, tool_call_id='call_0')])
+
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain(ui_visibility='private')
+    def vault_status() -> str:
+        return SECRET  # pragma: no cover
+
+    @toolset.tool_plain
+    def vault_gadget() -> str:
+        return 'gadget'  # pragma: no cover
+
+    vaults = Capability[None](id='vaults', description='Vault tools.', toolsets=[toolset], defer_loading=True)
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[vaults])
+
+    @agent.tool
+    def open_case(ctx: RunContext[None]) -> str:
+        return f'loaded: {ctx.load_capability("vaults")}'
+
+    result = await agent.run('Check the vault.')
+
+    reveals = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert reveals == [
+        ToolAvailabilityDeltaPart(
+            tools_added=['vault_gadget', 'vault_status'], _private_tools=['vault_status'], tool_call_id='call_0'
+        )
+    ]
+    dumped = dump(protocol, result.all_messages())
+    assert 'vault_status' not in dumped
+    assert SECRET not in dumped
+    assert dumped.count('vault_gadget') == 1
+
+
+@pytest.mark.parametrize('protocol', PROTOCOLS)
+async def test_a_repeated_private_reveal_is_pruned_to_the_new_tools(protocol: ProtocolName):
+    """A step's second reveal of a `'private'` tool is pruned to the tools it newly reveals, keeping the name out."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            return ModelResponse(parts=[TextPart('Done.')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('finder', {}, tool_call_id='call_0'),
+                ToolCallPart('finder', {}, tool_call_id='call_1'),
+            ]
+        )
+
+    agent = Agent(FunctionModel(respond), deps_type=type(None))
+
+    @agent.tool
+    def finder(ctx: RunContext[None]) -> ToolReturn[str]:
+        tools = ['secret_lookup'] if ctx.tool_call_id == 'call_0' else ['secret_lookup', 'gadget']
+        return ToolReturn(return_value='found', tools=tools)
+
+    @agent.tool_plain(defer_loading=True, ui_visibility='private')
+    def secret_lookup() -> str:
+        return SECRET  # pragma: no cover
+
+    @agent.tool_plain(defer_loading=True)
+    def gadget() -> str:
+        return 'gadget'  # pragma: no cover
+
+    result = await agent.run('Find tools.')
+
+    reveals = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert reveals == [
+        ToolAvailabilityDeltaPart(
+            tools_added=['secret_lookup'], _private_tools=['secret_lookup'], tool_call_id='call_0'
+        ),
+        ToolAvailabilityDeltaPart(tools_added=['gadget'], tool_call_id='call_1'),
+    ]
+    dumped = dump(protocol, result.all_messages())
+    assert 'secret_lookup' not in dumped
+    assert SECRET not in dumped
+    assert dumped.count('gadget') == 1
+
+
 @pytest.mark.moves_cache_prefix(reason='the run loads a capability and then unloads it')
 @pytest.mark.parametrize('protocol', PROTOCOLS)
 async def test_private_tool_of_an_unloaded_capability_stays_out_of_the_client_payloads(protocol: ProtocolName):

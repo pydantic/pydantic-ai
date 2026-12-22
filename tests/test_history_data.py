@@ -413,8 +413,9 @@ def test_a_cut_cannot_leave_a_tag_the_marker_completes() -> None:
 def test_a_capped_part_escapes_only_the_prefix_its_cut_keeps(monkeypatch: pytest.MonkeyPatch) -> None:
     """A capped part's escaping work doesn't grow with the part's length, and its output is the cut as before.
 
-    Counting covers the first escaping pass, the one over the whole text: a caller probing many caps (such as
-    `RelevanceCompaction._render`'s bisection) pays it once per probe over the whole text, not once over a prefix.
+    Counting covers the first escaping pass, over the prefix the cut keeps, whose length does not grow with the
+    part's: a caller probing many caps (such as `RelevanceCompaction._render`'s bisection) otherwise pays it once
+    per probe over the whole text.
     """
     escaped: list[int] = []
     real_neutralize_json_tags = history_data_module.neutralize_json_tags
