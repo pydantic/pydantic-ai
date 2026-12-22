@@ -932,9 +932,36 @@ class TestToolset:
         )
         await agent.run('go', workspace=workspace)
 
-        assert asked == ['pydantic_ai_harness:repo_context_prepare_on_activate']
+        # Asked as the run starts, and again at the load, which reads the same answer.
+        assert asked == ['pydantic_ai_harness:repo_context_prepare_on_activate'] * 2
         assert workspace.calls == []
         assert ['Always answer in haiku.' in text for text in seen] == [False, False]
+
+    @pytest.mark.parametrize('defer_loading', [True, False], ids=['deferred', 'always-on'])
+    async def test_only_a_deferred_copy_asks_its_patch_as_the_run_starts(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defer_loading: bool
+    ) -> None:
+        """Asked before the first step, so on pgtask a load after the run suspended finds the first attempt's answer."""
+        asked: list[str] = []
+
+        async def _patched(self: RunDurability, patch_id: str) -> bool:
+            asked.append(patch_id)
+            return True
+
+        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        seen_asked: list[list[str]] = []
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            seen_asked.append(list(asked))
+            yield 'done'
+
+        repo = RepoContext[object](id='repo', description='Repository context.', defer_loading=defer_loading)
+        agent = Agent(FunctionModel(stream_function=respond), capabilities=[repo])
+        await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+
+        prepare = 'pydantic_ai_harness:repo_context_prepare_on_activate'
+        assert [patch_id == prepare for patch_id in seen_asked[0]].count(True) == (1 if defer_loading else 0)
+        assert asked.count(prepare) == (1 if defer_loading else 0)
 
     async def test_a_copy_whose_load_fails_prepares_again_when_the_model_retries(self, tmp_path: Path) -> None:
         """A failed load leaves the run unprepared, so the retried load reads the files."""

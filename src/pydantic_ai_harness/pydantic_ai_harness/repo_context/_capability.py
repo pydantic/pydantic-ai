@@ -13,7 +13,7 @@ from typing import Any, Literal
 from pydantic_ai._framing import resembles_frame
 from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
 from pydantic_ai._utils import is_str_dict, replace_no_init
-from pydantic_ai.capabilities import AbstractCapability, WrapperCapability, on_event
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits, WrapperCapability, on_event
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -488,6 +488,16 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         if self._sniff_traversal_tools:
             warnings.warn(_TRAVERSAL_DEPRECATION, HarnessDeprecationWarning, stacklevel=2)
 
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(replay_patches=(_PREPARE_ON_ACTIVATE_PATCH,))
+
+    def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
+        # Asked as the run starts for a deferred copy only, so on pgtask a load after the run suspended finds the
+        # answer the first attempt recorded, rather than asking it first in a later attempt.
+        if patch_id != _PREPARE_ON_ACTIVATE_PATCH:
+            return super()._needs_replay_patch(ctx, patch_id)
+        return self.defer_loading
+
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> RepoContext[AgentDepsT]:
         """Return a fresh per-run instance with isolated traversal/cache state.
 
@@ -534,8 +544,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
         A copy that's always on keeps doing it in `before_run`, so nested traversal asks its replay patches at the
         same point of every run as before. A run a durable engine recorded before this replays without it (see
-        `_PREPARE_ON_ACTIVATE_PATCH`); on pgtask, a patch first asked after the run suspended also answers that way,
-        so a copy loaded after a wait loads no files there.
+        `_PREPARE_ON_ACTIVATE_PATCH`, which a deferred copy declares, so the run asks it as it starts).
         """
         if not self._run_prepared and await replay_patched(ctx, _PREPARE_ON_ACTIVATE_PATCH):
             await self._prepare_run(ctx)
