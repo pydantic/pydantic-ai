@@ -225,7 +225,7 @@ _json_data_tag_openers: re.Pattern[str] = _json_tag_openers(*_BUILTIN_TAGS)
 _VOICE_TAG_OPENERS: Final = _tag_openers(SYSTEM_TAG)
 
 
-def _escape_prefix_slack() -> int:  # pyright: ignore[reportUnusedFunction]
+def escape_prefix_slack() -> int:
     """The base slack past a cut when escaping only the prefix a cut keeps: the longest tag name, a boundary, and `![CDATA[`, with a margin of one.
 
     The patterns' whitespace, backslash and slash runs are unbounded, so the caller extends the prefix through the

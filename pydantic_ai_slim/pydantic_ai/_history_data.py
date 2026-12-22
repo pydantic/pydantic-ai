@@ -13,7 +13,7 @@ from ._file_descriptions import file_identity, recorded_file_descriptions
 from ._framing import (
     DataTag,
     RegisteredTag,
-    _escape_prefix_slack,  # pyright: ignore[reportPrivateUsage]
+    escape_prefix_slack,
     neutralize_json_tags,
     neutralize_tags,
     refuse_framework_tag,
@@ -403,7 +403,7 @@ def _finished(
         # them; an earlier `<`'s lookahead stops at that `<` or before it, so its decision is already made inside
         # the prefix. A long run after that `<` is scanned to its end, because the lookaheads are unbounded too:
         # in that case the cost falls back to escaping the whole text, never worse than before.
-        slack = _escape_prefix_slack()
+        slack = escape_prefix_slack()
         end = min(len(text), cap + slack)
         last_lt = text.rfind('<', 0, cap)
         if last_lt != -1 and end < len(text):
