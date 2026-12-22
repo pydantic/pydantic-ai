@@ -15,7 +15,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from pydantic_ai import Agent, InstructionChangePolicy, RunContext
-from pydantic_ai._run_durability import RunDurability
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, Hooks, Instrumentation, ProcessHistory
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -41,7 +40,7 @@ from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.tools import AgentDepsT
+from pydantic_ai.tools import AgentDepsT, RunDurability
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness import HarnessDeprecationWarning
@@ -774,12 +773,15 @@ class TestGoalReanchor:
     def test_direct_use_outside_system_reminders_keeps_the_window_goal(self) -> None:
         # Called outside `SystemReminders`, no run published an answer, so the note points at the window's
         # first prompt exactly as it did before run scoping existed.
+        # Not a VCR test: it calls `GoalReanchor` directly on a hand-built delegated-task history, which no
+        # recorded provider exchange produces.
         assert GoalReanchor()(self._delegated_run_after_a_user_run()) == _GOAL_NOTE
 
     @pytest.mark.parametrize('recorded_before', [False, True], ids=['patched', 'recorded before the patch'])
     async def test_a_run_recorded_before_the_run_scoped_goal_keeps_the_window_goal(self, recorded_before: bool) -> None:
         # The note is part of the model request a durable run records, so a run a durable engine recorded before
         # the patch keeps the note it recorded. `for_run` asks once, and a sync reminder gets that answer.
+        # Not a VCR test: it stubs the durability answer `for_run` asks, a seam no recorded exchange reaches.
         ctx = self._delegated_run_after_a_user_run()
         ctx.durability._patched = AsyncMock(return_value=not recorded_before)  # pyright: ignore[reportPrivateUsage]
         cap = await SystemReminders[None](dynamic_reminders=[GoalReanchor()]).for_run(ctx)
@@ -793,6 +795,7 @@ class TestGoalReanchor:
         assert GoalReanchor()(ctx) == _GOAL_NOTE
 
     async def test_a_run_with_only_static_reminders_does_not_ask_the_run_scoped_goal_patch(self) -> None:
+        # Not a VCR test: it asserts on the mocked durability seam `for_run` chooses not to ask.
         ctx = _ctx()
         ctx.durability._patched = AsyncMock(return_value=True)
         await SystemReminders[None](reminders=[Reminder('r', tag=None)]).for_run(ctx)
@@ -801,6 +804,8 @@ class TestGoalReanchor:
     async def test_nested_run_direct_calls_keep_the_window_goal(self) -> None:
         # A nested run started from an outer `SystemReminders` callback is not the run that published the
         # answer, so its direct reminder calls read the window's goal, exactly as before run scoping.
+        # Not a VCR test: the nested run inside the outer callback is hand-built here, and a recorded exchange
+        # cannot stage that interleaving.
         seen: dict[str, str] = {}
         store: dict[str, str] = {}
 
@@ -1105,6 +1110,8 @@ class TestLLMReminder:
         )
 
     async def test_goal_is_the_current_run_prompt_when_started_from_message_history(self) -> None:
+        # Not a VCR test: both models are function models, and the assertion reads the prompt the reminder
+        # model received, which a recording of the agent model's exchange cannot show.
         store: dict[str, str] = {}
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1132,6 +1139,8 @@ class TestLLMReminder:
         # A durable engine answers `False` for a run it recorded before the patch. That run keeps the transcript
         # it recorded, on every firing: it's the input of the `generate_reminder` operation, and the usage of
         # a generation that runs outside one is in the model request that follows it.
+        # Not a VCR test: it monkeypatches the durability answer for a run recorded before the patch, a state
+        # no recording of one exchange can stage.
         async def recorded_before(self: RunDurability, patch_id: str) -> bool:
             return False
 
@@ -1175,6 +1184,8 @@ class TestLLMReminder:
     async def test_goal_falls_back_to_the_window_when_the_current_run_has_no_prompt(self) -> None:
         # A continuation run resumes an earlier task: its slice holds no user prompt, so the goal stays the
         # window's first prompt, as before.
+        # Not a VCR test: the continuation history ends in a tool return with no prompt of its own, a shape no
+        # recorded opening exchange takes.
         store: dict[str, str] = {}
         messages: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart('Write a haiku about penguins.')], run_id='run-1'),
@@ -1193,6 +1204,7 @@ class TestLLMReminder:
         )
 
     async def test_goal_falls_back_to_the_window_for_a_history_without_run_ids(self) -> None:
+        # Not a VCR test: the history is hand-built without run ids, as a pre-run-id recording would arrive.
         store: dict[str, str] = {}
         messages: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart('Write a haiku about penguins.')]),

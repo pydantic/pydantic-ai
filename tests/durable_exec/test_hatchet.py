@@ -1540,10 +1540,16 @@ async def test_run_scoped_goal_taken_by_a_new_run_and_its_replay(app: App):
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
     log = sorted(await durable_event_log(app.hatchet, task_run.external_id), key=lambda entry: entry.node_id)
+    # The run's start time, then the patch marker, before any model request.
+    assert [entry.kind.value for entry in log[:2]] == ['MEMO', 'MEMO']
+    calls_before_reset = list(scenario.calls)
+
     await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
     assert outputs['pydantic_ai_test_run_scoped_goal'] == first
+    # The replay found the marker and replayed the recorded model request instead of calling the model again.
+    assert scenario.calls == calls_before_reset
 
 
 async def test_run_scoped_goal_not_taken_by_a_run_recorded_before_it(app: App, monkeypatch: pytest.MonkeyPatch):
@@ -1591,6 +1597,9 @@ async def test_run_scoped_goal_subclass_not_taken_by_a_run_recorded_before_it(
     Recording simulates code from before the change, as in
     `test_run_scoped_goal_not_taken_by_a_run_recorded_before_it`, but the reminder generates through its own
     `__call__` rather than the durable operation `SystemReminders` drives for a built-in `LLMReminder`.
+
+    Not a VCR test: it pins the entries Hatchet records and replays for a reminder that generates through its own
+    `__call__`; the models are `FunctionModel`s.
     """
 
     async def take_every_patch(self: HatchetDurability[None], patch_id: str) -> bool:
@@ -1628,6 +1637,9 @@ async def test_run_scoped_goal_hook_not_taken_by_a_run_recorded_before_it(app: A
 
     Recording simulates code from before the change: the transcript is built without run scoping, as a run
     recorded on `main` was. On the candidate the direct call reads no published answer, so it keeps that goal.
+
+    Not a VCR test: it pins the entries Hatchet records and replays for a direct reminder call; the models are
+    `FunctionModel`s.
     """
     real_transcript = _system_reminders_capability._build_compact_transcript  # pyright: ignore[reportPrivateUsage]
 
