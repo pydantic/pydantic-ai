@@ -4213,6 +4213,7 @@ class TestPlaywrightBrowserLifecycle:
 
         agent = Agent(
             FunctionModel(respond),
+            deps_type=type(None),
             capabilities=[PlaywrightBrowser[None](defer_loading=True, description='A browser.')],
         )
 
