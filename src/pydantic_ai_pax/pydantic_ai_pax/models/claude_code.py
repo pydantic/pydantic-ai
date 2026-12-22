@@ -1,8 +1,8 @@
 """Claude Code sign-in and `claude-agent:` models, on Pydantic AI's Claude Agent provider.
 
-Pax never reads, stores, or forwards Claude credentials. `/login claude-agent` runs the Claude Code
-executable's own `claude auth login`, and `claude-agent:` models run through `ClaudeAgentProvider`, which
-starts that same signed-in Claude Code through the Claude Agent SDK.
+Pax stores no Claude credentials. `/login claude-agent` runs the Claude Code executable's own
+`claude auth login` and passes a sign-in code the user pastes straight to it. `claude-agent:` models run
+through `ClaudeAgentProvider`, which starts that same signed-in Claude Code through the Claude Agent SDK.
 """
 
 from __future__ import annotations
