@@ -318,8 +318,8 @@ class TestSqliteIndexedHistorySource:
 
     async def test_another_conversations_statement_does_not_replace_a_value(self, tmp_path: Path) -> None:
         store = SqliteStepStore(database=tmp_path / 'sessions.db')
-        first = [ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')])]
-        other = [ModelRequest(parts=[UserPromptPart('other'), _secret('NEWSECRET token')])]
+        first: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')])]
+        other: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('other'), _secret('NEWSECRET token')])]
         await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
         await _seed_run(store, 'r2', other, conversation_id='c2', minute=2)
 
@@ -328,9 +328,9 @@ class TestSqliteIndexedHistorySource:
     async def test_a_match_left_out_makes_room_for_the_next(self, tmp_path: Path) -> None:
         """The best match holding only a replaced value doesn't take the place of one `limit` would still return."""
         store = SqliteStepStore(database=tmp_path / 'sessions.db')
-        first = [ModelRequest(parts=[UserPromptPart('hi'), _secret('token')])]
+        first: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('hi'), _secret('token')])]
         added = ModelRequest(parts=[_secret('other'), UserPromptPart('a token among many more words than that')])
-        later = [*first, added]
+        later: list[ModelMessage] = [*first, added]
         await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
         await _seed_run(store, 'r2', later, conversation_id='c1', minute=2)
 
