@@ -59,6 +59,8 @@ with try_import() as otel_imports_successful:
 with try_import() as optional_speech_providers_installed:
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai.speech.google import GoogleSpeechModel
+    from pydantic_ai.speech.openai import OpenAISpeechModel
 
 pytestmark = [pytest.mark.usefixtures('allow_model_requests')]
 
@@ -719,19 +721,43 @@ def gen_override_check(model: TestSpeechModel):
 
 
 @pytest.mark.skipif(not optional_speech_providers_installed(), reason='openai and google-genai not installed')
-def test_infer_speech_model_optional_providers():
+@pytest.mark.parametrize(
+    ('spec', 'expected_provider', 'expected_model_name', 'expected_system'),
+    [
+        ('openai:tts-1', 'openai', 'tts-1', 'openai'),
+        ('gateway/openai:tts-1', 'gateway/openai', 'tts-1', 'openai'),
+        ('google:gemini-2.5-flash-preview-tts', 'google', 'gemini-2.5-flash-preview-tts', 'google'),
+        ('google-cloud:gemini-2.5-flash-preview-tts', 'google-cloud', 'gemini-2.5-flash-preview-tts', 'google'),
+        (
+            'gateway/google-cloud:gemini-2.5-flash-preview-tts',
+            'gateway/google-cloud',
+            'gemini-2.5-flash-preview-tts',
+            'google',
+        ),
+    ],
+)
+def test_infer_speech_model_optional_providers(
+    spec: str, expected_provider: str, expected_model_name: str, expected_system: str
+):
     """Not a VCR test: verifies `infer_speech_model` string dispatch for optional providers with a fake factory."""
     from unittest.mock import MagicMock
 
     assert GoogleProvider is not None and OpenAIProvider is not None
-    mock_prov = MagicMock()
-    mock_prov.name = 'openai'
-    assert infer_speech_model('openai:tts-1', provider_factory=lambda _: mock_prov).system == 'openai'
-    assert infer_speech_model('gateway/openai:tts-1', provider_factory=lambda _: mock_prov).system == 'openai'
-    assert (
-        infer_speech_model('google:gemini-2.5-flash-preview-tts', provider_factory=lambda _: mock_prov).system
-        == 'openai'
-    )
+    assert GoogleSpeechModel is not None and OpenAISpeechModel is not None
+    if expected_system == 'openai':
+        provider = OpenAIProvider(api_key='test-key')
+        expected_type: type[SpeechModel] = OpenAISpeechModel
+    else:
+        provider = GoogleProvider(api_key='test-key')
+        expected_type = GoogleSpeechModel
+    provider_factory = MagicMock(return_value=provider)
+
+    model = infer_speech_model(spec, provider_factory=provider_factory)
+
+    assert isinstance(model, expected_type)
+    assert model.model_name == expected_model_name
+    assert model.system == expected_system
+    provider_factory.assert_called_once_with(expected_provider)
 
 
 @pytest.mark.skipif(not otel_imports_successful(), reason='opentelemetry-sdk not installed')
