@@ -914,8 +914,7 @@ aliases:
 from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
 
-from pydantic_ai import ModelMessage, ModelRequest, ToolReturnPart
-from pydantic_ai.messages import ModelMessagesTypeAdapter
+from pydantic_ai import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, ToolReturnPart
 
 
 class Order(BaseModel):
