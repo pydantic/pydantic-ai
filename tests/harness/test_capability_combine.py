@@ -258,20 +258,21 @@ def test_restate_changed_instructions_repeat_every_name_either_lists() -> None:
     assert list(merged.names or ()) == ['plan', 'mode', 'tone']
 
 
-def test_deny_unanswered_keeps_a_custom_message_stated_before_a_plain_one() -> None:
-    """A later plain `DenyUnanswered()` doesn't put the default text back over an earlier custom one.
+def test_deny_unanswered_keeps_the_later_custom_message_over_a_plain_one() -> None:
+    """The later custom text wins, and a later plain `DenyUnanswered()` doesn't put the default text back.
 
     Not a VCR test: `combine` makes no request.
     """
     merged = DenyUnanswered.combine(
         [
             DenyUnanswered[None](message='Nobody approved it.', question_message='Nobody can answer.'),
+            DenyUnanswered[None](message='No approver was on duty.'),
             DenyUnanswered[None](),
         ]
     )
 
     assert isinstance(merged, DenyUnanswered)
-    assert (merged.message, merged.question_message) == ('Nobody approved it.', 'Nobody can answer.')
+    assert (merged.message, merged.question_message) == ('No approver was on duty.', 'Nobody can answer.')
 
 
 @pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning')
