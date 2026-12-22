@@ -2341,6 +2341,10 @@ class TestRewrittenStateIsNotRecalled:
         # Narrowed to the run that holds it, the replacement in the later run still leaves it out.
         assert (await _search(source, 'OLDSECRET', context_lines=0, run_id='r1')).startswith('No matches')
         assert 'NEWSECRET token' in await _search(source, 'NEWSECRET', context_lines=0)
+        # A later run that inherits the current value unchanged repeats it, and the copy doesn't replace it.
+        await _seed_run(store, 'r3', [*later, _reply('z')], conversation_id='c1')
+        assert 'NEWSECRET token' in await _search(source, 'NEWSECRET', context_lines=0)
+        assert 'NEWSECRET token' in await _search(source, 'NEWSECRET', context_lines=0, run_id='r2')
 
     async def test_another_conversations_statement_does_not_replace_a_value(self) -> None:
         store = InMemoryStepStore()

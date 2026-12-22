@@ -16,7 +16,7 @@ import math
 import typing
 import warnings
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, assert_never, get_args
 
 import anyio
@@ -458,6 +458,28 @@ def may_hold_state(messages: Sequence[ModelMessage]) -> bool:
     )
 
 
+def first_statements(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+    """`messages` with each statement only where it first appears, for runs' histories put one after another.
+
+    A run's history repeats the statements it inherited, with their `record_id`, and a repeated copy would read as a
+    later statement that replaced the earlier one.
+    """
+    seen: set[str] = set()
+    kept: list[ModelMessage] = []
+    for message in messages:
+        if isinstance(message, ModelRequest):
+            parts: list[ModelRequestPart] = []
+            for part in message.parts:
+                if isinstance(part, StatePart | UnknownCapabilityPart):
+                    if part.record_id in seen:
+                        continue
+                    seen.add(part.record_id)
+                parts.append(part)
+            message = replace(message, parts=parts)
+        kept.append(message)
+    return kept
+
+
 async def without_rewritten_state(
     source: HistorySource, runs: Sequence[RunRecord], histories: dict[str, list[ModelMessage]]
 ) -> dict[str, list[ModelMessage]]:
@@ -483,6 +505,7 @@ async def without_rewritten_state(
         if messages is None:
             messages = await source.run_history(run_id=run.run_id)
         whole.setdefault(run.conversation_id, []).extend(messages)
+    whole = {conversation: first_statements(messages) for conversation, messages in whole.items()}
     return {
         run.run_id: drop_rewritten_state(histories[run.run_id], history=whole[run.conversation_id])
         for run in runs

@@ -103,6 +103,7 @@ from pydantic_ai_harness.conversation_search._source import (
 from pydantic_ai_harness.conversation_search._toolset import (
     DEFAULT_BM25_B,
     DEFAULT_BM25_K1,
+    first_statements,
     format_message,
     may_hold_state,
 )
@@ -1452,7 +1453,8 @@ class SqliteIndexedHistorySource:
         """The durable records of every run of `conversation_id`, oldest run first, one after another."""
         source = SnapshotHistorySource(self._store)
         runs = [run for run in await self._store.list_runs() if run.conversation_id == conversation_id]
-        return [message for run in runs for message in await source.run_history(run_id=run.run_id)]
+        whole = [message for run in runs for message in await source.run_history(run_id=run.run_id)]
+        return first_statements(whole)
 
     async def _reload(self, windows: list[_Window]) -> list[tuple[_Window, HistoryMatch]]:
         """Load each window's messages from the store, dropping a window whose run changed since it was ranked."""

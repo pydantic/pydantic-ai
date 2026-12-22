@@ -311,6 +311,9 @@ class TestSqliteIndexedHistorySource:
         assert 'NEWSECRET token' in token
         assert 'the token jar' in token
         assert 'OLDSECRET' not in token
+        # A later run that inherits the current value unchanged repeats it, and the copy doesn't replace it.
+        await _seed_run(store, 'r3', [*later, _reply('z')], conversation_id='c1', minute=3)
+        assert 'NEWSECRET token' in await _search(toolset, 'NEWSECRET')
 
     async def test_a_match_holds_the_original_messages(self, tmp_path: Path) -> None:
         store = SqliteStepStore(database=tmp_path / 'sessions.db')
