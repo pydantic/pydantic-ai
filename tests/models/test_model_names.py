@@ -15,6 +15,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.models import KnownModelName, infer_model_profile, known_model_names
+from pydantic_ai.models.cloudflare_clairic import CloudflareClairicModelName
 from pydantic_ai.models.cloudflare_decisions import CloudflareDecisionsModelName
 from pydantic_ai.providers.gateway import ModelProvider as GatewayModelProvider
 
@@ -91,6 +92,7 @@ _PROVIDER_TO_MODEL_NAMES = {
     'cerebras': CerebrasModelName,
     'cohere': CohereModelName,
     'cloudflare': CloudflareChatModelName,
+    'cloudflare-clairic': CloudflareClairicModelName,
     'cloudflare-decisions': CloudflareDecisionsModelName,
     'crusoe': CrusoeModelName,
     'deepseek': DeepSeekModelName,

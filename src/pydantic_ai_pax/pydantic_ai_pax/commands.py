@@ -20,7 +20,6 @@ from termflow.tui.completion import (
 from typing_extensions import TypedDict
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.models import known_model_names
 from pydantic_ai_pax.config import (
     PERMISSION_MODES,
     PERMISSIONS_SETTING,
@@ -453,9 +452,9 @@ def setting_choices(key: str, *, models: Iterable[str] = ()) -> tuple[str, ...]:
     if key == 'display.spinner':
         return tuple(BUILTIN_SPINNERS)
     if key == 'model':
-        from pydantic_ai_pax.models.model_catalog import CODEX_MODELS
+        from pydantic_ai_pax.models.model_catalog import CODEX_MODELS, known_chat_model_names
 
-        return tuple(dict.fromkeys((*CODEX_MODELS, *known_model_names(), *models)))
+        return tuple(dict.fromkeys((*CODEX_MODELS, *known_chat_model_names(), *models)))
     annotation = Settings.model_fields[SETTING_FIELDS[key]].annotation if key in SETTING_FIELDS else None
     if annotation is bool:
         return ('true', 'false')

@@ -230,7 +230,14 @@ DECISION_MODELS = frozenset(
 )
 """Decision models judge a conversation through one output tool rather than answer it, so these features don't apply."""
 
-FEATURE_CASES = [*(case for case in CASES if case.id not in DECISION_MODELS), SNOWFLAKE_WITHOUT_TOOLS]
+EXTRACTION_MODELS = frozenset({'CloudflareClairicModel'})
+"""Extraction models answer one native output schema over the input and refuse every request without one, so the
+probe's bare request sends nothing and these features don't apply. `test_cloudflare_clairic.py` covers what they refuse."""
+
+FEATURE_CASES = [
+    *(case for case in CASES if case.id not in DECISION_MODELS | EXTRACTION_MODELS),
+    SNOWFLAKE_WITHOUT_TOOLS,
+]
 
 RAISES_WITHOUT_FLAG: dict[tuple[str, str], str] = {}
 """Why each feature without a profile flag that raises is allowed to raise."""

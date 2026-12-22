@@ -1,0 +1,87 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://api.cloudflare.com/client/v4/accounts/ACCOUNT/ai/run/@cf/cloudflare/clairic
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "225"
+      content-type:
+      - application/json
+      host:
+      - api.cloudflare.com
+    body:
+      type: json
+      content:
+        model: clairic
+        state: "Amounts: 3, 5."
+        fields:
+          amounts:
+            type: list
+            items: number
+            integer: true
+            nullable: false
+            instructions: "Field: amounts"
+        options:
+          return_state_text: true
+          include_quantiles: false
+  response:
+    status: 200
+    headers:
+      api-version:
+      - 2026-10-01.epoch
+      cache-control:
+      - no-store
+      content-type:
+      - application/json
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        result:
+          model: clairic-27b
+          answers:
+            amounts:
+              type: list
+              value:
+              - 3
+              - 5
+              confidences:
+              - 0.99996328488223
+              - 0.999936346273557
+              confidence: 0.999895461603811
+              valid: true
+              complete: true
+              p_null: 3.2886407001044353e-6
+              p_null_method: first_item_null_probability
+              p_nulls:
+              - 3.2886407001044353e-6
+              - 0.000010782749789420624
+              log_probability: -0.00010454386070790632
+              confidence_method: ar_sequence_probability
+              spans:
+              - - 9
+                - 10
+              - - 12
+                - 13
+          truncated: false
+          usage:
+            state_tokens: 9
+            image_tokens: 0
+            schema_tokens: 521
+            input_tokens: 584
+            output_tokens: 14
+            passes: 2
+          state_text: "Amounts: 3, 5."
+        success: true
+        errors: []
+        messages: []
+  recorded_at: 2026-12-20T01:13:31.473145+00:00

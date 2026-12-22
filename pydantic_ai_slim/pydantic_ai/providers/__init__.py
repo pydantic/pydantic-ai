@@ -398,7 +398,7 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
             from .system_one import SystemOneProvider
 
             return SystemOneProvider
-        case 'cloudflare' | 'cloudflare-decisions':
+        case 'cloudflare' | 'cloudflare-decisions' | 'cloudflare-clairic':
             from .cloudflare import CloudflareProvider
 
             return CloudflareProvider
