@@ -6577,8 +6577,9 @@ class TestMCPToolResultMetadata:
                 is_error=False,
             )
 
-        # One 200,000-deep chain (not three) is past the C JSON encoder's recursion limit on CPython,
-        # whose threshold sits far above `sys.getrecursionlimit()`.
+        # One chain nested past the C JSON encoder's limit: the recursion limit on 3.11, about 10,000 levels on
+        # 3.12 and 3.13, and on 3.14+ what the thread's C stack holds (about 75,000 levels on a 16 MB stack). A
+        # 64 MB or unlimited stack encodes it, and then this test fails.
         results = iter(
             [
                 result_nested(300),
@@ -6861,10 +6862,11 @@ class TestMCPToolResultMetadata:
     async def test_otel_redaction_and_ui_visibility_redacted(self, meta_server: FastMCP[None]) -> None:
         """Binary wire redaction preserves non-MCP dicts and `client_tool_return(..., 'redacted')` strips `'mcp_result'`.
 
-        The redaction helpers are called directly because the sweep covers hand-built metadata shapes
-        (custom binary dicts beside the record, malformed entries) that no public run produces; the
-        public instrumentation and UI-adapter paths over the same record are covered by
-        `tests/test_instrumentation_content_redaction.py` and the UI adapter tests.
+        The redaction helpers are called directly because the sweep covers shapes the toolset never writes itself
+        (a custom binary dict a `process_tool_call` hook adds beside the record, malformed or undecodable records).
+        Agent runs cover the public paths: `tests/test_instrumentation_content_redaction.py` for span redaction,
+        and `tests/test_ui_tool_visibility.py` for a `'redacted'` tool's MCP Apps record, which
+        `client_tool_return` drops with this one.
         """
         toolset = MCPToolset(meta_server)
         async with toolset:
