@@ -11,8 +11,6 @@ goal: >-
 
 `Freehand` gives a Pydantic AI agent a minimal coding environment: one `shell` tool, a short descriptive runtime prompt, a workspace `transcript.json` file the model manages itself, and a per-turn status meter. Modeled on [Microsoft FreeHand](https://github.com/microsoft/FreeHand), it is a regular combined capability built from [`Shell`](shell.md), [`ToolOutputLimits`](tool-output-limits.md), and `Freehand`'s own transcript-sync and meter hooks, serving as a lightweight alternative to [`Coder`](coder.md) with fewer tools and no automatic compaction, leaving context management to the model.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 !!! warning "`LocalWorkspace(root)` does not confine `Freehand`'s shell"
     Commands run unrestricted on your machine as you and can reach paths outside `root`. Use a [sandbox workspace](../workspace.md#supported-workspaces) (Modal, E2B, Docker, Render, Sprites, Daytona, OpenSandbox) for isolation, or add [`Permissions`](permissions.md) when command approval is required.
 
@@ -66,12 +64,13 @@ Automatic compaction is off by default so the model controls its own context. Be
 
 ## Using Freehand in Pax
 
-[Pax](pax.md) ships an opt-in `freehand` built-in plugin (off by default). Enable it with `/plugins enable freehand` (or `pax -x freehand` for a single launch) to replace `coder` and `compaction` with `Freehand`, and configure `instructions`, `meter`, and `default_timeout` via `/plugins configure freehand`.
+[Pax](pax.md) ships an opt-in `freehand` built-in plugin (off by default). Enable it with `/plugins enable freehand` (or `pax -x freehand` for a single launch) to run `Freehand` alone: every other plugin that changes what the model is sent stays off while it is on, and turning it off brings them back as they were. Configure `instructions`, `meter`, and `default_timeout` via `/plugins configure freehand`.
 
 Opting in trades several default Pax capabilities for the minimal single-tool loop:
 
-- Because `freehand` replaces `coder`, a Freehand session has no file tools, no Agent Skills or `/skill` commands, no sub-agents, no Review, and no conversation search.
-- Because it also replaces `compaction`, automatic compaction is off and context stays bounded only by the model editing `transcript.json`.
+- Because `coder` is off, a Freehand session has no file tools, no Agent Skills or `/skill` commands, no sub-agents, no Review, and no conversation search.
+- Because `compaction` is off, context stays bounded only by the model editing `transcript.json`.
+- `repo_context`, `memory`, `planning`, `current_time`, MCP servers, integrations, and any other plugin that adds instructions, tools, history, or prompts are off too. Plugins that only show, report, or record stay on, as do the guards: the `workspace` sandbox, `hooks`, and `spend_limits`. `ask_user` is off too, so no approval prompts appear: a command that needs approval is denied unless `/permissions full` is set.
 - The transcript file holds full prompts and tool output in the workspace's git-ignored `.pydantic-ai-harness/` folder.
 
 ## Telemetry
