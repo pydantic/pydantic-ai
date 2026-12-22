@@ -1428,9 +1428,6 @@ def test_new_session_completes_a_typed_path_with_its_repository_worktrees(
 
     repo = ('fresh', [('main', at('fresh')), ('wt', at('fresh-wt'))])
     assert completed(at('fr')) == [repo, ('frozen', [('frozen', at('frozen'))])]
-    git_calls = _install_legacy_git_worktree_wrapper(tmp_path, monkeypatch)
-    assert completed(at('fr')) == [repo, ('frozen', [('frozen', at('frozen'))])], 'Git older than 2.36 rejects `-z`'
-    assert {'rejected -z', 'retried without -z'} <= set(git_calls.read_text().splitlines())
     assert completed(at('fresh')) == [repo]
     [found] = web_.get(f'/api/directories?path={quote(at("fresh-"))}').json()
     assert (at('gone'), True) in [(w['root'], w['missing']) for w in found['worktrees']]
@@ -1441,6 +1438,11 @@ def test_new_session_completes_a_typed_path_with_its_repository_worktrees(
     for index in range(13):
         (tmp_path / f'z{index:02}').mkdir()
     assert [name for name, _ in completed(at('z'))] == [f'z{index:02}' for index in range(12)]
+    git_calls = _install_legacy_git_worktree_wrapper(tmp_path, monkeypatch)
+    assert completed(at('fr')) == [repo, ('frozen', [('frozen', at('frozen'))])], 'Git older than 2.36 rejects `-z`'
+    assert {'rejected -z', 'retried without -z'} <= set(git_calls.read_text().splitlines())
+    [found] = web_.get(f'/api/directories?path={quote(at("fresh-"))}').json()
+    assert (at('gone'), True) in [(w['root'], w['missing']) for w in found['worktrees']]
 
 
 def test_a_bare_repository_is_not_a_worktree(tmp_path: Path) -> None:
