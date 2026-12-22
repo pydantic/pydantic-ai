@@ -84,7 +84,7 @@ def build_run_context(
     conversation_id: str | None = None,
     messages: list[ModelMessage] | None = None,
 ) -> RunContext[Any]:
-    """Fabricate a minimal `RunContext` for direct hook invocation."""
+    """Fabricate a minimal `RunContext` for direct hook invocation, with the capability state a run holds."""
     return RunContext[Any](
         deps=deps,
         model=TestModel(),
@@ -94,7 +94,7 @@ def build_run_context(
         run_step=run_step,
         run_id=run_id,
         conversation_id=conversation_id,
-    )
+    ).with_capability_state()
 
 
 def make_simple_agent(capabilities: list[Any]) -> Agent[object, str]:
@@ -2269,8 +2269,8 @@ class TestCapabilityHookBranches:
         assert events[0].error is not None and 'nope' in events[0].error
         assert await store.latest_snapshot(run_id='r1') is None
 
-    async def test_for_run_creates_fresh_counter_owner_when_resolution_is_no_op(self) -> None:
-        """Each run gets a capability instance whose deterministic sequences start at zero."""
+    async def test_for_run_returns_a_copy_when_resolution_is_no_op(self) -> None:
+        """Each run gets its own capability instance, even when there is nothing to resolve."""
         store = InMemoryStepStore()
         cap: StepPersistence[object] = StepPersistence(store=store, run_id='fixed')
         ctx = build_run_context(deps=None, run_id='ignored')
