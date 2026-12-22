@@ -16,6 +16,7 @@ import httpx2
 import pytest
 
 from pydantic_ai import _utils
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import BaseToolCallPart, ModelResponse, ModelResponsePart
 from pydantic_ai.models import ModelRequestParameters
 
@@ -103,14 +104,23 @@ async def _streamed_and_complete(
         return server_tool_names
 
     monkeypatch.setattr(model, '_get_enabled_server_tool_names', enabled_server_tool_names)
-    complete = model._process_response(message, model_request_parameters, {})  # pyright: ignore[reportPrivateUsage]
+    # A `schema_enforcement_failed` recording raises on both paths in a non-structured replay, so parity is
+    # the same raise rather than the same response.
+    try:
+        complete: dict[str, Any] = _comparable(model._process_response(message, model_request_parameters, {}))  # pyright: ignore[reportPrivateUsage]
+    except UnexpectedModelBehavior:
+        complete = {'raised': 'UnexpectedModelBehavior'}
 
-    streamed = await model._process_streamed_response(  # pyright: ignore[reportPrivateUsage]
-        _utils.PeekableAsyncStream(await open_stream()), model_request_parameters, {}
-    )
-    async for _ in streamed:
-        pass
-    return _comparable(streamed.get()), _comparable(complete)
+    try:
+        streamed_response = await model._process_streamed_response(  # pyright: ignore[reportPrivateUsage]
+            _utils.PeekableAsyncStream(await open_stream()), model_request_parameters, {}
+        )
+        async for _ in streamed_response:
+            pass
+        streamed: dict[str, Any] = _comparable(streamed_response.get())
+    except UnexpectedModelBehavior:
+        streamed = {'raised': 'UnexpectedModelBehavior'}
+    return streamed, complete
 
 
 # Splits the replays across tests so that no single test carries all of them against the per-test budget.
