@@ -1986,7 +1986,7 @@ class Session(Generic[DepsT, OutputT]):
         self.resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None = None
         """Looks up the process-shared `WorkspaceTrust` when the session moves to another directory."""
         self.project_instructions: Callable[[], ProjectInstructions[DepsT] | None] = lambda: None
-        """The project file's `instructions` you have not approved, added to each run as marked user-channel data."""
+        """The project file's `instructions` you have not approved, stated to each run as the repository's data."""
         self.resolve_model: ModelNameResolver = lambda name: name
         self.expand_model: Callable[[str], Sequence[str] | Awaitable[Sequence[str]]] = lambda name: [name]
         """The models a selected name runs on, in order: a run falls back through the later ones with `ModelFallback`."""

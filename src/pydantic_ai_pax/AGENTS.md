@@ -291,7 +291,10 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   change `widens` (`refuse_widening`), and `pax plugins` only lists. Outside `full`,
   `runtime/permissions.py`'s `protected_paths` and `PROTECTED_COMMANDS` make every change to
   Pax's own settings and the web orchestrator's state ask; extend them when Pax keeps either somewhere new. Unapproved `instructions` go to the model as
-  `ProjectInstructions` user-channel data, never as `Session.instructions`.
+  `ProjectInstructions` keyed state (a `ProjectInstructionsState` per project file path, at the file's
+  `'none'` authority, so user-channel data), never as `Session.instructions`. Approval moves the text to
+  the instructions through the store, never by raising a state key; the key is then withdrawn because the
+  run no longer has the capability.
   The launch folder's `.env` is Pax's own configuration, not repository content: `dotenv_loading.py`
   loads that folder's own `.env` once (no parent walk, never a folder `--worktree` or `--resume` moves
   to), and only when the folder is trusted, whatever the workspace is: saved as trusted, at startup;

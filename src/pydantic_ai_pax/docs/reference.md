@@ -845,8 +845,13 @@ for `-p`).
 The project's `instructions` are still sent while they wait, but as the
 repository's text rather than as your own: framed on the user channel, with a
 note from Pax that they come from `.pax/settings.json` and are not approved,
-never in the system prompt where your own `run.instructions` go. Once approved, they take the place of
-your own instructions, as before.
+never in the system prompt where your own `run.instructions` go. They are sent
+as conversation state, keyed by the file's path: in full the first time, then
+only when the text the conversation holds differs from the file's, so a file you
+edited between sessions is sent as a diff when that is shorter, and in full
+again after a compaction. Once approved, they take the place of your own
+instructions, as before, and the conversation is told the unapproved copy no
+longer applies; the same happens when the file stops setting `instructions`.
 
 For instruction-loading settings, see [Repository instructions](#repository-instructions).
 
