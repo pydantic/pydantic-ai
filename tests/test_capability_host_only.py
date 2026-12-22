@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
+from pydantic_ai._capability_loads import keep_loaded_state
 from pydantic_ai._deferred_capabilities import LoadCapabilityCallPart, LoadCapabilityReturnPart
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -515,6 +516,40 @@ async def test_compaction_keeps_a_host_only_load_from_code_and_not_a_load_capabi
     assert CapabilityLoadDeltaPart(loaded=['ops']) in _records(messages)
     assert not any('audit' in record.loaded for record in _records(messages))
     assert _tool_returns(result.new_messages())['ops_status'] == 'All clear.'
+
+
+@pytest.mark.parametrize('from_client', [True, False])
+async def test_compaction_outside_a_run_keeps_a_clients_load_from_counting_as_one_from_code(from_client: bool) -> None:
+    """A client's load a compaction outside a run records again, as `compact_now` does, is still a client's load.
+
+    Recorded again as a load from code, a client's load would load a capability only application code can load.
+    """
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hello')]),
+        ModelResponse(parts=[TextPart('Hi.')]),
+        ModelRequest(
+            parts=[
+                UserPromptPart('Open ops.'),
+                CapabilityLoadDeltaPart(loaded=['ops']),
+                ToolAvailabilityDeltaPart(tools_added=['ops_status']),
+                CapabilityLoadDeltaPart(loaded=['refunds']),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Opened.')]),
+        ModelRequest(parts=[UserPromptPart('Next')]),
+    ]
+    original = sanitize_messages(messages) if from_client else messages
+    summary = ModelRequest(parts=[CompactionPart(content='Summary.')])
+    # Outside a run, which capabilities the history is for, and which only application code can load, is unknown.
+    compacted = keep_loaded_state(original, [summary, original[-1]], kept_from=1, deferred_ids=None)
+    assert [record.loaded for record in _records(compacted)] == [['ops'], ['refunds']]
+
+    recorder = _RecordLoaded()
+    script = Script([])
+    await script.agent(_refunds(), _ops(), recorder).run(message_history=compacted)
+
+    assert recorder.loaded == [{'refunds'} if from_client else {'ops', 'refunds'}]
+    assert ('ops_status' in script.tools[0]) is not from_client
 
 
 @dataclass

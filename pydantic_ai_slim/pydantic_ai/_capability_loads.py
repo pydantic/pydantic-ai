@@ -23,8 +23,14 @@ from __future__ import annotations
 from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from itertools import groupby
 
-from pydantic_ai._deferred_capabilities import LoadExchanges, code_unloaded_capability_ids, code_unloaded_prepared_tools
+from pydantic_ai._deferred_capabilities import (
+    LoadExchanges,
+    _holds_client_loads,  # pyright: ignore[reportPrivateUsage]
+    code_unloaded_capability_ids,
+    code_unloaded_prepared_tools,
+)
 from pydantic_ai._instructions import loaded_instruction_id, restated_lowered_instructions
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
@@ -40,6 +46,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     ModelResponsePart,
     ToolAvailabilityDeltaPart,
+    _sanitized_request_metadata,  # pyright: ignore[reportPrivateUsage]
     post_compaction_window,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -51,6 +58,8 @@ class _Load:
     capability_id: str
     tools: list[str] | None
     """The tools the load revealed, if any."""
+    from_client: bool = False
+    """Whether the load is in a client's history, as `sanitize_messages` marked it."""
 
 
 def _loads(messages: Sequence[ModelMessage], host_only: Collection[str] = ()) -> dict[str, _Load]:
@@ -61,21 +70,23 @@ def _loads(messages: Sequence[ModelMessage], host_only: Collection[str] = ()) ->
     code can load, isn't a load (see `LoadExchanges`). A model's load reveals its
     tools in a `ToolAvailabilityDeltaPart` with its call's `tool_call_id`, and a load from code in the one right
     after its delta with the same `tool_call_id`: that of the tool call it was made in, or `None`. A load
-    without tools leaves no reveal, so adjacency alone would credit it with someone else's.
+    without tools leaves no reveal, so adjacency alone would credit it with someone else's. A load or reveal in a
+    client's history, which `sanitize_messages` marks, is one from a client.
     """
     exchanges = LoadExchanges(host_only=host_only)
     loads: dict[str, _Load] = {}
     calls: dict[str, str] = {}
     """The capability each completed `load_capability` call loaded, by its `tool_call_id`."""
-    for part, previous in _parts_with_previous(post_compaction_window(messages)):
+    for part, previous, from_client in _parts_with_previous(post_compaction_window(messages)):
         if isinstance(part, ToolAvailabilityDeltaPart) and (owner := _reveal_owner(part, previous, calls)):
-            loads[owner] = _Load(owner, part.tools_added)
+            load = loads.get(owner)
+            loads[owner] = _Load(owner, part.tools_added, from_client or (load is not None and load.from_client))
         for capability_id in exchanges.unloads(part):
             loads.pop(capability_id)
         for capability_id in exchanges.loads(part):
             # Moved to the end, so a capability loaded again keeps its latest place in the load order.
             loads.pop(capability_id, None)
-            loads[capability_id] = _Load(capability_id, None)
+            loads[capability_id] = _Load(capability_id, None, from_client)
             if isinstance(part, LoadCapabilityReturnPart):
                 calls[part.tool_call_id] = capability_id
     return loads
@@ -83,12 +94,13 @@ def _loads(messages: Sequence[ModelMessage], host_only: Collection[str] = ()) ->
 
 def _parts_with_previous(
     messages: Sequence[ModelMessage],
-) -> Iterator[tuple[ModelRequestPart | ModelResponsePart, ModelRequestPart | ModelResponsePart | None]]:
-    """Each part of *messages* with the one before it in the same message, if any."""
+) -> Iterator[tuple[ModelRequestPart | ModelResponsePart, ModelRequestPart | ModelResponsePart | None, bool]]:
+    """Each part of *messages* with the one before it in its message, if any, and whether a client's history holds it."""
     for message in messages:
+        from_client = _holds_client_loads(message)
         previous: ModelRequestPart | ModelResponsePart | None = None
         for part in message.parts:
-            yield part, previous
+            yield part, previous, from_client
             previous = part
 
 
@@ -148,17 +160,25 @@ def _insert_index(compacted: Sequence[ModelMessage], kept_from: int) -> int:
     return min(leading, kept_from, last)
 
 
-def _recorded_loads(loads: Sequence[_Load]) -> ModelRequest:
+def _recorded_loads(loads: Sequence[_Load]) -> list[ModelRequest]:
     """The deltas recording *loads* again: per load, a `CapabilityLoadDeltaPart` and the reveal of its tools, if any.
 
-    The records a load from code leaves, without a tool call: the model made no exchange after the compaction.
+    The records a load from code leaves, without a tool call: the model made no exchange after the compaction. The
+    loads from a client's history go in requests marked as `sanitize_messages` marks them, so a compaction doesn't
+    make them loads from code: a run still drops a client's load of a capability only application code can load.
     """
-    parts: list[ModelRequestPart] = []
-    for load in loads:
-        parts.append(CapabilityLoadDeltaPart(loaded=[load.capability_id]))
-        if load.tools:
-            parts.append(ToolAvailabilityDeltaPart(tools_added=list(load.tools)))
-    return ModelRequest(parts=parts)
+    requests: list[ModelRequest] = []
+    for from_client, group in groupby(loads, key=lambda load: load.from_client):
+        parts: list[ModelRequestPart] = []
+        for load in group:
+            parts.append(CapabilityLoadDeltaPart(loaded=[load.capability_id]))
+            if load.tools:
+                parts.append(ToolAvailabilityDeltaPart(tools_added=list(load.tools)))
+        request = ModelRequest(parts=parts)
+        if from_client:
+            request = replace(request, metadata=_sanitized_request_metadata(request, parts, []))
+        requests.append(request)
+    return requests
 
 
 def keep_capability_loads(
@@ -195,7 +215,7 @@ def keep_capability_loads(
     if not lost:
         return compacted
     index = _insert_index(compacted, kept_from)
-    return [*compacted[:index], _recorded_loads(lost), *compacted[index:]]
+    return [*compacted[:index], *_recorded_loads(lost), *compacted[index:]]
 
 
 def _load_reveals(messages: Sequence[ModelMessage]) -> set[str]:
