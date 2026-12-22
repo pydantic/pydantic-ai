@@ -265,13 +265,24 @@ async def test_a_failed_load_propagates_only_where_a_replay_could_take_the_other
         pytest.param(UsageLimitExceeded('Too many requests'), id='agent-run-error'),
     ],
 )
-async def test_a_replayed_failed_load_raises_our_own_errors_unchanged(error: Exception) -> None:
+@pytest.mark.parametrize(
+    ('lifecycle', 'records_failures'),
+    [
+        pytest.param('enter-always', False, id='replay-could-take-the-other-branch'),
+        # The engine records the unit's failure, so other errors are a readable failed load here (#19385).
+        pytest.param('enter-in-durable-unit', True, id='engine-records-the-failure'),
+    ],
+)
+async def test_a_durable_failed_load_raises_our_own_errors_unchanged(
+    error: Exception, lifecycle: Lifecycle, records_failures: bool
+) -> None:
     spec = DurabilityEngineSpec(
         engine_name='Replaying',
         durable_unit_noun='step',
         durable_container_noun='handler',
         replays_orchestrator_code=True,
-        toolset_lifecycles={'function': 'enter-always', 'mcp': 'enter-always', 'dynamic': 'enter-never'},
+        toolset_lifecycles={'function': 'enter-always', 'mcp': lifecycle, 'dynamic': 'enter-never'},
+        _records_unit_failures=records_failures,
     )
     probe = _Probe(fail_enters=1, error=error)
     agent = Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(probe), _InContainer(spec)])

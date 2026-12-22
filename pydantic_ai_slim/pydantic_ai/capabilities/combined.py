@@ -32,7 +32,7 @@ from pydantic_ai._instructions import (
     validate_instruction_id_segment,
 )
 from pydantic_ai._request_settings import merge_request_settings
-from pydantic_ai._utils import aclose_all, await_maybe, gather, replace_no_init
+from pydantic_ai._utils import aclose_all, await_maybe, gather, replace_no_init, validate_before_model_request_context
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, SkipModelRequest, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -71,6 +71,7 @@ from .abstract import (
     WrapOutputValidateHandler,
     _combination_roots,  # pyright: ignore[reportPrivateUsage]
     _held_to_ceiling,  # pyright: ignore[reportPrivateUsage]
+    _HeldHook,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _process_history_held,  # pyright: ignore[reportPrivateUsage]
     _RunHook,  # pyright: ignore[reportPrivateUsage]
@@ -2160,7 +2161,7 @@ def _run_hook_held(
     history.hold_added()
 
 
-def _overrides_hook(capability: AbstractCapability[Any], hook: _RunHook) -> bool:
+def _overrides_hook(capability: AbstractCapability[Any], hook: _HeldHook) -> bool:
     """Whether `capability` has code of its own in `hook`, so there's anything to hold.
 
     A wrapper hands every hook on, so it only does when it overrides the hook itself or what it wraps does.
@@ -2190,8 +2191,9 @@ async def _request_hook_held(
     """
     held = _held_to_ceiling(cap_ctx, hook)
     run_hook = capability.prepare_model_request if hook == 'prepare_model_request' else capability.before_model_request
-    if held is None or getattr(type(capability), hook) is getattr(AbstractCapability, hook):
-        return await run_hook(cap_ctx, request_context)
+    if held is None or not _overrides_hook(capability, hook):
+        result = await run_hook(cap_ctx, request_context)
+        return validate_before_model_request_context(result) if hook == 'before_model_request' else result
     snapshot = snapshot_messages(request_context.messages)
     history = _RunHistory.of(cap_ctx, held, request_context.messages)
     instructions = _InstructionsSaid.of(request_context)
@@ -2220,6 +2222,8 @@ async def _request_hook_held(
         # An outer `wrap_model_request` can recover from the error, and the run then keeps what the hook added.
         hold_added()
         raise
+    if hook == 'before_model_request':
+        request_context = validate_before_model_request_context(request_context)
     hold_added()
     _check_instructions_unchanged(held, instructions, request_context)
     return request_context

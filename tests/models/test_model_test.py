@@ -49,6 +49,7 @@ from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ToolAvailabilityDeltaPart
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.test import TestModel, _chars, _JsonSchemaTestData  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.output import OutputSpec
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RequestUsage, RunUsage
 
@@ -188,6 +189,34 @@ def test_custom_output_text():
     agent = Agent(output_type=tuple[str, str])
     with pytest.raises(AssertionError, match=re.escape('Plain response not allowed, but `custom_output_text` is set.')):
         agent.run_sync('x', model=TestModel(custom_output_text='custom'))
+
+
+class _TextOrStructured(BaseModel):
+    a: int
+
+
+TEXT_ALLOWING_OUTPUT_TYPES: dict[str, OutputSpec[str | _TextOrStructured]] = {
+    'text-first': [str, _TextOrStructured],
+    'text-last': [_TextOrStructured, str],
+    'pipe-union': str | _TextOrStructured,
+}
+
+
+@pytest.mark.parametrize('output_type', TEXT_ALLOWING_OUTPUT_TYPES.values(), ids=TEXT_ALLOWING_OUTPUT_TYPES.keys())
+def test_custom_output_text_text_allowing_union(output_type: OutputSpec[str | _TextOrStructured]):
+    """Regression test for https://github.com/pydantic/pydantic-ai/issues/17700: an output type that also
+    accepts text reaches `TestModel` as `output_mode='tool'` with `allow_text_output=True`, so
+    `custom_output_text` is a valid response."""
+    agent = Agent(TestModel(custom_output_text='custom'), output_type=output_type)
+    assert agent.run_sync('x').output == 'custom'
+
+
+@pytest.mark.parametrize('output_type', TEXT_ALLOWING_OUTPUT_TYPES.values(), ids=TEXT_ALLOWING_OUTPUT_TYPES.keys())
+async def test_custom_output_text_text_allowing_union_stream(output_type: OutputSpec[str | _TextOrStructured]):
+    """The same output types stream `custom_output_text` as their final output."""
+    agent = Agent(TestModel(custom_output_text='custom'), output_type=output_type)
+    async with agent.run_stream('x') as result:
+        assert await result.get_output() == 'custom'
 
 
 def test_custom_output_args():
@@ -609,6 +638,101 @@ def test_json_schema_test_data_min_properties():
     assert list(_JsonSchemaTestData(closed).generate()) == ['a']
 
 
+def test_json_schema_test_data_min_properties_property_names():
+    """Generator-level: pins the exact keys the `minProperties` fill adds, which a VCR test would not assert.
+
+    The public-API path is covered by `test_testmodel_output_dict_literal_minlen_propertynames_valid`.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'minProperties': 2,
+        'propertyNames': {'enum': ['r', 'b']},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(schema).generate() == {'r': 0, 'b': 0}
+
+
+def test_json_schema_test_data_min_properties_property_names_exhausted():
+    """`propertyNames` with fewer keys than `minProperties` stops at the last key it can generate.
+
+    Generator-level: through the public API this run only exhausts retries, so the stopping behavior itself
+    is pinned here rather than in a VCR test.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'minProperties': 2,
+        'propertyNames': {'enum': ['r']},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(schema).generate() == {'r': 0}
+
+
+def test_json_schema_test_data_property_names_single_add_uses_declared_keys():
+    """The single-add path skips keys declared properties already use, and stops when none is left.
+
+    Generator-level: pins which key this call site picks when declared properties occupy enum options; a
+    public-API/VCR test would only assert validity, not the pick.
+    """
+    exhausted: JsonSchema = {
+        'type': 'object',
+        'required': ['r'],
+        'properties': {'r': {'type': 'integer'}},
+        'propertyNames': {'enum': ['r']},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(exhausted).generate() == {'r': 0}
+
+    optional_taken: JsonSchema = {
+        'type': 'object',
+        'properties': {'r': {'type': 'integer'}},
+        'propertyNames': {'enum': ['r', 'b']},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(optional_taken).generate() == {'b': 0}
+
+
+def test_json_schema_test_data_property_names_const_and_legacy_fallback():
+    """A `const` key schema generates its key; schemas outside enum/const/format keep the legacy key.
+
+    Generator-level: pins the exact keys for the `const` kind and the scope boundary (unresolvable or
+    non-dict `$ref`, non-str `$ref`, and a `pattern` schema), which a VCR test would not assert; these
+    hand-written schemas cannot come from a Pydantic dict type.
+    """
+    const_schema: JsonSchema = {
+        'type': 'object',
+        'minProperties': 2,
+        'propertyNames': {'const': 'r'},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(const_schema).generate() == {'r': 0}
+
+    legacy_cases: list[JsonSchema] = [
+        {
+            'type': 'object',
+            'propertyNames': {'type': 'string', 'pattern': '^ad'},
+            'additionalProperties': {'type': 'integer'},
+        },
+        {
+            'type': 'object',
+            'propertyNames': {'$ref': '#/nowhere'},
+            'additionalProperties': {'type': 'integer'},
+        },
+        {
+            'type': 'object',
+            'propertyNames': {'$ref': '#/$defs/Key'},
+            'additionalProperties': {'type': 'integer'},
+            '$defs': {'Key': True},
+        },
+        {
+            'type': 'object',
+            'propertyNames': {'$ref': 123},
+            'additionalProperties': {'type': 'integer'},
+        },
+    ]
+    for schema in legacy_cases:
+        assert _JsonSchemaTestData(schema).generate() == {'additionalProperty': 0}
+
+
 def test_json_schema_test_data_equal_inclusive_bounds():
     class TestModel(BaseModel):
         my_int_eq: Annotated[int, Ge(7), Le(7)]
@@ -749,7 +873,24 @@ def test_falsy_const_tool_args() -> None:
     assert calls == snapshot([{'empty': '', 'flag': False, 'zero': 0}])
 
 
-def test_json_pointer_ref_tool_args() -> None:
+@pytest.mark.parametrize(
+    'name,ref,expected',
+    [
+        pytest.param(
+            'from',
+            '#/properties/from',
+            snapshot([{'from': {'street': 'a', 'city': 'a'}, 'to': {'street': 'a', 'city': 'a'}}]),
+            id='plain',
+        ),
+        pytest.param(
+            'from address',
+            '#/properties/from%20address',
+            snapshot([{'from address': {'street': 'a', 'city': 'a'}, 'to': {'street': 'a', 'city': 'a'}}]),
+            id='percent-encoded',
+        ),
+    ],
+)
+def test_json_pointer_ref_tool_args(name: str, ref: str, expected: list[dict[str, dict[str, str]]]) -> None:
     """A local JSON-pointer `$ref` is followed like a `$defs` one when generating tool arguments.
 
     The MCP TypeScript SDK sends this shape for a zod v3 tool `{ from: Address, to: Address }`: the reused
@@ -773,14 +914,202 @@ def test_json_pointer_ref_tool_args() -> None:
         description=None,
         json_schema={
             'type': 'object',
-            'properties': {'from': address, 'to': {'$ref': '#/properties/from'}},
-            'required': ['from', 'to'],
+            'properties': {name: address, 'to': {'$ref': ref}},
+            'required': [name, 'to'],
             'additionalProperties': False,
         },
     )
 
     Agent(TestModel(), tools=[tool]).run_sync('hello')
-    assert calls == snapshot([{'from': {'street': 'a', 'city': 'a'}, 'to': {'street': 'a', 'city': 'a'}}])
+    assert calls == expected
+
+
+@pytest.mark.parametrize(
+    'schema,expected',
+    [
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'$ref': '#/$defs/Pet'}},
+                'required': ['v'],
+                '$defs': {
+                    'Pet': {
+                        'properties': {'petType': {'type': 'string'}},
+                        'required': ['petType'],
+                        'discriminator': {'propertyName': 'petType'},
+                        'oneOf': [{'$ref': '#/$defs/Cat'}],
+                    },
+                    'Cat': {
+                        'allOf': [
+                            {'$ref': '#/$defs/Pet'},
+                            {'type': 'object', 'properties': {'meow': {'type': 'boolean'}}},
+                        ]
+                    },
+                },
+            },
+            snapshot({'v': {'petType': 'a'}}),
+            id='subtype-merges-parent-reached-by-ref',
+        ),
+        pytest.param(
+            {
+                '$ref': '#/$defs/A',
+                '$defs': {
+                    'A': {
+                        'type': 'object',
+                        'properties': {'p': {'type': 'integer'}},
+                        'required': ['p'],
+                        'anyOf': [{'allOf': [{'$ref': '#/$defs/A'}]}],
+                    }
+                },
+            },
+            snapshot({'p': 0}),
+            id='self-referencing-any-of',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/%41'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'A': {
+                        'type': 'object',
+                        'properties': {'n': {'allOf': [{'$ref': '#/$defs/A'}]}},
+                        'required': ['n'],
+                    }
+                },
+            },
+            snapshot({'v': 'a'}),
+            id='encoded-member-into-self-requiring-definition',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/%41'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'A': {
+                        'type': 'object',
+                        'properties': {'n': {'$ref': '#/$defs/missing'}},
+                        'required': ['n'],
+                    }
+                },
+            },
+            snapshot({'v': 'a'}),
+            id='encoded-member-into-dangling-ref',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/%41'}]}},
+                'required': ['v'],
+                '$defs': {'A': {'type': 'file'}},
+            },
+            snapshot({'v': 'a'}),
+            id='encoded-member-into-unknown-type',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/%41'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'A': {'type': 'object', 'properties': {'p': {'type': 'integer'}}, 'required': ['p']},
+                },
+            },
+            snapshot({'v': {'p': 0}}),
+            id='encoded-member-resolves',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {
+                    'tags': {'type': 'array', 'items': {'type': 'string'}, 'uniqueItems': True, 'minItems': 1},
+                    'v': {'allOf': [{'$ref': '#/$defs/%41'}]},
+                },
+                'required': ['tags', 'v'],
+                '$defs': {'A': {'type': 'file'}},
+            },
+            snapshot({'tags': ['a'], 'v': 'b'}),
+            id='seed-restored-before-fallback',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/a%FFb'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'a%FFb': {
+                        'type': 'array',
+                        'items': {'allOf': [{'$ref': '#/%24defs/a%FFb'}]},
+                        'minItems': 1,
+                    }
+                },
+            },
+            snapshot({'v': ['a']}),
+            id='encoded-cycle',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/a%20b'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'a b': {
+                        'type': 'object',
+                        'properties': {'p': {'allOf': [{'$ref': '#/$defs/a%20b'}]}},
+                        'required': ['p'],
+                    }
+                },
+            },
+            snapshot({'v': 'a'}),
+            id='encoded-self-referencing-all-of',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'allOf': [{'$ref': '#/$defs/Base'}],
+                'properties': {
+                    'child': {'$ref': '#/$defs/Base'},
+                    'other': {'allOf': [{'$ref': '#/$defs/Base'}]},
+                },
+                'required': ['child', 'other'],
+                '$defs': {
+                    'Base': {
+                        'type': 'object',
+                        'properties': {'id': {'type': 'integer'}},
+                        'required': ['id'],
+                    }
+                },
+            },
+            snapshot({'id': 0, 'child': {'id': 0}, 'other': {'id': 0}}),
+            id='definition-merged-and-referenced',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/B'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'B': {'allOf': [{'type': 'object', 'properties': {'x': {'type': 'string'}}, 'required': ['x']}]}
+                },
+            },
+            snapshot({'v': {'x': 'a'}}),
+            id='nested-all-of-in-definition',
+        ),
+    ],
+)
+def test_json_schema_test_data_output(schema: JsonSchema, expected: dict[str, Any]) -> None:
+    """Generated values for schemas that complete on `main` stay what `main` generates, unless a decoded `$ref` resolves.
+
+    A `$ref` that resolves only once its `%XX` escapes are decoded can lead into a cycle, a dangling `$ref` or a
+    definition that cannot generate. Generation then reads every `$ref` as written, which is `main`'s reading, so
+    these schemas keep `main`'s values: an `allOf` member whose `$ref` `main` could not resolve is skipped, and a
+    subtype that merges a parent reached by `$ref` keeps the parent's properties. Where the decoded reading
+    generates, the member merges.
+
+    Unit test: generation is exercised directly, since no recorded request is involved and a tool run would only add the agent loop around the same call.
+    """
+    assert _JsonSchemaTestData(schema).generate() == expected
 
 
 def test_list_form_items_tool_args() -> None:
@@ -1392,6 +1721,34 @@ def _keywords(schema: Subschema) -> Iterator[str]:
         yield from schema
         for subschema in iter_subschemas(schema):
             yield from _keywords(subschema)
+
+
+@pytest.mark.parametrize(
+    ('output_type', 'expected'),
+    [
+        pytest.param(dict[_Color, int], {_Color.RED: 0}, id='enum'),
+        pytest.param(dict[Literal['r', 'b'], int], {'r': 0}, id='literal'),
+        pytest.param(dict[UUID, int], {UUID(int=0): 0}, id='uuid'),
+    ],
+)
+def test_testmodel_output_dict_propertynames_valid(output_type: TypeForm[object], expected: object):
+    result = Agent(TestModel(), output_type=output_type).run_sync('hello')
+    assert result.output == expected
+
+
+def test_testmodel_output_dict_literal_minlen_propertynames_valid():
+    result = Agent(TestModel(), output_type=Annotated[dict[Literal['r', 'b'], int], MinLen(2)]).run_sync('hello')
+    assert result.output == {'r': 0, 'b': 0}
+
+
+def test_testmodel_tool_argument_dict_enum_propertynames_valid():
+    calls: list[dict[_Color, int]] = []
+
+    def paint(counts: dict[_Color, int]) -> None:
+        calls.append(counts)
+
+    Agent(TestModel(), tools=[paint]).run_sync('hello')
+    assert calls == [{_Color.RED: 0}]
 
 
 @pytest.mark.parametrize(

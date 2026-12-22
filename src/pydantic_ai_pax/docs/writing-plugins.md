@@ -604,7 +604,6 @@ case out.
 
 ### Draw an event yourself: `render(event)`
 
-
 Built-in tool rendering shows one summary line per call by default, clipped to
 the terminal width, then any result row, then a blank line. Tool names are pink; arguments
 and bullet markers are muted grey. Successful file writes and edits show their
@@ -1228,6 +1227,18 @@ built-in resets it, so it stays, and forgets them all the same.
 ```python
 class ExamplePlugin(Plugin):
     credentials = (KEY_SLOT, sign_in)
+```
+
+### Stay on under `freehand`: `Plugin.shapes_context`
+
+While the `freehand` plugin is on, every other plugin that changes what the model is sent (instructions, tools,
+history, requests, or prompts) stays off, shown as `included in freehand`. A plugin counts as one unless its class
+sets `shapes_context = False`, as one that only shows, reports, or records should. A drop-in file or a project's
+declaration is not imported to read it, so it always counts.
+
+```python
+class ExamplePlugin(Plugin):
+    shapes_context = False
 ```
 
 ### Reach the conversation and the status row: `host.conversation`, `host.status`
