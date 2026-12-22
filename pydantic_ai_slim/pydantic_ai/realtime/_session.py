@@ -814,7 +814,7 @@ def _rendered_parts(
         # A structured body's tags can't be named in a note, so they're neutralized as on the other live paths. The
         # live channel sends every mid-conversation system message as a `<system>` block in the user turn.
         rendered = render_capability_part(neutralized_structured_body(part), inline_system=False)
-        lookalikes.extend((source, tags, rendered.naming) for source, tags in rendered.lookalikes)
+        lookalikes.extend((source, found.tags, rendered.naming) for source, found in rendered.lookalikes)
         for rendered_part in rendered.parts:
             yield rendered_part, False
 

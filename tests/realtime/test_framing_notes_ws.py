@@ -16,7 +16,7 @@ import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai._framing import lookalike_frame_note, lookalike_note_announcement
-from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import ModelRequest, ModelResponse, ToolReturnPart, UserPromptPart
 from pydantic_ai.providers import Provider
 from pydantic_ai.realtime import RealtimeModel
 
@@ -204,7 +204,6 @@ async def test_a_tool_result_that_looks_like_a_frame_is_noted_where_its_reply_se
             await anyio.sleep(0.5)  # real-wait: recording only, so the cassette holds the frames past the turn's end
         messages = session.all_messages()
 
-    call = next(part for message in messages for part in message.parts if isinstance(part, ToolCallPart))
     question = (case.turn_channel, 'What is the weather in London?')
     if case.notes_inside_tool_result:
         note = lookalike_frame_note(
