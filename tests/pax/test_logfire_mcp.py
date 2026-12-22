@@ -504,7 +504,7 @@ async def test_a_failing_server_costs_later_prompts_its_tools_not_the_prompt(
     monkeypatch.setenv('LOGFIRE_API_KEY', 'env-key')
     shell = Shell(tmp_path, {'read_only': False})
     await shell.loader.enable('logfire_mcp')
-    agent = Agent(FunctionModel(load_then_query), deps_type=type(None), capabilities=shell.loader.capabilities())
+    agent = Agent(FunctionModel(load_then_query), deps_type=type(None), capabilities=shell.loader.run_capabilities())
     history = (await agent.run('Query Logfire.')).all_messages()
 
     async def prompt() -> str:
@@ -555,7 +555,7 @@ async def test_a_load_while_the_server_fails_still_tells_the_model_why(
     monkeypatch.setenv('LOGFIRE_API_KEY', 'env-key')
     shell = Shell(tmp_path, {'read_only': False})
     await shell.loader.enable('logfire_mcp')
-    agent = Agent(FunctionModel(load), deps_type=type(None), capabilities=shell.loader.capabilities())
+    agent = Agent(FunctionModel(load), deps_type=type(None), capabilities=shell.loader.run_capabilities())
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         result = await agent.run('Query Logfire.')
     assert result.output.startswith("Couldn't load capability 'logfire-mcp': setting up its tools failed (")

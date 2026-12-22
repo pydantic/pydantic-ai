@@ -1838,6 +1838,14 @@ class Plugin(Generic[SettingsT, DepsT]):
     project declaration that is not loaded is never imported, so removing it forgets nothing.
     """
 
+    _mcp_server: ClassVar[str | None] = None
+    """Internal to the built-ins: the service whose hosted MCP server the plugin's capabilities connect to, as in
+    `'GitHub'`.
+
+    Set, the loader binds each capability in `runtime.server_failures.ToleratedServer`, so a run whose connection to
+    the server fails goes on without its tools, with one warning naming the service, rather than failing.
+    """
+
     def __init_subclass__(cls, **kwargs: object) -> None:
         """Record the settings model named in `Plugin[SettingsModel, ...]`, and validate it, `scope`, `requires`, `credentials`."""
         super().__init_subclass__(**kwargs)
