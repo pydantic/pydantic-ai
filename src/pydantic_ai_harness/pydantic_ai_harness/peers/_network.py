@@ -422,10 +422,7 @@ class InMemoryPeerNetwork:
                 return delivery, not already_pending
             return replace(delivery, status=status), not already_pending
 
-    async def _listed_info(self, address: str) -> PeerInfo | None:
-        member = self._members.get(address)
-        if member is None:  # pragma: no cover -- callers look up existing members
-            return None
+    async def _listed_info(self, member: _Mailbox) -> PeerInfo:
         running = member.owner_run_id is not None or member.inbox.running
         if member.info.status == 'waiting':
             effective_status: PeerStatus = 'waiting'
@@ -447,9 +444,7 @@ class InMemoryPeerNetwork:
                 continue
             if self._allow_discover is not None and not self._allow_discover(address, peer_addr):
                 continue
-            info = await self._listed_info(peer_addr)
-            if info is not None:  # pragma: no branch
-                peers.append(info)
+            peers.append(await self._listed_info(member))
         return peers
 
     async def _send_from(

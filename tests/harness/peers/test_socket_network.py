@@ -590,7 +590,7 @@ class TestLocalSocketPeerNetwork:
             alice = await network.register('alice')
             assert (await alice.send('bob', 'hi', idempotency_key='a')).status == 'queued'
             long = await alice.send('bob', 'hello', idempotency_key='c')
-            assert (long.status, long.reason, long.pending) == ('refused', 'too long', 1)
+            assert (long.status, long.reason, long.pending) == ('refused', 'too long', 0)
             with pytest.raises(LookupError):
                 await alice.send(DEAD_ID, 'hello', idempotency_key='d')
 
@@ -1552,10 +1552,37 @@ class TestServer:
     async def test_a_message_for_another_recipient_is_refused(
         self, network: LocalSocketPeerNetwork, group: Path
     ) -> None:
-        async with self.member(network, group) as (path, _, _):
+        async with self.member(network, group) as (path, net, _):
             alice_sock = socket_id_for(group, 'alice')
+            await net.deliver(
+                sender=PeerSender(id='host', handle='host'),
+                recipient='bob',
+                text='queued',
+                idempotency_key='k-queued',
+            )
             reply = json.loads(await request(path, send_frame(alice_sock, peer_message('alice', 'alice'))))
             assert reply['delivery']['reason'] == 'not a recipient'
+            assert reply['delivery']['pending'] == 0
+            assert reply['delivery']['message_id'] == ''
+
+    async def test_hello_in_flight_after_unregister_returns_fallback_info(
+        self, network: LocalSocketPeerNetwork, group: Path
+    ) -> None:
+        async with self.member(network, group) as (path, net, _):
+            reader, writer = await asyncio.open_unix_connection(str(path))
+            try:
+                await anyio.wait_all_tasks_blocked()
+                await net.unregister('bob')
+                writer.write(b'{"op":"hello","protocol":1}\n')
+                await writer.drain()
+                reply = json.loads(await reader.readline())
+            finally:
+                writer.close()
+                await writer.wait_closed()
+            assert reply['op'] == 'hello_reply'
+            assert reply['info']['id'] == 'bob'
+            assert reply['info']['status'] == 'idle'
+            assert reply['info']['accepts_messages'] is False
 
     async def test_an_oversized_message_is_refused_before_the_inbox(
         self, network: LocalSocketPeerNetwork, group: Path

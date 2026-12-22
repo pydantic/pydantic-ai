@@ -833,7 +833,7 @@ class _Member:
         sender = await self._probe_sender(frame.sender_socket_id)
         reason = self._refusal_reason(message, sender)
         if sender is None or reason:
-            hide_queue = reason in ('unknown sender', 'not authorized to message this peer')
+            hide_queue = reason in ('not a recipient', 'unknown sender', 'not authorized to message this peer')
             pending_count = 0 if hide_queue else len(await self.network.list_pending(self.record.address))
             return SendReply(
                 delivery=PeerDelivery(
@@ -1302,10 +1302,10 @@ class LocalSocketPeerNetwork:
         return delivery
 
     async def _member_info(self, record: Record) -> PeerInfo:
-        info = await self._local._listed_info(record.address)  # pyright: ignore[reportPrivateUsage]
-        if info is not None:  # pragma: no branch
-            return info
-        return PeerInfo(  # pragma: no cover
+        member = self._local._members.get(record.address)  # pyright: ignore[reportPrivateUsage]
+        if member is not None:
+            return await self._local._listed_info(member)  # pyright: ignore[reportPrivateUsage]
+        return PeerInfo(
             id=record.address,
             handle=record.handle,
             title=record.title,
@@ -1380,7 +1380,7 @@ class LocalSocketPeerNetwork:
             alive = await transport.retried(socket_path, Hello())
             if not isinstance(alive, HelloReply):
                 raise LookupError(f'Peer {recipient!r} sent an unexpected reply.')
-            return PeerDelivery(message_id=message.id, status='refused', reason='too long', pending=alive.info.pending)
+            return PeerDelivery(message_id=message.id, status='refused', reason='too long', pending=0)
         reply = await transport.retried(socket_path, frame)
         if isinstance(reply, SendReply):
             return reply.delivery
