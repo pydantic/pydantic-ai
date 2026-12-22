@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Harness 0.x: `PlanModeGuard` no longer overrides `for_run`, because the per-run approval state it reset now lives in the run's capability load/unload records. The method is still there, inherited from `AbstractCapability`, so code that calls `guard.for_run(ctx)` keeps working.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19588"
+}
