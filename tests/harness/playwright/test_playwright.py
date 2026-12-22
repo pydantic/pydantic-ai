@@ -4165,6 +4165,70 @@ class TestPlaywrightBrowserLifecycle:
             await agent.run('screenshot the page')
         assert cm.exited is True  # driver exited despite the close error
 
+    async def test_a_copy_loaded_mid_run_holds_the_session_and_closes_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Loaded mid-run, the browser gets the run's context for `cdp_url` and is closed when the run ends."""
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        seen: list[str] = []
+
+        def endpoint(ctx: RunContext[str]) -> str:
+            seen.append(ctx.deps)
+            return 'http://localhost:9222'
+
+        calls = [
+            ToolCallPart('load_capability', {'id': 'playwright_browser'}, tool_call_id='load'),
+            ToolCallPart('screenshot', {}, tool_call_id='screenshot'),
+        ]
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = sum(isinstance(message, ModelResponse) for message in messages)
+            return ModelResponse(parts=[calls[step] if step < len(calls) else TextPart('done')])
+
+        browser = PlaywrightBrowser[str](cdp_url=endpoint, defer_loading=True, description='A browser.')
+        result = await Agent(FunctionModel(respond), deps_type=str, capabilities=[browser]).run('go', deps='tenant')
+
+        assert result.output == 'done'
+        assert seen == ['tenant']
+        assert cm.driver.chromium.connected == ['http://localhost:9222']
+        assert cm.entries == 1 and cm.exited
+
+    async def test_unloading_a_copy_loaded_mid_run_closes_its_browser(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Unloaded mid-run, the browser is closed then, and loading it again starts a fresh session."""
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        exited_at_unload: list[bool] = []
+        calls = [
+            ToolCallPart('load_capability', {'id': 'playwright_browser'}, tool_call_id='load'),
+            ToolCallPart('screenshot', {}, tool_call_id='screenshot'),
+            ToolCallPart('close_browser', {}, tool_call_id='unload'),
+            ToolCallPart('check_closed', {}, tool_call_id='check'),
+            ToolCallPart('load_capability', {'id': 'playwright_browser'}, tool_call_id='reload'),
+            ToolCallPart('screenshot', {}, tool_call_id='screenshot_again'),
+        ]
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = sum(isinstance(message, ModelResponse) for message in messages)
+            return ModelResponse(parts=[calls[step] if step < len(calls) else TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[PlaywrightBrowser[None](defer_loading=True, description='A browser.')],
+        )
+
+        @agent.tool
+        def close_browser(ctx: RunContext[None]) -> str:
+            ctx.unload_capability('playwright_browser')
+            return 'unloaded'
+
+        @agent.tool_plain
+        def check_closed() -> str:
+            exited_at_unload.append(cm.exited)
+            return 'checked'
+
+        result = await agent.run('go')
+
+        assert result.output == 'done'
+        assert exited_at_unload == [True]
+        assert cm.entries == 2 and len(cm.driver.chromium.launched) == 2
+
     async def test_teardown_error_does_not_mask_run_exception(self, monkeypatch: pytest.MonkeyPatch) -> None:
         page = _FakePage()
         cm = _install_fake_driver(monkeypatch, page, close_error=RuntimeError('close failed'))
