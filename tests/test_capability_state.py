@@ -10,6 +10,7 @@ import contextvars
 import inspect
 import itertools
 import threading
+import warnings
 from copy import copy
 from dataclasses import dataclass, field, fields, replace
 from functools import partial
@@ -333,6 +334,34 @@ async def test_for_run_warns_when_it_reads_or_changes_state() -> None:
     )
     # It points at the `for_run` that read the state.
     assert [warning.filename for warning in warned] == [__file__]
+
+
+@pytest.mark.parametrize('per_run_step', [False, True])
+async def test_a_dynamic_capability_factory_uses_state_without_a_warning(per_run_step: bool) -> None:
+    """A factory isn't the capability's own `for_run`, even on the first step of a per-step one, which `for_run` runs."""
+    counter = CallCounter()
+    seen_by_factory: list[int] = []
+
+    def factory(ctx: RunContext[None]) -> AbstractCapability[None] | None:
+        seen_by_factory.append(counter.counts(ctx).calls)
+        return None
+
+    agent = Agent(
+        FunctionModel(_calls('ping', 2)),
+        capabilities=[counter, DynamicCapability[None](factory, per_run_step=per_run_step)],
+        deps_type=type(None),
+    )
+
+    @agent.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', PydanticAIDeprecationWarning)
+        await agent.run('hi')
+
+    # Called once per run, or from `for_run` and then once per step, reading the run's count each time.
+    assert seen_by_factory == ([0, 0, 1, 2] if per_run_step else [0])
 
 
 @dataclass

@@ -82,11 +82,6 @@ class CapabilityState(Generic[StateT]):
 
     The value lives on the run, not on the capability instance, so concurrent runs of one agent never share it, and
     the capability doesn't need a [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] copy to hold it.
-    `for_run` itself shouldn't read the state, which emits a `PydanticAIDeprecationWarning` and will raise a `UserError` in the next major
-    version: the run holds a value for each capability instance, and can copy the instance `for_run` returns, so a
-    value set there wouldn't follow the copy the hooks run on. Set it up in
-    [`before_run`][pydantic_ai.capabilities.AbstractCapability.before_run],
-    [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] or another hook instead.
     Declare it as a `ClassVar`, so it's never a dataclass field, a constructor parameter or part of an agent spec,
     and read it by calling the attribute with the run context: the first read in a run creates the value with
     `factory`. To update state, mutate the returned object in place. There's no setter: for a counter,
@@ -107,6 +102,12 @@ class CapabilityState(Generic[StateT]):
             self.counts(ctx).calls += 1
             return result
     ```
+
+    `for_run` itself shouldn't read or change the state, which emits a `PydanticAIDeprecationWarning` and will raise a
+    [`UserError`][pydantic_ai.exceptions.UserError] in the next major version: the run holds a value for each
+    capability instance, and can copy the instance `for_run` returns, so a value set there wouldn't follow the copy
+    the hooks run on. Set it up in [`before_run`][pydantic_ai.capabilities.AbstractCapability.before_run],
+    [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] or another hook instead.
 
     State that only capability hooks read and change works under every durable execution engine as it is, because
     the hooks run in the durable container, which the engine replays. For state a tool reads or changes, pass
@@ -453,6 +454,22 @@ def refusing_state_in_for_run(store: CapabilityStateValues | None) -> Generator[
     # Restored with `set` rather than `reset`, as `tool_call_scope` does.
     previous = _FOR_RUN_STORE.get()
     _FOR_RUN_STORE.set(store)
+    try:
+        yield
+    finally:
+        _FOR_RUN_STORE.set(previous)
+
+
+@contextmanager
+def outside_for_run() -> Generator[None]:
+    """Let code a `for_run` calls that isn't the capability's own, such as a `DynamicCapability` factory, use state.
+
+    A factory runs from `for_run` on a per-step capability's first step, and from the graph on every later step, so
+    warning inside `for_run` only would warn on the first step alone. The capabilities it returns get their own
+    `for_run`, which warns as usual.
+    """
+    previous = _FOR_RUN_STORE.get()
+    _FOR_RUN_STORE.set(None)
     try:
         yield
     finally:
