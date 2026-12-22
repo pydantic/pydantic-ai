@@ -434,7 +434,8 @@ Gotchas:
   without a `load_capability` first, also as tool output; an `'operator'` skill must still be loaded.
   A skill at `'user'` authority (e.g. `LocalWorkspace(..., authority='user')`) is additionally listed in the
   conversation, and `load_skill` adds its body after its result instead of returning it: framed data on the user
-  channel attributed to the user's `SKILL.md`, never in instructions or tool definitions.
+  channel attributed to the user's `SKILL.md`, never in instructions or tool definitions. Compaction keeps the
+  latest body of each loaded skill (`compaction_survival` keyed by skill name).
 - Instructions that are not `SKILL.md` packages in a directory go in a core deferred
   `Capability(id=..., description=..., instructions=..., defer_loading=True)` instead: ones defined
   in Python, files in a custom format
