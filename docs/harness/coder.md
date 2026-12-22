@@ -12,8 +12,6 @@ goal: >-
 `Coder` gives a Pydantic AI agent tools and guidance for investigating, editing, and testing a codebase.
 It works in the run's workspace, on this machine or in a sandbox. It is a regular combined capability made from [`FileSystem`](filesystem.md), [`Shell`](shell.md), [`RepoContext`](repo-context.md), [`Skills`](skills.md), [`SubAgents`](subagents.md), and the [context management](compaction.md) capabilities, so you can use it whole or take it apart. [Build your own coding agent in Python](../build-coding-agent.md) takes it apart step by step and runs the result in a terminal, an editor, a web UI, and CI.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 !!! warning "`LocalWorkspace(root)` does not confine `Coder`'s shell"
     With `capabilities=[LocalWorkspace(root), Coder()]`, only `Coder`'s file tools (`read_file`, `write_file`, `edit_file`, `list_files`, `grep`) stay inside `root` (unless you pass `unrestricted_filesystem=True`). The `shell` tool is not confined to `root`: commands run unrestricted on your machine as you and can reach paths outside it. When you need confinement, use a [sandbox workspace](../workspace.md#supported-workspaces) for isolation, add [`Permissions`](permissions.md) to require approval or rules for `shell` calls, or compose [`FileSystem`](filesystem.md) without [`Shell`](shell.md) to limit the agent to file tools scoped to `root`.
 
