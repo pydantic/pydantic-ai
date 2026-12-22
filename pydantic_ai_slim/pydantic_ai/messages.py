@@ -8553,8 +8553,8 @@ def sanitize_messages(
             object the model provider fetches using the server-side IAM role.
         strip_workspace_refs: Whether to reset
             [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref] to `None`.
-            On by default; pass `False` only when the history comes from storage the application
-            trusts, so that a run continues in the environment those responses were produced in.
+            On by default; pass `False` only for history you trust with the environment it names, so
+            that a run continues in the environment those responses were produced in.
         strip_provider_part_state: Whether to drop native tool parts, and the provider ids and `provider_details`
             keys listed above, from response parts. Off by default, so history you load yourself keeps them as
             sent; the [UI adapters](../ui/overview.md) pass `True`.
