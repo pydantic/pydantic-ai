@@ -32,6 +32,7 @@ from ._framing import (
     resembles_frame,
 )
 from ._system_voice import system_voice
+from ._utils import replace_no_init
 from .exceptions import UserError
 from .messages import (
     _FRAME_PLACEHOLDER,  # pyright: ignore[reportPrivateUsage]
@@ -143,10 +144,22 @@ def demote_operator_lookalike_state(part: StatePart, capability_id: str) -> Stat
     A value a capability reads at run time, such as a file's contents, can hold such text. It's stated as framed data
     with a note saying so, as text a user or a tool wrote that looks like a frame is, rather than raising mid-run. Both
     ways a capability states a value, `get_state()` and `ctx.enqueue`, go through this, so they can't drift apart.
+
+    A file's [`WorkspaceSource`][pydantic_ai.messages.WorkspaceSource] is kept with no authority, so the note still
+    names the file, whose author wrote the text, rather than the capability that read it.
     """
     if not operator_voice_lookalike(part):
         return part
-    return replace(part, source=CapabilitySource(capability_id, authority='none'))
+    return replace(part, source=_demoted_source(part.source, capability_id))
+
+
+def _demoted_source(source: CapabilityPartSource, capability_id: str) -> CapabilityPartSource:
+    match source:
+        case WorkspaceSource():
+            # Frozen, with no generated `__init__`: copied with its fields set the way `from_workspace` sets them.
+            return replace_no_init(source, authority='none')
+        case _:
+            return CapabilitySource(capability_id, authority='none')
 
 
 class LookalikeNaming(TypedDict, total=False):
