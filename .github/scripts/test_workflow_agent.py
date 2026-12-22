@@ -226,6 +226,46 @@ async def test_only_safe_output_tools_remain_inside_the_time_reserve(
     assert offered[1:] == [{'safeoutputs_submit_pull_request_review'}]
 
 
+async def test_only_safe_output_tools_remain_in_the_last_tenth_of_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In its last tenth of requests, the engine offers only gh-aw's `safeoutputs` MCP tools, as in the time reserve."""
+    sink = tmp_path / 'safeoutputs.jsonl'
+    monkeypatch.setenv('GH_AW_SAFE_OUTPUTS', str(sink))
+    offered: list[set[str]] = []
+
+    def probe() -> str:
+        return 'nothing new'
+
+    def submit_pull_request_review(message: str) -> str:
+        sink.write_text(json.dumps({'type': 'submit_pull_request_review', 'message': message}) + '\n')
+        return 'posted'
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages
+        offered.append({tool_def.name for tool_def in info.function_tools})
+        if len(offered) == 1:
+            return ModelResponse(parts=[ToolCallPart('safeoutputs_probe', {})])
+        if len(offered) == 2:
+            return ModelResponse(parts=[ToolCallPart('safeoutputs_submit_pull_request_review', {'message': 'posted'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    # `load_mcp_toolsets` prefixes each gh-aw MCP server's tools with its name.
+    safe_outputs = FunctionToolset([probe, submit_pull_request_review]).prefixed('safeoutputs')
+    agent = workflow.build_agent()
+    with agent.override(model=streaming_model(respond)):
+        # With a limit of 20 and 17 requests spent, this run's first request is the 18th, outside the last tenth.
+        result = await agent.run(
+            'Review',
+            toolsets=[safe_outputs],
+            usage_limits=UsageLimits(request_limit=20),
+            usage=RunUsage(requests=17),
+        )
+    assert result.output == 'done'
+    assert {'Task', 'safeoutputs_probe', 'safeoutputs_submit_pull_request_review'} < offered[0]
+    assert offered[1:] == [{'safeoutputs_probe', 'safeoutputs_submit_pull_request_review'}] * 2
+
+
 async def test_safe_output_past_its_limit_is_answered_and_no_longer_offered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
