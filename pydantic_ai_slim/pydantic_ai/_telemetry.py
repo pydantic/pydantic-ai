@@ -191,7 +191,7 @@ def _open_span(
     content: Mapping[str, AttributeValue] | None,
     links: Sequence[Link] = (),
     parent: Context | None = None,
-    is_control_flow: Callable[[Exception], bool],
+    is_control_flow: Callable[[Exception], bool] | None = None,
 ) -> Generator[Span]:
     if traced_run is None:
         yield INVALID_SPAN
@@ -211,7 +211,7 @@ def _open_span(
             span.set_attribute(_CONTROL_FLOW_ATTR, type(control_flow).__name__)
             raise
         except Exception as error:
-            if is_control_flow(error):
+            if is_control_flow is not None and is_control_flow(error):
                 span.set_attribute(_CONTROL_FLOW_ATTR, type(error).__name__)
                 raise
             # The type never quotes content, so it is set whether or not the run captures content.
@@ -232,13 +232,7 @@ def open_core_span(
 
     Like `RunInstrumentation.open_span`, but not attributed to a capability, as model and tool spans aren't.
     """
-    with _open_span(
-        _traced_run_of(ctx),
-        name,
-        attributes=None,
-        content=content,
-        is_control_flow=lambda error: ctx.durability.is_suspension_error(error),
-    ) as span:
+    with _open_span(_traced_run_of(ctx), name, attributes=None, content=content) as span:
         yield span
 
 
