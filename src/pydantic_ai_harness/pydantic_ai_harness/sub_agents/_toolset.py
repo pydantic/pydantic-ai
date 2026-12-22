@@ -212,6 +212,30 @@ def _live_usage(usage: RunUsage) -> RunUsage:
     return total
 
 
+def _apply_limits_above(
+    usage: RunUsage, separate: RunUsage | None, limits_above: tuple[_ParentLimit, ...]
+) -> Callable[[], None]:
+    """Set `limits_above` for a child's run, and make `separate`, its own usage, visible to them meanwhile.
+
+    `separate` is `None` for a child that counts into `usage`, or whose usage isn't forwarded to it. Returns what
+    undoes both, which the caller calls once the child has ended.
+    """
+    token = _limits_above.set(limits_above)
+    siblings: list[RunUsage] = []
+    if separate is not None:
+        siblings = _separate_usage.setdefault(id(usage), [])
+        siblings.append(separate)
+
+    def undo() -> None:
+        _limits_above.reset(token)
+        if separate is not None:
+            siblings[:] = [running for running in siblings if running is not separate]
+            if not siblings:
+                del _separate_usage[id(usage)]
+
+    return undo
+
+
 class _ParentUsageLimitExceeded(UsageLimitExceeded):
     """A run above a delegation is out of budget, so the whole tree stops, not only the delegate."""
 
@@ -2026,12 +2050,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             resume=resume,
         )
         token = _depth.set(_depth.get() + 1)
-        limits_token = _limits_above.set(limits_above)
-        # Counted separately until it ends, but visible to the limits of the runs above it meanwhile.
-        siblings: list[RunUsage] | None = None
-        if child_usage is not None and self._forward_usage:
-            siblings = _separate_usage.setdefault(id(ctx.usage), [])
-            siblings.append(child_usage)
+        undo_limits = _apply_limits_above(ctx.usage, child_usage if self._forward_usage else None, limits_above)
         try:
             ended = await self._settle(
                 agent_name,
@@ -2067,11 +2086,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             raise
         finally:
             _depth.reset(token)
-            _limits_above.reset(limits_token)
-            if siblings is not None:
-                siblings[:] = [usage for usage in siblings if usage is not child_usage]
-                if not siblings:
-                    del _separate_usage[id(ctx.usage)]
+            undo_limits()
             if child_usage is not None and self._forward_usage:
                 ctx.usage.incr(child_usage)
         model = _answered_by(serving_model, run_model, sub_agent.agent.model)

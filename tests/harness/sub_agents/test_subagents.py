@@ -997,6 +997,26 @@ class TestRunControls:
         assert len(sent) == 5
         assert usage.requests == 6
 
+    async def test_child_with_no_request_limit_of_its_own_stops_at_the_parent_limit(self) -> None:
+        # A budget without a `request_limit` reserves no request, so none of the child's own is taken off the check.
+        parent: Agent[object, str] = Agent(
+            _delegate_then_finish('worker'),
+            capabilities=[
+                SubAgents(
+                    agents=[
+                        SubAgent(
+                            _endless_worker('worker'),
+                            usage_limits=UsageLimits(request_limit=None, total_tokens_limit=1_000_000),
+                        )
+                    ]
+                )
+            ],
+        )
+        usage = RunUsage()
+        with pytest.raises(UsageLimitExceeded, match='request_limit of 6'):
+            await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=6))
+        assert usage.requests == 6
+
     async def test_nested_child_with_own_budget_stops_at_the_top_level_limit(self) -> None:
         # The limit of every run above a child applies to it, not only its parent's own budget.
         leaf = _endless_worker('leaf')
