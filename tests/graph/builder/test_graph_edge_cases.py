@@ -423,6 +423,7 @@ GenericListAlias = TypeAliasType('GenericListAlias', list[T], type_params=(T,))
         pytest.param('b', TypeExpression[Literal['a'] | Missing], 'other', id='none-valued-alias-fall-through'),
         pytest.param(None, TypeExpression[Missing], 'first', id='none-valued-alias-top-level'),
         pytest.param('b', TypeExpression[Missing], 'other', id='none-valued-alias-top-level-miss'),
+        pytest.param('a', TypeExpression[Literal['a'] | list[int]], 'first', id='matching-before-invalid-member'),
     ],
 )
 async def test_union_source_branch_matching(
@@ -480,6 +481,32 @@ async def test_decision_branch_invalid_source_raises():
 
     graph = g.build()
     with pytest.raises(RuntimeError, match='is not a valid type'):
+        await graph.run(state=MyState())
+
+
+async def test_decision_branch_invalid_union_member_raises():
+    """Test that a value reaching a union member `isinstance` rejects raises, naming that member."""
+    g = GraphBuilder(state_type=MyState, output_type=str)
+
+    @g.step
+    async def choose_option(ctx: StepContext[MyState, None, None]) -> object:
+        return 'b'
+
+    @g.step
+    async def handle_first(ctx: StepContext[MyState, None, object]) -> str:
+        return 'first'  # pragma: no cover
+
+    # The purpose of this test is the runtime behavior for an invalid member, so suppress the type checker.
+    g.add(
+        g.edge_from(g.start_node).to(choose_option),
+        g.edge_from(choose_option).to(
+            g.decision().branch(g.match(TypeExpression[Literal['a'] | list[int]]).to(handle_first))  # pyright: ignore[reportArgumentType]
+        ),
+        g.edge_from(handle_first).to(g.end_node),
+    )
+
+    graph = g.build()
+    with pytest.raises(RuntimeError, match=r'Decision branch source list\[int\] is not a valid type'):
         await graph.run(state=MyState())
 
 
