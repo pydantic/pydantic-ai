@@ -815,10 +815,10 @@ class MCPToolResultMetadata:
     """Typed MCP metadata and user-only content extracted from a tool return."""
 
     meta: dict[str, Any] | None = None
-    """Cleaned top-level `CallToolResult._meta` (excluding MCP-reserved prefixes, `'fastmcp'`, and entries nested more than 100 levels deep)."""
+    """Cleaned top-level `CallToolResult._meta` (excluding MCP-reserved prefixes and `'fastmcp'`; parts nested more than 100 levels deep are dropped)."""
 
     content_meta: tuple[MCPContentMeta, ...] = ()
-    """Per-block `_meta` for assistant-visible content blocks that carried `_meta` kept after the depth bound (entries nested more than 100 levels deep are dropped)."""
+    """Per-block `_meta` for assistant-visible content blocks that carried `_meta` (parts nested more than 100 levels deep are dropped)."""
 
     user_content: tuple[MCPUserContent, ...] = ()
     """Content blocks restricted to `annotations.audience == ['user']`, excluded from model prompts."""
@@ -2773,75 +2773,36 @@ def _is_ignored_result_meta_key(key: str) -> bool:
     return len(labels) >= 2 and labels[1] in {'modelcontextprotocol', 'mcp'}
 
 
-_MCP_META_MAX_DEPTH: Final = 100
-"""Deepest server `_meta` value kept in the `mcp_result` record; deeper entries are dropped.
+_MCP_RESULT_MAX_DEPTH: Final = 100
+"""Deepest nesting kept in the stored `mcp_result` record; parts deeper than this are dropped.
 
-History JSON validation recurses per nesting level, so an unbounded server `_meta` would make
-saved history fail to reload. The bound fails closed: the too-deep entry is dropped, not stored.
+History JSON validation recurses per nesting level, so unbounded server-controlled data anywhere
+in the record (result or block `_meta`, extra fields allowed by MCP SDK v1 models, nested
+resources) would make saved history fail to reload. One check on the whole record bounds every
+such path at once, on either SDK generation, and fails closed: parts beyond the bound are
+dropped, shallow siblings at every level survive.
 """
 
 
-def _meta_depth_exceeds(value: Any, limit: int) -> bool:
-    """Whether a JSON-shaped `_meta` value nests containers deeper than `limit` (iterative, so deep input is safe)."""
-    stack: list[tuple[Any, int]] = [(value, 0)]
-    while stack:
-        current, depth = stack.pop()
-        if _utils.is_str_dict(current):
-            children = list(current.values())
-        elif _utils.is_list(current):
-            children = current
-        else:
-            continue
-        if depth >= limit:
-            return True
-        stack.extend((child, depth + 1) for child in children)
-    return False
-
-
-def _bounded_meta(meta: Mapping[str, Any]) -> dict[str, Any]:
-    """`meta` with entries nested deeper than `_MCP_META_MAX_DEPTH` dropped."""
-    return {key: value for key, value in meta.items() if not _meta_depth_exceeds(value, _MCP_META_MAX_DEPTH)}
-
-
-def _bounded_wire_block_meta(block: dict[str, Any]) -> dict[str, Any]:
-    """A user-only block in wire form with too-deep entries dropped.
-
-    Bounds the block itself and its `resource` and `annotations` containers entry by entry, so a
-    deeply nested extra field (allowed by MCP SDK v1 models) cannot make saved history fail to
-    reload, and one deep extra does not remove a whole `resource` or `annotations`. Within a
-    container, `_meta` entries are bounded first so shallow `_meta` keys survive.
-    """
-
-    def bound(container: dict[str, Any]) -> dict[str, Any]:
-        container_meta = container.get('_meta')
-        with_meta = container
-        if _utils.is_str_dict(container_meta):
-            bounded = _bounded_meta(container_meta)
-            with_meta = (
-                {**container, '_meta': bounded} if bounded else {k: v for k, v in container.items() if k != '_meta'}
-            )
-        return _bounded_meta(with_meta)
-
-    bounded_block = block
-    resource = bounded_block.get('resource')
-    if _utils.is_str_dict(resource):
-        bounded_block = {**bounded_block, 'resource': bound(resource)}
-    annotations = bounded_block.get('annotations')
-    if _utils.is_str_dict(annotations):
-        bounded_block = {**bounded_block, 'annotations': _bounded_meta(annotations)}
-    return bound(bounded_block)
+def _prune_mcp_result_depth(value: Any, depth: int = 0) -> Any:
+    """`value` with container parts nested beyond `_MCP_RESULT_MAX_DEPTH` dropped (bounded recursion)."""
+    if _utils.is_str_dict(value):
+        if depth >= _MCP_RESULT_MAX_DEPTH:
+            return {}
+        return {key: _prune_mcp_result_depth(child, depth + 1) for key, child in value.items()}
+    if _utils.is_list(value):
+        if depth >= _MCP_RESULT_MAX_DEPTH:
+            return []
+        return [_prune_mcp_result_depth(child, depth + 1) for child in value]
+    return value
 
 
 def _build_mcp_content_meta_wire(
     index: int, assistant_index: int, part: mcp_types.ContentBlock
 ) -> MCPContentMetaWire | None:
     """Build a JSON-native per-block `_meta` wire entry for an assistant-visible MCP block, if any `_meta` exists."""
-    meta = _bounded_meta(part.meta) or None if part.meta else None
-    resource_meta = (
-        (_bounded_meta(part.resource.meta) or None)
-        if isinstance(part, mcp_types.EmbeddedResource) and part.resource.meta
-        else None
-    )
+    meta = part.meta or None
+    resource_meta = part.resource.meta or None if isinstance(part, mcp_types.EmbeddedResource) else None
     if meta is None and resource_meta is None:
         return None
     entry: MCPContentMetaWire = {'index': index, 'assistant_index': assistant_index, 'type': part.type}
@@ -2929,9 +2890,7 @@ def _map_mcp_call_tool_result(result: CallToolResult) -> ToolResult:
     return_value = _select_mcp_return_value(result, assistant_parts)
 
     wire: MCPResultMetadataWire = {}
-    if result.meta and (
-        cleaned := _bounded_meta({k: v for k, v in result.meta.items() if not _is_ignored_result_meta_key(k)})
-    ):
+    if result.meta and (cleaned := {k: v for k, v in result.meta.items() if not _is_ignored_result_meta_key(k)}):
         wire['meta'] = cleaned
 
     content_meta = [
@@ -2944,16 +2903,15 @@ def _map_mcp_call_tool_result(result: CallToolResult) -> ToolResult:
 
     if indexed_user:
         wire['user_content'] = [
-            MCPUserBlockWire(
-                index=index,
-                block=_bounded_wire_block_meta(part.model_dump(mode='json', by_alias=True, exclude_none=True)),
-            )
+            MCPUserBlockWire(index=index, block=part.model_dump(mode='json', by_alias=True, exclude_none=True))
             for index, part in indexed_user
         ]
 
     if not wire:
         return return_value
-    return messages.ToolReturn(return_value=return_value, metadata={MCP_RESULT_METADATA_KEY: wire})
+    return messages.ToolReturn(
+        return_value=return_value, metadata={MCP_RESULT_METADATA_KEY: _prune_mcp_result_depth(wire)}
+    )
 
 
 def _map_tool_annotations(mcp_annotations: mcp_types.ToolAnnotations | None) -> ToolAnnotations | None:

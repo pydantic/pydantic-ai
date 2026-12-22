@@ -6336,21 +6336,33 @@ class TestMCPToolResultMetadata:
         async with agent:
             result = await agent.run('Run it')
 
+        def stub(depth: int) -> dict[str, Any]:
+            # A `deep_dict()` chain pruned to `depth` nested dicts by the whole-record bound.
+            result: dict[str, Any] = {}
+            for _ in range(depth - 1):
+                result = {'a': result}
+            return result
+
         expected = MCPToolResultMetadata(
-            meta={'shallow': 'kept'},
+            meta={'deep': stub(99), 'shallow': 'kept'},
             content_meta=(
-                MCPContentMeta(index=0, assistant_index=0, type='text', meta={'shallow': 'kept'}),
+                MCPContentMeta(index=0, assistant_index=0, type='text', meta={'deep': stub(97), 'shallow': 'kept'}),
                 MCPContentMeta(
                     index=1,
                     assistant_index=1,
                     type='resource',
                     meta={'outer': 'kept'},
-                    resource_meta={'shallow': 'inner'},
+                    resource_meta={'deep': stub(97), 'shallow': 'inner'},
                     uri='resource://deep-assistant.txt',
                 ),
             ),
             user_content=(
-                MCPUserContent(index=2, content='user only', annotations=ResourceAnnotations(audience=['user'])),
+                MCPUserContent(
+                    index=2,
+                    content='user only',
+                    annotations=ResourceAnnotations(audience=['user']),
+                    meta={'deep': stub(96)},
+                ),
                 MCPUserContent(
                     index=3,
                     content=PaiEmbeddedResource(
@@ -6359,7 +6371,7 @@ class TestMCPToolResultMetadata:
                         mime_type='text/plain',
                         annotations=ResourceAnnotations(audience=['user']),
                         metadata={'outer': 'user'},
-                        resource_metadata={'shallow': 'user-inner'},
+                        resource_metadata={'deep': stub(95), 'shallow': 'user-inner'},
                     ),
                     annotations=ResourceAnnotations(audience=['user']),
                     meta={'outer': 'user'},
