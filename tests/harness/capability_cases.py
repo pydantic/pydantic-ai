@@ -2468,10 +2468,7 @@ CASES: dict[str, CapabilityCase] = {
                 'pydantic_ai:patch:pydantic_ai_harness.code_mode.tool_as_value',
                 'function_toolset__echo.call_tool:echo',
             ),
-            azure_durable_task=(
-                'pydantic_ai:patch:pydantic_ai_harness.code_mode.tool_as_value',
-                'function_toolset__echo.call_tool',
-            ),
+            azure_durable_task=('function_toolset__echo.call_tool',),
         ),
     ),
     'IPythonCodeMode': CapabilityCase(
