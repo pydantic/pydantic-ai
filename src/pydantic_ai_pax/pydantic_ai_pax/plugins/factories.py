@@ -63,15 +63,20 @@ def import_file(name: str, path: Path, source: bytes | None = None) -> ModuleTyp
     # `__spec__` and `__package__` stay private so relative imports and submodules resolve under this import's
     # package; only the name the code runs under, which a class reads off as its `__module__`, is made stable.
     module.__name__ = stable
+    # The latest import of a drop-in takes the stable name, so anything resolving `sys.modules[cls.__module__]` finds
+    # it, matching the kind registry, which also keeps the latest. It takes it before the file runs, as code run at
+    # import resolves it too: `dataclasses` reads a postponed `ClassVar` annotation that way, and pydantic a forward
+    # reference. A failed import hands the name back to the import that held it.
+    previous = sys.modules.get(stable)
+    sys.modules[stable] = module
     try:
         code = path.read_bytes() if source is None else source
         exec(compile(code, str(path), 'exec'), module.__dict__)  # Explicitly trusted plugin source.
     except BaseException:
         forget_file(module)
+        if previous is not None:
+            sys.modules[stable] = previous
         raise
-    # The latest import of a drop-in takes the stable name, so anything resolving `sys.modules[cls.__module__]`
-    # (pydantic forward refs, pickling) finds it, matching the kind registry, which also keeps the latest.
-    sys.modules[stable] = module
     return module
 
 

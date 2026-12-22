@@ -59,6 +59,7 @@ from pydantic_ai_pax.plugins import (
     load_plugin,
     loader as loader_module,
 )
+from pydantic_ai_pax.plugins.factories import forget_file, import_file
 from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginLoader
 from pydantic_ai_pax.plugins.menus import SettingsMenu
@@ -1536,6 +1537,26 @@ async def test_a_drop_in_capability_part_kind_survives_reload_and_a_second_sessi
         await b.loader.unload('report')
     finally:
         CAPABILITY_PART_TYPES.pop('dropin_reload.report', None)
+
+
+def test_a_drop_in_sees_its_stable_name_and_a_failed_import_hands_it_back(tmp_path: Path) -> None:
+    """The file runs under its stable name already registered, and an import that fails returns it to the last one.
+
+    Code run at import resolves `sys.modules[__name__]`, as `dataclasses` does for a postponed `ClassVar` annotation.
+
+    Not a VCR test: importing a drop-in file makes no model request.
+    """
+    path = tmp_path / 'hold.py'
+    path.write_text('import sys\n\nSEEN = sys.modules[__name__]\n')
+    held = import_file('hold', path)
+    try:
+        assert held.SEEN is held
+        with pytest.raises(RuntimeError, match='boom'):
+            import_file('hold', path, b'raise RuntimeError("boom")\n')
+        assert sys.modules[held.__name__] is held
+    finally:
+        forget_file(held)
+    assert held.__name__ not in sys.modules
 
 
 async def test_a_change_that_fails_in_its_session_still_reaches_the_others(tmp_path: Path) -> None:
