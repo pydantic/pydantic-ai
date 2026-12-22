@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import copy
 import functools
@@ -10,7 +11,7 @@ import warnings
 import weakref
 from abc import ABC
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import (
@@ -1514,7 +1515,11 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             _usage_attribution.accumulate(None) if keeps_connection else nullcontext(),
             _run_user.bind_user_id(None) if keeps_connection else nullcontext(),
         ):
-            await exit_stack.enter_async_context(self.client)
+            if _MCP_SDK_V2:
+                await _hold_client(self.client, exit_stack)
+            else:
+                # FastMCP 3 only counts entries, so whichever task closes the session can make the exit.
+                await exit_stack.enter_async_context(self.client)
         return keeps_connection, session_run_context
 
     async def __aenter__(self) -> Self:
@@ -2176,6 +2181,63 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
 
     def __hash__(self) -> int:
         return hash((self._id, self._id_explicit, id(self.client)))
+
+
+async def _hold_client(client: FastMCPClient[Any], exit_stack: AsyncExitStack) -> None:
+    """Enter `client` in a task of its own, which exits it when `exit_stack` closes.
+
+    From FastMCP 4.1.4 on, a client credits each entry to the task that made it, and ignores the exit of a task whose
+    latest entry was on an earlier session. The run that closes a shared toolset needn't be the one that opened it, so
+    a session entered and exited in the runs' own long-lived tasks could stay open for good. The holder is released, not
+    cancelled, so the client exits normally in it and a failing exit reaches the closer as the holder's result.
+    """
+    opened: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    release = anyio.Event()
+
+    async def hold() -> None:
+        async with client:
+            opened.set_result(None)
+            await release.wait()
+
+    holder = asyncio.create_task(hold(), name='mcp-client-holder')
+    cancellation: asyncio.CancelledError | None = None
+    try:
+        await asyncio.wait((holder, opened), return_when=asyncio.FIRST_COMPLETED)
+    except asyncio.CancelledError as e:
+        cancellation = e
+    if cancellation is not None:
+        holder.cancel()
+        while not holder.done():
+            # A cancelled anyio scope re-cancels this task at every wait, so wait shielded once in one. Until then a
+            # later anyio cancellation arrives here and is passed on like a native one.
+            with anyio.CancelScope(shield=_utils.in_cancelled_anyio_scope()):
+                try:
+                    await asyncio.wait((holder,))
+                except asyncio.CancelledError as e:
+                    holder.cancel(e.args[0] if e.args else None)
+        # Read the holder's outcome outside the except block: until it's read, a cancelled task keeps its
+        # CancelledError, whose traceback holds hold()'s frame and, through it, the client.
+        with suppress(asyncio.CancelledError):
+            holder.exception()
+        try:
+            raise cancellation
+        finally:
+            del cancellation, holder
+    if holder.done():
+        holder.result()
+
+    async def close() -> None:
+        if holder.get_loop() is not asyncio.get_running_loop():
+            # The holder's event loop may never run again, so waiting for the holder could hang.
+            await client.__aexit__(None, None, None)  # pyright: ignore[reportUnknownMemberType]
+            return
+        release.set()
+        await asyncio.wait((holder,))
+        # An event loop that shuts down with the toolset still entered cancels the holder, which closes the session.
+        with suppress(asyncio.CancelledError):
+            holder.result()
+
+    exit_stack.push_async_callback(close)
 
 
 def _validated_kept_tools(

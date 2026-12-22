@@ -1,0 +1,72 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/interactions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "122"
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+    body:
+      type: json
+      content:
+        model: gemini-3.8-flash
+        store: false
+        input:
+        - type: user_input
+          content:
+          - type: text
+            text: Say hello.
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000,h3-29=":443"; ma=2592000
+      content-type:
+      - application/json
+      server-timing:
+      - gfet4t7; dur=1903
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+    body:
+      type: json
+      content:
+        status: completed
+        usage:
+          total_tokens: 89
+          total_input_tokens: 4
+          input_tokens_by_modality:
+          - modality: text
+            tokens: 4
+          total_cached_tokens: 0
+          total_output_tokens: 9
+          total_tool_use_tokens: 0
+          total_thought_tokens: 76
+          initial_input_tokens: 4
+        created: 2026-12-21T07:55:51Z
+        updated: 2026-12-21T07:55:51Z
+        service_tier: standard
+        steps:
+        - signature: >-
+            Es8DCswDAVjVB3uLxSJx1rhZr7kHMlaGkjnWJHXKiW5Zg2nh5EOBFiNIxs3m1V+vFIrhS/0+xwZgYF+Fb8LBxc6ov3QaY9/TzAzvuJzD5jalv9HmF0kCJ89ZzkRNke9CMd+bsbLPQ3lRbx/YtHCmKlZhsw+islo04I2I4ZqeGXo74P0N2x9fEmoBHZ8nYRacrUnFn5Epm2EN4y6x/NgcYu3tHSe936DTyYzAj00PMq5mLofDfxTG9atpAgmKy6ZFspjR5lGfO0FETn+WkvfoUa8Og2zHw8Qn4gyy/SiLOuZaEL/1jeO0RZqnDgOpaGqv+FqzOBZuSBD3T73vqE8moIJHaD2YgW3ztu75n7PUoHX2AN7JjSAeffBBrWPg4QgcvZvax0StPyRSGgGKiGrhAfBQboeM4ilhxotLQCKAgonJr7FyRO/nytNUm7YAi8jcIH9EMlP1PfheCzzoawFwmW+oQkjXWvk85f/vfj2/MAG4CyhvV25p/i6b3VUe6VCy+v9l29b66zcEmQdHNwBZrryYsu1fHWO/jcsxu5B3Zv70QtDVeVeMTRcIyhk3nCAMcMh6GiPSN3+ypl+0LPRlqCFiQZUC+5vFnLKq20W6ic/7pA==
+          type: thought
+        - content:
+          - text: Hello! How can I help you today?
+            type: text
+          type: model_output
+        object: interaction
+        model: gemini-3.8-flash
+  recorded_at: 2026-12-21T07:55:51.711230+00:00

@@ -864,7 +864,11 @@ def _google_decisions(client: httpx2.AsyncClient) -> Model:
 
 
 def _google_interactions(client: httpx2.AsyncClient) -> Model:
-    return GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(api_key=PROBE_KEY, http_client=client))
+    # An uncovered model, so the probe exercises the class's full capability: on the covered models
+    # `temperature` and `top_p` are no longer forwarded.
+    return GoogleInteractionsModel(
+        'gemini-3-flash-preview', provider=GoogleProvider(api_key=PROBE_KEY, http_client=client)
+    )
 
 
 def _typesafe(client: httpx2.AsyncClient) -> Model:
