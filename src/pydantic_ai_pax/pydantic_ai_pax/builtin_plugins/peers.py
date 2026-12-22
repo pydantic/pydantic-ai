@@ -10,7 +10,6 @@ is `False`), and sandboxed `/workspace` conversations.
 from __future__ import annotations
 
 import asyncio
-import glob
 import hashlib
 import os
 import secrets
@@ -126,11 +125,6 @@ def _dir_mtime_ns(path: Path) -> int | None:
 def _peer_lock_path(db_path: Path, address: str) -> Path:
     digest = hashlib.sha256(address.encode('utf-8')).hexdigest()[:16]
     return db_path.parent / f'{db_path.name}.{digest}.lock'
-
-
-def _storage_protected_globs(path: Path, backend: PeerBackend) -> tuple[str, ...]:
-    forms = tuple(dict.fromkeys(glob.escape(str(form)) for form in (path.absolute(), path.resolve())))
-    return tuple(f'{form}*' for form in forms) if backend == 'sqlite' else forms
 
 
 def _try_acquire_windows_lock(
@@ -270,7 +264,6 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
         self._other_peers_count: int = 0
         self._lock_fd: int | None = None
         self._lock_path: Path | None = None
-        self._protected_globs: tuple[str, ...] = ()
         self._reg_lock: anyio.Lock = anyio.Lock()
         self._socket_stop: anyio.Event | None = None
         self._socket_runner: asyncio.Task[None] | None = None
@@ -299,11 +292,6 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
                 reason=_SEND_MESSAGE_HOLD_REASON,
             ),
         )
-
-    @property
-    def protected_globs(self) -> tuple[str, ...]:
-        """Protected path globs for this plugin's resolved peer storage location."""
-        return self._protected_globs
 
     def get_commands(self) -> Sequence[Command]:
         return (
@@ -354,9 +342,6 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
             self.storage_path = await anyio.to_thread.run_sync(lambda: state_dir().resolve() / 'peers' / 'peers.sqlite')
         else:
             self.storage_path = self.settings.resolved_path()
-        self._protected_globs = await anyio.to_thread.run_sync(
-            _storage_protected_globs, self.storage_path, self.settings.backend
-        )
         conv_id = self.host.conversation.conversation_id
         if self.settings.backend == 'sqlite':
             self.network = SqlitePeerNetwork(self.storage_path, allow_send=self._allow_inbound_send)
@@ -553,8 +538,6 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
         if self._active_runs > 0:  # pragma: no cover
             return
         if stamp == self._last_sqlite_stamp:
-            if self._other_peers_count > 0:
-                await self._refresh_other_peers()
             return
         if await self._refresh_counts(wake_if_new=True):
             self._last_sqlite_stamp = stamp

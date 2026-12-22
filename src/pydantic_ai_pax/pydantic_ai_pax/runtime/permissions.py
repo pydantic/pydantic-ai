@@ -14,6 +14,7 @@ import difflib
 import glob
 import inspect
 import json
+import sqlite3
 import sys
 import unicodedata
 from collections.abc import Awaitable, Callable, Collection, Generator, Sequence
@@ -81,7 +82,7 @@ from pydantic_ai_harness.permissions import (
 from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests, plan_mode_guards
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
+from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING, PluginSettings
 from pydantic_ai_pax.config.managed import LoadedManaged, managed_settings_path
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -266,6 +267,7 @@ def _reasons_by_glob(store: SettingsStore | None = None, managed: LoadedManaged 
         reasons.update(dict.fromkeys(_spellings(named / 'peers'), LIVE_PROTECTED))
     # Default peer Unix socket directory may live under `$XDG_RUNTIME_DIR` or `$TMPDIR` outside `state_dir()/peers`.
     reasons.update(dict.fromkeys(_spellings(peer_socket_dir()), LIVE_PROTECTED))
+    reasons.update(dict.fromkeys(_configured_peer_paths(store) or (), LIVE_PROTECTED))
     # So an agent can't hide its own process from `pax sessions` with a plain `rm`.
     for directory in discovery_directories() or ():
         reasons.update(dict.fromkeys(_spellings(directory), LIVE_PROTECTED))
@@ -288,6 +290,28 @@ def _reasons_by_glob(store: SettingsStore | None = None, managed: LoadedManaged 
     ]
     reasons.update(dict.fromkeys(patterns, GIT_PROTECTED))
     return reasons
+
+
+def _peer_declaration_paths(declaration: PluginSettings) -> list[str]:
+    raw_path = declaration.settings.get('path')
+    if declaration.id != 'peers' or not isinstance(raw_path, str) or not raw_path:
+        return []
+    resolved = Path(raw_path).expanduser()
+    if not resolved.is_absolute():
+        return []
+    forms = _spellings(resolved)
+    return [f'{form}*' for form in forms] if declaration.settings.get('backend', 'sqlite') == 'sqlite' else forms
+
+
+def _configured_peer_paths(store: SettingsStore | None) -> list[str] | None:
+    """Configured custom `peers` plugin storage globs, or `None` if reading the store failed."""
+    if store is None:
+        return []
+    try:
+        declarations = store.plugins()
+    except (OSError, sqlite3.Error):
+        return None
+    return [pattern for declaration in declarations for pattern in _peer_declaration_paths(declaration)]
 
 
 def _store_patterns(store: SettingsStore) -> list[str]:
@@ -383,6 +407,42 @@ class _SessionPermissions(Permissions[AgentDepsT]):
     """The session's permissions share their denials with the approval handler bound to each run."""
 
     denials: _Denials = field(repr=False, compare=False)
+    _store: SettingsStore | None = field(default=None, repr=False, compare=False)
+    _seen_plugins_version: int = field(default=-1, repr=False, compare=False)
+
+    async def _refresh_protected_paths(self) -> None:
+        if self._store is None or self._store.plugins_version == self._seen_plugins_version:
+            return
+        version = self._store.plugins_version
+        extra = await anyio.to_thread.run_sync(_configured_peer_paths, self._store)
+        if extra is None:
+            # Keep the previous protected set on transient store errors rather than failing open.
+            return
+        self._seen_plugins_version = version
+        if extra:
+            self.protected_paths = tuple(dict.fromkeys((*self.protected_paths, *extra)))
+
+    async def after_tool_validate(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+    ) -> ValidatedToolArgs:
+        await self._refresh_protected_paths()
+        return await super().after_tool_validate(ctx, call=call, tool_def=tool_def, args=args)
+
+    async def before_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+    ) -> dict[str, Any]:
+        await self._refresh_protected_paths()
+        return await super().before_tool_execute(ctx, call=call, tool_def=tool_def, args=args)
 
 
 def session_permissions(
@@ -439,6 +499,8 @@ def session_permissions(
         protected_paths=protected_paths(store, managed),
         protected_commands=PROTECTED_COMMANDS,
         review=review,
+        _store=store,
+        _seen_plugins_version=store.plugins_version if store is not None else -1,
         **managed_layer(managed),
     )
     return (

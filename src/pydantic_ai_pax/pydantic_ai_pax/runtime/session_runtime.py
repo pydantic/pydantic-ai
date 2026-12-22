@@ -53,12 +53,10 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
-from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.plan_mode import plan_approval_ask
 from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_harness.sub_agents import DelegationTask, SubAgents, TaskQuestionAskedEvent
-from pydantic_ai_pax.builtin_plugins import peers as _peers_plugin
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import TerminalAnswerer, terminal_plan_approver
 from pydantic_ai_pax.builtin_plugins.coder import CoderSettings, operator_paths
 from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE
@@ -1247,7 +1245,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Per-session plan-mode toggle (`/plan` and `Shift+Tab`), off by default."""
     permissions: tuple[AgentCapability[DepsT], ...] = field(init=False)
     """`Permissions` for `run.permissions`, read on each tool call, and its denial of last resort; kept across runs."""
-    _permissions: Permissions[DepsT] = field(init=False, repr=False)
     _plan_approvals: HandleDeferredToolCalls[DepsT] | None = field(default=None, init=False, repr=False)
     _mid_turn_commands: MemoryObjectSendStream['_MidTurnAction'] | None = field(default=None, init=False, repr=False)
     _picker_pending: bool = field(default=False, init=False, repr=False)
@@ -1611,7 +1608,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             managed_externally=self._has_external_plan_mode,
         )
         self.status.plan_mode = lambda: self.plan_mode.active
-        perms = session_permissions(
+        self.permissions = session_permissions(
             lambda: 'read-only' if self.plan_mode.pending_on else self.context.settings.permissions,
             conversation_id=lambda: self.session.summary.id,
             typed_prompt=lambda: self.session.typed_prompt,
@@ -1622,19 +1619,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             store=self.context.store,
             managed=self.context.managed,
         )
-        self.permissions = perms
-        self._permissions = perms[0]
-
-    def _sync_peer_protected_paths(self) -> None:
-        """Include any custom storage globs from the built-in `peers` plugin in `protected_paths`."""
-        extra = [
-            glob_pattern
-            for plugin in self.loader.loaded_plugins()
-            if isinstance(plugin, _peers_plugin.PeersPlugin)
-            for glob_pattern in plugin.protected_globs
-        ]
-        if extra:
-            self._permissions.protected_paths = tuple(dict.fromkeys((*self._permissions.protected_paths, *extra)))
 
     def _existing_capabilities(self) -> tuple[AgentCapability[DepsT], ...]:
         """Supplied capabilities, plugin capabilities, and the agent's own capabilities (excluding session plan mode)."""
@@ -1664,7 +1648,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         mount stays within every `FileSystem`, `ToolGuardrail`, `ToolCallJudge`, `Hooks` and `Permissions`
         the run has.
         """
-        self._sync_peer_protected_paths()
         supplied = (*self.plugins, *self.loader.run_capabilities())
         own = agent_capabilities(self.agent)
         existing = self._existing_capabilities()

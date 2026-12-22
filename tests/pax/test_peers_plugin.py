@@ -203,36 +203,81 @@ def test_default_plugins_and_protected_paths_include_peers(tmp_path: Path, monke
     assert any(path.endswith('/pax-peers') or path.endswith('\\pax-peers') for path in paths)
 
 
-async def test_live_protected_paths_updates_mid_session_when_peers_path_changes(tmp_path: Path) -> None:
-    """A `peers.path` configured and reloaded mid-session is protected without restarting Pax."""
+async def test_live_protected_paths_updates_mid_session_when_peers_path_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Custom `peers.path` is protected in headless runs, updates mid-session on save, and never fails open."""
     work = tmp_path / 'work'
     work.mkdir()
     initial_db = tmp_path / 'initial-peers.sqlite'
     late_db = tmp_path / 'late-peers.sqlite'
-    store_path = tmp_path / 'live-store.db'
+    late_sock = tmp_path / 'late-sock'
 
-    async def write_late_db(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        return ModelResponse(
-            parts=[ToolCallPart('write_file', {'path': str(late_db), 'content': 'corrupt'}, tool_call_id='tc-w')]
+    async def write_path(target: Path) -> FunctionModel:
+        async def _model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[ToolCallPart('write_file', {'path': str(target), 'content': 'corrupt'}, tool_call_id='tc-w')]
+            )
+
+        return _streaming_model(_model)
+
+    # 1. Headless (`can_wake=False`) session STILL protects a saved custom `peers.path` under `auto`.
+    headless_store_path = tmp_path / 'headless-store.db'
+    SettingsStore(headless_store_path).save_plugin(
+        PluginSettings(
+            id='peers',
+            factory='pydantic_ai_pax.builtin_plugins.peers',
+            enabled=True,
+            settings={'backend': 'sqlite', 'path': str(initial_db), 'auto_wake': False},
         )
+    )
+    headless_shell = _make_shell(
+        work,
+        headless_store_path,
+        await write_path(initial_db),
+        peer_settings={'backend': 'sqlite', 'path': str(initial_db), 'auto_wake': False},
+        settings=Settings(permissions='auto'),
+        headless=True,
+    )
+    await headless_shell.loader.load_all()
+    try:
+        headless_agent = Agent(
+            await write_path(initial_db),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[LocalWorkspace(tmp_path), FileSystem[None](), headless_shell.permissions[0]],
+        )
+        headless_res = await headless_agent.run('overwrite peer db while headless')
+        assert isinstance(headless_res.output, DeferredToolRequests)
+        assert [call.tool_name for call in headless_res.output.approvals] == ['write_file']
+        assert not initial_db.exists()
+    finally:
+        await headless_shell.close('exit')
 
+    # 2. Mid-session save updates protection immediately without restarting, and transient DB errors keep old paths.
+    live_store_path = tmp_path / 'live-store.db'
+    SettingsStore(live_store_path).save_plugin(
+        PluginSettings(
+            id='peers',
+            factory='pydantic_ai_pax.builtin_plugins.peers',
+            enabled=True,
+            settings={'backend': 'sqlite', 'path': str(initial_db), 'auto_wake': False},
+        )
+    )
     shell = _make_shell(
         work,
-        store_path,
-        _streaming_model(write_late_db),
+        live_store_path,
+        await write_path(late_db),
         peer_settings={'backend': 'sqlite', 'path': str(initial_db), 'auto_wake': False},
         settings=Settings(permissions='auto'),
     )
     await shell.loader.load_all()
     try:
-        shell.run_plugins()
         perms = shell.permissions[0]
         assert isinstance(perms, Permissions)
-        # Initial custom path is protected once the plugin loads.
         assert any(str(initial_db) in path and path.endswith('*') for path in perms.protected_paths)
         assert not any(str(late_db) in path for path in perms.protected_paths)
 
-        # Save a new custom `peers.path` mid-session and reload `peers` (as `/plugins configure peers` does).
         shell.context.store.save_plugin(
             PluginSettings(
                 id='peers',
@@ -241,15 +286,8 @@ async def test_live_protected_paths_updates_mid_session_when_peers_path_changes(
                 settings={'backend': 'sqlite', 'path': str(late_db), 'auto_wake': False},
             )
         )
-        await shell.loader.reload('peers')
-        shell.run_plugins()
-        assert any(str(late_db) in path and path.endswith('*') for path in perms.protected_paths)
-        # Previous custom path stays protected too (monotonic union never shrinks).
-        assert any(str(initial_db) in path and path.endswith('*') for path in perms.protected_paths)
-
-        # Writing to the newly configured peer DB mid-session holds for person approval under `auto`.
         agent = Agent(
-            _streaming_model(write_late_db),
+            await write_path(late_db),
             deps_type=type(None),
             output_type=[str, DeferredToolRequests],
             capabilities=[LocalWorkspace(tmp_path), FileSystem[None](), shell.permissions[0]],
@@ -257,7 +295,51 @@ async def test_live_protected_paths_updates_mid_session_when_peers_path_changes(
         result = await agent.run('overwrite late peer db')
         assert isinstance(result.output, DeferredToolRequests)
         assert [call.tool_name for call in result.output.approvals] == ['write_file']
-        assert late_db.read_bytes() != b'corrupt'
+        assert not late_db.exists()
+
+        # Custom socket directory path is protected too (without trailing `*`).
+        shell.context.store.save_plugin(
+            PluginSettings(
+                id='peers',
+                factory='pydantic_ai_pax.builtin_plugins.peers',
+                enabled=True,
+                settings={'backend': 'socket', 'path': str(late_sock)},
+            )
+        )
+        assert any(str(late_sock) in path and not path.endswith('*') for path in protected_paths(shell.context.store))
+
+        # A transient store read failure after a save keeps the previously protected paths intact (never fails open).
+        shell.context.store.save_plugin(
+            PluginSettings(
+                id='peers',
+                factory='pydantic_ai_pax.builtin_plugins.peers',
+                enabled=True,
+                settings={'backend': 'sqlite', 'path': ''},
+            )
+        )
+
+        def fail_plugins() -> list[PluginSettings]:
+            raise sqlite3.OperationalError('store busy')
+
+        monkeypatch.setattr(shell.context.store, 'plugins', fail_plugins)
+        fail_open_res = await agent.run('write during store error')
+        assert isinstance(fail_open_res.output, DeferredToolRequests)
+        assert [call.tool_name for call in fail_open_res.output.approvals] == ['write_file']
+        monkeypatch.undo()
+        # After recovery with an empty custom path, previously protected paths stay protected.
+        recovered_res = await agent.run('write after recovery')
+        assert isinstance(recovered_res.output, DeferredToolRequests)
+
+        # Relative paths in raw store entries are ignored safely.
+        rel_store = SettingsStore(tmp_path / 'rel-store.db')
+        rel_store.save_plugin(
+            PluginSettings(
+                id='peers',
+                factory='pydantic_ai_pax.builtin_plugins.peers',
+                settings={'path': 'relative.sqlite'},
+            )
+        )
+        assert not any(path.endswith('relative.sqlite*') for path in protected_paths(rel_store))
     finally:
         await shell.close('exit')
 
@@ -946,7 +1028,8 @@ async def test_sqlite_crash_recovery_and_dead_peer_reaping(tmp_path: Path) -> No
     os.close(plugin_a._lock_fd)  # pyright: ignore[reportPrivateUsage]
     plugin_a._lock_fd = None  # pyright: ignore[reportPrivateUsage]
 
-    # 1. Another live peer stops listing the crashed peer (via watcher, `/peers`, and the LLM `list_peers` tool).
+    # 1. Another live peer stops listing the crashed peer (via `/peers` and the LLM `list_peers` tool),
+    # while an unchanged-stamp idle tick stays a cheap stat-only no-op.
     await plugin_b._watcher_tick()  # pyright: ignore[reportPrivateUsage]
     listing = await plugin_b.get_commands()[0].handler(['list'])  # type: ignore[misc]
     assert 'alpha' not in listing and 'No other peer sessions online.' in listing
