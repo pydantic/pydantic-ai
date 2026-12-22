@@ -340,6 +340,22 @@ class TestSqliteIndexedHistorySource:
         assert 'NEWSECRET token' in found
         assert 'OLDSECRET' not in found
 
+    async def test_values_a_key_rewrote_every_turn_are_passed_over_in_a_few_passes(self, tmp_path: Path) -> None:
+        """A value rewritten every turn leaves many replaced matches ahead of the ones still shown."""
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        messages: list[ModelMessage] = []
+        for turn in range(1, 9):
+            messages += [ModelRequest(parts=[_secret(f'token v{turn}')]), _reply('ok')]
+        messages.append(_user('a token among many more words than the values have'))
+        await _seed_run(store, 'r1', messages, conversation_id='c1', minute=1)
+        source = SqliteIndexedHistorySource(store)
+
+        [best] = await source.search('token', conversation_id=None, run_id=None, limit=1, context_lines=0)
+        found = await source.search('token', conversation_id=None, run_id=None, limit=10, context_lines=0)
+
+        assert best.first_index in (14, 16)
+        assert sorted(match.first_index for match in found) == [14, 16]
+
     async def test_a_match_left_out_makes_room_for_the_next(self, tmp_path: Path) -> None:
         """The best match holding only a replaced value doesn't take the place of one `limit` would still return."""
         store = SqliteStepStore(database=tmp_path / 'sessions.db')

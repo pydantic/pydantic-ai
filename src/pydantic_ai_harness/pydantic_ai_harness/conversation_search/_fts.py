@@ -1463,21 +1463,28 @@ class SqliteIndexedHistorySource:
         """The `limit` best matches still shown once reloaded.
 
         A match left out is ranked again as if it weren't a candidate, so its window neither takes the place of the next
-        best nor hides a match among the messages around it.
+        best nor hides a match among the messages around it. Each pass asks for twice as many windows as the last, and
+        reloads only those it hasn't, so a query many replaced values hold takes a few passes, not one per value.
         """
         excluded: set[tuple[str, int]] = set()
+        shown: dict[tuple[str, int], HistoryMatch] = {}
         # Each conversation's statements, read once for every pass.
         histories: dict[str | None, list[ModelMessage] | None] = {}
+        wanted = limit
         while True:
             windows = await self._index.read(
-                lambda reader: _matches(reader, runs, terms, limit, context_lines, excluded)
+                lambda reader: _matches(reader, runs, terms, wanted, context_lines, excluded)
             )
-            kept = await self._without_rewritten_state(await self._reload(windows), terms, histories)
-            shown = {(window.run.run_id, window.position) for window, _ in kept}
-            left_out = {(window.run.run_id, window.position) for window in windows} - shown
-            if not left_out:
-                return [match for _, match in kept]
+            fresh = [window for window in windows if (window.run.run_id, window.position) not in shown]
+            for window, match in await self._without_rewritten_state(await self._reload(fresh), terms, histories):
+                shown[window.run.run_id, window.position] = match
+            left_out = {(window.run.run_id, window.position) for window in fresh}.difference(shown)
+            kept = [shown[key] for window in windows if (key := (window.run.run_id, window.position)) in shown]
+            # Without a match left out, there's nothing it could have hidden or taken the place of.
+            if len(kept) >= limit or not left_out:
+                return kept[:limit]
             excluded |= left_out
+            wanted *= 2
 
     async def _without_rewritten_state(
         self,
