@@ -21,7 +21,7 @@ policy (see `CompactionSurvival`) that the compaction dropped, in the same place
 from __future__ import annotations
 
 from collections.abc import Collection, Iterator, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 
 from pydantic_ai._deferred_capabilities import LoadExchanges, code_unloaded_capability_ids, code_unloaded_prepared_tools
@@ -53,6 +53,9 @@ class _Load:
     tools: list[str] | None
     """The tools the load revealed, if any."""
 
+    private_tools: list[str] = field(default_factory=lambda: [])
+    """Which of `tools` a client is never sent, as the load's reveal recorded them."""
+
 
 def _loads(messages: Sequence[ModelMessage]) -> dict[str, _Load]:
     """The capabilities loaded in the post-compaction window of *messages*, in load order, with the tools each revealed.
@@ -69,7 +72,7 @@ def _loads(messages: Sequence[ModelMessage]) -> dict[str, _Load]:
     """The capability each completed `load_capability` call loaded, by its `tool_call_id`."""
     for part, previous in _parts_with_previous(post_compaction_window(messages)):
         if isinstance(part, ToolAvailabilityDeltaPart) and (owner := _reveal_owner(part, previous, calls)):
-            loads[owner] = _Load(owner, part.tools_added)
+            loads[owner] = _Load(owner, part.tools_added, list(part._private_tools))  # pyright: ignore[reportPrivateUsage]
         for capability_id in exchanges.unloads(part):
             loads.pop(capability_id)
         for capability_id in exchanges.loads(part):
@@ -157,7 +160,9 @@ def _recorded_loads(loads: Sequence[_Load]) -> ModelRequest:
     for load in loads:
         parts.append(CapabilityLoadDeltaPart(loaded=[load.capability_id]))
         if load.tools:
-            parts.append(ToolAvailabilityDeltaPart(tools_added=list(load.tools)))
+            parts.append(
+                ToolAvailabilityDeltaPart(tools_added=list(load.tools), _private_tools=list(load.private_tools))
+            )
     return ModelRequest(parts=parts)
 
 

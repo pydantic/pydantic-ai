@@ -2025,6 +2025,51 @@ async def test_stream_leaves_out_a_private_tool_no_call_has_stamped(protocol: Pr
         assert dumped.count('gadget') == 1
 
 
+@pytest.mark.parametrize('protocol', PROTOCOLS)
+async def test_a_private_tool_revealed_by_a_tool_return_stays_out_of_a_dump(protocol: ProtocolName):
+    """A `'private'` tool a tool return reveals is stamped on the reveal, so a dump leaves its name out.
+
+    The model never calls it, so no call stamps it: only the reveal's own record can keep its name out.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            return ModelResponse(parts=[TextPart('Done.')])
+        return ModelResponse(parts=[ToolCallPart('finder', {}, tool_call_id='call_0')])
+
+    agent = Agent(FunctionModel(respond))
+
+    @agent.tool_plain
+    def finder() -> ToolReturn[str]:
+        return ToolReturn(return_value='found', tools=['secret_lookup', 'gadget'])
+
+    @agent.tool_plain(defer_loading=True, ui_visibility='private')
+    def secret_lookup() -> str:
+        return SECRET  # pragma: no cover
+
+    @agent.tool_plain(defer_loading=True)
+    def gadget() -> str:
+        return 'gadget'  # pragma: no cover
+
+    result = await agent.run('Find tools.')
+
+    reveals = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert reveals == [
+        ToolAvailabilityDeltaPart(
+            tools_added=['secret_lookup', 'gadget'], _private_tools=['secret_lookup'], tool_call_id='call_0'
+        )
+    ]
+    dumped = dump(protocol, result.all_messages())
+    assert 'secret_lookup' not in dumped
+    assert SECRET not in dumped
+    assert dumped.count('gadget') == 1
+
+
 @pytest.mark.moves_cache_prefix(reason='the run loads a capability and then unloads it')
 @pytest.mark.parametrize('protocol', PROTOCOLS)
 async def test_private_tool_of_an_unloaded_capability_stays_out_of_the_client_payloads(protocol: ProtocolName):

@@ -2893,6 +2893,38 @@ def test_a_compaction_keeps_a_lost_reveal_s_private_tools() -> None:
     ]
 
 
+def test_a_compaction_keeps_a_lost_load_reveal_s_private_tools() -> None:
+    """A load reveal compaction records again keeps which of its tools are `'private'`, so a dump still leaves them out.
+
+    Not a VCR test: it pins the record over a hand-built compacted history, which a recorded provider run can't be
+    made to produce.
+    """
+    prompt = ModelRequest(parts=[UserPromptPart('Again?')])
+    original: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Load refunds.')]),
+        ModelRequest(
+            parts=[
+                CapabilityLoadDeltaPart(loaded=['refunds']),
+                ToolAvailabilityDeltaPart(tools_added=['secret', 'gadget'], _private_tools=['secret']),
+            ]
+        ),
+        make_text_response('loaded'),
+        prompt,
+    ]
+    summary = ModelRequest(parts=[CompactionPart(content='Summary.')])
+
+    kept = keep_loaded_state(original, [summary, prompt], kept_from=1, deferred_ids={'refunds'})
+
+    assert [message.parts for message in kept] == [
+        summary.parts,
+        [
+            CapabilityLoadDeltaPart(loaded=['refunds']),
+            ToolAvailabilityDeltaPart(tools_added=['secret', 'gadget'], _private_tools=['secret']),
+        ],
+        prompt.parts,
+    ]
+
+
 @pytest.mark.parametrize('close', ['close_case', 'close_for_good'])
 async def test_a_compaction_keeps_an_unloaded_capability_s_tool_withdrawn(close: str) -> None:
     """A compaction that drops an unload's removal records it again after the reveal, so the tool stays withdrawn.

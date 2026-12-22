@@ -622,7 +622,11 @@ def _prune_duplicate_tool_reveals(
             if not newly_discovered:
                 del parts[i]
             elif newly_discovered != part.tools_added:
-                parts[i] = dataclasses.replace(part, tools_added=newly_discovered)
+                parts[i] = dataclasses.replace(
+                    part,
+                    tools_added=newly_discovered,
+                    _private_tools=[name for name in part._private_tools if name in newly_discovered],  # pyright: ignore[reportPrivateUsage]
+                )
             break
 
 
@@ -1481,9 +1485,16 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             # bookkeeping happen at assembly time in emitted history order, via
             # `_prune_duplicate_tool_reveals` — parallel siblings complete in scheduler order,
             # and the first call to name a tool in *history* must own its reveal.
+            revealed = list(dict.fromkeys(tools))
+            private = [
+                name
+                for name in revealed
+                if (tool_def := self.tool_manager.get_tool_def(name)) is not None
+                and tool_def.ui_visibility == 'private'
+            ]
             parts.append(
                 _messages.ToolAvailabilityDeltaPart(
-                    tools_added=list(dict.fromkeys(tools)), tool_call_id=call.tool_call_id
+                    tools_added=revealed, _private_tools=private, tool_call_id=call.tool_call_id
                 )
             )
         return parts, tool_user_content
