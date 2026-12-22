@@ -278,8 +278,8 @@ class Memory(AbstractCapability[AgentDepsT]):
     async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
         """Do what `before_run` does for a copy loaded mid-run with `defer_loading=True`, which misses it.
 
-        So the load fails when a `FileMemoryStore` has no workspace, and a snapshot that compaction drops later in the
-        run is put back.
+        So the load fails when a `FileMemoryStore` has no workspace, and the copy notes the history's latest snapshot as
+        `before_run` would have.
         """
         if not self._run_noted:
             self._note_run_start(ctx)
