@@ -1414,6 +1414,24 @@ async def test_on_deactivate_sees_the_node_error_not_what_the_caller_raised_inst
     assert isinstance(error, LookupError) and str(error) == 'boom'
 
 
+async def test_on_deactivate_sees_an_error_the_caller_raises_when_no_node_failed() -> None:
+    """With no node error to prefer, `on_deactivate` sees the error the caller ends the run with."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    capability = _SeesRunError()
+    agent = Agent(FunctionModel(respond), capabilities=[capability], deps_type=type(None))
+
+    with pytest.raises(RuntimeError, match='the caller gave up'):
+        async with agent.iter('hi') as agent_run:
+            async for _ in agent_run:
+                pass
+            raise RuntimeError('the caller gave up')
+    [error] = capability.seen
+    assert isinstance(error, RuntimeError) and str(error) == 'the caller gave up'
+
+
 async def test_on_deactivate_for_an_unload_mid_run_sees_no_run_error() -> None:
     """Unloaded mid-run, the capability is deactivated then, before the run fails, so it sees `None`."""
     calls = [
