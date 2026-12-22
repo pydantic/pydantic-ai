@@ -1869,12 +1869,12 @@ which every build reads. With `summarization` and `native` on (the default, tagg
 through `host.conversation.compact_history`, so the provider's compaction request reads the conversation's
 prompt cache; it declines on a model without `supports_compaction_on_demand`, a `FallbackModel`, or a focus,
 and a provider error falls back to the summary. With `search_history` on and saved sessions, it also binds
-harness `ConversationSearch(<session step store's search index, or SnapshotHistorySource until it is built>,
-scope='conversation')`, so the model can search what compaction dropped from the current conversation only,
-and starts building that index at session start as `coder` does; while `coder`'s `conversation_search`
-(on by default), another plugin, or a supplied agent already binds `ConversationSearch`, `compaction`
-yields to it via `plugins/compatibility.py` (`YIELDS`), so this setting only takes effect when none of
-those provides it, whatever the strategy. `/plugins disable compaction` turns automatic compaction, `/compact`,
+harness `ConversationSearch(<session step store's search index>, scope='conversation')`, which indexes the
+current conversation's changed runs on each search, so the model can search what compaction dropped from the
+current conversation only; it starts no build of every conversation's index, which only `coder`'s search needs.
+While `coder`'s `conversation_search` (on by default), another plugin, or a supplied agent already binds
+`ConversationSearch`, `compaction` yields to it via `plugins/compatibility.py` (`YIELDS`), so this setting only
+takes effect when none of those provides it, whatever the strategy. `/plugins disable compaction` turns automatic compaction, `/compact`,
 and its context warning off. Its `threshold`, `threshold_tokens`, `protected_tokens` and `context_window` also
 bound the web orchestrator's chat, which truncates whatever the `strategy`, and at the defaults while the plugin
 is off (see **Its conversation** under the web plugin). Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
