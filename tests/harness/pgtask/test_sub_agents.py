@@ -36,7 +36,6 @@ async def test_delegation_runs_in_a_step(pgtask_db: PGTaskDatabase) -> None:
 
     assert attempts == [('lead got: from the worker', ['lead', 'worker', 'lead']), ('lead got: from the worker', [])]
     assert list(await checkpoints(pgtask_db, task_id)) == [
-        ('pydantic_ai:patch:pydantic_ai:unit_usage', 0),
         ('lead__model.request', 0),
         ('lead__function_toolset__sub_agents.call_tool:delegate_task', 0),
         ('lead__model.request', 1),
@@ -62,7 +61,6 @@ async def test_delegation_to_self_replays_the_child_requests(pgtask_db: PGTaskDa
 
     assert attempts == [('lead got: from the child', ['lead', 'child', 'lead']), ('lead got: from the child', [])]
     assert list(await checkpoints(pgtask_db, task_id)) == [
-        ('pydantic_ai:patch:pydantic_ai:unit_usage', 0),
         ('lead__model.request', 0),
         ('lead__model.request', 1),
         ('lead__model.request', 2),
@@ -94,7 +92,6 @@ async def test_delegation_to_self_alongside_other_agents(pgtask_db: PGTaskDataba
         ('lead got: from the worker, from the child', []),
     ]
     assert list(await checkpoints(pgtask_db, task_id)) == [
-        ('pydantic_ai:patch:pydantic_ai:unit_usage', 0),
         ('lead__model.request', 0),
         ('lead__capability__sub_agents.delegate', 0),
         ('lead__model.request', 1),

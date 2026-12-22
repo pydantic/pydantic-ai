@@ -9,9 +9,14 @@ so no provider request is made and the recorded steps and totals are what is pin
 from __future__ import annotations
 
 import asyncio
+import base64
+import pickle
+import sqlite3
 import threading
 import uuid
 from collections.abc import AsyncGenerator
+from contextlib import closing
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -22,6 +27,7 @@ pytest.importorskip('dbos')
 from dbos import DBOS, DBOSConfig, SetWorkflowID
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai._enqueue import UnitSideEffects
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.durable_exec.dbos import DBOSDurability
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
@@ -30,10 +36,13 @@ from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from tests._inline_snapshot import snapshot
 
+_dbos_sqlite_files: list[Path] = []
+
 
 @pytest.fixture(scope='module')
 async def dbos(tmp_path_factory: pytest.TempPathFactory) -> AsyncGenerator[DBOS]:
     dbos_sqlite_file = tmp_path_factory.mktemp('dbos') / 'unit_usage.sqlite'
+    _dbos_sqlite_files[:] = [dbos_sqlite_file]
     config: DBOSConfig = {
         'name': 'pydantic_dbos_unit_usage_tests',
         'system_database_url': f'sqlite:///{dbos_sqlite_file}',
@@ -44,6 +53,42 @@ async def dbos(tmp_path_factory: pytest.TempPathFactory) -> AsyncGenerator[DBOS]
         yield instance
     finally:
         DBOS.destroy()
+
+
+def _as_recorded_before(result: Any) -> bool:
+    """Strip from a recorded result what a unit only records since it attributes its usage; whether it held any."""
+    fields: dict[str, Any] = getattr(result, '__dict__', {})
+    held = bool(fields.pop('usage_attributed', False)) | bool(fields.pop('usage_delta_unchecked', False))
+    effects = fields.get('side_effects')
+    if isinstance(effects, UnitSideEffects) and effects.usage is not None:
+        effects.usage = None
+        if not effects:
+            fields['side_effects'] = None
+        held = True
+    return held
+
+
+def _rewrite_as_recorded_before(workflow_id: str) -> int:
+    """Rewrite the results a workflow and its child workflows recorded to what a release before unit usage recorded.
+
+    Such a release recorded a tool call's result without its usage, a capability operation's delta without
+    `usage_attributed`, and a child workflow's delta without `usage_delta_unchecked`. The results rewritten here
+    hold the same usage either way, so what is left is what that release wrote. Returns how many it rewrote.
+    """
+    rewritten = 0
+    with closing(sqlite3.connect(_dbos_sqlite_files[0])) as connection, connection:
+        for table in ('operation_outputs', 'workflow_output'):
+            rows = connection.execute(
+                f'SELECT rowid, output FROM {table} WHERE output IS NOT NULL AND workflow_uuid LIKE ?',
+                (f'{workflow_id}%',),
+            ).fetchall()
+            for rowid, output in rows:
+                result = pickle.loads(base64.b64decode(output))
+                if _as_recorded_before(result):
+                    recorded = base64.b64encode(pickle.dumps(result)).decode()
+                    connection.execute(f'UPDATE {table} SET output = ? WHERE rowid = ?', (recorded, rowid))
+                    rewritten += 1
+    return rewritten
 
 
 def _show(usage: RunUsage) -> str:
@@ -192,19 +237,12 @@ async def _dynamic_crash_workflow() -> str:
     return outcome
 
 
-async def test_dbos_unit_usage_recorded_before_the_patch_replays_as_it_ran(
-    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A workflow recorded before the unit-usage patch recovers without applying recorded usage.
+async def test_dbos_tool_result_recorded_before_units_recorded_usage_replays_as_it_ran(dbos: DBOS) -> None:
+    """A tool call's result recorded before units recorded their usage recovers as it did then.
 
-    Faking `DBOS.patch_async` to answer `False` stands in for code that never asked the marker: the first
-    run counts the delegate live, and recovery — which finds no marker step where the patched code probes
-    for one — takes the old path and loses it, through exactly the steps recorded. A workflow started with
-    the patch recovers through its marker and keeps the total.
+    Such a result carries no usage, so its recovery counts only the lead's own requests, through exactly the
+    steps recorded, with nothing to mark the run. The same workflow recorded now recovers the first run's total.
     """
-
-    async def before_the_patch(patch_name: str) -> bool:
-        return False
 
     async def start_and_crash() -> str:
         workflow_id = str(uuid.uuid4())
@@ -213,18 +251,18 @@ async def test_dbos_unit_usage_recorded_before_the_patch_replays_as_it_ran(
             await _dynamic_crash_workflow()
         return workflow_id
 
-    monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
-    unpatched_id = await start_and_crash()
-    monkeypatch.undo()
-    patched_id = await start_and_crash()
-    unpatched_steps = [s['function_name'] for s in await dbos.list_workflow_steps_async(unpatched_id)]
+    before_id = await start_and_crash()
+    assert _rewrite_as_recorded_before(before_id) == 1
+    now_id = await start_and_crash()
+    before_steps = [s['function_name'] for s in await dbos.list_workflow_steps_async(before_id)]
+    assert before_steps == [s['function_name'] for s in await dbos.list_workflow_steps_async(now_id)]
 
-    unpatched = await (await DBOS.resume_workflow_async(unpatched_id)).get_result()
-    patched = await (await DBOS.resume_workflow_async(patched_id)).get_result()
+    before = await (await DBOS.resume_workflow_async(before_id)).get_result()
+    now = await (await DBOS.resume_workflow_async(now_id)).get_result()
 
-    assert unpatched == snapshot('req=2 in=2 out=0 tools=1')
-    assert patched == snapshot('req=3 in=102 out=10 tools=1')
-    assert [s['function_name'] for s in await dbos.list_workflow_steps_async(unpatched_id)] == unpatched_steps
+    assert before == snapshot('req=2 in=2 out=0 tools=1')
+    assert now == snapshot('req=3 in=102 out=10 tools=1')
+    assert [s['function_name'] for s in await dbos.list_workflow_steps_async(before_id)] == before_steps
 
 
 # --- Overlapping units where one writes `ctx.usage` by hand ---
@@ -508,27 +546,39 @@ async def test_dbos_child_workflow_over_the_limit_recovers_without_raising(dbos:
     assert recovered == snapshot('req=3 in=201 out=0 tools=2')
 
 
-async def test_dbos_child_workflow_over_the_limit_before_the_patch_still_checks_at_the_merge(
-    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Without the unit-usage patch, the limits are still checked as a child's recorded usage merges (#19218).
+@DBOS.workflow()
+async def _child_alone_over_the_limit_workflow() -> str:
+    limits = UsageLimits(input_tokens_limit=50)
+    outcome = _show((await _child_limit_agent.run('go', usage_limits=limits)).usage)
+    if _child_limit_crash_armed.is_set():
+        _child_limit_crash_armed.clear()
+        raise _ProcessCrash
+    return outcome
 
-    Faking only this patch's answer stands in for code that never asked it: the child-workflow patch
-    records its own marker and the usage still merges, but the merge checks the limits it carried the
-    run over and raises there, instead of leaving the check to the next model request.
+
+async def test_dbos_child_workflow_result_recorded_before_is_still_checked_at_the_merge(dbos: DBOS) -> None:
+    """A child workflow's result recorded before the check moved is checked where its usage merges, as then (#19218).
+
+    The child alone passes the limit, and the response that calls it also ends the run, so no model request
+    follows: the first execution completes, and so does its recovery. With the result rewritten to what a release
+    before recorded, the recovery raises at the merge, as that release did.
     """
     from pydantic_ai.exceptions import UsageLimitExceeded
 
-    real_patch_async = DBOS.patch_async
+    async def start_and_crash() -> str:
+        workflow_id = str(uuid.uuid4())
+        _child_limit_crash_armed.set()
+        with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+            await _child_alone_over_the_limit_workflow()
+        return workflow_id
 
-    async def before_the_unit_usage_patch(patch_name: str) -> bool:
-        if patch_name == 'pydantic_ai:unit_usage':
-            return False
-        return await real_patch_async(patch_name)
+    before_id = await start_and_crash()
+    assert _rewrite_as_recorded_before(before_id) == 2
+    now_id = await start_and_crash()
 
-    monkeypatch.setattr(DBOS, 'patch_async', before_the_unit_usage_patch)
-    with SetWorkflowID(str(uuid.uuid4())), pytest.raises(UsageLimitExceeded, match='input_tokens_limit'):
-        await _child_limit_workflow()
+    with pytest.raises(UsageLimitExceeded, match='input_tokens_limit'):
+        await (await DBOS.resume_workflow_async(before_id)).get_result()
+    assert await (await DBOS.resume_workflow_async(now_id)).get_result() == snapshot('req=3 in=201 out=0 tools=2')
 
 
 # --- Regression guards from review (manager scripts, 2026-12-21) ---
@@ -563,31 +613,25 @@ async def _pre_patch_op_workflow() -> str:
     return outcome
 
 
-async def test_dbos_capability_operation_recorded_before_the_patch_keeps_its_usage_on_recovery(
-    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A capability operation's usage recorded before the patch still applies on recovery, as on main.
+async def test_dbos_capability_operation_recorded_before_keeps_its_usage_on_recovery(dbos: DBOS) -> None:
+    """A capability operation's delta recorded before operations attributed their usage still counts on recovery.
 
-    Faking only this patch's answer records a history with no marker step for it; recovery takes the
-    unpatched path — record the delta when nothing changed on the shared usage while the unit ran —
-    and lands on the first run's total instead of dropping the delegate's usage.
+    Its result has no `usage_attributed`, so recovery counts it as the release that recorded it did: when nothing
+    changed on the run's usage while the unit ran. It lands on the first run's total, through the recorded steps.
     """
-    real_patch_async = DBOS.patch_async
-
-    async def before_the_unit_usage_patch(patch_name: str) -> bool:
-        if patch_name == 'pydantic_ai:unit_usage':
-            return False
-        return await real_patch_async(patch_name)
-
-    monkeypatch.setattr(DBOS, 'patch_async', before_the_unit_usage_patch)
     workflow_id = str(uuid.uuid4())
     _pre_patch_crash_armed.set()
     with SetWorkflowID(workflow_id):
         with pytest.raises(_ProcessCrash):
             await _pre_patch_op_workflow()
-    monkeypatch.undo()
+    assert _rewrite_as_recorded_before(workflow_id) == 1
+    steps = [s['function_name'] for s in await dbos.list_workflow_steps_async(workflow_id)]
+    assert steps == snapshot(
+        ['pre_patch_op_lead__capability__ask_one_unit_usage.ask', 'pre_patch_op_lead__model.request']
+    )
     recovered = await (await DBOS.resume_workflow_async(workflow_id)).get_result()
     assert recovered == snapshot('req=2 in=101 out=10 tools=0')
+    assert [s['function_name'] for s in await dbos.list_workflow_steps_async(workflow_id)] == steps
 
 
 def _nested_lead_model(messages: list[Any], info: AgentInfo) -> ModelResponse:

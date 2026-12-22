@@ -144,7 +144,6 @@ async def test_durable_delegate_runs_as_a_child_workflow(dbos: DBOS) -> None:
     child_name = 'dbos_delegator__function_toolset__sub_agents.call_tool__child_workflow'
     assert [step['function_name'] for step in steps] == [
         'DBOS.patch-pydantic_ai_harness.sub_agents.plain_delegation_in_unit',
-        'DBOS.patch-pydantic_ai:unit_usage',
         'DBOS.patch-pydantic_ai:child_workflow_usage',
         'dbos_delegator__model.request',
         child_name,
@@ -308,7 +307,6 @@ async def test_delegation_to_self_alongside_other_agents_survives_recovery(dbos:
     assert calls == ['lead', 'worker', 'lead', 'child', 'lead']
     steps = await dbos.list_workflow_steps_async(workflow_id)
     assert [step['function_name'] for step in steps] == [
-        'DBOS.patch-pydantic_ai:unit_usage',
         'subagents_mixed__model.request',
         'subagents_mixed__capability__sub_agents.delegate',
         'subagents_mixed__model.request',
@@ -325,8 +323,8 @@ async def test_delegation_to_self_alongside_other_agents_survives_recovery(dbos:
 async def test_user_disk_agent_is_refused_before_the_workflow_records_anything(dbos: DBOS, tmp_path: Path) -> None:
     """`agent_folders` adds the delegate toolset at run time, which DBOS refuses as the run is prepared.
 
-    So a definition file at `'user'` authority is never read in a workflow and nothing but the run's patch
-    probe is recorded: a workflow can't be recorded with or without such a read, and has nothing to replay.
+    So a definition file at `'user'` authority is never read in a workflow and no step is recorded: a workflow can't
+    be recorded with or without such a read, and has nothing to replay.
     """
     folder = tmp_path / '.agents' / 'agents'
     folder.mkdir(parents=True)
@@ -361,9 +359,7 @@ async def test_user_disk_agent_is_refused_before_the_workflow_records_anything(d
         pytest.raises(UserError, match='DynamicToolset cannot be added at runtime with DBOS'),
     ):
         await workflow()
-    assert [s['function_name'] for s in await dbos.list_workflow_steps_async(workflow_id)] == [
-        'DBOS.patch-pydantic_ai:unit_usage'
-    ]
+    assert await dbos.list_workflow_steps_async(workflow_id) == []
     assert calls == []
 
 
@@ -426,7 +422,6 @@ async def test_disk_refusal_keeps_only_the_skills_discovery_prefix(
     setup = control[: control.index('DBOS.patch-pydantic_ai:concurrent_units')]
     assert setup == [
         'DBOS.patch-pydantic_ai_harness.skills.operator_wins_name_clash',
-        'DBOS.patch-pydantic_ai:unit_usage',
         'capability__workspace.call',
         'capability__workspace.call',
     ]
@@ -463,7 +458,6 @@ async def test_plain_delegation_survives_recovery(dbos: DBOS) -> None:
     steps = await dbos.list_workflow_steps_async(workflow_id)
     assert [step['function_name'] for step in steps] == [
         'DBOS.patch-pydantic_ai_harness.sub_agents.plain_delegation_in_unit',
-        'DBOS.patch-pydantic_ai:unit_usage',
         'subagents_plain__model.request',
         'subagents_plain__capability__sub_agents.delegate',
         'subagents_plain__model.request',
@@ -502,7 +496,6 @@ async def test_a_plain_delegation_to_a_durable_delegate_records_its_steps_in_the
     steps = await dbos.list_workflow_steps_async(workflow_id)
     assert [step['function_name'] for step in steps] == [
         'DBOS.patch-pydantic_ai_harness.sub_agents.plain_delegation_in_unit',
-        'DBOS.patch-pydantic_ai:unit_usage',
         'subagents_durable_delegate__model.request',
         'durable_worker__model.request',
         'subagents_durable_delegate__model.request',

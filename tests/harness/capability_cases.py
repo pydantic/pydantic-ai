@@ -190,15 +190,9 @@ def _mcp_steps(toolset_id: str, *, instructions: bool = True) -> DurableSteps:
             'Call MCP Tool: search',
             *prefect_reads,
         ),
-        dbos=(
-            'DBOS.patch-pydantic_ai:unit_usage',
-            *tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
-        ),
+        dbos=tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
         temporal=tuple(f'mcp_server__{toolset_id}__{operation}' for operation in operations),
-        aws_lambda=(
-            'pydantic_ai:patch:pydantic_ai:unit_usage',
-            *tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
-        ),
+        aws_lambda=tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
         absurd=tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
         pgtask=tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
     )
@@ -520,13 +514,12 @@ CASES: dict[str, CapabilityCase] = {
         build=_skills,
         calls=CALLS['Skills'],
         durable_steps=DurableSteps(
-            dbos=(SKILLS_NAME_CLASH_STEP, 'DBOS.patch-pydantic_ai:unit_usage', *_workspace_steps(22)),
+            dbos=(SKILLS_NAME_CLASH_STEP, *_workspace_steps(22)),
             # Under Temporal, the tools' own workspace reads run inside their `call_tool` activities.
             temporal=(*('capability__workspace__call',) * 8, *('toolset__skills_lowered__call_tool',) * 2),
             prefect=(*('Capability: workspace.call',) * 8, 'Call Tool: list_skills', 'Call Tool: load_skill'),
             aws_lambda=(
                 LAMBDA_SKILLS_NAME_CLASH_STEP,
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 *('capability__workspace.call',) * 8,
                 'function_toolset__skills_lowered.call_tool:list_skills',
                 'function_toolset__skills_lowered.call_tool:load_skill',
@@ -554,7 +547,6 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             requests=('memory.write',),
             dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
                 'capability__memory.load_snapshot',
                 'capability__memory.write_memory',
                 'capability__memory.read_memory',
@@ -570,7 +562,6 @@ CASES: dict[str, CapabilityCase] = {
                 'Call Tool: delete_memory',
             ),
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__memory.load_snapshot',
                 'function_toolset__memory.call_tool:write_memory',
                 'function_toolset__memory.call_tool:read_memory',
@@ -647,7 +638,6 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             requests=('plan.set_items', 'plan.add_item'),
             dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
                 'capability__planning.read_plan',
                 'capability__planning.read_plan',
                 'capability__planning.set_items',
@@ -673,7 +663,6 @@ CASES: dict[str, CapabilityCase] = {
                 'Capability: planning.read_plan',
             ),
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__planning.read_plan',
                 'function_toolset__planning.call_tool:write_plan',
                 'capability__planning.read_plan',
@@ -719,10 +708,7 @@ CASES: dict[str, CapabilityCase] = {
         # Each request reads the clock and the counter before it's sent, and accrues its response after.
         durable_steps=DurableSteps(
             # Under DBOS, `get_spend` reads the clock and the counter in workflow code too.
-            dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
-                *(_spend_steps(*_SPEND_REQUEST, 'now', 'read', *_SPEND_REQUEST, separator='.')),
-            ),
+            dbos=_spend_steps(*_SPEND_REQUEST, 'now', 'read', *_SPEND_REQUEST, separator='.'),
             temporal=(
                 *_spend_steps(*_SPEND_REQUEST, separator='__'),
                 'toolset__spend__call_tool',
@@ -734,7 +720,6 @@ CASES: dict[str, CapabilityCase] = {
                 *(f'Capability: spend_limits.{operation}' for operation in _SPEND_REQUEST),
             ),
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
                 'function_toolset__spend.call_tool:get_spend',
                 *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
@@ -772,7 +757,6 @@ CASES: dict[str, CapabilityCase] = {
         # Every hook that records the run is a `durable_operation` that workflow code calls.
         durable_steps=DurableSteps(
             dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
                 'capability__step_persistence.registration_id',
                 'capability__step_persistence.register_run',
                 'capability__step_persistence.append_event',
@@ -821,7 +805,6 @@ CASES: dict[str, CapabilityCase] = {
                 'Capability: step_persistence.append_event',
             ),
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__step_persistence.registration_id',
                 'capability__step_persistence.register_run',
                 *('capability__step_persistence.append_event',) * 3,
@@ -892,18 +875,11 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['SummarizingCompaction'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
         durable_steps=DurableSteps(
-            dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
-                'capability__summarizing_compaction.summarize',
-            ),
+            dbos=('capability__summarizing_compaction.summarize',),
             temporal=('toolset__echo__call_tool', 'capability__summarizing_compaction__summarize'),
             requests=('model.unprompted_request',),
             prefect=('Call Tool: echo', 'Capability: summarizing_compaction.summarize'),
-            aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
-                'function_toolset__echo.call_tool:echo',
-                'capability__summarizing_compaction.summarize',
-            ),
+            aws_lambda=('function_toolset__echo.call_tool:echo', 'capability__summarizing_compaction.summarize'),
             absurd=('function_toolset__echo.call_tool:echo', 'capability__summarizing_compaction.summarize'),
             pgtask=('function_toolset__echo.call_tool:echo', 'capability__summarizing_compaction.summarize'),
         ),
@@ -930,7 +906,6 @@ CASES: dict[str, CapabilityCase] = {
         # The screen is a provider workspace, which DBOS creates under a replay-stable token, from workflow code.
         durable_steps=DurableSteps(
             dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
                 'DBOS.patch-pydantic_ai:replay_stable_workspace_token',
                 'ComputerUse_agent.workspace_create_token',
                 'capability__workspace.call',
@@ -949,7 +924,6 @@ CASES: dict[str, CapabilityCase] = {
                 'Capability: computer_use.call',
             ),
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__workspace.call',
                 'capability__computer_use.display_size',
                 'capability__computer_use.call',
@@ -989,7 +963,7 @@ CASES: dict[str, CapabilityCase] = {
             ),
         ),
         calls=CALLS['SystemReminders'],
-        durable_steps=replace(ECHO_STEPS, dbos=('DBOS.patch-pydantic_ai:unit_usage',)),
+        durable_steps=ECHO_STEPS,
         # A route that makes a request past the reminder's drops it from that request.
         moves_cache_prefix=REQUEST_SCOPED_PROMPT_DROPPED,
     ),
@@ -1003,14 +977,10 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['CompactOnRequest'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
         durable_steps=DurableSteps(
-            dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
-                'capability__summarizing_compaction.summarize',
-            ),
+            dbos=('capability__summarizing_compaction.summarize',),
             temporal=('toolset__compact_on_request__call_tool', 'capability__summarizing_compaction__summarize'),
             prefect=('Call Tool: compact_context', 'Capability: summarizing_compaction.summarize'),
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'function_toolset__compact_on_request.call_tool:compact_context',
                 'capability__summarizing_compaction.summarize',
             ),
@@ -1037,7 +1007,6 @@ CASES: dict[str, CapabilityCase] = {
             temporal=('toolset__prune_tool_results__call_tool',) * 2,
             prefect=('Call Tool: prune_tool_result',) * 2,
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'function_toolset__prune_tool_results.call_tool:prune_tool_result',
                 'function_toolset__prune_tool_results.call_tool:prune_tool_result',
             ),
@@ -1082,14 +1051,10 @@ CASES: dict[str, CapabilityCase] = {
             temporal=('toolset__sub_agents__call_tool',),
             dbos=(
                 'DBOS.patch-pydantic_ai_harness.sub_agents.plain_delegation_in_unit',
-                'DBOS.patch-pydantic_ai:unit_usage',
                 'capability__sub_agents.delegate',
             ),
             prefect=('Call Tool: delegate_task',),
-            aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
-                'function_toolset__sub_agents.call_tool:delegate_task',
-            ),
+            aws_lambda=('function_toolset__sub_agents.call_tool:delegate_task',),
             absurd=('function_toolset__sub_agents.call_tool:delegate_task',),
             pgtask=('function_toolset__sub_agents.call_tool:delegate_task',),
             requests=('sub_agents.helper',),
@@ -1127,16 +1092,10 @@ CASES: dict[str, CapabilityCase] = {
         ),
         durable_steps=DurableSteps(
             requests=('advisor.model',),
-            dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
-                'capability__advisor.consult',
-            ),
+            dbos=('capability__advisor.consult',),
             temporal=('toolset__advisor__call_tool',),
             prefect=('Call Tool: advisor',),
-            aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
-                'function_toolset__advisor.call_tool:advisor',
-            ),
+            aws_lambda=('function_toolset__advisor.call_tool:advisor',),
             absurd=('function_toolset__advisor.call_tool:advisor',),
             pgtask=('function_toolset__advisor.call_tool:advisor',),
         ),
@@ -1205,17 +1164,10 @@ CASES: dict[str, CapabilityCase] = {
         requires='pillow_heif',
         calls=CALLS['ConvertFiles'],
         durable_steps=DurableSteps(
-            dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
-                'capability__convert_files.convert',
-            ),
+            dbos=('capability__convert_files.convert',),
             temporal=('toolset__snapshot__call_tool', 'capability__convert_files__convert'),
             prefect=('Call Tool: snapshot', 'Capability: convert_files.convert'),
-            aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
-                'function_toolset__snapshot.call_tool:snapshot',
-                'capability__convert_files.convert',
-            ),
+            aws_lambda=('function_toolset__snapshot.call_tool:snapshot', 'capability__convert_files.convert'),
             absurd=('function_toolset__snapshot.call_tool:snapshot', 'capability__convert_files.convert'),
             pgtask=('function_toolset__snapshot.call_tool:snapshot', 'capability__convert_files.convert'),
         ),
@@ -1273,7 +1225,6 @@ CASES: dict[str, CapabilityCase] = {
             dbos=(
                 'DBOS.patch-pydantic_ai_harness.coder.bundled_skills',
                 SKILLS_NAME_CLASH_STEP,
-                'DBOS.patch-pydantic_ai:unit_usage',
                 *_workspace_steps(3),
                 _NESTED_AUTHORITY_PATCH_STEP,
                 *_workspace_steps(52),
@@ -1298,7 +1249,6 @@ CASES: dict[str, CapabilityCase] = {
             aws_lambda=(
                 'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
                 LAMBDA_SKILLS_NAME_CLASH_STEP,
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 *('capability__workspace.call',) * 3,
                 _NESTED_AUTHORITY_PATCH_UNIT,
                 *('capability__workspace.call',) * 6,
@@ -1375,7 +1325,6 @@ CASES: dict[str, CapabilityCase] = {
         ),
         durable_steps=DurableSteps(
             dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
                 'capability__workspace.call',
                 'capability__freehand_transcript.write_transcript',
                 *_workspace_steps(16),
@@ -1403,7 +1352,6 @@ CASES: dict[str, CapabilityCase] = {
                 'Capability: freehand_transcript.write_transcript',
             ),
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__workspace.call',
                 'capability__freehand_transcript.write_transcript',
                 'function_toolset__shell.call_tool:shell',
@@ -1538,11 +1486,10 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['DeduplicateFileReads'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
         durable_steps=DurableSteps(
-            dbos=('DBOS.patch-pydantic_ai:unit_usage', *_workspace_steps(8), COMPACTED_SIZE_STEP),
+            dbos=(*_workspace_steps(8), COMPACTED_SIZE_STEP),
             temporal=('capability__workspace__call', *('toolset__file_system__call_tool',) * 2),
             prefect=('Capability: workspace.call', 'Call Tool: read_file', 'Call Tool: read_file'),
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__workspace.call',
                 'function_toolset__file_system.call_tool:read_file',
                 'function_toolset__file_system.call_tool:read_file',
@@ -1591,7 +1538,7 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('one per `tools`; several scopes compose'),
         requires='stackone_defender',
         calls=CALLS['PromptInjectionDefender'],
-        durable_steps=replace(ECHO_STEPS, dbos=('DBOS.patch-pydantic_ai:unit_usage',)),
+        durable_steps=ECHO_STEPS,
     ),
     'StreamGuardrail': CapabilityCase(
         Anonymous('several guards is the design'),
@@ -1600,7 +1547,7 @@ CASES: dict[str, CapabilityCase] = {
     'ToolGuardrail': CapabilityCase(
         Anonymous('several guards is the design'),
         calls=CALLS['ToolGuardrail'],
-        durable_steps=replace(ECHO_STEPS, dbos=('DBOS.patch-pydantic_ai:unit_usage',)),
+        durable_steps=ECHO_STEPS,
     ),
     'ToolCallJudge': CapabilityCase(
         Anonymous('one per risk question; stacked judges must all allow a call'),
@@ -1615,11 +1562,10 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['Permissions'],
         # `write_file` runs in the workflow, and the denied push never reaches its activity.
         durable_steps=DurableSteps(
-            dbos=('DBOS.patch-pydantic_ai:unit_usage', *(_workspace_steps(9))),
+            dbos=_workspace_steps(9),
             temporal=(*('capability__workspace__call',) * 8, 'toolset__shell__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: write_file', 'Call Tool: run_command'),
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__workspace.call',
                 'function_toolset__file_system.call_tool:write_file',
                 'function_toolset__shell.call_tool:run_command',
@@ -1647,10 +1593,7 @@ CASES: dict[str, CapabilityCase] = {
             dbos=(),
             temporal=('toolset__plan_mode__call_tool',),
             prefect=('Call Tool: exit_plan_mode',),
-            aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
-                'function_toolset__plan_mode.call_tool:exit_plan_mode',
-            ),
+            aws_lambda=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
             absurd=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
             pgtask=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
         ),
@@ -1662,10 +1605,7 @@ CASES: dict[str, CapabilityCase] = {
             dbos=(),
             temporal=('toolset__plan_mode__call_tool',),
             prefect=('Call Tool: exit_plan_mode',),
-            aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
-                'function_toolset__plan_mode.call_tool:exit_plan_mode',
-            ),
+            aws_lambda=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
             absurd=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
             pgtask=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
         ),
@@ -1699,12 +1639,7 @@ CASES: dict[str, CapabilityCase] = {
         # `src/.git` to tell a submodule or clone apart.
         durable_steps=DurableSteps(
             streams=True,
-            dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
-                'capability__workspace.call',
-                _NESTED_AUTHORITY_PATCH_STEP,
-                *_workspace_steps(29),
-            ),
+            dbos=('capability__workspace.call', _NESTED_AUTHORITY_PATCH_STEP, *_workspace_steps(29)),
             temporal=(
                 *('capability__workspace__call',) * 16,
                 'toolset__file_system__call_tool',
@@ -1716,7 +1651,6 @@ CASES: dict[str, CapabilityCase] = {
                 *('Capability: workspace.call',) * 10,
             ),
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__workspace.call',
                 _NESTED_AUTHORITY_PATCH_UNIT,
                 *('capability__workspace.call',) * 15,
@@ -1800,18 +1734,11 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: TrajectoryJudge(model=TestModel()),
         calls=CALLS['TrajectoryJudge'],
         durable_steps=DurableSteps(
-            dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
-                'capability__trajectory_judge.evaluate',
-            ),
+            dbos=('capability__trajectory_judge.evaluate',),
             temporal=('toolset__echo__call_tool', 'capability__trajectory_judge__evaluate'),
             requests=('trajectory_judge.evaluate',),
             prefect=('Call Tool: echo', 'Capability: trajectory_judge.evaluate'),
-            aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
-                'function_toolset__echo.call_tool:echo',
-                'capability__trajectory_judge.evaluate',
-            ),
+            aws_lambda=('function_toolset__echo.call_tool:echo', 'capability__trajectory_judge.evaluate'),
             absurd=('function_toolset__echo.call_tool:echo', 'capability__trajectory_judge.evaluate'),
             pgtask=('function_toolset__echo.call_tool:echo', 'capability__trajectory_judge.evaluate'),
         ),
@@ -1871,7 +1798,7 @@ CASES: dict[str, CapabilityCase] = {
         build=_workspace(FileSystem),
         calls=CALLS['FileSystem'],
         durable_steps=DurableSteps(
-            dbos=('DBOS.patch-pydantic_ai:unit_usage', *(_workspace_steps(17))),
+            dbos=_workspace_steps(17),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
             temporal=(*('capability__workspace__call',) * 14, 'toolset__file_system__call_tool'),
             prefect=(
@@ -1881,7 +1808,6 @@ CASES: dict[str, CapabilityCase] = {
                 'Call Tool: read_file',
             ),
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__workspace.call',
                 'function_toolset__file_system.call_tool:write_file',
                 'function_toolset__file_system.call_tool:edit_file',
@@ -1917,11 +1843,7 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['AskUser'],
         # The answer is an external event the run waits for, which the answerer sends from the `ask` operation.
         durable_steps=DurableSteps(
-            dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
-                'external_event.ask_user_question',
-                'external_event.ask_user_question.ask',
-            ),
+            dbos=('external_event.ask_user_question', 'external_event.ask_user_question.ask'),
             temporal=('toolset__ask_user__call_tool', 'capability__ask_user__ask'),
             prefect=(
                 'Call Tool: ask_user_question',
@@ -1929,7 +1851,6 @@ CASES: dict[str, CapabilityCase] = {
                 'external_event.ask_user_question.ask',
             ),
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'function_toolset__ask_user.call_tool:ask_user_question',
                 'external_event.ask_user_question.ask',
             ),
@@ -1972,14 +1893,10 @@ CASES: dict[str, CapabilityCase] = {
         build=_workspace(Shell),
         calls=CALLS['Shell'],
         durable_steps=DurableSteps(
-            dbos=('DBOS.patch-pydantic_ai:unit_usage', *(_workspace_steps(2))),
+            dbos=_workspace_steps(2),
             temporal=('capability__workspace__call', 'toolset__shell__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: run_command'),
-            aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
-                'capability__workspace.call',
-                'function_toolset__shell.call_tool:run_command',
-            ),
+            aws_lambda=('capability__workspace.call', 'function_toolset__shell.call_tool:run_command'),
             absurd=('capability__workspace.call', 'function_toolset__shell.call_tool:run_command'),
             pgtask=('capability__workspace.call', 'function_toolset__shell.call_tool:run_command'),
         ),
@@ -1994,7 +1911,6 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             requests=('store.write', 'store.list_all', 'store.disable'),
             dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
                 'capability__workspace.call',
                 'capability__capability_creation.absolute_directory',
                 'capability__workspace.call',
@@ -2050,7 +1966,6 @@ CASES: dict[str, CapabilityCase] = {
                 'Call Tool: disable_authored_capability',
             ),
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__workspace.call',
                 'capability__capability_creation.absolute_directory',
                 'capability__workspace.call',
@@ -2116,7 +2031,6 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['DynamicOutput'],
         durable_steps=DurableSteps(
             dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
                 'capability__workspace.call',
                 'capability__dynamic_output.absolute_directory',
                 'capability__workspace.call',
@@ -2176,7 +2090,6 @@ CASES: dict[str, CapabilityCase] = {
                 'Capability: dynamic_output.deactivate',
             ),
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__workspace.call',
                 'capability__dynamic_output.absolute_directory',
                 'capability__workspace.call',
@@ -2248,14 +2161,10 @@ CASES: dict[str, CapabilityCase] = {
         # The engines other than DBOS refused it before its run copies shared one toolset, so no earlier history records
         # these names.
         durable_steps=DurableSteps(
-            dbos=('DBOS.patch-pydantic_ai:unit_usage', *(_workspace_steps(2))),
+            dbos=_workspace_steps(2),
             temporal=('capability__workspace__call', 'toolset__pydantic_ai_docs__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: read_pyai_docs'),
-            aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
-                'capability__workspace.call',
-                'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs',
-            ),
+            aws_lambda=('capability__workspace.call', 'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs'),
             absurd=('capability__workspace.call', 'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs'),
             pgtask=('capability__workspace.call', 'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs'),
         ),
@@ -2283,14 +2192,10 @@ CASES: dict[str, CapabilityCase] = {
         build=_workspace(Macroscope),
         calls=CALLS['Macroscope'],
         durable_steps=DurableSteps(
-            dbos=('DBOS.patch-pydantic_ai:unit_usage', *(_workspace_steps(2))),
+            dbos=_workspace_steps(2),
             temporal=('capability__workspace__call', 'toolset__macroscope__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: run_macroscope_review'),
-            aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
-                'capability__workspace.call',
-                'function_toolset__macroscope.call_tool:run_macroscope_review',
-            ),
+            aws_lambda=('capability__workspace.call', 'function_toolset__macroscope.call_tool:run_macroscope_review'),
             absurd=('capability__workspace.call', 'function_toolset__macroscope.call_tool:run_macroscope_review'),
             pgtask=('capability__workspace.call', 'function_toolset__macroscope.call_tool:run_macroscope_review'),
         ),
@@ -2306,16 +2211,10 @@ CASES: dict[str, CapabilityCase] = {
         ),
         durable_steps=DurableSteps(
             requests=('aws_cli',),
-            dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
-                'capability__localstack.aws_cli',
-            ),
+            dbos=('capability__localstack.aws_cli',),
             temporal=('toolset__localstack__call_tool',),
             prefect=('Call Tool: aws_cli',),
-            aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
-                'function_toolset__localstack.call_tool:aws_cli',
-            ),
+            aws_lambda=('function_toolset__localstack.call_tool:aws_cli',),
             absurd=('function_toolset__localstack.call_tool:aws_cli',),
             pgtask=('function_toolset__localstack.call_tool:aws_cli',),
         ),
@@ -2381,7 +2280,7 @@ CASES: dict[str, CapabilityCase] = {
         ),
         calls=CALLS['CodeMode'],
         # Runs non-eager, as every durable engine turns eager execution off, so #14498 isn't measured here.
-        durable_steps=replace(ECHO_STEPS, dbos=('DBOS.patch-pydantic_ai:unit_usage',)),
+        durable_steps=ECHO_STEPS,
     ),
     'IPythonCodeMode': CapabilityCase(
         Collides('`run_code` is reserved, so a second one is rejected by name'),
@@ -2424,14 +2323,10 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls((('smart_search', {'query': 'parse the config'}),), build=_smart_search),
         durable_steps=DurableSteps(
             requests=('smart_search.judge',),
-            dbos=('DBOS.patch-pydantic_ai:unit_usage', *_workspace_steps(6), 'capability__smart_search.judge'),
+            dbos=(*_workspace_steps(6), 'capability__smart_search.judge'),
             temporal=('capability__workspace__call', 'toolset__smart_search__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: smart_search'),
-            aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
-                'capability__workspace.call',
-                'function_toolset__smart_search.call_tool:smart_search',
-            ),
+            aws_lambda=('capability__workspace.call', 'function_toolset__smart_search.call_tool:smart_search'),
             absurd=('capability__workspace.call', 'function_toolset__smart_search.call_tool:smart_search'),
             pgtask=('capability__workspace.call', 'function_toolset__smart_search.call_tool:smart_search'),
         ),
@@ -2460,17 +2355,11 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['WorkLog'],
         # The answer's text is recorded after the last request, from workflow code.
         durable_steps=DurableSteps(
-            dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
-                'capability__work_log.search',
-                'capability__work_log.read',
-                'capability__work_log.append',
-            ),
+            dbos=('capability__work_log.search', 'capability__work_log.read', 'capability__work_log.append'),
             temporal=(*('toolset__work_log__call_tool',) * 2, 'capability__work_log__append'),
             requests=('work_log.read[1:]', 'work_log.read[1:2]'),
             prefect=('Call Tool: search_work_log', 'Call Tool: read_work_log', 'Capability: work_log.append'),
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'function_toolset__work_log.call_tool:search_work_log',
                 'function_toolset__work_log.call_tool:read_work_log',
                 'capability__work_log.append',
@@ -2499,16 +2388,10 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['ConversationSearch'],
         durable_steps=DurableSteps(
             requests=('history.list_runs',),
-            dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
-                'capability__conversation_search.search',
-            ),
+            dbos=('capability__conversation_search.search',),
             temporal=('toolset__conversation-search__call_tool',),
             prefect=('Call Tool: search_conversation_history',),
-            aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
-                'function_toolset__conversation-search.call_tool:search_conversation_history',
-            ),
+            aws_lambda=('function_toolset__conversation-search.call_tool:search_conversation_history',),
             absurd=('function_toolset__conversation-search.call_tool:search_conversation_history',),
             pgtask=('function_toolset__conversation-search.call_tool:search_conversation_history',),
         ),
@@ -2525,18 +2408,10 @@ CASES: dict[str, CapabilityCase] = {
         ),
         durable_steps=DurableSteps(
             requests=('exa_agent.create', 'exa_agent.poll'),
-            dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
-                'capability__exa_agent.create_run',
-                'capability__exa_agent.resolve_run',
-            ),
+            dbos=('capability__exa_agent.create_run', 'capability__exa_agent.resolve_run'),
             temporal=('toolset__exa_agent__call_tool', 'capability__exa_agent__resolve_run'),
             prefect=('Call Tool: exa_agent', 'Capability: exa_agent.resolve_run'),
-            aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
-                'function_toolset__exa_agent.call_tool:exa_agent',
-                'capability__exa_agent.resolve_run',
-            ),
+            aws_lambda=('function_toolset__exa_agent.call_tool:exa_agent', 'capability__exa_agent.resolve_run'),
             absurd=('function_toolset__exa_agent.call_tool:exa_agent', 'capability__exa_agent.resolve_run'),
             pgtask=('function_toolset__exa_agent.call_tool:exa_agent', 'capability__exa_agent.resolve_run'),
         ),
@@ -2569,7 +2444,6 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             requests=('exa.search.None', 'exa.get_contents', 'exa.search.deep'),
             dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
                 'capability__exa_search.web_search',
                 'capability__exa_search.get_page',
                 'capability__exa_search.deep_search',
@@ -2577,7 +2451,6 @@ CASES: dict[str, CapabilityCase] = {
             temporal=('toolset__exa_search__call_tool',) * 3,
             prefect=('Call Tool: web_search', 'Call Tool: get_page', 'Call Tool: deep_search'),
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'function_toolset__exa_search.call_tool:web_search',
                 'function_toolset__exa_search.call_tool:get_page',
                 'function_toolset__exa_search.call_tool:deep_search',
@@ -2617,7 +2490,6 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             requests=('you.answer', 'you.research', 'you.finance_research'),
             dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
                 'capability__you_research.answer',
                 'capability__you_research.research',
                 'capability__you_research.finance_research',
@@ -2625,7 +2497,6 @@ CASES: dict[str, CapabilityCase] = {
             temporal=('toolset__you_research__call_tool',) * 3,
             prefect=('Call Tool: answer', 'Call Tool: research', 'Call Tool: finance_research'),
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'function_toolset__you_research.call_tool:answer',
                 'function_toolset__you_research.call_tool:research',
                 'function_toolset__you_research.call_tool:finance_research',
@@ -2655,15 +2526,10 @@ CASES: dict[str, CapabilityCase] = {
         ),
         durable_steps=DurableSteps(
             requests=('you.search', 'you.contents'),
-            dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
-                'capability__you_search.web_search',
-                'capability__you_search.get_page',
-            ),
+            dbos=('capability__you_search.web_search', 'capability__you_search.get_page'),
             temporal=('toolset__you_search__call_tool',) * 2,
             prefect=('Call Tool: web_search', 'Call Tool: get_page'),
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'function_toolset__you_search.call_tool:web_search',
                 'function_toolset__you_search.call_tool:get_page',
             ),
@@ -2687,15 +2553,10 @@ CASES: dict[str, CapabilityCase] = {
             build=lambda _: [FirecrawlSearch(client=FirecrawlClient())],
         ),
         durable_steps=DurableSteps(
-            dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
-                'capability__firecrawl_search.web_search',
-                'capability__firecrawl_search.get_page',
-            ),
+            dbos=('capability__firecrawl_search.web_search', 'capability__firecrawl_search.get_page'),
             temporal=('toolset__firecrawl_search__call_tool',) * 2,
             prefect=('Call Tool: web_search', 'Call Tool: get_page'),
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'function_toolset__firecrawl_search.call_tool:web_search',
                 'function_toolset__firecrawl_search.call_tool:get_page',
             ),
@@ -2727,15 +2588,10 @@ CASES: dict[str, CapabilityCase] = {
         ),
         durable_steps=DurableSteps(
             requests=('keenable.search', 'keenable.fetch'),
-            dbos=(
-                'DBOS.patch-pydantic_ai:unit_usage',
-                'capability__keenable_search.web_search',
-                'capability__keenable_search.get_page',
-            ),
+            dbos=('capability__keenable_search.web_search', 'capability__keenable_search.get_page'),
             temporal=('toolset__keenable_search__call_tool',) * 2,
             prefect=('Call Tool: web_search', 'Call Tool: get_page'),
             aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'function_toolset__keenable_search.call_tool:web_search',
                 'function_toolset__keenable_search.call_tool:get_page',
             ),

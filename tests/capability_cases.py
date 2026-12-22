@@ -488,10 +488,7 @@ def _no_op_tool() -> str:
 ECHO_STEPS = DurableSteps(
     temporal=('toolset__echo__call_tool',),
     prefect=('Call Tool: echo',),
-    aws_lambda=(
-        'pydantic_ai:patch:pydantic_ai:unit_usage',
-        'function_toolset__echo.call_tool:echo',
-    ),
+    aws_lambda=('function_toolset__echo.call_tool:echo',),
     absurd=('function_toolset__echo.call_tool:echo',),
     pgtask=('function_toolset__echo.call_tool:echo',),
 )
@@ -791,14 +788,10 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['MCP'],
         # The server's instructions are left out, as `include_instructions` is off by default.
         durable_steps=DurableSteps(
-            dbos=('DBOS.patch-pydantic_ai:unit_usage', 'mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
+            dbos=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
             temporal=('mcp_server__extra__get_tools', 'mcp_server__extra__call_tool'),
             prefect=('Get MCP Tools: extra', 'Call MCP Tool: extra_tool'),
-            aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
-                'mcp_server__extra.get_tools',
-                'mcp_server__extra.call_tool',
-            ),
+            aws_lambda=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
             absurd=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
             pgtask=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
         ),
@@ -856,11 +849,7 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             temporal=ECHO_STEPS.temporal,
             prefect=('Model Request: conformance:fallback', *ECHO_STEPS.prefect),
-            aws_lambda=(
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
-                'model.request.conformance:fallback',
-                *ECHO_STEPS.aws_lambda[1:],
-            ),
+            aws_lambda=('model.request.conformance:fallback', *ECHO_STEPS.aws_lambda),
             absurd=('model.request.conformance:fallback', *ECHO_STEPS.absurd),
             pgtask=('model.request.conformance:fallback', *ECHO_STEPS.pgtask),
         ),

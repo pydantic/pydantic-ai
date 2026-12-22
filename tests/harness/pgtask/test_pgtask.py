@@ -347,10 +347,7 @@ class TestReplay:
 
         assert outputs == ['ok', 'ok']
         assert counter['calls'] == 1
-        assert list(await checkpoints(pgtask_db, task_id)) == [
-            ('pydantic_ai:patch:pydantic_ai:unit_usage', 0),
-            ('crash__model.request', 0),
-        ]
+        assert list(await checkpoints(pgtask_db, task_id)) == [('crash__model.request', 0)]
 
     async def test_run_identity_is_stable_across_attempts(self, pgtask_db: PGTaskDatabase) -> None:
         seen: list[tuple[str | None, str | None]] = []
@@ -557,7 +554,6 @@ class TestReplay:
         assert tool_calls['calls'] == 1
         assert list(await checkpoints(pgtask_db, task_id)) == snapshot(
             [
-                ('pydantic_ai:patch:pydantic_ai:unit_usage', 0),
                 ('d__dynamic_toolset__dyn.get_tools', 0),
                 ('d__model.request', 0),
                 ('d__dynamic_toolset__dyn.call_tool:greet', 0),
@@ -618,11 +614,7 @@ class TestReplay:
 
         assert outputs == ['primary', 'cheap'] * 2
         assert primary['calls'] == cheap['calls'] == 1
-        assert list(await checkpoints(pgtask_db, task_id)) == [
-            ('pydantic_ai:patch:pydantic_ai:unit_usage', 0),
-            ('a__model.request', 0),
-            ('a__model.request.cheap', 0),
-        ]
+        assert list(await checkpoints(pgtask_db, task_id)) == [('a__model.request', 0), ('a__model.request.cheap', 0)]
 
     async def test_diverged_replay_fails_the_run(self, pgtask_db: PGTaskDatabase) -> None:
         # The retry selects a model whose steps are not checkpointed, as after a deploy that changed it, and
@@ -741,10 +733,7 @@ class TestReplay:
             await agent.run('hi')
 
         task_id = await run_in_task(pgtask_db, body)
-        assert list(await checkpoints(pgtask_db, task_id)) == [
-            ('pydantic_ai:patch:pydantic_ai:unit_usage', 0),
-            ('strdef__model.request', 0),
-        ]
+        assert list(await checkpoints(pgtask_db, task_id)) == [('strdef__model.request', 0)]
 
     async def test_two_runs_in_one_task_take_successive_occurrences(self, pgtask_db: PGTaskDatabase) -> None:
         counter = {'calls': 0}
@@ -757,11 +746,7 @@ class TestReplay:
         task_id = await run_in_task(pgtask_db, body, attempts=2)
 
         assert counter['calls'] == 2
-        assert list(await checkpoints(pgtask_db, task_id)) == [
-            ('pydantic_ai:patch:pydantic_ai:unit_usage', 0),
-            ('a__model.request', 0),
-            ('a__model.request', 1),
-        ]
+        assert list(await checkpoints(pgtask_db, task_id)) == [('a__model.request', 0), ('a__model.request', 1)]
 
     async def test_same_toolset_instance_in_two_places_is_wrapped_once(self, pgtask_db: PGTaskDatabase) -> None:
         # Both mounts checkpoint through the one wrapper, so the two calls take successive occurrences
@@ -971,10 +956,7 @@ class TestStreaming:
         task_id = await run_in_task(pgtask_db, body, attempts=2)
 
         assert counter['calls'] == 1
-        assert list(await checkpoints(pgtask_db, task_id)) == [
-            ('pydantic_ai:patch:pydantic_ai:unit_usage', 0),
-            ('a__model.request_stream', 0),
-        ]
+        assert list(await checkpoints(pgtask_db, task_id)) == [('a__model.request_stream', 0)]
 
     async def test_iter(self, pgtask_db: PGTaskDatabase) -> None:
         agent = Agent(_make_model(), name='a', capabilities=[PGTaskDurability()])
@@ -987,10 +969,7 @@ class TestStreaming:
             assert run.result.output == 'ok'
 
         task_id = await run_in_task(pgtask_db, body)
-        assert list(await checkpoints(pgtask_db, task_id)) == [
-            ('pydantic_ai:patch:pydantic_ai:unit_usage', 0),
-            ('a__model.request', 0),
-        ]
+        assert list(await checkpoints(pgtask_db, task_id)) == [('a__model.request', 0)]
 
 
 class TestToolResults:
@@ -1113,7 +1092,6 @@ class TestCrashMidRun:
 
         assert model_calls['calls'] == tool_attempts['calls'] == 2
         assert list(await checkpoints(pgtask_db, task_id)) == [
-            ('pydantic_ai:patch:pydantic_ai:unit_usage', 0),
             ('crash__model.request', 0),
             ('crash__function_toolset__tools.call_tool:flaky', 0),
             ('crash__model.request', 1),
@@ -1280,7 +1258,7 @@ class TestParallelExecutionMode:
 
         task_id = await run_in_task(pgtask_db, body)
         assert requests == {'calls': 0}
-        assert await checkpoints(pgtask_db, task_id) == {('pydantic_ai:patch:pydantic_ai:unit_usage', 0): True}
+        assert await checkpoints(pgtask_db, task_id) == {}
         assert [str(error) for error in errors] == snapshot(
             [
                 "`BackgroundTools` cannot run 'research' in the background under pgtask with tools running concurrently: "
@@ -1350,7 +1328,6 @@ class TestMcp:
 
         # Step names are what a replay looks checkpoints up by, so they must not drift across releases.
         assert list(await checkpoints(pgtask_db, task_id)) == [
-            ('pydantic_ai:patch:pydantic_ai:unit_usage', 0),
             ('calc__mcp_server__calc.get_tools', 0),
             ('calc__model.request', 0),
             ('calc__mcp_server__calc.call_tool', 0),
@@ -1454,7 +1431,6 @@ class TestDurableSleep:
         assert outputs == ['ready']
         assert (model.requests, model.cancelled) == (3, [])
         assert list(await checkpoints(pgtask_db, task_id)) == [
-            ('pydantic_ai:patch:pydantic_ai:unit_usage', 0),
             ('a__model.request', 0),
             ('a__sleep', 0),
             ('a__model.request', 1),
@@ -1500,7 +1476,7 @@ class TestRetryAfter:
         task_id = await run_in_task(pgtask_db, body, attempts=1)
 
         assert counter['calls'] == 1
-        assert await checkpoints(pgtask_db, task_id) == {('pydantic_ai:patch:pydantic_ai:unit_usage', 0): True}
+        assert await checkpoints(pgtask_db, task_id) == {}
 
 
 class TestExecutionAttempt:

@@ -141,10 +141,7 @@ class FakeDurableContext:
             return FakeCallback(recorded)
 
         operation = Operation(
-            name=name,
-            status='started',
-            callback_id=f'callback-{sum(op.callback_id is not None for op in self.operations) + 1}',
-            callback_config=config,
+            name=name, status='started', callback_id=f'callback-{len(self.operations)}', callback_config=config
         )
         self.operations.append(operation)
         return FakeCallback(operation)

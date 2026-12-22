@@ -32,7 +32,6 @@ from pydantic_ai.capabilities.abstract import AbstractCapability, WrapRunHandler
 from pydantic_ai.durable_exec._base import (
     REJECTED_EVENT_DISPATCH_PATCH,
     RUN_STREAM_DEFERRED_HANDLERS_PATCH,
-    UNIT_USAGE_PATCH,
     BaseDurabilityCapability,
     UnitRunner,
     capability_selects_child_workflow,
@@ -328,16 +327,6 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
 
     async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
         return not self.in_durable_context or await refuses_output_while_pending(in_tool=ctx.tool_call_id is not None)
-
-    def _child_workflow_key(self) -> str | None:
-        return 'dbos'
-
-    def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
-        # A run that dispatches tool calls as units of its own records their usage here too, which
-        # `isolates_tool_calls` cannot yet see at run start: the workspace attaches later.
-        return super()._needs_replay_patch(ctx, patch_id) or (
-            patch_id == UNIT_USAGE_PATCH and self._concurrent_unit_workflow is not None
-        )
 
     async def _patched(self, patch_id: str) -> bool:
         # `RunDurability._patched` only asks from workflow code. `DBOS.patch_async` looks at the step position the

@@ -95,16 +95,11 @@ def test_the_run_suspends_until_the_decision_and_resumes_from_the_journal() -> N
     first = approvals.suspend()
 
     assert first.step_names == snapshot(
-        [
-            'pydantic_ai:patch:pydantic_ai:unit_usage',
-            'a__model.request',
-            'a__external_event.deferred_tool_calls',
-            'a__external_event.deferred_tool_calls.ask',
-        ]
+        ['a__model.request', 'a__external_event.deferred_tool_calls', 'a__external_event.deferred_tool_calls.ask']
     )
     assert approvals.asked == [('callback-1', ['call-1'])]
     assert approvals.deleted == []
-    callback = first.operations[2]
+    callback = first.operations[1]
     assert callback.callback_config is not None
     assert callback.callback_config.timeout_seconds == 1800
 
@@ -176,7 +171,7 @@ def test_no_timeout_and_the_base_step_config_reach_the_callback() -> None:
 
     first = approvals.suspend()
 
-    callback, ask = first.operations[2], first.operations[3]
+    callback, ask = first.operations[1], first.operations[2]
     assert callback.callback_config is not None
     assert callback.callback_config.timeout_seconds == 0
     assert ask.config is not None
@@ -186,7 +181,7 @@ def test_no_timeout_and_the_base_step_config_reach_the_callback() -> None:
 def test_a_sub_second_timeout_rounds_up_to_a_whole_second() -> None:
     first = Approvals(timeout=timedelta(milliseconds=1500)).suspend()
 
-    callback = first.operations[2]
+    callback = first.operations[1]
     assert callback.callback_config is not None
     assert callback.callback_config.timeout_seconds == 2
 
@@ -262,7 +257,6 @@ def test_event_stream_handler_steps_and_the_wait_replay_in_order() -> None:
     names = first.step_names
     assert names == snapshot(
         [
-            'pydantic_ai:patch:pydantic_ai:unit_usage',
             'a__model.request_stream',
             'a__event_stream_handler',
             'a__event_stream_handler',
@@ -307,7 +301,6 @@ def test_an_answer_from_ask_is_recorded_and_the_run_continues_without_suspending
     assert run_durable(lambda: agent.run('clean up'), context=first).output == 'success: deleted a.txt'
     assert first.step_names == snapshot(
         [
-            'pydantic_ai:patch:pydantic_ai:unit_usage',
             'a__model.request',
             'a__external_event.deferred_tool_calls',
             'a__external_event.deferred_tool_calls.ask',
@@ -315,7 +308,7 @@ def test_an_answer_from_ask_is_recorded_and_the_run_continues_without_suspending
             'a__model.request',
         ]
     )
-    callback = first.operations[2]
+    callback = first.operations[1]
     assert callback.status == 'started', 'nothing waits on the callback once `ask` answered'
     assert asked == ['callback-1']
 
@@ -354,7 +347,6 @@ def test_an_ask_user_question_waits_on_a_callback_and_its_answer_replays() -> No
         run_durable(lambda: agent.run('tidy up'), context=first)
     assert first.step_names == snapshot(
         [
-            'pydantic_ai:patch:pydantic_ai:unit_usage',
             'a__model.request',
             'a__function_toolset__ask_user.call_tool:ask_user_question',
             'a__external_event.ask_user_question',
@@ -368,7 +360,7 @@ def test_an_ask_user_question_waits_on_a_callback_and_its_answer_replays() -> No
     result = run_durable(lambda: agent.run('tidy up'), context=resumed)
 
     assert json.loads(result.output) == {'Scope': ['All']}
-    assert tokens == ['callback-1'], 'replay does not hand the question on again'
+    assert tokens == ['callback-2'], 'replay does not hand the question on again'
 
 
 async def test_a_wait_outside_the_durable_execution_is_refused() -> None:

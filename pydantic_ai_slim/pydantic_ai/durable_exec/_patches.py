@@ -7,19 +7,12 @@ harness, that gate a change to the durable units a run records.
 from __future__ import annotations
 
 import sys
-from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .._run_context import RunContext
 
-__all__ = (
-    'WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH',
-    'clear_replay_patch_answers',
-    'default_sleep_records_timer',
-    'replay_patched',
-    'stored_replay_patched',
-)
+__all__ = ('WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH', 'default_sleep_records_timer', 'replay_patched')
 
 WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH = 'pydantic_ai:wrapper_relays_lowered_instructions'
 """Patch ID marking durable histories in which a wrapper states the lowered capabilities inside what it wraps.
@@ -42,30 +35,6 @@ def default_sleep_records_timer() -> bool:
     return workflow.in_workflow()
 
 
-_REPLAY_PATCH_ANSWERS: ContextVar[dict[tuple[str, str], bool]] = ContextVar(
-    'pydantic_ai.replay_patch_answers', default={}
-)
-
-
-def _patch_answer_key(ctx: RunContext[Any], patch_id: str) -> tuple[str, str]:
-    return (ctx.run_id or f'ctx:{id(ctx)}', patch_id)
-
-
-def clear_replay_patch_answers(ctx: RunContext[Any]) -> None:
-    """Forget this run's patch answers, as it starts asking its own. Nested runs keep the outer run's."""
-    run_key = ctx.run_id or f'ctx:{id(ctx)}'
-    _REPLAY_PATCH_ANSWERS.set({key: answer for key, answer in _REPLAY_PATCH_ANSWERS.get().items() if key[0] != run_key})
-
-
-def stored_replay_patched(ctx: RunContext[Any], patch_id: str) -> bool | None:
-    """The answer `replay_patched` already recorded for `patch_id` in this run, or `None` if never asked.
-
-    Lets code that must not probe mid-run — another step can start at that moment on DBOS — read the
-    answer the run recorded when it asked at its start, and take the old path when it never asked.
-    """
-    return _REPLAY_PATCH_ANSWERS.get().get(_patch_answer_key(ctx, patch_id))
-
-
 async def replay_patched(ctx: RunContext[Any], patch_id: str) -> bool:
     """Whether the run takes the code path a change identified by `patch_id` introduced.
 
@@ -74,6 +43,4 @@ async def replay_patched(ctx: RunContext[Any], patch_id: str) -> bool:
     durable unit, and on engines that can't tell such a run apart. The first call for a `patch_id` must come at the
     same point of the run every time, and not race other durable units: see `BaseDurabilityCapability._patched`.
     """
-    answer = await ctx.durability._patched(patch_id)  # pyright: ignore[reportPrivateUsage]
-    _REPLAY_PATCH_ANSWERS.set({**_REPLAY_PATCH_ANSWERS.get(), _patch_answer_key(ctx, patch_id): answer})
-    return answer
+    return await ctx.durability._patched(patch_id)  # pyright: ignore[reportPrivateUsage]

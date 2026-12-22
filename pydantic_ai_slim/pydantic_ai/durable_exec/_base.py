@@ -56,7 +56,6 @@ from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
     AgentNode,
     CapabilityOrdering,
-    DurableTraits,
     ValidatedToolArgs,
     WrapModelRequestHandler,
     WrapRunHandler,
@@ -164,13 +163,11 @@ from ._operation_backend import (
     DurableOperationBackend,
     RegisteredOperationBackend,
 )
-from ._patches import replay_patched, stored_replay_patched
 from ._runtime_toolsets import (
     all_tools_opt_out,
     cancellation_token_unsupported_error,
     realtime_in_container_error,
     reject_unsupported_runtime_toolsets,
-    runtime_toolset_kind,
 )
 from ._spec import DurabilityEngineSpec
 from ._toolset import (
@@ -192,6 +189,7 @@ from ._toolset import (
     run_args_validator,
     tool_call_side_effects,
     tool_call_usage_delta,
+    tool_call_usage_delta_unchecked,
     toolset_for_unit,
     unwrap_recorded_tool_call_result,
     unwrap_tool_call_result,
@@ -373,19 +371,6 @@ def _toolset_leaves(toolset: AbstractToolset[AgentDepsT]) -> list[AbstractToolse
     return leaves
 
 
-def _is_mcp_toolset(toolset: AbstractToolset[Any]) -> bool:
-    return runtime_toolset_kind(toolset) == 'mcp'
-
-
-def _unit_usage_leaf_kind(leaf: AbstractToolset[Any], key: str | None) -> str | None:
-    """The wrapped-toolset kind a construction leaf needs the unit-usage patch for, if any."""
-    if isinstance(leaf, DynamicToolset):
-        return 'dynamic'
-    if isinstance(leaf, FunctionToolset):
-        return None if all_tools_opt_out(leaf, key) else 'function'
-    return 'mcp' if _is_mcp_toolset(leaf) else None
-
-
 def _in_outermost_tier(capability: AbstractCapability[AgentDepsT]) -> bool:
     return any(
         (ordering := leaf.get_ordering()) is not None and ordering.position == 'outermost'
@@ -412,14 +397,6 @@ MODEL_RESPONSE_STREAM_EVENT_TYPES = get_union_args(ModelResponseStreamEvent)
 
 CHILD_WORKFLOW_USAGE_PATCH = 'pydantic_ai:child_workflow_usage'
 """Patch marker ID of the executions in which a run adds its tool calls' child workflow usage to its own."""
-
-UNIT_USAGE_PATCH = 'pydantic_ai:unit_usage'
-"""Patch marker ID of the executions in which a run adds the usage a durable unit recorded to its own.
-
-A unit always records the usage its context added; this marker only gates applying it, so a run recorded
-before it counts a unit's usage exactly as it did then. Later changes to how recorded usage is applied
-join behind this same marker rather than adding another.
-"""
 
 REJECTED_EVENT_DISPATCH_PATCH = 'pydantic_ai:rejected_event_dispatch'
 """Patch ID marking durable histories in which a `ModelResponseRejectedEvent` is handed to the `event_stream_handler`.
@@ -1272,6 +1249,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                         return CapabilityOperationResult(
                             value=operation_result,
                             usage_delta=recorded,
+                            usage_attributed=True,
                             side_effects=effects or None,
                         )
                     async with self._durable_model_scope(params.model_id, params.run_context) as (_, durable_ctx):
@@ -1286,7 +1264,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                         ):
                             note_unit_usage(durable_ctx.usage)
                             result = await call_declaration(declaration, recovered, params=semantic_params)
-                    return CapabilityOperationResult(value=result, usage_delta=recorded, side_effects=effects or None)
+                    return CapabilityOperationResult(
+                        value=result, usage_delta=recorded, usage_attributed=True, side_effects=effects or None
+                    )
 
                 operation = DurableOperation(
                     operation_id=CapabilityOperationId(capability_id, operation=operation_name),
@@ -1396,8 +1376,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         if not isinstance(model, Model):
             raise UserError('Durable capability operations require a non-realtime `Model` on `RunContext`.')
         model_id = ctx.model_id if ctx.model_id is not None else self._find_model_id(cast('Model[Any]', model))
-        patched = await self._unit_usage_patched(ctx)
-        usage_before = None if patched else copy.copy(ctx.usage)
+        usage_before = copy.copy(ctx.usage)
         with unit_bodies_run_here() as run_here, unit_usage_objects() as usage_objects:
             result = cast(
                 CapabilityOperationResult[Any],
@@ -1407,17 +1386,17 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             )
         await apply_unit_side_effects(ctx, result.side_effects, run_here=run_here)
         value = await self._operation_value(declaration, arguments, result.value, ctx)
-        if not patched:
-            # The path a run recorded before the patch takes, exactly as it did then: record the delta
-            # only when nothing changed on this object while the unit ran.
-            assert usage_before is not None
-            usage_delta = ctx.usage - usage_before
-            if not usage_delta.has_values() and not usage_delta.unmeasured_requests:
+        if result.usage_attributed and self._applies_unit_usage():
+            if self._should_record_operation_usage(result, usage_objects, ctx):
+                # Recorded, not incremented: the operation accumulated this delta across the durable
+                # boundary, where the activity's context can't reach the spans open back here. Recording it
+                # also credits it to any unit still running on this object, so that unit leaves it out.
                 _usage_attribution.record_usage(ctx.usage, result.usage_delta)
-        elif self._should_record_operation_usage(result, usage_objects, ctx):
-            # Recorded, not incremented: the operation accumulated this delta across the durable
-            # boundary, where the activity's context can't reach the spans open back here. Recording it
-            # also credits it to any unit still running on this object, so that unit leaves it out.
+            return value
+        # A result recorded before operations attributed their usage holds whatever changed on the usage object
+        # while the unit ran, counted as it was then: only when nothing changed on this object meanwhile.
+        usage_delta = ctx.usage - usage_before
+        if not usage_delta.has_values() and not usage_delta.unmeasured_requests:
             _usage_attribution.record_usage(ctx.usage, result.usage_delta)
         return value
 
@@ -2357,106 +2336,42 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         """
         effects = tool_call_side_effects(payload)
         await apply_unit_side_effects(ctx, effects, run_here=run_here)
-        if (
-            effects is not None
-            and effects.usage is not None
-            and not self._ran_on_live_usage(usage_objects, effects.execution_id, ctx)
-            and self._usage_stamp_matches(effects.usage_flow_run_id)
-            and await self._unit_usage_patched(ctx)
-        ):
+        usage_delta = tool_call_usage_delta(payload)
+        if usage_delta is not None and self._rolls_up_child_workflow_usage():
             # Not `record_usage`: like an in-process delegate's usage, it counts towards the run's totals without
-            # being what this run's own span reports. Adjusting it credits any unit still running on this
-            # object, so that unit leaves the applied change out of its own record. The next model request
-            # checks the limits, as in a plain run.
-            _usage_attribution.adjust_usage(ctx.usage, effects.usage)
-        if (usage_delta := tool_call_usage_delta(payload)) is not None and self._rolls_up_child_workflow_usage():
+            # being what this run's own span reports. Adjusting it credits any unit still running on this object,
+            # so that unit leaves the applied change out of its own record.
             _usage_attribution.adjust_usage(ctx.usage, usage_delta)
-            # Runs recorded before the unit-usage patch checked the limits here, as they arrive; patched runs
-            # leave the check to the next model request, as in a plain run.
-            if ctx.usage_limits is not None and not await self._unit_usage_patched(ctx):  # pragma: no branch
+            # A child's result from before the check moved to the next model request is checked right here, as
+            # it was when the run recorded it.
+            checked_here = not (tool_call_usage_delta_unchecked(payload) and self._applies_unit_usage())
+            if checked_here and ctx.usage_limits is not None:
                 ctx.usage_limits.check_tokens(ctx.usage)
                 ctx.usage_limits.check_cost(ctx.usage, warn_if_cost_unavailable=False)
+        elif (
+            effects is not None
+            # A child workflow's result never carries it: its `usage_delta` does.
+            and effects.usage is not None
+            and self._applies_unit_usage()
+            and not self._ran_on_live_usage(usage_objects, effects.execution_id, ctx)
+            and self._usage_stamp_matches(effects.usage_flow_run_id)
+        ):
+            # The next model request checks the limits, as in a plain run.
+            _usage_attribution.adjust_usage(ctx.usage, effects.usage)
         return self._unwrap_tool_result(payload)
 
-    def durable_traits(self) -> DurableTraits:
-        return DurableTraits(replay_patches=(UNIT_USAGE_PATCH,))
+    def _applies_unit_usage(self) -> bool:
+        """Whether the container applies the usage a durable unit's own context recorded in its result.
 
-    def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
-        # Asked before `for_run`, so it must rest on the agent's bound configuration alone: bound operations,
-        # construction toolsets this engine wraps in units, tool calls this engine dispatches as units, and
-        # delegates running as child workflows, whose recorded usage merges into the run. A run that can need
-        # none of that asks no marker and records no step for it.
-        if patch_id != UNIT_USAGE_PATCH:
-            return True
-        if self._bound_capability_operations or self.isolates_tool_calls(ctx):
-            return True
-        agent = ctx.agent if ctx.agent is not None else self._agent
-        if agent is None:
-            return True
-        key = self._child_workflow_key()
-        if key is not None:
-            selects_child_capability: list[bool] = []
-            agent.root_capability.apply(
-                lambda capability: selects_child_capability.append(capability_selects_child_workflow(capability, key))
-            )
-            if any(selects_child_capability):
-                return True
-        kinds = self._unit_usage_toolset_kinds(agent, key)
-        if kinds is None:
-            return True
-        if (wrapper_kinds := self._wrapper_toolset_kinds(key)) is None:
-            return True
-        return bool((kinds | wrapper_kinds) & self.engine_spec.wrapped_toolset_kinds)
+        A result says by itself whether it carries such usage: a tool call's in its side effects, a capability
+        operation's with `usage_attributed`. A result recorded before units did has neither, so the container
+        counts it as it did then, whatever recorded the rest of the run, and no run-wide marker is needed.
 
-    def _wrapper_toolset_kinds(self, key: str | None) -> set[str] | None:
-        """Kinds of leaves capabilities add via `get_wrapper_toolset`, or `None` when one selects a child workflow.
-
-        Registered when the agent bound, before any run asks its replay patches. Empty on engines that do
-        not record wrapper leaves: there their tools run inline, outside durable units, so no unit records
-        usage for the patch to apply.
+        `True` where the container and its units run the same release. An engine whose units can run on a worker
+        ahead of the container's, so a container from before the change may already have counted such a result its
+        own way, overrides this with a check that records no step.
         """
-        if not self._records_wrapper_toolset_leaves:
-            return set()
-        kinds: set[str] = set()
-        for ts_id in self._wrapper_toolset_leaf_ids:
-            leaf = self._toolsets_by_id[ts_id].wrapped
-            if isinstance(leaf, FunctionToolset) and key is not None and toolset_selects_child_workflow(leaf, key):
-                return None
-            if (kind := _unit_usage_leaf_kind(leaf, key)) is not None:
-                kinds.add(kind)
-        return kinds
-
-    def _unit_usage_toolset_kinds(self, agent: AbstractAgent[Any, Any], key: str | None) -> set[str] | None:
-        """Construction-toolset kinds needing the patch, or `None` when a leaf runs as a child workflow."""
-        kinds: set[str] = set()
-        for toolset in construction_toolsets(agent):
-            for leaf in _toolset_leaves(toolset):
-                if isinstance(leaf, FunctionToolset) and key is not None and toolset_selects_child_workflow(leaf, key):
-                    return None
-                if (kind := _unit_usage_leaf_kind(leaf, key)) is not None:
-                    kinds.add(kind)
-        return kinds
-
-    async def _unit_usage_patched(self, ctx: RunContext[AgentDepsT]) -> bool:
-        """Whether this run applies the usage its durable units recorded.
-
-        The answer the run recorded at its start (see `durable_traits`): on engines whose probe records a
-        step, asking again mid-run could race another step starting, so a run that never asked at its start
-        takes the unpatched path. Engines whose probe records nothing may still ask.
-        """
-        if (stored := stored_replay_patched(ctx, UNIT_USAGE_PATCH)) is not None:
-            return stored
-        if self._may_reask_unit_usage_patch():
-            return await replay_patched(ctx, UNIT_USAGE_PATCH)
-        return False
-
-    def _may_reask_unit_usage_patch(self) -> bool:
-        """Whether asking the unit-usage patch again mid-run records nothing on this engine."""
-        return False
-
-    def _child_workflow_key(self) -> str | None:
-        """The tool metadata key selecting this engine's child workflows, if it has them."""
-        return None
+        return True
 
     def _unit_includes_unrecorded(self, caller_ctx: RunContext[Any], durable_ctx: RunContext[Any]) -> bool:
         """Whether a unit on `durable_ctx` may claim the change to its usage that nobody recorded.

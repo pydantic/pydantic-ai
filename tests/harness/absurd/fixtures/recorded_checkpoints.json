@@ -142,8 +142,7 @@
           "tool_call_id": "c5"
         }
       ]
-    },
-    "pydantic_ai:patch:pydantic_ai:unit_usage": true
+    }
   },
   "with_retry": {
     "analyst__mcp_server__calc.get_tools": {
@@ -312,8 +311,7 @@
           "tool_call_id": "c5"
         }
       ]
-    },
-    "pydantic_ai:patch:pydantic_ai:unit_usage": true
+    }
   },
   "plain_before_tool_args": {
     "analyst__mcp_server__calc.get_tools": {

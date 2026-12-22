@@ -95,7 +95,6 @@ async def test_concurrent_sub_agents_recover_their_own_steps(
     # (https://github.com/pydantic/pydantic-ai/issues/14500).
     steps = await dbos.list_workflow_steps_async(workflow_id)
     assert [step['function_name'] for step in steps] == [
-        'DBOS.patch-pydantic_ai:unit_usage',
         'orchestrator__model.request',
         'DBOS.patch-pydantic_ai:concurrent_units',
         'orchestrator__concurrent_unit',

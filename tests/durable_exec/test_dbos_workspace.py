@@ -118,7 +118,6 @@ async def test_dbos_workspace_calls_are_steps_and_a_fork_replays_them(dbos: DBOS
     steps = await dbos.list_workflow_steps_async(workflow_id)
     assert [step['function_name'] for step in steps] == snapshot(
         [
-            'DBOS.patch-pydantic_ai:unit_usage',
             'DBOS.patch-pydantic_ai:replay_stable_workspace_token',
             'dbos_fresh.workspace_create_token',
             'dbos_fresh__capability__workspace.call',
@@ -236,7 +235,6 @@ async def test_dbos_child_workflow_tools_run_in_parallel_with_a_workspace(dbos: 
     assert steps == snapshot(
         {
             '': [
-                'DBOS.patch-pydantic_ai:unit_usage',
                 'DBOS.patch-pydantic_ai:replay_stable_workspace_token',
                 'dbos_parallel.workspace_create_token',
                 'dbos_parallel__capability__workspace.call',
@@ -967,7 +965,6 @@ async def test_dbos_recovery_after_a_crash_in_ensure_finds_the_environment_it_cr
     assert named_provider.log == [f'create:{created}', f'found:{created}']
     assert [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)] == snapshot(
         [
-            'DBOS.patch-pydantic_ai:unit_usage',
             'DBOS.patch-pydantic_ai:replay_stable_workspace_token',
             'dbos_token.workspace_create_token',
             'dbos_token__capability__workspace.call',

@@ -482,6 +482,14 @@ class _CarriesUsage:
     usage_delta: Annotated[RunUsage | None, Field(exclude_if=lambda usage: usage is None)] = field(
         default=None, compare=False
     )
+    usage_delta_unchecked: Annotated[bool, Field(exclude_if=lambda unchecked: not unchecked)] = field(
+        default=False, compare=False
+    )
+    """Whether the parent adds `usage_delta` without checking the usage limits right there.
+
+    Its next model request checks them, as in a run without durable execution. `False` in a result recorded before
+    that, which the parent checks where it adds it, as it did then.
+    """
 
 
 @dataclass(kw_only=True)
@@ -746,18 +754,23 @@ async def record_child_workflow_usage(ctx: RunContext[Any], coro: Awaitable[Call
     result = await coro
     usage_delta = usage - usage_before
     if usage_delta.has_values() or usage_delta.unmeasured_requests:
-        # The delta below carries this usage to older parents; the side effects must not carry it again,
-        # or a parent applying both counts it twice.
+        # The delta below carries this usage; the side effects must not carry it again, or a parent would count
+        # it twice.
         if (effects := tool_call_side_effects(result)) is not None and effects.usage is not None:
             effects = replace(effects, usage=None)
             result = replace(result, side_effects=effects if effects else None)
-        return replace(result, usage_delta=usage_delta)
+        return replace(result, usage_delta=usage_delta, usage_delta_unchecked=True)
     return result
 
 
 def tool_call_usage_delta(result: CallToolResult) -> RunUsage | None:
     """What a tool call's child workflow added to its usage, or `None` for a result that carries none."""
     return result.usage_delta if isinstance(result, _CarriesUsage) else None
+
+
+def tool_call_usage_delta_unchecked(result: CallToolResult) -> bool:
+    """Whether a tool call's child workflow left the limit check on its usage to the parent's next model request."""
+    return isinstance(result, _CarriesUsage) and result.usage_delta_unchecked
 
 
 def tool_call_side_effects(result: CallToolResult) -> UnitSideEffects | None:

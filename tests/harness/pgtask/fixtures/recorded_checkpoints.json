@@ -186,11 +186,6 @@
           }
         ]
       }
-    ],
-    [
-      "pydantic_ai:patch:pydantic_ai:unit_usage",
-      0,
-      true
     ]
   ],
   "with_retry": [
@@ -410,11 +405,6 @@
           }
         ]
       }
-    ],
-    [
-      "pydantic_ai:patch:pydantic_ai:unit_usage",
-      0,
-      true
     ]
   ],
   "plain_before_tool_args": [

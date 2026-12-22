@@ -6170,13 +6170,27 @@ class WrapperDelegateWorkflow:
         return result.usage
 
 
-async def test_wrapper_toolset_leaf_usage_is_merged_back_from_activity(client: Client):
-    """A toolset a capability adds via `get_wrapper_toolset` asks the unit-usage patch at run start (#16262).
+def _unit_usage_marker_and_activity_completions(history: WorkflowHistory) -> tuple[int | None, list[int]]:
+    """Where a history recorded the `pydantic_ai:unit_usage` marker, and where each of its activities completed."""
+    marker_index: int | None = None
+    completions: list[int] = []
+    for index, event in enumerate(history.events):
+        if event.HasField('marker_recorded_event_attributes') and (
+            event.marker_recorded_event_attributes.marker_name == 'core_patch'
+            and json.loads(event.marker_recorded_event_attributes.details['patch-data'].payloads[0].data)['id']
+            == 'pydantic_ai:unit_usage'
+        ):
+            marker_index = index
+        if event.HasField('activity_task_completed_event_attributes'):
+            completions.append(index)
+    return marker_index, completions
 
-    The agent has no construction toolsets and no bound operations, so only the wrapper leaf can make the run
-    ask `pydantic_ai:unit_usage` before `for_run`. The marker must precede the first scheduled activity: asked
-    only when the wrapper tool later runs, it would follow the model request's activity. The delegate's usage
-    merges back exactly as a construction toolset's does.
+
+async def test_wrapper_toolset_leaf_usage_is_merged_back_from_activity(client: Client):
+    """A delegate's usage in a toolset a capability adds via `get_wrapper_toolset` merges back (#16262).
+
+    The workflow records `pydantic_ai:unit_usage` only once an activity's result carries usage: here after the
+    tool call's activity, the second to complete, and not at the start of the run.
     """
     workflow_id = f'{WrapperDelegateWorkflow.__name__}-wrapper-leaf'
     async with Worker(
@@ -6193,29 +6207,59 @@ async def test_wrapper_toolset_leaf_usage_is_merged_back_from_activity(client: C
         history = await client.get_workflow_handle(workflow_id).fetch_history()
     assert workflow_usage == snapshot(RunUsage(input_tokens=110, output_tokens=12, requests=3, tool_calls=1))
 
-    marker_index = first_activity_index = None
-    for index, event in enumerate(history.events):
-        if event.HasField('marker_recorded_event_attributes') and (
-            event.marker_recorded_event_attributes.marker_name == 'core_patch'
-            and json.loads(event.marker_recorded_event_attributes.details['patch-data'].payloads[0].data)['id']
-            == 'pydantic_ai:unit_usage'
-        ):
-            marker_index = index
-        if first_activity_index is None and event.HasField('activity_task_scheduled_event_attributes'):
-            first_activity_index = index
+    marker_index, completions = _unit_usage_marker_and_activity_completions(history)
     assert marker_index is not None
-    assert first_activity_index is not None
-    assert marker_index < first_activity_index
+    assert completions[1] < marker_index < completions[2]
 
 
-async def test_delegate_agent_usage_history_recorded_before_the_unit_patch_replays(
+no_unit_usage_agent = Agent(
+    FunctionModel(_usage_delegation_model_fn),
+    name='no_unit_usage_agent',
+    deps_type=type(None),
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@no_unit_usage_agent.tool_plain(name='delegate')
+async def no_usage() -> str:
+    """Return without adding any usage."""
+    return 'done'
+
+
+@workflow.defn
+class NoUnitUsageWorkflow:
+    @workflow.run
+    async def run(self) -> RunUsage:
+        result = await no_unit_usage_agent.run('delegate please')
+        return result.usage
+
+
+async def test_a_run_whose_units_add_no_usage_records_no_unit_usage_marker(client: Client):
+    """A run whose durable units add no usage records nothing for unit usage: no marker and no step (#16262)."""
+    workflow_id = f'{NoUnitUsageWorkflow.__name__}-no-marker'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[NoUnitUsageWorkflow],
+        plugins=[AgentPlugin(no_unit_usage_agent)],
+    ):
+        workflow_usage = await client.execute_workflow(NoUnitUsageWorkflow.run, id=workflow_id, task_queue=TASK_QUEUE)
+        history = await client.get_workflow_handle(workflow_id).fetch_history()
+    assert workflow_usage == snapshot(RunUsage(input_tokens=10, output_tokens=2, requests=2, tool_calls=1))
+    marker_index, completions = _unit_usage_marker_and_activity_completions(history)
+    assert marker_index is None
+    assert len(completions) == 3
+
+
+async def test_delegate_agent_usage_counted_by_a_workflow_task_from_before_replays(
     client: Client, monkeypatch: pytest.MonkeyPatch
 ):
-    """A history recorded before the unit-usage patch replays without merging the delegate's usage (#16262).
+    """A history in which a workflow task from before the change read an activity's recorded usage replays (#16262).
 
-    `workflow.patched` faked for that patch alone stands in for code that never asked it: the recording
-    run counts only the lead's own requests, and replaying its history under patched code finds no marker
-    where the patch is probed, so it takes the same path and replays cleanly.
+    During a rollout an activity can run on a worker ahead of the workflow's. `workflow.patched` faked for
+    `pydantic_ai:unit_usage` stands in for that workflow task, which never asked it: the recording run counts
+    only the lead's own requests, and replaying its history finds no marker where the workflow now asks, so it
+    takes the same path and replays cleanly.
     """
     workflow_id = 'test_delegate_usage_history_before_unit_patch'
     patched = workflow.patched

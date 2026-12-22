@@ -429,11 +429,7 @@ class TestDurability:
         assert default_result.output == 'primary'
         assert cheap_result.output == replayed.output == 'cheap'
         assert primary['calls'] == cheap['calls'] == 1
-        assert list(await checkpoints(absurd, ctx.task_id)) == [
-            'pydantic_ai:patch:pydantic_ai:unit_usage',
-            'a__model.request',
-            'a__model.request.cheap',
-        ]
+        assert list(await checkpoints(absurd, ctx.task_id)) == ['a__model.request', 'a__model.request.cheap']
 
     async def test_diverged_replay_fails_the_run(self, absurd: AsyncAbsurd) -> None:
         # The retry selects a model whose steps are not checkpointed, as after a deploy that changed it, and
@@ -702,10 +698,7 @@ class TestDurability:
                     pass
         assert run.result is not None
         assert run.result.output == 'ok'
-        assert list(await checkpoints(absurd, ctx.task_id)) == [
-            'pydantic_ai:patch:pydantic_ai:unit_usage',
-            'a__model.request',
-        ]
+        assert list(await checkpoints(absurd, ctx.task_id)) == ['a__model.request']
 
     async def test_cancel_suspended_response_is_checkpointed(self, absurd: AsyncAbsurd) -> None:
         # The model returns a `'suspended'` response, the continuation fails, and the graph tears the
@@ -805,7 +798,6 @@ class TestToolResults:
         async with running_task_context(absurd) as ctx:
             first = await agent.run('go')
         assert list(await checkpoints(absurd, ctx.task_id)) == [
-            'pydantic_ai:patch:pydantic_ai:unit_usage',
             'retry__model.request',
             'retry__function_toolset__tools.call_tool:flaky',
             'retry__model.request#2',
@@ -863,11 +855,7 @@ class TestToolResults:
         async with running_task_context(absurd) as ctx:
             first = await agent.run('go')
         # Its `ToolReturn.content` holds an item that isn't `UserContent`, so the call's result is not stored.
-        assert list(await checkpoints(absurd, ctx.task_id)) == [
-            'pydantic_ai:patch:pydantic_ai:unit_usage',
-            'raw__model.request',
-            'raw__model.request#2',
-        ]
+        assert list(await checkpoints(absurd, ctx.task_id)) == ['raw__model.request', 'raw__model.request#2']
         async with reenter_running_task(absurd, ctx.task_id):
             second = await agent.run('go')
 
@@ -1147,17 +1135,13 @@ class TestCrashMidRun:
         async with running_task_context(absurd) as ctx:
             with pytest.raises(RuntimeError, match='worker died mid-tool'):
                 await agent.run('go')
-        assert list(await checkpoints(absurd, ctx.task_id)) == [
-            'pydantic_ai:patch:pydantic_ai:unit_usage',
-            'crash__model.request',
-        ]
+        assert list(await checkpoints(absurd, ctx.task_id)) == ['crash__model.request']
         async with reenter_running_task(absurd, ctx.task_id):
             result = await agent.run('go')
 
         assert result.output == 'done'
         assert model_calls['calls'] == tool_attempts['calls'] == 2
         assert list(await checkpoints(absurd, ctx.task_id)) == [
-            'pydantic_ai:patch:pydantic_ai:unit_usage',
             'crash__model.request',
             'crash__function_toolset__tools.call_tool:flaky',
             'crash__model.request#2',
@@ -1169,10 +1153,7 @@ class TestStepNames:
         agent = Agent('test', name='strdef', capabilities=[AbsurdDurability()])
         async with running_task_context(absurd) as ctx:
             await agent.run('hi')
-        assert list(await checkpoints(absurd, ctx.task_id)) == [
-            'pydantic_ai:patch:pydantic_ai:unit_usage',
-            'strdef__model.request',
-        ]
+        assert list(await checkpoints(absurd, ctx.task_id)) == ['strdef__model.request']
 
     async def test_two_runs_in_one_task_disambiguate_by_encounter_order(self, absurd: AsyncAbsurd) -> None:
         counter = {'calls': 0}
@@ -1181,11 +1162,7 @@ class TestStepNames:
         async with running_task_context(absurd) as ctx:
             await agent.run('hi')
             await agent.run('hi again')
-        assert list(await checkpoints(absurd, ctx.task_id)) == [
-            'pydantic_ai:patch:pydantic_ai:unit_usage',
-            'a__model.request',
-            'a__model.request#2',
-        ]
+        assert list(await checkpoints(absurd, ctx.task_id)) == ['a__model.request', 'a__model.request#2']
         async with reenter_running_task(absurd, ctx.task_id):
             await agent.run('hi')
             await agent.run('hi again')
@@ -1254,7 +1231,7 @@ class TestParallelExecutionMode:
             with pytest.raises(UserError) as error:
                 await agent.run('go')
         assert requests == {'calls': 0}
-        assert await checkpoints(absurd, ctx.task_id) == {'pydantic_ai:patch:pydantic_ai:unit_usage': True}
+        assert await checkpoints(absurd, ctx.task_id) == {}
         assert str(error.value) == snapshot(
             "`BackgroundTools` cannot run 'research' in the background under Absurd with tools running concurrently: "
             'suspending the run ends it, which would cancel background tasks and lose their results. Use the '
@@ -1330,7 +1307,6 @@ class TestDynamicToolset:
             first = await agent.run('greet ada')
         assert list(await checkpoints(absurd, ctx.task_id)) == snapshot(
             [
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'd__dynamic_toolset__dyn.get_tools',
                 'd__model.request',
                 'd__dynamic_toolset__dyn.call_tool:greet',
@@ -1360,7 +1336,6 @@ class TestDynamicToolset:
             first = await agent.run('greet ada')
         assert list(await checkpoints(absurd, ctx.task_id)) == snapshot(
             [
-                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'd__dynamic_toolset__greeter.get_tools',
                 'd__model.request',
                 'd__dynamic_toolset__greeter.call_tool:greet',
@@ -1459,11 +1434,7 @@ class TestDurableSleep:
         async with running_task_context(absurd) as ctx:
             with pytest.raises(SuspendTask):
                 await agent.run('go')
-        assert list(await checkpoints(absurd, ctx.task_id)) == [
-            'pydantic_ai:patch:pydantic_ai:unit_usage',
-            'a__model.request',
-            'a__sleep',
-        ]
+        assert list(await checkpoints(absurd, ctx.task_id)) == ['a__model.request', 'a__sleep']
         assert (model.requests, model.cancelled) == (1, [])
 
         later = datetime.now(UTC) + timedelta(hours=1)
@@ -1472,7 +1443,6 @@ class TestDurableSleep:
             with pytest.raises(SuspendTask):
                 await agent.run('go')
         assert list(await checkpoints(absurd, ctx.task_id)) == [
-            'pydantic_ai:patch:pydantic_ai:unit_usage',
             'a__model.request',
             'a__sleep',
             'a__model.request#2',
@@ -1488,7 +1458,6 @@ class TestDurableSleep:
         assert result.output == 'ready'
         assert (model.requests, model.cancelled) == (3, [])
         assert list(await checkpoints(absurd, ctx.task_id)) == [
-            'pydantic_ai:patch:pydantic_ai:unit_usage',
             'a__model.request',
             'a__sleep',
             'a__model.request#2',
@@ -1509,7 +1478,6 @@ class TestRetryAfter:
             assert (await agent.run('hi')).output == 'ok'
         stored = await checkpoints(absurd, ctx.task_id)
         assert list(stored) == [
-            'pydantic_ai:patch:pydantic_ai:unit_usage',
             'limited__model.request',
             'limited__model.request.retry_after',
             'limited__model.request#2',
@@ -1538,11 +1506,7 @@ class TestRetryAfter:
             with pytest.raises(SuspendTask):
                 await agent.run('hi')
         stored = await checkpoints(absurd, ctx.task_id)
-        assert list(stored) == [
-            'pydantic_ai:patch:pydantic_ai:unit_usage',
-            'suspended__model.request',
-            'suspended__model.request.retry_after',
-        ]
+        assert list(stored) == ['suspended__model.request', 'suspended__model.request.retry_after']
         assert stored['suspended__model.request'] == {'__pydantic_ai_harness_retry_after__': wait}
         assert counter['calls'] == 1
 
@@ -1601,7 +1565,7 @@ class TestRetryAfter:
         async with running_task_context(absurd, 'failing', max_attempts=max_attempts) as ctx:
             with pytest.raises(ModelRateLimitError):
                 await agent.run('hi')
-        assert await checkpoints(absurd, ctx.task_id) == {'pydantic_ai:patch:pydantic_ai:unit_usage': True}
+        assert await checkpoints(absurd, ctx.task_id) == {}
 
     async def test_task_without_an_attempt_limit_waits_as_often_as_asked(self, absurd: AsyncAbsurd) -> None:
         calls: list[int] = []
@@ -1621,7 +1585,6 @@ class TestRetryAfter:
         assert len(calls) == 3
         stored = await checkpoints(absurd, ctx.task_id)
         assert list(stored) == [
-            'pydantic_ai:patch:pydantic_ai:unit_usage',
             'unlimited__model.request',
             'unlimited__model.request.retry_after',
             'unlimited__model.request#2',
@@ -1870,8 +1833,7 @@ async def test_replay_patch_answer_is_shared_by_the_runs_in_an_attempt(absurd: A
 
     assert answers == [True, True]
     assert [name for name in await checkpoints(absurd, ctx.task_id) if name.startswith('pydantic_ai:patch:')] == [
-        'pydantic_ai:patch:pydantic_ai:unit_usage',
-        'pydantic_ai:patch:tests:replay_patch',
+        'pydantic_ai:patch:tests:replay_patch'
     ]
 
 
@@ -1914,9 +1876,9 @@ async def test_replay_patch_applies_after_steps_the_attempt_reached(absurd: Asyn
 
     assert answers == [True]
     assert list(await checkpoints(absurd, ctx.task_id))[:3] == [
-        'pydantic_ai:patch:pydantic_ai:unit_usage',
         'quiet__model.request',
         'quiet__model.request#2',
+        'pydantic_ai:patch:tests:replay_patch',
     ]
 
 
@@ -1954,8 +1916,7 @@ async def test_replay_patch_asked_concurrently_records_one_marker(absurd: AsyncA
     assert answers == [True, True]
     stored = await checkpoints(absurd, ctx.task_id)
     assert [name for name in stored if name.startswith('pydantic_ai:patch:')] == [
-        'pydantic_ai:patch:pydantic_ai:unit_usage',
-        'pydantic_ai:patch:tests:replay_patch',
+        'pydantic_ai:patch:tests:replay_patch'
     ]
 
 
@@ -1989,9 +1950,7 @@ async def test_replay_patch_recording_that_failed_fails_the_attempt(
         step = ctx.step
 
         async def unavailable(name: str, fn: Callable[[], Awaitable[JsonValue]]) -> JsonValue:
-            if name == 'pydantic_ai:patch:tests:replay_patch':
-                raise ConnectionError('database unavailable')
-            return await step(name, fn)
+            raise ConnectionError('database unavailable')
 
         monkeypatch.setattr(ctx, 'step', unavailable)
         with pytest.raises(ConnectionError, match='database unavailable'):
@@ -2004,6 +1963,5 @@ async def test_replay_patch_recording_that_failed_fails_the_attempt(
 
     assert answers == [True]
     assert [name for name in await checkpoints(absurd, ctx.task_id) if name.startswith('pydantic_ai:patch:')] == [
-        'pydantic_ai:patch:pydantic_ai:unit_usage',
-        'pydantic_ai:patch:tests:replay_patch',
+        'pydantic_ai:patch:tests:replay_patch'
     ]

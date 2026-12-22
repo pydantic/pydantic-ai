@@ -19,7 +19,6 @@ unknown leaf types.
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Collection, Sequence
 from typing import Any, Literal
 
@@ -63,7 +62,7 @@ def realtime_in_container_error(*, engine: str, container_noun: str, unit_noun: 
     )
 
 
-def runtime_toolset_kind(toolset: AbstractToolset[Any]) -> RuntimeToolsetKind | None:
+def _runtime_toolset_kind(toolset: AbstractToolset[Any]) -> RuntimeToolsetKind | None:
     """Classify a leaf toolset for durable-execution runtime support, or `None` if it needs no wrapping."""
     from ..toolsets._dynamic import DynamicToolset
     from ..toolsets.function import FunctionToolset
@@ -74,12 +73,13 @@ def runtime_toolset_kind(toolset: AbstractToolset[Any]) -> RuntimeToolsetKind | 
         return 'dynamic'
     if isinstance(toolset, FunctionToolset):
         return 'function'
-    # Read from `sys.modules` rather than imported: `pydantic_ai.mcp` pulls in `fastmcp`, whose import does
-    # filesystem work that cannot run inside a running event loop. An `MCPToolset` instance cannot exist
-    # without its module already imported, so absence from `sys.modules` means this is not one.
-    mcp = sys.modules.get('pydantic_ai.mcp')
-    if mcp is not None and isinstance(toolset, mcp.MCPToolset):
-        return 'mcp'
+    try:
+        from ..mcp import MCPToolset
+    except ImportError:  # pragma: no cover
+        pass
+    else:
+        if isinstance(toolset, MCPToolset):
+            return 'mcp'
     return None
 
 
@@ -144,7 +144,7 @@ def reject_unsupported_runtime_toolsets(
     bad_toolsets: dict[RuntimeToolsetKind, list[AbstractToolset[Any]]] = {}
 
     def collect(leaf: AbstractToolset[Any]) -> None:
-        kind = runtime_toolset_kind(leaf)
+        kind = _runtime_toolset_kind(leaf)
         if kind == 'function' and all_tools_opt_out(leaf, tool_config_key):
             return
         if kind in unsupported_kinds:

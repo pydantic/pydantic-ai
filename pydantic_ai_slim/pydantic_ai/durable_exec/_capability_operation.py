@@ -116,6 +116,15 @@ class CapabilityOperationResult(Generic[ResultT]):
     value: ResultT
     _: KW_ONLY
     usage_delta: RunUsage
+    usage_attributed: Annotated[bool, Field(exclude_if=lambda attributed: not attributed)] = field(
+        default=False, compare=False
+    )
+    """Whether `usage_delta` holds only what the operation's own context added to its usage.
+
+    The container then adds it unless the body wrote to the run's live usage object. `False` in a result recorded
+    before operations attributed their usage, whose delta is whatever changed on the object while the unit ran:
+    the container counts that one as it did then.
+    """
     side_effects: RecordedSideEffects = field(default=None, compare=False)
     usage_flow_run_id: Annotated[str | None, Field(exclude_if=lambda flow_run_id: flow_run_id is None)] = field(
         default=None, compare=False

@@ -121,6 +121,9 @@ _DISPATCH_WRAPPED_CAPABILITY_OPERATIONS_PATCH = 'pydantic_ai:dispatch_wrapped_ca
 _REPLAY_STABLE_WORKSPACE_TOKEN_PATCH = 'pydantic_ai:replay_stable_workspace_token'
 """`workflow.patched()` ID marking histories in which an `ensure` that may create an environment drew its create token."""
 
+_UNIT_USAGE_PATCH = 'pydantic_ai:unit_usage'
+"""`workflow.patched()` ID marking histories in which the workflow adds the usage a durable unit's own context recorded."""
+
 _BATCHED_EVENT_DISPATCH_PATCH = 'pydantic_ai:batched_event_dispatch'
 """`workflow.patched()` ID marking histories in which tool call events that became ready together share one event-handler activity."""
 
@@ -686,12 +689,11 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
     async def _patched(self, patch_id: str) -> bool:
         return workflow.patched(patch_id)
 
-    def _child_workflow_key(self) -> str | None:
-        return 'temporal'
-
-    def _may_reask_unit_usage_patch(self) -> bool:
-        # `workflow.patched()` reads the history without recording a step, so it is safe to ask again mid-run.
-        return True
+    def _applies_unit_usage(self) -> bool:
+        # An activity or child workflow can run on a worker ahead of the workflow's, so a workflow task from before
+        # the change may already have counted such a result its own way. Asked only once a result carries usage:
+        # the marker is looked up by ID, takes no step, and a run without such a result records none.
+        return workflow.patched(_UNIT_USAGE_PATCH)
 
     def _counts_tokens_in_durable_unit(self) -> bool:
         return workflow.patched(_DURABLE_COUNT_TOKENS_PATCH)

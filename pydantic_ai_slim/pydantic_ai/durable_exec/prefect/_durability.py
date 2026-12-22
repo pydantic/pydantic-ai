@@ -66,10 +66,6 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
         replays_orchestrator_code=False,
     )
 
-    def _may_reask_unit_usage_patch(self) -> bool:
-        # The base `_patched` answers `True` without recording anything, so asking again records nothing.
-        return True
-
     def _current_usage_flow_run_id(self) -> str | None:
         flow_context = FlowRunContext.get()
         if flow_context is None or flow_context.flow_run is None:

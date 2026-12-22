@@ -1430,14 +1430,8 @@ async def test_replayed_durable_task_reuses_child_results(app: App):
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
     log = await durable_event_log(app.hatchet, task_run.external_id)
-    # The run's start time, the unit-usage patch marker, then its two model requests and tool call.
-    assert [entry.kind.value for entry in sorted(log, key=lambda entry: entry.node_id)] == [
-        'MEMO',
-        'MEMO',
-        'RUN',
-        'RUN',
-        'RUN',
-    ]
+    # The run's start time, then its two model requests and tool call.
+    assert [entry.kind.value for entry in sorted(log, key=lambda entry: entry.node_id)] == ['MEMO', 'RUN', 'RUN', 'RUN']
     # Branch from after the last of them, so the durable task runs again and replays every one.
     after_last = max(entry.node_id for entry in log) + 1
     await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=after_last, branch_id=1)
@@ -1462,10 +1456,8 @@ async def test_replay_patch_taken_by_new_run_and_its_replay(app: App):
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
     log = sorted(await durable_event_log(app.hatchet, task_run.external_id), key=lambda entry: entry.node_id)
-    # The run's start time, a marker for each new patch (the scenario's earlier and gated, and the unit-usage
-    # patch, which asks whenever the agent cannot be inspected), then the model request. The released patch
-    # records none.
-    assert [entry.kind.value for entry in log] == ['MEMO', 'MEMO', 'MEMO', 'MEMO', 'RUN']
+    # The run's start time, a marker for each new patch, then the model request. The released patch records none.
+    assert [entry.kind.value for entry in log] == ['MEMO', 'MEMO', 'MEMO', 'RUN']
 
     await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
@@ -1534,8 +1526,8 @@ async def test_replay_patch_added_before_a_recorded_marker_is_not_taken(app: App
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
     log = sorted(await durable_event_log(app.hatchet, task_run.external_id), key=lambda entry: entry.node_id)
-    # The run's start time, `REPLAY_PATCH`'s marker, the unit-usage patch's, then the model request.
-    assert [entry.kind.value for entry in log] == ['MEMO', 'MEMO', 'MEMO', 'RUN']
+    # The run's start time, `REPLAY_PATCH`'s marker, then the model request.
+    assert [entry.kind.value for entry in log] == ['MEMO', 'MEMO', 'RUN']
 
     await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):

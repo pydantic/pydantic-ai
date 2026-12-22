@@ -1637,7 +1637,6 @@ wrapped_reminder_agent = Agent(
 )
 
 _WRAPPED_REMINDER_PATCHED_STEPS = [
-    'DBOS.patch-pydantic_ai:unit_usage',
     'DBOS.patch-pydantic_ai:dispatch_wrapped_capability_operations',
     'wrapped_reminder_agent__capability__house_style_reminder.before_model_request',
     'wrapped_reminder_agent__model.request',
@@ -7681,7 +7680,6 @@ async def test_dbos_durability_mcp_operations_run_in_steps(dbos: DBOS) -> None:
     assert output == 'done'
     step_names = [step['function_name'] for step in await dbos.list_workflow_steps_async(wfid)]
     assert step_names == [
-        'DBOS.patch-pydantic_ai:unit_usage',
         'durability_mcp_operations__mcp_server__mcp.get_tools',
         'durability_mcp_operations__mcp_server__mcp.get_instructions',
         'durability_mcp_operations__model.request',
@@ -9487,7 +9485,6 @@ async def test_dbos_mcp_gate_call_runs_the_server_tool_in_its_step_and_forks_fro
     steps = await dbos.list_workflow_steps_async(workflow_id)
     assert [step['function_name'] for step in steps] == snapshot(
         [
-            'DBOS.patch-pydantic_ai:unit_usage',
             'dbos_mcp_gate__mcp_server__docs.get_tools',
             'dbos_mcp_gate__mcp_server__docs.get_instructions',
             'dbos_mcp_gate__model.request',
@@ -9675,7 +9672,7 @@ async def test_dbos_child_workflow_tool_survives_recovery(dbos: DBOS, positional
         else nullcontext(),
     ):
         await child_workflow_lead_workflow()
-    child_suffix = '-6' if positional_child_id else f'-{workflow_id}:1-2-0-research'
+    child_suffix = '-5' if positional_child_id else f'-{workflow_id}:1-2-0-research'
 
     # Recovery resumes every pending workflow, the child as well as its parent.
     workflows = await DBOS.list_workflows_async(workflow_id_prefix=workflow_id)
@@ -9705,7 +9702,6 @@ async def test_dbos_child_workflow_tool_survives_recovery(dbos: DBOS, positional
     assert steps == {
         '': [
             'child_wf_lead.run_start_time',
-            'DBOS.patch-pydantic_ai:unit_usage',
             'DBOS.patch-pydantic_ai:child_workflow_usage',
             'child_wf_lead__model.request',
             'child_wf_lead__model.request',
@@ -11444,7 +11440,6 @@ async def test_dbos_durability_activation_hooks_fire_at_the_same_points_when_the
     steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
     assert steps == snapshot(
         [
-            'DBOS.patch-pydantic_ai:unit_usage',
             'activation_agent__capability__audit.set_up',
             'activation_agent__model.request',
             'activation_agent__capability__ledger.set_up',
