@@ -903,6 +903,33 @@ class TestToolset:
         # Not before the load, and in the instructions the load reveals after it.
         assert ['Always answer in haiku.' in text for text in seen] == [False, True]
 
+    async def test_a_copy_loaded_mid_run_in_a_run_recorded_before_the_patch_loads_no_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A replayed run keeps the earlier path, which made no workspace calls at the load."""
+
+        async def _unpatched(self: RunDurability, patch_id: str) -> bool:
+            return False
+
+        monkeypatch.setattr(RunDurability, '_patched', _unpatched)
+        _write(tmp_path / 'AGENTS.md', 'Always answer in haiku.')
+        seen: list[str] = []
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            seen.append(' '.join(str(getattr(part, 'content', '')) for message in messages for part in message.parts))
+            if len(seen) == 1:
+                yield {0: DeltaToolCall(name='load_capability', json_args='{"id": "repo"}', tool_call_id='load')}
+            else:
+                yield 'done'
+
+        agent = Agent(
+            FunctionModel(stream_function=respond),
+            capabilities=[RepoContext[object](id='repo', description='Repository context.', defer_loading=True)],
+        )
+        await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+
+        assert ['Always answer in haiku.' in text for text in seen] == [False, False]
+
     async def test_a_copy_loaded_mid_run_without_a_workspace_fails_the_run(self) -> None:
         async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
             yield {0: DeltaToolCall(name='load_capability', json_args='{"id": "repo"}', tool_call_id='load')}

@@ -116,6 +116,9 @@ _GITMODULES_PATCH = 'pydantic_ai_harness:repo_context_gitmodules_submodules'
 """The durable replay patch for reading the working directory's `.gitmodules`, a workspace call each run makes as it
 starts: a run a durable engine recorded before it replays without it, telling submodules apart by their `.git` entry
 alone."""
+_PREPARE_ON_ACTIVATE_PATCH = 'pydantic_ai_harness:repo_context_prepare_on_activate'
+"""The durable replay patch for preparing a copy loaded mid-run in `on_activate`, which added workspace calls at the
+load: a run a durable engine recorded before it replays without them, so the copy loads no files, as it did then."""
 _DEFAULT_NESTED_EXCLUDE = ('node_modules', '.venv', 'venv', 'site-packages', 'vendor', 'third_party')
 _UNPATCHED_NESTED_EXCLUDE = ('node_modules', '.venv', 'venv', 'site-packages')
 """The `nested_exclude` default before `_NESTED_AUTHORITY_PATCH`, which a run recorded before it replays with."""
@@ -530,9 +533,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         """Do what `before_run` does for a copy loaded mid-run with `defer_loading=True`, which misses it.
 
         A copy that's always on keeps doing it in `before_run`, so nested traversal asks its replay patches at the
-        same point of every run as before.
+        same point of every run as before. A run a durable engine recorded before this replays without it (see
+        `_PREPARE_ON_ACTIVATE_PATCH`); on pgtask, a patch first asked after the run suspended also answers that way,
+        so a copy loaded after a wait loads no files there.
         """
-        if not self._run_prepared:
+        if not self._run_prepared and await replay_patched(ctx, _PREPARE_ON_ACTIVATE_PATCH):
             await self._prepare_run(ctx)
 
     async def _prepare_run(self, ctx: RunContext[AgentDepsT]) -> None:
