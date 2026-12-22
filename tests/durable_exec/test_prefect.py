@@ -8666,7 +8666,7 @@ def test_cache_policy_hashes_roundtripped_message_values_equally():
     response = ModelResponse(parts=[TextPart(content='hi')], model_name='test')
     loaded_response = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json([response]))[0]
     image = ImageUrl(url='https://example.com/cat.png')
-    uploaded = UploadedFile(file_id='file-abc123')
+    uploaded = UploadedFile(file_id='file-abc123', provider_name='openai')
 
     assert key_for(response) == key_for(loaded_response)
     assert key_for(image) == key_for(roundtrip(image))
@@ -8674,11 +8674,30 @@ def test_cache_policy_hashes_roundtripped_message_values_equally():
 
     assert key_for(image) != key_for(ImageUrl(url='https://example.com/dog.png'))
     assert key_for(image) != key_for(ImageUrl(url='https://example.com/cat.png', media_type='image/jpeg'))
-    assert key_for(uploaded) != key_for(UploadedFile(file_id='file-def456'))
-    assert key_for(uploaded) != key_for(UploadedFile(file_id='file-abc123', identifier='other'))
-    audio = AudioUrl(url='https://example.com/tone.mp3', audio_seconds=0)
+    assert key_for(uploaded) != key_for(UploadedFile(file_id='file-def456', provider_name='openai'))
+    assert key_for(uploaded) != key_for(UploadedFile(file_id='file-abc123', provider_name='openai', identifier='other'))
+
+    # An explicit `media_type` or `identifier` equal to the auto-filled public value keys the same as the
+    # auto-filled item; a different explicit value still keys apart.
+    assert key_for(image) == key_for(ImageUrl(url='https://example.com/cat.png', media_type=image.media_type))
+    assert key_for(image) == key_for(ImageUrl(url='https://example.com/cat.png', identifier=image.identifier))
+    assert key_for(uploaded) == key_for(
+        UploadedFile(file_id='file-abc123', provider_name='openai', media_type=uploaded.media_type)
+    )
+    assert key_for(uploaded) == key_for(
+        UploadedFile(file_id='file-abc123', provider_name='openai', identifier=uploaded.identifier)
+    )
+    assert key_for(uploaded) != key_for(
+        UploadedFile(file_id='file-abc123', provider_name='openai', media_type='image/png')
+    )
+
+    audio = AudioUrl(url='https://example.com/tone.mp3')
     assert key_for(audio) == key_for(roundtrip(audio))
-    assert key_for(audio) != key_for(AudioUrl(url='https://example.com/tone.mp3', audio_seconds=1))
+
+    assert key_for(RequestUsage(audio_seconds=0)) == key_for(RequestUsage(audio_seconds=0.0))
+    assert key_for(RequestUsage(audio_seconds=2)) == key_for(RequestUsage(audio_seconds=2.0))
+    assert key_for(RequestUsage(audio_seconds=0.0)) != key_for(RequestUsage(audio_seconds=1.0))
+    assert key_for(RequestUsage(audio_seconds=1.5)) == key_for(RequestUsage(audio_seconds=1.5))
 
 
 async def test_flow_cache_reuses_result_for_roundtripped_model_response():
@@ -8711,7 +8730,12 @@ async def test_flow_cache_reuses_result_for_roundtripped_media_message():
     async def compare() -> list[str]:
         request = ModelRequest(
             parts=[
-                UserPromptPart(content=[ImageUrl(url='https://example.com/cat.png'), UploadedFile(file_id='file-1')])
+                UserPromptPart(
+                    content=[
+                        ImageUrl(url='https://example.com/cat.png'),
+                        UploadedFile(file_id='file-1', provider_name='openai'),
+                    ]
+                )
             ]
         )
         loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json([request]))[0]

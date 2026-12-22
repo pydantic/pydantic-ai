@@ -314,8 +314,8 @@ def _message_field_names(cls: 'type[DataclassInstance]') -> frozenset[str]:
 
 def _normalized_field_value(obj: object, name: str, value: Any, *, is_framework: bool) -> Any:
     """`value` with an id the framework generates per run replaced by a fixed stand-in."""
-    if isinstance(value, float) and value.is_integer():
-        # A JSON round-trip of a message keeps an integral `float` field such as `audio_seconds=0` as `0.0`,
+    if name == 'audio_seconds' and isinstance(value, float) and value.is_integer():
+        # `RequestUsage.audio_seconds` defaults to the integer `0`, so a JSON round-trip reloads it as `0.0`,
         # and Prefect keys `0` and `0.0` apart. Both spell the same value, so they key the same.
         return int(value)
     if name == '_media_type' and isinstance(obj, FileUrl | UploadedFile):
