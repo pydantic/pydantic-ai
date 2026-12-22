@@ -828,14 +828,15 @@ class _JsonSchemaTestData:
 
         Generation picks by seed within a branch (`anyOf` members, `enum`/`examples` values), so a search
         bounded only by the used names can stop before a branch that yields an unused key is ever tried.
+        Consecutive seeds cycle branch and value picks together, so the bound multiplies by the widest cycle.
         """
-        attempts = used_count + 1
+        factor = 1
         if _utils.is_list(any_of := key_schema.get('anyOf')):
-            attempts += len(any_of)
+            factor = max(factor, len(any_of))
         for keyword in ('enum', 'examples'):
             if _utils.is_list(values := key_schema.get(keyword)):
-                attempts = max(attempts, used_count + len(values))
-        return attempts
+                factor = max(factor, len(values))
+        return (used_count + 1) * factor
 
     def _add_generated_property(
         self,
