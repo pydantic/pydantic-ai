@@ -250,9 +250,11 @@ class Parent:
         before then reaches a session that is still finishing its turn: after a cancelled or failed turn it waits for
         the next one, and `session_wait` does not wait for it.
         """
-        turns = self.ctx.in_flight.live(kind=tools_module.TURN_KIND)
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            await asyncio.gather(*(turn.wait() for turn in turns if turn.name == workspace))
+        # Only a loaded runner leaves the turn unsettled past `SETTLE_GRACE`, so this wait may not run.
+        for turn in self.ctx.in_flight.live(kind=tools_module.TURN_KIND):  # pragma: lax no cover
+            if turn.name == workspace:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await turn.wait()
 
 
 @asynccontextmanager
