@@ -1944,9 +1944,10 @@ async def test_inline_effort_turns_persistent_reasoning_off_for_one_turn(tmp_pat
 
     Not a VCR test: the settings are recorded before any request.
     """
-    shell, _, calls, _ = _recording_shell(tmp_path, session_model=_ASTRA, known={_ASTRA: _ASTRA})
+    shell, buf, calls, _ = _recording_shell(tmp_path, session_model=_ASTRA, known={_ASTRA: _ASTRA})
     try:
         assert (await shell.run_turn(TurnStart(text='think hard +high'))).outcome == 'completed'
+        assert _PERSISTENT_NOTICE not in buf.getvalue()
         settings = calls[-1][2] or {}
         assert settings.get('openai_reasoning_effort') == 'high'
         assert settings.get('openai_reasoning_deadline') is None
