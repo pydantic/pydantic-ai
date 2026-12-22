@@ -1152,19 +1152,21 @@ def skip_already_held(ctx: RunContext[Any], drained: list[PendingMessage]) -> li
     [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] reached listeners, leaves the content in
     the request a host may save, while the content's owner still holds it undelivered and enqueues it again for the
     next run. That run starts from history ending in the failed request, which no model response follows. So a
-    message whose parts all match parts of the requests after the last response in that history is already
-    delivered: it isn't delivered again, and its event is emitted with `already_in_history=True`, so its owner
-    settles it like a delivered one. Parts match when everything but their `timestamp` and `record_id` is equal.
+    message of capability parts that all match parts of the requests after the last response in that history is
+    already delivered: it isn't delivered again, and its event is emitted with `already_in_history=True`, so its
+    owner settles it like a delivered one. Parts match when everything but their `timestamp` and `record_id` is equal.
 
-    Only the history the run started from counts, and each held part matches one message only, so the same content
-    enqueued twice in one run is delivered twice. A host that retries from history without the failed request has
-    no copy, so the content is delivered then.
+    Only [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]s, the typed items a capability settles on that
+    event: other content, such as a prompt, is delivered as before, as a resumed request's own prompt can be repeated
+    on purpose. Only the history the run started from counts, and each held part matches one message only, so the
+    same content enqueued twice in one run is delivered twice. A host that retries from history without the failed
+    request has no copy, so the content is delivered then.
     """
     if not drained:
         return drained
     queue = run_queue(ctx)
     if queue._held_at_start is None:  # pyright: ignore[reportPrivateUsage]
-        queue._held_at_start = _unanswered_parts(_starting_history(ctx))  # pyright: ignore[reportPrivateUsage]
+        queue._held_at_start = _unanswered_capability_parts(ctx)  # pyright: ignore[reportPrivateUsage]
     held = queue._held_at_start  # pyright: ignore[reportPrivateUsage]
     if not held:
         return drained
@@ -1179,21 +1181,18 @@ def skip_already_held(ctx: RunContext[Any], drained: list[PendingMessage]) -> li
     return kept
 
 
-def _starting_history(ctx: RunContext[Any]) -> Sequence[ModelMessage]:
-    """The history the run was given, including a request it resumes by sending again."""
+def _unanswered_capability_parts(ctx: RunContext[Any]) -> list[ModelRequestPart]:
+    """The capability parts of the requests after the last model response in the history the run was given.
+
+    That history includes a request the run resumes by sending it again.
+    """
     appended = ctx._appended_messages  # pyright: ignore[reportPrivateUsage]
-    if appended.messages is None:
-        return ctx.messages
-    return appended.messages[: appended.new_message_index]
-
-
-def _unanswered_parts(history: Sequence[ModelMessage]) -> list[ModelRequestPart]:
-    """The parts of the requests `history` ends in after its last model response, in order."""
+    given = ctx.messages if appended.messages is None else appended.messages[: appended.new_message_index]
     parts: list[ModelRequestPart] = []
-    for message in reversed(history):
+    for message in reversed(given):
         if isinstance(message, ModelResponse):
             break
-        parts[:0] = message.parts
+        parts[:0] = [part for part in message.parts if isinstance(part, CapabilityPart)]
     return parts
 
 
@@ -1205,6 +1204,8 @@ def _take_held(pending: PendingMessage, held: list[ModelRequestPart]) -> bool:
     matched: list[int] = []
     for message in pending.messages:
         for part in message.parts:
+            if not isinstance(part, CapabilityPart):
+                return False
             index = next((i for i in available if _same_part(part, held[i])), None)
             if index is None:
                 return False

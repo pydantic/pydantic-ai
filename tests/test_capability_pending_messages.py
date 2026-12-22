@@ -3669,8 +3669,11 @@ class _WakeUpOwner(AbstractCapability[object]):
     It enqueues `copies` wake-ups when the run starts, or one `'when_idle'` as the run would end with `at_end`.
     """
 
-    def __init__(self, *, copies: int = 1, at_end: bool = False, fail: bool = False) -> None:
+    def __init__(
+        self, *, copies: int = 1, at_end: bool = False, fail: bool = False, content: str = 'The timer fired.'
+    ) -> None:
         self.copies = copies
+        self.content = content
         self.at_end = at_end
         self.fail = fail
         self.events: list[EnqueuedMessagesEvent] = []
@@ -3681,7 +3684,7 @@ class _WakeUpOwner(AbstractCapability[object]):
     async def before_run(self, ctx: RunContext[object]) -> None:
         if not self.at_end:
             for _ in range(self.copies):
-                ctx.enqueue(_wake_up())
+                ctx.enqueue(_wake_up(self.content))
 
     async def before_model_request(
         self, ctx: RunContext[object], request_context: ModelRequestContext
@@ -3695,7 +3698,7 @@ class _WakeUpOwner(AbstractCapability[object]):
     ) -> NodeResult[object]:
         if self.at_end and isinstance(result, End):
             self.at_end = False
-            ctx.enqueue(_wake_up(), priority='when_idle')
+            ctx.enqueue(_wake_up(self.content), priority='when_idle')
         return result
 
     @on_event(EnqueuedMessagesEvent)
@@ -3703,8 +3706,8 @@ class _WakeUpOwner(AbstractCapability[object]):
         self.events.append(event)
 
 
-def _wake_up() -> _WakeUpPart:
-    return _WakeUpPart(content='The timer fired.', source=OperatorSource())
+def _wake_up(content: str) -> _WakeUpPart:
+    return _WakeUpPart(content=content, source=OperatorSource())
 
 
 def _wake_ups(messages: Sequence[ModelMessage]) -> list[_WakeUpPart]:
@@ -3717,9 +3720,9 @@ def _wake_ups(messages: Sequence[ModelMessage]) -> list[_WakeUpPart]:
     ]
 
 
-async def _failed_run_history() -> list[ModelMessage]:
+async def _failed_run_history(content: str = 'The timer fired.') -> list[ModelMessage]:
     """The messages a host saves from a run that failed after taking a wake-up into its request."""
-    owner = _WakeUpOwner(fail=True)
+    owner = _WakeUpOwner(fail=True, content=content)
     with capture_run_messages() as saved:
         with pytest.raises(RuntimeError, match='a later hook failed'):
             await Agent(TestModel(), capabilities=[owner]).run('Hello')
@@ -3789,14 +3792,24 @@ async def test_content_held_when_the_run_would_end_does_not_continue_it():
 
 
 async def test_text_shaped_like_a_capability_id_is_compared_as_written():
-    """Only capability ids lose their per-instance suffix: prompt text that looks like one must match exactly."""
+    """Only capability ids lose their per-instance suffix: content that looks like one must match exactly."""
+    history = await _failed_run_history(content='<job:abc>')
+    owner = _WakeUpOwner(content='<job:def>')
+    result = await Agent(TestModel(), capabilities=[owner]).run(message_history=history)
 
-    class _TextOwner(AbstractCapability[object]):
+    assert [part.content for part in _wake_ups(result.all_messages())] == ['<job:abc>', '<job:def>']
+    assert [event.already_in_history for event in owner.events] == [False]
+
+
+async def test_a_prompt_repeating_the_resumed_request_is_delivered():
+    """Only capability parts are matched: text repeating an unanswered request's prompt is a message of its own."""
+
+    class _PromptOwner(AbstractCapability[object]):
         async def before_run(self, ctx: RunContext[object]) -> None:
-            ctx.enqueue('<job:def>')
+            ctx.enqueue('Q')
 
-    history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='<job:abc>')])]
-    result = await Agent(TestModel(), capabilities=[_TextOwner()]).run(message_history=history)
+    history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='Q')])]
+    result = await Agent(TestModel(), capabilities=[_PromptOwner()]).run(message_history=history)
 
     prompts = [
         part.content
@@ -3805,4 +3818,4 @@ async def test_text_shaped_like_a_capability_id_is_compared_as_written():
         for part in message.parts
         if isinstance(part, UserPromptPart)
     ]
-    assert prompts == ['<job:abc>', '<job:def>']
+    assert prompts == ['Q', 'Q']
