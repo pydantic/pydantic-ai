@@ -907,12 +907,15 @@ class TestToolset:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A replayed run keeps the earlier path, which made no workspace calls at the load."""
+        asked: list[str] = []
 
         async def _unpatched(self: RunDurability, patch_id: str) -> bool:
+            asked.append(patch_id)
             return False
 
         monkeypatch.setattr(RunDurability, '_patched', _unpatched)
-        _write(tmp_path / 'AGENTS.md', 'Always answer in haiku.')
+        root = tmp_path.resolve()
+        _write(root / 'AGENTS.md', 'Always answer in haiku.')
         seen: list[str] = []
 
         async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
@@ -922,13 +925,48 @@ class TestToolset:
             else:
                 yield 'done'
 
+        workspace = _CallLog(Workspace(LocalWorkspaceBackend(working_dir=root)), root)
         agent = Agent(
             FunctionModel(stream_function=respond),
             capabilities=[RepoContext[object](id='repo', description='Repository context.', defer_loading=True)],
         )
-        await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+        await agent.run('go', workspace=workspace)
 
+        assert asked == ['pydantic_ai_harness:repo_context_prepare_on_activate']
+        assert workspace.calls == []
         assert ['Always answer in haiku.' in text for text in seen] == [False, False]
+
+    async def test_a_copy_whose_load_fails_prepares_again_when_the_model_retries(self, tmp_path: Path) -> None:
+        """A failed load leaves the run unprepared, so the retried load reads the files."""
+        root = tmp_path.resolve()
+        _write(root / 'AGENTS.md', 'Always answer in haiku.')
+        seen: list[str] = []
+
+        class _FailsOnce(_CallLog):
+            failed = False
+
+            async def read_bytes(self, path: str) -> bytes:
+                if path.endswith('AGENTS.md') and not _FailsOnce.failed:
+                    _FailsOnce.failed = True
+                    raise RuntimeError('the read failed')
+                return await super().read_bytes(path)
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            seen.append(' '.join(str(getattr(part, 'content', '')) for message in messages for part in message.parts))
+            if len(seen) <= 2:
+                call = DeltaToolCall(name='load_capability', json_args='{"id": "repo"}', tool_call_id=f'c{len(seen)}')
+                yield {0: call}
+            else:
+                yield 'done'
+
+        agent = Agent(
+            FunctionModel(stream_function=respond),
+            capabilities=[RepoContext[object](id='repo', description='Repository context.', defer_loading=True)],
+        )
+        await agent.run('go', workspace=_FailsOnce(Workspace(LocalWorkspaceBackend(working_dir=root)), root))
+
+        assert ["Couldn't load capability 'repo'" in text for text in seen] == [False, True, True]
+        assert ['Always answer in haiku.' in text for text in seen] == [False, False, True]
 
     async def test_a_copy_loaded_mid_run_without_a_workspace_fails_the_run(self) -> None:
         async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
