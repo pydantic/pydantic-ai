@@ -4326,7 +4326,7 @@ async def test_a_run_scoped_part_survives_an_in_request_provider_compaction_only
     """The same rule holds when a provider compacts inside a request and core restores the parts after its response."""
 
     def agent_for(provider: _InRequestCompaction) -> Agent[None, str]:
-        agent = Agent(provider.model(), tools=[Tool(_get_forecast, name='get_forecast')])
+        agent = Agent(provider.model(), deps_type=type(None), tools=[Tool(_get_forecast, name='get_forecast')])
 
         @agent.tool
         def load_files(ctx: RunContext[None]) -> str:
