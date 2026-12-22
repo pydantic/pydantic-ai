@@ -1527,10 +1527,10 @@ The `computer` tool shows and controls this computer's screen.
             capabilities=[ScreenProvider().capability(), ComputerUse(), durability],
         )
         assert (await agent.run('Go.')).output == 'done'
-        assert "Could not release the mouse buttons ['left'] when the run ended" in caplog.text
+        assert "Could not release the mouse buttons ['left'] on deactivation" in caplog.text
 
     @pytest.mark.moves_cache_prefix(reason='loading the capability adds the native computer tool to `tools`')
-    async def test_a_computer_use_loaded_mid_run_releases_at_the_end_of_each_call(self) -> None:
+    async def test_a_computer_use_loaded_mid_run_keeps_buttons_pressed_until_the_run_ends(self) -> None:
         provider = ScreenProvider()
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1545,10 +1545,40 @@ The `computer` tool shows and controls this computer's screen.
             return ModelResponse(parts=[TextPart('done')])
 
         agent = Agent(FunctionModel(respond), capabilities=[provider.capability(), ComputerUse(defer_loading=True)])
-        _, pressed, _ = _returns((await agent.run('Go.')).all_messages())
+        _, pressed, moved = _returns((await agent.run('Go.')).all_messages())
 
-        assert pressed.content == ['Ran 1 action. Screenshot attached (1280x800).', SCREENSHOT]
-        assert provider.actions == [MouseDown(), MouseUp(), MouseMove(x=5, y=5)]
+        # It's activated when it's loaded, so its deactivation at the run's end releases the button, as for one
+        # that's always on: the second call doesn't release it.
+        still_pressed = 'The left mouse button is still pressed. Screenshot attached (1280x800).'
+        assert pressed.content == [f'Ran 1 action. {still_pressed}', SCREENSHOT]
+        assert moved.content == [f'Ran 1 action. {still_pressed}', SCREENSHOT]
+        assert provider.actions == [MouseDown(), MouseMove(x=5, y=5), MouseUp()]
+
+    @pytest.mark.moves_cache_prefix(reason='loading the capability adds the native computer tool to `tools`')
+    async def test_unloading_computer_use_mid_run_releases_its_buttons_before_the_run_ends(self) -> None:
+        provider = ScreenProvider()
+        seen: list[list[DisplayAction]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(list(provider.actions))
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'computer_use'})])
+            if len(messages) == 3:
+                return ModelResponse(parts=[ToolCallPart('computer', {'actions': [{'type': 'mouse_down'}]})])
+            if len(messages) == 5:
+                return ModelResponse(parts=[ToolCallPart('stop_using_the_screen', {})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[provider.capability(), ComputerUse(defer_loading=True)])
+
+        @agent.tool
+        def stop_using_the_screen(ctx: RunContext[object]) -> str:
+            ctx.unload_capability('computer_use')
+            return 'unloaded'
+
+        assert (await agent.run('Go.')).output == 'done'
+        # Released at the request after the unload, before the run ends.
+        assert seen == [[], [], [MouseDown()], [MouseDown(), MouseUp()]]
 
     async def test_a_call_whose_screenshot_fails_releases_the_buttons_it_holds(self) -> None:
         class FirstScreenshotFails(ScreenBackend):
