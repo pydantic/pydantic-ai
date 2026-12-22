@@ -770,7 +770,6 @@ class SqlitePeerNetwork:
                 (address,),
             )
             conn.execute('DELETE FROM peer_take_batches WHERE recipient = ?', (address,))
-            self._prune_idle_unregistered_locked(conn, address)
             owner = None
 
         if owner is None:

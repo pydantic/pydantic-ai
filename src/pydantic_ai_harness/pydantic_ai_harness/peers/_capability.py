@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
@@ -365,7 +366,7 @@ class Peers(AbstractCapability[AgentDepsT]):
         """Bind static agent identity on `InMemoryPeerNetwork` or capture `agent.name` as the default address."""
         if self._legacy_connection:
             return self
-        copied = self._clone_with_internals()
+        copied = copy.copy(self)
         copied._agent_name = agent.name
         if callable(self.address):
             if self.inbox is not None:
@@ -377,15 +378,6 @@ class Peers(AbstractCapability[AgentDepsT]):
         copied._bound_static_address = static_addr
         if isinstance(self._resolved_network, InMemoryPeerNetwork):
             copied._register_in_memory(self._resolved_network, static_addr, agent)
-        return copied
-
-    def _clone_with_internals(self) -> Peers[AgentDepsT]:
-        copied = replace(self)
-        copied._resolved_network = self._resolved_network
-        copied._legacy_connection = self._legacy_connection
-        copied._agent_name = self._agent_name
-        copied._bound_static_address = self._bound_static_address
-        copied._enabled_tools = self._enabled_tools
         return copied
 
     def _check_existing_membership(
