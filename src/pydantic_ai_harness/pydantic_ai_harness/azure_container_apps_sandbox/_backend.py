@@ -48,6 +48,7 @@ from typing import TYPE_CHECKING, Literal, TypeVar
 import anyio
 import anyio.lowlevel
 
+from pydantic_ai.durable_exec._workspace import workspace_create_token
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.workspaces import (
     CommandResult,
@@ -166,14 +167,16 @@ _IDENTIFY = (
 
 # Run as `sh -c _JOB sh <directory> <argv>` in a session of its own: honors a pre-start stop marker, publishes its
 # PID and start time atomically, traps SIGTERM in the supervisor only (POSIX resets caught traps to SIG_DFL on exec
-# so the command handles SIGTERM normally while the supervisor stays identifiable until SIGKILL escalation), and
-# publishes the exit status atomically last.
+# so the command handles SIGTERM normally), stays alive briefly when `$D/stop` is set even if the immediate child
+# dies before a descendant does so SIGKILL escalation always sees a verified leader PID, and publishes the exit
+# status atomically last.
 _JOB = (
     _IDENTIFY + 'D=$1; shift; [ ! -e "$D/stop" ] || exit 0; '
     'echo "$$ $(_pydantic_ai_start $$)" > "$D/pid.tmp" && mv "$D/pid.tmp" "$D/pid"; '
     '[ ! -e "$D/stop" ] || exit 0; '
     'trap ":" TERM; "$@" </dev/null >"$D/out" 2>"$D/err" & _c=$!; '
     'wait "$_c"; _rc=$?; while kill -0 "$_c" 2>/dev/null; do wait "$_c"; _rc=$?; done; '
+    'if [ -e "$D/stop" ]; then sleep 5; exit 0; fi; '
     'echo "$_rc" > "$D/rc.tmp" && mv "$D/rc.tmp" "$D/rc"'
 )
 
@@ -609,21 +612,23 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
         return result
 
     async def _find_created_sandbox(self, group: SandboxGroupClient, create_name: str) -> SandboxClient | None:
-        """Look up a sandbox created with `create_name` after an ambiguous create response."""
+        """Look up a non-terminal sandbox created with `create_name`; lookup failures propagate instead of duplicating."""
         try:
             async for existing in group.list_sandboxes(labels={'pydantic-ai-create': create_name}):
-                if existing.id:  # pragma: no branch
+                raw_state = existing.state.value if isinstance(existing.state, Enum) else existing.state
+                if existing.id and (raw_state or '').lower() not in _TERMINAL_STATES:
                     return group.get_sandbox_client(existing.id)
-        except Exception:
-            logger.debug('Could not reconcile ambiguous Azure sandbox create %s', create_name, exc_info=True)
+        except ClientAuthenticationError as error:
+            raise _auth_error(error) from error
         return None
 
     async def _create(self, group: SandboxGroupClient) -> WorkspaceRef:
         """Create a sandbox; a request Azure refuses, such as an unknown image, is `WorkspaceUnavailableError`."""
         sandbox: SandboxClient | None = None
         if self._snapshot_id is None:
+            reconcile = self._create_ambiguous or workspace_create_token() is not None
             self._create_name = self._create_name or new_create_name()
-            if self._create_ambiguous:
+            if reconcile:
                 sandbox = await self._find_created_sandbox(group, self._create_name)
         if sandbox is None:
             sandbox = await self._post_create(group)
@@ -1253,11 +1258,13 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
 
             async def op(sandbox: SandboxClient) -> None:
                 quoted = shlex.quote(path)
-                root_fold = shlex.quote(root.lower())
+                root_quoted = shlex.quote(root)
                 parent_expr = shlex.quote(posixpath.dirname(path) or '.')
                 leaf = posixpath.basename(path)
+                # Normalize both sides identically in the shell so non-ASCII paths (e.g. `/tmp/Équipe`) match
+                # consistently on both sides of the guard.
                 guard = (
-                    f'rf={root_fold}; '
+                    f'rf=$(printf "%s" {root_quoted} | tr "A-Z" "a-z"); '
                     'tf=$(printf "%s" "$target" | tr "A-Z" "a-z"); '
                     'case "$tf" in /|"$rf") exit 3;; esac; '
                     'case "$rf" in "${tf%/}"/*) exit 3;; esac; '
@@ -1266,7 +1273,7 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
                     script = (
                         f'[ -e {quoted} ] || [ -L {quoted} ] || exit 2; '
                         f'cd -- {quoted} 2>/dev/null || exit 1; target=$(pwd -P); '
-                        f'{guard}rm -rf -- {quoted}'
+                        f'{guard}cd / && rm -rf -- "$target"'
                     )
                 else:
                     quoted_leaf = shlex.quote(leaf)

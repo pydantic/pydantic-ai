@@ -26,7 +26,7 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
-from pydantic_ai_harness.azure_container_apps_sandbox import AzureContainerAppsSandboxBackend, _backend
+from pydantic_ai_harness.azure_container_apps_sandbox import AzureContainerAppsSandbox, AzureContainerAppsSandboxBackend
 
 from .fake_azure import FakeAzure, authentication_error, http_error
 
@@ -231,10 +231,11 @@ class TestCreate:
     async def test_creating_sandbox_waits_for_running(
         self, fake_azure: FakeAzure, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(_backend, '_STATE_POLL_INTERVAL', 0.01)
+        monkeypatch.setattr(f'{_BACKEND}._STATE_POLL_INTERVAL', 0.01)
         fake_azure.initial_states = ['Creating', 'Starting']
         backend = AzureContainerAppsSandboxBackend()
         sandbox = await backend.get_sandbox()
+        assert not fake_azure.sandboxes[sandbox.sandbox_id].pending_states
         assert backend.ref == _ref(sandbox.sandbox_id)
         assert len(fake_azure.sandboxes) == 1
         await backend.aclose()
@@ -308,15 +309,52 @@ class TestCreate:
         assert len(fake_azure.sandboxes) == 2 and sandbox.sandbox_id != other_id
         assert backend.ref == _ref(sandbox.sandbox_id)
 
-        # If reconciliation listing fails, it falls back cleanly to a fresh create.
+        # A failing reconciliation lookup propagates instead of issuing a duplicate create POST.
         backend2 = AzureContainerAppsSandboxBackend()
         fake_azure.fail('create_sandbox', TimeoutError('timed out'))
         with pytest.raises(TimeoutError):
             await backend2.get_sandbox()
         fake_azure.fail('list_sandboxes', RuntimeError('list failed'))
+        with pytest.raises(RuntimeError, match='list failed'):
+            await backend2.get_sandbox()
+        fake_azure.fail('list_sandboxes', authentication_error())
+        with pytest.raises(WorkspaceUnavailableError, match='Container Apps SandboxGroup Data Owner'):
+            await backend2.get_sandbox()
+        # Once reconciliation succeeds (finding none), create proceeds cleanly.
         await backend2.get_sandbox()
         assert backend2.ref is not None
         await backend2.aclose()
+
+    async def test_reconstructed_backend_reconciles_replay_stable_create_token(
+        self, fake_azure: FakeAzure, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(f'{_BACKEND}.workspace_create_token', lambda: 'durable-token-1')
+        monkeypatch.setattr('pydantic_ai_harness._workspace_provider.workspace_create_token', lambda: 'durable-token-1')
+        group = fake_azure.group()
+        real_create = group.create_sandbox
+
+        async def create_then_drop(**kwargs: Any) -> Any:
+            await real_create(**kwargs)
+            raise TimeoutError('lost reply')
+
+        group.create_sandbox = create_then_drop
+        first = AzureContainerAppsSandboxBackend(client=group)
+        with pytest.raises(TimeoutError):
+            await first.get_sandbox()
+        assert len(fake_azure.sandboxes) == 1
+
+        # A freshly constructed backend (e.g. Temporal activity retry) reconciles by the replay-stable label.
+        group.create_sandbox = real_create
+        reconstructed = AzureContainerAppsSandboxBackend(client=group)
+        sandbox = await reconstructed.get_sandbox()
+        assert len(fake_azure.sandboxes) == 1
+        assert reconstructed.ref == _ref(sandbox.sandbox_id)
+
+        # If the previously labeled sandbox is Deleting, reconciliation skips it and creates a fresh one.
+        fake_azure.sandboxes[sandbox.sandbox_id].state = 'Deleting'
+        third = AzureContainerAppsSandboxBackend(client=group)
+        replacement = await third.get_sandbox()
+        assert replacement.sandbox_id != sandbox.sandbox_id and len(fake_azure.sandboxes) == 2
 
 
 class TestAttachAndLifecycle:
@@ -336,7 +374,7 @@ class TestAttachAndLifecycle:
     async def test_stopping_sandbox_waits_then_resumes(
         self, fake_azure: FakeAzure, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(_backend, '_STATE_POLL_INTERVAL', 0.01)
+        monkeypatch.setattr(f'{_BACKEND}._STATE_POLL_INTERVAL', 0.01)
         sandbox_id = fake_azure.add('Suspended', pending_states=['Stopping'])
         backend = AzureContainerAppsSandboxBackend(ref=_ref(sandbox_id))
         await backend.get_sandbox()
@@ -346,8 +384,8 @@ class TestAttachAndLifecycle:
     async def test_lifecycle_timeout_raises_timeout_error(
         self, fake_azure: FakeAzure, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(_backend, '_LIFECYCLE_TIMEOUT', 0.05)
-        monkeypatch.setattr(_backend, '_STATE_POLL_INTERVAL', 0.01)
+        monkeypatch.setattr(f'{_BACKEND}._LIFECYCLE_TIMEOUT', 0.05)
+        monkeypatch.setattr(f'{_BACKEND}._STATE_POLL_INTERVAL', 0.01)
         sandbox_id = fake_azure.add('Creating')
         with pytest.raises(TimeoutError, match=sandbox_id):
             await AzureContainerAppsSandboxBackend(ref=_ref(sandbox_id)).get_sandbox()
@@ -373,7 +411,7 @@ class TestAttachAndLifecycle:
     async def test_ensure_running_racing_transitional_state_keeps_polling(
         self, fake_azure: FakeAzure, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(_backend, '_STATE_POLL_INTERVAL', 0.01)
+        monkeypatch.setattr(f'{_BACKEND}._STATE_POLL_INTERVAL', 0.01)
         sandbox_id = fake_azure.add('Suspended')
         fake_azure.fail('ensure_running', RuntimeError("Sandbox is in unexpected state 'Starting'."))
         backend = AzureContainerAppsSandboxBackend(ref=_ref(sandbox_id))
@@ -419,12 +457,14 @@ class TestAttachAndLifecycle:
         now[0] += 10
         assert await backend.exists('/')
         assert fake_azure.sandboxes[sandbox_id].resumes == 2
+        assert fake_azure.not_running_rejections == 1
 
-        # Idle past auto_suspend_seconds proactively resumes before running.
+        # Idle past auto_suspend_seconds proactively resumes BEFORE calling exec (no 409 rejection).
         fake_azure.sandboxes[sandbox_id].state = 'Suspended'
         now[0] += 61
         assert await backend.exists('/')
         assert fake_azure.sandboxes[sandbox_id].resumes == 3
+        assert fake_azure.not_running_rejections == 1
 
         # Persistent 409 even after resume surfaces as WorkspaceError (no infinite retry).
         fake_azure.fail('exec', http_error(409, 'sandbox is not running'), http_error(409, 'sandbox is not running'))
@@ -459,11 +499,11 @@ class TestRealSdkPipeline:
         group2, transport2 = _real_group(lambda req: (403, b'{"message":"forbidden"}'))
         async with group2:
             with pytest.raises(WorkspaceUnavailableError, match='Container Apps SandboxGroup Data Owner'):
-                await _backend.destroy_sandbox(group2, 'sbx-1')
+                await AzureContainerAppsSandbox[None](client=group2).destroy(_ref('sbx-1'))
         assert len(transport2.requests) == 1
 
     async def test_creating_then_running_and_streamed_write_on_real_sdk(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(_backend, '_STATE_POLL_INTERVAL', 0.01)
+        monkeypatch.setattr(f'{_BACKEND}._STATE_POLL_INTERVAL', 0.01)
         states = iter(['Creating', 'Running'])
         uploaded: list[bytes] = []
 
@@ -558,7 +598,7 @@ class TestClient:
 
         backend2 = AzureContainerAppsSandboxBackend()
         await backend2.get_sandbox()
-        monkeypatch.setattr(_backend, '_TEARDOWN_TIMEOUT', 0.05)
+        monkeypatch.setattr(f'{_BACKEND}._TEARDOWN_TIMEOUT', 0.05)
         monkeypatch.setattr(fake_azure.groups[-1], 'close', anyio.sleep_forever)
         await backend2.aclose()
         assert 'did not complete within 0.05s' in caplog.text
@@ -636,6 +676,18 @@ class TestCommands:
         with pytest.raises(WorkspaceTimeoutError) as raised:
             await backend.run('printf started; printf oops >&2; sleep 30', shell=True, timeout=1)
         assert (raised.value.stdout, raised.value.stderr) == ('started', 'oops')
+
+        # Even if the direct child dies on SIGTERM while a descendant ignores SIGTERM, SIGKILL kills the descendant.
+        pid_file = fake_azure.root / 'descendant.pid'
+        with pytest.raises(WorkspaceTimeoutError):
+            await backend.run(
+                f'sh -c \'trap "" TERM; echo $$ > {pid_file}; exec sleep 30\' & exec sleep 30',
+                shell=True,
+                timeout=0.5,
+            )
+        descendant_pid = int(pid_file.read_text().strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(descendant_pid, 0)
 
         sandbox = await backend.get_sandbox()
         real_exec = sandbox.exec
@@ -930,4 +982,21 @@ class TestFiles:
         monkeypatch.setattr(sandbox, 'exec', bad_exists)
         with pytest.raises(WorkspaceError, match='Could not check whether'):
             await backend.exists('/tmp')
+        await backend.aclose()
+
+    async def test_remove_guards_non_ascii_root_and_handles_relative_trailing_slash(
+        self, fake_azure: FakeAzure
+    ) -> None:
+        root = fake_azure.root / 'Équipe'
+        backend = AzureContainerAppsSandboxBackend(working_dir=str(root))
+        await backend.working_dir()
+        # Non-ASCII workspace root must be protected by the guard.
+        with pytest.raises(ValueError, match='cannot remove the workspace root'):
+            await backend.remove(str(root))
+
+        # Removing a relative directory with a trailing slash deletes the directory itself, not a same-named child.
+        nested = root / 'sub' / 'sub'
+        nested.mkdir(parents=True)
+        await backend.remove('sub/')
+        assert not (root / 'sub').exists()
         await backend.aclose()

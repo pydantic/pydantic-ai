@@ -126,6 +126,8 @@ class FakeAzure:
     """`PATH` for commands, standing in for an image's own tools; `None` keeps the host's (plus setsid shim)."""
     initial_states: list[str] = field(default_factory=list[str])
     """Optional transient states (e.g. `['Creating']`) a newly created sandbox passes through before `Running`."""
+    not_running_rejections: int = 0
+    """Count of 409 refusals raised because an operation hit a non-running sandbox without resuming first."""
 
     def fail(self, method: str, *errors: BaseException) -> None:
         self.errors.setdefault(method, []).extend(errors)
@@ -238,6 +240,7 @@ class FakeSandboxClient(SandboxClient):
     def _running(self, method: str) -> None:
         self._fake.raise_queued(method)
         if self._state().state != 'Running':
+            self._fake.not_running_rejections += 1
             raise http_error(409, f'sandbox {self._sandbox_id} is not running')
 
     async def get(self, **kwargs: Any) -> Sandbox:
