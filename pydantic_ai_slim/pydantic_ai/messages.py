@@ -8423,8 +8423,8 @@ def sanitize_messages(
 
     The second is which records the server can't take from this history. These are the records the framework acts
     on rather than text the model reads, so a lower authority doesn't make them safe: a forged copy is still a forged
-    fact. They're stripped at every ceiling but `'operator'`, which is for history from storage you trust and keeps
-    instruction records as `strip_system_prompts=False` did (the rest below are stripped at every ceiling):
+    fact. They're stripped at every ceiling but `'operator'`, which keeps instruction records as
+    `strip_system_prompts=False` did (the rest below are stripped at every ceiling):
 
     - Instruction records, [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart]s and
       [`InstructionBaselinePart`][pydantic_ai.messages.InstructionBaselinePart]s: an agent run sends its own.
@@ -8566,8 +8566,11 @@ def sanitize_messages(
         messages: Messages to sanitize.
         max_authority: The ceiling on the authority the history speaks with. Defaults to `'user'`, since this
             function is for untrusted input: a system prompt in it is read as the user's text. Pass `'operator'` for
-            history from a store you trust, which leaves system prompts, instruction records and `'no_output'`
-            feedback as they are, exactly as `strip_system_prompts=False` did; a `'none'` ceiling isn't offered yet.
+            history you trust to speak in the application's voice but that came through a client or another boundary
+            you don't fully control. It leaves system prompts, instruction records and `'no_output'` feedback as they
+            are, exactly as `strip_system_prompts=False` did, but still drops every
+            [`CapabilityPart`][pydantic_ai.messages.CapabilityPart], so pass history your own agent runs produced and
+            you kept on the server as `message_history` without sanitizing it. A `'none'` ceiling isn't offered yet.
             A run with `message_history` never adds the agent's configured `system_prompt`, with or without lowered
             prompts in it, so pass [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt] to have it
             added.
@@ -8596,8 +8599,8 @@ def sanitize_messages(
             object the model provider fetches using the server-side IAM role.
         strip_workspace_refs: Whether to reset
             [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref] to `None`.
-            On by default; pass `False` only when the history comes from storage the application
-            trusts, so that a run continues in the environment those responses were produced in.
+            On by default; pass `False` only for history you trust with the environment it names, so
+            that a run continues in the environment those responses were produced in.
         strip_provider_part_state: Whether to drop native tool parts, and the provider ids and `provider_details`
             keys listed above, from response parts. Off by default, so history you load yourself keeps them as
             sent; the [UI adapters](../ui/overview.md) pass `True`.
@@ -8837,7 +8840,8 @@ def _warn_sanitized(context: _SanitizeMessagesContext) -> None:
             "authority: they reach the model as framed data, not in the application's voice, because a client "
             "can write a system prompt as easily as a user message. A copy of the agent's own system prompt that "
             'the client sent back is replaced by `ReinjectSystemPrompt` rather than kept. Pass '
-            "`max_authority='operator'` only when the history comes from storage the application trusts.",
+            "`max_authority='operator'` for history you trust to speak in the application's voice; pass history "
+            'your own agent runs produced as `message_history` without sanitizing it.',
             UserWarning,
             stacklevel=4,
         )
