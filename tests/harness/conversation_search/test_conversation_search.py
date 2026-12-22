@@ -1320,7 +1320,10 @@ class TestSearchScope:
         assert '<recalled_entry role="tool_call" step="1" tool="search" call_id="c2" truncated="end">' in rendered
         assert '<recalled_entry role="tool_return" step="0" tool="readfile" call_id="c1"' in rendered
         # A retried tool return is searchable.
-        assert '<recalled_entry role="retry" step="0" tool="readfile" call_id="c1">please retry</recalled_entry>' in rendered
+        assert (
+            '<recalled_entry role="retry" step="0" tool="readfile" call_id="c1">please retry</recalled_entry>'
+            in rendered
+        )
         assert 'thought' not in rendered
 
     async def test_retry_feedback_is_indexed(self) -> None:
@@ -2057,7 +2060,10 @@ class TestSpeechIsSearchable:
             ModelRequest(parts=[SpeechPart(speaker='user', transcript='remember the MARMOT codeword')]),
         ]
         rendered = await _search(_StubSource({'r1': history}), 'MARMOT')
-        assert '<recalled_entry role="user" step="0" authority="user">remember the MARMOT codeword</recalled_entry>' in rendered
+        assert (
+            '<recalled_entry role="user" step="0" authority="user">remember the MARMOT codeword</recalled_entry>'
+            in rendered
+        )
 
     async def test_audio_only_speech_contributes_no_searchable_text(self) -> None:
         """A `SpeechPart` with no transcript renders no line, so it cannot match a query."""
