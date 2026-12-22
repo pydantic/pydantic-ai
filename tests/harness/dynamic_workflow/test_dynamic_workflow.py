@@ -2734,7 +2734,9 @@ class _KeepLastExchange(AbstractCapability[object]):
 
     async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
         part = CompactionPart(content='summary')
-        return CompactionResult(messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='keep')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='keep'
+        )
 
 
 def _after_the_compaction(messages: list[ModelMessage]) -> list[ModelMessage]:

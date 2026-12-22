@@ -132,8 +132,9 @@ class ContextFilePart(
     Repository data on the user channel, in a `<pyai:data kind="repo_context.context_file">` frame naming the file. Find
     them in history by this type, and a nested file at `'operator'` authority by `ContextFileInstructionPart`.
 
-    An ancestor's or extra source's file carries a `'run'` [`compaction_survival`][pydantic_ai.messages.CapabilityPart.compaction_survival]
-    keyed by `directory` and `path`, so a compaction in the run that loaded it puts it back; a nested file carries none.
+    The kind declares no survival policy: the autoload sets one on each ancestor's or extra source's part, a `'run'`
+    [`compaction_survival`][pydantic_ai.messages.CapabilityPart.compaction_survival] keyed by `directory` and `path`,
+    so a compaction in the run that loaded the file puts it back. A nested file's part carries none.
     """
 
     path: str
