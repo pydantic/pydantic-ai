@@ -140,8 +140,7 @@ def render_history_as_data(
     file a tool returned is named in its result as the model is told of it in a text-only one: `See file <identifier>.`
     Instructions, system prompts (unless `include_system`) and reasoning aren't included. Of the system prompts that
     share a `context_id`, only the latest is included, as it replaces the earlier ones, and none once an empty one
-    withdrew it. Give the model that reads
-    it [`HISTORY_AS_DATA_NOTE`][pydantic_ai.framing.HISTORY_AS_DATA_NOTE].
+    withdrew it. Give the model that reads it [`HISTORY_AS_DATA_NOTE`][pydantic_ai.framing.HISTORY_AS_DATA_NOTE].
 
     Args:
         messages: The conversation.
