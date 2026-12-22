@@ -1127,9 +1127,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
                 always-on capability, or a member of a deferred group, which unloads with the group).
         """
         self._check_capabilities_changeable('unload_capability')
-        return host_unload_capability(
-            capability, self._graph_run.deps.capabilities, self._queue, reloadable=reloadable
-        )
+        return host_unload_capability(capability, self._graph_run.deps.capabilities, self._queue, reloadable=reloadable)
 
     def _check_capabilities_changeable(self, method: Literal['load_capability', 'unload_capability']) -> None:
         if self._result_override is not None or self._graph_run.output is not None:

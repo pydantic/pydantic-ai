@@ -639,7 +639,8 @@ class PendingMessageQueue(list[PendingMessage]):
         have a load queued, which the unload cancels: the queued records are dropped, so the load never reaches
         history. Returns `False`, queueing nothing, if there's nothing to unload: it isn't loaded and has no load
         queued, or its unload is already queued. With `host`, the unload comes from `AgentRun.unload_capability`, and
-        is marked as the application's, as is an unload already queued, such as by a hook.
+        is marked as the application's, as is an unload already queued, such as by a hook, which then also takes on
+        `reloadable=False` if it's given.
         """
         with self._lock:
             if self._closed:
@@ -648,6 +649,11 @@ class PendingMessageQueue(list[PendingMessage]):
             if (index := self._queued_record(capability_id, unload=True)) is not None:
                 if host:
                     self._mark_host_record(index)
+                    # The application's revocation holds over a reloadable unload a hook queued.
+                    if not reloadable:
+                        queued = self._capability_loads[index]
+                        assert isinstance(queued, CapabilityLoadDeltaPart)
+                        queued.reloadable = False
                 return False
             if (index := self._queued_record(capability_id, unload=False)) is not None:
                 # The load's reveal follows it, if it has one.

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, TypeVar
 
 import pytest
+from pydantic import JsonValue
 
 from pydantic_ai import Agent, CallToolsNode, ModelRequestNode, RetryModelRequest, RunContext
 from pydantic_ai.agent import AgentRun
@@ -26,6 +27,7 @@ from pydantic_ai.messages import (
     SystemPromptPart,
     TextPart,
     ToolCallPart,
+    ToolReturnContent,
     ToolReturnPart,
     UserPromptPart,
     sanitize_messages,
@@ -115,12 +117,13 @@ def _records(messages: list[ModelMessage]) -> list[CapabilityLoadDeltaPart]:
 
 
 def _is_pause_record(message: ModelMessage) -> bool:
-    return isinstance(message, ModelRequest) and (message.metadata or {}).get('__pydantic_ai__', {}).get(
-        'deferred_pause'
-    ) is True
+    return (
+        isinstance(message, ModelRequest)
+        and (message.metadata or {}).get('__pydantic_ai__', {}).get('deferred_pause') is True
+    )
 
 
-def _returns(messages: list[ModelMessage]) -> dict[str, Any]:
+def _returns(messages: list[ModelMessage]) -> dict[str, ToolReturnContent]:
     """The content of each tool return in `messages`, by tool call id, a refusal's included."""
     return {
         part.tool_call_id: part.content
@@ -683,16 +686,16 @@ async def test_errors() -> None:
     always_on = Capability[None](id='always', instructions='Always.')
     model = Model()
     async with _agent(model, guard, always_on).iter('Hello') as run:
-        with pytest.raises(UserError, match="No capability with id 'nope' is registered in this run."):
+        with pytest.raises(UserError, match=r"No capability with id 'nope' is registered in this run\."):
             run.load_capability('nope')
         with pytest.raises(UserError, match=r'Capability Guard\(id=None\) is not registered in this run\.'):
             run.unload_capability(Guard())
         with pytest.raises(
-            UserError, match="Capability 'always' is not deferred, so it is always active and can't be loaded."
+            UserError, match=r"Capability 'always' is not deferred, so it is always active and can't be loaded\."
         ):
             run.load_capability('always')
         with pytest.raises(
-            UserError, match="Capability 'always' is not deferred, so it is always active and can't be unloaded."
+            UserError, match=r"Capability 'always' is not deferred, so it is always active and can't be unloaded\."
         ):
             run.unload_capability(always_on)
         async for _ in run:
@@ -713,15 +716,22 @@ async def test_a_member_of_a_deferred_group_is_loaded_with_the_group() -> None:
 
     member = Capability[None](id='member', instructions='Member.')
     group = CombinedCapability[None]([member], id='group', description='A group.', defer_loading=True)
-    async with _agent(Model(), group).iter('Hello') as run:
+    model = Model()
+    async with _agent(model, group).iter('Hello') as run:
         with pytest.raises(
             UserError,
-            match="Capability 'member' is part of deferred capability 'group' and loads with it. Load 'group' instead.",
+            match=(
+                r"Capability 'member' is part of deferred capability 'group' and loads with it\. "
+                r"Load 'group' instead\."
+            ),
         ):
             run.load_capability('member')
         assert run.load_capability('group') is True
         async for _ in run:
             pass
+
+    # The member is active with the group, so the request states its instructions.
+    assert any('Member.' in text for text in _texts(model.seen[0]))
 
 
 @dataclass
@@ -787,10 +797,39 @@ async def test_an_application_unload_a_hook_already_queued_takes_the_tool_away_f
     assert _is_pause_record(run.all_messages()[4])
 
 
+async def test_an_application_revocation_of_an_unload_a_hook_already_queued_stops_the_model_reloading() -> None:
+    """The application's `reloadable=False` holds for an unload a hook queued as reloadable."""
+    guard = _guard(model_loadable=True)
+    model = Model(
+        [
+            [_call('work', 'c1')],
+            [_call('work', 'c2')],
+            [ToolCallPart('load_capability', {'id': 'guard'}, tool_call_id='c3')],
+        ]
+    )
+    async with _agent(model, guard, _HookChanges('guard', unload=True, step=2)).iter('Hello') as run:
+        assert run.load_capability('guard') is True
+        node = run.next_node
+        while not (isinstance(node, CallToolsNode) and len(model.seen) == 2):
+            assert not isinstance(node, End)
+            node = await run.next(node)
+        # Already queued, by the hook, as reloadable.
+        assert run.unload_capability('guard', reloadable=False) is False
+        async for _ in run:
+            pass
+
+    assert [(record.unloaded, record.reloadable) for record in _records(run.all_messages())] == [
+        ([], None),
+        (['guard'], False),
+    ]
+    # So the model's load of it is refused.
+    assert "Capability 'guard' was unloaded and is no longer available" in str(_returns(run.all_messages())['c3'])
+
+
 async def test_runs_without_application_changes_send_the_requests_of_a_run_without_the_capability() -> None:
     """A deferred capability the application never loads changes no request, also around a paused call it resumes."""
 
-    async def requests(*capabilities: AbstractCapability[None]) -> list[Any]:
+    async def requests(*capabilities: AbstractCapability[None]) -> list[JsonValue]:
         sent: list[SentRequest] = []
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
