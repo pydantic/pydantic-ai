@@ -344,7 +344,7 @@ A host (such as a CLI or session runner) can attach `ShellJobWatcher` from `pyda
 | `ShellJobWatcher` | Host-owned watcher polling `status()` (with throttled `is_alive()` checks via `liveness_check_interval`), queuing notices per conversation, and calling an injected `wake()` when idle. |
 | `ShellJobFinishedPart` | `InstructionCapabilityPart` (`namespace='shell'`, `name='job_finished'`) telling the model a job exited so it reads output through its normal tools (`check_command` or reading the log), keeping all `after_tool_execute` hooks and guardrails in the path. |
 | `ShellLaunchTool` | `Literal['shell', 'start_command']` naming which tool launched the job. |
-| `ShellJobReports` | `ShellJobWatcher.reports()` delivery capability: enqueues job notices as `'asap'` at run start and `'when_idle'` before a run ends, acknowledges them on `EnqueuedMessagesEvent`, settles jobs on `CommandCollectedEvent`. |
+| `ShellJobReports` | `ShellJobWatcher.reports()` delivery capability: enqueues job notices as `'asap'` at run start and `'when_idle'` before a run ends, acknowledges them on `EnqueuedMessagesEvent`, settles jobs on `CommandCollectedEvent`. A notice the run's `message_history` already holds, as a failed run's saved request does, is settled rather than queued again. |
 
 `wake()` takes no arguments and is called synchronously (including from inside an ending run), so it must schedule a run for the active conversation rather than starting one inline; `can_wake()` reports whether the host may schedule one now, and the watcher only calls `wake()` when it returns `True` for that conversation. A notice queued while a run is active is delivered into that run; one queued while the host is idle wakes it, and the woken run receives the notice as `'asap'`. The run's `conversation_id` must match what the watcher's `conversation_id` callable returns, or jobs are not watched.
 
@@ -448,25 +448,28 @@ workspace's working directory, whatever `run_command` has tracked. Commands and 
 workspace calls that start and poll them are not replay-safe.
 
 Each `shell` call emits progress events in the `shell` namespace, so a UI can
-show output as it arrives without parsing the tool result:
+show output as it arrives without parsing the tool result. Under DBOS, a foreground call emits its output once the
+command ends or the wait does (see [Telemetry](#telemetry)):
 
 | Event | Dispatch | Payload |
 |---|---|---|
 | `CommandStartedEvent` | stream | `command`, `pid` |
 | `CommandOutputEvent` | stream | `text`: a chunk of the combined log, decoded incrementally |
+| `CommandProgressEvent` | stream | `log_bytes`: the log's size. Once the output events' budget is spent, the log is checked at most every 5 seconds, and an event is sent when it grew or `max_log_bytes` cleared it since the last report |
 | `CommandFinishedEvent` | stream | `pid`, `output_path`, `status_path`, `exit_code`, `truncated`, `line_count` |
 | `CommandBackgroundedEvent` | stream | `job_id`, `command`, `pid`, `launch_tool`, `output_path`, `status_path` (plus in-process `job` handle) |
 | `CommandCollectedEvent` | stream | `job_id` |
 
 Output events are emitted only while a foreground call waits, and cover the
-start of the log; a background call emits only the started and finished events.
+start of the log; after that, progress events say the log is still growing; a background call emits only the started and finished events.
 `CommandFinishedEvent` means the tool stopped waiting, not that the command
 exited: `exit_code` is `None` until the command has exited, `truncated` says the
 log held more than the events showed, and `line_count` is `None` for very large
 or cleared logs. A cancelled call may emit no finished event. Events carry
 command text and output, so treat them as untrusted when rendering. They add no
-telemetry spans; core already traces the tool call. A payload saved under the earlier
-`total_lines` key still loads into `line_count`.
+telemetry spans; core already traces the tool call. `total_lines` is the
+deprecated name of `line_count`; it still reads, with a warning, and a payload
+saved under it still loads.
 
 `ShellToolset.shell` returns a [`ToolReturn[str]`][pydantic_ai.messages.ToolReturn] whose `metadata` is
 `{'exit_code': ...}`: the command's exit code, as `CommandFinishedEvent` reports it, or `None` while it is still running or when the call attached to a job it did not launch. It is kept on the saved [`ToolReturnPart.metadata`][pydantic_ai.messages.BaseToolReturnPart.metadata] and not
@@ -493,7 +496,10 @@ to stdout) so command output can't change the tracked directory, and the paths i
 can still write the record itself, which only changes its own run's directory, as `cd` would.
 
 The instructions name the working directory through [`AnnounceWorkingDirectory`](announce-working-directory.md), which states it once however
-many capabilities bring it, and starts a sandbox that isn't running to ask for it.
+many capabilities bring it, and starts a sandbox that isn't running to ask for it. With `defer_loading=True`, the
+working directory is named in the capability's own instructions when the model loads it instead, so the sandbox starts
+at the load rather than at the start of the run (unless an always-on `AnnounceWorkingDirectory` states it already).
+Under durable execution, the workspace is started at the start of the run anyway.
 
 ```python
 from pydantic_ai import Agent
@@ -582,7 +588,7 @@ workspace capability in Python).
 
 `Shell` emits no spans of its own. Each of its tool calls (`shell`, `run_command`, `start_command`, `check_command`, `stop_command`) is recorded in core's tool spans, and a command's duration, output limits, and failures are in its result. A command the policy denies reaches the model as a retry. A background command outlives the call that started it, and its progress after the call ends is not traced. `ShellJobReports` emits none either: the notices it enqueues and the automated turns they start are in core's run spans, so an operator sees why a run was extended or a turn started.
 
-Each `shell` call emits `CommandStartedEvent`, `CommandOutputEvent`, and `CommandFinishedEvent` in the `shell` namespace, so a UI can show output as it arrives (see [Persistent commands](#persistent-commands)). The events carry command text and command output.
+Each `shell` call emits `CommandStartedEvent`, `CommandOutputEvent`, `CommandProgressEvent`, and `CommandFinishedEvent` in the `shell` namespace, so a UI can show output as it arrives (see [Persistent commands](#persistent-commands)). Under DBOS, which runs the `shell` tool in the workflow and records each workspace call as a step, a foreground call emits the output once the command ends or the wait does, so recovery replays the same steps; a `CommandProgressEvent` there says the log grew, not that the command is still running. The events carry command text and command output.
 
 ## Further reading
 

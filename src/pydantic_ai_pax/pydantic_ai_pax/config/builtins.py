@@ -3,6 +3,7 @@
 from pydantic_ai_pax.config import PluginSettings
 
 DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
+    PluginSettings(id='freehand', factory='pydantic_ai_pax.builtin_plugins.freehand', enabled=False),
     PluginSettings(id='compaction', factory='pydantic_ai_pax.builtin_plugins.compaction', settings={}),
     PluginSettings(
         id='coder',
@@ -15,7 +16,7 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
         },
     ),
     PluginSettings(id='ask_user', factory='pydantic_ai_pax.builtin_plugins.ask_user_menu'),
-    PluginSettings(id='cdp_browser', factory='pydantic_ai_pax.builtin_plugins.cdp_browser', enabled=False),
+    PluginSettings(id='browser', factory='pydantic_ai_pax.builtin_plugins.cdp_browser', enabled=False),
     PluginSettings(id='repo_context', factory='pydantic_ai_pax.builtin_plugins.repo_context'),
     PluginSettings(id='current_time', factory='pydantic_ai_pax.builtin_plugins.current_time'),
     PluginSettings(id='label_cross_model_history', factory='pydantic_ai_pax.builtin_plugins.label_cross_model_history'),
@@ -47,7 +48,6 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
     PluginSettings(id='linear', factory='pydantic_ai_pax.builtin_plugins.linear', enabled=False),
     PluginSettings(id='pydantic_ai_docs', factory='pydantic_ai_pax.builtin_plugins.pydantic_ai_docs', enabled=False),
     PluginSettings(id='web_search', factory='pydantic_ai_pax.builtin_plugins.web_search', enabled=False),
-    PluginSettings(id='browser', factory='pydantic_ai_pax.builtin_plugins.browser', enabled=False),
     PluginSettings(id='macroscope', factory='pydantic_ai_pax.builtin_plugins.macroscope', enabled=False),
     PluginSettings(id='herdr', factory='pydantic_ai_pax.builtin_plugins.herdr'),
     PluginSettings(id='aoe', factory='pydantic_ai_pax.builtin_plugins.aoe', enabled=False),

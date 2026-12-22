@@ -85,6 +85,8 @@ Add `bwrap` arguments with `bwrap_args=`. They come after the defaults, includin
 - `['--bind', path, path]` makes another directory writable.
 - `['--tmpfs', path]` hides one, such as `~/.ssh`.
 
+A command's `env` reaches the sandbox through `bwrap`'s environment, not its command line, so `--clearenv` can't be combined with it: a command run with `env` raises `UserError` when `bwrap_args` includes `--clearenv`.
+
 ### Network
 
 By default, a seccomp filter, a kernel-level list of blocked system calls, stops commands from:
@@ -105,7 +107,7 @@ Python's `multiprocessing` listens on a socket with its `forkserver` start metho
 The wrapper keeps an agent from accidentally changing the host outside its working directory. It is not a boundary against an agent trying to harm the host user:
 
 - Commands can read every file the host user can, such as SSH keys and cloud credentials, and show them to the model. Hide those directories with `bwrap_args=['--tmpfs', path]`.
-- Commands can see the host's processes and their command lines, including a call's `env` values. They can also signal, and so stop, the host user's other processes.
+- Commands can see the host's processes and their command lines. A call's `env` values are not on the `bwrap` command line, which other users can read. They travel in the environment of the host process that starts it, which commands can still read, since they run as the host user. They can also signal, and so stop, the host user's other processes.
 - Anything a command writes in the working directory, such as Git hooks, a `Makefile` or an `.envrc`, runs outside the wrapper if you later run it there.
 - When the working directory contains the home directory, everything in it except the paths listed above stays writable. That includes:
   - files only an interactive login runs, such as `~/.profile` and `~/.bash_profile`;
@@ -145,7 +147,7 @@ The wrapped workspace must run commands without a controlling terminal. Otherwis
 
 ## Telemetry
 
-`BubblewrappedWorkspace` emits no spans of its own. The run's workspace is the wrapped one's, so core's [instrumentation](../capabilities/instrumentation.md) records its `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span, and each wrapped command is a [`workspace {operation}` span](../logfire.md#workspace-spans) under its tool call's span.
+In an instrumented run, each workspace call is one [`workspace {operation}` span](../logfire.md#workspace-spans) under its tool call's span: the calls `BubblewrapWorkspace` makes to run a command in the sandbox add none. With content on, a `workspace run` span records the command the tool gave, never the `bwrap` command line or the `--setenv` values that carry `env`. The run's workspace is the wrapped one's, so core's [instrumentation](../capabilities/instrumentation.md) records its `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span and on each workspace span.
 
 ## API reference
 

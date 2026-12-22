@@ -143,9 +143,9 @@ A few keys to know:
 
 | Key | What it does |
 |---|---|
-| <kbd>Enter</kbd> | Send. While Pax works, <kbd>Enter</kbd> queues your message for after the current turn. |
-| <kbd>Alt</kbd>+<kbd>Enter</kbd> (<kbd>Option</kbd>+<kbd>Enter</kbd>; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> on [Windows](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#windows-terminal)) | Steer: send your message to the turn that is running now. |
-| <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Stop the current turn. Your draft stays, and queued messages run next, in order. |
+| <kbd>Enter</kbd> | Send. While Pax works, <kbd>Enter</kbd> steers your message into the running turn at its next model request. |
+| <kbd>Alt</kbd>+<kbd>Enter</kbd> (<kbd>Option</kbd>+<kbd>Enter</kbd>; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> on [Windows](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#windows-terminal)) | Follow-up: while Pax works, queue your message as a separate turn after the current one. |
+| <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Stop the current turn. Your draft stays; queued messages run next with a hand-over line, and a stray <kbd>Esc</kbd> within 1.5s warns instead of cancelling them. With nothing queued, automated wake-ups pause until you press <kbd>Enter</kbd> or send a prompt. |
 | <kbd>Up</kbd> | Edit a queued message. <kbd>Esc</kbd> stops editing; clear it to remove it. |
 | <kbd>Ctrl</kbd>+<kbd>N</kbd> | Steer the oldest queued message into the running turn, keeping your draft. |
 | <kbd>Esc</kbd> <kbd>Esc</kbd> | Rewind to an earlier prompt ([see below](#rewind-a-conversation)). |
@@ -155,18 +155,24 @@ A few keys to know:
 | <kbd>Ctrl</kbd>+<kbd>V</kbd> | Paste an image from the clipboard. |
 | <kbd>Ctrl</kbd>+<kbd>O</kbd> | Show or hide the full output of commands. Output already in the terminal's scrollback is shown on the alternate screen, which stays for the session. |
 | <kbd>@</kbd> then <kbd>Tab</kbd> | Complete a file path. |
-| <kbd>Ctrl</kbd>+<kbd>D</kbd> or `/exit` | Quit, and print the command that resumes the session. Queued messages and steering the model has not read yet are not saved: Pax lists them as it quits. |
+| <kbd>Ctrl</kbd>+<kbd>D</kbd> or `/exit` | Quit, and print the command that resumes the session. Pax lists unsaved queued messages as it quits. It reports undelivered steering when the turn ends. |
 
 Run `/input` to configure send, steer, newline, question, and queue keys and choose Mac, PC, or neutral
 labels. `/input test` safely shows the keys your connection actually reports; Ctrl+G
 closes the test. Labels cannot recover modifiers lost over SSH. The defaults above
 stay unchanged unless you remap them. Mac hints use Return and Option.
 
-F4 (configurable in `/input`) then `m` switches new busy prompts between **after turn** (the default) and
-**next checkpoint**, after current tool work and before the next feasible model
-request. With older queued entries or a saved edit, choose **Steer/promote** at the
-next checkpoint or **Keep queue position** for after-turn delivery. Nothing silently
-falls back; commands keep their own routing. Held edits say
+While a turn runs, Enter steers your message into it at the **next checkpoint**, after current
+tool work and before the next feasible model request; older queued entries keep their own timing.
+Alt+Enter (the steer key) queues the message as a follow-up **after the turn** instead. If the run
+can no longer take steering, the message is queued after the turn and the footer says why;
+nothing is dropped and no menu opens. Commands and `!` lines keep their own routing.
+After an interrupted turn, Pax announces `Interrupted. Sending N queued message(s)...` and sends
+consecutive plain queued prompts in one turn as separate user parts, stopping at a command,
+`!` line, `$MODEL`/`+EFFORT` override, held edit, or hook cancellation. A stray Esc within 1.5
+seconds of starting that queued turn warns (`Sending queued message(s). Press Esc again to cancel.`)
+instead of cancelling it, and any cancelled turn preserves its submitted prompts in history.
+F4 (configurable in `/input`) then `m` swaps the two keys' timing persistently. Held edits say
 **Editing - won't send while you edit it** and do not count as pending.
 See [Prompt area](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#prompt-area)
 for queue ordering, Save/requeue, and Stop editing.
@@ -175,14 +181,17 @@ Type `/` to see every command, or `/help` for the full list.
 
 Pax reads `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`, or `.claude/CLAUDE.md` (the first that exists) from the folder you start it in and the folders above
 it, then a subfolder's as it works there, and follows what they say (not yet on Windows). If
-the folder (or a parent) has a `.env` file, Pax loads it at startup.
+the folder has a `.env` file and you trust the folder, Pax loads it as its own configuration, such as API keys for its models (see
+[API keys and environment variables](#api-keys-and-environment-variables)).
 
 The first time you start Pax in a folder, it asks whether you trust the files in it, and lists
-the instruction files, skills, and agent folders it found there. Answer **Yes** for your own
+the instruction files and skills it found there. Answer **Yes** for your own
 projects. **No**, the default, keeps the folder untrusted: the agent still reads, edits, and runs
 code there, and instruction files and skills reach the model as the repository's, not yours
-(agent folders are not loaded at all). Pax remembers the answer for the
-whole repository, and `/trust` shows or changes it. The status row says `trusted` or `untrusted`. See
+(your own files in your home, such as `~/AGENTS.md`, `~/AGENTS.override.md` and your
+`~/.agents/skills`, stay yours; the folder's own agent folders are not loaded at all). Pax remembers
+the answer for the whole repository, and `/trust` shows or changes it. The status row says `trusted`
+or `untrusted`. See
 [folder trust](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#folder-trust)
 in the reference. Even in a trusted folder, Pax gives dependency folders such as `node_modules` and `vendor`, and git
 submodules, no authority; `workspace.untrusted_paths` adds your own
@@ -198,8 +207,9 @@ remove it. Changes apply from your next prompt, with no restart.
 
 These are on from the start:
 
-- `coder`: the file and shell tools, delegating tasks to sub-agents (on any saved `/model` model, or
-  a configured sub-agent model menu), Agent Skills, and repo-scoped conversation search
+- `coder`: the file and shell tools, delegating tasks to sub-agents (on any saved `/model` model
+  whose account or profile has credentials, or a configured sub-agent model menu), Agent Skills, and
+  conversation search over saved sessions
   (`search_conversation_history`). A turn that reaches `run.request_limit` in the
   main run ends with a final answer instead of an error (reaching the limit inside a `delegate_task`
   child still raises). Separately enable a read-only `Review`
@@ -225,7 +235,7 @@ Turn on more when you need them, such as `planning` (a todo list the model keeps
 conversation), `memory` (notes the model keeps for later sessions in the
 same project), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`,
 `web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)),
-`browser` (a headless Chromium the model drives; it needs the `playwright` extra),
+`browser` (drives your installed Chrome or Chromium via Chrome DevTools Protocol),
 `macroscope` (local Macroscope code review with `/review`), `spend_limits`, which caps what
 a run or a conversation spends, `advisor`, which lets the model consult a second model you
 choose, and `pydantic_ai_docs` (Pydantic AI's docs on demand, from your checkout's `docs/` when
@@ -280,6 +290,22 @@ through its normal tools. Switching away with `/new` and returning with `/resume
 process keeps the watch and delivers pending notices on resume; a restart or `/reload` drops
 in-memory watches, after which the model inspects surviving jobs itself.
 
+Press <kbd>Ctrl</kbd>+<kbd>B</kbd> during a turn to move a slow foreground tool call (or
+foreground delegated tasks, all moved at once; a picker opens when a tool call qualifies alongside
+other work) to the background
+without restarting it. The turn finishes so queued prompts run right away, and the result is
+delivered automatically when the call completes (waking an idle session). Open `/tasks` to
+check status or stop a backgrounded tool call with <kbd>Ctrl</kbd>+<kbd>X</kbd> or `/tasks stop ID`
+(which notifies the model). Closing or switching conversations cancels still-running calls and
+writes unresolved or undelivered tool outcomes into saved history so resumed sessions see them.
+
+A background delegated task's report that arrives after its turn ended, or while Pax is idle, also
+starts one automated turn that arrives unprompted and costs tokens, with or without a terminal
+(`--web` too). A report still undelivered 30 seconds after its task finished shows
+`! N undelivered task reports` in the live panel until it is delivered. `/tasks` marks undelivered
+rows and shows their report; a child's report whose parent task already finished reaches that
+parent only when it is resumed.
+
 ### Questions from the model
 
 When a task could go more than one way, the model can ask you instead of guessing. Pick
@@ -297,7 +323,14 @@ remember-my-choice option. It never approves tools: approvals require explicitly
 
 Start a line with `!` to run it as a shell command, without asking the model. The command and
 its output are saved, so the model sees them on your next prompt. In a `/workspace` conversation it runs in
-the sandbox. Use `!!` for interactive programs, such as `!!python`, to give them the whole terminal.
+the sandbox. The prompt stays usable while it runs, with a row above it showing the command, its time and
+latest output: <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> stops it, and <kbd>Ctrl</kbd>+<kbd>B</kbd> moves it to the
+background. A `!` line typed during a turn starts at once and runs as in the background, so <kbd>Esc</kbd> and
+<kbd>Ctrl</kbd>+<kbd>C</kbd> still stop the turn. A line running in the background shows its ID in its row, such as
+`sh1`: `/tasks stop sh1` stops it. A line
+that ran out of the transcript prints its last output lines when it ends. Keys go to Pax, not the command, except
+at a password prompt such as `sudo`'s; a full-screen program such as `!vim` still gets the terminal, and `!!` gives
+interactive programs, such as `!!python`, the whole terminal from the start.
 
 ![Running git log and the project's CLI with !](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/shell.png)
 
@@ -400,10 +433,12 @@ left keeps running in the browser.
 On Unix, `pax sessions` lists live sessions across your terminal tabs and processes,
 including idle sessions and those waiting for an answer. It shows unique session-ID
 prefixes and folder names without opening a session or starting a turn.
+`pax sessions --json` prints each session's status, model, open wait and queue as one versioned record for scripts and supervisors.
 `pax sessions send TARGET TEXT` messages one as a peer, never as you.
 `pax sessions prune --older-than DAYS` deletes the step data of runs that finished more than DAYS ago,
 keeping every saved conversation resumable; conversation search then no longer finds messages compaction
-dropped from those runs. See
+dropped from those runs. `pax sessions compact` stores the repeated parts of checkpoints saved before 0.81 once, as
+newer ones do. See
 [Sessions](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#sessions).
 
 ### Forking a conversation: `/fork`
@@ -538,11 +573,24 @@ A task Pax delegates to another model falls back the same way. Chains are built 
 
 For providers that use an API key, set the usual environment variable before you start
 Pax, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. You can also put them in a `.env`
-file. Pax loads the nearest `.env` from the folder you start in, or one of its parents.
-Variables already set in your shell win. In a folder you do not trust, start Pax with
-`PYTHON_DOTENV_DISABLED=1` so it skips `.env` files.
+file in the folder you start Pax in: it is Pax's own configuration, and Pax loads it only when that folder is
+trusted (for a repository, its main checkout), whatever the session's workspace is: at startup for a folder saved
+as trusted, or right after you answer **Yes** at the trust question for an undecided one (which lists the `.env`'s
+variable names, never their values). Otherwise it is not loaded, with a notice.
+Trust in your home folder or the filesystem root is never saved, so a `.env` there loads only after a **Yes** in a
+terminal session started there; set its variables in your environment to have them in every run.
+Only that folder's own `.env` is read, never a parent's, nor one in a folder `--worktree` or `--resume` moves to; to
+use another `.env`, source it before starting Pax. Variables already set in your shell win, and a `.env` cannot
+move Pax's own folders, pick its browser or set its telemetry endpoint, so its `XDG_CONFIG_HOME`, `XDG_STATE_HOME`,
+`HOME`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `CHROME_PATH` and `LOGFIRE_BASE_URL` are ignored.
+`PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely.
 
-Shell commands the agent runs do not see your provider API keys.
+Commands the model starts, such as the agent's shell commands, don't inherit variables Pax loaded
+from a `.env`, nor the API keys of OpenAI, Anthropic, Google, OpenRouter, Pydantic AI Gateway, OrcaRouter, Refuseless,
+Synthetic and DeepInfra, wherever they come from. Other keys you export before starting Pax, such as
+`MISTRAL_API_KEY`, pass through. The same goes for `!` lines that
+run in a conversation's sandbox or other workspace. Commands you type yourself, a local `!` or `!!` line
+and your `$EDITOR`, run as you and see the full environment.
 
 `/keys` keeps named API keys in an encrypted store. OpenAI- and Anthropic-compatible server and OpenRouter connections,
 `/login PROVIDER@PROFILE`, a model's `api_key` in `/model settings`, and plugins such as

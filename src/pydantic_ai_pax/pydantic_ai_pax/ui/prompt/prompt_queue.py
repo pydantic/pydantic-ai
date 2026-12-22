@@ -9,7 +9,7 @@ from typing import Literal, TypeGuard
 from uuid import uuid4
 
 from pydantic_ai_pax.cli.shell_passthrough import shell_command
-from pydantic_ai_pax.commands import is_command_input
+from pydantic_ai_pax.commands import expand_bare_command, is_command_input
 
 NOT_QUEUED = 'That message is no longer queued: it was sent or removed.'
 
@@ -27,6 +27,25 @@ def input_kind(text: str) -> InputKind:
 def can_steer(text: str) -> bool:
     """Whether `text` may join a running turn: `/commands` and `!` shell lines never steer."""
     return input_kind(text) == 'prompt'
+
+
+def is_plain_followup(item: object) -> TypeGuard['QueuedPrompt']:
+    """Whether `item` is a non-empty plain prompt eligible for post-interrupt batching."""
+    return (
+        isinstance(item, QueuedPrompt)
+        and bool(stripped := item.text.strip())
+        and input_kind(expand_bare_command(stripped)) == 'prompt'
+    )
+
+
+def plain_followup_prefix(items: Sequence[object]) -> tuple['QueuedPrompt', ...]:
+    """Leading consecutive plain prompts in `items`, stopping at commands, shell lines, or control signals."""
+    prefix: list[QueuedPrompt] = []
+    for item in items:
+        if not is_plain_followup(item):
+            break
+        prefix.append(item)
+    return tuple(prefix)
 
 
 @dataclass(eq=False)
@@ -143,3 +162,20 @@ class PromptInbox:
             self._ready.clear()
             await self._ready.wait()
         return self._entries.popleft().text
+
+    def plain_followups(self) -> tuple[QueuedPrompt, ...]:
+        """Leading consecutive plain prompts waiting in the inbox, without removing them."""
+        return plain_followup_prefix(self._entries)
+
+    def peek_plain_followup(self) -> QueuedPrompt | None:
+        """The next queued entry if it is a plain prompt, without removing it."""
+        return self._entries[0] if self._entries and is_plain_followup(self._entries[0]) else None
+
+    def pop_followup(self, entry: QueuedPrompt, *, expected_text: str | None = None) -> bool:
+        """Consume `entry` if it is still the next plain follow-up and matches `expected_text`."""
+        if self.peek_plain_followup() is not entry or (expected_text is not None and entry.text != expected_text):
+            return False
+        self._entries.popleft()
+        if not self._entries and not self._wake_pending:
+            self._ready.clear()
+        return True

@@ -12,6 +12,7 @@ a session when a command exits, while the agent inspects the status and output f
 from __future__ import annotations
 
 import codecs
+import math
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from functools import partial
@@ -28,6 +29,7 @@ from pydantic_ai_harness.shell._events import (
     CommandBackgroundedEvent,
     CommandFinishedEvent,
     CommandOutputEvent,
+    CommandProgressEvent,
     CommandStartedEvent,
     ShellJobHandle,
     ShellLaunchTool,
@@ -62,6 +64,8 @@ _UNIT_RESERVE_POLLS = 4
 and at least `_UNIT_RESERVE_MIN` seconds."""
 
 _EVENT_CHUNK_BYTES = 4096
+_PROGRESS_INTERVAL = 5.0
+"""Seconds between a call's log-size checks for `CommandProgressEvent` once its output events are spent."""
 _LINE_COUNT_LIMIT = 1_048_576
 
 CommandMode = Literal['foreground', 'background']
@@ -132,6 +136,10 @@ class _CommandOutput(Generic[AgentDepsT]):
         self.redact = redact
         self.held = ''
         """Decoded text not yet emitted: its end may be the start of a secret the next chunk completes."""
+        self.reported = (0, 0)
+        """The `(clears, size)` of the log the last `CommandProgressEvent` reported."""
+        self.checked = -math.inf
+        """When the log's size was last checked for progress."""
 
     def _masked(self, text: str, *, final: bool) -> str:
         """The part of `held + text` safe to emit, masked; the rest is held for the next chunk."""
@@ -154,8 +162,18 @@ class _CommandOutput(Generic[AgentDepsT]):
         )
 
     async def emit(self) -> bool:
-        """Emit the next chunk of the log, returning whether there was one."""
-        if self.ctx is None or self.emitted >= _OUTPUT_TAIL_BYTES:
+        """Emit the next chunk of the log, returning whether there was one; past the budget, report its growth."""
+        if self.ctx is None:
+            return False
+        if self.emitted >= _OUTPUT_TAIL_BYTES:
+            if (now := anyio.current_time()) - self.checked < _PROGRESS_INTERVAL:
+                return False
+            self.checked = now
+            # Only output the events did not cover counts, and a clear that leaves the same size still counts.
+            log = (await self._clears(), await self.job.size(self.job.output_path))
+            if log not in (self.reported, (self.clears, self.offset)):
+                self.reported = log
+                await self.ctx.emit(CommandProgressEvent(log_bytes=log[1]))
             return False
         chunk = await self._read()
         # Checked after the read: a chunk read since a clear began may come from the emptied log, at the
@@ -390,9 +408,11 @@ async def run_persistent_command(
 
     The wait is the launcher's: one workspace call that returns when the command exits or the wait ends. In a
     durable unit with a timeout of its own (a Temporal activity) the wait is cut to end in time for the call to
-    return before the unit times out. Where the call emits no events (see `event_ctx`), it stays that one workspace call,
-    so a durable engine that records workspace calls replays the same ones; where it does, the output is emitted as it
-    is written, from a task beside it.
+    return before the unit times out. Where the call emits no events (see `event_ctx`), or runs in durable workflow
+    code that records each workspace call as an operation of its own (a DBOS workflow, which runs function tools
+    inline), it stays that one workspace call, so the engine replays the same ones, and the output is emitted once the
+    wait ends. Elsewhere, the output is emitted as it is written, from a task beside it: how many times that task reads
+    the log depends on timing, so recorded reads would not replay.
 
     A call that fails or is cancelled stops and removes its job, as it cannot return the handles,
     except when the engine abandoned the unit to run it again: the next attempt attaches to the job. A retry did
@@ -431,7 +451,12 @@ async def run_persistent_command(
     )
 
     job, output = await _launch(
-        ctx, directory, start, command=command, output_for=output_for, streaming=foreground and events is not None
+        ctx,
+        directory,
+        start,
+        command=command,
+        output_for=output_for,
+        streaming=foreground and events is not None and not ctx.durability.runs_function_tools_inline,
     )
     command_id = ctx.workspace.paths.basename(job.directory)
 

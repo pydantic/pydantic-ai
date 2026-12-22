@@ -405,6 +405,16 @@ def test_agent_from_spec_direct_image_generation():
     assert cap.get_toolset() is not None
 
 
+def test_image_generation_from_spec_takes_dimensions_as_a_list():
+    """Called directly rather than through a spec, which validates `dimensions` into a tuple, it takes a list too."""
+    cap = ImageGeneration[None].from_spec(
+        native=False,
+        fallback_image_model='openai:gpt-image-1.5',
+        dimensions=[1280, 720],  # pyright: ignore[reportArgumentType]
+    )
+    assert cap.dimensions == (1280, 720)
+
+
 def test_agent_from_spec_rejects_invalid_image_dimensions_length():
     with pytest.raises(ValueError, match='`dimensions` must contain exactly two integers'):
         Agent.from_spec(
@@ -1262,7 +1272,7 @@ def test_spec_provider_names() -> None:
     all_classes: set[type[Provider[Any]]] = set()
     # The embedding and voice providers are left out on purpose, since a spec's model is a chat model; their modules
     # aren't imported, as their SDKs take seconds to import.
-    non_chat_modules = {'elevenlabs', 'sentence_transformers', 'voyageai'}
+    non_chat_modules = {'deepgram', 'elevenlabs', 'sentence_transformers', 'voyageai'}
     for module_info in pkgutil.iter_modules(pydantic_ai.providers.__path__):
         if module_info.name.startswith('_') or module_info.name in non_chat_modules:
             continue
@@ -1277,10 +1287,12 @@ def test_spec_provider_names() -> None:
         all_classes.update(
             cls for cls in provider_classes if cls.__module__ == module.__name__ and not inspect.isabstract(cls)
         )
-    # Left out on purpose: a provider a spec can't configure and a deprecated one.
+    # Left out on purpose: a provider a spec can't configure, a deprecated one, and the one that runs the user's own
+    # Claude Code login, which is for the user's own code rather than a shareable spec.
     # Those whose optional dependencies aren't installed aren't found at all.
     left_out = {cls.__name__ for cls in all_classes - resolved}
-    assert left_out == {'GitHubProvider', 'OpenAIChatGPTProvider', 'OpenAIDecisionsProvider'}
+    claude_agent = {'ClaudeAgentProvider'} if _package_installed('claude_agent_sdk') else set[str]()
+    assert left_out == {'GitHubProvider', 'OpenAIChatGPTProvider', 'OpenAIDecisionsProvider', *claude_agent}
 
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
@@ -1944,6 +1956,7 @@ def test_model_json_schema_with_capabilities():
                         'gateway/google-cloud:gemini-4-carbon',
                         'gateway/google-cloud:gemini-4-hydrogen',
                         'gateway/google-cloud:gemini-4-neon',
+                        'gateway/google-cloud:gemini-helium',
                         'gateway/google-cloud:gemini-nano-banana-2.1',
                         'gateway/google-cloud:gemini-nano-banana-3',
                         'gateway/google:gemini-3-pro-image',
@@ -1957,6 +1970,7 @@ def test_model_json_schema_with_capabilities():
                         'gateway/google:gemini-4-carbon',
                         'gateway/google:gemini-4-hydrogen',
                         'gateway/google:gemini-4-neon',
+                        'gateway/google:gemini-helium',
                         'gateway/google:gemini-nano-banana-2.1',
                         'gateway/google:gemini-nano-banana-3',
                         'gateway/groq:openai/gpt-oss-120b',
@@ -1983,9 +1997,11 @@ def test_model_json_schema_with_capabilities():
                         'google-cloud:gemini-4-carbon',
                         'google-cloud:gemini-4-hydrogen',
                         'google-cloud:gemini-4-neon',
+                        'google-cloud:gemini-helium',
                         'google-cloud:gemini-nano-banana-2.1',
                         'google-cloud:gemini-nano-banana-3',
                         'google-decisions:gemini-decision-1',
+                        'google-decisions:gemini-decision-2',
                         'google-interactions:gemini-3-pro-image',
                         'google-interactions:gemini-3.1-flash-image',
                         'google-interactions:gemini-3.1-flash-lite',
@@ -1997,6 +2013,7 @@ def test_model_json_schema_with_capabilities():
                         'google-interactions:gemini-4-carbon',
                         'google-interactions:gemini-4-hydrogen',
                         'google-interactions:gemini-4-neon',
+                        'google-interactions:gemini-helium',
                         'google-interactions:gemini-nano-banana-2.1',
                         'google-interactions:gemini-nano-banana-3',
                         'google:gemini-3-pro-image',
@@ -2010,6 +2027,7 @@ def test_model_json_schema_with_capabilities():
                         'google:gemini-4-carbon',
                         'google:gemini-4-hydrogen',
                         'google:gemini-4-neon',
+                        'google:gemini-helium',
                         'google:gemini-nano-banana-2.1',
                         'google:gemini-nano-banana-3',
                         'groq:openai/gpt-oss-120b',
@@ -3090,6 +3108,7 @@ def test_model_json_schema_with_capabilities():
                         'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'replace_existing': {'title': 'Replace Existing', 'type': 'boolean'},
+                        'forward_foreign_prompts': {'title': 'Forward Foreign Prompts', 'type': 'boolean'},
                     },
                     'title': 'spec_params_ReinjectSystemPrompt',
                     'type': 'object',
@@ -3129,7 +3148,16 @@ def test_model_json_schema_with_capabilities():
                             'title': 'Working Dir',
                         },
                         'read_only': {'title': 'Read Only', 'type': 'boolean'},
-                        'authority': {'enum': ['operator', 'user', 'none'], 'title': 'Authority', 'type': 'string'},
+                        'authority': {
+                            'anyOf': [
+                                {'enum': ['operator', 'user', 'none'], 'type': 'string'},
+                                {
+                                    'additionalProperties': {'enum': ['operator', 'user', 'none'], 'type': 'string'},
+                                    'type': 'object',
+                                },
+                            ],
+                            'title': 'Authority',
+                        },
                         'path_authority': {
                             'anyOf': [
                                 {
@@ -3713,7 +3741,16 @@ def test_model_json_schema_with_capabilities():
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
                         'read_only': {'title': 'Read Only', 'type': 'boolean'},
-                        'authority': {'enum': ['operator', 'user', 'none'], 'title': 'Authority', 'type': 'string'},
+                        'authority': {
+                            'anyOf': [
+                                {'enum': ['operator', 'user', 'none'], 'type': 'string'},
+                                {
+                                    'additionalProperties': {'enum': ['operator', 'user', 'none'], 'type': 'string'},
+                                    'type': 'object',
+                                },
+                            ],
+                            'title': 'Authority',
+                        },
                         'path_authority': {
                             'anyOf': [
                                 {

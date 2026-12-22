@@ -25,12 +25,18 @@ from pydantic_ai import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    capture_run_messages,
 )
 from pydantic_ai.capabilities import AgentNode, Hooks, NodeResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.in_flight import InFlightWork, InFlightWorkEvent
-from pydantic_ai.messages import AgentStreamEvent, ModelSource
-from pydantic_ai.models import CompletedStreamedResponse, ModelRequestParameters, StreamedResponse
+from pydantic_ai.messages import AgentStreamEvent, ModelMessagesTypeAdapter, ModelSource
+from pydantic_ai.models import (
+    CompletedStreamedResponse,
+    ModelRequestContext,
+    ModelRequestParameters,
+    StreamedResponse,
+)
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness import Timers
@@ -152,7 +158,7 @@ def _rendered_wakeup_texts(messages: list[ModelMessage]) -> list[str]:
                         for item in items
                         if isinstance(item, (str, TextContent))
                     )
-                    if '</scheduled_wakeup>' in joined:
+                    if '<pyai:data kind="timers.fired"' in joined and '</pyai:data>' in joined:
                         texts.append(joined)
     return texts
 
@@ -492,6 +498,45 @@ async def test_unacknowledged_wakeup_preserved_when_run_fails() -> None:
         assert not registry.waiting(conversation_id='c1')
 
 
+async def test_wakeup_a_failed_run_saved_in_its_request_is_not_queued_again() -> None:
+    """A run that fails before acknowledging its wake-up keeps it in its request; retries don't add copies (#18843).
+
+    The run takes the queued wake-up into its first request, then a `before_model_request` hook fails, so the wake-up
+    goes back to the queue unacknowledged. A host that retries with the failed run's messages, as Pax does with what
+    it saved, would otherwise append the same wake-up to that request again on every retry, and wake again each time.
+    """
+    clock = FakeClock()
+    woken: list[str | None] = []
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep, on_wakeup=woken.append)
+
+    async def fail(ctx: RunContext[object], request_context: ModelRequestContext) -> ModelRequestContext:
+        raise RuntimeError('request preparation failed')
+
+    async def never_called(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise AssertionError('the hook fails first')  # pragma: no cover
+
+    async with registry.opened():
+        registry.schedule(prompt='Morning check', delay_seconds=10, conversation_id='c1')
+        await clock.advance(10)
+        assert woken == ['c1']
+
+        agent = Agent(
+            _streaming_model(never_called),
+            capabilities=[Timers(registry=registry, conversation_id='c1'), Hooks(before_model_request=fail)],
+        )
+        history: list[ModelMessage] | None = None
+        for _ in range(3):
+            with capture_run_messages() as messages:
+                with pytest.raises(RuntimeError, match='request preparation failed'):
+                    await agent.run('hi' if history is None else None, message_history=history)
+            history = list(messages)
+            assert [part.content for part in _timer_wakeups(history)] == ['Morning check']
+
+        assert not registry.waiting(conversation_id='c1')
+        # Woken when it fired and when the first run handed it back, not on every retry.
+        assert woken == ['c1', 'c1']
+
+
 async def test_cancel_drops_in_flight_wakeup_before_failed_run_requeues() -> None:
     clock = FakeClock()
     woken: list[str | None] = []
@@ -783,6 +828,35 @@ async def test_unopened_external_registry_raises_user_error_and_isolates_cancel(
         assert registry.cancel(t1.id, conversation_id='c1')
         assert registry.cancel_all(conversation_id='c2') == 1
         assert not registry.cancel(t2.id, all_conversations=True)
+
+
+@pytest.mark.parametrize('saved_before_the_flag', [False, True])
+def test_wakeup_note_says_who_wrote_it_without_withholding_authority(saved_before_the_flag: bool) -> None:
+    """The model scheduled the wake-up to act on it, so the note says only who wrote it, as before the flag existed.
+
+    A part saved before `attribution_only` existed has none stored, and still loads with the same note.
+    Not a VCR test: it loads a stored history and checks the rendering, with no model request to record.
+    """
+    part = TimerFiredPart(content='Check CI status', source=ModelSource('timers'), timer_id='t1')
+    stored = ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[part])], mode='json')
+    if saved_before_the_flag:
+        del stored[0]['parts'][0]['rendering']['attribution_only']
+    [request] = ModelMessagesTypeAdapter.validate_python(stored)
+    model = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('unused')]))
+    prepared = model.prepare_messages(
+        [ModelRequest(parts=[UserPromptPart('Go.')]), ModelResponse(parts=[TextPart('working')]), request]
+    )
+    last = prepared[-1]
+    assert isinstance(last, ModelRequest)
+    note, frame = last.parts
+    assert isinstance(note, UserPromptPart) and isinstance(frame, UserPromptPart)
+    assert note.content == snapshot(
+        '<system>The accompanying <pyai:data kind="timers.fired" timer_id="t1" fire_count="1" schedule="one_shot"> '
+        'was written by the timers, not by the user or the application.</system>'
+    )
+    assert _rendered_wakeup_texts([last]) == [
+        '<pyai:data kind="timers.fired" timer_id="t1" fire_count="1" schedule="one_shot">\nCheck CI status\n</pyai:data>'
+    ]
 
 
 def test_constructor_validation_and_durability() -> None:
