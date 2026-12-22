@@ -1949,6 +1949,23 @@ NESTED RULE TWO
             ('repo_context/sub', 'data', 'NESTED BODY')
         ]
 
+    async def test_switching_to_pointers_withdraws_the_files_the_conversation_states(self, tmp_path: Path) -> None:
+        _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED BODY')
+        _write(tmp_path / 'sub' / 'one.py', 'one')
+        first = await self._read_files(tmp_path, ['sub/one.py'])
+        second = await self._read_files(tmp_path, [], nested_inject='pointer', message_history=first.all_messages())
+        assert _statements(second.new_messages()) == [('repo_context/sub', 'withdrawal')]
+
+    async def test_an_unchanged_file_past_a_lowered_budget_becomes_a_pointer(self, tmp_path: Path) -> None:
+        _write(tmp_path / 'sub' / 'AGENTS.md', 'S' * 30)
+        _write(tmp_path / 'sub' / 'one.py', 'one')
+        first = await self._read_files(tmp_path, ['sub/one.py'])
+        second = await self._read_files(
+            tmp_path, ['sub/one.py'], nested_max_chars=20, message_history=first.all_messages()
+        )
+        assert _statements(second.new_messages()) == [('repo_context/sub', 'withdrawal')]
+        assert [_key(note) for note in self._note_parts(second.new_messages())] == ['pointer:sub/AGENTS.md']
+
     async def test_a_file_raised_since_it_was_stated_keeps_its_level_until_a_traversal(self, tmp_path: Path) -> None:
         _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED BODY')
         _write(tmp_path / 'sub' / 'one.py', 'one')

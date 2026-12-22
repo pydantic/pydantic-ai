@@ -601,14 +601,21 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     async def _reconcile_stated_files(self, workspace: Workspace) -> None:
         """Bring the nested files the history states in line with this run's workspace, before its first request.
 
-        A file in a directory `nested_exclude` covers, or that Strategy 1 loaded, is withdrawn. One stated at more
-        authority than its file has now is stated again at the lower level, so a compaction never restates it in a
-        voice its author lost. Neither reads the file: its directory's next traversal does.
+        Every file is withdrawn under `nested_inject='pointer'`, which states none. Otherwise a file in a directory
+        `nested_exclude` covers, or that Strategy 1 loaded, is withdrawn, and one stated at more authority than the
+        workspace gives its file now (`authority_of`) is stated again at the lower level, so a compaction never restates
+        it in a voice the workspace took from its author. Only the workspace's authority is checked here: a directory
+        that became a nested clone since, which RepoContext lowers itself, is lowered by its next traversal. None of
+        this reads the file: the next traversal of its directory does.
         """
         working_dir = await self._working_dir(workspace)
         for key, part in self._stated_files.items():
             directory = working_dir / key.removeprefix(_STATE_PREFIX)
-            if str(directory) in self._loaded_dirs or self._nested_excluded(directory, working_dir):
+            if (
+                self.nested_inject != 'contents'
+                or str(directory) in self._loaded_dirs
+                or self._nested_excluded(directory, working_dir)
+            ):
                 self._read_files[key] = None
             elif isinstance(part.source, WorkspaceSource) and part.source.authority != 'none':
                 path = part.source.path
@@ -953,7 +960,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             # `directory`.
             source = await _lower_source(_as_data(ctx.workspace), context_file, self._label(context_file))
         live = self._live(directory)
-        if live is not None and live.text == context_file_part_content(context_file) and live.source == source:
+        content = context_file_part_content(context_file)
+        # Unchanged and still within budget: a file that no longer fits goes on to become a pointer.
+        if live is not None and live.text == content and live.source == source and self._fits(directory, len(content)):
             return
         # The model just wrote the instruction file itself, so stating it would repeat what it wrote. A file the
         # conversation already states is stated again, so its statement doesn't go stale; another is stated once a
