@@ -2930,8 +2930,9 @@ native as `CodeMode` keeps them by default.
 
 By default, `run_code` runs in [Monty](https://github.com/pydantic/monty), a sandboxed Python interpreter that keeps
 its state between calls, with isolated environment variables, the host clock (through `datetime`), and no network.
-The tools a snippet calls, `shell` included, run where they would outside code mode and follow `/permissions`. The model writes one snippet that calls many tools, and Pax runs it while the model
-is still writing.
+Its `pathlib` can also reach a local workspace folder, within the limits described below. The tools a snippet calls,
+`shell` included, run where they would outside code mode and follow `/permissions`. The model writes one snippet that
+calls many tools, and Pax runs it while the model is still writing.
 
 To run `run_code` in a persistent local IPython kernel instead of Monty, install
 Pax with the `ipython` extra (`uv tool install 'pydantic-ai-pax[ipython]'`),

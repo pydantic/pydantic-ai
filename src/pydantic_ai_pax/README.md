@@ -311,8 +311,9 @@ in the reference.
 tools, and Pax runs each statement as soon as it arrives, so a slow test run starts
 before the model has finished writing.
 
-By default the snippet runs in [Monty](https://github.com/pydantic/monty), a sandboxed Python interpreter. The tools it
-calls, such as `shell`, still run in your workspace and follow [`/permissions`](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#permissions).
+By default the snippet runs in [Monty](https://github.com/pydantic/monty), a sandboxed Python interpreter. On your own
+machine, the snippet can also read your project folder directly, and change it only under `/permissions full`. The
+tools it calls, such as `shell`, still run in your workspace and follow [`/permissions`](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#permissions).
 
 Press <kbd>Ctrl</kbd>+<kbd>X</kbd> <kbd>Ctrl</kbd>+<kbd>S</kbd> to turn on speculative execution as well. Pax then starts file
 reads and searches the moment their line appears. A row above the status line counts how
