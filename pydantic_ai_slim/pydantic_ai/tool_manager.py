@@ -1285,6 +1285,21 @@ class ToolManager(Generic[AgentDepsT]):
             validation_error=validation_error,
         )
 
+    async def _ask_gate_catalog_patch(
+        self, tool: ToolsetTool[AgentDepsT], ctx: RunContext[AgentDepsT], validated_args: dict[str, Any]
+    ) -> None:
+        """Ask a gate tool's catalog patch for a validated call, before any call task starts.
+
+        Upfront validation is serial, so the first ask lands at the same point of every run and cannot race
+        another durable unit. The final arguments are what count, including args a hook skipped validation
+        for or repaired, so `tool_name` is read only when it is a `str`.
+        """
+        from .toolsets._definition_gate import ask_gate_catalog_patch  # the gate builds tool managers
+
+        tool_name = validated_args.get('tool_name')
+        if isinstance(tool_name, str):
+            await ask_gate_catalog_patch(tool, ctx, tool_name, self._withdrawn())
+
     async def validate_tool_call(
         self,
         call: ToolCallPart,
@@ -1342,10 +1357,12 @@ class ToolManager(Generic[AgentDepsT]):
             # without a `RunContext` find the call they belong to, as in the execute phase.
             with set_current_run_context(ctx):
                 validated_args = await self._run_validate_hooks(call, tool, ctx, allow_partial=False)
+            await self._ask_gate_catalog_patch(tool, ctx, validated_args)
             return self._make_validation_success(call, tool, ctx, validated_args)
         except SkipToolValidation as e:
             assert tool is not None
             # Hook asked us to skip validation entirely; accept the args it provided.
+            await self._ask_gate_catalog_patch(tool, ctx, e.validated_args)
             return self._make_validation_success(call, tool, ctx, e.validated_args)
         except _ValidationDeferral as e:
             assert tool is not None
@@ -1363,6 +1380,7 @@ class ToolManager(Generic[AgentDepsT]):
             # consumed, no `on_tool_validate_error`) and the deferral is carried on the result for
             # `execute_tool_call` to raise, which routes it into the same deferred-call handling as
             # a deferral raised by the tool function.
+            await self._ask_gate_catalog_patch(tool, ctx, e.validated_args)
             return await self._validation_deferral_result(
                 call, tool, ctx, e, approved=approved, wrap_validation_errors=wrap_validation_errors
             )

@@ -1255,10 +1255,17 @@ async def test_dbos_refuses_a_call_to_a_withdrawn_still_defined_tool_outside_a_w
     ]
 
 
+@DBOS.step()
+def _gate_batch_sibling() -> str:
+    """The batch case's native sibling: a real recorded step, so the marker's position among steps is pinned."""
+    return 'ok'
+
+
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 @pytest.mark.parametrize('recorded_before', [False, True])
+@pytest.mark.parametrize('batch', [False, True])
 async def test_dbos_gate_runs_a_withdrawn_catalog_tool_only_behind_its_patch(
-    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, recorded_before: bool
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, recorded_before: bool, batch: bool
 ) -> None:
     """A workflow recorded with the gate catalog patch answered False recovers with the refusal it recorded.
 
@@ -1272,7 +1279,9 @@ async def test_dbos_gate_runs_a_withdrawn_catalog_tool_only_behind_its_patch(
     """
     from pydantic_ai.durable_exec._patches import GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH
 
-    agent = gate_withdrawn_agent('gate_withdrawn_agent', DBOSDurability())
+    agent = gate_withdrawn_agent(
+        'gate_withdrawn_agent', DBOSDurability(), batch=batch, sibling=_gate_batch_sibling if batch else None
+    )
     crash_armed = threading.Event()
     workflow_id = f'gate-withdrawn-{uuid.uuid4()}'
 
@@ -1312,12 +1321,53 @@ async def test_dbos_gate_runs_a_withdrawn_catalog_tool_only_behind_its_patch(
 
     marker = f'DBOS.patch-{GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH}'
     assert await recorded_steps() == steps_before
-    if recorded_before:
-        assert returns == ['flip ran', 'ok', 'ok', 'ok', "Tool 'flip' is no longer available, so it wasn't run."]
-        assert marker not in steps_before
-    else:
-        assert returns == ['flip ran', 'ok', 'ok', 'ok', 'flip ran']
-        assert marker in steps_before
+    refusal = "Tool 'flip' is no longer available, so it wasn't run."
+    last = (
+        ['ok', refusal, refusal]
+        if batch and recorded_before
+        else ['ok', 'flip ran', 'flip ran']
+        if batch
+        else [refusal]
+        if recorded_before
+        else ['flip ran']
+    )
+    assert returns == ['flip ran', 'ok', 'ok', 'ok', *last]
+    assert (marker in steps_before) is not recorded_before
+    if batch:
+        # The marker lands during validation of the first divergent call: after the batch's model
+        # request, before its first execution step (the sibling).
+        if recorded_before:
+            assert steps_before == snapshot(
+                [
+                    'gate_withdrawn_agent__model.request',
+                    'gate_withdrawn_agent__model.request',
+                    '_gate_batch_sibling',
+                    'gate_withdrawn_agent__model.request',
+                    '_gate_batch_sibling',
+                    'gate_withdrawn_agent__model.request',
+                    '_gate_batch_sibling',
+                    'gate_withdrawn_agent__model.request',
+                    '_gate_batch_sibling',
+                    'DBOS.patch-pydantic_ai:refuse_calls_to_withdrawn_tools',
+                    'gate_withdrawn_agent__model.request',
+                ]
+            )
+        else:
+            assert steps_before == snapshot(
+                [
+                    'gate_withdrawn_agent__model.request',
+                    'gate_withdrawn_agent__model.request',
+                    '_gate_batch_sibling',
+                    'gate_withdrawn_agent__model.request',
+                    '_gate_batch_sibling',
+                    'gate_withdrawn_agent__model.request',
+                    '_gate_batch_sibling',
+                    'gate_withdrawn_agent__model.request',
+                    'DBOS.patch-pydantic_ai:gate_catalog_tools_not_withdrawn',
+                    '_gate_batch_sibling',
+                    'gate_withdrawn_agent__model.request',
+                ]
+            )
 
 
 def _relay_done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

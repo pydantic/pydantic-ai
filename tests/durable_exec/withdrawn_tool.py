@@ -7,7 +7,7 @@ before ran the call, so it replays that way.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 
 from pydantic_ai import (
@@ -99,25 +99,48 @@ def _gate_prepare(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> lis
     return prepared
 
 
-def _gate_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    step = _gate_responses_seen(messages)
-    if step == 0:
-        return ModelResponse(parts=[ToolCallPart('flip', {}, tool_call_id='c0')])
-    if step in (1, 2, 3):
-        return ModelResponse(parts=[ToolCallPart('ok_tool', {}, tool_call_id=f'c{step}')])
-    if step == 4:
-        gate = gate_tool_name('ext', GateWording())
-        return ModelResponse(parts=[ToolCallPart(gate, {'tool_name': 'flip', 'args_json': '{}'}, tool_call_id='c4')])
-    return ModelResponse(parts=[TextPart('done')])
+def _gate_respond(batch: bool) -> Callable[[list[ModelMessage], AgentInfo], ModelResponse]:
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = _gate_responses_seen(messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('flip', {}, tool_call_id='c0')])
+        if step in (1, 2, 3):
+            return ModelResponse(parts=[ToolCallPart('ok_tool', {}, tool_call_id=f'c{step}')])
+        if step == 4:
+            gate = gate_tool_name('ext', GateWording())
+            gate_call = ToolCallPart(gate, {'tool_name': 'flip', 'args_json': '{}'}, tool_call_id='c4')
+            if batch:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('ok_tool', {}, tool_call_id='c6'),
+                        gate_call,
+                        ToolCallPart(gate, {'tool_name': 'flip', 'args_json': '{}'}, tool_call_id='c5'),
+                    ]
+                )
+            return ModelResponse(parts=[gate_call])
+        return ModelResponse(parts=[TextPart('done')])
+
+    return respond
 
 
-def gate_withdrawn_agent(name: str, durability: AbstractCapability[None]) -> Agent[None, str]:
-    """An agent whose `flip` tool leaves while native, then comes back below `'operator'` behind its gate."""
+def gate_withdrawn_agent(
+    name: str,
+    durability: AbstractCapability[None],
+    *,
+    batch: bool = False,
+    sibling: Callable[[], str] | None = None,
+) -> Agent[None, str]:
+    """An agent whose `flip` tool leaves while native, then comes back below `'operator'` behind its gate.
+
+    With `batch`, the returning step calls `flip` twice through the gate beside `ok_tool` in one response,
+    `ok_tool` first: pass a `sibling` that records a durable step of its own to pin where the patch marker
+    lands among the batch's steps.
+    """
     toolset = FunctionToolset[None](id='ext')
-    toolset.add_function(flip)
-    toolset.add_function(ok_tool)
+    toolset.add_function(flip, sequential=batch)
+    toolset.add_function(sibling or ok_tool, name='ok_tool', sequential=batch)
     return Agent(
-        FunctionModel(_gate_respond),
+        FunctionModel(_gate_respond(batch)),
         name=name,
         deps_type=type(None),
         toolsets=[toolset.prepared(_gate_prepare)],

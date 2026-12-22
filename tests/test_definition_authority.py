@@ -18,7 +18,7 @@ from dirty_equals import IsStr
 from inline_snapshot import snapshot
 from pydantic import AfterValidator
 
-from pydantic_ai import Agent, RunContext, Tool, ToolKind, ToolOutput
+from pydantic_ai import Agent, AgentRunResult, RunContext, Tool, ToolKind, ToolOutput
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
@@ -34,7 +34,7 @@ from pydantic_ai.capabilities import (
     WebSearch,
     WrapperCapability,
 )
-from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
+from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, SkipToolValidation, ToolFailed, UserError
 from pydantic_ai.messages import (
     Authority,
     CapabilityLoadDeltaPart,
@@ -1467,6 +1467,134 @@ async def test_a_tool_back_behind_the_gate_after_leaving_natively_runs() -> None
             'flip ran',
         ]
     )
+
+
+async def _run_returning_gated_tool(
+    capability: AbstractCapability[None],
+) -> tuple[Agent[None, str | DeferredToolRequests], AgentRunResult[str | DeferredToolRequests]]:
+    """Run the two-phase scenario of `test_a_tool_back_behind_the_gate_after_leaving_natively_runs` with a hook capability."""
+    requests_seen = 0
+
+    def flip() -> str:
+        """Flip."""
+        return 'flip ran'
+
+    def ok_tool() -> str:
+        """Ok."""
+        return 'ok'
+
+    toolset = FunctionToolset[None](id='ext')
+    toolset.add_function(flip)
+    toolset.add_function(ok_tool)
+
+    def prepare(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        prepared: list[ToolDefinition] = []
+        for tool_def in tool_defs:
+            if tool_def.name == 'flip':
+                if requests_seen in (2, 3):
+                    continue
+                if requests_seen >= 4:
+                    tool_def = replace(tool_def, description_authority='none')
+            prepared.append(tool_def)
+        return prepared
+
+    gate = gate_tool_name('ext', GateWording())
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal requests_seen
+        requests_seen += 1
+        if requests_seen == 1:
+            return ModelResponse(parts=[ToolCallPart('flip', {})])
+        if requests_seen in (2, 3, 4):
+            return ModelResponse(parts=[ToolCallPart('ok_tool', {})])
+        if requests_seen == 5:
+            return ModelResponse(parts=[ToolCallPart(gate, {'tool_name': 'flip', 'args_json': '{}'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent[None, str | DeferredToolRequests](
+        FunctionModel(respond),
+        deps_type=type(None),
+        toolsets=[toolset.prepared(prepare)],
+        capabilities=[capability],
+        output_type=[str, DeferredToolRequests],
+    )
+    return agent, await agent.run('Hi')
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_a_returning_gated_tool_runs_when_a_hook_skips_its_validation() -> None:
+    """The gate catalog patch is asked on the `SkipToolValidation` exit too, with the skipped arguments."""
+
+    @dataclass
+    class SkipGateValidation(AbstractCapability[None]):
+        async def before_tool_validate(
+            self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: str | dict[str, object]
+        ) -> str | dict[str, object]:
+            if isinstance(args, dict) and 'tool_name' in args:
+                raise SkipToolValidation(args)
+            return args
+
+    _, result = await _run_returning_gated_tool(SkipGateValidation())
+    contents = [part.content for part in tool_returns(result.all_messages())]
+    assert contents[-1] == 'flip ran'
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_a_returning_gated_tool_runs_when_a_hook_repairs_its_args_on_error() -> None:
+    """The gate catalog patch is asked with the repaired arguments when `on_tool_validate_error` fixes a gate call."""
+
+    @dataclass
+    class RepairGateArgs(AbstractCapability[None]):
+        gate_name: str = ''
+
+        async def before_tool_validate(
+            self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: str | dict[str, object]
+        ) -> str | dict[str, object]:
+            if tool_def.name == self.gate_name and isinstance(args, dict):
+                return {**args, 'args_json': 'not json'}
+            return args
+
+        async def on_tool_validate_error(
+            self,
+            ctx: RunContext[None],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: str | dict[str, object],
+            error: object,
+        ) -> dict[str, object]:
+            return {'tool_name': 'flip', 'args_json': '{}'}
+
+    gate = gate_tool_name('ext', GateWording())
+    _, result = await _run_returning_gated_tool(RepairGateArgs(gate_name=gate))
+    contents = [part.content for part in tool_returns(result.all_messages())]
+    assert contents[-1] == 'flip ran'
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_a_returning_gated_tool_runs_when_a_hook_defers_its_call_for_approval() -> None:
+    """The gate catalog patch is asked on the deferral exit, before the approved gated call runs."""
+
+    @dataclass
+    class ApproveGateCall(AbstractCapability[None]):
+        gate_name: str = ''
+
+        async def after_tool_validate(
+            self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, object]
+        ) -> dict[str, object]:
+            if tool_def.name == self.gate_name and not ctx.tool_call_approved:
+                raise ApprovalRequired()
+            return args
+
+    gate = gate_tool_name('ext', GateWording())
+    agent, pending = await _run_returning_gated_tool(ApproveGateCall(gate_name=gate))
+    requests = pending.output
+    assert isinstance(requests, DeferredToolRequests)
+    result = await agent.run(
+        'Hi', message_history=pending.all_messages(), deferred_tool_results=requests.build_results(approve_all=True)
+    )
+    contents = [part.content for part in tool_returns(result.all_messages())]
+    assert contents[-1] == 'flip ran'
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
