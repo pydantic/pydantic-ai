@@ -23,7 +23,7 @@ import anyio
 from pydantic_core import ErrorDetails
 
 from pydantic_ai import RunContext
-from pydantic_ai._state_parts import drop_rewritten_state
+from pydantic_ai._state_parts import drop_rewritten_state, may_hold_state
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
@@ -448,16 +448,6 @@ def _reject_scan_options(*, max_scanned_messages: int, bm25_k1: float, bm25_b: f
         raise UserError(f'{ignored} cannot be set with a `SearchableHistorySource`, which ranks its own matches.')
 
 
-def may_hold_state(messages: Sequence[ModelMessage]) -> bool:
-    """Whether `messages` may hold a statement: a `StatePart`, or a capability part of a kind this process lacks."""
-    return any(
-        isinstance(part, StatePart | UnknownCapabilityPart)
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-    )
-
-
 class ConversationStatements:
     """Each statement of a conversation once, in order, as the `history` `drop_rewritten_state` decides against.
 
@@ -485,6 +475,35 @@ class ConversationStatements:
         return [ModelRequest(parts=list(self._parts))]
 
 
+def drop_rewritten_state_each(
+    groups: Sequence[Sequence[ModelMessage]], history: list[ModelMessage]
+) -> list[list[ModelMessage]]:
+    """Each of `groups` without the statements `history` replaced, deciding which those are once for all."""
+    dropped = drop_rewritten_state([message for group in groups for message in group], history=history)
+    each: list[list[ModelMessage]] = []
+    start = 0
+    for group in groups:
+        each.append(dropped[start : start + len(group)])
+        start += len(group)
+    return each
+
+
+async def _searched_statements(
+    source: HistorySource, runs: Sequence[RunRecord], histories: dict[str, list[ModelMessage]]
+) -> dict[str | None, ConversationStatements]:
+    """The statements of each conversation a run in `histories` is in, reading its other runs from `source`."""
+    searched = {run.conversation_id for run in runs if run.run_id in histories}
+    statements: dict[str | None, ConversationStatements] = {}
+    for run in runs:
+        if run.conversation_id not in searched:
+            continue
+        messages = histories.get(run.run_id)
+        if messages is None:
+            messages = await source.run_history(run_id=run.run_id)
+        statements.setdefault(run.conversation_id, ConversationStatements()).add(messages)
+    return statements
+
+
 async def without_rewritten_state(
     source: HistorySource, runs: Sequence[RunRecord], histories: dict[str, list[ModelMessage]]
 ) -> dict[str, list[ModelMessage]]:
@@ -502,21 +521,12 @@ async def without_rewritten_state(
     if not any(may_hold_state(messages) for messages in histories.values()):
         return histories
 
-    searched = {run.conversation_id for run in runs if run.run_id in histories}
-    statements: dict[str | None, ConversationStatements] = {}
-    for run in runs:
-        if run.conversation_id not in searched:
-            continue
-        messages = histories.get(run.run_id)
-        if messages is None:
-            messages = await source.run_history(run_id=run.run_id)
-        statements.setdefault(run.conversation_id, ConversationStatements()).add(messages)
-    decided = {conversation: taken.history() for conversation, taken in statements.items()}
-    return {
-        run.run_id: drop_rewritten_state(histories[run.run_id], history=decided[run.conversation_id])
-        for run in runs
-        if run.run_id in histories
-    }
+    kept: dict[str, list[ModelMessage]] = {}
+    for conversation, taken in (await _searched_statements(source, runs, histories)).items():
+        members = [run.run_id for run in runs if run.conversation_id == conversation and run.run_id in histories]
+        each = drop_rewritten_state_each([histories[run_id] for run_id in members], taken.history())
+        kept.update(zip(members, each))
+    return {run.run_id: kept[run.run_id] for run in runs if run.run_id in histories}
 
 
 class ConversationSearchToolset(FunctionToolset[AgentDepsT]):

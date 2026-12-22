@@ -35,7 +35,7 @@ import anyio.from_thread
 import anyio.to_thread
 from typing_extensions import TypeVarTuple, Unpack
 
-from pydantic_ai._state_parts import drop_rewritten_state
+from pydantic_ai._state_parts import may_hold_state
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
@@ -103,8 +103,8 @@ from pydantic_ai_harness.conversation_search._toolset import (
     DEFAULT_BM25_B,
     DEFAULT_BM25_K1,
     ConversationStatements,
+    drop_rewritten_state_each,
     format_message,
-    may_hold_state,
 )
 from pydantic_ai_harness.media import MediaStore, restore_media
 from pydantic_ai_harness.step_persistence import RunRecord, SqliteStepStore
@@ -593,10 +593,11 @@ class _StoredRecords:
         self._layout_parts = 0
         """How many part keys `_layouts` holds, as `_MAX_LAYOUTS` counts them."""
 
-    def items(self, conn: sqlite3.Connection, run_id: str, *, full: bool) -> list[list[_Item]]:
+    def items(self, conn: sqlite3.Connection, run_id: str, *, full: bool, strict: bool = False) -> list[list[_Item]]:
         """The run's `complete` snapshots as items, oldest first, skipping a snapshot that does not decode.
 
-        Call from a worker thread. `full` decodes inline snapshots with their instructions, for showing them.
+        Call from a worker thread. `full` decodes inline snapshots with their instructions, for showing them. `strict`
+        raises `_Undecodable` instead of skipping one, for a caller that can't tell what it held from the rest.
         """
         rows: list[tuple[int, str]] = conn.execute(
             "SELECT seq, messages FROM snapshots WHERE run_id = ? AND state = 'complete' ORDER BY seq", (run_id,)
@@ -609,7 +610,9 @@ class _StoredRecords:
             except sqlite3.Error:
                 # Not the snapshot's fault: indexing the run without it would hide its messages until it changes.
                 raise
-            except Exception:
+            except Exception as error:
+                if strict:
+                    raise _Undecodable(f'snapshot {seq} of run {run_id} does not decode') from error
                 _logger.warning('Skipping unparsable snapshot row for run %s', run_id, exc_info=True)
         return snapshots
 
@@ -1301,16 +1304,17 @@ class _SqliteSearchIndex:
         decoded: set[str | None] = set()
         with self._connect() as conn, _transaction(conn, 'BEGIN'):
             materialize = records.materializer(conn, full=True)
-            for run_id in run_ids:
-                for item in _rebuild(records.items(conn, run_id, full=True), materialize):
-                    # An edited copy has no `sha256`, and is read every time.
-                    if item.sha256 is not None and item.sha256 in decoded:
-                        continue
-                    decoded.add(item.sha256)
-                    try:
+            try:
+                for run_id in run_ids:
+                    for item in _rebuild(records.items(conn, run_id, full=True, strict=True), materialize):
+                        # An edited copy has no `sha256`, and is read every time.
+                        if item.sha256 is not None and item.sha256 in decoded:
+                            continue
+                        decoded.add(item.sha256)
                         statements.add([materialize(item)])
-                    except _Undecodable:
-                        return None
+            except _Undecodable:
+                # A snapshot or message left out could hold the statement that replaced a value.
+                return None
         return statements
 
     def _sync_windows(
@@ -1450,15 +1454,20 @@ class SqliteIndexedHistorySource:
     ) -> list[HistoryMatch]:
         """The `limit` best matches still shown once reloaded, asking for more when some are left out."""
         wanted = limit
+        # Each conversation's statements, read once for every pass.
+        histories: dict[str | None, list[ModelMessage] | None] = {}
         while True:
             windows = await self._index.read(lambda reader: _matches(reader, runs, terms, wanted, context_lines))
-            kept = await self._without_rewritten_state(await self._reload(windows), terms)
+            kept = await self._without_rewritten_state(await self._reload(windows), terms, histories)
             if len(kept) >= limit or len(windows) < wanted:
                 return kept[:limit]
             wanted *= 2
 
     async def _without_rewritten_state(
-        self, found: list[tuple[_Window, HistoryMatch]], terms: list[str]
+        self,
+        found: list[tuple[_Window, HistoryMatch]],
+        terms: list[str],
+        histories: dict[str | None, list[ModelMessage] | None],
     ) -> list[HistoryMatch]:
         """`found` without the statements of `on_change='rewrite'` keys that a later statement replaced.
 
@@ -1466,25 +1475,40 @@ class SqliteIndexedHistorySource:
         of the model. The index holds each message's words as it was stored, so a value a later run replaced was
         indexed before it was: which statements are replaced is decided here, against the whole history of the match's
         conversation, and a match whose matched message no longer holds a term of the query is left out. Runs with no
-        conversation id count as one conversation, as `ConversationSearch` counts them.
+        conversation id count as one conversation, as `ConversationSearch` counts them. `histories` holds the statements
+        of each conversation read so far, `None` for one that doesn't decode.
         """
-        if not any(may_hold_state(match.messages) for _, match in found):
-            return [match for _, match in found]
-        histories: dict[str | None, list[ModelMessage] | None] = {}
+        by_conversation: dict[str | None, list[HistoryMatch]] = {}
+        for window, match in found:
+            if may_hold_state(match.messages):
+                by_conversation.setdefault(window.run.conversation_id, []).append(match)
+        shown = await self._shown(by_conversation, histories)
         kept: list[HistoryMatch] = []
         for window, match in found:
-            if not may_hold_state(match.messages):
+            if id(match) not in shown:
                 kept.append(match)
                 continue
-            conversation = window.run.conversation_id
+            messages = shown[id(match)]
+            if messages is not None and not set(terms).isdisjoint(_words(messages[window.position - window.start])):
+                kept.append(replace(match, messages=messages))
+        return kept
+
+    async def _shown(
+        self,
+        by_conversation: dict[str | None, list[HistoryMatch]],
+        histories: dict[str | None, list[ModelMessage] | None],
+    ) -> dict[int, list[ModelMessage] | None]:
+        """Each match's messages, by its `id`, without the replaced statements; `None` when that can't be told."""
+        shown: dict[int, list[ModelMessage] | None] = {}
+        for conversation, matches in by_conversation.items():
             if conversation not in histories:
                 histories[conversation] = await self._conversation_statements(conversation)
             if (history := histories[conversation]) is None:
-                continue
-            messages = drop_rewritten_state(list(match.messages), history=history)
-            if not set(terms).isdisjoint(_words(messages[window.position - window.start])):
-                kept.append(replace(match, messages=messages))
-        return kept
+                shown.update((id(match), None) for match in matches)
+            else:
+                each = drop_rewritten_state_each([match.messages for match in matches], history)
+                shown.update(zip(map(id, matches), each))
+        return shown
 
     async def _conversation_statements(self, conversation_id: str | None) -> list[ModelMessage] | None:
         """The statements in the records of every run of `conversation_id`, oldest run first.

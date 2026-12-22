@@ -359,6 +359,43 @@ class TestSqliteIndexedHistorySource:
         assert 'No matches' in await _search(toolset, 'start', run_id='r1')
         assert 'hello there' in await _search(toolset, 'hello', run_id='r1')
 
+    async def test_a_snapshot_that_does_not_decode_leaves_out_matches_that_may_hold_state(self, tmp_path: Path) -> None:
+        """A snapshot skipped could hold the statement that replaced a value, so it counts as not decoding."""
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        first = [_user('hello there'), _reply('x'), ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET')])]
+        later = [*first, ModelRequest(parts=[_secret('NEWSECRET'), UserPromptPart('go')])]
+        await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
+        await _seed_run(store, 'r2', later, conversation_id='c1', minute=2)
+        toolset = _toolset(store, context_lines=0)
+        assert 'NEWSECRET' in await _search(toolset, 'NEWSECRET')
+        await _write(
+            tmp_path / 'sessions.db',
+            'UPDATE snapshots SET messages = ? WHERE run_id = ?',
+            ('{"stored_messages": 999}', 'r2'),
+        )
+
+        assert 'No matches' in await _search(toolset, 'start', run_id='r1')
+        assert 'hello there' in await _search(toolset, 'hello', run_id='r1')
+
+    async def test_a_record_that_does_not_rebuild_leaves_out_matches_that_may_hold_state(self, tmp_path: Path) -> None:
+        """A message compaction wrote into is decoded to rebuild the record; one that doesn't decode fails no search."""
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        first = [_user('hello there'), _reply('x'), ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET')])]
+        note = CompactionPart(content='older turns were left out', kind='truncation')
+        later = [*first, ModelRequest(parts=[_secret('NEWSECRET'), UserPromptPart('go'), note])]
+        await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
+        await _seed_run(store, 'r2', later, conversation_id='c1', minute=2)
+        toolset = _toolset(store, context_lines=0)
+        assert 'NEWSECRET' in await _search(toolset, 'NEWSECRET')
+        await _write(
+            tmp_path / 'sessions.db',
+            'UPDATE snapshot_messages SET message = ? WHERE message LIKE ?',
+            ('{"kind": "request"}', '%NEWSECRET%'),
+        )
+
+        assert 'No matches' in await _search(toolset, 'start', run_id='r1')
+        assert 'hello there' in await _search(toolset, 'hello', run_id='r1')
+
     async def test_a_match_holds_the_original_messages(self, tmp_path: Path) -> None:
         store = SqliteStepStore(database=tmp_path / 'sessions.db')
         message = ModelRequest(
