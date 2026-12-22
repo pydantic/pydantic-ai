@@ -733,14 +733,18 @@ class _JsonSchemaTestData:
         """`propertyNames` to generate keys from, or `None` to keep the legacy key.
 
         A schema using a keyword generation ignores (`pattern`, `not`), directly or through a `$ref`, keeps the
-        legacy key, so a run that passed with it does not newly crash on a generated key.
+        legacy key, as does a schema with a `$ref` that does not resolve, so a run that passed with it does not
+        newly crash on a generated key.
         """
         if not _utils.is_str_dict(property_names) or self._uses_unsupported_keyword(property_names):
             return None
         return property_names
 
     def _uses_unsupported_keyword(self, schema: object) -> bool:
-        """Whether `schema` uses `pattern` or `not` anywhere, resolving `$ref`s along the way."""
+        """Whether `schema` uses `pattern` or `not` anywhere, resolving `$ref`s along the way.
+
+        A `$ref` that does not resolve also counts, so its legacy key is kept.
+        """
         seen_refs: set[str] = set()
         pending: list[Any] = [schema]
         while pending:
@@ -769,7 +773,17 @@ class _JsonSchemaTestData:
     ) -> bool:
         """Add an additional property under a key satisfying `propertyNames`; `False` when no key is left."""
         # `minLength: 0` generates `''` for every seed, so keys never differ; drop it so the seed picks a character.
+        # Resolve `$ref` and `allOf` first, mirroring `_gen_any`, so the bound stripped is the one generation reads.
         key_schema = {'type': 'string', **property_names}
+        if _utils.is_list(all_of := key_schema.get('allOf')) and all_of:
+            key_schema = self._merge_all_of(key_schema, all_of)
+        seen_refs: set[str] = set()
+        while (ref := key_schema.get('$ref')) and isinstance(ref, str) and ref not in seen_refs:
+            seen_refs.add(ref)
+            resolved = self._resolve_ref(ref)
+            key_schema = {**key_schema, **resolved}
+            if '$ref' not in resolved:
+                del key_schema['$ref']
         if key_schema.get('minLength') == 0:
             del key_schema['minLength']
         seed = self.seed

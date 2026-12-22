@@ -631,21 +631,41 @@ def test_json_schema_test_data_min_properties_property_names_exhausted():
 
 
 def test_json_schema_test_data_min_properties_property_names_min_length_zero():
-    """`minLength: 0` in `propertyNames` still generates distinct keys until `minProperties` holds."""
-    schema: JsonSchema = {
-        'type': 'object',
-        'minProperties': 2,
-        'propertyNames': {'type': 'string', 'minLength': 0},
-        'additionalProperties': {'type': 'integer'},
-    }
-    assert _JsonSchemaTestData(schema).generate() == {'a': 0, 'b': 0}
+    """`minLength: 0` in `propertyNames` still generates distinct keys until `minProperties` holds.
+
+    The zero bound counts however the key schema reaches it: directly, through a `$ref`, or through `allOf`.
+    """
+    cases: list[JsonSchema] = [
+        {
+            'type': 'object',
+            'minProperties': 2,
+            'propertyNames': {'type': 'string', 'minLength': 0},
+            'additionalProperties': {'type': 'integer'},
+        },
+        {
+            'type': 'object',
+            'minProperties': 2,
+            'propertyNames': {'$ref': '#/$defs/Key'},
+            'additionalProperties': {'type': 'integer'},
+            '$defs': {'Key': {'type': 'string', 'minLength': 0}},
+        },
+        {
+            'type': 'object',
+            'minProperties': 2,
+            'propertyNames': {'type': 'string', 'allOf': [{'minLength': 0}]},
+            'additionalProperties': {'type': 'integer'},
+        },
+    ]
+    for schema in cases:
+        assert _JsonSchemaTestData(schema).generate() == {'a': 0, 'b': 0}
 
 
 def test_json_schema_test_data_property_names_unsupported_keyword_keeps_legacy_key():
-    """`propertyNames` using a keyword generation ignores (`pattern`, `not`) keeps the legacy key.
+    """`propertyNames` generation cannot honour keeps the legacy key.
 
-    The legacy key satisfies these schemas, where the generated one-character key would not, so a run that
-    passed before must not newly crash.
+    That covers a keyword generation ignores (`pattern`, `not`), directly or through a `$ref`, and a `$ref`
+    that does not resolve. The legacy key satisfies these schemas, where the generated one-character key
+    would not, so a run that passed before must not newly crash.
     """
     cases: list[JsonSchema] = [
         {
