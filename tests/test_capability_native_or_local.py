@@ -3271,6 +3271,11 @@ class TestGetModelHook:
         assert max_retries == [2, 5]
 
     async def test_system_prompt_parts_uses_the_supplied_model(self):
+        """`system_prompt_parts(model=...)` hands that model to the prompt function.
+
+        Not VCR-backed: the claim is about the model `system_prompt_parts` puts on the
+        `RunContext` outside a run, which no provider response affects.
+        """
         supplied = _text_model('supplied')
         agent = Agent(None, deps_type=NoneType)
 
