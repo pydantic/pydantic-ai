@@ -35,7 +35,6 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import FileEntry, LocalWorkspaceBackend, Workspace, WorkspaceError
 from pydantic_ai_harness import FileSystem, HarnessDeprecationWarning, ReportStaleFiles
 from pydantic_ai_harness.report_stale_files import StaleFilesState
-from pydantic_ai_harness.report_stale_files._capability import StaleFilesPart
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._recording_durability import RecordingDurability
 from tests.harness.file_system.test_windows_paths import DriveBackend
@@ -292,6 +291,22 @@ class TestReportStaleFiles:
         )
         result = await agent.run('go', workspace=SizeBackend(working_dir=tmp_path, size=1))
         assert _notices(result.all_messages()) == [[], [], [], []]
+
+    async def test_stated_file_stays_stated_while_it_cant_be_checked(self, tmp_path: Path) -> None:
+        """A file reported as changed that grows past the budget keeps how it was last found, rather than withdrawn."""
+        target = tmp_path / 'data.txt'
+        target.write_text('one\n')
+        agent = _agent(
+            tmp_path,
+            (None, _read('data.txt')),
+            (lambda: target.write_text('two\n'), _LIST),
+            (lambda: target.write_text('grown well past the budget\n'), _LIST),
+            (None, 'done'),
+            capability=ReportStaleFiles(max_checked_bytes=10),
+        )
+        result = await agent.run('go')
+        assert _notices(result.all_messages()) == [[], [], [f'{CHANGED}\n- `data.txt`'], []]
+        assert StaleFilesState.current(result.all_messages(), 'stale_files') is not None
 
     async def test_one_notice_names_changed_then_deleted_files_within_one_budget(self, tmp_path: Path) -> None:
         for name in ('changed.txt', 'deleted.txt', 'gone.txt'):
@@ -753,16 +768,15 @@ Changed:
             match=r"`StaleFilesPart` is no longer sent.*`StaleFilesState\.current\(messages, 'stale_files'\)`",
         ):
             from pydantic_ai_harness.report_stale_files import StaleFilesPart as Deprecated
-        assert Deprecated is StaleFilesPart
         with pytest.raises(AttributeError, match="has no attribute 'Missing'"):
             _ = report_stale_files.Missing
-        old = StaleFilesPart(
+        old = Deprecated(
             content=f'{CHANGED}\n- `config.py`', source=OperatorSource(), scope='request', changed=('config.py',)
         )
         stored = ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[old])])
         [loaded] = ModelMessagesTypeAdapter.validate_json(stored)
         assert isinstance(loaded, ModelRequest)
-        assert [type(part) for part in loaded.parts] == [StaleFilesPart]
+        assert [type(part) for part in loaded.parts] == [Deprecated]
 
     def test_limits_must_be_positive(self) -> None:
         with pytest.raises(ValueError, match=r'`max_tracked_files` must be at least 1\.'):
