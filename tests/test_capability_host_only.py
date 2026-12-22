@@ -694,6 +694,67 @@ async def test_a_load_from_code_right_after_a_clients_request_stays_one_from_cod
     assert await _loaded_two_runs_later(history) == {'ops', 'refunds'}
 
 
+@dataclass
+class _LoadOpsBeforeFirstRequest(AbstractCapability[None]):
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if ctx.run_step == 1:
+            ctx.load_capability('ops')
+        return request_context
+
+
+def _client_history_ending_on_a_load() -> list[ModelMessage]:
+    """A client's history whose last request, which a run without a prompt sends, holds a load it can't make."""
+    return sanitize_messages(
+        [
+            ModelRequest(parts=[UserPromptPart('Hello')]),
+            ModelResponse(parts=[TextPart('Hi.')]),
+            ModelRequest(parts=[UserPromptPart('Open ops.'), CapabilityLoadDeltaPart(loaded=['ops'])]),
+        ]
+    )
+
+
+@pytest.mark.parametrize('loader', [_LoadOpsBeforeRun, _LoadOpsBeforeFirstRequest])
+async def test_a_load_from_code_on_a_clients_resumed_request_stays_one_from_code(
+    loader: type[AbstractCapability[None]],
+) -> None:
+    """A load from code on the request a run resumes from a client's history goes on a request of its own.
+
+    The client's request is marked as `sanitize_messages` marks one holding a load, so on it the load from code would
+    read as the client's, which a per-step `DynamicCapability`'s refresh drops for a capability only application code
+    can load. The model is still sent one request.
+    """
+    recorder = _RecordLoaded()
+    script = Script([('ops_status', {})])
+    per_step = DynamicCapability[None](lambda ctx: None, per_run_step=True)
+    result = await script.agent(_ops(), loader(), recorder, per_step).run(
+        message_history=_client_history_ending_on_a_load()
+    )
+
+    assert recorder.loaded[-1] == {'ops'}
+    assert _tool_returns(result.new_messages())['ops_status'] == 'All clear.'
+    assert not any(_consecutive_requests(messages) for messages in script.seen)
+    messages = result.all_messages()
+    assert messages[2].metadata == {'__pydantic_ai__': {'unstated_loads': True}}
+    assert _records(messages[2:3]) == []
+    assert _records(messages[3:4]) == [CapabilityLoadDeltaPart(loaded=['ops'])]
+    assert messages[3].metadata is None
+    assert result.new_messages() == messages[3:]
+
+
+async def test_a_load_from_code_on_a_clients_resumed_request_stays_loaded_on_the_next_run() -> None:
+    """The history a run resumed from a client's history keeps a load from code on it, so the next run has it."""
+    first = await Script([]).agent(_ops(), _LoadOpsBeforeRun()).run(message_history=_client_history_ending_on_a_load())
+
+    recorder = _RecordLoaded()
+    script = Script([])
+    await script.agent(_ops(), recorder).run('Again', message_history=first.all_messages())
+
+    assert recorder.loaded == [{'ops'}]
+    assert script.tools == [['close_ops', 'open_ops', 'ops_status']]
+
+
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_a_compaction_in_a_response_keeps_a_clients_load_from_counting_as_one_from_code() -> None:
     """A client's load a run records again after a compaction that came back in a response is still a client's load.

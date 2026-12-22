@@ -5459,9 +5459,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         ctx.state.appended_messages.append(
             ctx.state.message_history, self.request, given=self.is_resuming_without_prompt
         )
-        self._capability_load_records = _deliver_capability_loads(ctx, self.request)
+        load_request, self._capability_load_records = _deliver_capability_loads(ctx, self.request)
         self._capability_load_records = _keep_loaded_state_across_response_compaction(
-            ctx, self.request, self._capability_load_records
+            ctx, load_request, self._capability_load_records
         )
 
         ctx.state.run_step += 1
@@ -5490,7 +5490,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             ctx, run_context, self._capability_load_records, resolved=ctx.deps.tool_manager.tool_defs
         )
         self._capability_load_records = _reveal_tools_of_loads_before_run(
-            ctx, self.request, self._capability_load_records
+            ctx, load_request, self._capability_load_records
         )
         await _deactivate_unloads(run_context, self._capability_load_records)
         # With the toolsets of what's active entered, so a hook can use them.
@@ -5882,6 +5882,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         if loads:
             loads = _with_reveals(loads, _load_reveals(ctx, loads))
             parts = with_unload_withdrawals(messages, loads)
+            _keep_code_loads_apart(ctx, messages)
             for target in _history_recording_targets(ctx, messages):
                 target.parts = [*target.parts, *parts]
             self._capability_load_records.extend(loads)
@@ -8140,8 +8141,10 @@ def run_cancelled_snapshot(
 
 def _deliver_capability_loads(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]], request: _messages.ModelRequest
-) -> list[_enqueue.CapabilityLoadRecord]:
+) -> tuple[_messages.ModelRequest, list[_enqueue.CapabilityLoadRecord]]:
     """Record the capability loads `RunContext.load_capability` queued on `request`, the request being prepared.
+
+    On a request of their own after it when it holds a client's loads (see `_keep_code_loads_apart`).
 
     Each is a `CapabilityLoadDeltaPart` naming the capability; `_reveal_tools_of_loads_before_run` then adds the
     `ToolAvailabilityDeltaPart` revealing its tools, the reveal a model's `load_capability` call leaves after its
@@ -8149,14 +8152,40 @@ def _deliver_capability_loads(
     `_refresh_loaded_capability_ids`, so the request sees the loaded capability in full: its tools,
     instructions, model settings, native tools, and hooks.
 
-    Returns the records, which the request emits as events once its hooks have run, so a UI that rebuilds
-    history from the event stream keeps them.
+    Returns the request they're recorded on, and the records, which the request emits as events once its hooks have
+    run, so a UI that rebuilds history from the event stream keeps them.
     """
     queue = ctx.state.pending_messages
     assert isinstance(queue, _enqueue.PendingMessageQueue)
     if loads := queue.pop_capability_loads():
-        request.parts = [*request.parts, *with_unload_withdrawals(ctx.state.message_history, loads)]
-    return loads
+        parts = with_unload_withdrawals(ctx.state.message_history, loads)
+        request = _keep_code_loads_apart(ctx, ctx.state.message_history) or request
+        request.parts = [*request.parts, *parts]
+    return request, loads
+
+
+def _keep_code_loads_apart(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]], messages: list[_messages.ModelMessage]
+) -> _messages.ModelRequest | None:
+    """Add a request for loads from code after the history's last request if that holds a client's loads.
+
+    That's a run resuming without a prompt from a client's history, whose last request is the one it sends. The mark
+    `sanitize_messages` puts on it covers the whole request, so a load from code recorded on it would read as the
+    client's, which a run drops for a capability only application code can load. The request added goes at the end
+    of history, and of `messages`, the outgoing history, when that ends on the same request, so it's where this
+    step's records go (see `_history_recording_targets`); the copy sent to the model merges the two, and a run keeps
+    them apart (see `_marks_code_loads_as_clients`). Returns it, or `None` when none is needed.
+    """
+    history = ctx.state.message_history
+    last = history[-1] if history else None
+    if not isinstance(last, _messages.ModelRequest) or not _holds_client_loads(last):
+        return None
+    request = _messages.ModelRequest(parts=[])
+    fill_run_metadata(request, run_id=ctx.state.run_id, conversation_id=ctx.state.conversation_id)
+    ctx.state.appended_messages.append(history, request)
+    if messages is not history and messages and messages[-1] is last:
+        messages.append(request)
+    return request
 
 
 def with_unload_withdrawals(
