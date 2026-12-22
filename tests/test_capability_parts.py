@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import pickle
 import re
 import threading
 import typing
@@ -1107,6 +1108,38 @@ def test_keep_latest_by_round_trips_with_the_part_whether_or_not_its_kind_is_imp
     assert isinstance(unknown, UnknownCapabilityPart)
     assert unknown.compaction_survival == CompactionSurvival(keep_latest_by=('board', 'column'))
     assert ModelMessagesTypeAdapter.dump_python(loaded, mode='json') == dumped
+
+
+@dataclass(kw_only=True, slots=True)
+class SlottedBoardPart(
+    DataCapabilityPart[str],
+    namespace='test_parts',
+    tag='slotted_board',
+    compaction_survival=CompactionSurvival(keep_latest_by=('board',)),
+):
+    board: str
+
+
+def test_a_part_pickled_before_its_kind_declared_compaction_survival_loads_without_one() -> None:
+    """As one stored as JSON without it does, not with its class's policy: a durable engine's codec pickles parts.
+
+    Not a VCR test: unpickling a stored part makes no model request.
+    """
+    part = BoardPart(content='Two cards.', source=OperatorSource(), board='b', column=1)
+    old = object.__new__(BoardPart)
+    old.__dict__.update({name: value for name, value in part.__dict__.items() if name != 'compaction_survival'})
+
+    loaded = pickle.loads(pickle.dumps(old))
+
+    assert loaded.compaction_survival is None
+    assert loaded == replace(part, compaction_survival=None)
+    dumped = ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[part])], mode='json')
+    del dumped[0]['parts'][0]['compaction_survival']
+    assert ModelMessagesTypeAdapter.validate_python(dumped)[0].parts == [loaded]
+    # A part pickled with its policy keeps it, whether or not its kind has slots.
+    assert pickle.loads(pickle.dumps(part)) == part
+    slotted = SlottedBoardPart(content='Two cards.', source=OperatorSource(), board='b')
+    assert pickle.loads(pickle.dumps(slotted)) == slotted
 
 
 def test_compaction_survival_requires_keep_latest_by() -> None:
