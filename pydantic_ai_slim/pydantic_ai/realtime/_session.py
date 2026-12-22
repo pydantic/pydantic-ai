@@ -512,11 +512,10 @@ def _tool_ui_visibilities(tools: Sequence[ToolDefinition]) -> dict[str, ToolUIVi
 
 
 def _reveal_private_subset(
-    recorded: Sequence[str], carried_private: Sequence[str], added: Sequence[ToolDefinition]
+    recorded: Sequence[str], carried_private: Sequence[str], visibilities: Mapping[str, ToolUIVisibility]
 ) -> list[str]:
-    """Which of `recorded` reveals are `'private'`: the names the settled return carried, plus private definitions among `added`."""
+    """Which of `recorded` reveals are `'private'`: the names the settled return carried, plus those `visibilities` marks private."""
     carried = set(carried_private)
-    visibilities = _tool_ui_visibilities(added)
     return [name for name in recorded if name in carried or visibilities.get(name) == 'private']
 
 
@@ -3266,10 +3265,12 @@ class RealtimeSession:
         self._revealed_tool_names.update(revealed)
         advertised = {tool.name for tool in self._advertised_tools}
         if not (names := {name for name in revealed if name not in advertised}):
-            return recorded, _reveal_private_subset(recorded, carried_private, []), None
+            return recorded, _reveal_private_subset(recorded, carried_private, self._tool_ui_visibilities), None
         if not (added := await self._unadvertised_tools(call_part, names, tool_manager)):
-            return recorded, _reveal_private_subset(recorded, carried_private, []), None
-        tools_private = _reveal_private_subset(recorded, carried_private, added)
+            return recorded, _reveal_private_subset(recorded, carried_private, self._tool_ui_visibilities), None
+        tools_private = _reveal_private_subset(
+            recorded, carried_private, {**self._tool_ui_visibilities, **_tool_ui_visibilities(added)}
+        )
         if not self._profile.get('supports_tool_updates', False):
             if not self._warned_undelivered_reveal:
                 self._warned_undelivered_reveal = True

@@ -12,6 +12,7 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import contextvars
+import json
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -2941,6 +2942,53 @@ async def test_a_private_tool_revealed_on_a_model_without_tool_updates_is_still_
             tools_added=['secret_lookup', 'gadget'], _private_tools=['secret_lookup'], tool_call_id='second'
         )
     ]
+
+
+async def test_a_private_tool_the_session_already_advertises_is_stamped_on_its_reveal() -> None:
+    """A return revealing an already-advertised `'private'` tool stamps it, as the standard-run executor does.
+
+    The tool needs no update to reach the model, so the reveal resolves no new definitions: the stamp has to
+    count the advertised definitions too, or the recorded reveal names the private tool unstamped.
+    """
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None))
+
+    @agent.tool_plain
+    async def unlock() -> ToolReturn[str]:
+        return ToolReturn(return_value='Unlocked.', tools=['secret_lookup', 'gadget'])
+
+    @agent.tool_plain(ui_visibility='private')
+    async def secret_lookup() -> str:  # pragma: no cover
+        return 'The secret.'
+
+    @agent.tool_plain
+    async def gadget() -> str:  # pragma: no cover
+        return 'A gadget.'
+
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        await _converse(session, connection, [_call('unlock', call_id='first'), _ANSWER])
+
+    reveals = [
+        part
+        for message in session.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert reveals == [
+        ToolAvailabilityDeltaPart(
+            tools_added=['secret_lookup', 'gadget'], _private_tools=['secret_lookup'], tool_call_id='first'
+        )
+    ]
+    vercel_ai = pytest.importorskip('pydantic_ai.ui.vercel_ai')
+    dumped = json.dumps(
+        [
+            message.model_dump(mode='json', by_alias=True, exclude_none=True)
+            for message in vercel_ai.VercelAIAdapter.dump_messages(session.all_messages())
+        ]
+    )
+    assert 'secret_lookup' not in dumped
+    assert dumped.count('gadget') == 1
 
 
 async def test_a_revealed_tool_outside_the_tool_choice_stays_hidden() -> None:
