@@ -233,6 +233,9 @@ class Memory(AbstractCapability[AgentDepsT]):
     _run_continues: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether this run continues earlier work instead of answering a prompt, decided once when it starts."""
 
+    _run_noted: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether `_note_run_start` ran for this run, from `before_run` or, for a copy loaded mid-run, `on_activate`."""
+
     _toolset: MemoryToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one `memory` toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
 
@@ -258,6 +261,7 @@ class Memory(AbstractCapability[AgentDepsT]):
         clone._run_source = _MEMORY_SOURCE
         clone._run_started = False
         clone._run_continues = False
+        clone._run_noted = False
         store, scope = clone._resolve_scope(ctx)
         clone._resolved_scope = (store.bind(ctx.workspace) if isinstance(store, FileMemoryStore) else store, scope)
         return clone
@@ -266,13 +270,27 @@ class Memory(AbstractCapability[AgentDepsT]):
         """Note what the run starts from, and fail it when a `FileMemoryStore` has no workspace to keep its files in.
 
         Read here rather than in `for_run`, which a durable engine also calls to rebuild the capability inside an
-        activity, where the run's prompt and history aren't carried.
+        activity, where the run's prompt and history aren't carried, and rather than in `on_activate`, which runs after
+        the first step's node hooks, so a compaction hook there could already have dropped the snapshot.
         """
+        self._note_run_start(ctx)
+
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Do what `before_run` does for a copy loaded mid-run with `defer_loading=True`, which misses it.
+
+        So the load fails when a `FileMemoryStore` has no workspace, and the copy notes the history's latest snapshot as
+        `before_run` would have.
+        """
+        if not self._run_noted:
+            self._note_run_start(ctx)
+
+    def _note_run_start(self, ctx: RunContext[AgentDepsT]) -> None:
         store, scope = self._resolved_scope if self._resolved_scope is not None else self._resolve_scope(ctx)
         self._run_continues = _continues_earlier_work(ctx)
-        # The latest snapshot recorded in the history the run starts with, before any compaction hook runs, so a run
-        # that continues earlier work can put back the same one after the boundary. Taken from the whole history:
-        # a provider can compact in the very response that asked for the approval being resumed.
+        # The latest snapshot recorded in the history so far: at the run's start, before any compaction hook runs, or
+        # at the load for a copy loaded mid-run. A run that continues earlier work can put back the same one after the
+        # boundary. Taken from the whole history: a provider can compact in the very response that asked for the
+        # approval being resumed.
         metadata = snapshot_metadata(scope, self.id)
         # Put back with the source it was recorded with, read from history rather than the store, without I/O.
         latest = _latest_snapshot(ctx.messages, metadata)
@@ -283,6 +301,8 @@ class Memory(AbstractCapability[AgentDepsT]):
                 "to this run. Attach one, such as `LocalWorkspace('.')`, or pass "
                 '`FileMemoryStore(..., workspace=LocalWorkspaceBackend(...))` to keep them somewhere else.'
             )
+        # Set only once the check passed, so a copy that raised here isn't marked as noted.
+        self._run_noted = True
 
     def resolve_scope(self, ctx: RunContext[AgentDepsT]) -> tuple[MemoryStore, str]:
         """Return the cached run scope, or resolve one for direct toolset use.

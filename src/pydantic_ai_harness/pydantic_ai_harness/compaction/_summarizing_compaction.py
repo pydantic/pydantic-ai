@@ -16,7 +16,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, cast
 from pydantic_ai import messages as _messages  # noqa: F401  # pyright: ignore[reportUnusedImport]
 from pydantic_ai._capability_loads import is_load_part
 from pydantic_ai._capability_parts import effective_authority
-from pydantic_ai._history_data import render_relabeled_history_as_data
+from pydantic_ai._history_data import drop_replaced_context_prompts, render_relabeled_history_as_data
+from pydantic_ai._state_parts import drop_rewritten_state
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
@@ -55,6 +56,7 @@ from pydantic_ai_harness._inherited_settings import (
     inherited_settings_adapter,
 )
 from pydantic_ai_harness._message_text import with_text
+from pydantic_ai_harness._summarizer_instrumentation import summarizer_instrumentation
 from pydantic_ai_harness._usage import request_step_usage_limits, run_with_count_tokens_fallback
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
@@ -833,7 +835,10 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         previous_summary = extract_previous_summary(after_standing) if self.incremental else None
         inherited_settings = inherit_run_model_settings(ctx.model_settings) if self.model is None else None
         written = await self._summarize(
-            to_summarize,
+            # A replaced value of an `on_change='rewrite'` key was never sent to the model, and a dynamic system prompt
+            # that a later one replaced or withdrew no longer applies, even when what replaced them is in the messages
+            # kept after the summary, so the summarizer isn't shown either.
+            drop_replaced_context_prompts(drop_rewritten_state(to_summarize, history=messages), history=messages),
             ctx,
             previous_summary=previous_summary,
             inherited_settings=inherited_settings,
@@ -1129,7 +1134,8 @@ async def write_summary(
         output_type=TextOutput(_non_empty_summary),
         instructions=_summary_instructions(summarizer),
         model_settings=model_settings,
-        capabilities=[*summarizer.summarization_capabilities, _CompleteSummary()],
+        # Traced under the run's own instrumentation and content setting, since the prompt is the transcript itself.
+        capabilities=[*summarizer_instrumentation(ctx), *summarizer.summarization_capabilities, _CompleteSummary()],
         retries=summarizer.retries,
     )
     requests = _SummaryRequests(

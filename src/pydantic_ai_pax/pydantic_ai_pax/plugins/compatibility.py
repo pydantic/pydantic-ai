@@ -39,9 +39,12 @@ after the chain, so `coder` and `compaction` run together.
 """
 
 COMPACTION_FACTORY = 'pydantic_ai_pax.builtin_plugins.compaction'
+CODER_FACTORY = 'pydantic_ai_pax.builtin_plugins.coder'
+FREEHAND_FACTORY = 'pydantic_ai_pax.builtin_plugins.freehand'
 
 INCLUDED: Mapping[str, Mapping[str, Binds]] = {
-    'pydantic_ai_pax.builtin_plugins.coder': {
+    FREEHAND_FACTORY: {CODER_FACTORY: Freehand, COMPACTION_FACTORY: Freehand},
+    CODER_FACTORY: {
         COMPACTION_FACTORY: HISTORY_COMPACTION,
         'pydantic_ai_harness.sub_agents:SubAgents': SubAgents,
         'pydantic_ai_harness.require_verification:RequireVerification': RequireVerification,
@@ -63,8 +66,9 @@ by factory, not id, so a user's own id for the same plugin, or a row saved from 
 catalog, matches too.
 """
 
-SOLE_CONTEXT: Mapping[str, Binds] = {'pydantic_ai_pax.builtin_plugins.freehand': Freehand}
-"""Factory of a plugin that, while it binds these, includes every other plugin whose `Plugin.shapes_context` holds.
+SOLE_CONTEXT: Mapping[str, tuple[Binds, str]] = {FREEHAND_FACTORY: (Freehand, 'purist')}
+"""Factory of a plugin, to what it binds and the boolean setting, its mode, under which it includes every other
+plugin whose `Plugin.shapes_context` holds. While it is loaded, in any mode, code mode reads off.
 
 A plugin a launch keeps, such as `web` under `pax --web`, is left on, as is any declaration of a factory whose
 trusted (built-in, saved, or installed) declaration says it doesn't shape it. A drop-in file or a project's declaration
