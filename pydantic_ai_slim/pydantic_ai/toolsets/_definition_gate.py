@@ -30,7 +30,6 @@ from .._json_schema_validation import json_schema_validator
 from .._run_context import AgentDepsT, RunContext
 from .._usage_reservations import ToolCallReservation, reserved_tool_calls
 from .._utils import is_str_dict, json_nesting_exceeds
-from ..durable_exec._patches import GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH, replay_patched
 from ..exceptions import (
     ModelRetry,
     ToolFailed,
@@ -439,6 +438,9 @@ async def ask_gate_catalog_patch(
     of every run and cannot race another durable unit. A run recorded before this behaviour answers `False`
     and keeps refusing such a call; a run that never withdraws a gated tool never asks.
     """
+    # Imported here, as `agent/__init__` imports it, so this module's import graph stays inside the benchmark inputs.
+    from ..durable_exec._patches import GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH, replay_patched
+
     gate = tool.toolset
     if isinstance(gate, DefinitionGate) and gate._catalog_tools_not_withdrawn is None and tool_name in withdrawn:  # pyright: ignore[reportPrivateUsage]
         gate._catalog_tools_not_withdrawn = await replay_patched(  # pyright: ignore[reportPrivateUsage]
