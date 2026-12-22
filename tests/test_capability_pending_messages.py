@@ -123,7 +123,7 @@ def test_pickling_a_queue_keeps_the_held_parts_no_copy_matched_yet():
     queue = PendingMessageQueue(held_at_start=[held])
     for restored in (pickle.loads(pickle.dumps(queue)), copy.deepcopy(queue)):
         assert restored._held_at_start == [held]  # pyright: ignore[reportPrivateUsage]
-    assert pickle.loads(pickle.dumps(PendingMessageQueue()))._held_at_start is None  # pyright: ignore[reportPrivateUsage]
+    assert pickle.loads(pickle.dumps(PendingMessageQueue()))._held_at_start is None
 
 
 @pytest.mark.parametrize('at_end', [False, True], ids=['between-nodes', 'run-ending'])

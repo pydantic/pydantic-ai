@@ -510,7 +510,9 @@ class PendingMessageQueue(list[PendingMessage]):
         # the queue, so a run resumed at a step boundary doesn't match a copy again that one matched before it.
         self._held_at_start: list[ModelRequestPart] | None = None if held_at_start is None else list(held_at_start)
 
-    def __reduce_ex__(self, protocol: SupportsIndex) -> tuple[
+    def __reduce_ex__(
+        self, protocol: SupportsIndex
+    ) -> tuple[
         type[PendingMessageQueue],
         tuple[list[PendingMessage], list[CapabilityLoadRecord], list[ModelRequestPart] | None],
     ]:
