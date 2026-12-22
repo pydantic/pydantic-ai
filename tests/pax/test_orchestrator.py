@@ -188,9 +188,7 @@ def answers_of(messages: Sequence[ModelMessage]) -> list[object]:
 def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     """The workspace's model: answers, asks a question, blocks in a tool, or fails, as the prompt says."""
     last = messages[-1]
-    if isinstance(last, ModelRequest) and not any(
-        isinstance(part, UserPromptPart) and not str(part.content).startswith('<system>') for part in last.parts
-    ):
+    if isinstance(last, ModelRequest) and not any(isinstance(part, UserPromptPart) for part in last.parts):
         return ModelResponse(parts=[TextPart('Done after the tool.')])
     prompt = prompt_of(messages)
     if 'ask' in prompt:
