@@ -569,7 +569,7 @@ closes the menu and installs. `/update now` installs without the menu.
 
 Installing runs `uv tool install --force --compile-bytecode`, shows uv's output, then
 restarts Pax as the new build with the same launch options, resuming the current
-conversation. Bytecode compiles during installation, so the restart skips it. Switching
+conversation. A model you switched to with `/model` replaces the `--model` it was launched with. Bytecode compiles during installation, so the restart skips it. Switching
 back to `stable` offers the latest release. Run from a source checkout, it installs
 Pax as a `uv tool` the same way and restarts into that.
 
@@ -1073,6 +1073,10 @@ The currently configured model is kept in the list when upgrading.
 
 `/add_model`, `/model_settings`, and `/chain` still work as deprecated spellings of
 `/model add`, `/model settings`, and `/model chains`.
+
+A model whose provider quota ran out shows `quota exhausted, resets in ...` in `/model` until
+the reset time the provider reported, or for 15 minutes when it reported none. Pax keeps this
+in the settings database, so a restart remembers it, and clears it once the model answers.
 
 Press `/` to search the `/model` lists; Esc clears the search. In `/model` and a
 provider's model list, Enter keeps the matches so Tab and the Ctrl keys act on them;
@@ -3598,6 +3602,12 @@ is needed, and your unfinished draft and queued input are preserved. Reports
 arriving during a turn use that run's queue; completed reports are not replayed.
 Nested children join their descendants and receive their reports before settling.
 
+`delegate_task` offers your saved models, their variants on signed-in named profiles
+(`claude-code@work:...`), and the active model. A model in quota cooldown is listed as
+unavailable until its reset and refused if the model picks it. A failed task's row,
+`/tasks` and `check_task` give the classified reason, such as
+`Usage limit reached on MODEL (resets in 3 days)`, with what to do next.
+
 The model also manages its tasks: `list_tasks` lists them, `check_task` shows what a
 running one is doing, `message_task` steers a running one or resumes a finished one, and `cancel_task` stops
 one. A child that needs a decision calls `ask_parent` and waits; the question shows
@@ -3608,26 +3618,39 @@ you cancel waits for your next prompt.
 - **Ctrl+B** moves a running foreground tool call (such as a slow shell command)
   or foreground delegated children of the main run to the background without
   restarting them, letting the current turn finish so queued prompts run right
-  away while the backgrounded call keeps running. When the call finishes (or is
-  cancelled via `/tasks`), its result is delivered automatically as a follow-up
-  message (waking an idle session just like delegated tasks and watched shell
-  jobs). Closing the session, or clearing, forking, or switching conversations,
-  cancels any backgrounded tool calls still running and writes their cancelled
-  outcomes and any undelivered results into the saved history so a resumed
-  conversation sees them resolved. When only delegated tasks qualify, Ctrl+B
-  backgrounds them directly; when a single tool call qualifies, it backgrounds
-  that call directly; when multiple eligible tasks or tool calls are running,
-  Ctrl+B opens a picker to move one or all of them. A call becomes eligible once
-  its approval checks and `before_tool_execute` hooks have passed and the tool is
-  about to run, so pending approvals are never shown or backgrounded. The
-  foreground-tool hint appears once a call has been visible for 1.5 seconds so
-  fast calls do not flicker the panel (Ctrl+B itself works immediately). Because a backgrounded
+  away while the backgrounded call keeps running. In the transcript, a
+  backgrounded tool call is marked as moved to the background (`◐ … · in
+  background` in compact mode, or `moved to background · /tasks to inspect` in
+  detailed mode) instead of finished, and its live panel row tracks elapsed
+  time. When the call finishes (or is cancelled via `/tasks`), Pax prints a
+  completion row with the outcome, elapsed time, and expandable Ctrl+O output,
+  and delivers its result automatically as a follow-up message (waking an idle
+  session just like delegated tasks and watched shell jobs). Closing the
+  session, or clearing, forking, or switching conversations, cancels any
+  backgrounded tool calls still running and writes their cancelled outcomes and
+  any undelivered results into the saved history so a resumed conversation sees
+  them resolved. When only delegated tasks qualify, Ctrl+B backgrounds them
+  directly; when a single tool call qualifies, it backgrounds that call
+  directly; when multiple eligible tasks or tool calls are running, Ctrl+B opens
+  a picker to move one or all of them. A call becomes eligible once its approval
+  checks and `before_tool_execute` hooks have passed and the tool is about to
+  run, so pending approvals are never shown or backgrounded. After a
+  ready call has run for 1.5 seconds (so fast calls do not flicker the panel),
+  the panel shows a live row for it above the Working rule. The row has the
+  elapsed time and the first line of the command or of the active nested
+  `run_code` call. For shell commands it also has the last output line and a
+  line count, whatever `display.tool_output` is set to, and after 15 seconds
+  without output it shows `quiet <duration>` instead. Once a command has printed
+  more than the harness streams (16,000 bytes), the row shows `output paused` and
+  an `N+ lines` count while the log keeps growing. With a single call, the row
+  carries the `Ctrl+B` hint right after the elapsed time.
+  `Ctrl+B` itself works immediately. Because a backgrounded
   tool call is detached when the turn finishes, tools that rely on run-scoped
   resources (such as an MCP session entered only for that turn, a per-run
   toolset copy, or `Shell(persist_cwd=True)`'s run cwd) can fail once the turn
   ends and report that failure in the follow-up result; detached calls also stay
-  parented to the ended turn's trace span. In tmux, send Ctrl+B
-  through to the application or change the tmux prefix.
+  parented to the ended turn's trace span. In tmux, send Ctrl+B through to the
+  application or change the tmux prefix.
 
 Task rows use the selected `/theme`: foreground and background modes, running
 activity, and failures each have their own role colour.

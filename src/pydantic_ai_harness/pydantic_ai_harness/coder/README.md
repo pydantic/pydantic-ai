@@ -295,8 +295,8 @@ were already unrestricted.
 them immediately. Both end with a PID, an absolute output log path, and an absolute JSON status path (inside the workspace) whose
 `exit_code` is `null` while the command runs; foreground puts the last 16,000 bytes of output before them. Commands outlive the agent run, so servers keep running; there
 is no completion notification or automatic wake-up after a final response. The Shell page covers the
-supervisor, cleanup, and the `CommandStartedEvent`, `CommandOutputEvent`, and `CommandFinishedEvent` progress
-events a UI can subscribe to.
+supervisor, cleanup, and the `CommandStartedEvent`, `CommandOutputEvent`, `CommandProgressEvent`, and
+`CommandFinishedEvent` progress events a UI can subscribe to.
 
 The default instructions tell the agent to finish long-running work before replying, polling until it is done or
 blocked. Servers the task needs may keep running; it stops the rest. Commands get only the environment

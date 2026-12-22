@@ -925,7 +925,8 @@ class BedrockModelSettings(ModelSettings, total=False):
     When enabled, an extra `cachePoint` is appended to the system prompt so Bedrock can cache system instructions.
 
     Set to `True` for the provider's default TTL (5 minutes for Claude and Nova, 30 minutes for Ergo), `'5m'` for a
-    5-minute TTL, or `'1h'` for a 1-hour TTL.
+    5-minute TTL, or `'1h'` for a 1-hour TTL. On Ergo, `'5m'` and `'1h'` send no `ttl`: Bedrock rejects an explicit
+    `ttl` there, so the provider's 30-minute default applies.
     See https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html for more information.
     """
 
@@ -1116,9 +1117,8 @@ class BedrockConverseModel(Model[BaseClient]):
         if self._has_provider_cache_settings(merged_settings):
             settings = cast(BedrockModelSettings, merged_settings)
             supports_prompt_caching = self.profile.get('bedrock_supports_prompt_caching', False)
-            supports_instruction_caching = self._supports_instruction_caching
             effective: tuple[CacheSetting | None, ...] = (
-                settings.get('bedrock_cache_instructions') if supports_instruction_caching else None,
+                self._effective_cache_instructions(settings),
                 settings.get('bedrock_cache_messages') if supports_prompt_caching else None,
                 settings.get('bedrock_cache_tool_definitions')
                 if self.profile.get('bedrock_supports_tool_caching', False)
@@ -1131,6 +1131,24 @@ class BedrockConverseModel(Model[BaseClient]):
             # the provider default rather than the generic 5 minutes `_max_cache_retention` assumes for `True`.
             effective = tuple('30m' if setting is True else setting for setting in effective)
         return effective
+
+    def _effective_cache_instructions(self, settings: BedrockModelSettings) -> CacheSetting | None:
+        instructions = settings.get('bedrock_cache_instructions') if self._supports_instruction_caching else None
+        if self._omits_instruction_cache_ttl and instructions:
+            # No `ttl` reaches the wire for these models, so report the provider default instead.
+            return '30m'
+        return instructions
+
+    @property
+    def _omits_instruction_cache_ttl(self) -> bool:
+        # Ergo today: instruction-only caching under a 30-minute provider default. Bedrock rejects an explicit
+        # `ttl` there (verified live 2026-12-21), so `True`, `'5m'` and `'1h'` all send a bare cache point.
+        # Claude and Nova also accept message-turn checkpoints and keep their explicit TTLs.
+        return (
+            self.profile.get('default_cache_retention') == timedelta(minutes=30)
+            and self._supports_instruction_caching
+            and not self.profile.get('bedrock_supports_prompt_caching', False)
+        )
 
     @property
     def _supports_instruction_caching(self) -> bool:
@@ -2266,14 +2284,18 @@ class BedrockConverseModel(Model[BaseClient]):
             static_parts, stable_parts = instruction_cache_boundaries(parts)
             static_idx = num_pre_instruction_blocks + static_parts
             stable_idx = num_pre_instruction_blocks + stable_parts
+            # Models that reject an explicit `ttl` (Ergo) send the bare cache point `True` sends.
+            cache_point_setting: bool | Literal['5m', '1h'] = (
+                True if self._omits_instruction_cache_ttl else cache_instructions
+            )
             # Inserted back to front, so the earlier index still points at the same block.
             if stable_idx > static_idx:
                 system_prompt.insert(
-                    stable_idx, cast('SystemContentBlockTypeDef', self._get_cache_point(cache_instructions))
+                    stable_idx, cast('SystemContentBlockTypeDef', self._get_cache_point(cache_point_setting))
                 )
             if static_idx > 0:
                 system_prompt.insert(
-                    static_idx, cast('SystemContentBlockTypeDef', self._get_cache_point(cache_instructions))
+                    static_idx, cast('SystemContentBlockTypeDef', self._get_cache_point(cache_point_setting))
                 )
 
     def _add_message_cache_points(
