@@ -10193,6 +10193,138 @@ async def test_executed_call_still_consumes_the_tool_call_limit() -> None:
     assert events == []
 
 
+async def test_inline_approved_calls_count_against_the_tool_call_limit() -> None:
+    """Calls a handler approves inline count toward `tool_calls_limit`, as they do in a standard run.
+
+    The first approved call runs; the ones approved past the limit never reach the tool body, get an interrupted
+    return, and the limit is raised once.
+
+    Not a VCR test: the limit is enforced session-side before an approved call runs, with no provider exchange of its
+    own, and the handler has to hold its approvals until every call is announced, which a recording can't arrange.
+    """
+    executed: list[str] = []
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool_plain(requires_approval=True)
+    async def transfer_funds() -> str:
+        executed.append('ran')
+        return 'transferred'
+
+    approval: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+
+    async def approve_once_all_announced(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
+        return DeferredToolResults(approvals={call.tool_call_id: await approval for call in requests.approvals})
+
+    conn = FakeRealtimeConnection(
+        [
+            ToolCall(tool_call_id='tc1', tool_name='transfer_funds', args='{}'),
+            ToolCall(tool_call_id='tc2', tool_name='transfer_funds', args='{}'),
+            ToolCall(tool_call_id='tc3', tool_name='transfer_funds', args='{}'),
+            ResponseDone(),
+        ]
+    )
+    announced = 0
+    with anyio.fail_after(5):
+        # Exits cleanly: the limit is raised once, from iteration, not again as the session closes.
+        async with agent.realtime(
+            FakeRealtimeModel(conn),
+            usage_limits=UsageLimits(tool_calls_limit=1),
+            capabilities=[HandleDeferredToolCalls(handler=approve_once_all_announced)],
+        ).session() as session:
+            with pytest.raises(UsageLimitExceeded, match='tool_calls_limit'):
+                async for event in session:
+                    if isinstance(event, DeferredToolRequestsEvent):
+                        announced += 1
+                        if announced == 3:
+                            # Each call is approved while the others are pending, as with a burst of parallel calls.
+                            approval.set_result(True)
+
+    assert executed == ['ran']
+    assert session.usage.tool_calls == 1
+    returns = {
+        part.tool_call_id: part.outcome
+        for message in session.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    assert returns == {'tc1': 'success', 'tc2': 'interrupted', 'tc3': 'interrupted'}
+
+
+async def test_denied_calls_leave_the_tool_call_limit_to_approved_ones() -> None:
+    """Calls a handler denies don't count toward `tool_calls_limit`, so an approved call after them still fits under it.
+
+    Not a VCR test: the limit is enforced session-side before an approved call runs, with no provider exchange of its
+    own to record.
+    """
+    agent, executed = _approval_agent()
+
+    def approve_only_the_last(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
+        return DeferredToolResults(
+            approvals={call.tool_call_id: call.tool_call_id == 'tc3' for call in requests.approvals}
+        )
+
+    conn = FakeRealtimeConnection(
+        [
+            ToolCall(tool_call_id='tc1', tool_name='transfer_funds', args='{}'),
+            ToolCall(tool_call_id='tc2', tool_name='transfer_funds', args='{}'),
+            ToolCall(tool_call_id='tc3', tool_name='transfer_funds', args='{}'),
+            ResponseDone(),
+        ]
+    )
+    async with agent.realtime(
+        FakeRealtimeModel(conn),
+        usage_limits=UsageLimits(tool_calls_limit=1),
+        capabilities=[HandleDeferredToolCalls(handler=approve_only_the_last)],
+    ).session() as session:
+        _ = [e async for e in session]
+
+    assert executed == ['ran']
+    assert session.usage.tool_calls == 1
+    returns = {
+        part.tool_call_id: part.outcome
+        for message in session.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    assert returns == {'tc1': 'denied', 'tc2': 'denied', 'tc3': 'success'}
+
+
+async def test_approved_call_that_raised_for_approval_is_counted_once() -> None:
+    """Approving a call that raised `ApprovalRequired` doesn't charge it against `tool_calls_limit` a second time.
+
+    Unlike a `requires_approval=True` call, it holds its budget from dispatch, as an ordinary call does.
+
+    Not a VCR test: the limit is enforced session-side before an approved call runs, with no provider exchange of its
+    own to record.
+    """
+    executed: list[str] = []
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool
+    def transfer_funds(ctx: RunContext[None]) -> str:
+        if not ctx.tool_call_approved:
+            raise ApprovalRequired()
+        executed.append('ran')
+        return 'transferred'
+
+    def approve(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
+        return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
+
+    conn = FakeRealtimeConnection([ToolCall(tool_call_id='tc', tool_name='transfer_funds', args='{}'), ResponseDone()])
+    async with agent.realtime(
+        FakeRealtimeModel(conn),
+        usage_limits=UsageLimits(tool_calls_limit=1),
+        capabilities=[HandleDeferredToolCalls(handler=approve)],
+    ).session() as session:
+        events = [e async for e in session]
+
+    assert executed == ['ran']
+    assert session.usage.tool_calls == 1
+    result = next(e for e in events if isinstance(e, FunctionToolResultEvent))
+    assert isinstance(result.part, ToolReturnPart)
+    assert result.part.outcome == 'success'
+
+
 async def test_tools_from_one_response_share_a_run_step() -> None:
     # Pins the graph's invariant: every call from one response runs at the step in effect when that
     # response produced it, the way a graph batch shares the step advanced before its request.
