@@ -655,6 +655,13 @@ def test_json_schema_test_data_min_properties_property_names_min_length_zero():
             'propertyNames': {'type': 'string', 'allOf': [{'minLength': 0}]},
             'additionalProperties': {'type': 'integer'},
         },
+        {
+            'type': 'object',
+            'minProperties': 2,
+            'propertyNames': {'$ref': '#/$defs/Key'},
+            'additionalProperties': {'type': 'integer'},
+            '$defs': {'Key': {'$ref': '#/$defs/Other'}, 'Other': {'type': 'string', 'minLength': 0}},
+        },
     ]
     for schema in cases:
         assert _JsonSchemaTestData(schema).generate() == {'a': 0, 'b': 0}
