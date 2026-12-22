@@ -17,6 +17,7 @@ from ...exceptions import (
     ModelQuotaExceededError,
     ModelRateLimitError,
     ModelSchemaTooComplexError,
+    ModelServerError,
 )
 from .. import (
     _suggest_known_model_id_from_provider_error,  # pyright: ignore[reportPrivateUsage]
@@ -229,6 +230,8 @@ def error_category(
             # Anthropic reports an exhausted prepaid balance, and a spend limit the user set, as a 400 identifiable
             # only by its message, see https://platform.claude.com/docs/en/api/rate-limits#setting-your-own-spend-limit.
             return ModelQuotaExceededError
+        if _model_errors.is_bedrock_schema_enforcement_failed_error(message):
+            return ModelServerError
     return _ERROR_TYPE_CATEGORIES.get(error_type) if isinstance(error_type, str) else None
 
 

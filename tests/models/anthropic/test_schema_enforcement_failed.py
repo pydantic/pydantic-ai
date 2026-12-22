@@ -12,14 +12,18 @@ import pytest
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, NativeOutput, ToolDefinition, ToolOutput
+from pydantic_ai.capabilities import RetryOnModelErrors
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.usage import RequestUsage
 
 from ...conftest import message, try_import
 from ..test_anthropic import MockAnthropic, completion_message
 
 with try_import() as imports_successful:
+    import httpx2
+    from anthropic import AsyncAnthropic, AsyncAnthropicBedrock
     from anthropic.types.beta import (
         BetaInputJSONDelta,
         BetaMessage,
@@ -45,10 +49,7 @@ with try_import() as imports_successful:
 
     MockRawMessageStreamEvent = BetaRawMessageStreamEvent | Exception
 
-pytestmark = [
-    pytest.mark.skipif(not imports_successful(), reason='anthropic not installed'),
-    pytest.mark.vcr,
-]
+pytestmark = pytest.mark.skipif(not imports_successful(), reason='anthropic not installed')
 
 
 async def test_anthropic_schema_enforcement_failed_maps_to_error(allow_model_requests: None):
@@ -272,6 +273,7 @@ async def test_anthropic_schema_enforcement_failed_tool_call_is_not_executed(all
     assert calls == []
 
 
+@pytest.mark.vcr
 @pytest.mark.parametrize('model_name', ['claude-opus-5-6', 'claude-sonnet-5-6'])
 async def test_anthropic_schema_enforcement_failed_live(
     allow_model_requests: None, anthropic_api_key: str, model_name: str
@@ -312,6 +314,7 @@ async def test_anthropic_schema_enforcement_failed_live(
     assert response.parts == []
 
 
+@pytest.mark.vcr
 async def test_anthropic_schema_enforcement_failed_live_streaming(allow_model_requests: None, anthropic_api_key: str):
     """The streaming form of the live trigger discards its text too."""
     from pydantic_ai.models import OutputObjectDefinition
@@ -421,3 +424,181 @@ async def test_run_stream_native_output_names_the_discarded_response(allow_model
     with pytest.raises(UnexpectedModelBehavior, match=r'schema_enforcement_failed.*discarded'):
         async with agent.run_stream('give me an x') as result:
             await result.get_output()
+
+
+async def test_anthropic_schema_enforcement_failed_retry_on_model_errors(allow_model_requests: None):
+    """`RetryOnModelErrors` resends the request without adding the failed response to history and preserves its usage.
+
+    Matches Anthropic's Structured Outputs v2 recovery guidance: discard the response, do not run its tool calls,
+    leave it out of conversation history, keep its usage, and retry the valid request.
+    https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches#how-to-recover
+    """
+
+    class Answer(BaseModel):
+        x: int
+
+    tool_calls: list[str] = []
+    responses = iter(
+        [
+            {
+                'id': 'msg_schema_failed',
+                'type': 'message',
+                'role': 'assistant',
+                'model': 'claude-opus-5-6',
+                'content': [{'type': 'tool_use', 'id': 'toolu_1', 'name': 'lookup', 'input': {'value': 'x'}}],
+                'stop_reason': 'schema_enforcement_failed',
+                'stop_sequence': None,
+                'usage': {'input_tokens': 10, 'output_tokens': 3},
+            },
+            {
+                'id': 'msg_ok',
+                'type': 'message',
+                'role': 'assistant',
+                'model': 'claude-opus-5-6',
+                'content': [{'type': 'text', 'text': '{"x": 1}'}],
+                'stop_reason': 'end_turn',
+                'stop_sequence': None,
+                'usage': {'input_tokens': 10, 'output_tokens': 7},
+            },
+        ]
+    )
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json=next(responses))
+
+    client = AsyncAnthropic(api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)))
+    m = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(anthropic_client=client))
+    agent = Agent(m, output_type=Answer, capabilities=[RetryOnModelErrors(initial_delay=0)])
+
+    @agent.tool_plain
+    def lookup(value: str) -> str:  # pragma: no cover
+        tool_calls.append(value)
+        return 'found'
+
+    result = await agent.run('give me an x', model_settings={'max_tokens': 1024})
+
+    assert result.output == Answer(x=1)
+    assert tool_calls == []
+    # The failed response was discarded before entering conversation history, and its billed usage is preserved.
+    assert [type(msg) for msg in result.all_messages()] == [ModelRequest, ModelResponse]
+    assert result.usage.input_tokens == 20
+    assert result.usage.output_tokens == 10
+    assert [(a.model_name, a.outcome) for a in result.response.failed_attempts or []] == [
+        ('claude-opus-5-6', 'rejected')
+    ]
+
+
+async def test_anthropic_bedrock_schema_enforcement_failed_retry_on_model_errors(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+):
+    """`RetryOnModelErrors` retries Bedrock's 400 schema enforcement failure, matching Claude API parity.
+
+    https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches#where-the-result-differs
+    """
+    monkeypatch.delenv('AWS_BEARER_TOKEN_BEDROCK', raising=False)
+
+    class Answer(BaseModel):
+        x: int
+
+    responses = iter(
+        [
+            httpx2.Response(
+                400,
+                json={'message': 'The response could not be completed to match the schema.'},
+                headers={
+                    'x-amzn-errortype': 'ValidationException:http://internal.amazon.com/coral/com.amazon.coral.validate/'
+                },
+            ),
+            httpx2.Response(
+                200,
+                json={
+                    'id': 'msg_ok',
+                    'type': 'message',
+                    'role': 'assistant',
+                    'model': 'us.anthropic.claude-opus-5-6-v1',
+                    'content': [{'type': 'text', 'text': '{"x": 1}'}],
+                    'stop_reason': 'end_turn',
+                    'stop_sequence': None,
+                    'usage': {'input_tokens': 10, 'output_tokens': 7},
+                },
+            ),
+        ]
+    )
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return next(responses)
+
+    client = AsyncAnthropicBedrock(
+        aws_region='us-east-1',
+        aws_access_key='test',
+        aws_secret_key='test',
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    )
+    m = AnthropicModel('us.anthropic.claude-opus-5-6-v1', provider=AnthropicProvider(anthropic_client=client))
+    agent = Agent(m, output_type=Answer, capabilities=[RetryOnModelErrors(initial_delay=0)])
+
+    result = await agent.run('give me an x', model_settings={'max_tokens': 1024})
+
+    assert result.output == Answer(x=1)
+    assert [(a.model_name, a.outcome) for a in result.response.failed_attempts or []] == [
+        ('us.anthropic.claude-opus-5-6-v1', 'error')
+    ]
+
+
+async def test_anthropic_schema_enforcement_failed_open_tool_block_streaming(allow_model_requests: None):
+    """A stream whose tool-call block stays open before `schema_enforcement_failed` still discards all parts and keeps usage.
+
+    https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches#what-the-response-looks-like
+    """
+    stream: Sequence[MockRawMessageStreamEvent] = [
+        BetaRawMessageStartEvent(
+            type='message_start',
+            message=BetaMessage.model_construct(
+                id='msg_open_tool',
+                content=[],
+                model='claude-sonnet-5-6',
+                role='assistant',
+                stop_reason=None,
+                stop_sequence=None,
+                type='message',
+                usage=BetaUsage(input_tokens=12, output_tokens=0),
+            ),
+        ),
+        BetaRawContentBlockStartEvent(
+            type='content_block_start',
+            index=0,
+            content_block=BetaToolUseBlock(id='toolu_1', input={}, name='lookup', type='tool_use'),
+        ),
+        BetaRawContentBlockDeltaEvent(
+            type='content_block_delta',
+            index=0,
+            delta=BetaInputJSONDelta(type='input_json_delta', partial_json='{"value": "unclosed'),
+        ),
+        # No `content_block_stop`: Anthropic documents that a tool call block can stay open on failure.
+        BetaRawMessageDeltaEvent(
+            type='message_delta',
+            delta=Delta.model_construct(stop_reason='schema_enforcement_failed', stop_sequence=None),
+            usage=BetaMessageDeltaUsage(input_tokens=12, output_tokens=5),
+        ),
+        BetaRawMessageStopEvent(type='message_stop'),
+    ]
+    m = AnthropicModel(
+        'claude-sonnet-5-6',
+        provider=AnthropicProvider(anthropic_client=MockAnthropic.create_stream_mock(stream)),
+    )
+
+    async with m.request_stream(
+        [ModelRequest(parts=[UserPromptPart(content='look up x')])],
+        {},
+        ModelRequestParameters(),
+    ) as streamed:
+        async for _ in streamed:  # pragma: no branch
+            pass
+        response = streamed.get()
+
+    assert response.finish_reason == 'error'
+    assert response.provider_details == {'finish_reason': 'schema_enforcement_failed'}
+    assert response.parts == []
+    assert response.usage == RequestUsage(
+        input_tokens=12, output_tokens=5, details={'input_tokens': 12, 'output_tokens': 5}
+    )

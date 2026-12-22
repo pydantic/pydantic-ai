@@ -1131,6 +1131,43 @@ CASES = [
         attrs={'status_code': 400, 'provider_error_code': 'ValidationException'},
     ),
     Case(
+        id='anthropic-bedrock-schema-enforcement-failed',
+        model=_anthropic_bedrock,
+        # Transient despite its 400: on Amazon Bedrock, Claude 5.6+ Structured Outputs v2 reports an output that
+        # could not match the schema as a 400 error instead of Anthropic's 200 `schema_enforcement_failed` stop reason.
+        # https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches#where-the-result-differs
+        handler=_bedrock_invoke_error(
+            400, 'ValidationException', 'The response could not be completed to match the schema.'
+        ),
+        categories={ModelHTTPError, ModelServerError},
+        attrs={'status_code': 400, 'provider_error_code': 'ValidationException'},
+    ),
+    Case(
+        id='anthropic-bedrock-schema-compilation-overloaded',
+        model=_anthropic_bedrock,
+        # On Amazon Bedrock (and Google-managed Claude), schema compilation rate limits return 529.
+        # https://platform.claude.com/docs/en/build-with-claude/structured-outputs/troubleshooting#rate-limits-and-overload-errors
+        handler=_bedrock_invoke_error(529, 'ServiceUnavailableException', 'Overloaded'),
+        categories=_OVERLOADED,
+        attrs={'status_code': 529, 'provider_error_code': 'ServiceUnavailableException'},
+    ),
+    Case(
+        id='anthropic-invalid-request-schema-enforcement-failed',
+        model=_anthropic,
+        handler=_json(
+            400,
+            {
+                'type': 'error',
+                'error': {
+                    'type': 'invalid_request_error',
+                    'message': 'The response could not be completed to match the schema.',
+                },
+            },
+        ),
+        categories={ModelHTTPError, ModelServerError},
+        attrs={'status_code': 400, 'provider_error_type': 'invalid_request_error'},
+    ),
+    Case(
         id='anthropic-stream-overloaded',
         model=_anthropic,
         handler=_sse(
@@ -1982,6 +2019,31 @@ CASES = [
             'provider_error_type': 'rate_limit_error',
             'provider_error_code': None,
             'retry_after': 5.0,
+        },
+    ),
+    Case(
+        id='anthropic-schema-compilation-rate-limit',
+        model=_anthropic,
+        # Structured Outputs v2 schema compilation rate limit; waiting lifts it, so it stays `ModelRateLimitError`.
+        # https://platform.claude.com/docs/en/build-with-claude/structured-outputs/troubleshooting#rate-limits-and-overload-errors
+        handler=_json(
+            429,
+            {
+                'type': 'error',
+                'error': {
+                    'type': 'rate_limit_error',
+                    'message': 'Schema compilation rate limit exceeded.',
+                    'details': {'error_code': 'schema_compilation_rate_limit_exceeded'},
+                },
+            },
+            headers={'retry-after': '10'},
+        ),
+        categories={ModelHTTPError, ModelRateLimitError},
+        attrs={
+            'status_code': 429,
+            'provider_error_type': 'rate_limit_error',
+            'provider_error_code': None,
+            'retry_after': 10.0,
         },
     ),
     # https://platform.claude.com/docs/en/api/rate-limits#setting-your-own-spend-limit documents how the message of
@@ -3323,6 +3385,17 @@ def _bedrock_error(
             id='model-error-original-status',
         ),
         pytest.param(
+            lambda: _bedrock_error(
+                'ModelErrorException',
+                'The response could not be completed to match the schema.',
+                424,
+                original_status_code=400,
+            ),
+            {ModelHTTPError, ModelServerError},
+            {'status_code': 424, 'provider_error_code': 'ModelErrorException'},
+            id='model-error-schema-enforcement-failed',
+        ),
+        pytest.param(
             lambda: _bedrock_error('serviceUnavailableException', 'Service unavailable.', None),
             {ModelHTTPError, ModelUnavailableError},
             {'status_code': 503, 'in_stream': True, 'provider_error_code': 'serviceUnavailableException'},
@@ -3349,6 +3422,18 @@ def _bedrock_error(
             _REJECTED,
             {'status_code': 400, 'provider_error_code': 'ValidationException'},
             id='validation',
+        ),
+        pytest.param(
+            # Transient despite its 400: on Amazon Bedrock, Claude 5.6+ reports schema enforcement failure as a 400
+            # `ValidationException`, and the valid request can succeed on retry.
+            lambda: _bedrock_error(
+                'ValidationException',
+                'The model returned the following errors: The response could not be completed to match the schema.',
+                400,
+            ),
+            {ModelHTTPError, ModelServerError},
+            {'status_code': 400, 'provider_error_code': 'ValidationException'},
+            id='schema-enforcement-failed',
         ),
         pytest.param(
             lambda: _bedrock_error('ValidationException', 'The provided model identifier is invalid.', 400),
@@ -3415,6 +3500,14 @@ def _bedrock_error(
             _CONTEXT_WINDOW,
             {'status_code': 400, 'in_stream': True, 'provider_error_code': 'validationException'},
             id='stream-context-window',
+        ),
+        pytest.param(
+            lambda: _bedrock_error(
+                'validationException', 'The response could not be completed to match the schema.', None
+            ),
+            {ModelHTTPError, ModelServerError},
+            {'status_code': 400, 'in_stream': True, 'provider_error_code': 'validationException'},
+            id='stream-schema-enforcement-failed',
         ),
         pytest.param(
             lambda: _bedrock_error('modelStreamErrorException', 'The model stream failed.', None),
