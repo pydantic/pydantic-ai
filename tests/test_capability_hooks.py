@@ -3352,7 +3352,7 @@ class TestRunErrorHooks:
         if streaming:
 
             @agent.tool_plain
-            def my_tool() -> str:  # pragma: no cover
+            def my_tool() -> str:
                 return 'tool result'
 
         with pytest.raises(UserError) as exc_info:
