@@ -67,6 +67,7 @@ from pydantic_ai_harness.plan_mode import (
 )
 from pydantic_ai_harness.planning import InMemoryPlanStore
 from pydantic_ai_harness.sub_agents import DelegationTasks, SubAgent, SubAgents, TaskControl
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 
 def _calls(*calls: tuple[str, Mapping[str, object]]) -> FunctionModel:
@@ -249,6 +250,54 @@ async def test_delegation_tasks_aliases_and_message_task_guard(tmp_path: Path) -
     assert 'answering task' in str(returns[5].content)
     assert 'not read-only' in str(returns[5].content)
     assert [part.outcome for part in _returns(suffix_result.all_messages())] == ['denied', 'denied']
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_task_control_loaded_mid_run_is_guarded(tmp_path: Path) -> None:
+    """Plan mode reads the tasks of a task-control `SubAgents` the model loads mid-run from the owner it opened."""
+    active = False
+
+    def helper(name: str) -> Agent[None, str]:
+        return Agent(TestModel(custom_output_text=f'{name} ok'), deps_type=type(None), name=name, description=name)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del info
+        nonlocal active
+        returns = _returns(messages)
+        if not returns:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'sub_agents'})])
+        if len(returns) == 1:
+            # Plan mode is off, so the writable delegate runs and leaves a finished task.
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'writer', 'task': 'seed'})])
+        if len(returns) == 2:
+            active = True
+            task_id = str(returns[1].content).split()[1]
+            return ModelResponse(parts=[ToolCallPart('message_task', {'task_id': task_id, 'message': 'keep editing'})])
+        if len(returns) == 3:
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'writer', 'task': 'edit'})])
+        if len(returns) == 4:
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'reader', 'task': 'explore'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    sub_agents = SubAgents[None](
+        agents=[SubAgent(helper('reader'), read_only=True), SubAgent(helper('writer'), read_only=False)],
+        task_control=TaskControl(auto_background_after=None),
+        agent_folders=None,
+        defer_loading=True,
+        description='Delegates tasks to sub-agents.',
+    )
+    agent = Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), sub_agents, PlanMode(active=lambda _ctx: active, planning=False)],
+    )
+    result = await agent.run('go')
+
+    returns = _returns(result.all_messages())
+    assert [part.outcome for part in returns] == ['success', 'success', 'denied', 'denied', 'success']
+    assert 'messaging task' in str(returns[2].content) and 'not read-only' in str(returns[2].content)
+    assert 'not read-only' in str(returns[3].content)
+    assert 'reader ok' in str(returns[4].content)
 
 
 async def test_inactive_plan_mode_allows_tools_and_skips_exit_approval(tmp_path: Path) -> None:

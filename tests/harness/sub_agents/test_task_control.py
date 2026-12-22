@@ -65,6 +65,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     PartDeltaEvent,
     PartStartEvent,
+    RetryPromptPart,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -5526,6 +5527,7 @@ class TestLoadedMidRun:
             scripted(
                 call('load_capability', id='sub_agents'),
                 call('delegate_task', agent_name='researcher', task='Find x.'),
+                call('list_tasks'),
                 echo_last_return,
             ),
             name='durable',
@@ -5539,3 +5541,12 @@ class TestLoadedMidRun:
         # and returns the child's output as it is, not a task's report.
         assert result.output == 'durable output'
         assert not recorder.of(TaskAssignedEvent)
+        # With no owner, the task-control tools aren't offered: a call to one is retried as an unknown tool.
+        [retry] = [
+            part
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, RetryPromptPart)
+        ]
+        assert retry.tool_name == 'list_tasks'

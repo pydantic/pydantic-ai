@@ -942,11 +942,11 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             durable=False if in_workflow else None,
         )
         if task_control is not None:
-            self.add_function(self.list_tasks, prepare=self._prepare_control, metadata={'temporal': False})
-            self.add_function(self.check_task, prepare=self._prepare_control, metadata={'temporal': False})
-            self.add_function(self.message_task, prepare=self._prepare_control, metadata={'temporal': False})
-            self.add_function(self.answer_task, prepare=self._prepare_control, metadata={'temporal': False})
-            self.add_function(self.cancel_task, prepare=self._prepare_control, metadata={'temporal': False})
+            self.add_function(self.list_tasks, prepare=self._prepare_task_control, metadata={'temporal': False})
+            self.add_function(self.check_task, prepare=self._prepare_task_control, metadata={'temporal': False})
+            self.add_function(self.message_task, prepare=self._prepare_task_control, metadata={'temporal': False})
+            self.add_function(self.answer_task, prepare=self._prepare_task_control, metadata={'temporal': False})
+            self.add_function(self.cancel_task, prepare=self._prepare_task_control, metadata={'temporal': False})
         if dynamic_agents is not None:
             self.add_function(
                 self.create_agent,
@@ -982,6 +982,13 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
     def _prepare_control(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> ToolDefinition | None:
         """Offer a task-control or `create_agent` tool only where the delegate tool is offered."""
         return None if at_max_depth(self._max_depth) else tool_def
+
+    def _prepare_task_control(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> ToolDefinition | None:
+        """Offer a task-control tool only where the delegate tool is offered, in a run with an owner.
+
+        A copy loaded mid-run under durable execution opens none, so its run has no tasks to manage.
+        """
+        return None if at_max_depth(self._max_depth) or self._tasks_of(ctx)[0] is None else tool_def
 
     def _prepare_delegate(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> ToolDefinition | None:
         """Shape the delegate tool's `model` argument to the configured menu, or hide it at `max_depth`.
