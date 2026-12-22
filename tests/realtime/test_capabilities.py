@@ -2848,6 +2848,43 @@ async def test_a_tool_return_reveals_a_deferred_tool_once() -> None:
     assert isinstance(secret_result, ToolResult) and secret_result.output == 'The secret.'
 
 
+async def test_a_private_tool_revealed_by_a_tool_return_is_stamped_on_the_reveal() -> None:
+    """A `'private'` tool a tool return reveals is stamped on the reveal, as in a standard run.
+
+    The model never calls it, so no call stamps it: only the reveal's own record keeps its name out of a dump.
+    """
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None))
+
+    @agent.tool_plain
+    async def unlock() -> ToolReturn[str]:
+        return ToolReturn(return_value='Unlocked.', tools=['secret_lookup', 'gadget'])
+
+    @agent.tool_plain(defer_loading=True, ui_visibility='private')
+    async def secret_lookup() -> str:  # pragma: no cover
+        return 'The secret.'
+
+    @agent.tool_plain(defer_loading=True)
+    async def gadget() -> str:  # pragma: no cover
+        return 'A gadget.'
+
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        await _converse(session, connection, [_call('unlock', call_id='first'), _ANSWER])
+
+    reveals = [
+        part
+        for message in session.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert reveals == [
+        ToolAvailabilityDeltaPart(
+            tools_added=['secret_lookup', 'gadget'], _private_tools=['secret_lookup'], tool_call_id='first'
+        )
+    ]
+
+
 async def test_a_revealed_tool_outside_the_tool_choice_stays_hidden() -> None:
     """The update is narrowed by `tool_choice`, as the tools the session opened with were."""
     connection = _ScriptedConnection()

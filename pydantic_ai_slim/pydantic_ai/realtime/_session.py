@@ -2818,7 +2818,11 @@ class RealtimeSession:
         if tools_added:
             # Where the graph records a reveal, so history continued by a standard run reveals the same tools.
             request_parts.append(
-                ToolAvailabilityDeltaPart(tools_added=list(tools_added), tool_call_id=call_part.tool_call_id)
+                ToolAvailabilityDeltaPart(
+                    tools_added=list(tools_added),
+                    _private_tools=[name for name in tools_added if self._tool_ui_visibilities.get(name) == 'private'],
+                    tool_call_id=call_part.tool_call_id,
+                )
             )
         request_parts.extend(user_parts)
         if self._unrecorded_unloads:
