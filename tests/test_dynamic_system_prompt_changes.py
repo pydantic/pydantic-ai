@@ -704,9 +704,11 @@ def test_statements_keep_their_function_through_a_ui_round_trip(adapter: str):
         pytest.skip('`ag-ui-protocol` before 0.1.11 has no carrier for the identity')  # pragma: lax no cover
     agent = _user_name_agent(Recorder())
     history = _converse(agent, 'Frank', None)
-    ui = VercelAIAdapter if adapter == 'vercel_ai' else AGUIAdapter
 
-    loaded = ui.load_messages(ui.dump_messages(history))
+    if adapter == 'vercel_ai':
+        loaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(history))
+    else:
+        loaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history))
 
     def statements(messages: list[ModelMessage]) -> list[tuple[str, str | None, str | None]]:
         return [
