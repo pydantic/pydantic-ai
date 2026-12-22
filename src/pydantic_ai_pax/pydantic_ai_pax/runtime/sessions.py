@@ -655,6 +655,8 @@ async def _not_shown(conversation_id: str) -> str | None:
 class PersistencePlugin(Plugin):
     """The normal step-capture capability over the shell's configured store."""
 
+    shapes_context = False
+
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         store = self.host.conversation.step_store
         return () if store is None else (StepPersistence(store=store, capture_frontier=True),)

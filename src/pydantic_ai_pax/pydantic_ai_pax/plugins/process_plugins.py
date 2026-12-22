@@ -843,11 +843,10 @@ class ProcessPlugins(Generic[DepsT]):
         """Take a process-scoped plugin out of every session, and end it once every running turn is over."""
         loaded = self._shared.pop(name)
         binding = self._bound.pop(name)
-        holders = [session for session in self._sessions if session.holds(name, loaded)]
-        for session in holders:
+        # Only a turn that bound it, or a selection handler of it, may still use it, even where it was detached.
+        waiting = [session for session in self._sessions if session.uses(name, loaded)]
+        for session in self._sessions:
             session.detach(name, loaded)
-        # Only a turn that bound it, or a selection handler of it, may still use it.
-        waiting = [session for session in holders if session.held]
         if not waiting:
             await origin.end(name, loaded, reason=reason)
             return
