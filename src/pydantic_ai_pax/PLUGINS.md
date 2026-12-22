@@ -1525,6 +1525,13 @@ run, so a missing key or sign-in is reported as before.
 [`pydantic_ai_docs`](#pydantic_ai_docs-pydantic-ai-docs-on-demand) are deferred
 the same way.
 
+Once the agent has loaded a hosted integration's tools, each later prompt connects
+to its MCP server again. If the server fails then, for example with an HTTP error,
+that prompt goes on without that integration's tools and Pax prints one warning
+naming it (`GitHub tools are off for this prompt: ...`); it doesn't warn again until
+a prompt has connected. A load that fails is reported to the agent instead, which
+goes on without the tools.
+
 ### Other harness capabilities
 
 `/plugins` lists only the built-ins above, plus plugins you or the repository

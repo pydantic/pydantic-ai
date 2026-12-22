@@ -83,6 +83,7 @@ class LogfireMCPSettings(BaseModel):
 class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
     """The settings menu and `/logfire` are there on load; the connection is chosen at session start, off the loop."""
 
+    _mcp_server = 'Logfire'
     credentials = (LogfireSignIn(resource=LogfireMCPSettings().url, read_only=True),)
 
     def __init__(self, host: PluginHost[None], settings: LogfireMCPSettings) -> None:
