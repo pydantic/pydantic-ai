@@ -338,7 +338,7 @@ async def test_for_run_warns_when_it_reads_or_changes_state() -> None:
 
 @pytest.mark.parametrize('per_run_step', [False, True])
 async def test_a_dynamic_capability_factory_uses_state_without_a_warning(per_run_step: bool) -> None:
-    """A factory isn't the capability's own `for_run`, even on the first step of a per-step one, which `for_run` runs."""
+    """A factory isn't the capability's own `for_run`, even on a per-step one's first step, which `for_run` runs."""
     counter = CallCounter()
     seen_by_factory: list[int] = []
 
