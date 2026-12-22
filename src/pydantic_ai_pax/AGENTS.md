@@ -67,13 +67,16 @@ they agree in the same PR.
 - **A built-in that moves some conversations elsewhere, as `workspace` does,
   subclasses `ConversationWorkspace`** and answers `supplies` from the run's own
   history, the same history `get_workspace` resolves from. It answers
-  `shell_line_workspace` from that history too, so `!` lines run where the runs do.
+  `shell_line_workspace` from that history too, so `!` lines run where the runs do
+  (and overrides `shell_line_workspace_name` with the same name so the composer
+  names the workspace without opening it).
   `get_workspace` does no I/O: what it needs that reads keys, files or the network
   goes in the async `attach` (blocking reads in a worker thread), which Pax awaits
   before each run and each `!` line, so `shell_line_workspace` does none either.
   To change how commands run in the session's own folder while keeping each
   conversation there, as `/workspace bubblewrap` does, return a wrapper from
-  `local_wrapper` instead of supplying the workspace, and wrap `!` lines alike in
+  `local_wrapper` instead of supplying the workspace (and name it in
+  `local_wrapper_name`), and wrap `!` lines alike in
   `local_shell_line_workspace`. It wraps the agent's own
   `LocalWorkspace` in the folder Pax picked too, with that workspace's `id`,
   `env` and root (the agent's folder under `--agent`); the footer's
@@ -289,10 +292,13 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   `runtime/permissions.py`'s `protected_paths` and `PROTECTED_COMMANDS` make every change to
   Pax's own settings and the web orchestrator's state ask; extend them when Pax keeps either somewhere new. Unapproved `instructions` go to the model as
   `ProjectInstructions` user-channel data, never as `Session.instructions`.
-  Default-on CLI `.env` loading is a deliberate exception to this repository-content
-  trust rule: it assumes trusted launch and parent directories, without plugin
-  approval. [Environment variables](docs/reference.md#environment-variables) documents the
-  scope and opt-out.
+  The launch folder's `.env` is Pax's own configuration, not repository content: `dotenv_loading.py`
+  loads that folder's own `.env` once (no parent walk, never a folder `--worktree` or `--resume` moves
+  to), and only when the folder is trusted, whatever the workspace is: saved as trusted, at startup;
+  undecided, after Yes at a trust question about its trust scope; otherwise not at all, with a notice.
+  `cli/cli.py` reads the trust decision before loading, and a `.env` never sets the variables that locate
+  Pax's own folders, pick its browser or set its telemetry export (`dotenv_loading.IGNORED_VARIABLES` and `TELEMETRY_PREFIXES`). [Environment variables](docs/reference.md#environment-variables)
+  documents the scope and opt-out.
 - **A load failure leaves the session as it was.** Import, construction, or
   `get_*` errors are reported and the plugin stays unloaded; nothing it declared
   is kept. When construction succeeded, `on_session_end` runs with
