@@ -1422,6 +1422,32 @@ async def test_binding_another_owner_inside_a_child_leaves_the_child_behind() ->
     assert seen == [record.id, None, record.id]
 
 
+async def test_delegation_of_names_the_child_a_run_is() -> None:
+    """Inside a child, the child's own run is that delegation; a run under any other ID, or outside a child, isn't."""
+    owner = DelegationTasks()
+    seen: list[DelegationTask | None] = []
+
+    async def run(record: DelegationTask) -> str:
+        record.run_id = 'child-run'
+        seen.extend([owner.delegation_of('child-run'), owner.delegation_of('a-run-its-tool-started')])
+        return 'done'
+
+    async with owner.opened():
+        with owner.bind():
+            assert owner.delegation_of('child-run') is None
+            await owner.delegate(
+                agent_name='worker',
+                prompt='go',
+                conversation_id='root',
+                model=None,
+                background=False,
+                resume=None,
+                run=run,
+            )
+    (record,) = owner.records.values()
+    assert seen == [record, None]
+
+
 async def test_owner_guards_and_resume_errors() -> None:
     with pytest.raises(ValueError, match='max_depth'):
         DelegationTasks(max_depth=0)
