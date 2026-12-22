@@ -328,20 +328,27 @@ def retry_feedback_encrypted_value_kwargs(part: RetryFeedbackPart, *, supported:
     return {'encrypted_value': _namespaced_encrypted_value({'retry_feedback': retry_feedback_payload(part)})}
 
 
+def system_prompt_encrypted_value_kwargs(identity: dict[str, str]) -> _EncryptedValueKwargs:
+    """`SystemMessage` kwargs carrying a system prompt's identity: see `system_prompt_identity_payload`."""
+    return {'encrypted_value': _namespaced_encrypted_value({'system_prompt': identity})}
+
+
 def warn_encrypted_value_not_persisted(ag_ui_version: str) -> None:
     """Warn that the claims riding on `encrypted_value` are lost when dumping below `ENCRYPTED_VALUE_VERSION`.
 
     The carrier only exists from 0.1.11, so on older versions features like lazy capabilities and tool
     search silently forget their state across a round-trip, and harness retry feedback reloads as an
     operator-authored system prompt or a user prompt, depending on the voice it was dumped in;
-    upgrading the client fixes both.
+    upgrading the client fixes both. A system prompt's identity (`context_id` and `dynamic_ref`) also
+    rides there, so it's lost too, but doesn't arm this warning on its own: that loss predates the carrier.
     """
     warnings.warn(
         f'ag-ui-protocol {ag_ui_version} predates the `encrypted_value` field (added in 0.1.11), so '
         'the claims Pydantic AI carries there cannot survive a dump/load round-trip: the `tool_kind` '
         'of typed tool parts (e.g. lazy capabilities, tool search) is dropped and those parts reload '
         'as their base classes, and a `RetryFeedbackPart` reloads as a plain `SystemPromptPart` or '
-        '`UserPromptPart`. '
+        '`UserPromptPart`. A system prompt also loses the `context_id` and `dynamic_ref` that link it to '
+        'its `@agent.system_prompt` function. '
         'Upgrade the client to ag-ui-protocol >= 0.1.11 to preserve them.',
         UserWarning,
         stacklevel=3,
@@ -458,6 +465,12 @@ def parse_encrypted_tool_retry(
     """Read a retried tool return's `retry` claim from the `pydantic_ai` namespace of an `encrypted_value` blob."""
     namespaced = _parse_encrypted_namespace(encrypted_value)
     return None if namespaced is None else parse_tool_retry(namespaced.get('retry'))
+
+
+def parse_encrypted_system_prompt(encrypted_value: str | None) -> object:
+    """Read a system prompt's identity claim, unvalidated, from the `pydantic_ai` namespace of an `encrypted_value`."""
+    namespaced = _parse_encrypted_namespace(encrypted_value)
+    return None if namespaced is None else namespaced.get('system_prompt')
 
 
 def parse_encrypted_retry_feedback(encrypted_value: str | None) -> RetryFeedbackPart | None:

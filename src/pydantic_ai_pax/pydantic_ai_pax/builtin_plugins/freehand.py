@@ -1,8 +1,9 @@
 """Minimal Freehand coding plugin: one `shell` tool, self-managed `transcript.json`, and a per-turn status meter.
 
 An opt-in alternative to `coder` (off by default). While `freehand` is on, every other plugin whose
-`Plugin.shapes_context` holds stays off (`compatibility.SOLE_CONTEXT`), so the model has only `shell` and manages its
-own context through `transcript.json`. Nothing saved changes, so turning it off brings them back as they were.
+`Plugin.shapes_context` holds stays off (`compatibility.SOLE_CONTEXT`), and code mode reads off, so the model has only
+`shell` and manages its own context through `transcript.json`. Nothing saved changes, so turning it off brings them
+back as they were.
 """
 
 from __future__ import annotations
