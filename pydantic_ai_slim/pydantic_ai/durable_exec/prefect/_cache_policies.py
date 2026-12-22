@@ -314,6 +314,22 @@ def _message_field_names(cls: 'type[DataclassInstance]') -> frozenset[str]:
 
 def _normalized_field_value(obj: object, name: str, value: Any, *, is_framework: bool) -> Any:
     """`value` with an id the framework generates per run replaced by a fixed stand-in."""
+    if isinstance(value, float) and value.is_integer():
+        # A JSON round-trip of a message keeps an integral `float` field such as `audio_seconds=0` as `0.0`,
+        # and Prefect keys `0` and `0.0` apart. Both spell the same value, so they key the same.
+        return int(value)
+    if name == '_media_type' and isinstance(obj, FileUrl | UploadedFile):
+        # A message loaded from JSON fills this private field from the public `media_type` alias, which an
+        # in-memory instance leaves unset. The public computed value is the same either way and still tells
+        # different media types apart.
+        try:
+            return obj.media_type
+        except ValueError:
+            return None
+    if name == '_identifier' and isinstance(obj, FileUrl | UploadedFile):
+        # Same for `identifier`: a loaded message stores in the private field the value the public property
+        # computes for an in-memory instance.
+        return obj.identifier
     if not isinstance(value, str):
         return value
     if is_framework and name == 'tool_call_id' and value.startswith(TOOL_CALL_ID_PREFIX):
