@@ -242,6 +242,13 @@ class TestCoder:
             *[('coder__capability__workspace.call', 'stat')] * (0 if recorded_before_skills else 2),
             # `RepoContext` asks whether nested files take their own authority, once, before its workspace calls.
             ('patch', 'pydantic_ai_harness:repo_context_nested_file_authority'),
+            # It then asks whether it reads the working directory's `.gitmodules`, and reads it, unless the run was
+            # recorded before nested files took their own authority.
+            *[
+                ('patch', 'pydantic_ai_harness:repo_context_gitmodules_submodules'),
+                ('coder__capability__workspace.call', 'read_bytes'),
+            ]
+            * (0 if recorded_before_skills else 1),
             # `RepoContext` checks where the working directory leads before trusting nested instruction files.
             ('coder__capability__workspace.call', 'realpath'),
             ('coder__capability__workspace.call', 'exists'),
