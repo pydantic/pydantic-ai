@@ -271,6 +271,20 @@ def test_deny_unanswered_keeps_a_custom_message_stated_before_a_plain_one() -> N
     assert (merged.message, merged.question_message) == ('Nobody approved it.', 'Nobody can answer.')
 
 
+@pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning')
+def test_repo_context_keeps_sniffing_custom_traversal_tools_after_combining() -> None:
+    """Custom traversal tool names stated before a plain `RepoContext` are still sniffed by the combined one.
+
+    The combined one is a copy of the later, plain instance, whose `__post_init__` decided not to sniff.
+    Not a VCR test: `combine` makes no request.
+    """
+    merged = RepoContext.combine([RepoContext[Any](traversal_tool_names=frozenset({'open_file'})), RepoContext[Any]()])
+
+    assert isinstance(merged, RepoContext)
+    assert 'open_file' in merged.traversal_tool_names
+    assert merged._sniff_traversal_tools  # pyright: ignore[reportPrivateUsage]
+
+
 def _child(name: str) -> Agent[Any, str]:
     return Agent(TestModel(), name=name)
 

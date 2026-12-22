@@ -490,6 +490,21 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         if self._sniff_traversal_tools:
             warnings.warn(_TRAVERSAL_DEPRECATION, HarnessDeprecationWarning, stacklevel=2)
 
+    @classmethod
+    def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
+        """Combine `RepoContext` sharing an id field by field, then derive again what `__post_init__` derived.
+
+        Merging doesn't run `__post_init__`, so whether to sniff the deprecated traversal tool names is worked out
+        again from the merged `traversal_tool_names` and `traversal_path_arg`.
+        """
+        merged = super().combine(capabilities)
+        assert isinstance(merged, RepoContext)
+        return replace_no_init(
+            merged,
+            _sniff_traversal_tools=merged.traversal_tool_names != _DEFAULT_TRAVERSAL_TOOL_NAMES
+            or merged.traversal_path_arg != _DEFAULT_TRAVERSAL_PATH_ARG,
+        )
+
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> RepoContext[AgentDepsT]:
         """Return a fresh per-run instance with isolated traversal/cache state.
 
