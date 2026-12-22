@@ -367,7 +367,7 @@ agent = Agent(
 
 result = agent.run_sync('What is the capital of France?')
 print(result.output)
-# > The capital of France is Paris.
+#> The capital of France is Paris.
 ```
 
 You can also specify a custom TTL with `anthropic_cache_messages='1h'`. `anthropic_cache_messages` cannot be combined with `anthropic_cache`.
@@ -410,7 +410,7 @@ def search_docs(ctx: RunContext, query: str) -> str:
 
 result = agent.run_sync('Search for Python best practices')
 print(result.output)
-# > Follow PEP 8, write tests and use type hints.
+#> Follow PEP 8, write tests and use type hints.
 ```
 
 ### Smart Instruction Caching
@@ -440,7 +440,7 @@ def dynamic_context(ctx: RunContext[str]) -> str:  # (3)!
 
 result = agent.run_sync('What is your return policy?', deps='Alice')
 print(result.output)
-# > Alice, you can return any item within 30 days for a full refund.
+#> Alice, you can return any item within 30 days for a full refund.
 ```
 
 1. Static instructions are cached across requests.
@@ -468,7 +468,7 @@ result = agent.run_sync(
     ]
 )
 print(result.output)
-# > The documentation answers it in its first section.
+#> The documentation answers it in its first section.
 ```
 
 ### Accessing Cache Usage Statistics
