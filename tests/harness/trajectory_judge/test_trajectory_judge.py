@@ -18,7 +18,6 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import Agent, AgentRunResult
-from pydantic_ai._capability_state import CapabilityStateValues
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, Instrumentation
 from pydantic_ai.durable_exec._capability_operation import collect_capability_operations
@@ -249,7 +248,8 @@ def _ctx() -> Any:
     ctx.run_id = None
     ctx.in_flight = InFlightRegistry([])
     # The run's capability state, which the hooks keep their trajectory in.
-    ctx._run_state = CapabilityStateValues()
+    run = RunContext(deps=None, model=TestModel(), usage=RunUsage()).with_capability_state()
+    ctx._run_state = run._run_state  # pyright: ignore[reportPrivateUsage]
     # What `enqueue` holds the judge's parts to: the operator authority of a judge that isn't lowered or wrapped.
     ctx.configure_mock(**{'_enqueue_attribution.return_value': (None, 'operator')})
     return ctx
