@@ -932,8 +932,13 @@ class TestToolset:
         )
         await agent.run('go', workspace=workspace)
 
-        # Asked as the run starts, and again at the load, which reads the same answer.
-        assert asked == ['pydantic_ai_harness:repo_context_prepare_on_activate'] * 2
+        # Asked as the run starts, and the prepare one again at the load, which reads the same answer.
+        assert asked == [
+            'pydantic_ai_harness:repo_context_prepare_on_activate',
+            'pydantic_ai_harness:repo_context_nested_file_authority',
+            'pydantic_ai_harness:repo_context_gitmodules_submodules',
+            'pydantic_ai_harness:repo_context_prepare_on_activate',
+        ]
         assert workspace.calls == []
         assert ['Always answer in haiku.' in text for text in seen] == [False, False]
 
@@ -960,8 +965,47 @@ class TestToolset:
         await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
 
         prepare = 'pydantic_ai_harness:repo_context_prepare_on_activate'
-        assert [patch_id == prepare for patch_id in seen_asked[0]].count(True) == (1 if defer_loading else 0)
+        nested = {
+            'pydantic_ai_harness:repo_context_nested_file_authority',
+            'pydantic_ai_harness:repo_context_gitmodules_submodules',
+        }
+        # An always-on copy asks the nested patches in `before_run`, and never the prepare one.
+        assert {prepare, *nested} <= set(seen_asked[0]) if defer_loading else nested <= set(seen_asked[0])
         assert asked.count(prepare) == (1 if defer_loading else 0)
+
+    async def test_a_copy_loaded_mid_run_finds_every_patch_answer_recorded_as_the_run_started(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """As on pgtask after a suspension: a patch first asked once the run is under way would answer the old path."""
+        started = False
+        before_start: set[str] = set()
+        after_start: set[str] = set()
+
+        async def _patched(self: RunDurability, patch_id: str) -> bool:
+            (after_start if started else before_start).add(patch_id)
+            return patch_id in before_start
+
+        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        _write(tmp_path / 'AGENTS.md', 'Always answer in haiku.')
+        seen: list[str] = []
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            nonlocal started
+            started = True
+            seen.append(' '.join(str(getattr(part, 'content', '')) for message in messages for part in message.parts))
+            if len(seen) == 1:
+                yield {0: DeltaToolCall(name='load_capability', json_args='{"id": "repo"}', tool_call_id='load')}
+            else:
+                yield 'done'
+
+        agent = Agent(
+            FunctionModel(stream_function=respond),
+            capabilities=[RepoContext[object](id='repo', description='Repository context.', defer_loading=True)],
+        )
+        await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+
+        assert after_start <= before_start
+        assert ['Always answer in haiku.' in text for text in seen] == [False, True]
 
     async def test_a_copy_whose_load_fails_prepares_again_when_the_model_retries(self, tmp_path: Path) -> None:
         """A failed load leaves the run unprepared, so the retried load reads the files."""
