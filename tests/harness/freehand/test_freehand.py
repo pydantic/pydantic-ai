@@ -621,10 +621,12 @@ class TestFreehandEditableTranscript:
         assert attrs['pydantic_ai.freehand.tail_messages'] == 2
 
     @pytest.mark.moves_cache_prefix(reason='Freehand lets the model intentionally rewrite earlier transcript entries.')
-    async def test_edit_is_parsed_on_the_loop_where_threads_cannot_wake_it(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize('unwakeable', [pytest.param(False, id='wakeable'), pytest.param(True, id='unwakeable')])
+    async def test_edit_is_parsed_on_the_loop_only_where_threads_cannot_wake_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unwakeable: bool
     ) -> None:
-        """Under an engine whose container loop a thread can't wake, as Azure Durable Task's, the edit is parsed inline."""
+        """An edit is parsed on a worker thread, except under an engine whose container loop a thread can't wake, as
+        Azure Durable Task's, where it's parsed on the loop's own thread."""
         transcript_rel = 'transcript.json'
         parsed_on: list[threading.Thread] = []
         validate_json = ModelMessagesTypeAdapter.validate_json
@@ -657,13 +659,14 @@ class TestFreehandEditableTranscript:
             capabilities=[
                 _workspace_cap(tmp_path),
                 Freehand(transcript_path=transcript_rel, meter=False),
-                _UnwakeableLoopDurability(),
+                *([_UnwakeableLoopDurability()] if unwakeable else []),
             ],
         )
         result = await agent.run('prune context')
 
         assert result.output == 'finished'
-        assert parsed_on == [threading.current_thread()]
+        assert len(parsed_on) == 1
+        assert (parsed_on[0] is threading.current_thread()) is unwakeable
         assert _note_texts(result.all_messages()) == [
             'Loaded edited transcript (3 -> 3 messages; kept 2 current-turn message(s) after it).'
         ]
