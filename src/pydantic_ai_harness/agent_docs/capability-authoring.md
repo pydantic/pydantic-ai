@@ -105,8 +105,8 @@ tool) rather than guessing -- a name is a public commitment once shipped.
 
 When a class or module is renamed, keep the old name working for at least one
 release: a renamed module keeps a shim package at its old path, and a renamed
-class keeps a module-level `__getattr__` alias, both emitting the
-`HarnessDeprecationWarning` defined in `src/pydantic_ai_harness/pydantic_ai_harness/_warn.py`.
+class keeps a module-level `__getattr__` alias, both emitting
+`HarnessDeprecationWarning` via the helpers in `src/pydantic_ai_harness/pydantic_ai_harness/_warn.py`.
 
 A root export shipped in a published release is a backward-compatibility commitment: do not move, rename, or break it.
 
@@ -355,6 +355,19 @@ each area in
 [Capability Conformance](../../../agent_docs/capability-conformance.md) says
 what else the entry must pass.
 
+### Decide From The Record, Not The Text
+
+When a capability treats text differently by who wrote it, it decides from the
+record: `effective_authority(part)` for a part, or the `WorkspaceSource` it
+built with `WorkspaceSource.from_workspace` when it read a file. It never reads
+`.authority` off another object's source, and never looks for a frame tag such
+as `<pyai:...>` or `<system>` in text: the text, or a lower-authority author,
+can shape both. `tests/test_capability_decides_from_the_record.py` finds those
+sites in core's `capabilities/`, the Harness and Pax's `builtin_plugins/`; a new
+one fails until it is listed in `DECISION_SITES` with the reason it is safe.
+[Capability Conformance](../../../agent_docs/capability-conformance.md) has the
+full rules, under "Voice and authority".
+
 ## Telemetry
 
 Decide what a capability emits to OpenTelemetry while designing it, not after
@@ -415,7 +428,10 @@ Where the tracer comes from:
 - Record from `before_run` or the tool and model request hooks. `for_run` runs before the run's tracing
   settings are final and before its `invoke_agent` span opens, so it can use a tracer or content setting
   the run then drops. In a realtime session, `before_run` also runs before the session span opens.
-  `Skills` still records its scan from `for_run`; moving it is a follow-up.
+  `Skills` is a known exception, not a pattern to copy: it records the skills its scan skips from
+  `for_run`, where it reads them, so these records sit outside the run's `invoke_agent` span. Recording
+  them later would mean `Skills` adding a capability to the run, and that capability would still have to
+  pass the checks a per-step `DynamicCapability` makes on what it returns, since one can return `Skills`.
 - Replayed work is not exported twice only on Temporal, and only from `wrap_run` on. DBOS and Prefect
   don't report replay to these helpers.
 

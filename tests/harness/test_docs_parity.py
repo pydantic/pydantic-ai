@@ -19,9 +19,18 @@ from tests.docs_model_aliases import resolve_model_aliases
 _ROOT = Path(__file__).parents[2] / 'src' / 'pydantic_ai_harness'
 _PACKAGE = _ROOT / 'pydantic_ai_harness'
 
-# The `experimental` package is a namespace for ACP, not a capability, so it
+# The `experimental` package is a namespace/warning shim, not a capability, so it
 # has no standalone README and is not listed in the top-level tables.
 _NAMESPACE_PACKAGES = {_PACKAGE / 'experimental'}
+
+
+def _is_deprecation_shim(package: Path) -> bool:
+    """A package left at a moved or renamed capability's old path re-exports it and warns.
+
+    Such shims carry no docs of their own, so they are excluded from the capability tables.
+    """
+    source = (package / '__init__.py').read_text(encoding='utf-8')
+    return 'warn_moved(' in source or 'warn_module_renamed(' in source
 
 
 # Packages that are supporting infrastructure rather than capabilities, kept out of the README
@@ -42,7 +51,7 @@ def _capability_packages() -> list[Path]:
             # A non-package dir under the capability roots does not occur in a clean tree, so this guard stays uncovered.
             if not (child / '__init__.py').exists():  # pragma: no cover
                 continue
-            if child.name in _NOT_A_CAPABILITY or child in _NAMESPACE_PACKAGES:
+            if child.name in _NOT_A_CAPABILITY or child in _NAMESPACE_PACKAGES or _is_deprecation_shim(child):
                 continue
             candidates.append(child)
     return candidates
@@ -155,6 +164,7 @@ _CAPABILITY_PAGE_META = {
     'code-mode.md': ('code_mode', 'Code Mode'),
     'ipython-code-mode.md': ('ipython_code_mode', 'IPython Code Mode'),
     'coder.md': ('coder', 'Coder'),
+    'freehand.md': ('freehand', 'Freehand'),
     'skills.md': ('skills', 'Skills'),
     'filesystem.md': ('file_system', 'FileSystem'),
     'shell.md': ('shell', 'Shell'),
@@ -164,6 +174,7 @@ _CAPABILITY_PAGE_META = {
     'memory.md': ('memory', 'Memory'),
     'pixeltable.md': ('pixeltable', 'Pixeltable'),
     'modal-sandbox.md': ('modal_sandbox', 'Modal Sandbox'),
+    'agent37-sandbox.md': ('agent37_sandbox', 'Agent37 Sandbox'),
     'docker-container.md': ('docker_container', 'Docker Container'),
     'opensandbox-sandbox.md': ('opensandbox_sandbox', 'OpenSandbox'),
     'e2b-sandbox.md': ('e2b_sandbox', 'E2B Sandbox'),
@@ -667,13 +678,25 @@ _VERSION_POLICY_HEADING = '## Version policy'
 
 
 def test_version_policy_matches_across_surfaces() -> None:
-    """The README and the docs index state the same version policy, including what stays stable after 1.0."""
+    """The README and the docs index state the same version policy, including what stays stable within 1.x."""
     docs, readme = (
         _without_link_targets(_section(surface, _VERSION_POLICY_HEADING).splitlines())
         for surface in ('../../docs/harness/index.md', 'README.md')
     )
     assert readme == docs
-    assert '### After 1.0' in docs
+    assert '### Stability within 1.x' in docs
+
+
+def test_version_policy_names_the_minor_offset_the_versions_use() -> None:
+    """The Pydantic AI minor the policy says Harness 1.0.0 shipped with is the offset `format-jinja` subtracts.
+
+    It reads the docs and packaging metadata, with no model request, so it is not a VCR test.
+    """
+    pyproject = (_ROOT / 'pyproject.toml').read_text(encoding='utf-8')
+    [offset] = re.findall(r'format-jinja = "1\.\{\{ \[minor - (\d+), 0\] \| max \}\}', pyproject)
+    policy = _section('../../docs/harness/index.md', _VERSION_POLICY_HEADING)
+    assert f'Harness 1.0.0 shipped with Pydantic AI 2.{offset}.0.' in policy
+    assert f'Harness 1.N ships with Pydantic AI 2.({offset}+N)' in policy
 
 
 def test_packaged_skill_routes_problem_index_needs() -> None:

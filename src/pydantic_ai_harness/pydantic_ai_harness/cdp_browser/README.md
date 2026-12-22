@@ -11,8 +11,6 @@ typed, one-action-per-call browsing, use [Playwright Browser](../playwright/) in
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/cdp_browser/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: CDP Browser: drive a throwaway Chrome tab with raw CDP commands
@@ -433,6 +431,6 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
 
 `browser_cdp` adds no spans of its own: Core's tool-call spans record each `browser_cdp` call, with its arguments and result under the usual content settings. Requests the egress policy refuses get no span: Chrome reports them on its event stream outside any tool call, and a refused `Page.navigate` already shows in its tool result, as the policy's refusal or as a network error.
 
-Each `browser_drive` call is one `cdp_browser.drive` span, recording how it ended (`cdp_browser.drive.status`), the steps it took (`cdp_browser.drive.steps`) and its step limit (`cdp_browser.drive.max_steps`), plus the goal (`cdp_browser.drive.goal`) when the run includes content. The model runs it makes, named `cdp_driver`, `cdp_driver_text`, `cdp_driver_tiebreak` and `cdp_driver_dialog`, are agent runs inside that span. They use the instrumentation settings of the run that called `browser_drive`, including its tracer provider and `include_content`, since they read page text and write field values. A run without instrumentation leaves them untraced, whatever `Agent.instrument_all()` says.
+Each `browser_drive` call is one `cdp_browser.drive` span, recording how it ended (`pydantic_ai.cdp_browser.drive.status`), the steps it took (`pydantic_ai.cdp_browser.drive.steps`) and its step limit (`pydantic_ai.cdp_browser.drive.max_steps`), plus the goal (`pydantic_ai.cdp_browser.drive.goal`) when the run includes content. A drive that raises marks the span as an error with `error.type`, and records the exception's message only when the run includes content. The model runs it makes, named `cdp_driver`, `cdp_driver_text`, `cdp_driver_tiebreak` and `cdp_driver_dialog`, are agent runs inside that span. They use the instrumentation settings of the run that called `browser_drive`, including its tracer provider and `include_content`, since they read page text and write field values. A run without instrumentation leaves them untraced, whatever `Agent.instrument_all()` says.
 
 Launching Chrome, or attaching to one a run shares through `user_data_dir`, is not traced, whenever it happens (see [Lifecycle](#lifecycle)): at run start by default, even when the run never calls its tools.

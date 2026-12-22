@@ -700,7 +700,7 @@ async def test_tasks_command_stop_and_open_tasks_for_backgrounded_tool(tmp_path:
         assert after_stop.outcome == 'completed', after_stop.error
         assert shell.tasks.waiting(cid) is False
         last_req_str = str(seen_requests[-1])
-        assert '<tool_result tool_name="slow_tool"' in last_req_str
+        assert '<pyai:data kind="background_tools.tool_result" tool_name="slow_tool"' in last_req_str
         assert 'outcome="failed"' in last_req_str
         assert 'cancelled' in last_req_str
         cancelled_parts = [p for p in bg_result_parts(shell.session.messages) if p.tool_call_id == rec1.call_id]
@@ -868,3 +868,126 @@ async def test_tool_records_preserves_failed_and_error_outcomes_across_inspector
     assert all(outcome != 'ok' for snap in mid_refresh for _, _, outcome in snap)
     by_id = {r.id: (r.status, r.outcome) for r in shell.tasks.tool_records()}
     assert by_id == {'call_retry': ('finished', 'failed'), 'call_boom': ('finished', 'error')}
+
+
+async def test_failed_task_shows_error_summary_in_sidebar_and_details() -> None:
+    """A failed task shows its error summary in the `/tasks` sidebar and full details in the transcript pane."""
+    record = task('f', agent='researcher', outcome='failed')
+    record.output = (
+        'Usage limit reached on openai-codex:gpt-5.4 (resets in 3 days).\n'
+        'Action: Delegate on another available model.\n'
+        'Details: ModelQuotaExceededError: 429'
+    )
+    record.error_summary = 'Usage limit reached on openai-codex:gpt-5.4 (resets in 3 days).'
+    screen = Driver(record).screen()
+    lines = screen.splitlines()
+    sidebar_state = lines[lines.index(marked(screen)) + 1].split('│')[1]
+    assert 'failed: Usage limit reached' in sidebar_state
+    assert 'Action: Delegate on another available model.' in screen
+    assert 'Details: ModelQuotaExceededError: 429' in screen
+
+    unclassified = task('u', agent='researcher', outcome='failed')
+    unclassified.output = 'RuntimeError: private child text'
+    screen = Driver(unclassified).screen()
+    lines = screen.splitlines()
+    assert 'private child text' not in lines[lines.index(marked(screen)) + 1]
+
+
+async def test_task_view_highlights_and_selects_undelivered_background_reports() -> None:
+    """Opening `/tasks` selects an undelivered background report and marks it, and an orphan's, in the sidebar."""
+    older_delivered = DelegationTask(
+        id='a' * 32,
+        agent_name='worker',
+        prompt='old',
+        conversation_id='root',
+        background=True,
+        status='finished',
+        outcome='ok',
+        output='old output',
+        delivered=True,
+        started_at=100.0,
+        finished_at=105.0,
+    )
+    undelivered = DelegationTask(
+        id='b' * 32,
+        agent_name='worker',
+        prompt='review',
+        conversation_id='root',
+        background=True,
+        status='finished',
+        outcome='ok',
+        output='final findings from review',
+        delivered=False,
+        started_at=90.0,
+        finished_at=95.0,
+    )
+    grandchild = DelegationTask(
+        id='c' * 32,
+        parent_id=older_delivered.id,
+        agent_name='worker',
+        prompt='sub-check',
+        conversation_id='root',
+        background=True,
+        status='finished',
+        outcome='ok',
+        output='orphaned child output',
+        delivered=False,
+        started_at=80.0,
+        finished_at=85.0,
+    )
+    running_parent = DelegationTask(
+        id='d' * 32,
+        agent_name='worker',
+        prompt='still going',
+        conversation_id='root',
+        background=True,
+        status='running',
+        started_at=70.0,
+    )
+    child_of_running = DelegationTask(
+        id='e' * 32,
+        parent_id=running_parent.id,
+        agent_name='worker',
+        prompt='waiting on parent',
+        conversation_id='root',
+        background=True,
+        status='finished',
+        outcome='ok',
+        output='child output',
+        delivered=False,
+        started_at=75.0,
+        finished_at=76.0,
+    )
+
+    # Without a running task, selects the newest undelivered report even when a newer delivered task exists.
+    driver = Driver(older_delivered, undelivered, grandchild)
+    assert driver.view.selected == undelivered.id
+    rendered = driver.screen()
+    assert 'undelivered' in rendered
+    assert 'not yet delivered' in rendered
+    assert 'final findings from review' in rendered
+
+    # A grandchild whose parent is still running is not marked undelivered.
+    rows = task_rows(Driver(running_parent, child_of_running).ui)
+    child_row = next(row for row in rows if row.task.id == child_of_running.id)
+    assert not child_row.undelivered
+    assert not any('parent task' in block for block in transcript_blocks(child_of_running, [], undelivered=False))
+
+    # Viewing an orphaned grandchild in `open_tasks` keeps its notice/output visible across refreshes and leaves
+    # `delivered=False` so resuming the parent can still receive it; it adds no panel warning while it waits.
+    orphan_ui = tasks_ui()
+    orphan_ui.owner.records = {older_delivered.id: older_delivered, grandchild.id: grandchild}
+    assert not any('undelivered' in row for row in orphan_ui.rows('*'))
+    seen_frames: list[str] = []
+
+    def render_twice(app: LiveApp) -> None:
+        app.running = True
+        seen_frames.append(frame(app))
+        seen_frames.append(frame(app, 0.3))
+
+    assert '*Report not yet delivered: resume its parent task to deliver it.*' in transcript_blocks(
+        grandchild, [], undelivered=True
+    )
+    await open_tasks(orphan_ui, run=render_twice)
+    assert all('not yet delivered' in screen and 'orphaned child output' in screen for screen in seen_frames)
+    assert not grandchild.delivered

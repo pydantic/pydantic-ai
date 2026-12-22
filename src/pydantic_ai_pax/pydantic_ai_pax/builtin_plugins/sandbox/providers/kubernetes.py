@@ -14,6 +14,8 @@ import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from anyio import to_thread
+
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
     SANDBOX_ENV,
@@ -36,6 +38,13 @@ _LEGACY_NAMESPACE_NAME = 'CLAI_KUBERNETES_NAMESPACE'
 
 def _saved_key(name: str, legacy: str) -> str | None:
     return saved_key(name) or saved_key(legacy)
+
+
+def _claim_keys() -> tuple[str | None, str]:
+    """The warm pool and namespace to claim from, read from `/keys`."""
+    return _saved_key(WARM_POOL_NAME, _LEGACY_WARM_POOL_NAME), (
+        _saved_key(NAMESPACE_NAME, _LEGACY_NAMESPACE_NAME) or 'default'
+    )
 
 
 @dataclass(frozen=True)
@@ -74,9 +83,10 @@ class KubernetesProvider:
     ) -> tuple[WorkspaceRef, SandboxBackend]:
         from pydantic_ai_harness.kubernetes_sandbox import KubernetesSandboxBackend
 
+        warm_pool, namespace = await to_thread.run_sync(_claim_keys)
         backend = KubernetesSandboxBackend(
-            warm_pool=_saved_key(WARM_POOL_NAME, _LEGACY_WARM_POOL_NAME),
-            namespace=_saved_key(NAMESPACE_NAME, _LEGACY_NAMESPACE_NAME) or 'default',
+            warm_pool=warm_pool,
+            namespace=namespace,
             sandbox_timeout=None,
             working_dir=self.working_dir,
             env=SANDBOX_ENV,
