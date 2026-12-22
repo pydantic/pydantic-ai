@@ -294,6 +294,7 @@ class SessionPlugins(Generic[DepsT]):
         can_wake: Callable[[], bool] | None = None,
         idle: Callable[[], bool] | None = None,
         interrupt: Callable[[], bool] = lambda: False,
+        interrupt_without_hold: Callable[[], bool] | None = None,
         sessions: SessionCatalog | None = None,
         setting: Callable[[str], JsonValue] | None = None,
         tasks: Callable[[], TaskCatalog | None] = lambda: None,
@@ -327,7 +328,8 @@ class SessionPlugins(Generic[DepsT]):
         declaration.
 
         `full_screen` is handed to every host; the shell binds it to the live renderer per prompt.
-        `conversation`, `status`, `submit_prompt`, `send_input`, `wake`, `can_wake`, `idle`, `interrupt`, `sessions`,
+        `conversation`, `status`, `submit_prompt`, `send_input`, `wake`, `can_wake`, `idle`, `interrupt`,
+        `interrupt_without_hold`, `sessions`,
         `setting`, `tasks`, `workspace`, `default_model`, `default_model_name`, `composer`, `append_to_draft`, `transcript_blocks`, and `commands`
         are handed to every host; see `PluginHost` for the defaults. `running`
         says whether a turn runs, `inputs` the prompt holding the input that waits for it, `queued` how much waits
@@ -355,6 +357,7 @@ class SessionPlugins(Generic[DepsT]):
         self._can_wake = can_wake
         self._idle = idle
         self._interrupt = interrupt
+        self._interrupt_without_hold = interrupt_without_hold
         self._sessions = sessions
         self._setting = setting
         self._tasks = tasks
@@ -426,6 +429,7 @@ class SessionPlugins(Generic[DepsT]):
             idle=idle,
             process_idle=self._process_idle,
             interrupt=interrupt,
+            interrupt_without_hold=interrupt_without_hold,
             commands=commands,
             sessions=sessions,
             setting=setting,
@@ -981,6 +985,7 @@ class SessionPlugins(Generic[DepsT]):
             idle=(lambda: here().idle) if process else self._idle,
             process_idle=(lambda: binding.session._process_idle()) if process else self._process_idle,
             interrupt=(lambda: here().interrupt()) if process else self._interrupt,
+            interrupt_without_hold=(lambda: here().interrupt(hold=False)) if process else self._interrupt_without_hold,
             commands=(lambda: binding.session._commands if binding.holding else None) if process else self._commands,
             sessions=self._sessions,
             setting=(lambda key: here().setting(key)) if process else self._setting,
@@ -2064,7 +2069,7 @@ def plugin_tool_names(loaded: LoadedPlugin[DepsT]) -> list[str] | None:
     `None` when some of the names can't be told before a run, so a list is never missing a tool: a capability
     or toolset function, built per run; a toolset other than a `FunctionToolset`, such as an MCP server;
     a wrapper toolset, such as `prefixed()`, that can rename its tools; or a capability whose `get_toolset`
-    fails before `for_agent` binds it, such as `Peers` over an in-memory network.
+    fails before `for_agent` binds it.
     """
     capabilities: list[AbstractCapability[DepsT]] = []
     for contributed in loaded.capabilities:

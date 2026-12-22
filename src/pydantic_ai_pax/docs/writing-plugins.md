@@ -485,7 +485,10 @@ prompt the keyboard does:
   A process-scoped host resolves both services in the session being handled.
 - `self.host.interrupt()` cancels the running turn or command as Esc does, and returns
   `False` when nothing was running. A menu open over the cancelled turn or command closes with
-  it, as it does for Ctrl+C; a headless `-p` run is not cancelled.
+  it, as it does for Ctrl+C; a headless `-p` run is not cancelled. As after Esc, automated
+  wake-ups and peer messages then wait for the next prompt; `interrupt(hold=False)` leaves them
+  running, so the next peer message starts a turn. A standalone host without
+  `interrupt_without_hold=` cancels for `interrupt(hold=False)` with its `interrupt=`, which holds them.
 - `await self.host.complete(text)` returns what Tab offers for `text`: termflow `Completion`s
   for command names (with their descriptions), their arguments, and `@` paths. As in the
   editor, they are computed in a worker thread, at most 100 of them, and none when a completer
@@ -600,7 +603,6 @@ running somewhere else. A plain function works too; the wrapper only rules that
 case out.
 
 ### Draw an event yourself: `render(event)`
-
 
 Built-in tool rendering shows one summary line per call by default, clipped to
 the terminal width, then any result row, then a blank line. Tool names are pink; arguments
@@ -1891,7 +1893,7 @@ A `LiveSession` is one live session:
 | `watch()` | count a watcher, such as a browser showing it, until you call the function it returns; a watched session is never closed for being idle |
 | `send_input(text, images=())` | enter `text` at its prompt, with `images` attached, as its `host.send_input` does |
 | `send_message(text, sender=, steer=False)` | deliver `text` as the peer `sender`'s words with no authority, never as typed input: `'started'` on an idle session that is not paused after a user interrupt, else `'queued'` until its run would end or the user resumes, or `'steered'` into its next model request. Raises `RuntimeError` where it takes no messages (a line-mode or headless prompt, or `sessions.accept_messages` off) and `ValueError` for blank or oversized text or a full queue |
-| `interrupt()` | cancel its running turn or command; `False` when nothing was running. As after Esc, automated wake-ups and peer messages then wait for the next prompt, so follow it with `send_input`, not `send_message`, to redirect the session |
+| `interrupt(hold=True)` | cancel its running turn or command; `False` when nothing was running. As after Esc, automated wake-ups and peer messages then wait for the next prompt, so follow it with `send_input`, not `send_message`, to redirect the session. With `hold=False`, as for an agent that drives the session with `send_message`, they don't: its next message starts a turn |
 | `await complete(text)` | what Tab offers at its prompt for `text` |
 
 Process-scoped plugins can read `waiting_for` through `host.live.listing()`, `get(id)`, or
