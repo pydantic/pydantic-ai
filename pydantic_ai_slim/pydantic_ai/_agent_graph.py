@@ -7257,8 +7257,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         _drop_unanswered_request_scoped_prompts(ctx.state)
         part: _messages.ModelRequestPart = m
         if (held := error._pydantic_ai_held_to) is not None:  # pyright: ignore[reportPrivateUsage]
-            # A capability below operator authority raised it from a model request hook: what it says reaches the
-            # model as the capability's own text, as if it had enqueued it, not as the application's validation.
+            # A capability below operator authority raised it from a model request hook, or from an output hook when a
+            # hook submitted output: what it says reaches the model as the capability's own text, as if it had
+            # enqueued it, not as the application's validation.
             part = held_part(m, *held)
         retry_node = ModelRequestNode[DepsT, NodeRunEndT](_messages.ModelRequest(parts=[part]))
         self._result = retry_node
@@ -7492,7 +7493,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             except ToolRetryError as e:
                 yield self._reject_response(ctx, e)
                 ctx.state.consume_output_retry(ctx.deps.max_output_retries, error=e, feedback=e.tool_retry)
-                self._next_node = ModelRequestNode[DepsT, NodeRunEndT](_messages.ModelRequest(parts=[e.tool_retry]))
+                self._next_node = ModelRequestNode[DepsT, NodeRunEndT](_output_retry_request(e))
                 return
             if end is not None:
                 self._next_node = end
@@ -7528,7 +7529,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             )
             yield self._reject_response(ctx, e)
             ctx.state.consume_output_retry(ctx.deps.max_output_retries, error=e, feedback=e.tool_retry)
-            self._next_node = ModelRequestNode[DepsT, NodeRunEndT](_messages.ModelRequest(parts=[e.tool_retry]))
+            self._next_node = ModelRequestNode[DepsT, NodeRunEndT](_output_retry_request(e))
 
     async def _end_without_output(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
@@ -7993,6 +7994,20 @@ async def _select_model(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Dep
     ctx.deps.model = model
     ctx.deps.model_id = model_id
     ctx.deps.model_selected_for_step = ctx.state.run_step
+
+
+def _output_retry_request(error: ToolRetryError) -> _messages.ModelRequest:
+    """The request sending the feedback of rejected output that answers no tool call.
+
+    When a capability below operator authority raised the retry from an output hook, the feedback is its own text and
+    reaches the model as such, as if it had enqueued it, as a model request hook's does, not as the application's.
+    """
+    part: _messages.ModelRequestPart = error.tool_retry
+    cause = error.__cause__
+    held = cause._pydantic_ai_held_to if isinstance(cause, exceptions.ModelRetry) else None  # pyright: ignore[reportPrivateUsage]
+    if held is not None:
+        part = held_part(part, *held)
+    return _messages.ModelRequest(parts=[part])
 
 
 def _raise_if_cut_off_output(

@@ -7,7 +7,7 @@ from copy import copy, deepcopy
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Self, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Self, TypeVar, cast
 
 import anyio
 from pydantic import ValidationError
@@ -72,6 +72,7 @@ from .abstract import (
     _combination_roots,  # pyright: ignore[reportPrivateUsage]
     _held_to_ceiling,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
+    _OutputHook,  # pyright: ignore[reportPrivateUsage]
     _process_history_held,  # pyright: ignore[reportPrivateUsage]
     _RunHook,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
@@ -100,6 +101,8 @@ if TYPE_CHECKING:
     from pydantic_ai.result import FinalResult
     from pydantic_ai.run import AgentRunResult
     from pydantic_graph import End
+
+_OutputT = TypeVar('_OutputT')
 
 
 @dataclass
@@ -1325,7 +1328,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> RawOutput:
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                output = await capability.before_output_validate(cap_ctx, output_context=output_context, output=output)
+                with _output_hook_held('before_output_validate', cap_ctx):
+                    output = await capability.before_output_validate(
+                        cap_ctx, output_context=output_context, output=output
+                    )
         return output
 
     async def after_output_validate(
@@ -1337,7 +1343,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> Any:
         for capability in reversed(self._dispatch):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                output = await capability.after_output_validate(cap_ctx, output_context=output_context, output=output)
+                with _output_hook_held('after_output_validate', cap_ctx):
+                    output = await capability.after_output_validate(
+                        cap_ctx, output_context=output_context, output=output
+                    )
         return output
 
     async def wrap_output_validate(
@@ -1367,9 +1376,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             if cap_ctx is None:
                 continue
             try:
-                return await capability.on_output_validate_error(
-                    cap_ctx, output_context=output_context, output=output, error=error
-                )
+                with _output_hook_held('on_output_validate_error', cap_ctx, handed=error):
+                    return await capability.on_output_validate_error(
+                        cap_ctx, output_context=output_context, output=output, error=error
+                    )
             except (ValidationError, ModelRetry) as new_error:
                 error = new_error
             except Exception:  # pragma: no cover
@@ -1388,7 +1398,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> Any:
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                output = await capability.before_output_process(cap_ctx, output_context=output_context, output=output)
+                with _output_hook_held('before_output_process', cap_ctx):
+                    output = await capability.before_output_process(
+                        cap_ctx, output_context=output_context, output=output
+                    )
         return output
 
     async def after_output_process(
@@ -1400,7 +1413,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> Any:
         for capability in reversed(self._dispatch):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                output = await capability.after_output_process(cap_ctx, output_context=output_context, output=output)
+                with _output_hook_held('after_output_process', cap_ctx):
+                    output = await capability.after_output_process(
+                        cap_ctx, output_context=output_context, output=output
+                    )
         return output
 
     async def wrap_output_process(
@@ -1430,9 +1446,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             if cap_ctx is None:
                 continue
             try:
-                return await capability.on_output_process_error(
-                    cap_ctx, output_context=output_context, output=output, error=error
-                )
+                with _output_hook_held('on_output_process_error', cap_ctx, handed=error):
+                    return await capability.on_output_process_error(
+                        cap_ctx, output_context=output_context, output=output, error=error
+                    )
             except Exception as new_error:
                 error = new_error
         raise error
@@ -1707,9 +1724,12 @@ def _make_output_validate_wrap(
     inner: Callable[[RawOutput], Awaitable[Any]],
 ) -> Callable[[RawOutput], Awaitable[Any]]:
     async def wrapped(output: RawOutput) -> Any:
-        return await cap.wrap_output_validate(
-            _ctx_for_cap(cap, ctx), output_context=output_context, output=output, handler=inner
-        )
+        cap_ctx = _ctx_for_cap(cap, ctx)
+        with _output_hook_held('wrap_output_validate', cap_ctx) as handed:
+            handler = inner if handed is None else handed.recording(inner)
+            return await cap.wrap_output_validate(
+                cap_ctx, output_context=output_context, output=output, handler=handler
+            )
 
     return wrapped
 
@@ -1721,11 +1741,67 @@ def _make_output_process_wrap(
     inner: Callable[[Any], Awaitable[Any]],
 ) -> Callable[[Any], Awaitable[Any]]:
     async def wrapped(output: Any) -> Any:
-        return await cap.wrap_output_process(
-            _ctx_for_cap(cap, ctx), output_context=output_context, output=output, handler=inner
-        )
+        cap_ctx = _ctx_for_cap(cap, ctx)
+        with _output_hook_held('wrap_output_process', cap_ctx) as handed:
+            handler = inner if handed is None else handed.recording(inner)
+            return await cap.wrap_output_process(cap_ctx, output_context=output_context, output=output, handler=handler)
 
     return wrapped
+
+
+@contextmanager
+def _output_hook_held(
+    hook: _OutputHook, cap_ctx: RunContext[Any], *, handed: Exception | None = None
+) -> Generator[_HandedRetries | None]:
+    """Around a capability's output `hook`: hold a `ModelRetry` it raised itself, not handed on, to its authority.
+
+    The model reads a held retry's feedback as the capability's own text, as a model request hook's, rather than as the
+    application's validation. An error hook hands on the error it was `handed` by re-raising it unchanged, and a wrap
+    hook one its handler raised, which the yielded `_HandedRetries` records once given the handler. Yields `None` at
+    `'operator'` and for an app-facing callback capability such as `Hooks`, where nothing is held.
+    """
+    held = _held_to_ceiling(cap_ctx, hook)
+    if held is None:
+        yield None
+        return
+    retries = _HandedRetries()
+    retries.record(handed)
+    try:
+        yield retries
+    except ModelRetry as e:
+        if not retries.handed_on(e):
+            hold_feedback(e, held)
+        raise
+
+
+class _HandedRetries:
+    """The retries a capability's output hook was handed, with what each said, to tell one it only hands on.
+
+    Re-raising one unchanged keeps the voice of whoever wrote it: the application's validator, or an inner capability.
+    """
+
+    def __init__(self) -> None:
+        self._handed: list[tuple[ModelRetry, str]] = []
+
+    def record(self, error: Exception | None) -> None:
+        if isinstance(error, ModelRetry):
+            self._handed.append((error, error.message))
+
+    def recording(self, inner: Callable[[_OutputT], Awaitable[Any]]) -> Callable[[_OutputT], Awaitable[Any]]:
+        """`inner`, a wrap hook's handler, recording each retry it raises."""
+
+        async def handler(output: _OutputT) -> Any:
+            try:
+                return await inner(output)
+            except ModelRetry as e:
+                self.record(e)
+                raise
+
+        return handler
+
+    def handed_on(self, error: ModelRetry) -> bool:
+        """Whether `error` is one the hook was handed, unchanged."""
+        return any(error is handed and error.message == said for handed, said in self._handed)
 
 
 def bind_capabilities_tier(
