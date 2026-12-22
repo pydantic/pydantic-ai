@@ -146,10 +146,9 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
         return DurableTraits(replay_patches=(_CHECK_ON_ACTIVATE_PATCH,))
 
     def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
-        # Asked as the run starts for a deferred copy only, so on pgtask a load after the run suspended finds the
-        # answer the first attempt recorded, rather than asking it first in a later attempt.
-        if patch_id != _CHECK_ON_ACTIVATE_PATCH:
-            return super()._needs_replay_patch(ctx, patch_id)
+        # `_CHECK_ON_ACTIVATE_PATCH` is the only patch this declares. It's asked as the run starts for a deferred copy
+        # only, so on pgtask a load after the run suspended finds the answer the first attempt recorded, rather than
+        # asking it first in a later attempt.
         return self.defer_loading
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
