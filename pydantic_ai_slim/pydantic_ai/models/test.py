@@ -501,7 +501,7 @@ def _seed_date(seed: int) -> str:
 _BoundT = TypeVar('_BoundT', int, float)
 _RECURSIVE_REF = object()
 _MAX_GENERATION_STEPS = 10_000
-"""Cap on `_gen_any` calls per generation attempt, so a pathological recursive schema fails promptly instead of searching exponentially."""
+"""Cap on `anyOf`/`oneOf` alternative attempts per generation attempt, so a pathological recursive schema fails promptly instead of searching exponentially. Linear generation is not counted."""
 
 
 class _StepBudgetExceeded(Exception):
@@ -578,23 +578,30 @@ class _JsonSchemaTestData:
 
         seed = self.seed
         try:
-            return attempt()
+            generated = attempt()
         except UserError:
             raise
         except Exception:
-            # A `$ref` that resolves only with its `%XX` escapes decoded can lead into a cycle, to a `$ref` that
-            # points at nothing, or to a definition that cannot generate, none of which the schema read as written
-            # reaches. The ways a definition can fail to generate are open-ended, so any failure falls back to that
-            # reading, whose result or error is final. The seed moves while generating, so restore it first.
-            self.seed = seed
-            self._refs_as_written = True
+            generated = _RECURSIVE_REF
+        if generated is not _RECURSIVE_REF:
+            return generated
+        # A `$ref` that resolves only with its `%XX` escapes decoded can lead into a cycle, to a `$ref` that
+        # points at nothing, or to a definition that cannot generate, none of which the schema read as written
+        # reaches. The ways a definition can fail to generate are open-ended, so any failure falls back to that
+        # reading, whose result or error is final. The seed moves while generating, so restore it first. A
+        # recursive sentinel from the decoded reading falls back the same way an exception does.
+        self.seed = seed
+        self._refs_as_written = True
         return attempt()
 
-    def _gen_any(self, schema: dict[str, Any] | bool) -> Any:  # noqa: C901
-        """Generate data for any JSON Schema."""
+    def _spend_step(self) -> None:
+        """Count one `anyOf`/`oneOf` alternative attempt against the generation budget."""
         self._steps += 1
         if self._steps > _MAX_GENERATION_STEPS:
             raise _StepBudgetExceeded
+
+    def _gen_any(self, schema: dict[str, Any] | bool) -> Any:  # noqa: C901
+        """Generate data for any JSON Schema."""
         if isinstance(schema, bool):
             # a boolean schema has no structure to generate from
             return self._char()
@@ -661,6 +668,7 @@ class _JsonSchemaTestData:
         """Generate the seeded `anyOf` member, trying other members if it is recursive."""
         selected = self.seed % len(any_of)
         for offset in range(len(any_of)):
+            self._spend_step()
             generated = self._gen_any(any_of[(selected + offset) % len(any_of)])
             if generated is not _RECURSIVE_REF:
                 return generated
@@ -740,6 +748,7 @@ class _JsonSchemaTestData:
             required = [*required, tag]
         selected = self.seed % len(one_of)
         for offset in range(len(one_of)):
+            self._spend_step()
             member = one_of[(selected + offset) % len(one_of)]
             if not _utils.is_str_dict(member):
                 # a boolean subschema has no structure to generate from
@@ -794,7 +803,12 @@ class _JsonSchemaTestData:
             if generated is not _RECURSIVE_REF:
                 data[add_prop_key] = generated
 
-        self._add_min_properties(data, properties, addition_props, self._finite_bound(schema, 'minProperties') or 0)
+        if not self._add_min_properties(
+            data, properties, addition_props, self._finite_bound(schema, 'minProperties') or 0
+        ):
+            # `minProperties` cannot be reached because the only filler left is recursive, so this object is
+            # unproductive like one with an unproductive required key.
+            return _RECURSIVE_REF
         return data
 
     def _add_min_properties(
@@ -803,10 +817,12 @@ class _JsonSchemaTestData:
         properties: dict[str, Any],
         addition_props: dict[str, Any] | bool | None,
         min_properties: float,
-    ) -> None:
+    ) -> bool:
         """Add optional properties, then additional ones where the schema allows them, until `minProperties` holds.
 
         An optional property holding a `$ref` is left out: through a recursive definition, adding it can recurse forever.
+        Returns `False` only when a recursive filler blocks reaching `minProperties`; stopping because
+        `additionalProperties` is `False` keeps the short object, as before.
         """
         optional = iter(
             [key for key, value in properties.items() if key not in data and not _utils.contains_ref(value)]
@@ -816,8 +832,11 @@ class _JsonSchemaTestData:
         while len(data) < min_properties:
             if (key := next(optional, None)) is not None:
                 data[key] = self._gen_any(properties[key])
-            elif not self._add_additional_property(data, properties, addition_props, numbers):
-                return
+            elif (added := self._add_additional_property(data, properties, addition_props, numbers)) is _RECURSIVE_REF:
+                return False
+            elif not added:
+                return True
+        return True
 
     def _add_additional_property(
         self,
@@ -825,14 +844,15 @@ class _JsonSchemaTestData:
         properties: dict[str, Any],
         addition_props: dict[str, Any] | bool | None,
         numbers: Iterator[int],
-    ) -> bool:
+    ) -> Any:
+        """Add one additional property: `True` when added, `False` when none are allowed, the sentinel when recursive."""
         if addition_props is False:
             return False
         while (key := f'additionalProperty_{next(numbers)}') in data or key in properties:
             pass
         generated = self._gen_any(addition_props or {})
         if generated is _RECURSIVE_REF:
-            return False
+            return _RECURSIVE_REF
         data[key] = generated
         return True
 
@@ -965,8 +985,8 @@ class _JsonSchemaTestData:
         """Generate a boolean from a JSON Schema boolean."""
         return bool(self.seed % 2)
 
-    def _array_gen(self, schema: dict[str, Any]) -> list[Any]:
-        """Generate an array from a JSON Schema array."""
+    def _array_gen(self, schema: dict[str, Any]) -> Any:
+        """Generate an array, or the recursive sentinel when `minItems` cannot be reached productively."""
         data: list[Any] = []
         unique_items = schema.get('uniqueItems')
         max_items = schema.get('maxItems')
@@ -976,28 +996,44 @@ class _JsonSchemaTestData:
             # Drafts before 2020-12 spell a tuple as an `items` list; 2020-12 replaced it with `prefixItems`.
             prefix_items, items_schema = prefix_items or items_schema, {}
         min_items = schema.get('minItems', 0)
-        for index, item in enumerate(prefix_items or []):
-            # stop at `maxItems`, compared as for `items` below, unless `minItems` asks for more
-            if isinstance(max_items, (int, float)) and not max_items > index and not min_items > index:
-                break
-            if not self._append_array_item(data, item, unique_items):
-                break
+        if self._generate_prefix_items(data, prefix_items, unique_items, max_items, min_items):
+            # A prefix slot is unproductive: the array ends there, unless `minItems` needs the slot.
+            return _RECURSIVE_REF if min_items > len(data) else data
 
         if min_items > len(data):
-            self._pad_array_to_min_items(data, items_schema, unique_items, min_items)
+            if not self._pad_array_to_min_items(data, items_schema, unique_items, min_items):
+                return _RECURSIVE_REF
         elif items_schema and (max_items is None or max_items > len(data)):
             # if there is an `items` schema, add an item unless it would break `maxItems` rule
             self._append_array_item(data, items_schema, unique_items)
 
         return data
 
+    def _generate_prefix_items(
+        self,
+        data: list[Any],
+        prefix_items: list[dict[str, Any] | bool] | None,
+        unique_items: bool | None,
+        max_items: Any,
+        min_items: Any,
+    ) -> bool:
+        """Append generated `prefixItems` to `data`; `True` when a slot was unproductive and generation stopped."""
+        for index, item in enumerate(prefix_items or []):
+            # stop at `maxItems`, compared as for `items` below, unless `minItems` asks for more
+            if isinstance(max_items, (int, float)) and not max_items > index and not min_items > index:
+                break
+            if not self._append_array_item(data, item, unique_items):
+                return True
+        return False
+
     def _pad_array_to_min_items(
         self, data: list[Any], items_schema: dict[str, Any] | bool, unique_items: bool | None, min_items: int
-    ) -> None:
-        """Pad `data` to `minItems`, stopping at the first item that cannot be generated."""
+    ) -> bool:
+        """Pad `data` to `minItems`; `False` when an item cannot be generated before reaching it."""
         for _ in range(min_items - len(data)):
             if not self._append_array_item(data, items_schema, unique_items):
-                break
+                return False
+        return True
 
     def _append_array_item(self, data: list[Any], schema: dict[str, Any] | bool, unique_items: bool | None) -> bool:
         generated = self._array_item(schema, unique_items)

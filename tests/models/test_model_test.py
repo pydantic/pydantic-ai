@@ -1728,7 +1728,8 @@ def test_recursive_schema_generation_stops_at_unproductive_branches():
         },
         '$ref': '#/$defs/Node',
     }
-    assert _JsonSchemaTestData(recursive_min_properties).generate() == {}
+    with pytest.raises(UserError, match='no finite instance'):
+        _JsonSchemaTestData(recursive_min_properties).generate()
 
     recursive_prefix_items: JsonSchema = {
         '$defs': {'Node': {'type': 'array', 'prefixItems': [{'$ref': '#/$defs/Node'}]}},
@@ -1740,7 +1741,44 @@ def test_recursive_schema_generation_stops_at_unproductive_branches():
         '$defs': {'Node': {'type': 'array', 'minItems': 1, 'items': {'$ref': '#/$defs/Node'}}},
         '$ref': '#/$defs/Node',
     }
-    assert _JsonSchemaTestData(recursive_min_items).generate() == []
+    with pytest.raises(UserError, match='no finite instance'):
+        _JsonSchemaTestData(recursive_min_items).generate()
+
+    # An unproductive prefix slot ends the array there; the `items` value must not spill into it.
+    prefix_then_items: JsonSchema = {
+        '$defs': {
+            'N': {
+                'type': 'object',
+                'required': ['a'],
+                'properties': {'a': {'$ref': '#/$defs/N'}},
+            }
+        },
+        'type': 'array',
+        'prefixItems': [{'$ref': '#/$defs/N'}],
+        'items': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(prefix_then_items).generate() == []
+
+
+def test_percent_encoded_ref_cycle_falls_back_to_as_written_reading():
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {
+            'x': {'$ref': '#/properties/y%20z'},
+            'y z': {'$ref': '#/properties/y%20z'},
+            'y%20z': {'type': 'string'},
+        },
+        'required': ['x'],
+        'additionalProperties': False,
+    }
+    assert _JsonSchemaTestData(schema).generate() == {'x': 'a'}
+
+
+def test_generation_step_budget_does_not_cap_finite_schemas():
+    schema: JsonSchema = {'type': 'array', 'items': {'type': 'integer'}, 'minItems': 10001}
+    generated = _JsonSchemaTestData(schema).generate()
+
+    assert len(generated) == 10001
 
 
 @pytest.mark.parametrize(
