@@ -426,6 +426,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     _toolset: RepoContextToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one inventory toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
 
+    _run_prepared: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether `_prepare_run` ran for this run, from `before_run` or, for a copy loaded mid-run, `on_activate`."""
     _loaded_file_labels: tuple[str, ...] | None = field(default=None, init=False, repr=False, compare=False)
     """Labels of files autoloaded during `before_run` (excluding the unloaded working-dir file), for inventory."""
 
@@ -502,6 +504,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         run._latest_compaction = None
         run._cached_working_dir = None
         run._loaded_file_labels = None
+        run._run_prepared = False
         run._by_authority = True
         run._recorded_submodules = frozenset()
         # Known before `get_instructions`, which runs before `before_run`, without I/O: `for_run` mustn't reach the
@@ -521,6 +524,19 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Fail without a workspace, and load autoload instruction files so `get_instructions` is sync."""
+        await self._prepare_run(ctx)
+
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Do what `before_run` does for a copy loaded mid-run with `defer_loading=True`, which misses it.
+
+        A copy that's always on keeps doing it in `before_run`, so nested traversal asks its replay patches at the
+        same point of every run as before.
+        """
+        if not self._run_prepared:
+            await self._prepare_run(ctx)
+
+    async def _prepare_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        self._run_prepared = True
         require_workspace(ctx.workspace, 'RepoContext', ctx.messages)
         if self.nested_traversal:
             await self._start_nested_traversal(ctx)
