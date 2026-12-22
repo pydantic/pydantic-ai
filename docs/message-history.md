@@ -1328,7 +1328,8 @@ A run can fail after taking queued content into its request but before emitting 
 
 - If the history a run starts from ends in requests that no model response follows, an enqueued message whose parts are all [capability parts](capabilities/custom.md#capability-parts) matching parts in those requests isn't delivered again. Parts match when everything but their `timestamp` and `record_id` is equal, and a capability without an `id` counts as the same capability from one agent to the next, so its content matches when a new agent enqueues it again.
 - Its event still arrives, with [`already_in_history=True`][pydantic_ai.messages.EnqueuedMessagesEvent.already_in_history] and no messages, so the code settles it the same way.
-- Each copy in that history matches one enqueued message only, and content the run delivered itself never counts. So content enqueued again on purpose, or after a model response, is delivered as usual.
+- Each copy in that history matches one enqueued message only, and neither content the run delivered itself nor content that a model response follows in the history counts. So a second copy enqueued on purpose, or content the model already answered, is delivered as usual.
+- A copy stays matchable for the whole run, since its owner may enqueue it again late, such as when the run ends. Content identical to it that is enqueued later in the run is settled the same way, at most once per copy.
 - Other content, such as a prompt, is always delivered, since a follow-up can repeat a resumed request's prompt on purpose. To get this protection for an item, enqueue it as a capability part.
 - A host that retries from history without the failed request holds no copy, so the content is delivered then.
 
