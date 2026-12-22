@@ -4320,6 +4320,7 @@ async def test_a_run_scoped_part_survives_a_compaction_in_its_own_run():
     assert _capability_contents(later.all_messages()) == ['a v1']
 
 
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_a_run_scoped_part_survives_an_in_request_provider_compaction_only_in_its_own_run():
     """The same rule holds when a provider compacts inside a request and core restores the parts after its response."""
 
