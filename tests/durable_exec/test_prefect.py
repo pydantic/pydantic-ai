@@ -3265,6 +3265,15 @@ def test_cache_policy_key_of_a_capability_part_without_a_survival_policy_is_pinn
     assert key_for(per_run) != key_for(surviving)
     assert key_for(replace(per_run, origin_run_id='first')) == key_for(per_run)
 
+    # The default lifetime stays out of the projected policy, so a part kept for the conversation keys as it did
+    # before `lifetime` existed; only `keep_latest_by` is in it.
+    def projected_policy(part: CapabilityPart) -> dict[str, Any]:
+        [projected] = projected_cache_inputs({'messages': [ModelRequest(parts=[part])]})['messages']
+        return projected['parts'][0]['compaction_survival']
+
+    assert projected_policy(surviving) == {'keep_latest_by': ()}
+    assert projected_policy(per_run) == {'keep_latest_by': (), 'lifetime': 'run'}
+
 
 def test_cache_policy_normalizes_a_synthetic_capability_id_on_a_source():
     """A run's synthetic `capability_id` on a part's source doesn't fork the key, even when the part's own id is set.

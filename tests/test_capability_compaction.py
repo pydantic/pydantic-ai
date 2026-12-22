@@ -4320,6 +4320,33 @@ async def test_a_run_scoped_part_survives_a_compaction_in_its_own_run():
     assert _capability_contents(later.all_messages()) == ['a v1']
 
 
+async def test_a_run_scoped_part_survives_an_in_request_provider_compaction_only_in_its_own_run():
+    """The same rule holds when a provider compacts inside a request and core restores the parts after its response."""
+
+    def agent_for(provider: _InRequestCompaction) -> Agent[None, str]:
+        agent = Agent(provider.model(), tools=[Tool(_get_forecast, name='get_forecast')])
+
+        @agent.tool
+        def load_files(ctx: RunContext[None]) -> str:
+            ctx.enqueue(_board('a', 'a v1'), _LoadedFilesPart(content='files v1', source=OperatorSource()))
+            return 'loaded'
+
+        return agent
+
+    first = agent_for(_InRequestCompaction(first_call=ToolCallPart('load_files', {}), then_calls=0))
+    messages = (await first.run('one', run_id='first')).all_messages()
+
+    restored = _after_the_compaction(messages)
+    assert _capability_contents(restored) == ['a v1', 'files v1']
+    [files] = [part for message in restored for part in message.parts if isinstance(part, _LoadedFilesPart)]
+    assert files.origin_run_id == 'first'
+
+    later = agent_for(_InRequestCompaction(first_call=ToolCallPart('get_forecast', {'city': 'Oslo'}), then_calls=0))
+    result = await later.run('two', message_history=messages, run_id='second')
+
+    assert _capability_contents(_after_the_compaction(result.all_messages())) == ['a v1']
+
+
 @pytest.mark.parametrize('run_id', ['earlier', None], ids=['earlier-run', 'no-run-id'])
 async def test_a_run_scoped_part_from_another_run_does_not_survive_a_compaction(run_id: str | None):
     """Only the conversation-scoped part is added again, also when the stored history lost its `run_id`."""
