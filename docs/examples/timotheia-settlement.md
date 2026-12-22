@@ -22,7 +22,7 @@ proceed and what would block it.
     The plan is advisory: it describes the steps and risks, but it does not enforce the spend
     policy — always run the policy check before signing, and treat a denial as a blocker.
 
-A sibling example covers the other side of the same API: listing open Drachme tasks and
+A companion example in PR #19454 covers the other side of the same API: listing open Drachme tasks and
 checking agreement status. This example covers the deal itself: planning it and verifying it
 before signing.
 

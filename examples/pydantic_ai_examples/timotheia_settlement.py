@@ -118,9 +118,11 @@ def _format_api_error(error: Any) -> str:
     """Render an API error object as one readable line for the model."""
     if isinstance(error, dict):
         err = cast(dict[str, Any], error)
-        detail = err.get('message') or err.get('code') or str(err)
+        code = err.get('code')
+        detail = err.get('message') or code or str(err)
+        prefix = f'Timotheia API error [{code}]' if code else 'Timotheia API error'
         fix = err.get('fix')
-        return f'Timotheia API error: {detail}' + (f' Fix: {fix}' if fix else '')
+        return f'{prefix}: {detail}' + (f' Fix: {fix}' if fix else '')
     return f'Timotheia API error: {error}'
 
 
