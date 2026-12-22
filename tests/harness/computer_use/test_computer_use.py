@@ -1527,7 +1527,7 @@ The `computer` tool shows and controls this computer's screen.
             capabilities=[ScreenProvider().capability(), ComputerUse(), durability],
         )
         assert (await agent.run('Go.')).output == 'done'
-        assert "Could not release the mouse buttons ['left'] when the run ended" in caplog.text
+        assert "Could not release the mouse buttons ['left'] on deactivation" in caplog.text
 
     @pytest.mark.moves_cache_prefix(reason='loading the capability adds the native computer tool to `tools`')
     async def test_a_computer_use_loaded_mid_run_keeps_buttons_pressed_until_the_run_ends(self) -> None:

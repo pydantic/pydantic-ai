@@ -114,7 +114,7 @@ _SETTLE_INTERVAL_SECONDS = 0.05
 
 @dataclass
 class _RunPressedButtons:
-    """The mouse buttons a run has pressed. Its `computer` calls keep this record, and `on_deactivate` releases them.
+    """The mouse buttons this activation pressed. Its `computer` calls keep this record; `on_deactivate` releases them.
 
     The run's hooks can't read the pressed buttons from the messages. They see the messages only as the run began, and
     a run the caller stops early may end before its last call's result is in them.
@@ -201,7 +201,7 @@ class _FailedCall:
         return UserError(self.message)
 
 
-def _record_presses_for_run_end(run_buttons: _RunPressedButtons | None, actions: list[ComputerToolAction]) -> None:
+def _record_presses_for_release(run_buttons: _RunPressedButtons | None, actions: list[ComputerToolAction]) -> None:
     """Add the buttons that `actions` press to the run's buttons that may be pressed.
 
     A call cut off after acting can't say which buttons are pressed. A call that finishes replaces them with the
@@ -584,7 +584,7 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
             raise
         except BaseException as e:
             # The durable step failed, timed out, lost its worker or was cancelled, after any number of actions ran.
-            _record_presses_for_run_end(run_buttons, actions)
+            _record_presses_for_release(run_buttons, actions)
             if isinstance(e, Exception):
                 raise ToolFailed(_INTERRUPTED) from e
             raise
@@ -634,7 +634,7 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
                     # A backend would move a position outside the screen to the screen's edge and act there.
                     if refused := _off_screen_refusal(actions, width, height):
                         raise ModelRetry(refused)
-                    _record_presses_for_run_end(run_buttons, actions)
+                    _record_presses_for_release(run_buttons, actions)
                     return await self._act_and_look(runner, actions, call_inputs)
                 except (ToolFailed, ModelRetry) as e:
                     # A failed call releases every button that may be pressed, so only a successful call reports any.
@@ -742,13 +742,13 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
         if pressed:
             with anyio.CancelScope(shield=True):
                 try:
-                    await self._release_buttons_at_run_end(ctx, pressed)
+                    await self._release_buttons_on_deactivate(ctx, pressed)
                 except Exception:
                     # The run's result matters more than a button left pressed on the screen.
-                    _logger.warning('Could not release the mouse buttons %s when the run ended', pressed, exc_info=True)
+                    _logger.warning('Could not release the mouse buttons %s on deactivation', pressed, exc_info=True)
 
     @durable_operation('release')
-    async def _release_buttons_at_run_end(self, ctx: RunContext[AgentDepsT], pressed: list[MouseButton]) -> None:
+    async def _release_buttons_on_deactivate(self, ctx: RunContext[AgentDepsT], pressed: list[MouseButton]) -> None:
         display = _required_display(ctx)
         try:
             with anyio.move_on_after(_RELEASE_TIMEOUT_SECONDS), _tracing_display_start(ctx):
