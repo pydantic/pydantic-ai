@@ -3977,16 +3977,6 @@ async def _outside_attempts(awaitable: Awaitable[T]) -> T:
         ) from retry
 
 
-async def _claimed_wrap(awaitable: Awaitable[T]) -> T:
-    """Run a streamed step's `wrap_model_request` awaitable in a task claimed as run work.
-
-    The claim is native, as for a tool call's task: the one cancel it issues lands at the hook's next
-    `await`, after which the hook's cleanup runs to its end. Tasks the hook starts itself are not claimed.
-    """
-    claim_run_work_task()
-    return await _outside_attempts(awaitable)
-
-
 ResponseRejection: TypeAlias = Callable[
     [_messages.ModelResponse, bool, int, bool], Awaitable[_messages.ModelResponseRejectedEvent | None]
 ]
@@ -4541,11 +4531,20 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
 
         # The stream teardown waits for the request through `ScopedTask`, so a cancelled `anyio` scope around the
         # consumer can't cut the model stream's shielded close short. The task claims itself as run work
-        # (`claim_run_work_task` in `_claimed_wrap`), so a `RunContext.cancel()` from a request hook is
+        # (`claim_run_work_task` in `claimed_wrap` below), so a `RunContext.cancel()` from a request hook is
         # delivered to it at the hook's next `await`, as on `agent.run()`; it runs inside `running_work()`
         # so the claim's context is copied into the task `ScopedTask` starts.
+        async def claimed_wrap() -> _messages.ModelResponse:
+            """Run the `wrap_model_request` awaitable in a task claimed as run work.
+
+            The claim is native, as for a tool call's task: the one cancel it issues lands at the hook's next
+            `await`, after which the hook's cleanup runs to its end. Tasks the hook starts itself are not claimed.
+            """
+            claim_run_work_task()
+            return await _outside_attempts(wrap_awaitable)
+
         with ctx.deps.cancellation.running_work():
-            wrap = ScopedTask(_claimed_wrap(wrap_awaitable))
+            wrap = ScopedTask(claimed_wrap())
 
         # Wait for handler to start or wrap to complete (short-circuit).
         # If outer cancellation arrives during this wait, drain both tasks before re-raising
