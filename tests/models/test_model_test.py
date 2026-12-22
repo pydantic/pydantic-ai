@@ -638,72 +638,6 @@ def test_json_schema_test_data_min_properties_property_names_exhausted():
     assert _JsonSchemaTestData(schema).generate() == {'r': 0}
 
 
-def test_json_schema_test_data_min_properties_property_names_min_length_zero():
-    """`minLength: 0` in `propertyNames` still generates distinct keys until `minProperties` holds.
-
-    The zero bound counts however the key schema reaches it: directly, through a `$ref`, or through `allOf`.
-
-    Generator-level: the `$ref` and `allOf` key schemas are hand-written JSON Schema no Pydantic dict type
-    emits, so no public-API or VCR test reaches them.
-    """
-    cases: list[JsonSchema] = [
-        {
-            'type': 'object',
-            'minProperties': 2,
-            'propertyNames': {'type': 'string', 'minLength': 0},
-            'additionalProperties': {'type': 'integer'},
-        },
-        {
-            'type': 'object',
-            'minProperties': 2,
-            'propertyNames': {'$ref': '#/$defs/Key'},
-            'additionalProperties': {'type': 'integer'},
-            '$defs': {'Key': {'type': 'string', 'minLength': 0}},
-        },
-        {
-            'type': 'object',
-            'minProperties': 2,
-            'propertyNames': {'type': 'string', 'allOf': [{'minLength': 0}]},
-            'additionalProperties': {'type': 'integer'},
-        },
-        {
-            'type': 'object',
-            'minProperties': 2,
-            'propertyNames': {'$ref': '#/$defs/Key'},
-            'additionalProperties': {'type': 'integer'},
-            '$defs': {'Key': {'$ref': '#/$defs/Other'}, 'Other': {'type': 'string', 'minLength': 0}},
-        },
-        {
-            'type': 'object',
-            'minProperties': 2,
-            'propertyNames': {'$ref': '#/$defs/Key'},
-            'additionalProperties': {'type': 'integer'},
-            '$defs': {'Key': {'type': 'string', 'allOf': [{'minLength': 0}]}},
-        },
-        {
-            'type': 'object',
-            'minProperties': 2,
-            'propertyNames': {'anyOf': [{'type': 'string', 'minLength': 0}]},
-            'additionalProperties': {'type': 'integer'},
-        },
-        {
-            'type': 'object',
-            'minProperties': 2,
-            'propertyNames': {'$ref': '#/$defs/Key'},
-            'additionalProperties': {'type': 'integer'},
-            '$defs': {'Key': {'anyOf': [{'type': 'string', 'minLength': 0}]}},
-        },
-        {
-            'type': 'object',
-            'minProperties': 2,
-            'propertyNames': {'anyOf': [True, {'type': 'string', 'minLength': 0}]},
-            'additionalProperties': {'type': 'integer'},
-        },
-    ]
-    for schema in cases:
-        assert _JsonSchemaTestData(schema).generate() == {'a': 0, 'b': 0}
-
-
 def test_json_schema_test_data_property_names_single_add_uses_declared_keys():
     """The single-add path skips keys declared properties already use, and stops when none is left.
 
@@ -728,56 +662,12 @@ def test_json_schema_test_data_property_names_single_add_uses_declared_keys():
     assert _JsonSchemaTestData(optional_taken).generate() == {'b': 0}
 
 
-def test_json_schema_test_data_property_names_false_generates_no_key():
-    """A boolean `false` `propertyNames` generates no additional key at either call site.
+def test_json_schema_test_data_property_names_const_and_legacy_fallback():
+    """A `const` key schema generates its key; schemas outside enum/const/format keep the legacy key.
 
-    Generator-level: Pydantic emits no boolean `propertyNames` for a dict type, so no public-API or VCR test
-    reaches this.
-    """
-    single: JsonSchema = {
-        'type': 'object',
-        'propertyNames': False,
-        'additionalProperties': {'type': 'integer'},
-    }
-    assert _JsonSchemaTestData(single).generate() == {}
-
-    fill: JsonSchema = {
-        'type': 'object',
-        'minProperties': 2,
-        'propertyNames': False,
-        'additionalProperties': {'type': 'integer'},
-    }
-    assert _JsonSchemaTestData(fill).generate() == {}
-
-
-def test_json_schema_test_data_min_properties_property_names_additional_absent_or_closed():
-    """The `minProperties` fill honours usable `propertyNames` with no `additionalProperties`, or a closed object.
-
-    Generator-level: Pydantic emits neither combination for a dict type, so no public-API or VCR test reaches
-    them; the closed case pins that the fill stops instead of generating keys the schema forbids.
-    """
-    absent: JsonSchema = {
-        'type': 'object',
-        'minProperties': 2,
-        'propertyNames': {'enum': ['r', 'b']},
-    }
-    assert _JsonSchemaTestData(absent).generate() == {'r': 'a', 'b': 'a'}
-
-    closed: JsonSchema = {
-        'type': 'object',
-        'minProperties': 2,
-        'properties': {'a': {'type': 'integer'}},
-        'propertyNames': {'enum': ['r', 'b']},
-        'additionalProperties': False,
-    }
-    assert _JsonSchemaTestData(closed).generate() == {'a': 0}
-
-
-def test_json_schema_test_data_min_properties_property_names_const_max_length_examples_anyof():
-    """`const`, `maxLength`, `examples` and `anyOf` key schemas generate valid keys through the fill.
-
-    The `anyOf` case pins the seed search reaching a later branch when earlier branches repeat a used key.
-    Generator-level: pins the exact keys for these key-schema kinds, which a VCR test would not assert.
+    Generator-level: pins the exact keys for the `const` kind and the scope boundary (unresolvable or
+    non-dict `$ref`, non-str `$ref`, and a `pattern` schema), which a VCR test would not assert; these
+    hand-written schemas cannot come from a Pydantic dict type.
     """
     const_schema: JsonSchema = {
         'type': 'object',
@@ -787,57 +677,11 @@ def test_json_schema_test_data_min_properties_property_names_const_max_length_ex
     }
     assert _JsonSchemaTestData(const_schema).generate() == {'r': 0}
 
-    max_length_schema: JsonSchema = {
-        'type': 'object',
-        'minProperties': 2,
-        'propertyNames': {'type': 'string', 'maxLength': 1},
-        'additionalProperties': {'type': 'integer'},
-    }
-    assert _JsonSchemaTestData(max_length_schema).generate() == {'a': 0, 'b': 0}
-
-    examples_schema: JsonSchema = {
-        'type': 'object',
-        'minProperties': 2,
-        'propertyNames': {'examples': ['a', 'b']},
-        'additionalProperties': {'type': 'integer'},
-    }
-    assert _JsonSchemaTestData(examples_schema).generate() == {'a': 0, 'b': 0}
-
-    any_of_schema: JsonSchema = {
-        'type': 'object',
-        'minProperties': 2,
-        'propertyNames': {'anyOf': [{'const': 'a'}, {'const': 'a'}, {'enum': ['a', 'b']}]},
-        'additionalProperties': {'type': 'integer'},
-    }
-    assert _JsonSchemaTestData(any_of_schema).generate() == {'a': 0, 'b': 0}
-
-
-def test_json_schema_test_data_property_names_unsupported_keyword_keeps_legacy_key():
-    """Generation that cannot honour `propertyNames` keeps the legacy key.
-
-    That covers a keyword generation ignores (`pattern`, `not`, `oneOf`), directly or through a `$ref`, a `$ref`
-    that does not resolve, resolves to a non-dict, or cycles. The legacy key satisfies these schemas, where the
-    generated one-character key would not, so a run that passed before must not newly crash.
-
-    Generator-level: these hand-written schemas cannot come from a Pydantic model or a provider exchange, so
-    no public-API or VCR test reaches them.
-    """
-    cases: list[JsonSchema] = [
+    legacy_cases: list[JsonSchema] = [
         {
             'type': 'object',
             'propertyNames': {'type': 'string', 'pattern': '^ad'},
             'additionalProperties': {'type': 'integer'},
-        },
-        {
-            'type': 'object',
-            'propertyNames': {'type': 'string', 'not': {'pattern': '^a$'}},
-            'additionalProperties': {'type': 'integer'},
-        },
-        {
-            'type': 'object',
-            'propertyNames': {'$ref': '#/$defs/Key'},
-            'additionalProperties': {'type': 'integer'},
-            '$defs': {'Key': {'type': 'string', 'pattern': '^ad'}},
         },
         {
             'type': 'object',
@@ -848,41 +692,16 @@ def test_json_schema_test_data_property_names_unsupported_keyword_keeps_legacy_k
             'type': 'object',
             'propertyNames': {'$ref': '#/$defs/Key'},
             'additionalProperties': {'type': 'integer'},
-            '$defs': {'Key': {'$ref': '#/$defs/Other'}, 'Other': {'type': 'string', 'pattern': '^ad'}},
-        },
-        {
-            'type': 'object',
-            'propertyNames': {'type': 'string', 'allOf': [{'pattern': '^ad'}]},
-            'additionalProperties': {'type': 'integer'},
-        },
-        {
-            'type': 'object',
-            'propertyNames': {'oneOf': [{'minLength': 10, 'maxLength': 20}]},
-            'additionalProperties': {'type': 'integer'},
-        },
-        {
-            'type': 'object',
-            'propertyNames': {'$ref': '#/$defs/Key'},
-            'additionalProperties': {'type': 'integer'},
             '$defs': {'Key': True},
         },
         {
             'type': 'object',
-            'propertyNames': {'$ref': '#/$defs/Key'},
+            'propertyNames': {'$ref': 123},
             'additionalProperties': {'type': 'integer'},
-            '$defs': {'Key': {'$ref': '#/$defs/Key'}},
         },
     ]
-    for schema in cases:
+    for schema in legacy_cases:
         assert _JsonSchemaTestData(schema).generate() == {'additionalProperty': 0}
-
-    fill_schema: JsonSchema = {
-        'type': 'object',
-        'minProperties': 2,
-        'propertyNames': {'type': 'string', 'pattern': '^ad'},
-        'additionalProperties': {'type': 'integer'},
-    }
-    assert _JsonSchemaTestData(fill_schema).generate() == {'additionalProperty': 0, 'additionalProperty_1': 0}
 
 
 def test_json_schema_test_data_equal_inclusive_bounds():

@@ -717,8 +717,6 @@ class _JsonSchemaTestData:
                 while add_prop_key in data:
                     add_prop_key += '_'
                 data[add_prop_key] = self._gen_any(addition_props)
-            elif property_names is False:
-                pass
             else:
                 self._add_generated_property(data, data.keys() | properties.keys(), addition_props, property_names)
 
@@ -731,112 +729,25 @@ class _JsonSchemaTestData:
         )
         return data
 
-    def _usable_property_names(self, property_names: object) -> dict[str, Any] | Literal[False] | None:
+    def _usable_property_names(self, property_names: object) -> dict[str, Any] | None:
         """`propertyNames` to generate keys from, or `None` to keep the legacy key.
 
-        `False` (no property name validates) comes back as `False`, so no key is generated at all. A schema
-        using a keyword generation ignores (`pattern`, `not`, `oneOf`), directly or through a `$ref`, keeps the
-        legacy key, as does a schema with a `$ref` that does not resolve, resolves to a non-dict, or cycles, so
-        a run that passed with it does not newly crash on a generated key.
+        Only schemas generation can honour generate keys: an `enum`, a `const`, or a `format`, directly or
+        through one `$ref` (as Pydantic renders an enum key type). Anything else keeps the legacy key, exactly
+        as before this support existed, so a run that passed with it does not newly crash on a generated key.
         """
-        if property_names is False:
-            return False
-        if not _utils.is_str_dict(property_names) or self._uses_unsupported_keyword(property_names):
+        if not _utils.is_str_dict(property_names):
             return None
-        return property_names
-
-    def _uses_unsupported_keyword(self, schema: object) -> bool:
-        """Whether `schema` uses `pattern`, `not` or `oneOf` anywhere, resolving `$ref`s along the way.
-
-        A `$ref` that does not resolve, resolves to a non-dict, or cycles also counts, so its legacy key is kept.
-        """
-        seen_refs: set[str] = set()
-        pending: list[object] = [schema]
-        while pending:
-            unsupported, children = self._walk_node(pending.pop(), seen_refs)
-            if unsupported:
-                return True
-            pending.extend(children)
-        return False
-
-    def _walk_node(self, node: object, seen_refs: set[str]) -> tuple[bool, list[object]]:
-        """One walk node's unsupported flag and the child nodes it contributes."""
-        if _utils.is_list(node):
-            return False, list(node)
-        if not _utils.is_str_dict(node):
-            return False, []
-        if {'pattern', 'not', 'oneOf'} & node.keys():
-            return True, []
-        children: list[object] = list(node.values())
-        ref = node.get('$ref')
-        if isinstance(ref, str):
-            unsupported, resolved = self._ref_walk_target(ref, seen_refs)
-            if unsupported:
-                return True, []
-            children.append(resolved)
-        return False, children
-
-    def _ref_walk_target(self, ref: str, seen_refs: set[str]) -> tuple[bool, dict[str, Any] | None]:
-        """Walk one `$ref`: whether it makes the schema unsupported, and its dict target when usable."""
-        if ref in seen_refs:
-            return True, None
-        seen_refs.add(ref)
-        resolved = self._resolved_dict_ref(ref)
-        return resolved is None, resolved
-
-    def _resolved_dict_ref(self, ref: str) -> dict[str, Any] | None:
-        """The dict a `$ref` resolves to, or `None` when it does not resolve to one."""
-        try:
-            resolved = self._resolve_ref(ref)
-        except (KeyError, TypeError):
+        if (ref := property_names.get('$ref')) and isinstance(ref, str):
+            try:
+                property_names = self._resolve_ref(ref)
+            except (KeyError, TypeError):
+                return None
+        if not _utils.is_str_dict(property_names):
             return None
-        return resolved if _utils.is_str_dict(resolved) else None
-
-    def _key_generation_schema(self, property_names: dict[str, Any]) -> dict[str, Any]:
-        """The schema generation reads for a key, with `minLength: 0` dropped wherever it lands.
-
-        `minLength: 0` generates `''` for every seed, so keys never differ; dropping it lets the seed pick a
-        character. Combinators resolve the way `_gen_any` resolves them (`allOf` merged, `$ref` chain followed,
-        each `anyOf` member prepared), looping because a resolution can expose the next combinator.
-        """
-        schema: dict[str, Any] = {'type': 'string', **property_names}
-        seen_refs: set[str] = set()
-        while True:
-            if _utils.is_list(all_of := schema.get('allOf')) and all_of:
-                schema = self._merge_all_of(schema, all_of)
-                continue
-            if (ref := schema.get('$ref')) and isinstance(ref, str) and ref not in seen_refs:
-                seen_refs.add(ref)
-                resolved = self._resolve_ref(ref)
-                schema = {**schema, **resolved}
-                if '$ref' not in resolved:
-                    del schema['$ref']
-                continue
-            break
-        if _utils.is_list(any_of := schema.get('anyOf')) and any_of:
-            schema = {**schema, 'anyOf': [self._prepared_any_of_member(member) for member in any_of]}
-        if schema.get('minLength') == 0:
-            del schema['minLength']
-        return schema
-
-    def _prepared_any_of_member(self, member: object) -> object:
-        """An `anyOf` member with its own combinators resolved the same way, or the member itself when not a dict."""
-        return self._key_generation_schema(member) if _utils.is_str_dict(member) else member
-
-    def _key_attempts(self, key_schema: dict[str, Any], used_count: int) -> int:
-        """Seed attempts one key search gets: enough to pass every used name and reach every branch.
-
-        Generation picks by seed within a branch (`anyOf` members, `enum`/`examples` values), so a search
-        bounded only by the used names can stop before a branch that yields an unused key is ever tried.
-        Consecutive seeds cycle branch and value picks together, so the bound multiplies by the widest cycle.
-        """
-        factor = 1
-        if _utils.is_list(any_of := key_schema.get('anyOf')):
-            factor = max(factor, len(any_of))
-        for keyword in ('enum', 'examples'):
-            if _utils.is_list(values := key_schema.get(keyword)):
-                factor = max(factor, len(values))
-        return (used_count + 1) * factor
+        if 'enum' in property_names or 'const' in property_names or 'format' in property_names:
+            return property_names
+        return None
 
     def _add_generated_property(
         self,
@@ -846,13 +757,12 @@ class _JsonSchemaTestData:
         property_names: dict[str, Any],
     ) -> bool:
         """Add an additional property under a key satisfying `propertyNames`; `False` when no key is left."""
-        key_schema = self._key_generation_schema(property_names)
         seed = self.seed
         key: str | None = None
         try:
-            for offset in range(self._key_attempts(key_schema, len(used_property_names))):
+            for offset in range(len(used_property_names) + 1):
                 self.seed = seed + offset
-                candidate = str(self._gen_any(key_schema))
+                candidate = str(self._gen_any({'type': 'string', **property_names}))
                 if candidate not in used_property_names:
                     key = candidate
                     break
@@ -869,7 +779,7 @@ class _JsonSchemaTestData:
         properties: dict[str, Any],
         addition_props: dict[str, Any] | bool | None,
         min_properties: float,
-        property_names: dict[str, Any] | Literal[False] | None,
+        property_names: dict[str, Any] | None,
     ) -> None:
         """Add optional properties, then additional ones where the schema allows them, until `minProperties` holds.
 
@@ -884,8 +794,6 @@ class _JsonSchemaTestData:
             if (key := next(optional, None)) is not None:
                 data[key] = self._gen_any(properties[key])
             elif addition_props is False:
-                return
-            elif property_names is False:
                 return
             elif property_names is None:
                 while (key := f'additionalProperty_{next(numbers)}') in data or key in properties:
