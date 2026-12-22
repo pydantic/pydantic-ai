@@ -1695,7 +1695,7 @@ class TestMCPToolsetIntegration:
         """
         received: list[list[ModelMessage]] = []
 
-        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             received.append(messages)
             return ModelResponse(parts=[TextPart('hi')])
 
