@@ -84,7 +84,7 @@ async def test_elevenlabs_stream_with_timestamps(elevenlabs_api_key: str):
     assert result.usage.input_characters == 1
 
 
-async def test_elevenlabs_validation_and_format_warnings():
+async def test_elevenlabs_validation_and_cross_chunk_timestamps():
     """Not a VCR test: validation fails before any request and cross-chunk merge needs a hand-built NDJSON response."""
     model = ElevenLabsSpeechModel('eleven_flash_v2_5', provider=ElevenLabsProvider(api_key='test-key'))
 

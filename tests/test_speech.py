@@ -661,8 +661,10 @@ async def test_speech_core_edge_cases():
     other_model = TestSpeechModel('other')
     gen = SpeechGenerator(model)
     with gen.override(model=other_model):
-        assert gen._resolve_model() is other_model  # pyright: ignore[reportPrivateUsage]
-    assert gen._resolve_model() is model  # pyright: ignore[reportPrivateUsage]
+        assert (await gen.generate('Hi.')).model_name == 'other'
+    with gen.override():
+        assert (await gen.generate('Hi.')).model_name == model.model_name
+    assert (await gen.generate('Hi.')).model_name == model.model_name
     with pytest.raises(UserError, match='timeout'):
         await model.generate('Hi.', settings={'timeout': float('nan')})
     with pytest.raises(UserError, match='timeout'):
