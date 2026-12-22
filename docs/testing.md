@@ -30,7 +30,7 @@ The simplest and fastest way to exercise most of your application code is using 
     There's no ML or AI in `TestModel`, it's just plain old procedural Python code that tries to generate data that satisfies the JSON schema of a tool.
 
     The resulting data won't look pretty or relevant, but it should pass Pydantic's validation in most cases.
-    Recursive schemas are handled the same way: a schema that refers back to itself, such as a tree node with a list of child nodes, generates the smallest data that satisfies it, with recursive optional values left empty.
+    Recursive schemas are handled the same way: a schema that refers back to itself, such as a tree node with a list of child nodes, generates the smallest data that satisfies it — a recursive list or mapping is left empty, a recursive union member falls back to another branch, and a nullable recursive field becomes `null`.
     A schema with no finite instance — every branch recurses back into itself — raises a [`UserError`][pydantic_ai.exceptions.UserError] instead of generating data.
     It doesn't generate strings that match a `pattern`, or values that avoid what a `not` rejects, so such a field can get a value its schema rejects. A string `format` it doesn't know gets an ordinary string.
     If you want something more sophisticated, use [`FunctionModel`][pydantic_ai.models.function.FunctionModel] and write your own data generation logic.
