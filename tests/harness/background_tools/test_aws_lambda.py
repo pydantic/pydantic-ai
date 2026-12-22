@@ -51,5 +51,10 @@ def test_sequential_durable_run_keeps_tools_in_the_foreground() -> None:
         if isinstance(part, ToolReturnPart)
     ] == ['findings']
     assert ctx.step_names == snapshot(
-        ['a__model.request', 'a__function_toolset__<agent>.call_tool:research', 'a__model.request']
+        [
+            'pydantic_ai:patch:pydantic_ai:unit_usage',
+            'a__model.request',
+            'a__function_toolset__<agent>.call_tool:research',
+            'a__model.request',
+        ]
     )

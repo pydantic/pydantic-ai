@@ -25,6 +25,7 @@ def test_delegation_runs_in_a_step() -> None:
 
     assert run_durable(lambda: agent.run('go'), context=first).output == 'lead got: from the worker'
     assert first.step_names == [
+        'pydantic_ai:patch:pydantic_ai:unit_usage',
         'lead__model.request',
         'lead__function_toolset__sub_agents.call_tool:delegate_task',
         'lead__model.request',
@@ -49,7 +50,7 @@ def test_delegation_to_self_checkpoints_the_child_requests() -> None:
     first = FakeDurableContext()
 
     assert run_durable(lambda: agent.run('go'), context=first).output == 'lead got: from the child'
-    assert first.step_names == ['lead__model.request'] * 3
+    assert first.step_names == ['pydantic_ai:patch:pydantic_ai:unit_usage'] + ['lead__model.request'] * 3
     assert calls == ['lead', 'child', 'lead']
 
     calls.clear()
@@ -75,6 +76,7 @@ def test_delegation_to_self_alongside_other_agents() -> None:
 
     assert run_durable(lambda: agent.run('go'), context=first).output == 'lead got: from the worker, from the child'
     assert first.step_names == [
+        'pydantic_ai:patch:pydantic_ai:unit_usage',
         'lead__model.request',
         'lead__capability__sub_agents.delegate',
         'lead__model.request',

@@ -50,6 +50,7 @@ async def test_delegation_runs_in_a_step(absurd: AsyncAbsurd) -> None:
     async with running_task_context(absurd) as ctx:
         assert (await agent.run('go')).output == 'lead got: from the worker'
     assert list(await checkpoints(absurd, ctx.task_id)) == [
+        'pydantic_ai:patch:pydantic_ai:unit_usage',
         'lead__model.request',
         'lead__function_toolset__sub_agents.call_tool:delegate_task',
         'lead__model.request#2',
@@ -74,6 +75,7 @@ async def test_delegation_to_self_replays_the_child_requests(absurd: AsyncAbsurd
     async with running_task_context(absurd) as ctx:
         assert (await agent.run('go')).output == 'lead got: from the child'
     assert list(await checkpoints(absurd, ctx.task_id)) == [
+        'pydantic_ai:patch:pydantic_ai:unit_usage',
         'lead__model.request',
         'lead__model.request#2',
         'lead__model.request#3',
@@ -101,6 +103,7 @@ async def test_delegation_to_self_alongside_other_agents(absurd: AsyncAbsurd) ->
     async with running_task_context(absurd) as ctx:
         assert (await agent.run('go')).output == 'lead got: from the worker, from the child'
     assert list(await checkpoints(absurd, ctx.task_id)) == [
+        'pydantic_ai:patch:pydantic_ai:unit_usage',
         'lead__model.request',
         'lead__capability__sub_agents.delegate',
         'lead__model.request#2',
@@ -135,8 +138,16 @@ async def test_over_budget_refusal_replays_on_the_path_the_task_was_recorded_on(
         ],
     )
     unit = 'lead__function_toolset__sub_agents.call_tool:delegate_task'
-    old_path = ['lead__model.request', unit, 'lead__model.request#2', f'{unit}#2', 'lead__model.request#3']
+    old_path = [
+        'pydantic_ai:patch:pydantic_ai:unit_usage',
+        'lead__model.request',
+        unit,
+        'lead__model.request#2',
+        f'{unit}#2',
+        'lead__model.request#3',
+    ]
     marker = f'pydantic_ai:patch:{_REFUSAL_PATCH}'
+    unit_marker = 'pydantic_ai:patch:pydantic_ai:unit_usage'
 
     with monkeypatch.context() as before:
         _before_the_refusal_patch(before)
@@ -152,13 +163,13 @@ async def test_over_budget_refusal_replays_on_the_path_the_task_was_recorded_on(
     assert calls == []
     replayed = await checkpoints(absurd, old.task_id)
     assert replayed[marker] is False
-    assert [name for name in replayed if name != marker] == old_path
+    assert [name for name in replayed if name not in (marker, unit_marker)] == old_path[1:]
 
     async with running_task_context(absurd, 'new') as new:
         assert (await agent.run('go')).output == output
     stored = await checkpoints(absurd, new.task_id)
     assert stored[marker] is True
-    assert [name for name in stored if name != marker] == [
+    assert [name for name in stored if name not in (marker, unit_marker)] == [
         'lead__model.request',
         unit,
         'lead__model.request#2',
@@ -195,13 +206,18 @@ async def test_over_budget_call_after_the_upgrade_refuses_in_its_own_unit_on_the
     )
     unit = 'lead__function_toolset__sub_agents.call_tool:delegate_task'
     marker = f'pydantic_ai:patch:{_REFUSAL_PATCH}'
+    unit_marker = 'pydantic_ai:patch:pydantic_ai:unit_usage'
 
     with monkeypatch.context() as before:
         _before_the_refusal_patch(before)
         async with running_task_context(absurd, 'old', max_attempts=3) as old:
             with pytest.raises(RuntimeError, match='worker lost'):
                 await agent.run('go')
-    assert list(await checkpoints(absurd, old.task_id)) == ['lead__model.request', unit]
+    assert list(await checkpoints(absurd, old.task_id)) == [
+        'pydantic_ai:patch:pydantic_ai:unit_usage',
+        'lead__model.request',
+        unit,
+    ]
     assert calls == ['lead', 'worker']
 
     calls.clear()
@@ -212,7 +228,7 @@ async def test_over_budget_call_after_the_upgrade_refuses_in_its_own_unit_on_the
     assert calls == ['lead', 'lead']
     stored = await checkpoints(absurd, old.task_id)
     assert stored[marker] is False
-    assert [name for name in stored if name != marker] == [
+    assert [name for name in stored if name not in (marker, unit_marker)] == [
         'lead__model.request',
         unit,
         'lead__model.request#2',

@@ -195,7 +195,10 @@ def _mcp_steps(toolset_id: str, *, instructions: bool = True) -> DurableSteps:
             *tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
         ),
         temporal=tuple(f'mcp_server__{toolset_id}__{operation}' for operation in operations),
-        aws_lambda=tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
+        aws_lambda=(
+            'pydantic_ai:patch:pydantic_ai:unit_usage',
+            *tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
+        ),
         absurd=tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
         pgtask=tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
     )
@@ -523,6 +526,7 @@ CASES: dict[str, CapabilityCase] = {
             prefect=(*('Capability: workspace.call',) * 8, 'Call Tool: list_skills', 'Call Tool: load_skill'),
             aws_lambda=(
                 LAMBDA_SKILLS_NAME_CLASH_STEP,
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 *('capability__workspace.call',) * 8,
                 'function_toolset__skills_lowered.call_tool:list_skills',
                 'function_toolset__skills_lowered.call_tool:load_skill',
@@ -566,6 +570,7 @@ CASES: dict[str, CapabilityCase] = {
                 'Call Tool: delete_memory',
             ),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__memory.load_snapshot',
                 'function_toolset__memory.call_tool:write_memory',
                 'function_toolset__memory.call_tool:read_memory',
@@ -668,6 +673,7 @@ CASES: dict[str, CapabilityCase] = {
                 'Capability: planning.read_plan',
             ),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__planning.read_plan',
                 'function_toolset__planning.call_tool:write_plan',
                 'capability__planning.read_plan',
@@ -728,6 +734,7 @@ CASES: dict[str, CapabilityCase] = {
                 *(f'Capability: spend_limits.{operation}' for operation in _SPEND_REQUEST),
             ),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
                 'function_toolset__spend.call_tool:get_spend',
                 *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
@@ -814,6 +821,7 @@ CASES: dict[str, CapabilityCase] = {
                 'Capability: step_persistence.append_event',
             ),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__step_persistence.registration_id',
                 'capability__step_persistence.register_run',
                 *('capability__step_persistence.append_event',) * 3,
@@ -891,7 +899,11 @@ CASES: dict[str, CapabilityCase] = {
             temporal=('toolset__echo__call_tool', 'capability__summarizing_compaction__summarize'),
             requests=('model.unprompted_request',),
             prefect=('Call Tool: echo', 'Capability: summarizing_compaction.summarize'),
-            aws_lambda=('function_toolset__echo.call_tool:echo', 'capability__summarizing_compaction.summarize'),
+            aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
+                'function_toolset__echo.call_tool:echo',
+                'capability__summarizing_compaction.summarize',
+            ),
             absurd=('function_toolset__echo.call_tool:echo', 'capability__summarizing_compaction.summarize'),
             pgtask=('function_toolset__echo.call_tool:echo', 'capability__summarizing_compaction.summarize'),
         ),
@@ -937,6 +949,7 @@ CASES: dict[str, CapabilityCase] = {
                 'Capability: computer_use.call',
             ),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__workspace.call',
                 'capability__computer_use.display_size',
                 'capability__computer_use.call',
@@ -997,6 +1010,7 @@ CASES: dict[str, CapabilityCase] = {
             temporal=('toolset__compact_on_request__call_tool', 'capability__summarizing_compaction__summarize'),
             prefect=('Call Tool: compact_context', 'Capability: summarizing_compaction.summarize'),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'function_toolset__compact_on_request.call_tool:compact_context',
                 'capability__summarizing_compaction.summarize',
             ),
@@ -1023,6 +1037,7 @@ CASES: dict[str, CapabilityCase] = {
             temporal=('toolset__prune_tool_results__call_tool',) * 2,
             prefect=('Call Tool: prune_tool_result',) * 2,
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'function_toolset__prune_tool_results.call_tool:prune_tool_result',
                 'function_toolset__prune_tool_results.call_tool:prune_tool_result',
             ),
@@ -1071,7 +1086,10 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__sub_agents.delegate',
             ),
             prefect=('Call Tool: delegate_task',),
-            aws_lambda=('function_toolset__sub_agents.call_tool:delegate_task',),
+            aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
+                'function_toolset__sub_agents.call_tool:delegate_task',
+            ),
             absurd=('function_toolset__sub_agents.call_tool:delegate_task',),
             pgtask=('function_toolset__sub_agents.call_tool:delegate_task',),
             requests=('sub_agents.helper',),
@@ -1115,7 +1133,10 @@ CASES: dict[str, CapabilityCase] = {
             ),
             temporal=('toolset__advisor__call_tool',),
             prefect=('Call Tool: advisor',),
-            aws_lambda=('function_toolset__advisor.call_tool:advisor',),
+            aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
+                'function_toolset__advisor.call_tool:advisor',
+            ),
             absurd=('function_toolset__advisor.call_tool:advisor',),
             pgtask=('function_toolset__advisor.call_tool:advisor',),
         ),
@@ -1190,7 +1211,11 @@ CASES: dict[str, CapabilityCase] = {
             ),
             temporal=('toolset__snapshot__call_tool', 'capability__convert_files__convert'),
             prefect=('Call Tool: snapshot', 'Capability: convert_files.convert'),
-            aws_lambda=('function_toolset__snapshot.call_tool:snapshot', 'capability__convert_files.convert'),
+            aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
+                'function_toolset__snapshot.call_tool:snapshot',
+                'capability__convert_files.convert',
+            ),
             absurd=('function_toolset__snapshot.call_tool:snapshot', 'capability__convert_files.convert'),
             pgtask=('function_toolset__snapshot.call_tool:snapshot', 'capability__convert_files.convert'),
         ),
@@ -1273,6 +1298,7 @@ CASES: dict[str, CapabilityCase] = {
             aws_lambda=(
                 'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
                 LAMBDA_SKILLS_NAME_CLASH_STEP,
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 *('capability__workspace.call',) * 3,
                 _NESTED_AUTHORITY_PATCH_UNIT,
                 *('capability__workspace.call',) * 6,
@@ -1377,6 +1403,7 @@ CASES: dict[str, CapabilityCase] = {
                 'Capability: freehand_transcript.write_transcript',
             ),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__workspace.call',
                 'capability__freehand_transcript.write_transcript',
                 'function_toolset__shell.call_tool:shell',
@@ -1515,6 +1542,7 @@ CASES: dict[str, CapabilityCase] = {
             temporal=('capability__workspace__call', *('toolset__file_system__call_tool',) * 2),
             prefect=('Capability: workspace.call', 'Call Tool: read_file', 'Call Tool: read_file'),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__workspace.call',
                 'function_toolset__file_system.call_tool:read_file',
                 'function_toolset__file_system.call_tool:read_file',
@@ -1591,6 +1619,7 @@ CASES: dict[str, CapabilityCase] = {
             temporal=(*('capability__workspace__call',) * 8, 'toolset__shell__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: write_file', 'Call Tool: run_command'),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__workspace.call',
                 'function_toolset__file_system.call_tool:write_file',
                 'function_toolset__shell.call_tool:run_command',
@@ -1618,7 +1647,10 @@ CASES: dict[str, CapabilityCase] = {
             dbos=(),
             temporal=('toolset__plan_mode__call_tool',),
             prefect=('Call Tool: exit_plan_mode',),
-            aws_lambda=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
+            aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
+                'function_toolset__plan_mode.call_tool:exit_plan_mode',
+            ),
             absurd=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
             pgtask=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
         ),
@@ -1630,7 +1662,10 @@ CASES: dict[str, CapabilityCase] = {
             dbos=(),
             temporal=('toolset__plan_mode__call_tool',),
             prefect=('Call Tool: exit_plan_mode',),
-            aws_lambda=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
+            aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
+                'function_toolset__plan_mode.call_tool:exit_plan_mode',
+            ),
             absurd=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
             pgtask=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
         ),
@@ -1681,6 +1716,7 @@ CASES: dict[str, CapabilityCase] = {
                 *('Capability: workspace.call',) * 10,
             ),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__workspace.call',
                 _NESTED_AUTHORITY_PATCH_UNIT,
                 *('capability__workspace.call',) * 15,
@@ -1771,7 +1807,11 @@ CASES: dict[str, CapabilityCase] = {
             temporal=('toolset__echo__call_tool', 'capability__trajectory_judge__evaluate'),
             requests=('trajectory_judge.evaluate',),
             prefect=('Call Tool: echo', 'Capability: trajectory_judge.evaluate'),
-            aws_lambda=('function_toolset__echo.call_tool:echo', 'capability__trajectory_judge.evaluate'),
+            aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
+                'function_toolset__echo.call_tool:echo',
+                'capability__trajectory_judge.evaluate',
+            ),
             absurd=('function_toolset__echo.call_tool:echo', 'capability__trajectory_judge.evaluate'),
             pgtask=('function_toolset__echo.call_tool:echo', 'capability__trajectory_judge.evaluate'),
         ),
@@ -1841,6 +1881,7 @@ CASES: dict[str, CapabilityCase] = {
                 'Call Tool: read_file',
             ),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__workspace.call',
                 'function_toolset__file_system.call_tool:write_file',
                 'function_toolset__file_system.call_tool:edit_file',
@@ -1888,6 +1929,7 @@ CASES: dict[str, CapabilityCase] = {
                 'external_event.ask_user_question.ask',
             ),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'function_toolset__ask_user.call_tool:ask_user_question',
                 'external_event.ask_user_question.ask',
             ),
@@ -1933,7 +1975,11 @@ CASES: dict[str, CapabilityCase] = {
             dbos=('DBOS.patch-pydantic_ai:unit_usage', *(_workspace_steps(2))),
             temporal=('capability__workspace__call', 'toolset__shell__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: run_command'),
-            aws_lambda=('capability__workspace.call', 'function_toolset__shell.call_tool:run_command'),
+            aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
+                'capability__workspace.call',
+                'function_toolset__shell.call_tool:run_command',
+            ),
             absurd=('capability__workspace.call', 'function_toolset__shell.call_tool:run_command'),
             pgtask=('capability__workspace.call', 'function_toolset__shell.call_tool:run_command'),
         ),
@@ -2004,6 +2050,7 @@ CASES: dict[str, CapabilityCase] = {
                 'Call Tool: disable_authored_capability',
             ),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__workspace.call',
                 'capability__capability_creation.absolute_directory',
                 'capability__workspace.call',
@@ -2129,6 +2176,7 @@ CASES: dict[str, CapabilityCase] = {
                 'Capability: dynamic_output.deactivate',
             ),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'capability__workspace.call',
                 'capability__dynamic_output.absolute_directory',
                 'capability__workspace.call',
@@ -2203,7 +2251,11 @@ CASES: dict[str, CapabilityCase] = {
             dbos=('DBOS.patch-pydantic_ai:unit_usage', *(_workspace_steps(2))),
             temporal=('capability__workspace__call', 'toolset__pydantic_ai_docs__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: read_pyai_docs'),
-            aws_lambda=('capability__workspace.call', 'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs'),
+            aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
+                'capability__workspace.call',
+                'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs',
+            ),
             absurd=('capability__workspace.call', 'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs'),
             pgtask=('capability__workspace.call', 'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs'),
         ),
@@ -2234,7 +2286,11 @@ CASES: dict[str, CapabilityCase] = {
             dbos=('DBOS.patch-pydantic_ai:unit_usage', *(_workspace_steps(2))),
             temporal=('capability__workspace__call', 'toolset__macroscope__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: run_macroscope_review'),
-            aws_lambda=('capability__workspace.call', 'function_toolset__macroscope.call_tool:run_macroscope_review'),
+            aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
+                'capability__workspace.call',
+                'function_toolset__macroscope.call_tool:run_macroscope_review',
+            ),
             absurd=('capability__workspace.call', 'function_toolset__macroscope.call_tool:run_macroscope_review'),
             pgtask=('capability__workspace.call', 'function_toolset__macroscope.call_tool:run_macroscope_review'),
         ),
@@ -2256,7 +2312,10 @@ CASES: dict[str, CapabilityCase] = {
             ),
             temporal=('toolset__localstack__call_tool',),
             prefect=('Call Tool: aws_cli',),
-            aws_lambda=('function_toolset__localstack.call_tool:aws_cli',),
+            aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
+                'function_toolset__localstack.call_tool:aws_cli',
+            ),
             absurd=('function_toolset__localstack.call_tool:aws_cli',),
             pgtask=('function_toolset__localstack.call_tool:aws_cli',),
         ),
@@ -2368,7 +2427,11 @@ CASES: dict[str, CapabilityCase] = {
             dbos=('DBOS.patch-pydantic_ai:unit_usage', *_workspace_steps(6), 'capability__smart_search.judge'),
             temporal=('capability__workspace__call', 'toolset__smart_search__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: smart_search'),
-            aws_lambda=('capability__workspace.call', 'function_toolset__smart_search.call_tool:smart_search'),
+            aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
+                'capability__workspace.call',
+                'function_toolset__smart_search.call_tool:smart_search',
+            ),
             absurd=('capability__workspace.call', 'function_toolset__smart_search.call_tool:smart_search'),
             pgtask=('capability__workspace.call', 'function_toolset__smart_search.call_tool:smart_search'),
         ),
@@ -2407,6 +2470,7 @@ CASES: dict[str, CapabilityCase] = {
             requests=('work_log.read[1:]', 'work_log.read[1:2]'),
             prefect=('Call Tool: search_work_log', 'Call Tool: read_work_log', 'Capability: work_log.append'),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'function_toolset__work_log.call_tool:search_work_log',
                 'function_toolset__work_log.call_tool:read_work_log',
                 'capability__work_log.append',
@@ -2441,7 +2505,10 @@ CASES: dict[str, CapabilityCase] = {
             ),
             temporal=('toolset__conversation-search__call_tool',),
             prefect=('Call Tool: search_conversation_history',),
-            aws_lambda=('function_toolset__conversation-search.call_tool:search_conversation_history',),
+            aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
+                'function_toolset__conversation-search.call_tool:search_conversation_history',
+            ),
             absurd=('function_toolset__conversation-search.call_tool:search_conversation_history',),
             pgtask=('function_toolset__conversation-search.call_tool:search_conversation_history',),
         ),
@@ -2465,7 +2532,11 @@ CASES: dict[str, CapabilityCase] = {
             ),
             temporal=('toolset__exa_agent__call_tool', 'capability__exa_agent__resolve_run'),
             prefect=('Call Tool: exa_agent', 'Capability: exa_agent.resolve_run'),
-            aws_lambda=('function_toolset__exa_agent.call_tool:exa_agent', 'capability__exa_agent.resolve_run'),
+            aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
+                'function_toolset__exa_agent.call_tool:exa_agent',
+                'capability__exa_agent.resolve_run',
+            ),
             absurd=('function_toolset__exa_agent.call_tool:exa_agent', 'capability__exa_agent.resolve_run'),
             pgtask=('function_toolset__exa_agent.call_tool:exa_agent', 'capability__exa_agent.resolve_run'),
         ),
@@ -2506,6 +2577,7 @@ CASES: dict[str, CapabilityCase] = {
             temporal=('toolset__exa_search__call_tool',) * 3,
             prefect=('Call Tool: web_search', 'Call Tool: get_page', 'Call Tool: deep_search'),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'function_toolset__exa_search.call_tool:web_search',
                 'function_toolset__exa_search.call_tool:get_page',
                 'function_toolset__exa_search.call_tool:deep_search',
@@ -2553,6 +2625,7 @@ CASES: dict[str, CapabilityCase] = {
             temporal=('toolset__you_research__call_tool',) * 3,
             prefect=('Call Tool: answer', 'Call Tool: research', 'Call Tool: finance_research'),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'function_toolset__you_research.call_tool:answer',
                 'function_toolset__you_research.call_tool:research',
                 'function_toolset__you_research.call_tool:finance_research',
@@ -2590,6 +2663,7 @@ CASES: dict[str, CapabilityCase] = {
             temporal=('toolset__you_search__call_tool',) * 2,
             prefect=('Call Tool: web_search', 'Call Tool: get_page'),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'function_toolset__you_search.call_tool:web_search',
                 'function_toolset__you_search.call_tool:get_page',
             ),
@@ -2621,6 +2695,7 @@ CASES: dict[str, CapabilityCase] = {
             temporal=('toolset__firecrawl_search__call_tool',) * 2,
             prefect=('Call Tool: web_search', 'Call Tool: get_page'),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'function_toolset__firecrawl_search.call_tool:web_search',
                 'function_toolset__firecrawl_search.call_tool:get_page',
             ),
@@ -2660,6 +2735,7 @@ CASES: dict[str, CapabilityCase] = {
             temporal=('toolset__keenable_search__call_tool',) * 2,
             prefect=('Call Tool: web_search', 'Call Tool: get_page'),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai:unit_usage',
                 'function_toolset__keenable_search.call_tool:web_search',
                 'function_toolset__keenable_search.call_tool:get_page',
             ),

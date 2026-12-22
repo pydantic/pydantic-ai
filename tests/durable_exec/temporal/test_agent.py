@@ -109,7 +109,7 @@ from pydantic_ai.realtime import (
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
-from pydantic_ai.toolsets import DynamicToolset, PrefixedToolset
+from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolset, PrefixedToolset
 from pydantic_ai.toolsets.prepared import PreparedToolset
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import (
@@ -6139,6 +6139,73 @@ async def test_hand_written_usage_inside_an_activity_is_merged_back(client: Clie
             task_queue=TASK_QUEUE,
         )
     assert workflow_usage == snapshot(RunUsage(input_tokens=610, output_tokens=12, requests=4, tool_calls=1))
+
+
+async def _wrapper_delegate_tool(ctx: RunContext[None]) -> str:
+    result = await _usage_delegate_agent.run('delegate this', usage=ctx.usage)
+    return result.output
+
+
+class _AddsDelegateTool(AbstractCapability[None]):
+    """Adds a delegating tool in `get_wrapper_toolset`, in a toolset it builds anew each call."""
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        added = FunctionToolset([Tool(_wrapper_delegate_tool, name='delegate')], id='wrapper-delegate')
+        return CombinedToolset([toolset, added])
+
+
+wrapper_delegate_agent = Agent(
+    FunctionModel(_usage_delegation_model_fn),
+    name='wrapper_delegate_agent',
+    deps_type=type(None),
+    capabilities=[_AddsDelegateTool(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class WrapperDelegateWorkflow:
+    @workflow.run
+    async def run(self) -> RunUsage:
+        result = await wrapper_delegate_agent.run('delegate please')
+        return result.usage
+
+
+async def test_wrapper_toolset_leaf_usage_is_merged_back_from_activity(client: Client):
+    """A toolset a capability adds via `get_wrapper_toolset` asks the unit-usage patch at run start (#16262).
+
+    The agent has no construction toolsets and no bound operations, so only the wrapper leaf can make the run
+    ask `pydantic_ai:unit_usage` before `for_run`. The marker must precede the first scheduled activity: asked
+    only when the wrapper tool later runs, it would follow the model request's activity. The delegate's usage
+    merges back exactly as a construction toolset's does.
+    """
+    workflow_id = f'{WrapperDelegateWorkflow.__name__}-wrapper-leaf'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[WrapperDelegateWorkflow],
+        plugins=[AgentPlugin(wrapper_delegate_agent)],
+    ):
+        workflow_usage = await client.execute_workflow(
+            WrapperDelegateWorkflow.run,
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+        )
+        history = await client.get_workflow_handle(workflow_id).fetch_history()
+    assert workflow_usage == snapshot(RunUsage(input_tokens=110, output_tokens=12, requests=3, tool_calls=1))
+
+    marker_index = first_activity_index = None
+    for index, event in enumerate(history.events):
+        if event.HasField('marker_recorded_event_attributes') and (
+            event.marker_recorded_event_attributes.marker_name == 'core_patch'
+            and json.loads(event.marker_recorded_event_attributes.details['patch-data'].payloads[0].data)['id']
+            == 'pydantic_ai:unit_usage'
+        ):
+            marker_index = index
+        if first_activity_index is None and event.HasField('activity_task_scheduled_event_attributes'):
+            first_activity_index = index
+    assert marker_index is not None
+    assert first_activity_index is not None
+    assert marker_index < first_activity_index
 
 
 async def test_delegate_agent_usage_history_recorded_before_the_unit_patch_replays(

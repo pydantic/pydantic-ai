@@ -15,6 +15,10 @@ from collections.abc import AsyncGenerator
 from typing import Any
 
 import pytest
+
+# Skips only when `dbos` itself is missing, so an import below that a supported `dbos` version lacks fails loudly.
+pytest.importorskip('dbos')
+
 from dbos import DBOS, DBOSConfig, SetWorkflowID
 
 from pydantic_ai import Agent, RunContext

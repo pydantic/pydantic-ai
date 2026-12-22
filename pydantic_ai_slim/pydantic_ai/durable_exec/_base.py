@@ -2404,7 +2404,27 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         kinds = self._unit_usage_toolset_kinds(agent, key)
         if kinds is None:
             return True
-        return bool(kinds & self.engine_spec.wrapped_toolset_kinds)
+        if (wrapper_kinds := self._wrapper_toolset_kinds(key)) is None:
+            return True
+        return bool((kinds | wrapper_kinds) & self.engine_spec.wrapped_toolset_kinds)
+
+    def _wrapper_toolset_kinds(self, key: str | None) -> set[str] | None:
+        """Kinds of leaves capabilities add via `get_wrapper_toolset`, or `None` when one selects a child workflow.
+
+        Registered when the agent bound, before any run asks its replay patches. Empty on engines that do
+        not record wrapper leaves: there their tools run inline, outside durable units, so no unit records
+        usage for the patch to apply.
+        """
+        if not self._records_wrapper_toolset_leaves:
+            return set()
+        kinds: set[str] = set()
+        for ts_id in self._wrapper_toolset_leaf_ids:
+            leaf = self._toolsets_by_id[ts_id].wrapped
+            if isinstance(leaf, FunctionToolset) and key is not None and toolset_selects_child_workflow(leaf, key):
+                return None
+            if (kind := _unit_usage_leaf_kind(leaf, key)) is not None:
+                kinds.add(kind)
+        return kinds
 
     def _unit_usage_toolset_kinds(self, agent: AbstractAgent[Any, Any], key: str | None) -> set[str] | None:
         """Construction-toolset kinds needing the patch, or `None` when a leaf runs as a child workflow."""
