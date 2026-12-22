@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -22,6 +22,7 @@ from pydantic_ai.capabilities import (
     PrepareTools,
     ValidatedToolArgs,
     WrapperCapability,
+    on_event,
 )
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -43,7 +44,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
 )
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import AgentDepsT, RunContext, RunDurability, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
@@ -60,6 +61,7 @@ from pydantic_ai.workspaces import (
 from pydantic_ai_harness import DenyUnanswered
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
 from pydantic_ai_harness.sub_agents import (
+    DelegationFinishedEvent,
     DelegationTasks,
     ModelOption,
     SubAgent,
@@ -192,6 +194,17 @@ async def test_temporal_delegate_with_its_own_model_does_not_read_the_parent_mod
         TemporalRunContext[object](deps=None, tool_name='delegate_task'), 'worker', 'hello'
     )
     assert result == 'worker'
+
+
+@dataclass
+class _FinishedDelegations(AbstractCapability[object]):
+    """Records the outcome of each delegation that finished in the run it's on."""
+
+    outcomes: list[str] = field(default_factory=list[str])
+
+    @on_event(DelegationFinishedEvent)
+    async def _record(self, ctx: RunContext[object], event: DelegationFinishedEvent) -> None:
+        self.outcomes.append(event.outcome)
 
 
 def _endless_worker(name: str, *, sent: list[str] | None = None, tokens: int | None = None) -> Agent[None, str]:
@@ -895,7 +908,8 @@ class TestRunControls:
         usage = RunUsage()
         with pytest.raises(UsageLimitExceeded, match='request_limit of 6'):
             await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=6))
-        assert len(sent) == 5
+        # The children took turns, so each sent its request while the other's was in flight.
+        assert sent == ['a', 'b', 'a', 'b', 'a']
         assert usage.requests == 6
 
     async def test_child_with_no_request_limit_of_its_own_stops_at_the_parent_limit(self) -> None:
@@ -965,11 +979,20 @@ class TestRunControls:
         # The leaf reaches the middle delegate's own budget, not the top-level run's: the middle delegation stops
         # softly, and the top-level run carries on.
         leaf = _endless_worker('leaf')
+
+        async def middle_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if len(messages) == 1:
+                yield {0: DeltaToolCall(name='delegate_task', json_args='{"agent_name": "leaf", "task": "t"}')}
+                return
+            yield 'all done'  # pragma: no cover - the leaf's delegation stops the middle run
+
+        # A listener capability makes core stream the middle run, so its model streams.
+        finished = _FinishedDelegations()
         middle = Agent(
-            _delegate_then_finish('leaf'),
+            FunctionModel(stream_function=middle_stream),
             name='middle',
             deps_type=type(None),
-            capabilities=[SubAgents(agents=[SubAgent(leaf, usage_limits=UsageLimits(request_limit=50))])],
+            capabilities=[SubAgents(agents=[SubAgent(leaf, usage_limits=UsageLimits(request_limit=50))]), finished],
         )
         parent = Agent(
             _delegate_then_finish('middle'),
@@ -984,6 +1007,8 @@ class TestRunControls:
                 "Sub-agent 'middle' reached its usage budget. Treat this as a recoverable observation and decide from existing evidence."
             ]
         )
+        # The leaf's delegation didn't settle in the middle run: the limit it reached is the middle delegate's own.
+        assert finished.outcomes == []
         # The top-level run's two requests, the middle delegate's one and the two of the leaf's its budget left.
         assert usage.requests == 5
 
