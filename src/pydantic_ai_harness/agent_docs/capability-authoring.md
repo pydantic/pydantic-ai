@@ -225,7 +225,7 @@ A capability may be deferred (`defer_loading=True`), so it can be loaded mid-run
 | `before_run` | Once, as the run starts, for capabilities active then | Run-wide checks, not setup |
 | `wrap_run` | Once, around the whole run, for capabilities active when it starts | Wrapping the run (tracing, timing), not setup a mid-run load needs |
 | `on_activate` | Each activation, including a mid-run load | Setup that isn't a toolset |
-| `on_deactivate` | Run end, also on failure or cancellation, or when a per-step `DynamicCapability` drops it | Releasing what `on_activate` set up |
+| `on_deactivate` | Run end, also on failure or cancellation, or earlier when it's unloaded or a per-step `DynamicCapability` drops it | Releasing what `on_activate` set up |
 | `after_run` | After the run produces a result | Changing the result, not cleanup |
 | Owned toolset `__aenter__`/`__aexit__` | Before `on_activate` / after `on_deactivate` | Connections and processes the tools use. Overlapping runs can enter the same toolset. For shared resources, lock the entry count and resource changes, open on first entry and close on last exit. |
 

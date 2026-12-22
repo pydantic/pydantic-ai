@@ -2492,7 +2492,7 @@ Which hook to use for what:
 | [`before_run`][pydantic_ai.capabilities.AbstractCapability.before_run] | Once, as the run starts, for capabilities active then | Checks that concern the run as a whole. Not setup |
 | [`wrap_run`][pydantic_ai.capabilities.AbstractCapability.wrap_run] | Once, around the whole run, for capabilities active when it starts | Wrapping the run, such as tracing or timing it. Not setup a capability loaded mid-run needs |
 | [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] | Each time the capability becomes active, including when [loaded mid-run](on-demand.md#activation-hooks) | Setup that isn't a toolset: a client, a background task, a claim on a resource |
-| [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] | When the capability stops being active: at the end of the run, also if it fails or is cancelled, or when a [per-step `DynamicCapability`](on-demand.md#per-step) stops returning it | Releasing what `on_activate` set up |
+| [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] | When the capability stops being active: at the end of the run, also if it fails or is cancelled, or earlier when it's [unloaded](on-demand.md#unloading-from-code) or a [per-step `DynamicCapability`](on-demand.md#per-step) stops returning it | Releasing what `on_activate` set up |
 | [`after_run`][pydantic_ai.capabilities.AbstractCapability.after_run] | After the run produces a result | Changing the result. Not cleanup, as it's skipped when there's no result |
 | Owned toolset `__aenter__` and `__aexit__` | Entered before `on_activate`, exited after `on_deactivate` | Connections and processes the capability's tools use |
 
