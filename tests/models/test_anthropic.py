@@ -7273,7 +7273,7 @@ async def test_anthropic_schema_enforcement_failed_tool_call_is_not_executed(all
     agent = Agent(m)
 
     @agent.tool_plain
-    def lookup(value: str) -> str:
+    def lookup(value: str) -> str:  # pragma: no cover
         calls.append(value)
         return 'found'
 

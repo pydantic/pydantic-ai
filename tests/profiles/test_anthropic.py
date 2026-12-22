@@ -1318,10 +1318,10 @@ def test_opus_5_6_fast_speed_by_client_kind():
         token = 'test-token'
 
         @property
-        def expired(self) -> Literal[False]:
+        def expired(self) -> Literal[False]:  # pragma: no cover
             return False
 
-        def refresh(self, request: Any) -> None: ...
+        def refresh(self, request: Any) -> None: ...  # pragma: no cover
 
     google_cloud = AnthropicModel(
         'claude-opus-5-6',
