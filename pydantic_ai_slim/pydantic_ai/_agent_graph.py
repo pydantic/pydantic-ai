@@ -2178,7 +2178,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                 # deferred ones pause the run again.
                 index = last_response_index(messages)
                 assert index is not None  # `_answered_at_pause` found it.
-                await _record_unloads_before_resumed_calls(ctx)
+                await _record_changes_before_resumed_calls(ctx)
                 response, _ = await self._adopt_resumed_response(ctx, messages, index)
                 return CallToolsNode[DepsT, NodeRunEndT](response, _answered_calls=answered_at_pause)
             case _messages.ModelRequest() as request if self.user_prompt is None:
@@ -2245,7 +2245,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
             )
         index = len(messages) - 1
         if response.tool_calls:
-            await _record_unloads_before_resumed_calls(ctx)
+            await _record_changes_before_resumed_calls(ctx)
         response, run_context = await self._adopt_resumed_response(ctx, messages, index)
         if _after_model_request_skipped(response):
             # The run stopped before the response reached `after_model_request` (see
@@ -2365,7 +2365,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                     )
                 tool_call_results[part.tool_call_id] = 'skip'
 
-        await _record_unloads_before_resumed_calls(ctx)
+        await _record_changes_before_resumed_calls(ctx)
 
         # Skip ModelRequestNode and go directly to CallToolsNode
         return CallToolsNode[DepsT, NodeRunEndT](
@@ -7755,6 +7755,8 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
         response_output: tuple[str, list[_messages.BinaryContent]] | None = None,
         submitted: result.FinalResult[NodeRunEndT] | None = None,
     ) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
+        # What the application loaded or unloaded while the model was answering applies to the calls it answered with.
+        await _record_host_changes_before_calls(ctx)
         # Re-derive reveals now that the response is in history: a provider-side tool search
         # reveals a tool *inside* the response that goes on to call it, and the model saw that
         # schema before emitting the call. The step-start refresh ran before the response existed.
@@ -8414,25 +8416,53 @@ def _load_reveals(
     return reveals
 
 
-async def _record_unloads_before_resumed_calls(
+def _run_queue(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]]) -> _enqueue.PendingMessageQueue:
+    queue = ctx.state.pending_messages
+    assert isinstance(queue, _enqueue.PendingMessageQueue)  # `GraphAgentState.__post_init__` guarantees it
+    return queue
+
+
+async def _record_changes_before_resumed_calls(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
 ) -> None:
-    """Record the unloads `before_run` queued ahead of the calls of the history's last response a resumed run runs.
+    """Record the loads and unloads queued before a resumed run runs the calls of the history's last response.
 
     That's a run resumed with `deferred_tool_results`, or from a history that ends in a response with tool calls or in
     what a run that paused for them wrote after it. Those calls run before the run's first model request, which would
-    otherwise deliver the unloads, so a call approved, or made, before the application unloaded its capability would
-    still run. The unloads are recorded as those
-    queued as a run pauses are (see `_record_capability_unloads_at_end`): on a request after the paused response,
-    marked as part of the pause, with the withdrawal of the instructions they take out of scope and the removal of
-    the capability's tools. The calls' tools are then resolved without the capability, so they're refused. Loads
-    queued in `before_run` stay queued for the first request.
+    otherwise deliver the changes, so a call approved, or made, before the application unloaded its capability would
+    still run, and one the application loaded a guard for, from `before_run` or with `AgentRun.load_capability`, would
+    run without it. Everything queued so far comes from there.
     """
-    queue = ctx.state.pending_messages
-    assert isinstance(queue, _enqueue.PendingMessageQueue)
-    if not (unloads := queue.pop_capability_unloads()):
+    await _record_capability_changes_before_calls(ctx, _run_queue(ctx).pop_capability_loads())
+
+
+async def _record_host_changes_before_calls(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]]) -> None:
+    """Record the loads and unloads `AgentRun.load_capability` and `unload_capability` queued since the request was prepared.
+
+    Before the calls of the response being handled run, so an application that loaded a guard while the model was
+    answering has it see them. Other loads stay queued for the next request. Once these are recorded, a call that
+    hasn't started yet when the application changes capabilities again is refused (see
+    `ToolManager._refuse_if_capabilities_changed`).
+    """
+    await _record_capability_changes_before_calls(ctx, _run_queue(ctx).pop_host_capability_changes())
+
+
+async def _record_capability_changes_before_calls(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
+    records: list[_enqueue.CapabilityLoadRecord],
+) -> None:
+    """Record capability loads and unloads ahead of the calls of the history's last response, which run next.
+
+    Recorded as those queued as a run pauses are (see `_record_capability_unloads_at_end`): on a request after the
+    response, marked as part of the pause, so a run restarted from it runs the calls again with the change. An unload
+    comes with the withdrawal of the instructions it takes out of scope and the removal of the capability's tools, a
+    load with the reveal of its tools; its instructions are stated on the next request, as for any load. The calls'
+    tools are then resolved again, so a call to an unloaded capability's tool is refused, and the capabilities that
+    became active activate before the calls run, so their tool hooks see them.
+    """
+    if not records:
         return
-    request = _messages.ModelRequest(parts=with_unload_withdrawals(ctx.state.message_history, unloads))
+    request = _messages.ModelRequest(parts=with_unload_withdrawals(ctx.state.message_history, records))
     fill_run_metadata(request, run_id=ctx.state.run_id, conversation_id=ctx.state.conversation_id)
     mark_deferred_pause(request)
     ctx.state.appended_messages.append(ctx.state.message_history, request)
@@ -8445,8 +8475,9 @@ async def _record_unloads_before_resumed_calls(
         max_retries=ctx.deps.tool_manager.default_max_retries,
     )
     ctx.deps.tool_manager = await ctx.deps.tool_manager.for_run_step(run_context)
-    await _record_prepared_tools_of_unloads(ctx, run_context, unloads, resolved=ctx.deps.tool_manager.tool_defs)
-    records = _reveal_tools_of_loads_before_run(ctx, request, unloads)
+    await _record_prepared_tools_of_unloads(ctx, run_context, records, resolved=ctx.deps.tool_manager.tool_defs)
+    records = _reveal_tools_of_loads_before_run(ctx, request, records)
+    await _deactivate_unloads(run_context, records)
     ctx.state.event_stream_buffer.extend(
         _messages.CapabilityLoadDeltaEvent(part=part)
         if isinstance(part, _messages.CapabilityLoadDeltaPart)
@@ -8524,6 +8555,8 @@ def _refresh_loaded_capability_ids(ctx: GraphRunContext[GraphAgentState, GraphAg
     # copies made via `replace(ctx, ...)`, so clear + update keeps them all in sync.
     ctx.deps.loaded_capability_ids.clear()
     ctx.deps.loaded_capability_ids.update(loaded_capability_ids)
+    # What `AgentRun.load_capability` answers against, from another thread than the one mutating the set above.
+    _run_queue(ctx).set_loaded_at_boundary(loaded_capability_ids)
 
 
 def _refresh_discovered_tool_names(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]]) -> None:

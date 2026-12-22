@@ -489,6 +489,13 @@ class PendingMessageQueue(list[PendingMessage]):
         # left them, until the unload records what that hook changed in them. Not pickled: an unload without them
         # resolves them again.
         self._unload_tool_defs: list[tuple[CapabilityLoadDeltaPart, list[ToolDefinition]]] = []
+        # The queued records `AgentRun.load_capability` and `AgentRun.unload_capability` made, by `id()`: the run applies
+        # them before the calls of the response it's handling, and refuses calls not yet started once one is queued
+        # after that. Held here rather than on the record, which reaches history; not pickled either.
+        self._host_records: dict[int, CapabilityLoadRecord] = {}
+        # The capabilities history loaded at the last step boundary, which the application's loads and unloads are
+        # answered against: the run's own set changes while a step runs, in another thread than theirs.
+        self._loaded_at_boundary: frozenset[str] = frozenset()
         self._closed = False
         self._lock = threading.Lock()
         self._on_append: list[Callable[[], None]] = []
@@ -582,39 +589,57 @@ class PendingMessageQueue(list[PendingMessage]):
         with self._lock:
             return not self._closed and set_pending_priority(self, enqueue_id, priority)
 
-    def append_capability_load(self, capability_id: str, records: Sequence[CapabilityLoadRecord]) -> bool:
+    def append_capability_load(
+        self, capability_id: str, records: Sequence[CapabilityLoadRecord], *, host: bool = False
+    ) -> bool:
         """Queue the records of a load of `capability_id`, delivered together with the next model request.
 
         Returns `False`, queueing nothing, if a load of `capability_id` is already queued. The check and the append
         happen under one lock, so parallel tool calls in worker threads can't both queue the same load.
+
+        With `host`, the load comes from `AgentRun.load_capability`, and is marked as the application's. It then
+        cancels a queued unload instead, and is `False` for a capability history loaded at the last step boundary.
         """
         with self._lock:
             if self._closed:
-                raise UserError('`ctx.load_capability()` is not available because the agent run has ended.')
-            if any(
-                isinstance(record, CapabilityLoadDeltaPart) and capability_id in record.loaded
-                for record in self._capability_loads
-            ):
+                caller = 'AgentRun' if host else 'ctx'
+                raise UserError(f'`{caller}.load_capability()` is not available because the agent run has ended.')
+            if host and self._drop_queued_unload(capability_id):
+                return True
+            if host and capability_id in self._loaded_at_boundary:
+                return False
+            if self._queued_record(capability_id, unload=False) is not None:
                 return False
             self._capability_loads.extend(records)
+            if host:
+                self._host_records.update((id(record), record) for record in records)
             return True
 
     def append_capability_unload(
-        self, capability_id: str, *, loaded: bool, reloadable: bool, tool_defs: Sequence[ToolDefinition] = ()
+        self,
+        capability_id: str,
+        *,
+        loaded: bool | None,
+        reloadable: bool,
+        tool_defs: Sequence[ToolDefinition] = (),
+        host: bool = False,
     ) -> bool:
         """Queue an unload of `capability_id`, delivered together with the next model request.
 
         It's recorded as a `CapabilityLoadDeltaPart` with `reloadable`, followed by a `ToolAvailabilityDeltaPart`
         removing the capability's tools, if it has any. `tool_defs` are the definitions the model was last
         given for those tools, from which the record's `_prepared_tools` is made before it reaches history (see
-        `take_unload_tool_defs`). `loaded` is whether history already loads it. A capability it doesn't load can only
+        `take_unload_tool_defs`). `loaded` is whether history already loads it, or `None` for whether it did at the
+        last step boundary. A capability it doesn't load can only
         have a load queued, which the unload cancels: the queued records are dropped, so the load never reaches
         history. Returns `False`, queueing nothing, if there's nothing to unload: it isn't loaded and has no load
-        queued, or its unload is already queued.
+        queued, or its unload is already queued. With `host`, the unload comes from `AgentRun.unload_capability`, and
+        is marked as the application's.
         """
         with self._lock:
             if self._closed:
-                raise UserError('`ctx.unload_capability()` is not available because the agent run has ended.')
+                caller = 'AgentRun' if host else 'ctx'
+                raise UserError(f'`{caller}.unload_capability()` is not available because the agent run has ended.')
             if self._queued_record(capability_id, unload=True) is not None:
                 return False
             if (index := self._queued_record(capability_id, unload=False)) is not None:
@@ -623,11 +648,14 @@ class PendingMessageQueue(list[PendingMessage]):
                 del self._capability_loads[
                     index : index + 1 + sum(isinstance(r, ToolAvailabilityDeltaPart) for r in reveal)
                 ]
+                self._forget_taken_host_records()
                 return True
-            if not loaded:
+            if not (capability_id in self._loaded_at_boundary if loaded is None else loaded):
                 return False
             record = CapabilityLoadDeltaPart(unloaded=[capability_id], reloadable=reloadable)
             self._capability_loads.append(record)
+            if host:
+                self._host_records[id(record)] = record
             if tool_defs:
                 self._unload_tool_defs.append((record, list(tool_defs)))
                 self._capability_loads.append(
@@ -653,16 +681,52 @@ class PendingMessageQueue(list[PendingMessage]):
     def cancel_capability_unload(self, capability_id: str) -> bool:
         """Drop the queued unload of `capability_id`, so a load of it that follows leaves it loaded, or return `False` if none is queued."""
         with self._lock:
-            if (index := self._queued_record(capability_id, unload=True)) is None:
-                return False
-            # The removal of its tools follows it, if it has one.
-            record = self._capability_loads[index]
-            self._unload_tool_defs = [entry for entry in self._unload_tool_defs if entry[0] is not record]
-            following = self._capability_loads[index + 1 : index + 2]
-            del self._capability_loads[
-                index : index + 1 + sum(isinstance(r, ToolAvailabilityDeltaPart) for r in following)
-            ]
-            return True
+            return self._drop_queued_unload(capability_id)
+
+    def _drop_queued_unload(self, capability_id: str) -> bool:
+        """`cancel_capability_unload`, for a caller that holds the lock."""
+        if (index := self._queued_record(capability_id, unload=True)) is None:
+            return False
+        # The removal of its tools follows it, if it has one.
+        record = self._capability_loads[index]
+        self._unload_tool_defs = [entry for entry in self._unload_tool_defs if entry[0] is not record]
+        following = self._capability_loads[index + 1 : index + 2]
+        del self._capability_loads[index : index + 1 + sum(isinstance(r, ToolAvailabilityDeltaPart) for r in following)]
+        self._forget_taken_host_records()
+        return True
+
+    def set_loaded_at_boundary(self, capability_ids: Iterable[str]) -> None:
+        """Record the capabilities history loads at a step boundary, which `host` loads and unloads are answered against."""
+        with self._lock:
+            self._loaded_at_boundary = frozenset(capability_ids)
+
+    def has_host_capability_changes(self) -> bool:
+        """Whether a load or unload from `AgentRun.load_capability` or `AgentRun.unload_capability` is queued."""
+        with self._lock:
+            return bool(self._host_records)
+
+    def pop_host_capability_changes(self) -> list[CapabilityLoadRecord]:
+        """Pop the queued loads and unloads the application made, leaving the others queued."""
+        with self._lock:
+            return self._take_records(lambda record: id(record) in self._host_records)
+
+    def _forget_taken_host_records(self) -> None:
+        """Forget the application's records no longer queued. The caller holds the lock."""
+        queued = {id(record) for record in self._capability_loads}
+        self._host_records = {key: record for key, record in self._host_records.items() if key in queued}
+
+    def _take_records(self, take: Callable[[CapabilityLoadDeltaPart], bool]) -> list[CapabilityLoadRecord]:
+        """Pop the queued records `take` selects, each with the tool change that follows it. The caller holds the lock."""
+        taken: list[CapabilityLoadRecord] = []
+        kept: list[CapabilityLoadRecord] = []
+        target = kept
+        for record in self._capability_loads:
+            if isinstance(record, CapabilityLoadDeltaPart):
+                target = taken if take(record) else kept
+            target.append(record)
+        self._capability_loads = kept
+        self._forget_taken_host_records()
+        return taken
 
     def _queued_record(self, capability_id: str, *, unload: bool) -> int | None:
         """The index of the queued record that unloads (or else loads) `capability_id`. The caller holds the lock."""
@@ -679,20 +743,13 @@ class PendingMessageQueue(list[PendingMessage]):
     def pop_capability_loads(self) -> list[CapabilityLoadRecord]:
         with self._lock:
             loads, self._capability_loads = self._capability_loads, []
+            self._host_records = {}
             return loads
 
     def pop_capability_unloads(self) -> list[CapabilityLoadRecord]:
         """Pop the queued unloads, each with the removal of its tools that follows it, leaving the loads queued."""
         with self._lock:
-            unloads: list[CapabilityLoadRecord] = []
-            loads: list[CapabilityLoadRecord] = []
-            target = loads
-            for record in self._capability_loads:
-                if isinstance(record, CapabilityLoadDeltaPart):
-                    target = unloads if record.unloaded else loads
-                target.append(record)
-            self._capability_loads = loads
-            return unloads
+            return self._take_records(lambda record: bool(record.unloaded))
 
     def drain_at_end(self) -> tuple[list[PendingMessage], list[PendingMessage]]:
         """Drain both priorities, or atomically close a queue with nothing that continues the run.

@@ -2580,6 +2580,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             registered_loaded_capability_ids(message_history, capabilities_dict) if message_history else set[str]()
         )
         discovered_tool_names = parse_discovered_tools(message_history) if message_history else set[str]()
+        # The first step boundary `AgentRun.load_capability` answers against, until the graph refreshes the set.
+        assert isinstance(state.pending_messages, _enqueue.PendingMessageQueue)
+        state.pending_messages.set_loaded_at_boundary(loaded_capability_ids)
 
         (
             model_used,

@@ -1,0 +1,678 @@
+"""Loading and unloading deferred capabilities from the application: `AgentRun.load_capability` and `unload_capability`.
+
+These public API tests use `FunctionModel` rather than VCR: they script the model's calls around changes the application
+makes between steps, before the first step, and from another thread while a step runs, and inspect the history, the
+requests and which calls a loaded capability's tool hooks see.
+"""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import pytest
+
+from pydantic_ai import Agent, CallToolsNode, ModelRequestNode, RunContext
+from pydantic_ai.agent import AgentRun
+from pydantic_ai.capabilities import AbstractCapability, Capability
+from pydantic_ai.exceptions import CallDeferred, UserError
+from pydantic_ai.messages import (
+    CapabilityLoadDeltaPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    SystemPromptPart,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
+
+from .restart_replay import MODEL_NAME, Cut, Turn, assert_restart_reproduces_every_request, restart_at
+
+_RULES = 'Check every call before it runs.'
+_REFUSAL = "The application changed the active capabilities, so this call wasn't run. Call it again."
+
+
+@dataclass
+class Guard(AbstractCapability[None]):
+    """A deferred capability with instructions, a `prepare_tools` and a `before_tool_execute`, which logs both."""
+
+    seen: list[str] = field(default_factory=list[str])
+    """The ids of the calls `before_tool_execute` saw."""
+    prepared_steps: list[int] = field(default_factory=list[int])
+    """The run steps `prepare_tools` ran for."""
+
+    def get_instructions(self) -> str:
+        return _RULES
+
+    async def prepare_tools(self, ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        self.prepared_steps.append(ctx.run_step)
+        return tool_defs
+
+    async def before_tool_execute(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        self.seen.append(call.tool_call_id)
+        return args
+
+
+def _guard(*, model_loadable: bool = False) -> Guard:
+    guard = Guard(id='guard', description='Guards tool calls.', defer_loading=True)
+    guard.model_loadable = model_loadable
+    return guard
+
+
+@dataclass
+class Model:
+    """A model that answers each request with the next response in `script`, then with text, and records requests."""
+
+    script: list[list[ToolCallPart]] = field(default_factory=list[list[ToolCallPart]])
+    seen: list[list[ModelMessage]] = field(default_factory=list[list[ModelMessage]])
+    """The messages each request sent the model."""
+    on_request: Callable[[int], None] | None = None
+    """Called with each request's index while the model answers it, as an application thread would act meanwhile."""
+
+    def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        index = len(self.seen)
+        self.seen.append(messages)
+        if self.on_request is not None:
+            self.on_request(index)
+        if index < len(self.script):
+            return ModelResponse(parts=list(self.script[index]))
+        return ModelResponse(parts=[TextPart('Done.')])
+
+
+def _call(tool_name: str, tool_call_id: str) -> ToolCallPart:
+    return ToolCallPart(tool_name, {}, tool_call_id=tool_call_id)
+
+
+def _texts(messages: list[ModelMessage]) -> list[str]:
+    """The text of each system and user prompt part `messages` sent the model."""
+    return [
+        str(part.content)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, SystemPromptPart | UserPromptPart)
+    ]
+
+
+def _states_rules(messages: list[ModelMessage]) -> bool:
+    return any(_RULES in text for text in _texts(messages))
+
+
+def _records(messages: list[ModelMessage]) -> list[CapabilityLoadDeltaPart]:
+    return [part for message in messages for part in message.parts if isinstance(part, CapabilityLoadDeltaPart)]
+
+
+def _is_pause_record(message: ModelMessage) -> bool:
+    return isinstance(message, ModelRequest) and (message.metadata or {}).get('__pydantic_ai__', {}).get(
+        'deferred_pause'
+    ) is True
+
+
+def _returns(messages: list[ModelMessage]) -> dict[str, Any]:
+    """The content of each tool return in `messages`, by tool call id, a refusal's included."""
+    return {
+        part.tool_call_id: part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+
+
+def _in_thread(action: Callable[[], object]) -> Any:
+    """Run `action` in another thread, as an application's UI thread would, and return what it returned."""
+    results: list[object] = []
+    thread = threading.Thread(target=lambda: results.append(action()))
+    thread.start()
+    thread.join()
+    return results[0]
+
+
+def _agent(model: Model, *capabilities: AbstractCapability[None]) -> Agent[None, str]:
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=list(capabilities))
+
+    @agent.tool_plain
+    def work() -> str:
+        """Do some work."""
+        return 'Worked.'
+
+    return agent
+
+
+async def test_a_load_between_steps_applies_on_the_next_request() -> None:
+    """A load between two steps of `iter()` is recorded on the next request, which states the capability's instructions."""
+    guard = _guard()
+    model = Model([[_call('work', 'c1')]])
+    async with _agent(model, guard).iter('Hello') as run:
+        node = run.next_node
+        while not isinstance(node, CallToolsNode):
+            node = await run.next(node)
+        node = await run.next(node)
+        assert isinstance(node, ModelRequestNode)
+        assert run.load_capability('guard') is True
+        # Already queued.
+        assert run.load_capability('guard') is False
+        node = await run.next(node)
+        # Loaded at the boundary the second request crossed.
+        assert run.load_capability('guard') is False
+        async for _ in run:
+            pass
+
+    assert [_states_rules(messages) for messages in model.seen] == [False, True]
+    assert guard.prepared_steps == [2]
+    # The call ran before the load, so the capability's hook never saw it.
+    assert guard.seen == []
+    messages = run.all_messages()
+    assert [type(message).__name__ for message in messages] == [
+        'ModelRequest',
+        'ModelResponse',
+        'ModelRequest',
+        'ModelResponse',
+    ]
+    second_request = messages[2]
+    assert isinstance(second_request, ModelRequest)
+    assert [type(part).__name__ for part in second_request.parts][:2] == ['ToolReturnPart', 'CapabilityLoadDeltaPart']
+    assert not _is_pause_record(second_request)
+
+
+async def test_a_load_before_the_first_step_applies_on_the_first_request() -> None:
+    guard = _guard()
+    model = Model()
+    async with _agent(model, guard).iter('Hello') as run:
+        assert run.load_capability(guard) is True
+        async for _ in run:
+            pass
+
+    assert [_states_rules(messages) for messages in model.seen] == [True]
+    assert _records(run.all_messages()) == [CapabilityLoadDeltaPart(loaded=['guard'])]
+
+
+async def test_a_load_from_another_thread_while_the_model_answers_guards_the_calls_it_answers_with() -> None:
+    """A load made while the model request runs is recorded before the response's calls run, which the hook then sees."""
+    guard = _guard()
+    holder: dict[str, AgentRun[None, str]] = {}
+    queued: list[bool] = []
+
+    def load_once(index: int) -> None:
+        if index == 0:
+            queued.append(_in_thread(lambda: holder['run'].load_capability('guard')))
+
+    model = Model([[_call('work', 'c1')]], on_request=load_once)
+    async with _agent(model, guard).iter('Hello') as run:
+        holder['run'] = run
+        async for _ in run:
+            pass
+
+    assert queued == [True]
+    assert guard.seen == ['c1']
+    messages = run.all_messages()
+    # Recorded right after the response, as part of the pause, ahead of the request holding the call's result.
+    assert _is_pause_record(messages[2])
+    assert _records([messages[2]]) == [CapabilityLoadDeltaPart(loaded=['guard'])]
+    assert _returns(messages) == {'c1': 'Worked.'}
+    # On the wire the two requests merge, with the call's result first, and the next request states the instructions.
+    sent = model.seen[1][-1]
+    assert isinstance(sent.parts[0], ToolReturnPart)
+    assert [_states_rules(messages) for messages in model.seen] == [False, True]
+
+
+async def test_a_load_queued_while_calls_run_refuses_the_calls_that_have_not_started() -> None:
+    """The running call finishes, the next one is refused, and the model's call again runs under the loaded guard."""
+    guard = _guard()
+    holder: dict[str, AgentRun[None, str]] = {}
+    second_runs: list[str] = []
+    model = Model([[_call('first', 'c1'), _call('second', 'c2')], [_call('second', 'c3')]])
+    agent = _agent(model, guard)
+
+    @agent.tool_plain(sequential=True)
+    def first() -> str:
+        """Run first."""
+        assert holder['run'].load_capability('guard') is True
+        return 'First done.'
+
+    @agent.tool_plain(sequential=True)
+    def second() -> str:
+        """Run second."""
+        second_runs.append('ran')
+        return 'Second done.'
+
+    async with agent.iter('Hello') as run:
+        holder['run'] = run
+        async for _ in run:
+            pass
+
+    returns = _returns(run.all_messages())
+    assert returns['c1'] == 'First done.'
+    assert _REFUSAL in str(returns['c2'])
+    assert returns['c3'] == 'Second done.'
+    assert second_runs == ['ran']
+    # Only the call made again ran under the guard, which the request that followed the refusal loaded.
+    assert guard.seen == ['c3']
+    assert [_states_rules(messages) for messages in model.seen] == [False, True, True]
+    assert run.result is not None and run.result.output == 'Done.'
+
+
+async def test_a_refused_call_does_not_use_up_the_tools_retries() -> None:
+    """The refusal isn't the call's fault, so a tool with no retries left is still asked for again."""
+    guard = _guard()
+    holder: dict[str, AgentRun[None, str]] = {}
+    model = Model([[_call('first', 'c1'), _call('second', 'c2')], [_call('second', 'c3')]])
+    agent = _agent(model, guard)
+
+    @agent.tool_plain(sequential=True)
+    def first() -> str:
+        """Run first."""
+        holder['run'].load_capability('guard')
+        return 'First done.'
+
+    @agent.tool_plain(sequential=True, retries=0)
+    def second() -> str:
+        """Run second."""
+        return 'Second done.'
+
+    async with agent.iter('Hello') as run:
+        holder['run'] = run
+        async for _ in run:
+            pass
+
+    assert _returns(run.all_messages())['c3'] == 'Second done.'
+
+
+@dataclass
+class _Loader(AbstractCapability[None]):
+    """Loads `guard` from `before_run` when `switch['on']`, unless the application unloaded it since."""
+
+    switch: dict[str, bool] = field(default_factory=dict[str, bool])
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        if self.switch.get('on') and 'guard' not in ctx.unloaded_capability_ids:
+            ctx.load_capability('guard')
+
+
+def _plain_agent(model: Model, guard: Guard, switch: dict[str, bool]) -> Agent[None, str | DeferredToolRequests]:
+    agent = Agent[None, str | DeferredToolRequests](
+        FunctionModel(model),
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[guard, _Loader(switch=switch)],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        """Delete everything."""
+        return 'Deleted.'
+
+    @agent.tool_plain
+    def work() -> str:
+        """Do some work."""
+        return 'Worked.'
+
+    return agent
+
+
+async def test_a_load_from_before_run_reaches_calls_resumed_with_deferred_tool_results() -> None:
+    guard = _guard()
+    switch = {'on': False}
+    model = Model([[_call('delete', 'c1')]])
+    agent = _plain_agent(model, guard, switch)
+    paused = await agent.run('Delete it')
+    assert isinstance(paused.output, DeferredToolRequests)
+
+    switch['on'] = True
+    result = await agent.run(
+        message_history=paused.all_messages(), deferred_tool_results=DeferredToolResults(approvals={'c1': True})
+    )
+
+    assert guard.seen == ['c1']
+    messages = result.new_messages()
+    assert _is_pause_record(messages[0])
+    assert _records([messages[0]]) == [CapabilityLoadDeltaPart(loaded=['guard'])]
+    assert _returns(messages) == {'c1': 'Deleted.'}
+    assert _states_rules(model.seen[-1])
+
+
+async def test_a_load_from_before_run_reaches_the_calls_of_a_resumed_pause() -> None:
+    """A run that paused with one call answered and one deferred runs the deferred one again under the loaded guard."""
+    guard = _guard()
+    switch = {'on': False}
+    model = Model([[_call('work', 'c1'), _call('flaky', 'c2')]])
+    agent = _plain_agent(model, guard, switch)
+    deferrals: list[str] = []
+
+    @agent.tool_plain
+    def flaky() -> str:
+        """Defer the first time."""
+        if not deferrals:
+            deferrals.append('deferred')
+            raise CallDeferred
+        return 'Flaky done.'
+
+    paused = await agent.run('Do it')
+    assert isinstance(paused.output, DeferredToolRequests)
+    assert guard.seen == []
+
+    switch['on'] = True
+    result = await agent.run(message_history=paused.all_messages())
+
+    assert guard.seen == ['c2']
+    assert _returns(result.all_messages()) == {'c1': 'Worked.', 'c2': 'Flaky done.'}
+    assert _is_pause_record(result.new_messages()[0])
+
+
+@pytest.mark.parametrize('source', ['before_run', 'agent_run'])
+async def test_a_load_before_the_first_step_reaches_the_calls_of_a_trailing_response(source: str) -> None:
+    guard = _guard()
+    switch = {'on': source == 'before_run'}
+    model = Model()
+    agent = _plain_agent(model, guard, switch)
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hello')]),
+        ModelResponse(parts=[_call('work', 'c1')]),
+    ]
+    async with agent.iter(message_history=history) as run:
+        if source == 'agent_run':
+            assert run.load_capability('guard') is True
+        async for _ in run:
+            pass
+
+    assert guard.seen == ['c1']
+    new = run.new_messages()
+    assert _is_pause_record(new[0])
+    assert _records([new[0]]) == [CapabilityLoadDeltaPart(loaded=['guard'])]
+
+
+async def test_a_load_reaches_the_calls_of_a_suspended_response_continuation() -> None:
+    """A continuation of a suspended response sends no new request, so its calls are guarded where they run."""
+    guard = _guard()
+    model = Model([[_call('work', 'c1')]])
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hello')]),
+        ModelResponse(parts=[TextPart('Thinking...')], state='suspended'),
+    ]
+    async with _agent(model, guard).iter(message_history=history) as run:
+        assert run.load_capability('guard') is True
+        async for _ in run:
+            pass
+
+    assert guard.seen == ['c1']
+    assert _records(run.all_messages()) == [CapabilityLoadDeltaPart(loaded=['guard'])]
+
+
+async def test_an_unload_from_another_thread_refuses_the_calls_the_model_answers_with() -> None:
+    """An unload made while the model answers takes the capability's tool away before the call to it runs."""
+    holder: dict[str, AgentRun[None, str]] = {}
+
+    def ops_status() -> str:
+        """Report the operations status."""
+        return 'All clear.'  # pragma: no cover
+
+    ops = Capability[None](id='ops', instructions='Ops.', tools=[ops_status], defer_loading=True, model_loadable=False)
+    unloaded: list[bool] = []
+
+    def unload_on_second(index: int) -> None:
+        if index == 1:
+            unloaded.append(_in_thread(lambda: holder['run'].unload_capability('ops')))
+
+    model = Model([[_call('work', 'c1')], [_call('ops_status', 'c2')]], on_request=unload_on_second)
+    async with _agent(model, ops).iter('Hello') as run:
+        holder['run'] = run
+        assert run.load_capability('ops') is True
+        async for _ in run:
+            pass
+
+    assert unloaded == [True]
+    returns = _returns(run.all_messages())
+    assert 'All clear.' not in str(returns['c2'])
+    # A capability only the application can load is never reloadable by the model.
+    assert _records(run.all_messages())[-1].unloaded == ['ops']
+    assert _records(run.all_messages())[-1].reloadable is False
+
+
+async def test_a_load_and_unload_before_a_boundary_cancel_out() -> None:
+    guard = _guard()
+    model = Model()
+    async with _agent(model, guard).iter('Hello') as run:
+        assert run.load_capability('guard') is True
+        assert run.unload_capability('guard') is True
+        # Nothing left to unload.
+        assert run.unload_capability('guard') is False
+        async for _ in run:
+            pass
+
+    assert _records(run.all_messages()) == []
+    assert [_states_rules(messages) for messages in model.seen] == [False]
+
+
+async def test_an_unload_and_load_before_a_boundary_cancel_out() -> None:
+    guard = _guard()
+    model = Model([[_call('work', 'c1')]])
+    async with _agent(model, guard).iter('Hello') as run:
+        run.load_capability('guard')
+        node = run.next_node
+        while not isinstance(node, CallToolsNode):
+            node = await run.next(node)
+        assert run.unload_capability('guard') is True
+        assert run.load_capability('guard') is True
+        async for _ in run:
+            pass
+
+    assert _records(run.all_messages()) == [CapabilityLoadDeltaPart(loaded=['guard'])]
+    assert guard.seen == ['c1']
+
+
+async def test_a_host_only_capability_is_loaded_and_unloaded_by_the_application_but_not_by_the_model() -> None:
+    def refund_status() -> str:
+        """Look up a refund."""
+        return 'Refunded.'  # pragma: no cover
+
+    refunds = Capability[None](id='refunds', description='Refund tools.', tools=[refund_status], defer_loading=True)
+    guard = _guard()
+    model = Model([[ToolCallPart('load_capability', {'id': 'guard'}, tool_call_id='c1')]])
+    async with _agent(model, guard, refunds).iter('Hello') as run:
+        async for _ in run:
+            pass
+
+    returns = _returns(run.all_messages())
+    assert "No capability found with id 'guard'" in str(returns['c1'])
+    assert guard.seen == []
+
+    model = Model()
+    async with _agent(model, guard, refunds).iter(message_history=run.all_messages()) as resumed:
+        assert resumed.load_capability('guard') is True
+        node = resumed.next_node
+        while not isinstance(node, CallToolsNode):
+            node = await resumed.next(node)
+        assert resumed.unload_capability('guard', reloadable=True) is True
+        async for _ in resumed:
+            pass
+    assert [record.reloadable for record in _records(resumed.all_messages())] == [None, False]
+
+
+async def test_unloaded_capability_ids_reads_unloads_by_code_from_history() -> None:
+    def ops_status() -> str:
+        """Report the operations status."""
+        return 'All clear.'  # pragma: no cover
+
+    seen: list[dict[str, bool]] = []
+
+    @dataclass
+    class Reader(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(ctx.unloaded_capability_ids)
+
+    def mode() -> Capability[None]:
+        return Capability[None](id='mode', instructions='Mode.', tools=[ops_status], defer_loading=True)
+
+    model = Model()
+    history: list[ModelMessage] = []
+    for change in ('load', 'unload', 'load', 'revoke'):
+        async with _agent(model, mode(), _guard(), Reader()).iter('Hello', message_history=history) as run:
+            if change == 'load':
+                assert run.load_capability('mode') is True
+            elif change == 'unload':
+                assert run.unload_capability('mode') is True
+                assert run.unload_capability(_guard()) is False
+            else:
+                assert run.unload_capability('mode', reloadable=False) is True
+            async for _ in run:
+                pass
+        history = run.all_messages()
+
+    async with _agent(model, mode(), _guard(), Reader()).iter('Hello', message_history=history) as run:
+        async for _ in run:
+            pass
+    assert seen == [{}, {}, {'mode': True}, {}, {'mode': False}]
+
+
+async def test_errors() -> None:
+    guard = _guard()
+    always_on = Capability[None](id='always', instructions='Always.')
+    model = Model()
+    async with _agent(model, guard, always_on).iter('Hello') as run:
+        with pytest.raises(UserError, match="No capability with id 'nope' is registered in this run."):
+            run.load_capability('nope')
+        with pytest.raises(UserError, match=r'Capability Guard\(id=None\) is not registered in this run\.'):
+            run.unload_capability(Guard())
+        with pytest.raises(UserError, match="Capability 'always' is not deferred, so it is always active and can't be loaded."):
+            run.load_capability('always')
+        with pytest.raises(
+            UserError, match="Capability 'always' is not deferred, so it is always active and can't be unloaded."
+        ):
+            run.unload_capability(always_on)
+        async for _ in run:
+            pass
+
+    with pytest.raises(UserError, match=r'`AgentRun.load_capability\(\)` is not available because the agent run has ended.'):
+        run.load_capability('guard')
+    with pytest.raises(UserError, match=r'`AgentRun.unload_capability\(\)` is not available because the agent run has ended.'):
+        run.unload_capability('guard')
+
+
+async def test_a_member_of_a_deferred_group_is_loaded_with_the_group() -> None:
+    from pydantic_ai.capabilities import CombinedCapability
+
+    member = Capability[None](id='member', instructions='Member.')
+    group = CombinedCapability[None]([member], id='group', description='A group.', defer_loading=True)
+    async with _agent(Model(), group).iter('Hello') as run:
+        with pytest.raises(UserError, match="Capability 'member' is part of deferred capability 'group' and loads with it. Load 'group' instead."):
+            run.load_capability('member')
+        assert run.load_capability('group') is True
+        async for _ in run:
+            pass
+
+
+async def test_runs_without_application_changes_send_the_same_requests() -> None:
+    """A run whose application never loads or unloads anything records nothing extra, also around paused calls."""
+    guard = _guard()
+    model = Model([[_call('work', 'c1')]])
+    result = await _agent(model, guard).run('Hello')
+    assert [type(message).__name__ for message in result.all_messages()] == [
+        'ModelRequest',
+        'ModelResponse',
+        'ModelRequest',
+        'ModelResponse',
+    ]
+    assert not any(_is_pause_record(message) for message in result.all_messages())
+    assert _records(result.all_messages()) == []
+
+
+def _restart_agent(guards: list[Guard]) -> Callable[[FunctionModel], Agent[None, str]]:
+    def make_agent(model: FunctionModel) -> Agent[None, str]:
+        guard = _guard()
+        guards.append(guard)
+        agent = Agent(model, deps_type=type(None), capabilities=[guard])
+
+        @agent.tool_plain
+        def work() -> str:
+            """Do some work."""
+            return 'Worked.'
+
+        return agent
+
+    return make_agent
+
+
+async def test_a_restart_from_after_the_record_before_the_calls_reproduces_the_run() -> None:
+    """A run that stops right after recording a load ahead of the calls runs them again under the guard on a restart."""
+    guards: list[Guard] = []
+    make_agent = _restart_agent(guards)
+    holder: dict[str, AgentRun[None, str]] = {}
+    sent: list[Any] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        from .restart_replay import SentRequest
+
+        sent.append(SentRequest.of(messages, info))
+        if len(sent) == 1:
+            _in_thread(lambda: holder['run'].load_capability('guard'))
+            return ModelResponse(parts=[_call('work', 'c1')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    agent = make_agent(FunctionModel(respond, model_name=MODEL_NAME))
+    async with agent.iter('Hello') as run:
+        holder['run'] = run
+        async for _ in run:
+            pass
+    history = run.all_messages()
+    assert _is_pause_record(history[2])
+
+    # After the record (a crash before the calls ran), after the calls' results, and after the first request.
+    cuts = [
+        (Cut(name='after the record before the calls', history=history[:3]), 1),
+        (Cut(name='after the results of the calls', history=history[:4]), 1),
+        (Cut(name='after the first request', history=history[:1]), 0),
+    ]
+    for cut, index in cuts:
+        guards.clear()
+        restarted = await restart_at(cut, make_agent)
+        assert restarted.request.comparable() == sent[index].comparable(), cut.name
+    # The restart from right after the record ran the call again, under the guard.
+    guards.clear()
+    await restart_at(cuts[0][0], make_agent)
+    assert guards[0].seen == ['c1']
+
+
+async def test_a_load_from_before_run_for_resumed_calls_reproduces_on_every_restart() -> None:
+    """A `before_run` load recorded ahead of approved calls is read back from history on every restart."""
+
+    @dataclass
+    class LoadsWhenDeleting(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            if any(
+                isinstance(part, ToolCallPart) and part.tool_name == 'delete'
+                for message in ctx.messages
+                for part in message.parts
+            ):
+                ctx.load_capability('guard')
+
+    def make_agent(model: FunctionModel) -> Agent[None, str | DeferredToolRequests]:
+        agent = Agent[None, str | DeferredToolRequests](
+            model,
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[_guard(), LoadsWhenDeleting()],
+        )
+
+        @agent.tool_plain(requires_approval=True)
+        def delete() -> str:
+            """Delete everything."""
+            return 'Deleted.'
+
+        return agent
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len([message for message in messages if isinstance(message, ModelResponse)]) == 0:
+            return ModelResponse(parts=[_call('delete', 'c1')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    reference = await assert_restart_reproduces_every_request(
+        make_agent, respond, ['Delete it', Turn(deferred_tool_results=DeferredToolResults(approvals={'c1': True}))]
+    )
+    assert _records(reference.history) == [CapabilityLoadDeltaPart(loaded=['guard'])]

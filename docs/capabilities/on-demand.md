@@ -203,6 +203,7 @@ Several [`RunContext`][pydantic_ai.tools.RunContext] fields expose progressive-d
 
 - `ctx.loaded_capability_ids` — deferred capability IDs explicitly loaded, by the model through the `load_capability` tool or by [your code](#loading-from-code) through `ctx.load_capability()`, reconstructed from message history before each model request. A capability the model or a tool loads during a step appears from the *next* step onwards, which is also the first step on which its instructions and tools reach the model. One loaded from a `before_run` or `before_model_request` hook appears once that step's hooks have run, so the step's tool calls and `after_model_request` see it.
 - `ctx.active_capability_ids` — the currently-live capability IDs: always-on capabilities plus `ctx.loaded_capability_ids`.
+- `ctx.unloaded_capability_ids` — the capabilities [your code unloaded](#unloading-from-code) and nothing has loaded since, each mapped to whether the model can load it again, read from message history. See [Loading and unloading from your application](#loading-and-unloading-from-your-application) for a `before_run` hook that uses it.
 - `ctx.capability_active` — only meaningful while Pydantic AI is running a capability-owned hook or callback. It is scoped to that capability; deferred hooks and callbacks are skipped until the capability is active, except [`prepare_tools`][pydantic_ai.capabilities.AbstractCapability.prepare_tools], which runs before the load over a tool listed outside the capability that claims it through `capability_id`, with `ctx.capability_active` set to `False`. Active, not loaded: an always-on capability's hooks read `True` although nothing ever loaded it.
 - `ctx.discovered_tool_names` — deferred function tools revealed by durable history, whether through tool search, [`ToolReturn.tools`][pydantic_ai.messages.ToolReturn], or a capability load.
 - `ctx.available_tool_names` — function tool names currently known as available: always-visible tools from the current step's assembled tool manager plus names revealed in history. Early hooks such as `before_run` may see only the history-derived names, or an empty set if none exist yet, before tool definitions have been prepared. See [Hook ordering](../hooks.md#hook-ordering) for how hook timing affects what is populated.
@@ -563,8 +564,8 @@ print(result.output)
 
 How a load from code behaves:
 
-- **It takes effect on the model request that follows.** That request states the capability's instructions in a system message, as after the model's own load, and its tools, model settings, and hooks are active from then on. From a tool or tool hook, or from `after_model_request` on a response with tool calls, that's the next request, and the load is recorded after the tool results. From `before_run`, it's the run's first request, so the model has the capability from the start without an extra turn. From `before_model_request`, the request being prepared gets the capability's tools and instructions, but its model settings, native tools and hooks were resolved before the hook ran, so they apply from the next request. For the same reason, the `before_model_request` hooks of that request, an allowlist or a schema redactor among them, never see the loaded tools' definitions: they're added after the hooks have run, and filtered from the next request on.
-- **It never causes a model request.** The load rides along with the run's next model request, so if a tool's step ends the run instead (because a tool call needs approval or is deferred, or the run produces its output), the load is discarded. Resuming the run doesn't run that tool again, so to have the capability after an approval, load it from the tool that needed approval or from a tool hook such as `after_tool_execute`, which run when the run resumes. A load made by a tool attempt that then raises `ModelRetry` still counts.
+- **It takes effect on the model request that follows.** That request states the capability's instructions in a system message, as after the model's own load, and its tools, model settings, and hooks are active from then on. From a tool or tool hook, or from `after_model_request` on a response with tool calls, that's the next request, and the load is recorded after the tool results. From `before_run`, it's the run's first request, so the model has the capability from the start without an extra turn. A run resumed with [`deferred_tool_results`](../deferred-tools.md), or from a history that ends in a response with tool calls, runs those calls before its first request, so a load from `before_run` is recorded ahead of them instead, and the capability's tool hooks see them. From `before_model_request`, the request being prepared gets the capability's tools and instructions, but its model settings, native tools and hooks were resolved before the hook ran, so they apply from the next request. For the same reason, the `before_model_request` hooks of that request, an allowlist or a schema redactor among them, never see the loaded tools' definitions: they're added after the hooks have run, and filtered from the next request on.
+- **It never causes a model request.** The load rides along with the run's next model request, so if a tool's step ends the run instead (because a tool call needs approval or is deferred, or the run produces its output), the load is discarded. Resuming the run doesn't run that tool again, so to have the capability after an approval, load it from the tool that needed approval, from a tool hook such as `after_tool_execute`, or from `before_run`, which run when the run resumes. A load made by a tool attempt that then raises `ModelRetry` still counts.
 - **It's recorded in message history** without a `load_capability` call: the request it takes effect on gets a [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] naming the capability in `loaded` and the tool call that loaded it, if any, in `tool_call_id`, followed by the [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] revealing its tools that the model's `load_capability` call also leaves after its result, if the capability has tools. The model never sees the `CapabilityLoadDeltaPart` itself, only the capability's instructions and tools. So it works whether or not the request has a `load_capability` tool, [survives resuming the conversation](#resumable-across-runs), and appears in `ctx.loaded_capability_ids` from the next step. Loads made before the same model request, including from parallel tool calls, each get their own record, in the order they were made. Content the tool enqueues with [`ctx.enqueue()`][pydantic_ai.tools.RunContext.enqueue] goes right after its result, ahead of the records.
 - **Older versions and compaction:** Pydantic AI versions without `CapabilityLoadDeltaPart` can't load a history that contains one. Like any load, a load from code ends at a compaction that removes its record. After a compaction, whether a `compact_history` hook ran it or the provider did inside a model request, Pydantic AI records each load it removed again, the model's and code's alike, as a `CapabilityLoadDeltaPart` ([details](https://pydantic.dev/docs/ai/harness/compaction/#on-demand-capabilities-across-compaction)), also in a history rebuilt without `run_id`, such as by a [UI adapter](../ui/overview.md).
 - **It loads a capability once.** It returns `True` if it queued the load, and `False` if the capability is already active or already being loaded: by an earlier `ctx.load_capability()` call, including one from a parallel tool call, or by the model's own `load_capability` call in the same response. In that last case, the capability only loads if the model's call succeeds.
@@ -743,6 +744,104 @@ How a capability only your code loads behaves:
 - **An unload is for good, as far as the model is concerned.** `ctx.unload_capability()` records it with `reloadable=False` whatever you pass, so the model is told "Capability 'admin' was unloaded and is no longer available.", and a call to one of its tools gets a tool error saying the same. Your code can load it again.
 
 `model_loadable` isn't a constructor argument of [`AbstractCapability`][pydantic_ai.capabilities.AbstractCapability], so it isn't part of [agent specs](../agent-spec.md) either: a capability only your code loads needs that code. Pass it to [`Capability`][pydantic_ai.capabilities.Capability], declare `model_loadable: bool = field(default=False, init=False)` on your dataclass subclass, or set it on the instance. Declared as a plain field with a default, `model_loadable: bool = False`, it would become a constructor argument of your subclass, and so part of its spec. Like `defer_loading`, it carries over when you wrap or repeat the capability: a [wrapper](#wrapping-and-repeating) over such a capability gets `False`, whether it takes the wrapped capability's `id` or has one of its own, a wrapper whose own `model_loadable` is `False` keeps it whatever it wraps, and capabilities merged under one `id` get `False` if any of them has it.
+
+## Loading and unloading from your application {#loading-and-unloading-from-your-application}
+
+A mode the user switches on or off, such as a read-only toggle in your UI, changes what the agent may do while it's already working. Code that drives the run with [`agent.iter()`][pydantic_ai.agent.AbstractAgent.iter] can load or unload an on-demand capability with [`AgentRun.load_capability()`][pydantic_ai.run.AgentRun.load_capability] and [`AgentRun.unload_capability()`][pydantic_ai.run.AgentRun.unload_capability], from outside any hook: before the run's first step, between two steps, or from another thread while a step runs. They're plain methods, safe to call from any thread, and record exactly what [`ctx.load_capability()`](#loading-from-code) and [`ctx.unload_capability()`](#unloading-from-code) do, also for a capability [only your code loads](#host-only):
+
+```python {title="load_capability_from_application.py"}
+from dataclasses import dataclass, field
+from typing import Any
+
+from pydantic_ai import Agent, ModelRetry, RunContext, ToolCallPart, ToolDefinition
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+
+@dataclass
+class ReadOnly(AbstractCapability[None]):
+    """Keeps the agent from changing anything, while your UI's read-only toggle is on."""
+
+    model_loadable: bool = field(default=False, init=False)
+
+    def get_instructions(self) -> str:
+        return 'Read files, but do not change any.'
+
+    async def before_tool_execute(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        if tool_def.name == 'delete_file':
+            raise ModelRetry('Read-only mode is on, so nothing was deleted.')
+        return args
+
+
+read_only = ReadOnly(id='read-only', defer_loading=True)
+
+
+def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    # Stands in for an LLM: try to delete a file, then report what happened.
+    for part in messages[-1].parts:
+        if isinstance(part, ToolReturnPart):
+            return ModelResponse(parts=[TextPart(str(part.content))])
+    return ModelResponse(parts=[ToolCallPart('delete_file', {'path': 'notes.txt'})])
+
+
+agent = Agent(FunctionModel(model_fn), capabilities=[read_only])
+
+
+@agent.tool_plain
+def delete_file(path: str) -> str:
+    """Delete a file."""
+    return f'Deleted {path}.'
+
+
+async def main():
+    async with agent.iter('Clean up my notes.') as agent_run:
+        async for node in agent_run:
+            if Agent.is_call_tools_node(node):
+                # The user switched read-only mode on while the model was answering.
+                agent_run.load_capability(read_only)
+    print(agent_run.result.output)
+    #> Read-only mode is on, so nothing was deleted.
+```
+
+The model asked to delete the file before the user switched read-only mode on, but the call hadn't run yet, so `ReadOnly`'s `before_tool_execute` hook saw it and refused it.
+
+How a load or unload from your application behaves:
+
+- **It takes effect at the next point the run reaches.** Before the run prepares a model request, it records what you loaded or unloaded since the last one on that request, which then states the capability's instructions and has its tools, as after any [load from code](#loading-from-code). Before it runs the tool calls of a model response, it records what you changed while the model was answering, so the capability's tool hooks, such as `before_tool_execute`, see those calls, and a call to an unloaded capability's tool is refused. That record goes on a request of its own right after the response, merged with the request holding the calls' results when the history is sent, so the capability's instructions are stated on the request after the results. The same goes for the calls a run resumed with [`deferred_tool_results`](../deferred-tools.md), or from a history that ends in a response with tool calls, runs before its first request, and for those of a suspended response the run continues.
+- **A tool call that hasn't started yet isn't run unguarded.** A change you make while a response's calls run comes too late for them, so each call that hasn't started yet gets a tool error asking the model to call it again: "The application changed the active capabilities, so this call wasn't run. Call it again." It doesn't count against the tool's [retries](../tools-advanced.md#tool-retries), and the request it goes back with has your change. Calls already running finish as they are.
+- **It never causes a model request.** If the run ends before reaching one of those points, a load is dropped and an unload is recorded at the end of the history, as from a tool.
+- **It's answered against the last step boundary.** `load_capability()` returns `True` if it queued the load, and `False` if the capability was loaded when the run last crossed a step boundary or its load is already queued. `unload_capability()` returns `False` if the capability wasn't loaded then, or its unload is already queued. A load that a step running in another thread records meanwhile doesn't count yet. Loading a capability whose unload is still queued, or unloading one whose load is, cancels it, and nothing reaches history.
+- **Each raises a [`UserError`][pydantic_ai.exceptions.UserError]** if the run has ended, if the capability isn't registered in it, or if it isn't deferred (an always-on capability, or a member of a [deferred group](#deferring-several-capabilities-as-one), which loads and unloads with its group).
+
+There's no `AgentRun` in a [realtime session](../realtime/capabilities.md#deferred-capability-loading), and [durable execution](#loading-from-code-durable) engines don't support these methods yet: change capabilities from a capability hook there.
+
+A mode that starts on is a capability your `before_run` hook loads, which also means it would load it again in every later run of the conversation, after the user switched it off. [`ctx.unloaded_capability_ids`][pydantic_ai.tools.RunContext.unloaded_capability_ids] tells it the application unloaded the capability since, as the history records it:
+
+```python {title="start_in_read_only_mode.py" run_agent="agent"}
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import Capability, Hooks
+
+read_only = Capability(
+    id='read-only',
+    instructions='Read files, but do not change any.',
+    defer_loading=True,
+    model_loadable=False,
+)
+hooks = Hooks()
+
+
+@hooks.on.before_run
+async def start_read_only(ctx: RunContext) -> None:
+    # On in a new conversation, and off for good once the user switched it off with `AgentRun.unload_capability()`.
+    if 'read-only' not in ctx.unloaded_capability_ids:
+        ctx.load_capability(read_only)
+
+
+agent = Agent('openai:gpt-5.2', capabilities=[read_only, hooks])
+```
 
 ## Loading skills from Markdown files
 

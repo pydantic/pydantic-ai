@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from . import _run_user, _usage_attribution, _usage_reservations, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
 from ._deferred_capabilities import context_code_unloaded_capability_ids, is_host_only
+from ._enqueue import PendingMessageQueue
 from ._instrumentation import record_denied_tool_call
 from ._output import (
     ObjectOutputProcessor,
@@ -460,6 +461,9 @@ class _UnknownTool(ModelRetry):
 
 
 _TOOL_WITHDRAWN_REFUSAL = "Tool {name!r} is no longer available, so it wasn't run."
+
+_CAPABILITIES_CHANGED_REFUSAL = "The application changed the active capabilities, so this call wasn't run. Call it again."
+"""What a call refused by `ToolManager._refuse_if_capabilities_changed` gets back, in place of the tool's result."""
 """What a call to a tool that history records as withdrawn gets back, in place of the tool's result."""
 
 
@@ -1791,6 +1795,7 @@ class ToolManager(Generic[AgentDepsT]):
 
         if validated.tool.tool_def.kind == 'external':
             raise RuntimeError('External tools cannot be called')
+        self._refuse_if_capabilities_changed(validated, wrap_validation_errors=wrap_validation_errors)
 
         try:
             # The tool call's own context, so the execute hooks, the tool and code they call without a
@@ -1814,6 +1819,32 @@ class ToolManager(Generic[AgentDepsT]):
         if wrap_validation_errors:
             self.succeeded_tools.add(validated.call.tool_name)
         return tool_result
+
+    def _refuse_if_capabilities_changed(
+        self, validated: ValidatedToolCall[AgentDepsT], *, wrap_validation_errors: bool
+    ) -> None:
+        """Refuse a call that hasn't started while a load or unload from `AgentRun.load_capability` is queued.
+
+        The run applies the application's changes before the calls of a response run (see
+        `_record_host_changes_before_calls` in `_agent_graph.py`), so one still queued was made after that: running the
+        call would skip a guard it loads, or run a tool it unloads. The model is asked to call it again, without
+        charging the tool's retries, and its next request has the change. Output tools, which fire no tool hooks, and
+        calls inside a durable unit, whose queue is the engine's, run as they are.
+        """
+        assert validated.tool is not None
+        queue = validated.ctx.pending_messages
+        if (
+            validated.tool.tool_def.kind == 'output'
+            or not isinstance(queue, PendingMessageQueue)
+            or not queue.has_host_capability_changes()
+        ):
+            return
+        error = ModelRetry(_CAPABILITIES_CHANGED_REFUSAL)
+        if not wrap_validation_errors:
+            raise error
+        raise self._wrap_error_as_retry(
+            validated.call.tool_name, validated.call, error, attempt=None, max_retries=None
+        ) from error
 
     async def _raw_execute(
         self,

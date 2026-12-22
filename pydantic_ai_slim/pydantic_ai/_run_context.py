@@ -35,7 +35,7 @@ from ._cancel import current_run_clock
 from ._capability_state import CapabilityStateValues
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._context_size import context_tokens
-from ._deferred_capabilities import CodeUnloadedCache
+from ._deferred_capabilities import CodeUnloadedCache, context_code_unloaded_capability_ids
 from ._enqueue import (
     EnqueueContent,
     EnqueueGuard,
@@ -898,6 +898,19 @@ class RunContext(Generic[RunContextAgentDepsT]):
         """
         assert self._event_stream_buffer is not None, 'events are only emitted during an agent run, which has a buffer'
         self._event_stream_buffer.append(event)
+
+    @property
+    def unloaded_capability_ids(self) -> dict[str, bool]:
+        """The capabilities application code unloaded and nothing has loaded since, each with whether the model can load it.
+
+        Read from the message history: an unload with [`unload_capability`][pydantic_ai.tools.RunContext.unload_capability]
+        or [`AgentRun.unload_capability`][pydantic_ai.run.AgentRun.unload_capability] adds its capability, with its
+        `reloadable`, and a later load of it removes it. A capability a `DynamicCapability` stopped returning isn't in
+        it. So a `before_run` hook that loads a capability at the start of a conversation can tell, when the
+        conversation [is resumed](../capabilities/on-demand.md#resumable-across-runs), that the application has
+        unloaded it since, such as a mode the user left, and leave it unloaded. A copy: changing it changes nothing.
+        """
+        return dict(context_code_unloaded_capability_ids(self))
 
     @property
     def active_capability_ids(self) -> set[str]:
