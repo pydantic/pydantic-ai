@@ -10,6 +10,7 @@ from itertools import islice
 from typing import Literal
 
 from pydantic_ai._genai_prices import best_effort_price
+from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
 from pydantic_ai._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
@@ -386,7 +387,7 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
             response = await model_request(
                 model,
                 sent,
-                model_settings=settings,
+                model_settings=await _sent_settings(ctx, model, settings),
                 model_request_parameters=parameters,
                 instrument=False,
             )
@@ -450,6 +451,20 @@ async def _counted_over_limit(
     except UsageLimitExceeded as error:
         return error
     return None
+
+
+async def _sent_settings(
+    ctx: RunContext[AgentDepsT], model: Model, settings: ModelSettings | None
+) -> ModelSettings | None:
+    """*settings*, plus what the run's capabilities add with `resolve_model_settings`, as core adds them to its requests.
+
+    The record request goes through `pydantic_ai.direct.model_request`, which has no run to ask. A model that hands its
+    requests to a durable unit is sent *settings* alone: the unit adds the capabilities' settings where it sends the
+    request, so they're never recorded with its input.
+    """
+    if model._hands_requests_to_durable_unit():  # pyright: ignore[reportPrivateUsage]
+        return settings
+    return merge_request_settings(settings, await resolve_request_settings(ctx, model))
 
 
 def _count_unused(ctx: RunContext[AgentDepsT], response: ModelResponse) -> None:

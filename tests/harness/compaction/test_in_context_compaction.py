@@ -31,7 +31,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models import Model, ModelRequestParameters, ModelResolutionContext
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -152,6 +152,21 @@ class _RecordCountedPriced(_RecordCounted):
 
 COUNTED_COST_LIMITS = UsageLimits(cost_limit=Decimal('0.001'), count_tokens_before_request=True)
 """A cost limit the record request's priced input tokens alone are over, and the run's own requests are under."""
+
+
+@dataclass
+class _GatewayCredential(AbstractCapability[None]):
+    """Adds a credential to each model request where it's sent, as a gateway's tenant token would be."""
+
+    async def resolve_model_settings(self, ctx: ModelResolutionContext[None], *, model: Model) -> ModelSettings | None:
+        return {'extra_headers': {'Authorization': 'Bearer tenant-token'}}
+
+
+class _DurableUnitModel(FunctionModel):
+    """A function model standing in for a durable engine's model, which hands its requests to a durable unit."""
+
+    def _hands_requests_to_durable_unit(self) -> bool:
+        return True
 
 
 def _rejects_records(response: ModelResponse) -> bool:
@@ -798,6 +813,30 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         with pytest.raises(UsageLimitExceeded, match=r'Exceeded the `cost_limit` of 0\.001'):
             await agent.run('next', message_history=history(), compact=True, usage_limits=COUNTED_COST_LIMITS)
         assert recorder.compactions == []
+
+    @pytest.mark.parametrize('durable_unit', [False, True], ids=['sent-here', 'sent-by-a-durable-unit'])
+    async def test_the_record_request_gets_the_settings_capabilities_resolve(self, durable_unit: bool):
+        """The record request goes through `pydantic_ai.direct`, but gets the run's `resolve_model_settings` like its own.
+
+        A model that hands its requests to a durable unit is sent the request's settings alone: the unit adds the
+        resolved ones where it sends the request, so they're never recorded with its input.
+        """
+        recorder = Recorder()
+        model = _DurableUnitModel(recorder) if durable_unit else FunctionModel(recorder)
+        agent = Agent(
+            model,
+            capabilities=[_GatewayCredential(), InContextCompaction()],
+            model_settings={'extra_headers': {'X-Route': 'eu'}},
+        )
+
+        await agent.run('next', message_history=history(), compact=True)
+
+        [(_, info)] = recorder.compactions
+        headers = (info.model_settings or {}).get('extra_headers')
+        if durable_unit:
+            assert headers == {'X-Route': 'eu'}
+        else:
+            assert headers == {'X-Route': 'eu', 'Authorization': 'Bearer tenant-token'}
 
     async def test_a_record_request_under_a_counted_token_limit_is_sent(self):
         recorder = Recorder()

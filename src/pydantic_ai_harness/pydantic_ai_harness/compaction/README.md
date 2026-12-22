@@ -593,7 +593,9 @@ and applied on a `'manual'` compaction. A `'context_overflow'` is always left to
 that holds a provider's compaction. The record request counts in `usage.requests` and against
 `request_limit`, like a summary's, and on an automatic compaction (any reason but `'manual'` or `'context_overflow'`) it isn't
 made when it would leave no request after the one it precedes (`'request_limit'`). While it is in flight it is
-reserved against the run's `RunUsage`, so runs sharing that usage can't send more requests than `request_limit` allows. With
+reserved against the run's `RunUsage`, so runs sharing that usage can't send more requests than `request_limit` allows. It
+gets the settings the run's capabilities add with `resolve_model_settings`, such as a gateway credential, like the run's
+own requests. With
 `count_tokens_before_request`, its input tokens are counted ahead of it and checked against the run's
 token limits and, priced as core prices them, its `cost_limit`; over one, or when counting fails, an automatic compaction leaves
 the request to the next handler (`'usage_limit'`, or `'summary_failed'`) and a `'manual'` one raises. A record a
