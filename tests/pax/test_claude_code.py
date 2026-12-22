@@ -19,13 +19,17 @@ from typing import cast
 import pytest
 from anyio import to_thread
 from rich.console import Console
+from termflow.tui import MenuItem
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.auth import CodexAuth, login_command
-from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
 from pydantic_ai_pax.models import SignInCancelled, claude_code
+from pydantic_ai_pax.models.accounts import accounts, sign_out
 from pydantic_ai_pax.plugins.menus import Dialogs
+from pydantic_ai_pax.ui.menus.accounts_menu import AccountsMenu, account_key, accounts_settings_menu
 from tests.conftest import try_import
+from tests.pax.dialog_script import Confirm, Pick, ScriptedDialogs
 
 with try_import() as sdk_available:
     from pydantic_ai.providers._claude_agent_sessions import _ENV  # pyright: ignore[reportPrivateUsage]
@@ -260,7 +264,7 @@ def test_claude_code_is_not_installed_says_how(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(claude_code, 'windows_program', no_program)
     monkeypatch.setattr(claude_code.shutil, 'which', no_which)
     monkeypatch.setattr(Path, 'is_file', not_a_file)
-    with pytest.raises(UserError, match='claude-agent'):
+    with pytest.raises(UserError, match=r'Run /login claude-agent to install .* or install Claude Code itself'):
         claude_code.claude_command()
 
 
@@ -635,8 +639,11 @@ def test_logout_failure_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
         'run',
         returning_run(returncode=1, stdout='', stderr='cannot log out\n'),
     )
-    with pytest.raises(UserError, match='cannot log out'):
-        claude_code.logout()
+    with pytest.raises(UserError, match='claude auth logout failed: cannot log out'):
+        claude_code.logout('work')
+    monkeypatch.setattr(claude_code.subprocess, 'run', failing_run(subprocess.TimeoutExpired('claude', 20)))
+    with pytest.raises(UserError, match='claude auth logout did not answer'):
+        claude_code.logout('work')
 
 
 def test_install_sdk_reports_an_os_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -816,40 +823,76 @@ def test_model_uses_core_claude_agent_provider(monkeypatch: pytest.MonkeyPatch) 
     assert calls['settings'] is None
 
 
-@pytest.mark.parametrize('profile', [None, 'work'])
-def test_sign_out_of_claude_agent_logs_claude_code_out(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str | None
+@pytest.mark.parametrize(
+    ('profile', 'leave', 'yes', 'message', 'signed_out'),
+    [
+        (
+            None,
+            'Remove from the list',
+            'Remove',
+            'Removed claude-agent from the list. Claude Code keeps the sign-in; use its own logout to end it.',
+            [],
+        ),
+        ('work', 'Sign out...', 'Sign out', 'Signed out of Claude Code profile work.', ['work']),
+    ],
+)
+async def test_accounts_leaves_the_users_own_claude_code_signed_in(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    profile: str | None,
+    leave: str,
+    yes: str,
+    message: str,
+    signed_out: list[str],
 ) -> None:
-    from pydantic_ai_pax.config.settings_store import StoredAccount
-    from pydantic_ai_pax.models.accounts import Account, sign_out
-
-    store = SettingsStore(tmp_path / 'config.db')
-    store.add_account(StoredAccount(provider='claude-agent', profile=profile, plugin_login='claude-agent'))
+    fake_claude(tmp_path, monkeypatch)
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
+    logout = claude_code.logout
     calls: list[str | None] = []
 
-    def logout(profile: str | None = None) -> str:
+    def recorded(profile: str | None = None) -> str:
         calls.append(profile)
-        return 'Signed out.'
+        return logout(profile)
 
-    monkeypatch.setattr(claude_code, 'logout', logout)
-    item = Account(provider='claude-agent', profile=profile, label=None, plugin_login='claude-agent', signed_in=True)
-    assert sign_out(store, item) == 'Signed out.'
-    assert calls == [profile]
-
-
-def test_sign_out_of_claude_agent_reports_a_logout_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from pydantic_ai_pax.config.settings_store import StoredAccount
-    from pydantic_ai_pax.models.accounts import Account, sign_out
-
+    monkeypatch.setattr(claude_code, 'logout', recorded)
+    for folder in (tmp_path, claude_code.profile_config_dir('work')):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'state.json').write_text('{}')
     store = SettingsStore(tmp_path / 'config.db')
-    store.add_account(StoredAccount(provider='claude-agent', profile=None, plugin_login='claude-agent'))
+    store.add_account(StoredAccount(provider='claude-agent', profile=profile, plugin_login='claude-agent'))
+    (item,) = accounts(store)
+    details = AccountsMenu(store).details(MenuItem('', value=item))
+    assert ('Claude Code keeps the sign-in.' in details) == (profile is None)
+    assert 'plugin' not in details
 
-    def failing(profile: str | None = None) -> str:
-        raise UserError('cannot log out')
+    async def unused(*args: object) -> str:
+        raise AssertionError('not asked for')  # pragma: no cover
 
-    monkeypatch.setattr(claude_code, 'logout', failing)
-    item = Account(provider='claude-agent', profile=None, label=None, plugin_login='claude-agent', signed_in=True)
-    assert sign_out(store, item) == 'Removed claude-agent from the list. cannot log out'
+    async def forget(login: str) -> None:
+        pass
+
+    menu = accounts_settings_menu(store, sign_in=unused, plugins=dict, forget=forget)
+    dialogs = ScriptedDialogs([Pick(value='sign-out'), Confirm(yes=True)])
+    assert await menu.actions[account_key(item)](dialogs) == [message]
+    choose, confirm = dialogs.asked
+    assert choose.options[-1].label == leave
+    assert confirm.yes == yes
+    assert store.accounts() == []
+    assert calls == signed_out
+    assert await to_thread.run_sync(claude_code.signed_in), "the user's own `claude` stays signed in"
+
+
+def test_sign_out_of_a_claude_agent_profile_reports_a_logout_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude(tmp_path, monkeypatch)
+    monkeypatch.setenv('FAKE_LOGOUT_FAIL', '1')
+    store = SettingsStore(tmp_path / 'config.db')
+    store.add_account(StoredAccount(provider='claude-agent', profile='work', plugin_login='claude-agent'))
+    (item,) = accounts(store)
+    assert sign_out(store, item) == (
+        'Removed claude-agent@work from the list. claude auth logout failed: cannot log out'
+    )
 
 
 def test_check_installed_accepts_claude_agent_when_the_sdk_is_there(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -871,7 +914,6 @@ def test_check_installed_says_how_to_install_the_claude_agent_sdk(monkeypatch: p
 
 
 def test_model_has_credentials_knows_a_claude_agent_account(tmp_path: Path) -> None:
-    from pydantic_ai_pax.config.settings_store import StoredAccount
     from pydantic_ai_pax.models.resolver import model_has_credentials
 
     store = SettingsStore(tmp_path / 'config.db')

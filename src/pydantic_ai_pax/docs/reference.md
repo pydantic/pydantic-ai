@@ -1524,9 +1524,12 @@ Code prints. If the browser cannot reach this machine, Pax passes the code you
 paste back to that process. Claude Code stores the login, not Pax. The
 `claude-agent:` models use that login through Pydantic AI's Claude Agent provider.
 
-Use your own account. Requests count against your plan's limits and are subject
-to [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance).
-For products you distribute to others, use `anthropic:` with an API key instead.
+Use your own account: requests count against your plan's limits. Anthropic's
+[legal and compliance page](https://code.claude.com/docs/en/legal-and-compliance)
+doesn't let developers offer Claude subscription login in their products, and Pax
+claims no exception to it. Pydantic AI's Claude Agent provider is
+[for your own use only](https://pydantic.dev/docs/ai/models/claude-agent/): in
+products you ship to others, use `anthropic:` with an API key.
 
 Login adds Claude's models to `/model` (`claude-agent@PROFILE:MODEL` for a
 profile). Each profile signs in to its own Claude Code configuration directory,
@@ -1546,8 +1549,8 @@ Logins you already had show up on their own.
   connection, or API key).
 - **Enter** on an account signs in to it again, for example after it expired.
 - **r** gives an account a name to show, such as your email.
-- **d** signs out, after asking. For a plugin's account, it only leaves the list;
-  the plugin keeps its own sign-in.
+- **d** signs out, after asking. A plugin's account and the default `claude-agent`
+  one only leave the list: the plugin, or your own Claude Code, keeps the sign-in.
 - **[** and **]** reorder accounts. The order is the order `@*` tries them in,
   and a model without an account when `accounts.pool` is on.
 

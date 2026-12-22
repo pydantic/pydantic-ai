@@ -45,6 +45,16 @@ class Account:
         """Its label, else its profile, else `default`."""
         return self.label or self.profile or 'default'
 
+    @property
+    def keeper(self) -> str | None:
+        """What still holds the sign-in once the account leaves the list; `None` when Pax ends it.
+
+        The default Claude Code login is the one the user's own `claude` runs on, so Pax leaves it signed in.
+        """
+        if self.plugin_login == 'claude-agent':
+            return None if self.profile else 'Claude Code'
+        return None if self.plugin_login is None else 'Its plugin'
+
     def model(self, name: str) -> str:
         """`name` run on this account, such as `openai-codex@work:gpt-6-astra`."""
         return with_profile(f'{self.provider}:{name}', self.profile)
@@ -189,22 +199,22 @@ def remember(
 
 
 def sign_out(store: SettingsStore, item: Account) -> str:
-    """Delete Pax's copy of the credentials and forget the account; a plugin keeps its own tokens.
+    """Forget the account and end its sign-in, unless `item.keeper` holds it.
 
     A `/keys` entry the connection referenced stays there, as other connections may use it; the message says so.
     """
     if not any((row.provider, row.profile) == (item.provider, item.profile) for row in store.accounts()):
         return f'{item.login} is only listed in accounts.list; there is nothing to sign out of.'
     store.remove_account(provider=item.provider, profile=item.profile)
-    if item.provider == 'claude-agent':
+    if item.keeper is not None:
+        return f'Removed {item.login} from the list. {item.keeper} keeps the sign-in; use its own logout to end it.'
+    if item.plugin_login is not None:
         from pydantic_ai_pax.models import claude_code
 
         try:
             return claude_code.logout(item.profile)
         except UserError as exc:
             return f'Removed {item.login} from the list. {exc}'
-    if item.plugin_login is not None:
-        return f'Removed {item.login} from the list. Its plugin keeps the sign-in; use its own logout to end it.'
     name = account(item.provider, item.profile)
     key = _referenced_key(name)
     forget_connection(account=name)

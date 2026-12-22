@@ -365,19 +365,23 @@ def signed_in(profile: str | None = None) -> bool:
 
 def logout(profile: str | None = None) -> str:
     """Sign Claude Code out of its login: `claude auth logout`."""
-    result = subprocess.run(
-        [*claude_command(), 'auth', 'logout'],
-        capture_output=True,
-        text=True,
-        encoding='utf-8',
-        errors='replace',
-        env=claude_environment(profile),
-        stdin=subprocess.DEVNULL,
-        check=False,
-        timeout=STATUS_TIMEOUT,
-    )
+    try:
+        result = subprocess.run(
+            [*claude_command(), 'auth', 'logout'],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            env=claude_environment(profile),
+            stdin=subprocess.DEVNULL,
+            check=False,
+            timeout=STATUS_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        raise UserError(f'claude auth logout did not answer within {STATUS_TIMEOUT:g} seconds.') from None
     if result.returncode != 0:
-        raise UserError(_failure([*(result.stdout or '').splitlines(), *(result.stderr or '').splitlines()]))
+        lines = [*(result.stdout or '').splitlines(), *(result.stderr or '').splitlines()]
+        raise UserError(_failure(lines, command='logout'))
     return f'Signed out of {_account_label(profile)}.'
 
 
@@ -605,9 +609,9 @@ def _strip(line: str) -> str:
     return ''.join(out).strip()
 
 
-def _failure(lines: list[str]) -> str:
+def _failure(lines: list[str], *, command: str = 'login') -> str:
     shown = [_URL.sub('<link>', _strip(line)) for line in lines if _strip(line)]
-    return f'claude auth login failed: {shown[-1] if shown else "no output"}'
+    return f'claude auth {command} failed: {shown[-1] if shown else "no output"}'
 
 
 def _stop(process: subprocess.Popen[str]) -> None:
