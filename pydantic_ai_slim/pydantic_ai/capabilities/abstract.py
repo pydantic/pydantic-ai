@@ -636,9 +636,10 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     `model_loadable: bool = field(default=False, init=False)` on a dataclass subclass, or set it on the instance. A
     subclass that declares it as a plain field with a default makes it a constructor argument, and so part of specs.
 
-    Wrapping, merging and copying keep it: a wrapper that adopts the wrapped capability's `id` adopts this too,
-    one with an `id` of its own over a capability with `model_loadable=False` gets `False`, capabilities merged
-    under one `id` get `False` if any of them has it, and so does a fresh instance `for_run` or `for_agent` returns.
+    Wrapping, merging and copying keep it: a wrapper gets `False` over a deferred capability with
+    `model_loadable=False`, whether it adopts the wrapped capability's `id` or has one of its own, and wrapping never
+    turns a wrapper's own `False` into `True`. Capabilities merged under one `id` get `False` if any of them has it,
+    and so does a fresh instance `for_run` or `for_agent` returns.
     """
 
     @classmethod

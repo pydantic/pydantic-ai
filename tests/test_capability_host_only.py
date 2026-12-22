@@ -25,6 +25,7 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     DynamicCapability,
     PrefixTools,
+    WrapperCapability,
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -806,6 +807,28 @@ def test_a_wrapper_adopts_model_loadable_with_defer_loading() -> None:
 
     loadable = PrefixTools[None](_refunds(), prefix='p', id='prefixed-refunds')
     assert (loadable.defer_loading, loadable.model_loadable) == (True, True)
+
+
+@dataclass
+class _HostOnlyWrapper(WrapperCapability[None]):
+    """A wrapper only application code can load, by its field default, whatever it wraps."""
+
+    model_loadable: bool = field(default=False, init=False)
+
+
+async def test_a_wrapper_keeps_its_own_model_loadable_over_a_capability_the_model_can_load() -> None:
+    """Adopting the wrapped capability's `id` and deferral doesn't let the model load a wrapper it couldn't."""
+    wrapper = _HostOnlyWrapper(Capability[None](id='audit', tools=[audit_log], defer_loading=True))
+    assert (wrapper.id, wrapper.defer_loading, wrapper.model_loadable) == ('audit', True, False)
+
+    script = Script([('load_capability', {'id': 'audit'})])
+    result = await script.agent(_refunds(), wrapper).run('Hello')
+
+    assert script.catalogs == [['refunds']] * 2
+    assert all('audit_log' not in tools for tools in script.tools)
+    assert _tool_returns(result.new_messages())['load_capability'] == (
+        "No capability found with id 'audit'. Available capability ids: 'refunds'."
+    )
 
 
 async def test_a_subclass_field_default_makes_a_capability_host_only() -> None:
