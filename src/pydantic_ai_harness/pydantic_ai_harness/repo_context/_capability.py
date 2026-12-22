@@ -556,6 +556,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         self._run_prepared = True
 
     async def _load_run_context(self, ctx: RunContext[AgentDepsT]) -> None:
+        # A load by the model that failed partway is retried on the same copy: start again from what `for_run` left.
+        self._data_parts = []
+        self._unloaded_file = None
         require_workspace(ctx.workspace, 'RepoContext', ctx.messages)
         if self.nested_traversal:
             await self._start_nested_traversal(ctx)
