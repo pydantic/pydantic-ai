@@ -11,6 +11,7 @@ import posixpath
 import re
 import shutil
 import stat
+import unicodedata
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -30,9 +31,11 @@ from pydantic_ai.capabilities import (
     WindowsWorkspace,
     WrapperCapability,
 )
-from pydantic_ai.exceptions import ApprovalRequired
+from pydantic_ai.exceptions import ApprovalRequired, PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     Authority,
+    BinaryContent,
+    BinaryImage,
     FunctionToolResultEvent,
     ModelMessage,
     ModelMessagesTypeAdapter,
@@ -68,11 +71,12 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
     WorkspaceUnavailableError,
     WrapperWorkspace,
-    _host as host_module,
+    _host as host_module,  # pyright: ignore[reportPrivateUsage]
     lowest_authority_under,
 )
 from pydantic_ai.workspaces.workspace import workspace_layers
 
+from .conftest import IsStr
 from .workspace_fakes import (
     ConnectOnlyWorkspaceCapability,
     DecliningWorkspaceCapability,
@@ -115,6 +119,52 @@ async def test_wrapper_overrides_apply_to_text_writes():
     await workspace.write_text('file.txt', 'outer')
     assert writes == [('file.txt', b'outer')]
     assert backend.files == {}
+
+
+async def test_read_file_types_the_content_by_extension() -> None:
+    """In-memory fake workspace: no provider request, so nothing to record."""
+    workspace = Workspace(
+        FakeWorkspace(
+            'read-file',
+            {'/workspace/out/chart.png': b'png', '/workspace/report.xlsx': b'xlsx', '/workspace/blob': b'raw'},
+        )
+    )
+
+    assert await workspace.read_file('out/chart.png') == BinaryImage(data=b'png', media_type='image/png')
+    assert await workspace.read_file('/workspace/report.xlsx') == BinaryContent(
+        data=b'xlsx', media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    )
+    assert await workspace.read_file('blob') == BinaryContent(data=b'raw', media_type='application/octet-stream')
+
+
+async def test_read_file_reads_through_wrapper_overrides() -> None:
+    """In-memory fake workspace: no provider request, so nothing to record."""
+
+    class ReadingWrapper(WrapperWorkspace):
+        async def read_bytes(self, path: str) -> bytes:
+            return b'outer'
+
+    workspace = ReadingWrapper(Workspace(FakeWorkspace('wrapper', {'/workspace/notes.md': b'inner'})))
+    assert await workspace.read_file('notes.md') == BinaryContent(data=b'outer', media_type='text/markdown')
+
+
+async def test_read_file_gets_a_file_out_after_the_run() -> None:
+    """`FunctionModel` run on a fake workspace: no provider request, so nothing to record."""
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('plot', {})])
+        return ModelResponse(parts=[TextPart('[Download the chart](sandbox:/workspace/chart.png)')])
+
+    agent = Agent(FunctionModel(model), capabilities=[WorkspaceCapability()])
+
+    @agent.tool
+    async def plot(ctx: RunContext) -> str:
+        await ctx.workspace.write_bytes('chart.png', b'png')
+        return 'Saved chart.png'
+
+    result = await agent.run('Plot it.')
+    assert await result.workspace.read_file('/workspace/chart.png') == BinaryImage(data=b'png', media_type='image/png')
 
 
 async def test_stacked_wrappers_preserve_delegation_identity_and_refs():
@@ -536,7 +586,7 @@ async def test_backend_with_part_of_the_filesystem_protocol_names_what_it_lacks(
             return None  # pragma: no cover
 
         async def working_dir(self) -> str:
-            return '/workspace'  # pragma: no cover
+            return '/workspace'
 
         async def read_bytes(self, path: str) -> bytes:
             raise NotImplementedError
@@ -556,8 +606,10 @@ async def test_backend_with_part_of_the_filesystem_protocol_names_what_it_lacks(
         async def remove(self, path: str) -> None:
             raise NotImplementedError
 
+    workspace = Workspace(NoExistsBackend())
+    assert await workspace.working_dir() == '/workspace'
     with pytest.raises(UserError, match=r'part of `SupportsFilesystem` and lacks `exists`\.$'):
-        await Workspace(NoExistsBackend()).read_text('data.txt')
+        await workspace.read_text('data.txt')
 
 
 @pytest.mark.parametrize(
@@ -898,12 +950,8 @@ def authority_root(tmp_path: Path) -> Path:
     return root
 
 
-def _authority_workspace(
-    root: Path, authority: Authority = 'operator', path_authority: dict[str, Authority] | None = None
-) -> Workspace:
-    return AuthorityWorkspace(
-        Workspace(LocalWorkspaceBackend(root)), authority=authority, path_authority=path_authority
-    )
+def _authority_workspace(root: Path, authority: Authority | Mapping[str, Authority] = 'operator') -> Workspace:
+    return AuthorityWorkspace(Workspace(LocalWorkspaceBackend(root)), authority=authority)
 
 
 @posix_only
@@ -932,9 +980,23 @@ async def test_a_path_outside_the_working_directory_is_outside_the_workspace(aut
 
 
 @posix_only
+async def test_a_deprecated_path_authority_entry_for_the_working_directory_names_only_it(authority_root: Path) -> None:
+    root = authority_root
+    uploads = root.parent / 'uploads'
+    # An inner wrapper brings a path outside the working directory into the workspace.
+    inner = _authority_workspace(root, authority={str(uploads): 'operator'})
+    with pytest.warns(PydanticAIDeprecationWarning, match='path_authority'):
+        legacy = AuthorityWorkspace(inner, authority='none', path_authority={'.': 'operator'})
+
+    assert legacy.authority == 'none'
+    assert await legacy.authority_of('AGENTS.md') == 'operator'
+    assert await legacy.authority_of(str(uploads / 'caps')) == 'none'
+
+
+@posix_only
 async def test_the_longest_matching_path_wins(authority_root: Path) -> None:
     root = authority_root
-    ws = _authority_workspace(root, path_authority={'vendor': 'none', 'vendor/ours': 'user'})
+    ws = _authority_workspace(root, authority={'vendor': 'none', 'vendor/ours': 'user'})
 
     assert await ws.authority_of('AGENTS.md') == 'operator'
     assert await ws.authority_of('vendor') == 'none'
@@ -948,7 +1010,7 @@ async def test_the_longest_matching_path_wins(authority_root: Path) -> None:
 @posix_only
 async def test_a_lower_path_inside_a_higher_one(authority_root: Path) -> None:
     root = authority_root
-    ws = _authority_workspace(root, path_authority={'vendor': 'none'})
+    ws = _authority_workspace(root, authority={'vendor': 'none'})
 
     assert await ws.authority_of('trusted/AGENTS.md') == 'operator'
     assert await ws.authority_of('vendor/AGENTS.md') == 'none'
@@ -957,7 +1019,7 @@ async def test_a_lower_path_inside_a_higher_one(authority_root: Path) -> None:
 @posix_only
 async def test_a_higher_path_inside_a_lower_one(authority_root: Path) -> None:
     root = authority_root
-    ws = _authority_workspace(root, 'none', {'trusted': 'operator', 'vendor/ours': 'user'})
+    ws = _authority_workspace(root, {'.': 'none', 'trusted': 'operator', 'vendor/ours': 'user'})
 
     assert await ws.authority_of('AGENTS.md') == 'none'
     assert await ws.authority_of('vendor/AGENTS.md') == 'none'
@@ -970,7 +1032,7 @@ async def test_a_higher_path_inside_a_lower_one(authority_root: Path) -> None:
 async def test_path_authority_outside_the_working_directory_brings_that_path_in(authority_root: Path) -> None:
     root = authority_root
     config = root.parent / 'config'
-    ws = _authority_workspace(root, 'none', {str(config): 'operator'})
+    ws = _authority_workspace(root, {'.': 'none', str(config): 'operator'})
 
     assert await ws.authority_of(str(config / 'AGENTS.md')) == 'operator'
     assert await ws.authority_of(str(root / 'AGENTS.md')) == 'none'
@@ -983,7 +1045,7 @@ async def test_a_link_from_a_lower_path_into_a_higher_one_keeps_the_lower_level(
     (root / 'trusted' / 'AGENTS.md').write_text('trusted')
     (root / 'vendor' / 'AGENTS.md').symlink_to(root / 'trusted' / 'AGENTS.md')
     (root / 'vendor' / 'dir').symlink_to(root / 'trusted')
-    ws = _authority_workspace(root, path_authority={'vendor': 'none'})
+    ws = _authority_workspace(root, authority={'vendor': 'none'})
 
     assert await ws.authority_of('trusted/AGENTS.md') == 'operator'
     # The link itself, and a directory link part-way along the path.
@@ -997,7 +1059,7 @@ async def test_a_link_from_a_higher_path_into_a_lower_one_takes_the_lower_level(
     (root / 'vendor' / 'AGENTS.md').write_text('vendored')
     (root / 'trusted' / 'AGENTS.md').symlink_to(root / 'vendor' / 'AGENTS.md')
     (root / 'trusted' / 'outside.md').symlink_to(root.parent / 'outside.md')
-    ws = _authority_workspace(root, path_authority={'vendor': 'none'})
+    ws = _authority_workspace(root, authority={'vendor': 'none'})
 
     assert await ws.authority_of('trusted/AGENTS.md') == 'none'
     # A link out of the workspace leads outside it.
@@ -1010,7 +1072,7 @@ async def test_a_link_above_the_workspace_is_not_the_workspace_s(authority_root:
     # Like `/tmp` linking to `/private/tmp` on macOS: the link is the machine's, not the workspace's.
     alias = root.parent / 'alias'
     alias.symlink_to(root)
-    ws = _authority_workspace(root, 'user', {'vendor': 'none'})
+    ws = _authority_workspace(root, {'.': 'user', 'vendor': 'none'})
 
     assert await ws.authority_of(str(alias / 'AGENTS.md')) == 'user'
     assert await ws.authority_of(str(alias / 'vendor' / 'AGENTS.md')) == 'none'
@@ -1021,8 +1083,8 @@ async def test_path_authority_keys_resolve_through_links(authority_root: Path) -
     root = authority_root
     (root / 'third_party').symlink_to(root / 'vendor')
     # Two keys naming one directory: the lower level wins, whichever comes first.
-    ws = _authority_workspace(root, path_authority={'third_party': 'none', 'vendor': 'user'})
-    reversed_ws = _authority_workspace(root, path_authority={'vendor': 'user', 'third_party': 'none'})
+    ws = _authority_workspace(root, authority={'third_party': 'none', 'vendor': 'user'})
+    reversed_ws = _authority_workspace(root, authority={'vendor': 'user', 'third_party': 'none'})
 
     assert await ws.authority_of('vendor/AGENTS.md') == 'none'
     assert await reversed_ws.authority_of('vendor/AGENTS.md') == 'none'
@@ -1041,8 +1103,26 @@ async def test_path_authority_keys_resolve_through_links(authority_root: Path) -
         ('operator', {'vendor': 'user'}, 'vendor/ours', 'user'),
         # A raising entry under the directory doesn't raise the rest of it.
         ('none', {'vendor/ours': 'operator'}, 'vendor', 'none'),
-        # Entries match ignoring case.
+        # Entries match ignoring case and Unicode normalization.
         ('operator', {'Vendor/Ours': 'none'}, 'vendor', 'none'),
+        (
+            'operator',
+            {unicodedata.normalize('NFD', 'données/ours'): 'none'},
+            unicodedata.normalize('NFC', 'données'),
+            'none',
+        ),
+        (
+            'operator',
+            {unicodedata.normalize('NFC', 'données/ours'): 'none'},
+            unicodedata.normalize('NFD', 'données'),
+            'none',
+        ),
+        (
+            'operator',
+            {unicodedata.normalize('NFD', 'DONNÉES/ours'): 'none'},
+            unicodedata.normalize('NFC', 'données'),
+            'none',
+        ),
         # Outside the working directory, `'none'` unless an entry contains it.
         ('operator', {}, '..', 'none'),
     ],
@@ -1054,7 +1134,7 @@ async def test_lowest_authority_under_a_directory(
     directory: str,
     expected: Authority,
 ) -> None:
-    ws = _authority_workspace(authority_root, authority, path_authority)
+    ws = _authority_workspace(authority_root, {'.': authority, **path_authority})
     assert await lowest_authority_under(ws, directory) == expected
 
 
@@ -1064,7 +1144,7 @@ async def test_lowest_authority_under_counts_where_an_entry_leads(authority_root
     root = authority_root
     (root / 'trusted' / 'lib').mkdir()
     (root / 'third_party').symlink_to(root / 'trusted' / 'lib')
-    ws = _authority_workspace(root, path_authority={'third_party': 'none'})
+    ws = _authority_workspace(root, authority={'third_party': 'none'})
 
     assert await lowest_authority_under(ws, 'trusted') == 'none'
     assert await lowest_authority_under(ws, 'vendor') == 'operator'
@@ -1078,7 +1158,7 @@ async def test_lowest_authority_under_a_directory_that_links_out(
     # The directory itself leads outside the working directory, so it's outside the workspace, as `authority_of` says.
     (tmp_path / 'elsewhere').mkdir()
     (authority_root / 'linked').symlink_to(tmp_path / 'elsewhere')
-    ws = _authority_workspace(authority_root, path_authority=path_authority)
+    ws = _authority_workspace(authority_root, authority=path_authority)
 
     assert await ws.authority_of('linked/AGENTS.md') == 'none'
     assert await lowest_authority_under(ws, 'linked') == 'none'
@@ -1093,7 +1173,7 @@ async def test_a_key_that_is_a_link_keeps_its_level_at_the_link(authority_root: 
     root = authority_root
     (root / 'trusted' / 'AGENTS.md').write_text('trusted')
     (root / 'third_party').symlink_to(root / 'trusted')
-    ws = _authority_workspace(root, path_authority={'third_party': 'none', 'trusted/AGENTS.md': 'operator'})
+    ws = _authority_workspace(root, authority={'third_party': 'none', 'trusted/AGENTS.md': 'operator'})
 
     assert await ws.authority_of('third_party/AGENTS.md') == 'none'
     assert await ws.authority_of('trusted/AGENTS.md') == 'operator'
@@ -1106,7 +1186,7 @@ async def test_a_raising_key_planted_as_a_link_does_not_raise_its_target(authori
     (root / 'evil').mkdir()
     (root / 'evil' / 'AGENTS.md').write_text('planted')
     (root / 'rules').symlink_to(root / 'evil')
-    ws = _authority_workspace(root, 'none', {'rules': 'operator'})
+    ws = _authority_workspace(root, {'.': 'none', 'rules': 'operator'})
 
     assert await ws.authority_of('evil/AGENTS.md') == 'none'
     assert await ws.authority_of('rules/AGENTS.md') == 'none'
@@ -1120,7 +1200,7 @@ async def test_a_raising_key_that_is_a_link_outside_the_workspace_covers_its_tar
     dotfiles.mkdir()
     config = root.parent / 'config'
     config.symlink_to(dotfiles)
-    ws = _authority_workspace(root, 'none', {str(config): 'operator'})
+    ws = _authority_workspace(root, {'.': 'none', str(config): 'operator'})
 
     assert await ws.authority_of(str(config / 'AGENTS.md')) == 'operator'
     assert await ws.authority_of(str(dotfiles / 'AGENTS.md')) == 'operator'
@@ -1131,17 +1211,17 @@ async def test_a_raising_key_that_is_a_link_outside_the_workspace_covers_its_tar
 async def test_another_spelling_of_a_lower_path_is_lowered_too(authority_root: Path) -> None:
     root = authority_root
     # On a case-insensitive filesystem `Vendor/` is `vendor/`; on this one it's a sibling, which only gets lowered.
-    ws = _authority_workspace(root, path_authority={'vendor': 'none', 'Trusted': 'operator'})
+    ws = _authority_workspace(root, authority={'vendor': 'none', 'Trusted': 'operator'})
 
     assert await ws.authority_of('Vendor/AGENTS.md') == 'none'
     assert await ws.authority_of('VENDOR/ours/AGENTS.md') == 'none'
     # Folding never raises: `trusted/` matching `Trusted` ignoring case stays at the default.
-    lowered = _authority_workspace(root, 'none', {'Trusted': 'operator'})
+    lowered = _authority_workspace(root, {'.': 'none', 'Trusted': 'operator'})
     assert await lowered.authority_of('trusted/AGENTS.md') == 'none'
     assert await lowered.authority_of('Trusted/AGENTS.md') == 'operator'
     # Keys differing only in case keep the lower level.
     assert (
-        await _authority_workspace(root, path_authority={'Vendor': 'none', 'vendor': 'operator'}).authority_of(
+        await _authority_workspace(root, authority={'Vendor': 'none', 'vendor': 'operator'}).authority_of(
             'vendor/AGENTS.md'
         )
         == 'none'
@@ -1149,16 +1229,89 @@ async def test_another_spelling_of_a_lower_path_is_lowered_too(authority_root: P
 
 
 @posix_only
+async def test_another_unicode_normalization_of_a_lower_path_is_lowered_too(authority_root: Path) -> None:
+    root = authority_root
+    nfc, nfd = unicodedata.normalize('NFC', 'données'), unicodedata.normalize('NFD', 'données')
+    assert nfc != nfd
+    # On a filesystem that ignores normalization (macOS by default) these are one directory; on this one they're
+    # siblings, which only get lowered.
+    ws = _authority_workspace(root, authority={nfc: 'none'})
+    assert await ws.authority_of(f'{nfd}/AGENTS.md') == 'none'
+    assert await ws.authority_of(str(root / nfd / 'authored')) == 'none'
+    assert await ws.authority_of(f'{nfd.upper()}/AGENTS.md') == 'none'
+    assert await ws.authority_of(f'{nfc}/AGENTS.md') == 'none'
+    assert await ws.authority_of('AGENTS.md') == 'operator'
+    assert await _authority_workspace(root, authority={nfd: 'none'}).authority_of(f'{nfc}/AGENTS.md') == 'none'
+    # Normalizing never raises: an NFD spelling of an NFC `'operator'` key stays at the default.
+    lowered = _authority_workspace(root, {'.': 'none', nfc: 'operator'})
+    assert await lowered.authority_of(f'{nfd}/AGENTS.md') == 'none'
+    assert await lowered.authority_of(f'{nfc}/AGENTS.md') == 'operator'
+
+
+def _canonical(path: str) -> str:
+    return unicodedata.normalize('NFD', unicodedata.normalize('NFD', path).casefold())
+
+
+class _AliasingWorkspace(FakeWorkspace):
+    """A filesystem that ignores case and Unicode normalization but keeps the spelling it's given, like macOS's.
+
+    Its working directory has an accented name, and one symlink leads elsewhere.
+    """
+
+    root = unicodedata.normalize('NFC', '/données')
+
+    def __init__(self, link: str, target: str) -> None:
+        super().__init__('aliasing')
+        self.link = link
+        self.target = target
+
+    async def working_dir(self) -> str:
+        return self.root
+
+    async def realpath(self, path: str) -> str:
+        path = await super().realpath(path)
+        parts = path.split('/')
+        depth = len(self.link.split('/'))
+        if _canonical('/'.join(parts[:depth])) == _canonical(self.link):
+            return posixpath.join(self.target, *parts[depth:])
+        return path
+
+
+@pytest.mark.parametrize(
+    'spelling',
+    [unicodedata.normalize('NFD', '/données'), '/DONNÉES'],
+    ids=['nfd', 'upper'],
+)
+async def test_a_link_written_in_another_spelling_of_the_working_directory_is_seen(spelling: str) -> None:
+    root = _AliasingWorkspace.root
+    backend = _AliasingWorkspace(f'{root}/vendor/ln', f'{root}/trusted')
+    ws = AuthorityWorkspace(Workspace(backend), authority={'vendor': 'none'})
+
+    assert await ws.authority_of(f'{root}/trusted/a.py') == 'operator'
+    assert await ws.authority_of(f'{root}/vendor/ln/a.py') == 'none'
+    assert await ws.authority_of(f'{spelling}/vendor/ln/a.py') == 'none'
+
+
+async def test_a_raising_key_written_in_another_spelling_is_still_capped_by_a_lower_path() -> None:
+    root = _AliasingWorkspace.root
+    backend = _AliasingWorkspace(f'{root}/vendor/ln', '/elsewhere')
+    nfd_link = unicodedata.normalize('NFD', f'{root}/vendor/ln')
+    for link in (f'{root}/vendor/ln', nfd_link):
+        ws = AuthorityWorkspace(Workspace(backend), authority={'.': 'none', 'vendor': 'none', link: 'operator'})
+        assert await ws.authority_of('/elsewhere/a.py') == 'none'
+
+
+@posix_only
 def test_a_home_relative_path_is_refused(authority_root: Path) -> None:
     root = authority_root
     with pytest.raises(UserError, match=r"`~` is not expanded: got '~/.config/app'"):
-        _authority_workspace(root, 'none', {'~/.config/app': 'operator'})
+        _authority_workspace(root, {'.': 'none', '~/.config/app': 'operator'})
 
 
 @posix_only
 async def test_wrappers_only_lower_the_level(authority_root: Path) -> None:
     root = authority_root
-    inner = _authority_workspace(root, path_authority={'vendor': 'none', 'trusted': 'user'})
+    inner = _authority_workspace(root, authority={'vendor': 'none', 'trusted': 'user'})
 
     capped = AuthorityWorkspace(inner, authority='user')
     assert await capped.authority_of('AGENTS.md') == 'user'
@@ -1166,9 +1319,7 @@ async def test_wrappers_only_lower_the_level(authority_root: Path) -> None:
     assert await capped.authority_of('trusted/AGENTS.md') == 'user'
 
     # An outer wrapper's path can't raise what an inner wrapper set.
-    raising = AuthorityWorkspace(
-        _authority_workspace(root, 'none'), authority='operator', path_authority={'trusted': 'operator'}
-    )
+    raising = AuthorityWorkspace(_authority_workspace(root, 'none'), authority={'trusted': 'operator'})
     assert await raising.authority_of('trusted/AGENTS.md') == 'none'
     assert raising.authority == 'none'
 
@@ -1181,11 +1332,87 @@ async def test_wrappers_only_lower_the_level(authority_root: Path) -> None:
 def test_path_authority_is_part_of_the_durable_policy(authority_root: Path) -> None:
     root = authority_root
     assert _authority_workspace(root, 'user').durable_policy() == ('user', {})
-    assert _authority_workspace(root, 'user', {'vendor': 'none'}).durable_policy() == ('user', {'vendor': 'none'})
+    assert _authority_workspace(root, {'.': 'user', 'vendor': 'none'}).durable_policy() == ('user', {'vendor': 'none'})
     assert (
-        _authority_workspace(root, 'user', {'vendor': 'none'}).durable_policy()
+        _authority_workspace(root, {'.': 'user', 'vendor': 'none'}).durable_policy()
         != _authority_workspace(root, 'user').durable_policy()
     )
+
+
+@posix_only
+async def test_a_file_in_the_authority_mapping_beats_its_directory(authority_root: Path) -> None:
+    """Not a VCR test: it resolves workspace paths to levels, with no provider exchange."""
+    root = authority_root
+    ws = _authority_workspace(root, {'vendor': 'none', 'vendor/AGENTS.md': 'operator'})
+
+    assert await ws.authority_of('vendor/AGENTS.md') == 'operator'
+    assert await ws.authority_of('vendor/README.md') == 'none'
+    assert await ws.authority_of('AGENTS.md') == 'operator'
+
+
+@posix_only
+async def test_a_plain_level_is_the_working_directory_entry(authority_root: Path) -> None:
+    """Not a VCR test: it resolves workspace paths to levels, with no provider exchange."""
+    root = authority_root
+    plain = _authority_workspace(root, 'user')
+    mapped = _authority_workspace(root, {'.': 'user'})
+
+    assert plain.durable_policy() == mapped.durable_policy() == ('user', {})
+    assert await plain.authority_of('AGENTS.md') == await mapped.authority_of('AGENTS.md') == 'user'
+    # Left out, `'.'` is `'operator'`.
+    assert _authority_workspace(root, {'vendor': 'none'}).durable_policy() == ('operator', {'vendor': 'none'})
+
+
+@posix_only
+async def test_an_operator_directory_outside_the_working_directory(authority_root: Path) -> None:
+    """Not a VCR test: it resolves workspace paths to levels, with no provider exchange."""
+    root = authority_root
+    authored = root.parent / 'authored'
+    ws = _authority_workspace(root, {str(authored): 'operator'})
+
+    assert await ws.authority_of(str(authored / 'capability.py')) == 'operator'
+    assert await lowest_authority_under(ws, str(authored)) == 'operator'
+    assert await ws.authority_of(str(root.parent / 'other' / 'capability.py')) == 'none'
+
+
+@posix_only
+async def test_stacked_authority_mappings_take_the_lowest_level(authority_root: Path) -> None:
+    """Not a VCR test: it resolves workspace paths to levels, with no provider exchange."""
+    root = authority_root
+    outside = root.parent / 'outside'
+    inner = _authority_workspace(root, {'.': 'none', 'trusted': 'operator'})
+    # An outer wrapper can't raise what the inner one covers: its entries are ceilings too.
+    outer = AuthorityWorkspace(inner, authority={'vendor': 'operator', 'trusted': 'user'})
+
+    assert await outer.authority_of('vendor/AGENTS.md') == 'none'
+    assert await outer.authority_of('trusted/AGENTS.md') == 'user'
+    # A path the outer wrapper brings in gets no more than the inner wrapper's `'.'`.
+    brought_in = AuthorityWorkspace(_authority_workspace(root, 'user'), authority={str(outside): 'operator'})
+    assert await brought_in.authority_of(str(outside / 'AGENTS.md')) == 'user'
+
+
+@posix_only
+async def test_path_authority_is_deprecated_and_merged_into_the_mapping(authority_root: Path) -> None:
+    """Not a VCR test: the deprecation and the merge happen in the constructor, before any provider exchange."""
+    root = authority_root
+    with pytest.warns(
+        PydanticAIDeprecationWarning,
+        match=r'`AuthorityWorkspace\(path_authority=\.\.\.\)` is deprecated and will be removed in v3; '
+        r'pass one `authority` mapping',
+    ):
+        deprecated = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(root)), authority='none', path_authority={'trusted': 'operator'}
+        )
+    mapped = _authority_workspace(root, {'.': 'none', 'trusted': 'operator'})
+
+    assert deprecated.durable_policy() == mapped.durable_policy() == ('none', {'trusted': 'operator'})
+    assert await deprecated.authority_of('trusted/AGENTS.md') == 'operator'
+    assert await deprecated.authority_of('AGENTS.md') == 'none'
+
+    with pytest.raises(UserError, match='not both an `authority` mapping and the deprecated `path_authority`'):
+        AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(root)), authority={'.': 'none'}, path_authority={'trusted': 'operator'}
+        )
 
 
 @posix_only
@@ -1312,6 +1539,70 @@ async def test_for_run_cannot_change_the_workspace_selected_before_it(tmp_path: 
         await Agent(TestModel(), capabilities=[ReadOnlyPerRun(tmp_path)]).run('go')
 
 
+async def test_for_run_returning_a_new_capability_keeps_an_attached_sandbox_workspace() -> None:
+    """A backend that gets its `ref` when it attaches doesn't read as swapped to the post-`for_run` check.
+
+    `for_run` reads the workspace, which attaches (and gives a ref to) the one selected before it; the
+    check then asks the capabilities again, which builds a fresh backend that has no ref yet. That isn't a change.
+    """
+    provider = InMemoryProvider()
+
+    class ReadsAndRebuilds(AbstractCapability[Any]):
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            await ctx.workspace.working_dir()
+            return ReadsAndRebuilds()
+
+    result = await Agent(TestModel(), capabilities=[provider.capability(), ReadsAndRebuilds()]).run('go')
+
+    assert result.workspace.ref == WorkspaceRef(provider=provider.name, id='env-1')
+
+
+async def test_for_run_returning_a_new_capability_keeps_a_retained_sandbox_backend() -> None:
+    """A capability that hands out the same backend each time isn't swapped when `for_run` attaches it."""
+    provider = InMemoryProvider()
+    backend = provider.backend(None)
+
+    class RetainsBackend(AbstractCapability[Any]):
+        def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+            return backend
+
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            await ctx.workspace.working_dir()
+            return RetainsBackend()
+
+    result = await Agent(TestModel(), capabilities=[RetainsBackend()]).run('go')
+
+    assert result.workspace.ref == WorkspaceRef(provider=provider.name, id='env-1')
+
+
+async def test_for_run_cannot_swap_a_sandbox_workspace_for_one_with_another_ref() -> None:
+    provider = InMemoryProvider()
+
+    class OtherRef(AbstractCapability[Any]):
+        def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+            return provider.backend(WorkspaceRef(provider=provider.name, id='env-2'))
+
+    class SwapsWorkspace(AbstractCapability[Any]):
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            await ctx.workspace.working_dir()
+            return OtherRef()
+
+    with pytest.raises(UserError, match="A capability's `for_run` changed the workspace"):
+        await Agent(TestModel(), capabilities=[SwapsWorkspace(), provider.capability()]).run('go')
+
+
+async def test_for_run_cannot_swap_a_sandbox_workspace_for_another_one() -> None:
+    provider = InMemoryProvider()
+
+    class SwapsWorkspace(AbstractCapability[Any]):
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            await ctx.workspace.working_dir()
+            return provider.capability(read_only=True)
+
+    with pytest.raises(UserError, match="A capability's `for_run` changed the workspace"):
+        await Agent(TestModel(), capabilities=[SwapsWorkspace(), provider.capability()]).run('go')
+
+
 async def test_failed_run_error_hook_exposes_workspace_ref_for_cleanup() -> None:
     backend = FakeWorkspace('failed-run')
     seen: list[WorkspaceRef | None] = []
@@ -1355,6 +1646,54 @@ async def test_the_result_carries_the_workspace_the_run_used() -> None:
     assert second.workspace is result.workspace
     assert capability.refs == [None]
     assert capability.backend.create_calls == 1
+
+
+async def test_a_run_has_its_workspace_before_the_first_request() -> None:
+    """`agent_run.workspace` is the run's workspace from the start: the one tools then see and the result carries.
+
+    Not a VCR test: the claim is about the fake workspace's lazy creation and object identity, not any provider
+    exchange, so no cassette is involved.
+    """
+    capability = WorkspaceCapability()
+    observed: list[Workspace] = []
+    agent = Agent(_tool_call_model(), capabilities=[capability])
+
+    @agent.tool
+    async def probe(ctx: RunContext[object]) -> str:
+        observed.append(ctx.workspace)
+        return (await ctx.workspace.run(['true'])).stdout
+
+    async with agent.iter('go') as agent_run:
+        workspace = agent_run.workspace
+        # Chosen, but nothing created yet: the first operation creates the environment.
+        assert workspace.ref is None
+        assert capability.backend.create_calls == 0
+        async for _ in agent_run:
+            pass
+
+    assert len(observed) == 1
+    assert observed[0] is workspace
+    assert agent_run.result is not None
+    assert agent_run.result.workspace is workspace
+    assert workspace.ref == WorkspaceRef(provider='fake', id='fake-capability')
+
+
+async def test_a_run_without_a_workspace_has_its_placeholder_from_the_start() -> None:
+    """A run that chooses no workspace has the unattached placeholder, the same one its result carries.
+
+    Not a VCR test: it checks which workspace object the run holds, with no provider exchange.
+    """
+    agent = Agent(TestModel())
+
+    async with agent.iter('go') as agent_run:
+        workspace = agent_run.workspace
+        assert not workspace.attached
+        assert isinstance(workspace.backend, UnavailableWorkspace)
+        async for _ in agent_run:
+            pass
+
+    assert agent_run.result is not None
+    assert agent_run.result.workspace is workspace
 
 
 async def test_workspace_ref_is_persisted_and_reused_from_agent_history() -> None:
@@ -2200,6 +2539,34 @@ async def test_shell_remove_refuses_canonical_root_via_alias(tmp_path: Path) -> 
 
 
 @posix_only
+async def test_shell_remove_refuses_the_root_in_any_case(tmp_path: Path) -> None:
+    """A filesystem that ignores case (the macOS default) also names a root at `<base>/ws` as `<base>/WS` (#17416)."""
+    base = tmp_path.resolve()
+    root = base / 'ws'
+    root.mkdir()
+    (root / 'safe').write_bytes(b'safe')
+    workspace = Workspace(RunOnlyWorkspaceBackend(LocalWorkspaceBackend(root)))
+    for path in (base / 'WS', base.parent / base.name.upper()):
+        with pytest.raises(ValueError, match='workspace root'):
+            await workspace.remove(str(path))
+    assert (root / 'safe').read_bytes() == b'safe'
+
+
+@posix_only
+async def test_move_and_copy_refuse_the_root_in_any_case(tmp_path: Path) -> None:
+    """`normcase` folds case on Windows only, but the macOS default filesystem ignores case too."""
+    base = tmp_path.resolve()
+    root = base / 'ws'
+    root.mkdir()
+    (root / 'safe').write_bytes(b'safe')
+    workspace = Workspace(LocalWorkspaceBackend(root))
+    for operation in (workspace.move, workspace.copy):
+        with pytest.raises(ValueError, match='the workspace root or its ancestor'):
+            await operation(str(base / 'WS'), str(base / 'elsewhere'))
+    assert (root / 'safe').read_bytes() == b'safe'
+
+
+@posix_only
 async def test_shell_remove_symlink_to_root_only_removes_link(tmp_path: Path) -> None:
     root = tmp_path / 'root'
     root.mkdir()
@@ -2338,6 +2705,14 @@ class TestWindowsPaths:
         with pytest.raises(UserError, match='must implement `SupportsRunInDirectory`'):
             await workspace.run(['rg'], cwd='src')
 
+    async def test_move_and_copy_refuse_the_working_directory_in_any_case(self) -> None:
+        """Windows filesystems ignore case, so `C:\\PROJECT` is the working directory `C:\\project`."""
+        workspace = Workspace(FakeWindowsBackend())
+        for operation in (workspace.move, workspace.copy):
+            for root in ('C:\\PROJECT', 'c:/Project', 'C:\\'):
+                with pytest.raises(ValueError, match='the workspace root or its ancestor'):
+                    await operation(root, 'D:\\elsewhere')
+
 
 @posix_only
 def test_windows_workspace_needs_windows(tmp_path: Path) -> None:
@@ -2345,3 +2720,490 @@ def test_windows_workspace_needs_windows(tmp_path: Path) -> None:
         WindowsWorkspaceBackend(tmp_path)
     with pytest.raises(NotImplementedError, match='only runs on Windows'):
         WindowsWorkspace(tmp_path)
+
+
+async def test_a_backend_with_commands_moves_and_copies_without_running_one() -> None:
+    """A file operation never becomes a command, which a sandbox or a command approval policy would see."""
+    backend = FakeWorkspace('commands', {'/workspace/a.txt': b'a'})
+    workspace = Workspace(backend)
+
+    await workspace.copy('a.txt', 'b.txt')
+    await workspace.move('a.txt', 'c.txt')
+
+    assert backend.files == {'/workspace/b.txt': b'a', '/workspace/c.txt': b'a'}
+    assert backend.commands == []
+
+
+class _CaseFoldingWorkspace(FakeWorkspace):
+    """A filesystem that ignores case but keeps it, like macOS's: every spelling of a path names the same file."""
+
+    def _stored(self, path: str) -> str:
+        return next((stored for stored in self.files if stored.casefold() == path.casefold()), path)
+
+    async def read_bytes(self, path: str) -> bytes:
+        return await super().read_bytes(self._stored(path))
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        await super().write_bytes(self._stored(path), data)
+
+    async def stat(self, path: str) -> FileEntry:
+        return await super().stat(self._stored(path))
+
+    async def remove(self, path: str) -> None:
+        await super().remove(self._stored(path))
+
+
+class _OwnWritesWorkspace(WrapperWorkspace):
+    """A wrapper that overrides a file method, so `move` goes through its file methods."""
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        await super().write_bytes(path, data)
+
+
+@pytest.mark.parametrize('wrapped', [False, True])
+async def test_a_move_to_another_case_keeps_the_file(wrapped: bool) -> None:
+    """On a filesystem that ignores case, writing the file onto its new spelling and removing the old one loses it."""
+    backend = _CaseFoldingWorkspace('case-folding', {'/workspace/notes.txt': b'notes'})
+    workspace = _OwnWritesWorkspace(Workspace(backend)) if wrapped else Workspace(backend)
+    await workspace.move('notes.txt', 'Notes.txt')
+    assert backend.files == {'/workspace/Notes.txt': b'notes'}
+
+
+async def test_a_move_to_another_case_replaces_that_file_where_case_matters() -> None:
+    backend = FakeWorkspace('case-sensitive', {'/workspace/A.txt': b'A', '/workspace/a.txt': b'a'})
+    await Workspace(backend).move('A.txt', 'a.txt')
+    assert backend.files == {'/workspace/a.txt': b'A'}
+
+
+@pytest.mark.parametrize('wrapped', [False, True])
+async def test_a_directory_into_itself_in_another_case_is_refused(wrapped: bool) -> None:
+    """On a filesystem that ignores case, `SRC/inner` is inside `src`, so a composed move would remove the copy too."""
+    files = {'/workspace/src/a.txt': b'a'}
+    backend = _CaseFoldingWorkspace('case-folding', files.copy())
+    workspace = _OwnWritesWorkspace(Workspace(backend)) if wrapped else Workspace(backend)
+
+    for operation in (workspace.move, workspace.copy):
+        with pytest.raises(ValueError, match='onto or into itself'):
+            await operation('src', 'SRC/inner')
+        assert backend.files == files
+
+
+class _RefusesRemovingTheOldName(WrapperWorkspace):
+    async def remove(self, path: str) -> None:
+        if path == '/workspace/notes.txt':
+            raise WorkspaceReadOnlyError(f'no removing {path!r}')
+        await super().remove(path)
+
+
+class _RefusesWritingTheNewName(WrapperWorkspace):
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        if path == '/workspace/Notes.txt':
+            raise WorkspaceReadOnlyError(f'no writing {path!r}')
+        await super().write_bytes(path, data)
+
+
+@pytest.mark.parametrize('wrapper', [_RefusesRemovingTheOldName, _RefusesWritingTheNewName])
+async def test_a_refused_move_to_another_case_leaves_the_file_where_it_was(wrapper: type[WrapperWorkspace]) -> None:
+    """The temporary sibling goes, and a file already removed from its old name is put back there."""
+    backend = FakeWorkspace('case-refused', {'/workspace/notes.txt': b'notes'})
+
+    with pytest.raises(WorkspaceReadOnlyError, match=r'^no '):
+        await wrapper(Workspace(backend)).move('notes.txt', 'Notes.txt')
+
+    assert backend.files == {'/workspace/notes.txt': b'notes'}
+
+
+class _FailingWriteBackend(FilesystemOnlyWorkspaceBackend):
+    """A filesystem-only backend whose writes to one path fail."""
+
+    def __init__(self, inner: FakeWorkspace, failing: str) -> None:
+        super().__init__(inner)
+        self.failing = failing
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        if path == self.failing:
+            raise PermissionError(path)
+        await super().write_bytes(path, data)
+
+
+async def test_a_tree_copy_that_fails_partway_removes_what_it_wrote() -> None:
+    """Only the tree this call created goes: `src` and everything else stay."""
+    files = {'/workspace/src/a.txt': b'a', '/workspace/src/sub/b.txt': b'b', '/workspace/other.txt': b'o'}
+    inner = FakeWorkspace('failing-tree', files.copy())
+    workspace = Workspace(_FailingWriteBackend(inner, '/workspace/dst/sub/b.txt'))
+
+    for operation in (workspace.copy, workspace.move):
+        with pytest.raises(PermissionError):
+            await operation('src', 'dst')
+        assert inner.files == files
+        assert not await workspace.exists('dst')
+
+
+class _RacingWriteBackend(_FailingWriteBackend):
+    """A backend where someone else writes into the destination tree just before the failing write."""
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        if path == self.failing:
+            await super().write_bytes('/workspace/dst/theirs.txt', b't')
+        await super().write_bytes(path, data)
+
+
+async def test_a_tree_copy_that_fails_partway_keeps_what_someone_else_wrote_there() -> None:
+    """A failed copy removes only what it created, not a directory someone else filled meanwhile."""
+    files = {'/workspace/src/a.txt': b'a', '/workspace/src/sub/b.txt': b'b'}
+    inner = FakeWorkspace('racing-tree', files.copy())
+    workspace = Workspace(_RacingWriteBackend(inner, '/workspace/dst/sub/b.txt'))
+
+    with pytest.raises(PermissionError):
+        await workspace.copy('src', 'dst')
+
+    assert inner.files == {**files, '/workspace/dst/theirs.txt': b't'}
+    assert '/workspace/dst/sub' not in inner.directories
+
+
+class _RacingDirBackend(_FailingWriteBackend):
+    """A backend where someone else makes a directory of the destination tree as soon as the copy makes `dst`."""
+
+    async def make_dir(self, path: str) -> None:
+        await super().make_dir(path)
+        if path == '/workspace/dst':
+            await super().make_dir('/workspace/dst/sub')
+
+
+@pytest.mark.parametrize('failing', ['', '/workspace/dst/sub/b.txt'])
+async def test_a_tree_copy_into_a_directory_someone_else_made_keeps_it(failing: str) -> None:
+    """A file the copy writes into a directory it didn't make is only its own once written; that directory stays."""
+    files = {'/workspace/src/a.txt': b'a', '/workspace/src/sub/b.txt': b'b'}
+    inner = FakeWorkspace('racing-dir', files.copy())
+    workspace = Workspace(_RacingDirBackend(inner, failing))
+
+    if not failing:
+        await workspace.copy('src', 'dst')
+        assert inner.files == {**files, '/workspace/dst/a.txt': b'a', '/workspace/dst/sub/b.txt': b'b'}
+        return
+    with pytest.raises(PermissionError):
+        await workspace.copy('src', 'dst')
+    assert inner.files == files
+    assert '/workspace/dst/sub' in inner.directories
+
+
+class _ListsAnOddEntryBackend(FilesystemOnlyWorkspaceBackend):
+    """A filesystem-only backend whose listing of `/workspace/src` has one more entry, as a broken parser might."""
+
+    def __init__(self, inner: FakeWorkspace, entry: FileEntry) -> None:
+        super().__init__(inner)
+        self.entry = entry
+
+    async def list_dir(self, path: str) -> Sequence[FileEntry]:
+        entries = await super().list_dir(path)
+        return [*entries, self.entry] if path == '/workspace/src' else entries
+
+
+@pytest.mark.parametrize(
+    ('name', 'path'),
+    [
+        ('', '/workspace/src'),
+        ('.', '/workspace/src'),
+        ('..', '/workspace'),
+        ('sub/secret.txt', '/workspace/src/sub/secret.txt'),
+        ('note\nsecret.txt', '/workspace/src/note\nsecret.txt'),
+        ('note\rsecret.txt', '/workspace/src/note\rsecret.txt'),
+        ('note\u2028secret.txt', '/workspace/src/note\u2028secret.txt'),
+        ('note\u2029secret.txt', '/workspace/src/note\u2029secret.txt'),
+        # A link name split at a line break leaves its second half as a path relative to the working directory.
+        ('secret.txt', 'secret.txt'),
+        ('secret.txt', '/workspace/secret.txt'),
+    ],
+)
+async def test_a_tree_copy_refuses_a_listed_entry_outside_the_directory(name: str, path: str) -> None:
+    """An entry that isn't a direct child of the listed directory fails the copy before anything is written."""
+    files = {'/workspace/src/a.txt': b'a', '/workspace/secret.txt': b's'}
+    inner = FakeWorkspace('odd-entry', files.copy())
+    workspace = Workspace(_ListsAnOddEntryBackend(inner, FileEntry(name=name, path=path, is_dir=False, size=None)))
+
+    for operation in (workspace.copy, workspace.move):
+        with pytest.raises(WorkspaceError, match=r"^cannot copy '/workspace/src': its listing has an entry "):
+            await operation('src', 'dst')
+        assert inner.files == files
+        assert not await workspace.exists('dst')
+
+
+class _MovingBackend(FilesystemOnlyWorkspaceBackend):
+    """A filesystem-only backend that can move files but not copy them."""
+
+    def __init__(self, inner: FakeWorkspace, *, fail: bool = False) -> None:
+        super().__init__(inner)
+        self.fail = fail
+        self.moves: list[tuple[str, str]] = []
+
+    async def move(self, src: str, dst: str) -> None:
+        self.moves.append((src, dst))
+        if self.fail:
+            raise PermissionError(dst)
+        await self.write_bytes(dst, await self.read_bytes(src))
+        await self.remove(src)
+
+
+async def test_a_copy_moves_each_file_into_place_when_the_backend_can_move() -> None:
+    inner = FakeWorkspace('moving', {'/workspace/src/a.txt': b'a', '/workspace/src/sub/b.txt': b'b'})
+    backend = _MovingBackend(inner)
+    workspace = Workspace(backend)
+
+    await workspace.copy('src', 'dst')
+
+    assert inner.files == {
+        '/workspace/src/a.txt': b'a',
+        '/workspace/src/sub/b.txt': b'b',
+        '/workspace/dst/a.txt': b'a',
+        '/workspace/dst/sub/b.txt': b'b',
+    }
+    assert sorted(backend.moves, key=lambda move: move[1]) == [
+        (IsStr(regex=r'/workspace/dst/\.pydantic-ai-\w+\.tmp'), '/workspace/dst/a.txt'),
+        (IsStr(regex=r'/workspace/dst/sub/\.pydantic-ai-\w+\.tmp'), '/workspace/dst/sub/b.txt'),
+    ]
+
+    # A move is the backend's own.
+    backend.moves.clear()
+    await workspace.move('dst/a.txt', 'moved.txt')
+    assert backend.moves == [('/workspace/dst/a.txt', '/workspace/moved.txt')]
+
+
+async def test_a_copy_removes_its_partial_file_when_the_backends_move_fails() -> None:
+    inner = FakeWorkspace('failing', {'/workspace/a.txt': b'a'})
+
+    with pytest.raises(PermissionError):
+        await Workspace(_MovingBackend(inner, fail=True)).copy('a.txt', 'b.txt')
+
+    assert inner.files == {'/workspace/a.txt': b'a'}
+
+
+class _CopyingBackend(FilesystemOnlyWorkspaceBackend):
+    """A filesystem-only backend that can copy files but not move them."""
+
+    def __init__(self, inner: FakeWorkspace) -> None:
+        super().__init__(inner)
+        self.copies: list[tuple[str, str]] = []
+
+    async def copy(self, src: str, dst: str) -> None:
+        self.copies.append((src, dst))
+        await self.write_bytes(dst, await self.read_bytes(src))
+
+
+async def test_a_move_uses_the_backends_own_copy_when_it_cannot_move() -> None:
+    inner = FakeWorkspace('copying', {'/workspace/a.txt': b'a', '/workspace/dir/b.txt': b'b'})
+    backend = _CopyingBackend(inner)
+    workspace = Workspace(backend)
+
+    await workspace.move('a.txt', 'b.txt')
+
+    assert backend.copies == [('/workspace/a.txt', '/workspace/b.txt')]
+    assert inner.files == {'/workspace/b.txt': b'a', '/workspace/dir/b.txt': b'b'}
+
+    # The same refusals as a native move run first, and nothing is copied or removed.
+    with pytest.raises(IsADirectoryError):
+        await workspace.move('b.txt', 'dir')
+    assert backend.copies == [('/workspace/a.txt', '/workspace/b.txt')]
+    assert inner.files == {'/workspace/b.txt': b'a', '/workspace/dir/b.txt': b'b'}
+
+    # A case-only rename still goes through a temporary sibling, which is safe where case is ignored.
+    await workspace.move('b.txt', 'B.txt')
+    assert backend.copies == [('/workspace/a.txt', '/workspace/b.txt')]
+    assert inner.files == {'/workspace/B.txt': b'a', '/workspace/dir/b.txt': b'b'}
+
+    # A wrapper that overrides a file method moves through its own file methods, not the backend's copy.
+    await _OwnWritesWorkspace(workspace).move('B.txt', 'c.txt')
+    assert backend.copies == [('/workspace/a.txt', '/workspace/b.txt')]
+    assert inner.files == {'/workspace/c.txt': b'a', '/workspace/dir/b.txt': b'b'}
+
+
+async def test_a_plain_wrapper_uses_the_backends_own_move() -> None:
+    inner = FakeWorkspace('wrapped', {'/workspace/a.txt': b'a'})
+    backend = _MovingBackend(inner)
+
+    await WrapperWorkspace(Workspace(backend)).move('a.txt', 'b.txt')
+
+    assert backend.moves == [('/workspace/a.txt', '/workspace/b.txt')]
+    assert inner.files == {'/workspace/b.txt': b'a'}
+
+
+class _LoggedWrites(WrapperWorkspace):
+    """A wrapper overriding `write_bytes`, so its `move` and `copy` go through its file methods."""
+
+    def __init__(self, wrapped: Workspace) -> None:
+        super().__init__(wrapped)
+        self.writes: list[str] = []
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        self.writes.append(path)
+        await self.wrapped.write_bytes(path, data)
+
+
+def _local_tree(root: Path) -> dict[str, str | None]:
+    """Every entry under `root`, with a file's text, `None` for a directory and `'-> target'` for a symlink."""
+    return {
+        path.relative_to(root).as_posix(): (
+            f'-> {os.readlink(path)}' if path.is_symlink() else path.read_text() if path.is_file() else None
+        )
+        for path in sorted(root.rglob('*'))
+    }
+
+
+@posix_only
+async def test_a_tree_copy_through_file_methods_refuses_a_directory_symlink_before_writing(tmp_path: Path) -> None:
+    """Copying what a directory symlink leads to could recurse without end, or copy a tree into itself."""
+    (tmp_path / 'tree' / 'sub').mkdir(parents=True)
+    (tmp_path / 'tree' / 'a.txt').write_text('a')
+    (tmp_path / 'tree' / 'sub' / 'loop').symlink_to('..', target_is_directory=True)
+    (tmp_path / 'src').mkdir()
+    (tmp_path / 'src' / 'b.txt').write_text('b')
+    (tmp_path / 'link').symlink_to('src', target_is_directory=True)
+    before = _local_tree(tmp_path)
+    logged = _LoggedWrites(Workspace(LocalWorkspaceBackend(tmp_path)))
+
+    for operation in (logged.copy, logged.move):
+        with pytest.raises(OSError, match='a symlink to a directory, without a backend that copies itself'):
+            await operation('tree', 'copied')
+        with pytest.raises(ValueError, match=r"^cannot copy '\S+/link' into itself$"):
+            await operation('link', 'src/out')
+
+    assert _local_tree(tmp_path) == before
+    assert logged.writes == []
+
+
+@posix_only
+async def test_a_wrapper_overriding_file_methods_gets_move_and_copy_through_them(tmp_path: Path) -> None:
+    """The wrapped workspace's own move and copy would skip the wrapper's `write_bytes`, and with it its policy."""
+    (tmp_path / 'a.txt').write_text('a')
+    (tmp_path / 'dir').mkdir()
+    (tmp_path / 'dir' / 'x.txt').write_text('x')
+
+    def tree() -> dict[str, str | None]:
+        return _local_tree(tmp_path)
+
+    class NoWrites(WrapperWorkspace):
+        async def write_bytes(self, path: str, data: bytes) -> None:
+            raise WorkspaceReadOnlyError(f'no writes to {path!r}')
+
+    blocked = NoWrites(Workspace(LocalWorkspaceBackend(tmp_path)))
+    for operation in (blocked.move, blocked.copy, Workspace(blocked).move, Workspace(blocked).copy):
+        with pytest.raises(WorkspaceReadOnlyError, match='no writes'):
+            await operation('a.txt', 'b.txt')
+    assert tree() == {'a.txt': 'a', 'dir': None, 'dir/x.txt': 'x'}
+
+    logged = _LoggedWrites(Workspace(LocalWorkspaceBackend(tmp_path)))
+    await logged.copy('dir', 'copied')
+    await logged.move('a.txt', 'b.txt')
+
+    root = tmp_path.resolve()
+    assert logged.writes == [str(root / 'copied' / 'x.txt'), str(root / 'b.txt')]
+    assert tree() == {'b.txt': 'a', 'copied': None, 'copied/x.txt': 'x', 'dir': None, 'dir/x.txt': 'x'}
+
+
+@posix_only
+async def test_a_wrapper_refuses_a_symlink_at_the_destination_before_touching_anything(tmp_path: Path) -> None:
+    """Removing the link and writing the file aren't one step a wrapper checks, so a refused write would lose it."""
+    (tmp_path / 'a.txt').write_text('a')
+    (tmp_path / 'b.txt').write_text('b')
+    (tmp_path / 'to_b').symlink_to('b.txt')
+    before = _local_tree(tmp_path)
+
+    class RefusesTheDestination(_LoggedWrites):
+        """Allows a write beside the link, and removing it, but not a write to the link's own path."""
+
+        def __init__(self, wrapped: Workspace) -> None:
+            super().__init__(wrapped)
+            self.removed: list[str] = []
+
+        async def write_bytes(self, path: str, data: bytes) -> None:  # pragma: no cover
+            if path.endswith('to_b'):
+                raise WorkspaceReadOnlyError(f'no writes to {path!r}')
+            await super().write_bytes(path, data)
+
+        async def remove(self, path: str) -> None:  # pragma: no cover
+            self.removed.append(path)
+            await self.wrapped.remove(path)
+
+    wrapper = RefusesTheDestination(Workspace(LocalWorkspaceBackend(tmp_path)))
+    link = tmp_path.resolve() / 'to_b'
+    for operation in (wrapper.copy, wrapper.move, Workspace(wrapper).copy):
+        with pytest.raises(
+            FileExistsError,
+            match=rf"^cannot replace a symlink at '{re.escape(str(link))}' through RefusesTheDestination; remove it first$",
+        ):
+            await operation('a.txt', 'to_b')
+
+    assert _local_tree(tmp_path) == before
+    assert (wrapper.writes, wrapper.removed) == ([], [])
+
+
+class _RefusesMakingDirs(WrapperWorkspace):
+    async def make_dir(self, path: str) -> None:
+        raise PermissionError(f'no directory at {path!r}')
+
+
+class _RefusesReading(WrapperWorkspace):
+    async def read_bytes(self, path: str) -> bytes:
+        raise PermissionError(f'no reading {path!r}')
+
+
+class _HidesPrivate(WrapperWorkspace):
+    async def resolve(self, path: str, *, base: str | None = None) -> str:
+        resolved = await super().resolve(path, base=base)
+        if posixpath.basename(resolved) == 'private':
+            raise PermissionError(f'no access to {resolved!r}')
+        return resolved
+
+
+@posix_only
+@pytest.mark.parametrize('wrapper', [_RefusesMakingDirs, _RefusesReading, _HidesPrivate])
+async def test_a_wrapper_overriding_any_file_method_gets_move_and_copy_through_it(
+    tmp_path: Path, wrapper: type[WrapperWorkspace]
+) -> None:
+    """The local backend's own copy would succeed, skipping the wrapper's policy on directories, reads or paths."""
+    (tmp_path / 'dir' / 'private').mkdir(parents=True)
+    (tmp_path / 'dir' / 'x.txt').write_text('x')
+    (tmp_path / 'dir' / 'private' / 'y.txt').write_text('y')
+    before = _local_tree(tmp_path)
+    workspace = Workspace(wrapper(Workspace(LocalWorkspaceBackend(tmp_path))))
+
+    for operation in (workspace.copy, workspace.move):
+        with pytest.raises(PermissionError, match=r'^no '):
+            await operation('dir', 'copied')
+
+    assert _local_tree(tmp_path) == before
+
+
+class _GuardsTransfers(WrapperWorkspace):
+    """A wrapper whose policy is only its own `move` and `copy`."""
+
+    async def move(self, src: str, dst: str) -> None:
+        raise PermissionError(f'no moving {src!r}')
+
+    async def copy(self, src: str, dst: str) -> None:
+        raise PermissionError(f'no copying {src!r}')
+
+
+@posix_only
+async def test_an_outer_wrapper_never_builds_a_transfer_past_an_inner_transfer_policy(tmp_path: Path) -> None:
+    """Building `move` from file methods would skip the inner wrapper's own `move`, so it raises before any change."""
+    (tmp_path / 'a.txt').write_text('a')
+    guard = _GuardsTransfers(Workspace(LocalWorkspaceBackend(tmp_path)))
+    for operation in (guard.move, guard.copy):
+        with pytest.raises(PermissionError, match=r'^no '):
+            await operation('a.txt', 'b.txt')
+
+    logged = _LoggedWrites(guard)
+    for verb, operation in (('move', logged.move), ('copy', logged.copy), ('move', Workspace(logged).move)):
+        with pytest.raises(
+            UserError,
+            match=rf'^Cannot {verb} through `_LoggedWrites`: the wrapped `_GuardsTransfers` overrides `{verb}` but none',
+        ):
+            await operation('a.txt', 'b.txt')
+    assert _local_tree(tmp_path) == {'a.txt': 'a'}
+    assert logged.writes == []
+
+    # A wrapper that applies its policy in its file methods too is honored through them.
+    read_only = _LoggedWrites(ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
+    with pytest.raises(WorkspaceReadOnlyError):
+        await read_only.copy('a.txt', 'b.txt')
+    assert _local_tree(tmp_path) == {'a.txt': 'a'}

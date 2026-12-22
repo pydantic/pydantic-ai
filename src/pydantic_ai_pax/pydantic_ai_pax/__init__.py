@@ -3,7 +3,8 @@
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from pydantic_ai_pax.app import DEFAULT_PLUGINS, chat, create_agent, open_stock_agent
+    from pydantic_ai_pax.app import chat, create_agent, open_stock_agent
+    from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
     from pydantic_ai_pax.runtime.session import Session
     from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
 

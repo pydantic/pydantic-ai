@@ -1,5 +1,6 @@
 from __future__ import annotations as _annotations
 
+import base64
 import json
 import os
 import re
@@ -134,6 +135,7 @@ from .conftest import (
     content_blocks,
     json_objects,
     message_shape,
+    mock_downloads,
 )
 from .mock_async_stream import MockAsyncStream
 
@@ -4392,15 +4394,15 @@ async def test_image_url_input_invalid_mime_type(allow_model_requests: None, ant
 
 
 async def test_image_url_force_download() -> None:
-    """Test that force_download=True calls download_item for ImageUrl."""
+    """Test that force_download=True calls _download_item for ImageUrl."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': b'\x89PNG\r\n\x1a\n fake image data',
-            'content_type': 'image/png',
+            'data_type': 'image/png',
         }
 
         messages = [
@@ -4426,13 +4428,159 @@ async def test_image_url_force_download() -> None:
         assert mock_download.call_args[0][0].url == 'https://example.com/image.png'
 
 
+PNG_BYTES = b'\x89PNG\r\n\x1a\n'
+JPEG_BYTES = b'\xff\xd8\xff\xe0'
+WEBP_BYTES = b'RIFF\x00\x00\x00\x00WEBP'
+GIF_BYTES = b'GIF89a'
+GIF87A_BYTES = b'GIF87a'
+UNRECOGNIZED_BYTES = b'opaque'
+
+
+@pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
+@pytest.mark.parametrize(
+    ('url', 'content_type', 'content', 'media_type'),
+    [
+        pytest.param(
+            'https://93.184.215.14/photo.jpg', 'image/png', PNG_BYTES, 'image/png', id='png-bytes-behind-jpg-url'
+        ),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg', 'image/webp; charset=binary', WEBP_BYTES, 'image/webp', id='webp-bytes'
+        ),
+        pytest.param('https://93.184.215.14/render?id=42', 'image/png', PNG_BYTES, 'image/png', id='no-extension'),
+        pytest.param(
+            'https://93.184.215.14/logo.png', 'image/webp', PNG_BYTES, 'image/png', id='server-type-contradicts-bytes'
+        ),
+        pytest.param(
+            'https://93.184.215.14/logo.png',
+            'image/png',
+            JPEG_BYTES,
+            'image/jpeg',
+            id='bytes-contradict-url-and-server',
+        ),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg',
+            'application/octet-stream',
+            UNRECOGNIZED_BYTES,
+            'image/jpeg',
+            id='generic-type',
+        ),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg', 'text/html', UNRECOGNIZED_BYTES, 'image/jpeg', id='non-image-type'
+        ),
+        pytest.param(
+            'https://93.184.215.14/anim.gif', 'image/jpeg', GIF_BYTES, 'image/gif', id='gif-bytes-server-jpeg'
+        ),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg', 'image/gif', GIF_BYTES, 'image/gif', id='gif-bytes-behind-jpg-url'
+        ),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg', 'image/jpeg', GIF87A_BYTES, 'image/gif', id='gif87a-bytes-behind-jpg-url'
+        ),
+    ],
+)
+async def test_image_url_force_download_media_type(
+    allow_model_requests: None,
+    url: str,
+    content_type: str,
+    content: bytes,
+    media_type: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A force-downloaded image is sent with the type its bytes sniff to, else the type its URL implies.
+
+    The download is mocked, not recorded: it needs an image CDN that serves a type other than its URL's extension,
+    which no provider endpoint can be made to record. The Anthropic client is mocked too, because the request has to
+    carry those mocked bytes; `test_image_url_input_force_download` records a real Anthropic exchange with a force-downloaded
+    image. The `vcr` marker only lets the mocked host through.
+    """
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(200, content=content, headers={'content-type': content_type}, request=request),
+    )
+    response = completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=5, output_tokens=6))
+    mock_client = MockAnthropic.create_mock(response)
+    m = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
+
+    await Agent(m).run([ImageUrl(url=url, force_download=True)])
+
+    assert content_blocks(get_mock_chat_completion_kwargs(mock_client)[0], 'image') == [
+        {
+            'type': 'image',
+            'source': {'type': 'base64', 'media_type': media_type, 'data': base64.b64encode(content).decode()},
+        }
+    ]
+
+
+@pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
+async def test_image_url_force_download_unrecognized_bytes_without_url_type(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bytes Claude can't read behind a URL with no extension still fail locally, as they did before the bytes were sniffed.
+
+    Not a VCR test: the error is raised before any request, so a recording would add nothing; the download is mocked
+    like the others here.
+    """
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(
+            200, content=UNRECOGNIZED_BYTES, headers={'content-type': 'image/png'}, request=request
+        ),
+    )
+    response = completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=5, output_tokens=6))
+    mock_client = MockAnthropic.create_mock(response)
+    m = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
+
+    with pytest.raises(ValueError, match='Could not infer media type'):
+        await Agent(m).run([ImageUrl(url='https://93.184.215.14/render?id=42', force_download=True)])
+
+    assert get_mock_chat_completion_kwargs(mock_client) == []
+
+
+@pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
+@pytest.mark.parametrize(
+    ('url', 'explicit_media_type', 'media_type'),
+    [
+        pytest.param('https://93.184.215.14/logo.png', 'image/jpeg', 'image/jpeg', id='explicit-differs-from-url'),
+        pytest.param('https://93.184.215.14/render?id=42', 'image/jpeg', 'image/jpeg', id='explicit-without-extension'),
+        pytest.param('https://93.184.215.14/photo.jpg', 'image/jpeg', 'image/png', id='explicit-equals-url'),
+    ],
+)
+async def test_image_url_force_download_explicit_media_type(
+    allow_model_requests: None, url: str, explicit_media_type: str, media_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit `media_type` that the URL doesn't imply is sent as passed, whatever the bytes sniff to.
+
+    One equal to the type the URL implies is not told apart from an inferred one that a serialized history loads
+    back as explicit, as in `download_item`, so the bytes decide.
+
+    Not a VCR test, for the reason `test_image_url_force_download_media_type` gives: the download and the Anthropic
+    client are mocked, and the label it asserts is the SDK payload.
+    """
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(200, content=PNG_BYTES, headers={'content-type': 'image/png'}, request=request),
+    )
+    response = completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=5, output_tokens=6))
+    mock_client = MockAnthropic.create_mock(response)
+    m = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
+
+    await Agent(m).run([ImageUrl(url=url, media_type=explicit_media_type, force_download=True)])
+
+    assert content_blocks(get_mock_chat_completion_kwargs(mock_client)[0], 'image') == [
+        {
+            'type': 'image',
+            'source': {'type': 'base64', 'media_type': media_type, 'data': base64.b64encode(PNG_BYTES).decode()},
+        }
+    ]
+
+
 async def test_image_url_no_force_download() -> None:
-    """Test that force_download=False does not call download_item for ImageUrl."""
+    """Test that force_download=False does not call _download_item for ImageUrl."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         messages = [
             ModelRequest(
                 parts=[
@@ -4456,12 +4604,12 @@ async def test_image_url_no_force_download() -> None:
 
 
 async def test_document_url_pdf_force_download() -> None:
-    """Test that force_download=True calls download_item for DocumentUrl (PDF)."""
+    """Test that force_download=True calls _download_item for DocumentUrl (PDF)."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': b'%PDF-1.4 fake pdf data',
             'content_type': 'application/pdf',
@@ -4491,12 +4639,12 @@ async def test_document_url_pdf_force_download() -> None:
 
 
 async def test_document_url_text_force_download() -> None:
-    """Test that force_download=True calls download_item for DocumentUrl (text/plain)."""
+    """Test that force_download=True calls _download_item for DocumentUrl (text/plain)."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'Sample text content',
             'content_type': 'text/plain',
@@ -4630,8 +4778,8 @@ def test_model_connection_error(allow_model_requests: None) -> None:
 async def test_stream_transport_error_mid_stream(allow_model_requests: None) -> None:
     """A connection that breaks off mid-stream surfaces as `ModelAPIError`, not the raw `httpx2` error.
 
-    The SDK wraps transport failures in `APIConnectionError` only until the response starts, and a cassette can't
-    replay a broken-off connection, so a mock transport raises it.
+    `anthropic` >= 2.17.0 wraps a mid-stream transport failure in `APIConnectionError`, earlier versions let it through.
+    A cassette can't replay a broken-off connection, so a mock transport raises it.
     """
     events: list[dict[str, Any]] = [
         {
@@ -4668,8 +4816,10 @@ async def test_stream_transport_error_mid_stream(allow_model_requests: None) -> 
 
     assert type(exc_info.value) is ModelConnectionError
     assert exc_info.value.phase == 'read'
-    assert exc_info.value.message == 'connection reset'
-    assert isinstance(exc_info.value.__cause__, httpx2.ReadError)
+    assert 'connection reset' in exc_info.value.message
+    cause = exc_info.value.__cause__
+    transport_error = cause.__cause__ if isinstance(cause, APIConnectionError) else cause
+    assert isinstance(transport_error, httpx2.ReadError)
 
 
 async def test_count_tokens_connection_error(allow_model_requests: None) -> None:
@@ -4916,8 +5066,8 @@ async def test_anthropic_citations_tool_return_documents(allow_model_requests: N
         ),
     ]
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
-        mock_download.return_value = {'data': b'%PDF-1.4 policy', 'content_type': 'application/pdf'}
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
+        mock_download.return_value = {'data': b'%PDF-1.4 policy', 'data_type': 'application/pdf'}
         await Agent(model, model_settings=ModelSettings(citations=citations)).run(message_history=history)
 
     tool_result = get_mock_chat_completion_kwargs(mock_client)[0]['messages'][-1]['content'][0]
@@ -7890,6 +8040,89 @@ async def test_unknown_streamed_content_block_and_delta_are_skipped(allow_model_
         [
             "Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: 'future_block'",
             "Handling of this content block delta type is not yet implemented, so it was skipped. Please report on our GitHub: 'future_delta'",
+        ]
+    )
+
+
+def fallback_block() -> BetaContentBlock:
+    # Built the way the SDK builds a response: from the wire dict, without validation.
+    return cast(
+        BetaContentBlock,
+        construct_type(
+            type_=BetaContentBlock,
+            value={
+                'type': 'fallback',
+                'from': {'model': 'claude-fable-5-1'},
+                'to': {'model': 'claude-opus-5-5'},
+                'trigger': {'type': 'refusal', 'category': 'cyber'},
+            },
+        ),
+    )
+
+
+async def test_fallback_content_block_is_skipped(allow_model_requests: None):
+    """Unit test: a server-side fallback block can't be recorded in a cassette; it is skipped with a warning."""
+    c = completion_message(
+        [fallback_block(), BetaTextBlock(text='hello', type='text')], BetaUsage(input_tokens=5, output_tokens=10)
+    )
+    m = AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=MockAnthropic.create_mock(c)))
+
+    with pytest.warns(UserWarning, match='fallback'):
+        result = await Agent(m).run('hello')
+    assert result.output == 'hello'
+
+
+async def test_multiple_fallback_content_blocks_are_skipped(allow_model_requests: None):
+    """Unit test: a live multi-hop fallback response can't be recorded in a cassette; each hop's block is skipped with a warning."""
+    c = completion_message(
+        [fallback_block(), fallback_block(), BetaTextBlock(text='hello', type='text')],
+        BetaUsage(input_tokens=5, output_tokens=10),
+    )
+    m = AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=MockAnthropic.create_mock(c)))
+
+    with pytest.warns(UserWarning) as warned:
+        result = await Agent(m).run('hello')
+    assert result.output == 'hello'
+    assert [str(w.message) for w in warned] == snapshot(
+        [
+            "Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: 'fallback'",
+            "Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: 'fallback'",
+        ]
+    )
+
+
+async def test_fallback_streamed_content_block_is_skipped(allow_model_requests: None):
+    """Unit test: a streamed server-side fallback block can't be recorded in a cassette; it is skipped with a warning like an unknown block, and its deltas are dropped with it."""
+    stream: list[MockRawMessageStreamEvent] = [
+        BetaRawMessageStartEvent(message=anth_msg(BetaUsage(input_tokens=4, output_tokens=0)), type='message_start'),
+        BetaRawContentBlockStartEvent(content_block=fallback_block(), index=0, type='content_block_start'),
+        BetaRawContentBlockDeltaEvent(
+            delta=BetaTextDelta(text='ignored', type='text_delta'), index=0, type='content_block_delta'
+        ),
+        BetaRawContentBlockStopEvent(index=0, type='content_block_stop'),
+        BetaRawContentBlockStartEvent(
+            content_block=BetaTextBlock(text='', type='text'), index=1, type='content_block_start'
+        ),
+        BetaRawContentBlockDeltaEvent(
+            delta=BetaTextDelta(text='hello', type='text_delta'), index=1, type='content_block_delta'
+        ),
+        BetaRawContentBlockStopEvent(index=1, type='content_block_stop'),
+        BetaRawMessageDeltaEvent(
+            delta=Delta(stop_reason='end_turn'), usage=BetaMessageDeltaUsage(output_tokens=2), type='message_delta'
+        ),
+        BetaRawMessageStopEvent(type='message_stop'),
+    ]
+    m = AnthropicModel(
+        'claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=MockAnthropic.create_stream_mock(stream))
+    )
+
+    with pytest.warns(UserWarning) as warned:
+        async with Agent(m).run_stream('hello') as result:
+            output = await result.get_output()
+    assert output == 'hello'
+    assert [str(w.message) for w in warned] == snapshot(
+        [
+            "Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: 'fallback'",
         ]
     )
 
@@ -14768,12 +15001,14 @@ async def test_anthropic_callable_tool_search_is_stripped_for_capability_only_co
     assert result.output == 'Done.'
     assert calls == []
     requests = get_mock_chat_completion_kwargs(mock_client)
-    for request in requests:
-        assert [tool.get('name') or tool.get('type') for tool in request['tools']] == snapshot(
-            ['load_capability', 'lookup_refund_policy']
-        )
-    # The gated tool is declared from the first turn with its schema withheld, so `tools` is
-    # byte-identical across the reveal and the cached prefix survives it.
+    first_request, request_after_load = requests
+    assert [tool.get('name') or tool.get('type') for tool in first_request['tools']] == snapshot(
+        ['load_capability', 'pydantic_ai_deferred_tools']
+    )
+    assert [tool.get('name') or tool.get('type') for tool in request_after_load['tools']] == snapshot(
+        ['load_capability', 'pydantic_ai_deferred_tools', 'lookup_refund_policy']
+    )
+    # The gated tool is declared, with its schema withheld, once its capability's toolset is entered at the load.
     assert all(
         tool.get('defer_loading') is True
         for request in requests
@@ -15387,7 +15622,11 @@ async def test_anthropic_deferred_capability_tool_callable_without_tool_search(
                 None,
                 'Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability instructions and any tools it provides available.',
             ),
-            ('lookup_refund_policy', True, ''),
+            (
+                'pydantic_ai_deferred_tools',
+                True,
+                'Placeholder that lets deferred tools be added later; never callable.',
+            ),
         ]
     )
     assert request_capture.body()['system'] == snapshot(
@@ -15414,12 +15653,15 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert not any(
             tool.get('name') in {'search_tools', 'tool_search_tool_bm25', 'tool_search_tool_regex'} for tool in tools
         )
-    initial_tools = json_objects(request_bodies[0]['tools'])
-    [initial_lookup] = [tool for tool in initial_tools if tool.get('name') == 'lookup_refund_policy']
-    assert initial_lookup['defer_loading'] is True
-    for request_body in request_bodies[1:]:
+    # The capability's toolset waits for the load, so its tool is declared (deferred) from the request after it.
+    assert not any(tool.get('name') == 'lookup_refund_policy' for tool in json_objects(request_bodies[0]['tools']))
+    [declared] = [
+        tool for tool in json_objects(request_bodies[1]['tools']) if tool.get('name') == 'lookup_refund_policy'
+    ]
+    assert declared['defer_loading'] is True
+    for request_body in request_bodies[2:]:
         tools = json_objects(request_body['tools'])
-        assert [tool for tool in tools if tool.get('name') == 'lookup_refund_policy'] == [initial_lookup]
+        assert [tool for tool in tools if tool.get('name') == 'lookup_refund_policy'] == [declared]
     assert any(
         part.tool_name == 'lookup_refund_policy'
         for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
@@ -15469,7 +15711,11 @@ async def test_anthropic_deferred_capability_without_tool_search_across_models(
                 None,
                 'Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability instructions and any tools it provides available.',
             ),
-            ('lookup_refund_policy', True, ''),
+            (
+                'pydantic_ai_deferred_tools',
+                True,
+                'Placeholder that lets deferred tools be added later; never callable.',
+            ),
         ]
     )
     expected_system: list[dict[str, Any]] = [
@@ -15489,16 +15735,22 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         expected_system.insert(0, {'type': 'text', 'text': lookalike_note_announcement(system_role=False, sealed=True)})
     assert request_capture.body()['system'] == expected_system
 
-    request_bodies = [json.loads(request.body) for request in vcr.requests]
+    # Read off the wire, not `vcr.requests`: the cassette is frozen and matched without reference to the body.
+    request_bodies = request_capture.bodies()
     assert len(request_bodies) >= 2
-    for request_body in request_bodies:
+    for index, request_body in enumerate(request_bodies):
+        tools = json_objects(request_body['tools'])
         has_search_surface = any(
-            tool.get('name') in {'search_tools', 'tool_search_tool_bm25', 'tool_search_tool_regex'}
-            for tool in request_body['tools']
+            tool.get('name') in {'search_tools', 'tool_search_tool_bm25', 'tool_search_tool_regex'} for tool in tools
         )
         assert not has_search_surface
-        [lookup_tool] = [tool for tool in request_body['tools'] if tool.get('name') == 'lookup_refund_policy']
-        assert lookup_tool['defer_loading'] is True
+        lookup_tools = [tool for tool in tools if tool.get('name') == 'lookup_refund_policy']
+        if index == 0:
+            # The capability's toolset waits for the load, so its tool isn't declared before it.
+            assert lookup_tools == []
+        else:
+            [lookup_tool] = lookup_tools
+            assert lookup_tool['defer_loading'] is True
     called_revealed_tool = any(
         part.tool_name == 'lookup_refund_policy'
         for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
@@ -17112,18 +17364,32 @@ async def test_anthropic_compaction_round_trip(
     # The compaction block and the turns kept around it, as rendered onto the wire — the actual
     # subject of this test, which `result.output` alone doesn't pin.
     assert message_shape(request_capture.body()) == snapshot(
-        [('assistant', ['compaction', 'text']), ('user', ['text', 'text'])]
+        [('assistant', ['compaction', 'text']), ('user', ['text', 'text', 'text'])]
     )
     assert result.output
 
 
 @pytest.mark.parametrize(
-    ('provider_details', 'expected_encrypted_content'),
-    [({'encrypted_content': 'opaque-blob'}, 'opaque-blob'), (None, None)],
+    ('part', 'expected_encrypted_content'),
+    [
+        pytest.param(
+            CompactionPart(content='Summary.', encrypted_content='opaque-blob', provider_name='anthropic'),
+            'opaque-blob',
+            id='field',
+        ),
+        pytest.param(
+            CompactionPart(
+                content='Summary.', provider_name='anthropic', provider_details={'encrypted_content': 'legacy-blob'}
+            ),
+            'legacy-blob',
+            id='legacy-provider-details',
+        ),
+        pytest.param(CompactionPart(content='Summary.', provider_name='anthropic'), None, id='none'),
+    ],
 )
 async def test_anthropic_compaction_maps_encrypted_content(
     allow_model_requests: None,
-    provider_details: dict[str, Any] | None,
+    part: CompactionPart,
     expected_encrypted_content: str | None,
 ):
     """The API does not emit encrypted compaction content yet, so pin the rendered SDK parameter."""
@@ -17131,10 +17397,7 @@ async def test_anthropic_compaction_maps_encrypted_content(
     mock_client = MockAnthropic.create_mock(response)
     model = AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(anthropic_client=mock_client))
     messages: list[ModelMessage] = [
-        ModelResponse(
-            parts=[CompactionPart(content='Summary.', provider_name='anthropic', provider_details=provider_details)],
-            provider_name='anthropic',
-        ),
+        ModelResponse(parts=[part], provider_name='anthropic'),
         ModelRequest.user_text_prompt('Continue'),
     ]
 
@@ -17372,6 +17635,9 @@ async def test_anthropic_compaction_in_response(allow_model_requests: None, encr
     assert len(compaction_parts) == 1
     assert compaction_parts[0].content == 'Summary of prior conversation.'
     assert compaction_parts[0].provider_name == 'anthropic'
+    assert compaction_parts[0].encrypted_content == encrypted_content
+    assert compaction_parts[0].kind == 'summary'
+    # The deprecated copy under the old key, for code that still reads it there.
     expected_provider_details = {'encrypted_content': encrypted_content} if encrypted_content is not None else None
     assert compaction_parts[0].provider_details == expected_provider_details
 
@@ -17450,11 +17716,13 @@ async def test_anthropic_compaction_streaming(allow_model_requests: None):
         [
             CompactionPart(
                 content='Updated summary of conversation.',
+                encrypted_content='opaque-blob',
                 provider_name='anthropic',
                 provider_details={'encrypted_content': 'opaque-blob'},
             ),
             CompactionPart(
                 content='Second summary.',
+                encrypted_content='start-only-opaque-blob',
                 provider_name='anthropic',
                 provider_details={'encrypted_content': 'start-only-opaque-blob'},
             ),

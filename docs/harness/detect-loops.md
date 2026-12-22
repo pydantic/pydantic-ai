@@ -7,8 +7,6 @@ description: "Stop a Pydantic AI agent that repeats the same tool calls or respo
 
 Notice when an agent repeats the same actions without making progress, and interrupt it before the loop uses up the run's request, token, or cost budget. Use it on agents that run autonomously for many steps.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart LR
     accTitle: Detect Loops: interrupt an agent that repeats itself
@@ -28,7 +26,7 @@ flowchart LR
 pip/uv-add pydantic-ai-harness
 ```
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import DetectLoops
 
@@ -123,7 +121,7 @@ Output can repeat on purpose, so the defaults trade how early a loop is caught f
 
 `LoopJudge` asks a model whether a part is looping. Use a small, fast model for it, not a large reasoning model: the stream waits for each answer, and the question doesn't need reasoning.
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import DetectLoops
 from pydantic_ai_harness.detect_loops import LoopJudge
@@ -184,7 +182,7 @@ Your last 3 calls to `read_file` used the same arguments and returned the same r
 
 The text names tools using only letters, digits, and `_`; any other character becomes `_`. The part's `pattern` and `tool_names` fields hold the pattern and the real names, and never reach the model. Find nudges in history by their type, not by their text:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: messages is a run's message history" lint="skip"}
 from pydantic_ai_harness.detect_loops import LoopNudgePart
 
 nudges = [part for message in messages for part in message.parts if isinstance(part, LoopNudgePart)]
@@ -235,7 +233,7 @@ except LoopDetectedError as error:
 
 Pass a sync or async function to decide yourself. It's called with the run context and a `DetectedLoop`: raise from it to stop the run, or call `ctx.enqueue(...)` to steer the model your own way. For a loop within a response, the response keeps streaming when the handler returns; raise `ModelRetry` from it to stop the stream and make the request again, rejecting the response as a nudge does.
 
-```python
+```python {run_agent="agent"}
 import logging
 
 from pydantic_ai import Agent, RunContext
@@ -272,21 +270,21 @@ A response streams inside the durable model request unit (activity, step or task
 
 ## Telemetry
 
-Each detection emits a zero-duration `loop detected` span through `ctx.tracer`, so it shows in the run's trace next to the model request it changed. It's a no-op unless the agent is [instrumented](../logfire.md).
+Each detection emits a zero-duration `loop detected` span, so it shows in the run's trace next to the model request it changed. It's a no-op unless the agent is [instrumented](../logfire.md).
 
 | Attribute | Value |
 |---|---|
-| `detect_loops.pattern` | The pattern, such as `repeated_result` |
-| `detect_loops.action` | `nudge`, `error`, or `handler` |
-| `detect_loops.count` | `DetectedLoop.count` |
-| `detect_loops.window` | `DetectedLoop.window` |
-| `detect_loops.tool_names` | The tools involved |
-| `detect_loops.fingerprints` | The hashes of the repeated calls or text, only when `trace_include_content` is enabled |
-| `detect_loops.passage` | The passage that repeated within a response, only when `trace_include_content` is enabled |
+| `pydantic_ai.detect_loops.pattern` | The pattern, such as `repeated_result` |
+| `pydantic_ai.detect_loops.action` | `nudge`, `error`, or `handler` |
+| `pydantic_ai.detect_loops.count` | `DetectedLoop.count` |
+| `pydantic_ai.detect_loops.window` | `DetectedLoop.window` |
+| `pydantic_ai.detect_loops.tool_names` | The tools involved. Without `trace_include_content`, only the ones the run offers, since a made-up name is model output |
+| `pydantic_ai.detect_loops.fingerprints` | The hashes of the repeated calls or text, only when `trace_include_content` is enabled |
+| `pydantic_ai.detect_loops.passage` | The passage that repeated within a response, only when `trace_include_content` is enabled |
 
 Without `trace_include_content`, the span contains no arguments, results, or response text. The fingerprints are left out too, because a short argument can be recovered from its hash. Checks that find nothing emit nothing.
 
-When a `LoopJudge` fails or times out, a zero-duration `loop judge failed` span records it, with the exception's class name in `error.type`. The judge agent built from `model=` is not instrumented, so the output it's shown is not recorded even when global instrumentation is on and the host agent leaves content out. A judge `agent=` you pass keeps its own instrumentation settings.
+When a `LoopJudge` fails or times out, a zero-duration `loop judge failed` span records it, with the exception's class name in `pydantic_ai.detect_loops.judge_error`. The judge agent built from `model=` is not instrumented, so the output it's shown is not recorded even when global instrumentation is on and the host agent leaves content out. A judge `agent=` you pass keeps its own instrumentation settings.
 
 ## Composition
 

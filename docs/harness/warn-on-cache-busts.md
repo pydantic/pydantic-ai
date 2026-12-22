@@ -7,8 +7,6 @@ description: "Catch prompt cache busts in Pydantic AI: warn when the cached pref
 
 Warn when a conversation's prompt cache hit collapses between model requests, within a run or across the runs that continue it. A collapse usually means the cacheable prefix moved, so the provider charged again for tokens it could have served from cache.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Warn On Cache Busts: notice when the prompt cache stops hitting
@@ -141,6 +139,10 @@ logging.captureWarnings(True)  # warnings.warn(...) -> the 'py.warnings' logger 
 - **Cache busts need an established cache.** A run that never establishes a cache never emits a `CacheBustWarning`; only the `CacheNotEnabledWarning` above can fire.
 - **History rewritten by a history processor can warn.** Harness compaction strategies (such as `ClearToolResults` or `SummarizingCompaction`) rewrite messages the provider already cached, which moves the prefix like any other rewrite; only provider-native compaction, recognized by its `CompactionPart`, is classified `compacted`. Silence the warning around the runs where compaction is expected, as shown above.
 - **Marks are in-process memory.** They are held on the capability instance, so a conversation continued through a different instance, a different process, or a different worker starts from a clean mark; nothing is persisted or shared.
+
+## Telemetry
+
+`WarnOnCacheBusts` emits no spans of its own. It reads each response's cache usage, which core records on the model request span, and reports a collapse as a Python warning: `CacheBustWarning` for an unexpected or unknown reason, and `CacheNotEnabledWarning` when a request long enough to cache goes to a model whose prompt caching isn't configured. It adds no events or callbacks, and makes no model or network calls.
 
 ## API reference
 

@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Event as ThreadEvent
+from typing import get_args
 
 import anyio
 import pytest
@@ -20,6 +21,7 @@ from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 from rich.text import Text
 from termflow.ansi import make_clipboard_copy
+from termflow.ansi.utils import visible_length
 from termflow.tui.completion import Completion
 
 from pydantic_ai import (
@@ -32,10 +34,18 @@ from pydantic_ai import (
     ThinkingPart,
 )
 from pydantic_ai.messages import BinaryContent, ToolCallPart, ToolReturnPart
+from pydantic_ai_harness.ask_user import AskUserRequest, Question, QuestionOption
 from pydantic_ai_harness.shell import CommandFinishedEvent
 from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.commands import Command, Commands
+from pydantic_ai_pax.config.input_bindings import (
+    KEYBOARD_LABELS,
+    InputAction,
+    InputBindings,
+    KeyboardLabels,
+)
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
+from pydantic_ai_pax.ui.prompt.input_setup import KeyTest
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import IDLE_REPAINT, LivePrompt, PromptWakeup
 from pydantic_ai_pax.ui.prompt.prompt_completion import CompletionWorker
@@ -43,6 +53,7 @@ from pydantic_ai_pax.ui.prompt.prompt_selection import LINK_END, LINK_START, hyp
 from pydantic_ai_pax.ui.prompt.prompt_surface import ENTER, KEYS_ON, LEAVE, MODES_OFF, WHEEL_ROWS
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLink
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import no_leaked_tasks
 from tests.pax.surface_terminal import SurfaceTerminal
 
@@ -110,6 +121,41 @@ async def test_long_paste_submission_and_history() -> None:
         with pytest.raises(KeyboardInterrupt):
             await live.read()
         assert live.buffer.display() == ('', 0)
+
+
+@pytest.mark.parametrize('keyboard', KEYBOARD_LABELS)
+@pytest.mark.parametrize('windows', [False, True])
+async def test_advertised_composer_bindings_dispatch(keyboard: KeyboardLabels, windows: bool) -> None:
+    bindings = InputBindings(send='ctrl-s', steer='alt-s', newline='super-enter', question='alt-a', queue='ctrl-t')
+    async with editor() as (live, _, _):
+        live.bindings = lambda: bindings
+        live.keyboard_labels = lambda: keyboard
+        live.ctrl_enter_steers = windows
+        expected_labels: dict[InputAction, str] = {
+            'send': 'Ctrl+S',
+            'steer': (
+                ('Ctrl+Return' if keyboard == 'mac' else 'Ctrl+Enter')
+                if windows
+                else ('Option+S' if keyboard == 'mac' else 'Alt+S')
+            ),
+            'newline': (
+                ('Cmd+Return' if keyboard == 'mac' else 'Win+Enter' if keyboard == 'pc' else 'Super+Enter')
+                if windows
+                else 'Ctrl+J'
+            ),
+            'question': 'Option+A' if keyboard == 'mac' else 'Alt+A',
+            'queue': 'Ctrl+T',
+        }
+        for action in get_args(InputAction):
+            hint = live.control_hints().hint(action)
+            assert hint.label == expected_labels[action]
+            for key in hint.keys:
+                assert bindings.action(live.effective_key(key)) == action
+        live.feed('paste', 'send this')
+        live.feed(live.control_hints().hint('newline').keys[0])
+        assert live.buffer.text == 'send this\n'
+        live.feed(live.control_hints().hint('send').keys[0])
+        assert await live.read() == 'send this'
 
 
 async def test_input_queue_and_controls() -> None:
@@ -343,8 +389,22 @@ async def test_closed_input_reports_eof() -> None:
 async def test_paste_is_atomic_and_alt_word_editing_works() -> None:
     async with editor() as (live, pipe, _):
         pipe.send_text('\x1b[200~one\ntwo\x1b[201~\x1bbX\r')
-        assert await live.read() == 'Xone\ntwo'
+        assert await live.read() == 'one\nXtwo'
         assert live.buffer.text == ''
+
+
+async def pasted(live: LivePrompt) -> None:
+    """Wait for a key fed now: keys typed while a pasted image is read wait for it."""
+    fed = anyio.Event()
+
+    def mark() -> str:
+        fed.set()
+        return ''
+
+    live.chords['f24'] = mark
+    live.feed('f24')
+    await fed.wait()
+    del live.chords['f24']
 
 
 async def test_image_paste_and_failure_notice(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -352,6 +412,7 @@ async def test_image_paste_and_failure_notice(monkeypatch: pytest.MonkeyPatch) -
         image = BinaryContent(data=b'png', media_type='image/png')
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', lambda: [image])
         live.feed('alt-v')
+        await pasted(live)
         assert live.images.resolve(live.buffer.text) == ('', [image])
 
         def fail() -> list[BinaryContent]:
@@ -359,9 +420,226 @@ async def test_image_paste_and_failure_notice(monkeypatch: pytest.MonkeyPatch) -
 
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', fail)
         live.feed('ctrl-v')
+        await pasted(live)
         assert 'clipboard unavailable' in live.images.notice
         live.feed('paste', 'plain\r\ntext')
         assert live.buffer.text.endswith('plain\ntext')
+
+
+async def test_clipboard_images_are_read_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A clipboard command can take seconds, as WSL's PowerShell does: keys keep arriving meanwhile."""
+    async with editor() as (live, _, _):
+        image = BinaryContent(data=b'png', media_type='image/png')
+        reading, release = ThreadEvent(), ThreadEvent()
+
+        def slow() -> list[BinaryContent]:
+            reading.set()
+            assert release.wait(READINESS_WAIT_TIMEOUT), 'the event loop waited for the clipboard'
+            return [image]
+
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', slow)
+        live.feed('ctrl-v')
+        for key in 'ab':
+            live.feed(key, key)
+        live.feed('enter')
+        # Released from the event loop only once the read has started, so a read on the loop never ends.
+        await in_worker(reading.wait)
+        release.set()
+        # Keys typed meanwhile follow the image, in order, so Enter sends it.
+        sent = await live.read()
+        assert sent.startswith('[image:') and sent.endswith('] ab')
+        assert live.images.resolve(sent) == ('ab', [image])
+
+
+def _slow_clipboard(monkeypatch: pytest.MonkeyPatch, image: BinaryContent) -> ThreadEvent:
+    """Make the clipboard read wait for the returned event."""
+    release = ThreadEvent()
+
+    def slow() -> list[BinaryContent]:
+        assert release.wait(READINESS_WAIT_TIMEOUT), 'the event loop waited for the clipboard'
+        return [image]
+
+    monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', slow)
+    return release
+
+
+@pytest.mark.parametrize('key', ['ctrl-c', 'escape'])
+async def test_interrupt_and_transcript_keys_pass_a_pending_image_paste(
+    monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    """A slow clipboard read leaves the turn interruptible and the transcript scrollable, and the image still attaches.
+
+    Not a VCR test: key handling during a paste is local and sends no model request.
+    """
+    async with editor() as (live, _, _):
+        image = BinaryContent(data=b'png', media_type='image/png')
+        release = _slow_clipboard(monkeypatch, image)
+        scrolled: list[str] = []
+
+        def transcript_key(key: str, data: str = '') -> None:
+            scrolled.append(key)
+
+        monkeypatch.setattr(live.output, 'transcript_key', transcript_key)
+        started, done = anyio.Event(), anyio.Event()
+
+        async def operation() -> None:
+            started.set()
+            await anyio.sleep_forever()
+
+        async def run() -> None:
+            assert not await live.interrupts.run(operation())
+            done.set()
+
+        try:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(run)
+                await started.wait()
+                for typed in ('ctrl-v', 'a', 'b', 'backspace', 'mouse'):
+                    live.feed(typed, typed)
+                assert scrolled == ['mouse']
+                live.feed(key)
+                await done.wait()
+                assert live.buffer.text == ''
+        finally:
+            release.set()
+        await pasted(live)
+        assert live.images.resolve(live.buffer.text) == ('a', [image])
+
+
+async def test_escape_on_an_edited_queued_prompt_waits_for_a_pending_image_paste(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Esc on a queued prompt being edited ends the edit, not the turn: it waits, so the image skips the draft it restores.
+
+    Not a VCR test: key handling during a paste is local and sends no model request.
+    """
+    async with editor() as (live, _, _):
+        image = BinaryContent(data=b'png', media_type='image/png')
+        release = _slow_clipboard(monkeypatch, image)
+        started = anyio.Event()
+
+        async def operation() -> None:
+            started.set()
+            await anyio.sleep_forever()
+
+        try:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(live.interrupts.run, operation())
+                await started.wait()
+                live.submit('queued')
+                live.buffer.replace('draft')
+                live.edit_queue_entry(live.queued_prompts()[0])
+                live.feed('ctrl-v')
+                live.feed('escape')
+                release.set()
+                await pasted(live)
+                assert live.queued_messages == ('queued',)
+                assert live.buffer.text == 'draft'
+                assert live.interrupts.active
+                tasks.cancel_scope.cancel()
+        finally:
+            release.set()
+
+
+async def test_escape_stays_behind_a_held_key_that_may_take_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Up held by a pending paste may open an edit of a queued prompt, which takes Esc, so Esc keeps its place.
+
+    Not a VCR test: key handling during a paste is local and sends no model request.
+    """
+    async with editor() as (live, _, _):
+        release = _slow_clipboard(monkeypatch, BinaryContent(data=b'png', media_type='image/png'))
+        started = anyio.Event()
+
+        async def operation() -> None:
+            started.set()
+            await anyio.sleep_forever()
+
+        try:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(live.interrupts.run, operation())
+                await started.wait()
+                live.submit('queued')
+                for key in ('ctrl-v', 'up', 'escape'):
+                    live.feed(key)
+                release.set()
+                await pasted(live)
+                assert live.interrupts.active, 'Esc cancelled the turn'
+                tasks.cancel_scope.cancel()
+        finally:
+            release.set()
+
+
+@pytest.mark.parametrize('key', ['ctrl-c', 'escape'])
+@pytest.mark.parametrize('overlay', ['key setup', 'queue panel', 'question'])
+async def test_interrupt_keys_wait_for_a_pending_paste_behind_an_open_overlay(
+    monkeypatch: pytest.MonkeyPatch, overlay: str, key: str
+) -> None:
+    """An open overlay takes Ctrl+C and Esc before the turn does, so they wait for the paste and then reach it.
+
+    Not a VCR test: key handling during a paste is local and sends no model request.
+    """
+    async with editor() as (live, _, _):
+        image = BinaryContent(data=b'png', media_type='image/png')
+        release = _slow_clipboard(monkeypatch, image)
+        owner, attribute, value = {
+            'key setup': (live.calibration, 'test', KeyTest()),
+            'queue panel': (live.queue_panel, 'open', True),
+            'question': (live.questions, 'focused', True),
+        }[overlay]
+        started, taken = anyio.Event(), anyio.Event()
+
+        def take(key: str, data: str, **_: object) -> bool:
+            taken.set()
+            return True
+
+        async def operation() -> None:
+            started.set()
+            await anyio.sleep_forever()
+
+        monkeypatch.setattr(live, 'paint', lambda: None)
+        try:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(live.interrupts.run, operation())
+                await started.wait()
+                live.feed('ctrl-v')
+                monkeypatch.setattr(owner, attribute, value)
+                monkeypatch.setattr(owner, 'feed', take)
+                live.feed(key)
+                await anyio.wait_all_tasks_blocked()
+                assert not taken.is_set(), 'the key passed the paste'
+                release.set()
+                await taken.wait()
+                assert live.images.resolve(live.buffer.text) == ('', [image])
+                assert live.interrupts.active
+                tasks.cancel_scope.cancel()
+        finally:
+            release.set()
+
+
+async def test_idle_interrupt_keys_wait_for_a_pending_image_paste(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With no turn to interrupt, Esc and Ctrl+C keep their place after the paste, as they did before.
+
+    Not a VCR test: key handling during a paste is local and sends no model request.
+    """
+    async with editor() as (live, _, _):
+        image = BinaryContent(data=b'png', media_type='image/png')
+        release = _slow_clipboard(monkeypatch, image)
+        live.feed('ctrl-v')
+        live.feed('escape')
+        assert live.notice == '', 'Esc acted before the paste'
+        release.set()
+        await pasted(live)
+        assert live.images.resolve(live.buffer.text) == ('', [image])
+
+        # Ctrl+C after the paste clears the draft, image included; before it, the image would survive.
+        release = _slow_clipboard(monkeypatch, image)
+        live.feed('ctrl-v')
+        live.feed('ctrl-c')
+        release.set()
+        await pasted(live)
+        assert live.buffer.text == ''
+        with pytest.raises(KeyboardInterrupt):
+            await live.read()
 
 
 async def test_empty_paste_reads_the_clipboard_image(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -370,6 +648,7 @@ async def test_empty_paste_reads_the_clipboard_image(monkeypatch: pytest.MonkeyP
         image = BinaryContent(data=b'png', media_type='image/png')
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', lambda: [image])
         live.feed('paste', '')
+        await pasted(live)
         assert live.images.resolve(live.buffer.text) == ('', [image])
 
         def fail() -> list[BinaryContent]:
@@ -378,6 +657,7 @@ async def test_empty_paste_reads_the_clipboard_image(monkeypatch: pytest.MonkeyP
         live.buffer.replace('')
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', fail)
         live.feed('paste', '')
+        await pasted(live)
         assert live.buffer.text == ''
         assert 'No image in the clipboard' in live.images.notice
 
@@ -400,6 +680,7 @@ async def test_paste_error_expires_without_input_or_state_loss(
 
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', fail)
         live.feed('ctrl-v')
+        await pasted(live)
         assert 'No image in the clipboard' in terminal.lines()[-1]
         assert 'Linux' not in live.images.notice
         clock.now = 29.999
@@ -408,9 +689,11 @@ async def test_paste_error_expires_without_input_or_state_loss(
         assert live.tick() == pytest.approx(0.001), 'the next wake cannot pass the deadline'
         if replacement == 'error':
             live.feed('ctrl-v')
+            await pasted(live)
         elif replacement == 'success':
             monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', lambda: [image])
             live.feed('alt-v')
+            await pasted(live)
         elif replacement == 'unrelated':
             live.images.notice = 'An unrelated image notice'
         clock.now = 30
@@ -470,6 +753,200 @@ async def test_draft_rows_follow_a_prompt_marker() -> None:
         assert plain == ['❯ line 12', *(f'  line {index}' for index in range(13, 19)), '  line 19 ']
 
 
+async def test_one_backspace_at_a_shell_draft_s_start_leaves_or_steps_down_the_mode() -> None:
+    """Hidden whitespace after the bangs goes with the bang before it; Ctrl+U stops at the bangs, not after them."""
+    async with editor() as (live, _, _):
+        for text, after in (('! ls', 'ls'), ('!   ls', 'ls'), ('!! ls', '!ls'), ('!ls', 'ls')):
+            live.buffer.replace(text)
+            live.feed('home')
+            live.feed('backspace')
+            assert live.buffer.text == after, text
+        live.buffer.replace('! ls')
+        live.feed('ctrl-u')
+        assert live.buffer.text == '!'
+
+
+async def test_shell_draft_shows_bang_prompt_marker() -> None:
+    async with editor() as (live, _, _):
+        live.shell_workspace = lambda: ('demo-repo', True)
+        accent = theme.sgr(theme.ACCENT)
+        shell = theme.sgr(theme.SHELL)
+        assert shell != accent
+        cases = [
+            ('', '❯', accent, ''),
+            ('hello', '❯', accent, 'hello'),
+            ('/help', '❯', accent, '/help'),
+            ('!', '!', shell, ''),
+            ('!!', '!!', shell, ''),
+            ('!ls', '!', shell, 'ls'),
+            ('!!ls', '!!', shell, 'ls'),
+            ('! ls', '!', shell, 'ls'),
+            ('!! ls', '!!', shell, 'ls'),
+            ('! ', '!', shell, ' '),
+            ('  !ls', '!', shell, 'ls'),
+            (' !!ls', '!!', shell, 'ls'),
+            ('! !ls', '!!', shell, 'ls'),
+        ]
+        for text, marker, color, visible_body in cases:
+            live.buffer.replace(text)
+            frame = live.frame()
+            row = frame[1]
+            assert row.startswith(f'{color}{marker}\x1b[0m '), f'draft {text!r}: got {row!r}'
+            assert Text.from_ansi(row).plain == f'{marker} {visible_body} '
+            is_shell = color == shell
+            rule = shell if is_shell else theme.sgr(theme.MUTED)
+            assert frame[0].startswith(rule)
+            assert frame[2].startswith(rule)
+            bottom = Text.from_ansi(frame[2]).plain
+            if marker == '!!':
+                assert 'shell mode (terminal)' in bottom
+                assert 'runs on this machine' in bottom
+                assert 'output not saved' in bottom
+            elif is_shell:
+                assert 'shell mode' in bottom
+                assert 'runs in demo-repo' in bottom
+            else:
+                assert 'shell mode' not in bottom
+
+        # The working-title top rule takes the shell colour during a turn too.
+        release = anyio.Event()
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(live.interrupts.run, release.wait())
+            await anyio.wait_all_tasks_blocked()
+            assert live.interrupts.active
+            live.buffer.replace('!ls')
+            assert live.frame()[0].startswith(shell)
+            live.buffer.replace('ls')
+            assert live.frame()[0].startswith(theme.sgr(theme.MUTED))
+            release.set()
+
+        # Non-local workspaces tell the user `!!` is unavailable there while `!` names the workspace.
+        live.shell_workspace = lambda: ('the Fake sandbox', False)
+        live.buffer.replace('!ls')
+        assert 'runs in the Fake sandbox' in Text.from_ansi(live.frame()[2]).plain
+        live.buffer.replace('!!ls')
+        sandbox_bottom = Text.from_ansi(live.frame()[2]).plain
+        assert 'shell mode (terminal)' in sandbox_bottom
+        assert 'not available in the Fake sandbox' in sandbox_bottom
+        assert 'runs on this machine' not in sandbox_bottom
+        live.shell_workspace = lambda: ('demo-repo', True)
+
+        # Typing `!` enters shell mode at once; Backspace on the empty shell draft exits back to `❯`.
+        live.buffer.replace('')
+        for key, marker, color, visible_body in [
+            ('!', '!', shell, ''),
+            ('!', '!!', shell, ''),
+            ('backspace', '!', shell, ''),
+            ('l', '!', shell, 'l'),
+            ('s', '!', shell, 'ls'),
+            ('backspace', '!', shell, 'l'),
+            ('backspace', '!', shell, ''),
+            ('backspace', '❯', accent, ''),
+        ]:
+            live.feed(key)
+            row = live.frame()[1]
+            assert row.startswith(f'{color}{marker}\x1b[0m ')
+            assert Text.from_ansi(row).plain == f'{marker} {visible_body} '
+
+        # Pasting text that starts with `!` enters shell mode without duplicating `!`.
+        live.buffer.replace('')
+        live.feed('paste', '!git status')
+        assert live.buffer.text == '!git status'
+        assert Text.from_ansi(live.frame()[1]).plain == '! git status '
+
+        # Cursor movement stays after the hidden `!`; Backspace at the start exits shell mode.
+        live.feed('home')
+        assert live.buffer.cursor == 1
+        live.feed('left')
+        assert live.buffer.cursor == 1
+        live.feed('backspace')
+        assert live.buffer.text == 'git status'
+        assert live.frame()[1].startswith(f'{accent}❯\x1b[0m ')
+
+        # Up/Down across multiline shell drafts respects the hidden `!` prefix and aligns visual columns.
+        live.buffer.replace('!echo a\nxy')
+        live.feed('home')
+        live.feed('up')
+        assert live.buffer.cursor == 1
+        live.feed('x')
+        assert live.buffer.text == '!xecho a\nxy'
+        live.feed('down')
+        assert live.buffer.cursor == len('!xecho a\n') + 1
+        live.feed('right')
+        live.feed('up')
+        assert live.buffer.cursor == 3
+        live.feed('down')
+        assert live.buffer.cursor == len('!xecho a\n') + 2
+
+        # A leading newline before `!` still keeps Home and Up at or after the hidden `!` prefix.
+        live.buffer.replace('\n!abc\nxyz')
+        live.feed('home')
+        assert live.buffer.cursor == len('\n!abc\n')
+        live.feed('up')
+        assert live.buffer.cursor == 2
+        live.feed('right')
+        live.feed('home')
+        assert live.buffer.cursor == 2
+        live.feed('x')
+        assert live.buffer.text == '\n!xabc\nxyz'
+
+        # A folded paste that ends at or before `skip` is not emitted as a phantom paste label.
+        live.buffer.replace('')
+        live.feed('paste', '\n\n\n\n\n!')
+        live.feed('l')
+        live.feed('s')
+        assert Text.from_ansi(live.frame()[1]).plain == '! ls '
+
+        # Ctrl+W and Ctrl+U delete inside shell mode without stripping the `!` prefix, even at `cursor == floor`.
+        live.buffer.replace('!git status')
+        live.feed('ctrl-w')
+        assert live.buffer.text == '!git '
+        live.feed('ctrl-w')
+        assert live.buffer.text == '!'
+        live.feed('ctrl-w')
+        assert live.buffer.text == '!'
+        live.buffer.replace('!rm file')
+        live.feed('ctrl-u')
+        assert live.buffer.text == '!'
+        live.buffer.replace('!rm file')
+        live.feed('home')
+        live.feed('ctrl-w')
+        assert live.buffer.text == '!rm file'
+        assert live.frame()[1].startswith(f'{shell}!\x1b[0m ')
+
+        # Pressing Enter on bare `!` or `!!` still submits it as a plain prompt.
+        for bare in ('!', '!!'):
+            live.buffer.replace(bare)
+            live.feed('enter')
+            assert await live.read() == bare
+
+        # Multi-line and wrapped shell drafts indent continuation rows under the marker.
+        live.buffer.replace('!' + 'a' * 79 + '\nxy')
+        draft = live.frame()[1:-2]
+        assert draft[0].startswith(f'{shell}!\x1b[0m ')
+        assert [Text.from_ansi(row).plain for row in draft] == ['! ' + 'a' * 78, '  a', '  xy ']
+
+        live.buffer.replace('!!' + 'a' * 78 + '\nxy')
+        draft = live.frame()[1:-2]
+        assert draft[0].startswith(f'{shell}!!\x1b[0m ')
+        assert [Text.from_ansi(row).plain for row in draft] == ['!! ' + 'a' * 77, '   a', '   xy ']
+
+        # Narrow shell-mode bottom rule falls back cleanly without overflowing.
+        for narrow_width in (24, 10):
+            live.console.size = (narrow_width, 24)
+            live.buffer.replace('!ls')
+            narrow_shell = live.frame()
+            assert all(visible_length(line) <= narrow_width for line in narrow_shell)
+            if narrow_width >= 20:
+                assert 'shell mode' in Text.from_ansi(narrow_shell[2]).plain
+
+        # Very narrow terminals keep the markerless single-row fallback.
+        live.console.size = (5, 24)
+        narrow = live.frame()
+        assert len(narrow) == 1
+        assert not Text.from_ansi(narrow[0]).plain.startswith('! ')
+
+
 async def test_completion_acceptance_and_cycling() -> None:
     ready = anyio.Event()
 
@@ -501,6 +978,7 @@ async def test_literal_paths_attach_images_and_queue_is_bounded(tmp_path: Path) 
     Image.new('RGB', (2, 2)).save(path)
     async with editor() as (live, _, _):
         live.feed('paste', str(path))
+        await pasted(live)
         caption, images = live.images.resolve(live.buffer.text)
         assert caption == '' and len(images) == 1
         for i in range(10):
@@ -978,6 +1456,18 @@ async def test_live_resize_signal_schedules_viewport_clear_without_losing_draft(
         assert live.buffer.text == 'retained during resize signal'
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='SIGWINCH is POSIX-only')
+async def test_resize_signal_notifies_the_surface_from_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The handler can interrupt a paint or selection holding the surface's lock in the same thread."""
+    async with editor() as (live, _, _):
+        notices: list[bool] = []
+        monkeypatch.setattr(live.output, 'resize_notice', lambda: notices.append(True))
+        signal.raise_signal(signal.SIGWINCH)
+        assert notices == []
+        await asyncio.sleep(0)
+        assert notices == [True]
+
+
 async def test_automated_wake_preserves_draft_and_prioritizes_user_input() -> None:
     async with editor() as (live, _, _):
         live.buffer.replace('unfinished pirate hamster prompt')
@@ -1123,8 +1613,10 @@ async def test_a_mouse_drag_copies_the_transcript_without_touching_the_draft() -
         assert live.notice == '', 'the next key clears the notice'
 
 
-@pytest.mark.parametrize('key', ['alt-enter', 'ctrl-enter'])
-async def test_steering_returns_the_transcript_to_the_newest_output(key: str) -> None:
+@pytest.mark.parametrize(
+    ('key', 'windows'), [('alt-enter', False), ('ctrl-enter', True), ('alt-m', False), ('alt-m', True)]
+)
+async def test_steering_returns_the_transcript_to_the_newest_output(key: str, windows: bool) -> None:
     steered: list[str] = []
 
     def steer(text: str) -> bool:
@@ -1133,7 +1625,7 @@ async def test_steering_returns_the_transcript_to_the_newest_output(key: str) ->
 
     async with editor() as (live, _, _):
         live.steer = steer
-        live.ctrl_enter_steers = True
+        live.ctrl_enter_steers = windows
         for index in range(60):
             live.output.write(f'line {index}\n')
         live.paint()
@@ -1412,3 +1904,146 @@ async def test_ctrl_o_shows_output_already_printed_to_scrollback_on_the_alternat
         live.feed('ctrl-o')
         assert live.output.full_screen
         assert '    src/util.py' in terminal.lines()
+
+
+async def test_idle_descriptions_and_queue_actions_without_a_turn() -> None:
+    async with editor() as (live, _, _):
+        assert [live.calibration.input_action(key) for key in ('ctrl-l', 'ctrl-v', 'ctrl-r')] == [
+            'clear transcript',
+            'paste image',
+            'search history',
+        ]
+        assert live.calibration.input_action(live.bindings().key('steer')) == 'no active steering target'
+        live.calibration.unrecognized('\x1b[99~')  # No key test open: nothing to report.
+        live.busy_delivery = lambda: 'next-checkpoint'
+        live.submit('first')
+        live.submit('second')
+        # Idle: there is no run to steer into, so Send just sends, whatever is queued.
+        live.buffer.replace('steer me')
+        assert live.send_route() == 'send'
+        first, second = live.queued_prompts()
+        live.edit_queue_entry(first)
+        assert live.send_route() == 'save'
+        live.edit_queue_entry(second)  # Editing another ends the first edit.
+        live.stop_editing()
+        # Keys typed before the queue panel arms go to the composer, not to its actions.
+        live.buffer.reset()
+        live.feed('f4')
+        live.feed('x')
+        live.feed('paste', 'y')
+        live.feed('up')
+        assert live.buffer.text == 'xy'
+        await anyio.lowlevel.checkpoint()
+        live.feed('s')  # No turn runs, so nothing steers.
+        assert live.notice == 'Cannot steer this input now. Commands and shell lines never steer.'
+        # The draft stays through a wakeup.
+        for entry in live.queued_prompts():
+            live.discard(entry)
+        live.wake()
+        with pytest.raises(PromptWakeup):
+            await live.read()
+        assert live.buffer.text == 'xy'
+
+
+async def test_send_describes_answering_a_question_and_a_checkpoint_delivery() -> None:
+    async with editor() as (live, _, _):
+        release = anyio.Event()
+        question = Question(
+            header='Pick', question='Which?', options=(QuestionOption(label='A'), QuestionOption(label='B'))
+        )
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(live.questions.ask, AskUserRequest(id='request', questions=(question,)))
+            await anyio.wait_all_tasks_blocked()
+            assert live.send_route() == 'question'
+            live.questions.submit(None)
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(live.interrupts.run, release.wait())
+            await anyio.wait_all_tasks_blocked()
+            live.busy_delivery = lambda: 'next-checkpoint'
+            live.buffer.replace('steer me')
+            assert live.send_route() == 'next-checkpoint'
+            release.set()
+
+
+async def test_escape_switches_working_rule_to_interrupting_and_second_escape_reports_notice() -> None:
+    """Not a VCR test: the Interrupting rule, its stage timing and the Esc notice are local editor state."""
+    now = [100.0]
+    async with editor() as (live, _, _):
+        live.interrupts = Interrupts(clock=lambda: now[0])
+        started, release_cleanup, done = anyio.Event(), anyio.Event(), anyio.Event()
+
+        async def operation() -> None:
+            started.set()
+            try:
+                await anyio.sleep_forever()
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await release_cleanup.wait()
+
+        async def run() -> None:
+            assert not await live.interrupts.run(operation())
+            done.set()
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(run)
+            await started.wait()
+            now[0] = 105.0
+            assert any('─ Working ' in Text.from_ansi(row).plain for row in live.frame())
+
+            live.feed('escape')
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Interrupting' in row)
+            assert '─ Interrupting ' in rule
+            assert 'Esc to interrupt' not in rule
+            assert live.notice == ''
+
+            live.feed('escape')
+            assert live.notice == 'Still interrupting...'
+
+            live.interrupts.set_stage('saving turn')
+            now[0] = 105.5
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Interrupting' in row)
+            assert 'saving turn' not in rule
+            now[0] = 106.5
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Interrupting' in row)
+            assert 'saving turn' in rule
+            live.feed('escape')
+            assert live.notice == 'Still interrupting (saving turn)...'
+
+            # Draft and edit states keep their keys in the Interrupting rule as well.
+            live.buffer.replace('next')
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Interrupting' in row)
+            assert 'Interrupting' in rule and 'to queue' in rule
+            live.submit('queued')
+            live.edit_queue_entry(live.queued_prompts()[0])
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Interrupting' in row)
+            assert 'Interrupting' in rule and 'to save' in rule
+            live.stop_editing()
+            live.buffer.reset()
+
+            release_cleanup.set()
+            await done.wait()
+
+        # Hidden runs (such as TurnEnd hooks) draw no Working rule; Esc still cancels them, without a notice.
+        hidden_started = anyio.Event()
+        user_cancelled: list[bool] = []
+
+        async def hidden() -> None:
+            hidden_started.set()
+            await anyio.sleep_forever()
+
+        async def run_hidden() -> None:
+            user_cancelled.append(not await live.interrupts.run(hidden(), visible=False))
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(run_hidden)
+                await hidden_started.wait()
+                assert not any('Working' in Text.from_ansi(row).plain for row in live.frame())
+                live.notice = ''
+                live.feed('escape')
+                assert live.interrupts.interrupting
+                live.feed('escape')
+                assert live.notice == ''
+        # The group ended by itself: only Esc could have stopped the run, and `run` says it was the user.
+        assert user_cancelled == [True]
+        assert not live.interrupts.active

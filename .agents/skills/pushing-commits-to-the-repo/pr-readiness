@@ -1,0 +1,666 @@
+#!/usr/bin/env python3
+"""Report whether a pull request meets the merge bar, and what is still outstanding.
+
+Usage:
+    pr-readiness [-R OWNER/REPO] [--json] [--full] [--cache DIR] <pr>
+    pr-readiness [-R OWNER/REPO] ack <pr> <id>...
+
+Reads GitHub through `gh` (one GraphQL query per page of each list, plus the branch rules).
+Checks are read for the captured head commit, and a head that moves during the read is reported as STALE.
+With `--cache DIR`, it reads `DIR/<pr>.json`, written by a poller as this script's `--json` output, and checks
+that the live head still matches: a moved head is reported as STALE. It reads GitHub afresh before reporting READY.
+
+Run `main`'s copy, not one from a PR's checkout:
+    (git fetch -q upstream main || git fetch -q origin main) &&
+        git show FETCH_HEAD:.agents/skills/pushing-commits-to-the-repo/pr-readiness | python3 -I - <pr>
+
+The verdict follows the merge bar in `SKILL.md`, and this is the one list of what it checks:
+- the PR is not a draft, has no merge conflict (and GitHub has finished computing that), and targets the default branch;
+- every status check the base branch's ruleset requires passes on the head, published by the app it is pinned to;
+- `Gate: review findings dispositioned` passes, published by the review-gates app;
+- douwebot has approved the current head, with a receipt from a successful PR Bots run for that head,
+  and is not running (its label is off); on a `size: S` PR a missing review is only a note;
+- exactly one size label, no `needs-*` label, no unresolved thread;
+- no reviewer whose latest decision is CHANGES_REQUESTED: a human's blocks until their later approval, a bot's
+  until it is dismissed with `dismiss-addressed-bot-review` or the same reviewer approves later. douwebot,
+  `CI Review` and `PR Review Checks` all post as `github-actions`, so each counts as its own reviewer;
+- every review body and top-level comment with content has been read and acknowledged with `ack`, except those
+  by the account running it: an agent that posts as a maintainer never sees that maintainer's own comments
+  listed, so read the PR's conversation for instructions they wrote by hand.
+
+Acknowledgements are local, in `$XDG_STATE_HOME/pr-readiness/` (default `~/.local/state`), keyed by
+repository, PR and review or comment id. They record that the owner read and handled a finding;
+they are not a GitHub disposition.
+
+Exit codes: 0 READY, 1 NOT_READY, 2 STALE or UNKNOWN, 3 QUEUED, MERGED or CLOSED.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+SCHEMA = 1
+DISPOSITIONS = 'Gate: review findings dispositioned'
+DOUWEBOT_LABEL = 'douwebot'
+DOUWEBOT_RUN = re.compile(r'<!-- douwebot:review run=([0-9]+) head=([0-9a-f]{40})(?: engine=[a-z-]+)? -->')
+# Bodies with nothing to act on once markers and the reviewer attribution are stripped.
+EMPTY_BODIES = frozenset({'', 'No blocking findings.', 'Blocking findings are recorded inline.'})
+# GitHub caps a body at 65,536 characters; anything longer is not GitHub's and is cut before parsing.
+MAX_BODY = 65_536
+DOUWEBOT_ACCOUNT = 'github-actions'
+DOUWEBOT_WORKFLOW = '.github/workflows/bots.yml'
+REVIEW_CHECKS = 'PR Review Checks'
+DISMISS_HELPER = 'dismiss-addressed-bot-review'
+# The workflows that review as `github-actions`, told apart by the marker each puts in its review body.
+REVIEWER_MARKERS = (
+    ('douwebot', DOUWEBOT_RUN),
+    ('PR Review Checks', re.compile(r'<!-- pr-review-checks run=')),
+    ('CI Review', re.compile(r'gh-aw-workflow-call-id')),
+)
+# Far in the future, so a check run that is queued but not started sorts as the newest run of its name.
+NOT_STARTED = '9999-12-31T23:59:59Z'
+# The apps a ruleset pins required checks to, by id. GitHub reports a commit status's creator by login only, and
+# an app that isn't public can't be looked up by login, so a pinned status context is matched through this table.
+# Add an app here when the ruleset pins a status to it: until then its statuses are ignored, so the check blocks.
+REVIEW_GATES_APP = 6050624
+STATUS_APPS: dict[int, str] = {REVIEW_GATES_APP: 'pydantic-ai-review-gates', 15368: 'github-actions'}
+# The conclusions GitHub counts as passing for a required check: a job skipped by `if:` still satisfies the rule.
+PASSING = frozenset({'SUCCESS', 'NEUTRAL', 'SKIPPED'})
+# Every control character but tab, newlines included: one printed item must stay one line, so untrusted text
+# such as a file name can't add a line of its own, like a forged verdict.
+CONTROL = re.compile(r'[\x00-\x08\x0a-\x1f\x7f\x85\x9b\u2028\u2029]')
+# Bots whose top-level comments are reports, not findings.
+NOISE_AUTHORS = re.compile(r'codspeed|codecov|netlify|vercel|cloudflare', re.IGNORECASE)
+RED = frozenset({'FAILURE', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'ERROR'})
+MANUAL = [
+    'read the diff yourself and agree with it',
+    'one concern per PR',
+    'a maintainer queues it; never enqueue it yourself unless the merge bar says you may',
+]
+EXIT = {'READY': 0, 'NOT_READY': 1, 'STALE': 2, 'UNKNOWN': 2, 'QUEUED': 3, 'MERGED': 3, 'CLOSED': 3}
+
+PULL_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    defaultBranchRef { name }
+    pullRequest(number: $number) {
+      number title state isDraft isInMergeQueue mergeable mergeStateStatus
+      baseRefName headRefOid
+      author { __typename login }
+      labels(first: 100) { nodes { name } }
+    }
+  }
+}
+"""
+
+# Each list is read in full, one page of 100 at a time.
+LISTS: dict[str, tuple[str, str]] = {
+    'threads': (
+        'reviewThreads',
+        'id isResolved path comments(first: 1) { nodes { author { __typename login } url body } }',
+    ),
+    'reviews': (
+        'reviews',
+        'databaseId state body url submittedAt author { __typename login } commit { oid }',
+    ),
+    'comments': (
+        'comments',
+        'databaseId body url createdAt author { __typename login }',
+    ),
+}
+
+# Read for the captured head commit, never "the PR's latest commit", so a push mid-read can't mix heads.
+CONTEXTS_QUERY = """
+query($owner: String!, $name: String!, $oid: GitObjectID!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    object(oid: $oid) { ... on Commit { statusCheckRollup { contexts(first: 100, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        __typename
+        ... on CheckRun { name status conclusion startedAt detailsUrl checkSuite { app { databaseId } } }
+        ... on StatusContext { context state description targetUrl createdAt creator { __typename login } }
+      }
+    } } } }
+  }
+}
+"""
+
+
+class GhError(RuntimeError):
+    """A `gh` call failed."""
+
+
+class Stale(RuntimeError):
+    """The PR head moved while it was read."""
+
+
+def gh(*args: str) -> str:
+    result = subprocess.run(['gh', *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False)
+    if result.returncode:
+        raise GhError(f'gh {" ".join(args[:3])} failed: {result.stderr.strip()}')
+    return result.stdout
+
+
+def graphql(query: str, **variables: str | int | None) -> dict[str, Any]:
+    args = ['api', 'graphql', '-f', f'query={query}']
+    for key, value in variables.items():
+        if value is None:
+            continue
+        args += ['-F' if isinstance(value, int) else '-f', f'{key}={value}']
+    return json.loads(gh(*args))['data']
+
+
+def read_list(owner: str, name: str, number: int, field: str, selection: str) -> list[dict[str, Any]]:
+    query = (
+        'query($owner: String!, $name: String!, $number: Int!, $after: String) {'
+        ' repository(owner: $owner, name: $name) { pullRequest(number: $number) {'
+        f' {field}(first: 100, after: $after) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {selection} }} }}'
+        ' } } }'
+    )
+    nodes: list[dict[str, Any]] = []
+    after: str | None = None
+    while True:
+        page = graphql(query, owner=owner, name=name, number=number, after=after)['repository']['pullRequest'][field]
+        nodes += page['nodes']
+        if not page['pageInfo']['hasNextPage']:
+            return nodes
+        after = page['pageInfo']['endCursor']
+
+
+def read_contexts(owner: str, name: str, oid: str) -> list[dict[str, Any]]:
+    nodes: list[dict[str, Any]] = []
+    after: str | None = None
+    while True:
+        commit = graphql(CONTEXTS_QUERY, owner=owner, name=name, oid=oid, after=after)['repository']['object']
+        rollup = (commit or {}).get('statusCheckRollup')
+        if rollup is None:
+            return nodes
+        nodes += rollup['contexts']['nodes']
+        if not rollup['contexts']['pageInfo']['hasNextPage']:
+            return nodes
+        after = rollup['contexts']['pageInfo']['endCursor']
+
+
+def required_contexts(owner: str, name: str, branch: str) -> dict[str, int | None]:
+    """The status checks the rulesets active on `branch` require, each with the app that must publish it, if pinned."""
+    pages = json.loads(gh('api', '--paginate', '--slurp', f'repos/{owner}/{name}/rules/branches/{branch}?per_page=100'))
+    rules = [rule for page in pages for rule in page]
+    return {
+        check['context']: check.get('integration_id')
+        for rule in rules
+        if rule.get('type') == 'required_status_checks'
+        for check in rule['parameters']['required_status_checks']
+    }
+
+
+def verified_run(repo: str, run_id: str, head: str) -> bool:
+    """Whether a douwebot receipt points at a PR Bots run for `head` that ran and published the review.
+
+    Like `review_gates.py`, it requires the `douwebot` and `Publish douwebot review` jobs to have succeeded: a
+    run for another label succeeds with those jobs skipped, and must not vouch for a review that names it.
+    """
+    try:
+        run = json.loads(gh('api', f'repos/{repo}/actions/runs/{run_id}'))
+        if not (
+            run.get('path') == DOUWEBOT_WORKFLOW
+            and run.get('event') in ('pull_request', 'pull_request_target')
+            and run.get('name') == 'PR Bots'
+            and run.get('head_sha') == head
+            and run.get('conclusion') == 'success'
+        ):
+            return False
+        pages = json.loads(gh('api', '--paginate', '--slurp', f'repos/{repo}/actions/runs/{run_id}/jobs?per_page=100'))
+    except (GhError, ValueError):
+        return False
+    jobs = {job.get('name'): job.get('conclusion') for page in pages for job in page.get('jobs', [])}
+    return jobs.get('douwebot') == 'success' and jobs.get('Publish douwebot review') == 'success'
+
+
+def snapshot(repo: str, number: int) -> dict[str, Any]:
+    """Everything the verdict needs, read live."""
+    owner, name = repo.split('/')
+    data = graphql(PULL_QUERY, owner=owner, name=name, number=number)
+    pull = data['repository']['pullRequest']
+    if pull is None:
+        raise GhError(f'{repo}#{number} is not a pull request.')
+    head = pull['headRefOid']
+    default = data['repository']['defaultBranchRef']['name']
+    # Statuses first: a publisher posts its findings before its status, so findings read after a status include
+    # every finding that status accounts for.
+    contexts = read_contexts(owner, name, head)
+    lists = {key: read_list(owner, name, number, field, selection) for key, (field, selection) in LISTS.items()}
+    required = required_contexts(owner, name, pull['baseRefName'])
+    runs = {
+        match[1]
+        for review in lists['reviews']
+        if login(review) == DOUWEBOT_ACCOUNT
+        and is_bot(review)
+        and (match := DOUWEBOT_RUN.search(review['body'] or ''))
+        and match[2] == head
+    }
+    result = {
+        'repo': repo,
+        'viewer': data['viewer']['login'],
+        'default_branch': default,
+        'pull': pull,
+        **lists,
+        'contexts': contexts,
+        'required': required,
+        'verified_runs': sorted(run for run in runs if verified_run(repo, run, head)),
+    }
+    # Everything above belongs to `head` only if the PR still points there.
+    if gh('api', f'repos/{repo}/pulls/{number}', '--jq', '.head.sha').strip() != head:
+        raise Stale(f'the head moved from {head[:10]} while it was read')
+    return result
+
+
+def latest_contexts(
+    contexts: list[dict[str, Any]], publishers: dict[str, int | None]
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """One entry per check name, the latest run or status winning: a rerun replaces the failure it reran.
+
+    A check whose name `publishers` pins to an app counts only when that app published it, so another workflow
+    or app can't shadow it with a same-named success. Returns the entries and the names of ignored impostors.
+    """
+    latest: dict[str, dict[str, Any]] = {}
+    ignored: list[str] = []
+    for context in contexts:
+        if context['__typename'] == 'CheckRun':
+            # A queued run hasn't started yet, but it is the newest: GitHub shows it pending, not the run it replaces.
+            key, when = context['name'], context.get('startedAt') or NOT_STARTED
+            state = context['conclusion'] or context['status']
+            url = context.get('detailsUrl') or ''
+            trusted = ((context.get('checkSuite') or {}).get('app') or {}).get('databaseId') == publishers.get(key)
+        else:
+            key, when = context['context'], context.get('createdAt') or ''
+            state, url = context['state'], context.get('targetUrl') or ''
+            creator = context.get('creator') or {}
+            # A pinned app missing from `STATUS_APPS` fails closed: none of its statuses count until it's added.
+            expected_login = STATUS_APPS.get(publishers.get(key) or 0)
+            trusted = (
+                creator.get('__typename') == 'Bot'
+                and expected_login is not None
+                and creator.get('login') == expected_login
+            )
+        if publishers.get(key) is not None and not trusted:
+            ignored.append(key)
+            continue
+        entry = {'name': key, 'state': state, 'when': when, 'url': url, 'description': context.get('description') or ''}
+        if key not in latest or when >= latest[key]['when']:
+            latest[key] = entry
+    return latest, ignored
+
+
+def visible_text(body: str | None) -> str:
+    """The body without HTML comments or the reviewer attribution line, in time linear in its length."""
+    text = (body or '')[:MAX_BODY]
+    parts: list[str] = []
+    start = 0
+    while (opening := text.find('<!--', start)) != -1:
+        parts.append(text[start:opening])
+        closing = text.find('-->', opening + 4)
+        if closing == -1:
+            start = len(text)
+            break
+        start = closing + 3
+    parts.append(text[start:])
+    lines = ''.join(parts).splitlines()
+    return '\n'.join(line for line in lines if not line.lstrip().startswith('Reviewer: ')).strip()
+
+
+def digest(body: str | None) -> str:
+    """What an acknowledgement is bound to: an edited body needs reading again."""
+    return hashlib.sha256((body or '').encode()).hexdigest()[:16]
+
+
+def has_content(body: str | None) -> bool:
+    return visible_text(body) not in EMPTY_BODIES
+
+
+def first_line(body: str | None) -> str:
+    lines = [line.strip() for line in visible_text(body).splitlines() if line.strip()]
+    return next((line for line in lines if not line.startswith('#')), lines[0] if lines else '')[:120]
+
+
+def safe(text: object) -> str:
+    """Text for the terminal: control characters escaped, so untrusted text can't rewrite what is shown."""
+    return CONTROL.sub(lambda match: ascii(match[0])[1:-1], str(text))
+
+
+def login(node: dict[str, Any]) -> str:
+    return (node.get('author') or {}).get('login') or 'ghost'
+
+
+def reviewer(review: dict[str, Any]) -> str:
+    """Who wrote a review: its login, or for the shared `github-actions` account, the workflow its marker names."""
+    author = login(review)
+    if author != DOUWEBOT_ACCOUNT or not is_bot(review):
+        return author
+    body = review['body'] or ''
+    for name, marker in REVIEWER_MARKERS:
+        if marker.search(body):
+            return name
+    return author
+
+
+def is_bot(node: dict[str, Any]) -> bool:
+    return (node.get('author') or {}).get('__typename') == 'Bot'
+
+
+def evaluate(snap: dict[str, Any], acked: dict[int, str]) -> dict[str, Any]:
+    """The verdict for one snapshot, given the acknowledged review bodies and comments, each id with its body digest."""
+    pull = snap['pull']
+    head = pull['headRefOid']
+    result: dict[str, Any] = {
+        'schema': SCHEMA,
+        'repo': snap['repo'],
+        'number': pull['number'],
+        'title': pull['title'],
+        'head': head,
+        'checked_at': datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'source': 'live',
+        'blocking': [],
+        'to_read': [],
+        'notes': [],
+        'manual': MANUAL,
+    }
+    if pull['state'] in ('MERGED', 'CLOSED'):
+        result['verdict'] = pull['state']
+        return result
+    if pull['isInMergeQueue']:
+        result['verdict'] = 'QUEUED'
+        return result
+
+    def block(check: str, detail: str, url: str = '') -> None:
+        result['blocking'].append({'check': check, 'detail': detail, 'url': url})
+
+    if pull['isDraft']:
+        block('draft', 'the PR is a draft')
+    if pull['mergeable'] == 'CONFLICTING' or pull['mergeStateStatus'] == 'DIRTY':
+        block('mergeable', 'merge conflict: merge the base branch in (no rebase, no force-push)')
+    elif pull['mergeable'] == 'UNKNOWN':
+        # For a while after a push to the head or the base, GitHub hasn't recomputed this, and a conflict can hide.
+        block('mergeable', 'GitHub is still computing whether this merges cleanly: run it again shortly')
+    if pull['baseRefName'] != snap['default_branch']:
+        block('base', f'base is {pull["baseRefName"]}, not {snap["default_branch"]}')
+
+    # The dispositions gate keeps its own pin when the ruleset has one, else borrows the douwebot gate's publisher,
+    # else the review-gates app: it is always pinned, so a same-named job from another publisher can't pass it.
+    gates_app = (
+        snap['required'].get(DISPOSITIONS) or snap['required'].get('Gate: clean douwebot approval') or REVIEW_GATES_APP
+    )
+    contexts, ignored = latest_contexts(snap['contexts'], {**snap['required'], DISPOSITIONS: gates_app})
+    for name in sorted(set(ignored)):
+        result['notes'].append(f'ignored {name!r} results from another publisher than the one the ruleset names')
+    for name in snap['required']:
+        if name == DISPOSITIONS:
+            continue  # Checked on its own below, whether or not the ruleset requires it.
+        context = contexts.get(name)
+        if context is None:
+            block('required_checks', f'required check {name!r} has not reported on this head')
+        elif context['state'] not in PASSING:
+            block('required_checks', f'required check {name!r} is {context["state"]}', context['url'])
+    gate = contexts.get(DISPOSITIONS)
+    if gate is None or gate['state'] not in PASSING:
+        state = gate['state'] if gate else 'missing'
+        block('dispositions', f'{DISPOSITIONS!r} is {state}: reply to each bot thread', gate['url'] if gate else '')
+    labels = {label['name'] for label in pull['labels']['nodes']}
+    # Not required, so it never blocks: its findings block through threads and the dispositions gate. A run that
+    # hasn't finished may still post some, which is worth knowing, not waiting for: it can be down for days.
+    review_checks = contexts.get(REVIEW_CHECKS)
+    if review_checks is None or review_checks['state'] in ('PENDING', 'EXPECTED'):
+        state = review_checks['state'] if review_checks else 'missing'
+        result['notes'].append(
+            f'{REVIEW_CHECKS!r} is {state} (not required): any findings it posts later still need answers'
+        )
+    elif re.search(r'Incomplete|No result', review_checks['description']):
+        result['notes'].append(f'{REVIEW_CHECKS!r} did not finish (not required): {review_checks["description"]}')
+    for name, context in sorted(contexts.items()):
+        if name not in snap['required'] and name != DISPOSITIONS and context['state'] in RED:
+            result['notes'].append(f'non-required check {name!r} is {context["state"]}: triage it (infra or real)')
+
+    sizes = sorted(label for label in labels if label.startswith('size: '))
+    if len(sizes) != 1:
+        block('size', f'needs exactly one size label, has {sizes or "none"}')
+    for label in sorted(labels):
+        if label.startswith('needs-'):
+            block('labels', f'label {label!r} is on')
+    if DOUWEBOT_LABEL in labels:
+        block('douwebot', 'douwebot is running (its label is on): do not push or touch threads')
+    else:
+        # Only the bot account's receipts, each pointing at a successful PR Bots run for this head, are douwebot's.
+        marked = [
+            review
+            for review in snap['reviews']
+            if login(review) == DOUWEBOT_ACCOUNT
+            and is_bot(review)
+            and (match := DOUWEBOT_RUN.search(review['body'] or ''))
+            and match[2] == head
+            and match[1] in snap['verified_runs']
+        ]
+        latest = max(marked, key=lambda review: review['submittedAt'] or '', default=None)
+        if latest is None and 'size: S' in labels:
+            # Whether an S PR is obviously trivial is the agent's judgment, which the script can't make.
+            result['notes'].append(
+                'no douwebot review of this head: required unless this S PR is obviously trivial'
+                ' (state that judgment in the PR body)'
+            )
+        elif latest is None:
+            block('douwebot', 'no verified douwebot review of this head')
+        elif latest['state'] != 'APPROVED':
+            block('douwebot', f'douwebot left {latest["state"]} on this head', latest['url'])
+
+    for thread in snap['threads']:
+        if thread['isResolved']:
+            continue
+        comment = (thread['comments']['nodes'] or [{}])[0]
+        block('threads', f'unresolved thread by {login(comment)} on {thread["path"]}', comment.get('url', ''))
+
+    # Each reviewer's latest decision counts, bots included: a later douwebot approval supersedes douwebot's own
+    # earlier request, but another reviewer's request, `CI Review`'s on the same account too, stands until dismissed.
+    decisions: dict[tuple[str, bool], dict[str, Any]] = {}
+    for review in snap['reviews']:
+        key = (reviewer(review), is_bot(review))
+        if review['state'] in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'):
+            if key not in decisions or (review['submittedAt'] or '') >= (decisions[key]['submittedAt'] or ''):
+                decisions[key] = review
+    for (author, bot), review in sorted(decisions.items()):
+        if review['state'] != 'CHANGES_REQUESTED':
+            continue
+        if bot:
+            detail = f'{author} requests changes: once every finding is handled, dismiss it with `{DISMISS_HELPER}`'
+            block('bot_changes', detail, review['url'])
+        else:
+            block('human_changes', f'{author} requests changes', review['url'])
+
+    # The running account's own bodies are skipped: its replies aren't findings. When an agent posts as a
+    # maintainer, that also hides the maintainer's handwritten comments (see the docstring).
+    own = {snap['viewer']}
+    readable = [('review_body', review) for review in snap['reviews']] + [
+        ('top_level', comment) for comment in snap['comments']
+    ]
+    for kind, node in readable:
+        author = login(node)
+        if author in own or (is_bot(node) and NOISE_AUTHORS.search(author)) or not has_content(node['body']):
+            continue
+        item = {
+            'kind': kind,
+            'id': node['databaseId'],
+            'author': author,
+            'state': node.get('state', ''),
+            'head': (node.get('commit') or {}).get('oid', ''),
+            'url': node['url'],
+            'first_line': first_line(node['body']),
+            'digest': digest(node['body']),
+            'acked': acked.get(node['databaseId']) == digest(node['body']),
+        }
+        result['to_read'].append(item)
+    unacked = [item for item in result['to_read'] if not item['acked']]
+    if unacked:
+        block('acks', f'{len(unacked)} review body or top-level comment(s) not acknowledged: read, handle, then `ack`')
+
+    result['verdict'] = 'NOT_READY' if result['blocking'] else 'READY'
+    return result
+
+
+def ack_path(repo: str, number: int) -> Path:
+    base = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local' / 'state') / 'pr-readiness'
+    return base / f'{repo.replace("/", "_")}_{number}.json'
+
+
+def load_acks(repo: str, number: int) -> dict[int, str]:
+    path = ack_path(repo, number)
+    if not path.exists():
+        return {}
+    acked = json.loads(path.read_text())['acked']
+    # Acknowledgements without a digest predate digests and count as unread.
+    return {int(key): value for key, value in acked.items()} if isinstance(acked, dict) else {}
+
+
+def save_acks(repo: str, number: int, acked: dict[int, str]) -> None:
+    path = ack_path(repo, number)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({'acked': {str(key): acked[key] for key in sorted(acked)}}) + '\n')
+
+
+def acknowledge(repo: str, number: int, ids: set[int]) -> dict[int, str]:
+    """Bind each id to the body GitHub serves now, which is the one just read."""
+    owner, name = repo.split('/')
+    bodies = {
+        node['databaseId']: node['body']
+        for key in ('reviews', 'comments')
+        for node in read_list(owner, name, number, *LISTS[key])
+    }
+    if missing := sorted(ids - bodies.keys()):
+        raise GhError(f'no review or top-level comment with id {", ".join(map(str, missing))} on #{number}')
+    return load_acks(repo, number) | {id_: digest(bodies[id_]) for id_ in ids}
+
+
+def reapply_acks(result: dict[str, Any], acked: dict[int, str]) -> dict[str, Any]:
+    """Refresh a cached result's acknowledgements, which may have changed since it was written."""
+    if result['verdict'] not in ('READY', 'NOT_READY'):
+        return result
+    for item in result['to_read']:
+        item['acked'] = acked.get(item['id']) == item.get('digest')
+    result['blocking'] = [item for item in result['blocking'] if item['check'] != 'acks']
+    if unacked := [item for item in result['to_read'] if not item['acked']]:
+        result['blocking'].append(
+            {
+                'check': 'acks',
+                'detail': f'{len(unacked)} review body or top-level comment(s) not acknowledged: read, handle, then `ack`',
+                'url': '',
+            }
+        )
+    result['verdict'] = 'NOT_READY' if result['blocking'] else 'READY'
+    return result
+
+
+def from_cache(directory: Path, repo: str, number: int, live_head: str) -> dict[str, Any]:
+    path = directory / f'{number}.json'
+    if not path.exists():
+        return {
+            'schema': SCHEMA,
+            'repo': repo,
+            'number': number,
+            'verdict': 'UNKNOWN',
+            'head': '',
+            'notes': ['not in the cache yet'],
+        }
+    result = json.loads(path.read_text())
+    result['source'] = 'cache'
+    if result.get('head') != live_head and result.get('verdict') not in ('MERGED', 'CLOSED'):
+        result['verdict'] = 'STALE'
+        result['notes'] = [f'cached verdict is for {str(result.get("head"))[:10]}, the head is now {live_head[:10]}']
+    return result
+
+
+def line(result: dict[str, Any]) -> str:
+    head = str(result.get('head', ''))[:10]
+    where = f' @{head}' if head else ''
+    age = ''
+    if result.get('source') == 'cache' and result.get('checked_at'):
+        checked = datetime.strptime(result['checked_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=UTC)
+        age = f' (cache {int((datetime.now(UTC) - checked).total_seconds() // 60)}m)'
+    reasons = [item['detail'] for item in result.get('blocking', [])] or result.get('notes', [])[:1]
+    text = f'#{result["number"]} {result["verdict"].replace("_", " ")}{where}{age}'
+    if result['verdict'] == 'READY':
+        return f'{text}; still yours: {"; ".join(MANUAL)}'
+    return f'{text}: {"; ".join(reasons)}' if reasons else text
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    parser.add_argument('-R', '--repo', default='pydantic/pydantic-ai')
+    parser.add_argument('--json', action='store_true', help='print the full result as JSON')
+    parser.add_argument('--full', action='store_true', help='also print every review body and comment to read')
+    parser.add_argument('--cache', type=Path, help='read `<dir>/<pr>.json` instead of GitHub, checking only the head')
+    parser.add_argument('args', nargs='+', metavar='pr | ack pr id...')
+    options = parser.parse_args(argv)
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', options.repo):
+        parser.error('-R must name OWNER/REPO')
+    if options.args[0] == 'ack':
+        if len(options.args) < 3 or not all(arg.isdigit() for arg in options.args[1:]):
+            parser.error('usage: ack <pr> <id>...')
+        number = int(options.args[1])
+        try:
+            acked = acknowledge(options.repo, number, {int(arg) for arg in options.args[2:]})
+        except GhError as error:
+            print(f'#{number}: {safe(error)}', file=sys.stderr)
+            return EXIT['UNKNOWN']
+        save_acks(options.repo, number, acked)
+        print(f'#{number}: {len(acked)} acknowledged')
+        return 0
+    if len(options.args) != 1 or not options.args[0].isdigit():
+        parser.error('give one PR number')
+    number = int(options.args[0])
+    acked = load_acks(options.repo, number)
+    try:
+        result = {}
+        if options.cache:
+            live_head = gh('api', f'repos/{options.repo}/pulls/{number}', '--jq', '.head.sha').strip()
+            result = reapply_acks(from_cache(options.cache, options.repo, number, live_head), acked)
+        # A cached READY may predate a new label, review or red gate on the same head: confirm it with a fresh read.
+        if not options.cache or result['verdict'] == 'READY':
+            snap = snapshot(options.repo, number)
+            result = evaluate(snap, acked)
+            if options.full:
+                result['bodies'] = {
+                    str(node['databaseId']): node['body'] for node in snap['reviews'] + snap['comments']
+                }
+    except Stale as error:
+        print(f'#{number} STALE: {error}; run it again')
+        return EXIT['STALE']
+    except GhError as error:
+        print(f'#{number} UNKNOWN: {safe(error)}', file=sys.stderr)
+        return EXIT['UNKNOWN']
+    if options.json:
+        print(json.dumps(result, indent=1))
+    else:
+        print(safe(line(result)))
+        for item in result.get('blocking', []):
+            print(safe(f'  - {item["check"]}: {item["detail"]}{" " + item["url"] if item["url"] else ""}'))
+        for item in result.get('to_read', []):
+            mark = 'acked' if item['acked'] else 'TO READ'
+            print(
+                safe(f'  * {mark} {item["kind"]} {item["id"]} by {item["author"]}: {item["first_line"]} {item["url"]}')
+            )
+            if options.full and 'bodies' in result:
+                body = result['bodies'].get(str(item['id']), '')[:MAX_BODY]
+                print('    ' + '\n    '.join(safe(text) for text in body.split('\n')))
+        for note in result.get('notes', []):
+            print(safe(f'  · {note}'))
+    return EXIT[result['verdict']]
+
+
+if __name__ == '__main__':
+    sys.exit(main())

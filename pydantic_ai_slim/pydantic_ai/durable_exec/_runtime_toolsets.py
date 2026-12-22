@@ -83,7 +83,7 @@ def _runtime_toolset_kind(toolset: AbstractToolset[Any]) -> RuntimeToolsetKind |
     return None
 
 
-def _all_tools_opt_out(toolset: AbstractToolset[Any], tool_config_key: str | None) -> bool:
+def all_tools_opt_out(toolset: AbstractToolset[Any], tool_config_key: str | None) -> bool:
     """Whether every tool of a `FunctionToolset` opts out of durable wrapping, so it needs no registration.
 
     A tool opts out with `False` under the engine's own `tool_config_key`, or, when that isn't set, as an async tool
@@ -145,7 +145,7 @@ def reject_unsupported_runtime_toolsets(
 
     def collect(leaf: AbstractToolset[Any]) -> None:
         kind = _runtime_toolset_kind(leaf)
-        if kind == 'function' and _all_tools_opt_out(leaf, tool_config_key):
+        if kind == 'function' and all_tools_opt_out(leaf, tool_config_key):
             return
         if kind in unsupported_kinds:
             bad_toolsets.setdefault(kind, []).append(leaf)

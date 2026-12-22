@@ -5,44 +5,29 @@ Browser sign-ins go through `pydantic_ai_pax.plugins.sign_in`.
 """
 
 import asyncio
-import concurrent.futures
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from functools import partial
-from typing import ClassVar, TypeVar
+from typing import ClassVar
 
-from anyio import to_thread
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config.api_keys import (
-    KeyExistsError,
     KeyReference,
+    _SavedKeyRef,  # pyright: ignore[reportPrivateUsage] -- same package
     forget_connection,
     load_keys,
     resolve_key,
-    save_key,
     save_key_connection,
     validate_plugin_slot_name,
 )
-from pydantic_ai_pax.config.credential_store import PLUGIN_KEY_PREFIX, load_codex_credentials
+from pydantic_ai_pax.config.credential_store import PLUGIN_KEY_PREFIX, load_credentials
 from pydantic_ai_pax.pkce import PKCESignIn, finish_write
-from pydantic_ai_pax.plugins.menus import Dialogs, Option
+from pydantic_ai_pax.plugins.menus import Action, Dialogs
 from pydantic_ai_pax.plugins.sign_in import wait_for_sign_in
-from pydantic_ai_pax.ui import telemetry
-from pydantic_ai_pax.ui.menus.menu_worker import worker_stopping
+from pydantic_ai_pax.ui.menus.key_picker import pick_key
 
-ResultT = TypeVar('ResultT')
-
-_ENTER = 'enter'
-"""The picker's "type a new one" choice; saved key names are upper case, so none can be this."""
-
-
-class _SavedKeyRef(BaseModel):
-    """The credential-store JSON shape `api_keys.key_users` expects: `{"token": {"name": "..."}}`."""
-
-    token: KeyReference
-    setup: str | None = None
+__all__ = ('KeySlot', 'browser_sign_in', 'choose_key')
 
 
 @dataclass(frozen=True)
@@ -70,7 +55,7 @@ class KeySlot:
 
     def load(self) -> KeyReference | None:
         """The saved `/keys` reference, or `None` when none has been chosen. Blocking."""
-        raw = load_codex_credentials(account=self.storage_account)
+        raw = load_credentials(account=self.storage_account)
         if raw is None:
             return None
         try:
@@ -113,6 +98,33 @@ class KeySlot:
         await finish_write(asyncio.to_thread(self.save, reference))
         return reference
 
+    def pick_action(
+        self,
+        *,
+        label: str,
+        chosen: Callable[[KeyReference], str],
+        unchanged: Sequence[str] = (),
+        check: Callable[[str], None] = lambda value: None,
+    ) -> Action:
+        """A settings menu action running `choose`: `[chosen(reference)]`, `unchanged` when cancelled, or the error."""
+
+        async def pick(dialogs: Dialogs) -> list[str]:
+            try:
+                reference = await self.choose(dialogs, label=label, check=check)
+            except (ValueError, UserError) as exc:  # Rejected by `check`, or deleted from `/keys` since it was picked.
+                return [str(exc)]
+            return list(unchanged) if reference is None else [chosen(reference)]
+
+        return pick
+
+    def display(self, *, unset: str, invalid: str = '(invalid; choose again)') -> str:
+        """The chosen key's name for a settings menu row, `unset` when none is chosen, `invalid` when unreadable. Blocking."""
+        try:
+            reference = self.load()
+        except UserError:
+            return invalid
+        return unset if reference is None else reference.name
+
     def note(self, *, unset: str = '') -> str:
         """Short status note for a settings menu `FieldRow`: `unset` when none chosen, empty when present in `/keys`. Blocking."""
         try:
@@ -133,65 +145,11 @@ async def choose_key(
 ) -> KeyReference | None:
     """Pick a saved key, or save a new masked value under `name`; `None` means cancelled.
 
-    `check` raises `ValueError` for a value the service would reject, whether picked or typed. Replacing an
+    `check` raises `ValueError` for a value the service would reject, whether picked or typed. It runs in a worker
+    thread, so it must be a blocking, thread-safe callable, and it is abandoned if the user cancels. Replacing an
     existing `name` asks first, because every plugin and connection naming that key would change with it.
     """
-    # The key's name, not `label`: a caller's label can hold free text, such as the reason a model gave.
-    with telemetry.span('key prompt', key_name=name) as span:
-        choice = await _ask(name=name, label=label, dialogs=dialogs)
-        span.set('answer', _answer(choice))
-    if not choice:
-        return None
-    keys = await to_thread.run_sync(load_keys, abandon_on_cancel=True)
-    if isinstance(choice, KeyReference):
-        if choice.name in keys:  # Deleted since the picker opened: saving the reference reports it.
-            check(keys[choice.name].get_secret_value())
-        return choice
-    check(choice)
-    replace = name in keys
-    while True:
-        if replace and not await dialogs.confirm(
-            title=f'{name} is already in /keys',
-            yes=f'Replace {name} for every plugin and connection that uses it',
-            no='Keep the saved token',
-        ):
-            return None
-        try:
-            await finish_write(asyncio.to_thread(partial(save_key, name=name, value=choice, replace=replace)))
-        except KeyExistsError:  # Another session saved `name` since `keys` was read: ask before replacing it.
-            replace = True
-        else:
-            return KeyReference(name=name)
-
-
-async def _ask(*, name: str, label: str, dialogs: Dialogs) -> KeyReference | str | None:
-    """A saved key's name, or a typed value; straight to typing when `/keys` is empty. The picker shows only names."""
-    keys = await to_thread.run_sync(load_keys, abandon_on_cancel=True)
-    if keys:
-        picked = await dialogs.choose(
-            title=label,
-            options=[
-                *(Option(value=saved, label=saved) for saved in sorted(keys)),
-                Option(value=_ENTER, label='Enter a different API key'),
-            ],
-            description='Choose a saved key for this connection. Only key names are displayed.',
-        )
-        if picked is None:
-            return None
-        if picked != _ENTER:
-            return KeyReference(name=picked)
-    return await dialogs.text(
-        title=label, label='Token', placeholder=f'Paste the token; it is saved in /keys as {name}', secret=True
-    )
-
-
-def _answer(choice: KeyReference | str | None) -> str:
-    """What kind of answer the key prompt got; never the key's value."""
-    if choice is None:
-        return 'cancelled'
-    if isinstance(choice, KeyReference):
-        return 'saved key'
-    return 'typed' if choice else 'no key'
+    return await pick_key(name=name, label=label, dialogs=dialogs, check=check) or None
 
 
 async def browser_sign_in(session: PKCESignIn, dialogs: Dialogs) -> bool:
@@ -215,21 +173,3 @@ class _ShowsLink:
         minutes = round(self.session.timeout / 60)
         show(f'Waiting up to {minutes} minutes. If no browser opened, open this URL:\n\n{flow.authorization_url()}')
         await self.session.sign_in(flow, show=lambda url: None)
-
-
-def on_loop(
-    operation: Callable[[], Coroutine[object, object, ResultT]], loop: asyncio.AbstractEventLoop
-) -> ResultT | None:
-    """Run an async flow from a menu worker thread; `None` when the worker is told to stop first.
-
-    The flow's own widgets watch their own stop signal, so a stopping worker must cancel it explicitly, then wait
-    for it to wind down.
-    """
-    running = asyncio.run_coroutine_threadsafe(operation(), loop)
-    # Poll with `wait`, not `result(timeout=)`: its `TimeoutError` is the builtin, which the flow may raise too.
-    while not concurrent.futures.wait([running], timeout=0.05).done:
-        if worker_stopping():
-            running.cancel()
-            concurrent.futures.wait([running])  # A started `/keys` write finishes before the menu is released.
-            return None
-    return running.result()

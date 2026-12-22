@@ -73,6 +73,32 @@ async def test_a_calls_env_goes_on_top_of_the_backends(docker: FakeDocker, conta
     assert result.stdout == "call|it's $HOME"
 
 
+async def test_env_values_stay_off_the_docker_command_line(docker: FakeDocker, container_dir: Path) -> None:
+    """Every local user can read a process's arguments (`ps`), so the values travel in `docker`'s environment."""
+    backend = DockerContainerBackend(image='image', working_dir=str(container_dir), env={'TOKEN': 'backend-secret'})
+
+    result = await backend.run(
+        ['sh', '-c', 'printf "%s|%s|%s" "$TOKEN" "$KEY" "${__PYDANTIC_AI_DOCKER_ENV_0-unset}"'],
+        env={'KEY': 'call-secret'},
+    )
+
+    assert result.stdout == 'backend-secret|call-secret|unset'
+    assert not any('secret' in call for call in docker.calls)
+
+
+async def test_a_name_the_shell_keeps_read_only_reaches_the_command(docker: FakeDocker, container_dir: Path) -> None:
+    """The values go through `env`, not shell assignments, which bash refuses for its read-only `UID`."""
+    backend = DockerContainerBackend(image='image', working_dir=str(container_dir))
+
+    result = await backend.run(['sh', '-c', 'env | grep -E "^(UID|__PYDANTIC)" | sort'], env={'UID': '1000'})
+
+    assert (result.exit_code, result.stdout) == (0, 'UID=1000\n')
+    # CI's `/bin/sh` is dash, which would take an assignment to `UID` too: check the name is never assigned.
+    [call] = [call for call in docker.calls if call.startswith('exec ') and '--env' in call]
+    assert 'UID=$__pydantic_ai_value_0' in call
+    assert 'UID=$__PYDANTIC' not in call
+
+
 async def test_new_containers_keep_dockers_default_network(docker: FakeDocker, container_dir: Path) -> None:
     backend = DockerContainerBackend(image='image', working_dir=str(container_dir))
 
@@ -274,7 +300,12 @@ async def test_output_over_the_limit_stops_the_command(docker: FakeDocker, conta
     assert docker.pid_files(backend.ref.id) == set()
 
 
-async def test_cancelling_a_command_stops_it_in_the_container(docker: FakeDocker, container_dir: Path) -> None:
+async def test_cancelling_a_command_stops_it_in_the_container(
+    docker: FakeDocker, container_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The stop runs in a shielded scope bounded by this grace; a stalled runner must not cut it short before it
+    # removes the PID file.
+    monkeypatch.setattr('pydantic_ai_harness.docker_container._backend._STOP_TIMEOUT', READINESS_WAIT_TIMEOUT)
     backend = DockerContainerBackend(image='image', working_dir=str(container_dir))
     await backend.working_dir()
     assert backend.ref is not None
@@ -304,6 +335,9 @@ async def test_a_timeout_keeps_the_commands_own_output(docker: FakeDocker, conta
 async def test_a_calls_env_is_validated_before_anything_runs(docker: FakeDocker) -> None:
     with pytest.raises(ValueError, match="invalid environment variable name: 'A-B'"):
         await DockerContainerBackend(image='image').run(['true'], env={'A-B': 'x'})
+    # The names that carry values to the container are reserved, so a call's own can't collide with them.
+    with pytest.raises(ValueError, match='are reserved'):
+        await DockerContainerBackend(image='image').run(['true'], env={'__PYDANTIC_AI_DOCKER_ENV_0': 'x'})
 
     assert docker.calls == []
 

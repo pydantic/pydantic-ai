@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "`ReportContextUsage.before_run` only reset a per-run correction for tokens a harness strategy reclaimed in its own hook. With strategies running as core `compact_history` handlers that correction is removed, and so is the hook that reset it (#16582). Constructing and using `ReportContextUsage` is unchanged.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16582"
+}
