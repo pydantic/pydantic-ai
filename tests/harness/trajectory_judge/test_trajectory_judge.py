@@ -1525,7 +1525,7 @@ class TestCadence:
         agent = Agent(FunctionModel(main_fn), capabilities=[judge, judge])
 
         @agent.tool
-        async def work(ctx: RunContext[None]) -> str:
+        async def work(ctx: RunContext[object]) -> str:
             for judge_work in ctx.in_flight.live(kind='trajectory_judge'):
                 await asyncio.wait_for(judge_work.wait(), timeout=READINESS_WAIT_TIMEOUT)
             return 'worked'
