@@ -3855,7 +3855,8 @@ async def test_content_held_at_a_deferred_tool_pause_is_not_recorded_again():
 
     @agent.tool_plain(requires_approval=True)
     def approve_me() -> str:
-        return 'approved'  # pragma: no cover - the run pauses before it's called
+        # The run pauses for approval before the tool is called.
+        return 'approved'  # pragma: no cover
 
     result = await agent.run(message_history=history)
 
