@@ -400,8 +400,9 @@ async def test_custom_model_after_returning_from_settings(
 def test_model_reference_inventory_ignores_unknown_shapes_and_history() -> None:
     values: dict[str, JsonValue] = {
         'model': 'one',
+        'run.decision_model': 'eight',
         'sessions.naming_model': 'two',
-        'models.chains': {'team': ['one', 4], 'future': True},
+        'models.chains': {'team': ['one', 'seven', 4], 'future': True},
         'history': 'ignored',
     }
     plugins: list[JsonValue] = [
@@ -414,7 +415,7 @@ def test_model_reference_inventory_ignores_unknown_shapes_and_history() -> None:
             'sub_agent_models': {'helper': {'model': 'six'}},
         },
     ]
-    assert model_references(values, plugins=plugins) == {'one', 'two', 'three', 'four', 'five', 'six'}
+    assert model_references(values, plugins=plugins) == {'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight'}
 
 
 def test_every_builtin_plugin_model_field_is_in_the_duplicate_reference_inventory() -> None:

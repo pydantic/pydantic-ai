@@ -68,6 +68,16 @@ from tests.pax.menu_script import QUIET, Script, make_context, pick, preview, ty
 CLOSE = MenuResult(cancelled=True)
 
 
+class FocusScript(Script):
+    def __init__(self, lists: list[MenuResult], choices: list[MenuResult], texts: list[TextInputResult]) -> None:
+        super().__init__(lists=lists, choices=choices, texts=texts)
+        self.highlighted: list[object] = []
+
+    def run_list(self, menu: Menu) -> MenuResult:
+        self.highlighted.append(menu.highlighted.value if menu.highlighted is not None else None)
+        return super().run_list(menu)
+
+
 def test_catalog_merges_sources_and_only_lists_runnable_providers() -> None:
     providers = runnable_providers()
     assert {'openai', 'anthropic', 'google', 'openai-codex', 'github-copilot'} <= providers
@@ -349,16 +359,6 @@ async def test_model_menu_rows_details_and_flow(tmp_path: Path) -> None:
 
 async def test_browse_refocuses_the_just_edited_model(tmp_path: Path) -> None:
     """A second Tab-edit inside the browse loop reopens the list on the model just edited, not the stale focus."""
-
-    class FocusScript(Script):
-        def __init__(self, lists: list[MenuResult], choices: list[MenuResult], texts: list[TextInputResult]) -> None:
-            super().__init__(lists=lists, choices=choices, texts=texts)
-            self.highlighted: list[object] = []
-
-        def run_list(self, menu: Menu) -> MenuResult:
-            self.highlighted.append(menu.highlighted.value if menu.highlighted is not None else None)
-            return super().run_list(menu)
-
     context, _ = make_context(tmp_path)
     menu = ModelMenu(context, provider='anthropic')
     anthropic = [item for item in menu.items() if isinstance(item.value, str)]
@@ -1016,13 +1016,18 @@ def test_picker_duplicate_key_only_acts_on_ordinary_models(tmp_path: Path, monke
 
 async def test_ordinary_picker_actions_return_to_the_updated_model(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
-    old = 'openai:old'
-    context.set_setting(['model', old])
-    lists = [pick(EditDisplayLabel(name=old)), CLOSE]
-    script = Script(lists=lists, choices=[], texts=[typed('Work')])
+    context.set_setting(['model', 'openai:old'])
+    context.store.add_model(name='openai:other')
+    script = FocusScript(
+        lists=[pick(EditDisplayLabel(name='openai:other')), CLOSE],
+        choices=[],
+        texts=[typed('Work')],
+    )
     assert 'Saved' in await model_command(context, [], console=QUIET, runners=script.runners)
-    assert context.settings.model == old
-    assert display_label(context.store, context.settings.model).startswith('Work')
+    assert context.settings.model == 'openai:old'
+    assert display_label(context.store, 'openai:other').startswith('Work')
+    # The reopened picker starts on the edited model, not the current one.
+    assert script.highlighted[-1] == 'openai:other'
 
 
 async def test_label_cancel_keeps_the_entry(tmp_path: Path) -> None:
