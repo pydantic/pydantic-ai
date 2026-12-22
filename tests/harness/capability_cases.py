@@ -1628,6 +1628,9 @@ CASES: dict[str, CapabilityCase] = {
             pgtask=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
         ),
     ),
+    '_PlanModeStart': CapabilityCase(
+        Anonymous('`PlanMode` adds one beside its guard to load it as a run starts; each loads its own guard')
+    ),
     '_InheritedPermissions': CapabilityCase(
         Anonymous(
             '`SubAgents` adds one per managed parent `Permissions` to a delegate; each holds what its own limits do'

@@ -42,7 +42,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import (
     DEFAULT_PLAN_MODE_INSTRUCTIONS,
     CodeMode,
@@ -73,9 +73,9 @@ from pydantic_ai_harness.planning import InMemoryPlanStore
 from pydantic_ai_harness.sub_agents import DelegationTasks, SubAgent, SubAgents, TaskControl
 from tests.harness._recording_durability import RecordingDurability
 
-_LOADED = (['plan_mode'], [], None)
+_LOADED: tuple[list[str], list[str], bool | None] = (['plan_mode'], [], None)
 """The record of `PlanMode` switching plan mode on, as `_plan_mode_records` lists it."""
-_UNLOADED = ([], ['plan_mode'], False)
+_UNLOADED: tuple[list[str], list[str], bool | None] = ([], ['plan_mode'], False)
 """The record of an approval switching plan mode off, as `_plan_mode_records` lists it."""
 
 
@@ -1571,19 +1571,29 @@ async def test_approval_under_durable_execution_is_recorded_in_workflow_code(tmp
     assert not any('plan_mode' in name.removeprefix('durable_plan_mode') for name in names)
 
 
-def test_is_active_is_deprecated() -> None:
-    [guard] = plan_mode_guards([PlanMode[None](planning=False)])
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    loaded = RunContext[None](
-        deps=None,
-        model=TestModel(),
-        usage=RunUsage(),
-        capabilities={'plan_mode': guard},
-        loaded_capability_ids={'plan_mode'},
+async def test_is_active_is_deprecated() -> None:
+    holder: dict[str, AgentRun[None, str]] = {}
+    seen: list[tuple[bool, bool]] = []
+    plan_mode = PlanMode[None](False, planning=False)
+    [guard] = plan_mode_guards([plan_mode])
+
+    async def probe(ctx: RunContext[None]) -> str:
+        with pytest.warns(HarnessDeprecationWarning, match=r'PlanModeGuard\.is_active.*active_capability_ids'):
+            active = guard.is_active(ctx)  # pyright: ignore[reportDeprecated]
+        seen.append((active, guard.requires_read_only_mounts(ctx)))
+        # Stands in for the user switching plan mode on after the first call.
+        holder['run'].load_capability('plan_mode')
+        return 'probed'
+
+    agent = Agent(
+        _calls(('probe', {}), ('probe', {})),
+        deps_type=type(None),
+        tools=[Tool(probe)],
+        capabilities=[plan_mode],
     )
-    with pytest.warns(HarnessDeprecationWarning, match=r'PlanModeGuard\.is_active.*active_capability_ids'):
-        assert guard.is_active(ctx) is False  # pyright: ignore[reportDeprecated]
-    with pytest.warns(HarnessDeprecationWarning, match=r'PlanModeGuard\.is_active.*active_capability_ids'):
-        assert guard.is_active(loaded) is True  # pyright: ignore[reportDeprecated]
-    assert guard.requires_read_only_mounts(ctx) is False
-    assert guard.requires_read_only_mounts(loaded) is True
+    async with agent.iter('go') as run:
+        holder['run'] = run
+        async for _ in run:
+            pass
+    # Off before the load, on from the request it's applied on.
+    assert seen == [(False, False), (True, True)]
