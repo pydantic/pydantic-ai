@@ -616,6 +616,36 @@ async def test_operator_text_from_an_untrusted_workspace_is_downgraded(tmp_path:
     assert effective_authority(part) == 'none'
 
 
+async def test_workspace_source_lowered_only_lowers(tmp_path: Path) -> None:
+    """`lowered` copies a source at the lower of its own authority and the one asked for, keeping its path."""
+    (tmp_path / 'AGENTS.md').write_text('Use tabs.')
+    source = await WorkspaceSource.from_workspace(Workspace(LocalWorkspaceBackend(tmp_path)), 'AGENTS.md', label='A.md')
+
+    lowered = source.lowered('none')
+    assert (lowered.path, lowered.authority, lowered.source_kind) == ('A.md', 'none', 'workspace')
+    assert lowered is not source
+    assert (source.path, source.authority) == ('A.md', 'operator')
+
+    assert lowered.lowered('operator') == lowered
+    user = source.lowered('user')
+    assert user.authority == 'user'
+    assert user.lowered('operator').authority == 'user'
+    assert user.lowered('none').authority == 'none'
+    unchanged = source.lowered('operator')
+    assert unchanged == source
+    assert unchanged is not source
+
+    part = NudgePart(content='Use tabs.', source=lowered)
+    assert effective_authority(part) == 'none'
+    dumped = ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[part])])
+    [request] = ModelMessagesTypeAdapter.validate_json(dumped)
+    assert isinstance(request, ModelRequest)
+    [loaded] = request.parts
+    assert isinstance(loaded, NudgePart)
+    assert loaded.source == lowered
+    assert effective_authority(loaded) == 'none'
+
+
 def test_render_capability_parts_keeps_the_other_parts_in_place() -> None:
     """The paths with no lookalike pass, such as a second model's transcript, render a request's capability parts in place."""
     request = ModelRequest(parts=[UserPromptPart('Hi'), nudge(), UserPromptPart('Bye')])

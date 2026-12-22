@@ -638,6 +638,101 @@ def test_json_schema_test_data_min_properties():
     assert list(_JsonSchemaTestData(closed).generate()) == ['a']
 
 
+def test_json_schema_test_data_min_properties_property_names():
+    """Generator-level: pins the exact keys the `minProperties` fill adds, which a VCR test would not assert.
+
+    The public-API path is covered by `test_testmodel_output_dict_literal_minlen_propertynames_valid`.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'minProperties': 2,
+        'propertyNames': {'enum': ['r', 'b']},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(schema).generate() == {'r': 0, 'b': 0}
+
+
+def test_json_schema_test_data_min_properties_property_names_exhausted():
+    """`propertyNames` with fewer keys than `minProperties` stops at the last key it can generate.
+
+    Generator-level: through the public API this run only exhausts retries, so the stopping behavior itself
+    is pinned here rather than in a VCR test.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'minProperties': 2,
+        'propertyNames': {'enum': ['r']},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(schema).generate() == {'r': 0}
+
+
+def test_json_schema_test_data_property_names_single_add_uses_declared_keys():
+    """The single-add path skips keys declared properties already use, and stops when none is left.
+
+    Generator-level: pins which key this call site picks when declared properties occupy enum options; a
+    public-API/VCR test would only assert validity, not the pick.
+    """
+    exhausted: JsonSchema = {
+        'type': 'object',
+        'required': ['r'],
+        'properties': {'r': {'type': 'integer'}},
+        'propertyNames': {'enum': ['r']},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(exhausted).generate() == {'r': 0}
+
+    optional_taken: JsonSchema = {
+        'type': 'object',
+        'properties': {'r': {'type': 'integer'}},
+        'propertyNames': {'enum': ['r', 'b']},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(optional_taken).generate() == {'b': 0}
+
+
+def test_json_schema_test_data_property_names_const_and_legacy_fallback():
+    """A `const` key schema generates its key; schemas outside enum/const/format keep the legacy key.
+
+    Generator-level: pins the exact keys for the `const` kind and the scope boundary (unresolvable or
+    non-dict `$ref`, non-str `$ref`, and a `pattern` schema), which a VCR test would not assert; these
+    hand-written schemas cannot come from a Pydantic dict type.
+    """
+    const_schema: JsonSchema = {
+        'type': 'object',
+        'minProperties': 2,
+        'propertyNames': {'const': 'r'},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(const_schema).generate() == {'r': 0}
+
+    legacy_cases: list[JsonSchema] = [
+        {
+            'type': 'object',
+            'propertyNames': {'type': 'string', 'pattern': '^ad'},
+            'additionalProperties': {'type': 'integer'},
+        },
+        {
+            'type': 'object',
+            'propertyNames': {'$ref': '#/nowhere'},
+            'additionalProperties': {'type': 'integer'},
+        },
+        {
+            'type': 'object',
+            'propertyNames': {'$ref': '#/$defs/Key'},
+            'additionalProperties': {'type': 'integer'},
+            '$defs': {'Key': True},
+        },
+        {
+            'type': 'object',
+            'propertyNames': {'$ref': 123},
+            'additionalProperties': {'type': 'integer'},
+        },
+    ]
+    for schema in legacy_cases:
+        assert _JsonSchemaTestData(schema).generate() == {'additionalProperty': 0}
+
+
 def test_json_schema_test_data_equal_inclusive_bounds():
     class TestModel(BaseModel):
         my_int_eq: Annotated[int, Ge(7), Le(7)]
@@ -1626,6 +1721,34 @@ def _keywords(schema: Subschema) -> Iterator[str]:
         yield from schema
         for subschema in iter_subschemas(schema):
             yield from _keywords(subschema)
+
+
+@pytest.mark.parametrize(
+    ('output_type', 'expected'),
+    [
+        pytest.param(dict[_Color, int], {_Color.RED: 0}, id='enum'),
+        pytest.param(dict[Literal['r', 'b'], int], {'r': 0}, id='literal'),
+        pytest.param(dict[UUID, int], {UUID(int=0): 0}, id='uuid'),
+    ],
+)
+def test_testmodel_output_dict_propertynames_valid(output_type: TypeForm[object], expected: object):
+    result = Agent(TestModel(), output_type=output_type).run_sync('hello')
+    assert result.output == expected
+
+
+def test_testmodel_output_dict_literal_minlen_propertynames_valid():
+    result = Agent(TestModel(), output_type=Annotated[dict[Literal['r', 'b'], int], MinLen(2)]).run_sync('hello')
+    assert result.output == {'r': 0, 'b': 0}
+
+
+def test_testmodel_tool_argument_dict_enum_propertynames_valid():
+    calls: list[dict[_Color, int]] = []
+
+    def paint(counts: dict[_Color, int]) -> None:
+        calls.append(counts)
+
+    Agent(TestModel(), tools=[paint]).run_sync('hello')
+    assert calls == [{_Color.RED: 0}]
 
 
 @pytest.mark.parametrize(
