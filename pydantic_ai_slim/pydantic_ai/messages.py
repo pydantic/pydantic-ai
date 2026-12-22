@@ -284,9 +284,9 @@ class SystemPromptPart:
     operator authority. A system prompt built while the code of a capability whose
     [`authority`][pydantic_ai.capabilities.AbstractCapability.authority] is below `'operator'` runs (one of its hooks,
     tools or instruction functions, or a task it started) gets a
-    [`CapabilitySource`][pydantic_ai.messages.CapabilitySource] naming that capability and its authority instead,
-    whatever source it was given, unless that source has less authority still. Below `'operator'`, the part reaches
-    the model as framed data at that authority, the way a system prompt that capability
+    [`CapabilitySource`][pydantic_ai.messages.CapabilitySource] naming that capability instead, whatever source it
+    was given, with the capability's authority, or the given source's if that's lower still. Below `'operator'`, the
+    part reaches the model as framed data at that authority, the way a system prompt that capability
     [enqueues](../capabilities/custom.md#where-the-content-came-from) does, never as a system message. Left out of the
     serialized form when it's an `OperatorSource`, so a history stored before this field existed loads unchanged.
     """
@@ -306,11 +306,12 @@ class SystemPromptPart:
         return schema
 
     def __post_init__(self) -> None:
-        # Built by a capability below `'operator'`: it speaks with no more than that capability's authority.
+        # Built by a capability below `'operator'`: it's that capability's, whatever source it names, and speaks with
+        # no more than its authority. Always its own id, so it can't pass for another capability's own system prompt
+        # in that capability's conversation (see `conversation_owner`).
         if (running := running_capability()) is not None:
             capability_id, ceiling = running
-            if _lower_authority(self.source.authority, ceiling) != self.source.authority:
-                self.source = CapabilitySource(capability_id, authority=ceiling)
+            self.source = CapabilitySource(capability_id, authority=_lower_authority(self.source.authority, ceiling))
 
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         return [_otel_messages.text_part(self.content, include_content=settings.include_content)]
