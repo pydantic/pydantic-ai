@@ -3142,7 +3142,9 @@ class TestNodeRunHooks:
         hooks = Hooks()
 
         @hooks.on.node_run
-        async def return_none(ctx: RunContext[Any], *, node: AgentNode[Any], handler: Any) -> NodeResult[Any]:
+        async def return_none(
+            ctx: RunContext[Any], *, node: AgentNode[Any], handler: WrapNodeRunHandler[Any]
+        ) -> NodeResult[Any]:
             if isinstance(node, ModelRequestNode):
                 return None  # pyright: ignore[reportReturnType]
             return await handler(node)
@@ -3198,15 +3200,19 @@ class TestNodeRunHooks:
 
         @dataclass
         class ReturnNoneWrapCap(AbstractCapability[Any]):
-            async def wrap_node_run(self, ctx: RunContext[Any], *, node: Any, handler: Any) -> Any:
+            async def wrap_node_run(
+                self, ctx: RunContext[Any], *, node: AgentNode[Any], handler: WrapNodeRunHandler[Any]
+            ) -> NodeResult[Any]:
                 await handler(node)
-                return None
+                return None  # pyright: ignore[reportReturnType]
 
         @dataclass
         class ReplaceNoneWrapCap(AbstractCapability[Any]):
-            async def wrap_node_run(self, ctx: RunContext[Any], *, node: Any, handler: Any) -> Any:
-                result = await handler(node)
-                return End(FinalResult(output='replaced')) if result is None else result
+            async def wrap_node_run(
+                self, ctx: RunContext[Any], *, node: AgentNode[Any], handler: WrapNodeRunHandler[Any]
+            ) -> NodeResult[Any]:
+                result: NodeResult[Any] | None = await handler(node)
+                return End(FinalResult(output='replaced')) if result is None else result  # pyright: ignore[reportUnnecessaryComparison]
 
         agent = Agent(TestModel(), capabilities=[ReplaceNoneWrapCap(), ReturnNoneWrapCap()])
         result = await agent.run('hello')
@@ -3318,8 +3324,10 @@ class TestRunErrorHooks:
         )
 
     async def test_finalize_failure_on_recovery_keeps_original_error(self):
-        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
-        """A finalize failure other than the `None` check keeps the pre-check handling on recovery."""
+        """A finalize failure other than the `None` check keeps the pre-check handling on recovery.
+
+        Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce.
+        """
 
         @dataclass
         class RecoverCostlyCap(AbstractCapability[Any]):
@@ -3361,8 +3369,8 @@ class TestRunErrorHooks:
         hooks = Hooks()
 
         @hooks.on.node_run_error
-        async def return_none(ctx: RunContext[Any], *, node: Any, error: Exception) -> Any:
-            return None
+        async def return_none(ctx: RunContext[Any], *, node: AgentNode[Any], error: Exception) -> NodeResult[Any]:
+            return None  # pyright: ignore[reportReturnType]
 
         if streaming:
 
