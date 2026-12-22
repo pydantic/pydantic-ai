@@ -2779,6 +2779,15 @@ CASES.extend(
 )
 
 
+_LEGACY_GOOGLE_TRANSPORT_ERRORS: list[tuple[Literal['connect', 'timeout'], set[type[ModelAPIError]], str]] = [
+    ('connect', {ModelConnectionError}, 'connect'),
+    ('timeout', {ModelConnectionError, ModelTimeoutError}, 'read'),
+]
+_LEGACY_ERROR_BODY_BREAKING_OFF: list[tuple[Literal['protocol', 'timeout'], set[type[ModelAPIError]]]] = [
+    ('protocol', {ModelConnectionError}),
+    ('timeout', {ModelConnectionError, ModelTimeoutError}),
+]
+
 # A deprecated legacy `httpx.AsyncClient` raises its own errors, which these SDKs let through unwrapped as they do
 # `httpx2`'s: a status a retrying transport gave up on, and, on Google, a connection error or a timeout. On `openai`,
 # a legacy connection error is wrapped in its `APIConnectionError`, except while it reads a streamed error's body.
@@ -2809,10 +2818,7 @@ CASES.extend(
                 attrs={'phase': phase},
                 stream=stream,
             )
-            for kind, categories, phase in [
-                ('connect', {ModelConnectionError}, 'connect'),
-                ('timeout', {ModelConnectionError, ModelTimeoutError}, 'read'),
-            ]
+            for kind, categories, phase in _LEGACY_GOOGLE_TRANSPORT_ERRORS
             for stream in (False, True)
         ),
         *(
@@ -2825,10 +2831,7 @@ CASES.extend(
                 stream=True,
             )
             for name, model in [('openai', _legacy_openai), ('openai-responses', _legacy_openai_responses)]
-            for kind, categories in [
-                ('protocol', {ModelConnectionError}),
-                ('timeout', {ModelConnectionError, ModelTimeoutError}),
-            ]
+            for kind, categories in _LEGACY_ERROR_BODY_BREAKING_OFF
         ),
     ]
 )
