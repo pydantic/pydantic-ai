@@ -647,7 +647,7 @@ def _queued_before_or_while_text_streams_agent(
         else:
             yield {0: DeltaToolCall(name='note', json_args='{}', tool_call_id='call-note')}
 
-    agent = Agent(FunctionModel(stream_function=stream_fn))
+    agent = Agent(FunctionModel(stream_function=stream_fn), deps_type=type(None))
 
     @agent.tool
     def note(ctx: RunContext[None]) -> str:
@@ -672,7 +672,7 @@ def _drain_work_queues_after_text_agent() -> tuple[Agent[None, str], list[RunCon
         else:
             yield {0: DeltaToolCall(name='start_work', json_args='{}', tool_call_id='call-work')}
 
-    agent = Agent(FunctionModel(stream_function=stream_fn))
+    agent = Agent(FunctionModel(stream_function=stream_fn), deps_type=type(None))
 
     @agent.tool
     async def start_work(ctx: RunContext[None]) -> str:
@@ -706,7 +706,7 @@ def _queued_after_output_tool_agent() -> tuple[Agent[None, _Answer], list[RunCon
         contexts[0].enqueue('SECOND')
         yield {0: DeltaToolCall(json_args='1}')}
 
-    agent = Agent(FunctionModel(stream_function=stream_fn), output_type=_Answer)
+    agent = Agent(FunctionModel(stream_function=stream_fn), deps_type=type(None), output_type=_Answer)
 
     @agent.tool
     def note(ctx: RunContext[None]) -> str:
@@ -848,7 +848,9 @@ async def test_run_stream_leaves_content_queued_after_it_committed_a_text_output
             ),
         ]
     )
-    assert [pending.messages for pending in contexts[0].pending_messages] == snapshot(
+    queue = contexts[0].pending_messages
+    assert queue is not None
+    assert [pending.messages for pending in queue] == snapshot(
         [[ModelRequest(parts=[UserPromptPart(content='QUEUED', timestamp=IsDatetime())])]]
     )
     with pytest.raises(UserError):
@@ -915,7 +917,9 @@ async def test_run_stream_leaves_queued_what_drain_work_queues_after_a_text_outp
         ]
     )
     assert not any(isinstance(event, EnqueuedMessagesEvent) for event in events)
-    assert [pending.messages for pending in contexts[0].pending_messages] == snapshot(
+    queue = contexts[0].pending_messages
+    assert queue is not None
+    assert [pending.messages for pending in queue] == snapshot(
         [[ModelRequest(parts=[UserPromptPart(content='WORK DONE', timestamp=IsDatetime())])]]
     )
 
@@ -993,7 +997,9 @@ async def test_run_stream_leaves_content_queued_after_it_committed_an_output_too
         ]
     )
     assert not any(isinstance(event, EnqueuedMessagesEvent) for event in events)
-    assert [pending.messages for pending in contexts[0].pending_messages] == snapshot(
+    queue = contexts[0].pending_messages
+    assert queue is not None
+    assert [pending.messages for pending in queue] == snapshot(
         [
             [ModelRequest(parts=[UserPromptPart(content='FIRST', timestamp=IsDatetime())])],
             [ModelRequest(parts=[UserPromptPart(content='SECOND', timestamp=IsDatetime())])],
@@ -1026,7 +1032,9 @@ async def test_run_stream_recorded_committing_a_text_output_with_content_queued_
 
     assert asked == ['pydantic_ai:run_stream_text_waits_for_queued']
     assert prompts_seen == [['Hello'], ['Hello']]
-    [queued] = contexts[0].pending_messages
+    queue = contexts[0].pending_messages
+    assert queue is not None
+    [queued] = queue
     assert queued.priority == 'when_idle'
 
 
