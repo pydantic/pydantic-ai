@@ -17,6 +17,7 @@ from pydantic_ai import messages as _messages  # noqa: F401  # pyright: ignore[r
 from pydantic_ai._capability_loads import is_load_part
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._history_data import drop_replaced_context_prompts, render_relabeled_history_as_data
+from pydantic_ai._state_parts import drop_rewritten_state
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
@@ -66,6 +67,7 @@ from pydantic_ai_harness.compaction._handler import (
     TRIGGER_FIELDS,
     context_for_compaction,
     count_failed_nested_usage,
+    current_standing,
     declines_for_request_limit,
     handler_result,
     is_manual,
@@ -810,7 +812,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         if cutoff is None:
             return None
 
-        # The standing system prompt as core counts it, verbatim: a history from an earlier release can hold its
+        # The standing system prompt as core counts it: a history from an earlier release can hold its
         # summaries there as `SystemPromptPart`s, which stay (they are already sent on every request) until a reset.
         system_parts, after_standing = split_standing_prompt(messages)
         # Same length as `messages`: only parts inside a message are split.
@@ -832,9 +834,10 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         previous_summary = extract_previous_summary(after_standing) if self.incremental else None
         inherited_settings = inherit_run_model_settings(ctx.model_settings) if self.model is None else None
         written = await self._summarize(
-            # A dynamic system prompt that a later one in the messages kept after the summary replaced or withdrew no
-            # longer applies, so the summarizer isn't shown it as one that does.
-            drop_replaced_context_prompts(to_summarize, history=messages),
+            # A replaced value of an `on_change='rewrite'` key was never sent to the model, and a dynamic system prompt
+            # that a later one replaced or withdrew no longer applies, even when what replaced them is in the messages
+            # kept after the summary, so the summarizer isn't shown either.
+            drop_replaced_context_prompts(drop_rewritten_state(to_summarize, history=messages), history=messages),
             ctx,
             previous_summary=previous_summary,
             inherited_settings=inherited_settings,
@@ -851,12 +854,14 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         # on. So only the standing system prompt goes ahead of it; the recent user turns `keep_user_messages` keeps
         # follow it.
         summary_message = summary_request(summary, created_at)
-        standing: list[ModelMessage] = [ModelRequest(parts=system_parts)] if system_parts else []
 
         if previous_summary is not None:
             # The new summary was written as an update of the newest earlier one, so it supersedes any
             # the cutoff kept. Without an anchor the new summary never saw them, so they stay.
             preserved = without_legacy_summaries(preserved)
+        # An appended prompt reads as its latest statement, so a superseded or withdrawn one isn't sent again.
+        current = current_standing(system_parts, messages, [*extra, *preserved])
+        standing: list[ModelMessage] = [ModelRequest(parts=current)] if current else []
         result: list[ModelMessage] = [*standing, summary_message, *extra, *preserved]
         result = reinject_pinned(messages, result, protected_tail=len(preserved))
         if self.receipts:

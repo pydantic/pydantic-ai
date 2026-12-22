@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent
 from pydantic_ai._history_data import drop_replaced_context_prompts
+from pydantic_ai._state_parts import drop_rewritten_state
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
@@ -50,6 +51,7 @@ from pydantic_ai_harness.compaction._handler import (
     check_uncounted_usage,
     context_for_compaction,
     count_failed_nested_usage,
+    current_standing,
     declines_for_request_limit,
     handler_result,
     is_manual,
@@ -421,9 +423,10 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         tail_start: int,
     ) -> _Judged:
         """The judgements of *steps*, with what judging cost checked against the run's limits."""
-        # A dynamic system prompt that a later step replaced or withdrew no longer applies, so the judge isn't shown
-        # it as one that does. One message for each of *messages*, so the steps index it too.
-        shown = drop_replaced_context_prompts(messages, history=messages)
+        # A replaced value of an `on_change='rewrite'` key was never sent to the model, even when what replaced it is in
+        # a later step, and a dynamic system prompt that a later step replaced or withdrew no longer applies, so the
+        # judge is shown neither. One message for each of *messages*, so the steps index it too.
+        shown = drop_replaced_context_prompts(drop_rewritten_state(list(messages)), history=messages)
         judged = await self._judge_steps(
             ctx,
             _clamp_middle(self._task(messages, focus), self.judge_context_tokens),
@@ -575,10 +578,11 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             # Only the standing system prompt goes ahead of a summary, so the head's requests are summarized too:
             # the summary carries the user's original request.
             summarized = [*_without_compaction_records(head), *summarized]
-            # As the judge isn't, the summarizer isn't shown a dynamic system prompt that no longer applies.
-            shown_summarized = drop_replaced_context_prompts(summarized, history=messages)
+            # As the judge isn't, the summarizer isn't shown a replaced value of an `on_change='rewrite'` key, or a
+            # dynamic system prompt that no longer applies.
+            shown = drop_replaced_context_prompts(drop_rewritten_state(summarized, history=messages), history=messages)
             summary_message, summary_usage = await self._summary_request(
-                self.summarizer, messages, ctx, head, shown_summarized, request.focus, judge_usage
+                self.summarizer, messages, ctx, head, shown, request.focus, judge_usage
             )
             head = []
             if summary_usage is not None:
@@ -591,10 +595,13 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             part = self._note(ctx, head, removed, truncated=len(reduced))
         head = _without_compaction_records(head)
         tail = messages[tail_start:]
+        retained = [*head, *middle, *tail]
+        # An appended prompt reads as its latest statement, so a superseded or withdrawn one isn't sent again.
+        current = current_standing(standing, messages, retained)
         # Pins a removed step held go back after the part.
         compacted = reinject_pinned(
             messages,
-            [with_part(standing, part), *added, *head, *middle, *tail],
+            [with_part(current, part), *added, *retained],
             protected_tail=len(tail),
             insert_at=1 + len(added),
         )

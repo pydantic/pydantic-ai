@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import warnings
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import KW_ONLY, dataclass, field
@@ -111,6 +112,10 @@ _NESTED_AUTHORITY_PATCH = 'pydantic_ai_harness:repo_context_nested_file_authorit
 """The durable replay patch for classifying a nested file by its authority, which added workspace calls per file: a run
 a durable engine recorded before it replays along the earlier path, so its recorded results stay where it recorded
 them."""
+_GITMODULES_PATCH = 'pydantic_ai_harness:repo_context_gitmodules_submodules'
+"""The durable replay patch for reading the working directory's `.gitmodules`, a workspace call each run makes as it
+starts: a run a durable engine recorded before it replays without it, telling submodules apart by their `.git` entry
+alone."""
 _DEFAULT_NESTED_EXCLUDE = ('node_modules', '.venv', 'venv', 'site-packages', 'vendor', 'third_party')
 _UNPATCHED_NESTED_EXCLUDE = ('node_modules', '.venv', 'venv', 'site-packages')
 """The `nested_exclude` default before `_NESTED_AUTHORITY_PATCH`, which a run recorded before it replays with."""
@@ -357,7 +362,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     `Vendor` as `vendor`.
 
     A directory holding a `.git` file is skipped too, with everything beneath it: that's how Git marks a submodule
-    (and a linked worktree), a separate repository whose instruction files aren't the project's. The working
+    (and a linked worktree), a separate repository whose instruction files aren't the project's. So is a directory
+    the working directory's `.gitmodules` records as a submodule path, whatever its own `.git` entry is. The working
     directory itself is never skipped.
     """
 
@@ -430,6 +436,15 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     `_NESTED_AUTHORITY_PATCH`.
     """
 
+    _recorded_submodules: frozenset[Path] | None = field(
+        default_factory=frozenset[Path], init=False, repr=False, compare=False
+    )
+    """The submodule paths, relative to the working directory, that the working directory's `.gitmodules` records.
+
+    Empty for a run a durable engine recorded before they were read: see `_GITMODULES_PATCH`. `None` when the file
+    exists but couldn't be read, so no directory can be known not to be a submodule.
+    """
+
     _sniff_traversal_tools: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -488,17 +503,27 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         run._cached_working_dir = None
         run._loaded_file_labels = None
         run._by_authority = True
+        run._recorded_submodules = frozenset()
         # Known before `get_instructions`, which runs before `before_run`, without I/O: `for_run` mustn't reach the
         # workspace. `before_run` also looks for an `authority` mapping entry lowering files where nested traversal reads.
         run._lowered = ctx.workspace.authority != 'operator'
         return run
 
+    async def _start_nested_traversal(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Ask the replay patches nested traversal follows, and read the submodules `.gitmodules` records.
+
+        Asked once, at the same point of every run, before any traversal reads a nested file.
+        """
+        self._by_authority = await replay_patched(ctx, _NESTED_AUTHORITY_PATCH)
+        if self._by_authority and await replay_patched(ctx, _GITMODULES_PATCH):
+            working_dir = await self._working_dir(ctx.workspace)
+            self._recorded_submodules = await _read_gitmodules(ctx.workspace, working_dir)
+
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Fail without a workspace, and load autoload instruction files so `get_instructions` is sync."""
         require_workspace(ctx.workspace, 'RepoContext', ctx.messages)
         if self.nested_traversal:
-            # Asked once, at the same point of every run, before any traversal reads a nested file.
-            self._by_authority = await replay_patched(ctx, _NESTED_AUTHORITY_PATCH)
+            await self._start_nested_traversal(ctx)
         workspace = ctx.workspace
         self._excluded_files = await self._resolve_excluded_files(workspace)
         if self.nested_traversal and not self._lowered:
@@ -795,8 +820,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         """Whether `directory`, after symlinks, is surfaced, surfaced as data only, skipped as outside, or excluded.
 
         Exclusion stops the chain, since every deeper directory is beneath the excluded one. A directory beneath a
-        nested clone, a directory holding a `.git` directory, is a separate repository like a submodule, but its file
-        is still the workspace's: it is surfaced as data, never in the application's voice.
+        nested clone, a directory holding a `.git` directory that `.gitmodules` doesn't record, is a separate
+        repository like a submodule, but its file is still the workspace's: it is surfaced as data, never in the
+        application's voice.
         """
         real = Path(await workspace.realpath(str(directory)))
         if not real.is_relative_to(real_working_dir):
@@ -806,7 +832,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             return 'stop'
         if not self._by_authority:
             return 'surface'
-        state = await _git_state(workspace, real, real_working_dir, git_states)
+        state = await _git_state(workspace, real, real_working_dir, git_states, self._recorded_submodules)
         if state == 'plain':
             return 'surface'
         return 'data' if state == 'clone' else 'stop'
@@ -952,7 +978,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             return 'submodule'
         if not real_directory.is_relative_to(real_working_dir):
             return 'submodule'
-        return await _git_state(workspace, real_directory, real_working_dir, git_states)
+        return await _git_state(workspace, real_directory, real_working_dir, git_states, self._recorded_submodules)
 
     def _fits(self, length: int) -> bool:
         """Whether a note inlining `length` characters is allowed: not in pointer mode, and within `nested_max_chars`."""
@@ -1112,21 +1138,29 @@ def _note(
     return ContextFilePart(content=content, source=source, path=label, directory=directory)
 
 
-# What the `.git` entries from a directory up to the working directory say about it. A submodule has a `.git` file
-# pointing at its repository's git directory, which Git keeps elsewhere. A clone has a `.git` directory, which lowers
+# What the `.git` entries from a directory up to the working directory, and the working directory's `.gitmodules`,
+# say about it. A submodule has a `.git` file pointing at its repository's git directory, which Git keeps elsewhere,
+# or is a path `.gitmodules` records, whatever its own `.git` entry is: an old-form submodule keeps its repository in
+# a `.git` directory, and one checked out without its marker has none. A clone has a `.git` directory, which lowers
 # every directory beneath it. A submodule above a directory wins over a clone.
 _GitState = Literal['plain', 'clone', 'submodule']
 
 
 async def _git_state(
-    workspace: Workspace, directory: Path, real_working_dir: Path, states: dict[Path, _GitState]
+    workspace: Workspace,
+    directory: Path,
+    real_working_dir: Path,
+    states: dict[Path, _GitState],
+    recorded_submodules: frozenset[Path] | None,
 ) -> _GitState:
     """The `_GitState` of `directory`, which is inside `real_working_dir`, memoized in `states`.
 
     A symlink can land below a submodule, so every directory between `directory` and the working directory counts,
     not only its own. Each is checked once per traversal, however many of its descendants the chain visits, since the
     chain's directories are each other's ancestors: a traversal costs one `stat` per directory, not one per ancestor
-    of each.
+    of each. A directory in `recorded_submodules`, paths relative to the working directory, is a submodule without one;
+    with `recorded_submodules` unknown (`None`), a directory without a `.git` entry counts as a clone, so its files
+    go out as data.
     """
     unchecked: list[Path] = []
     node = directory
@@ -1136,11 +1170,97 @@ async def _git_state(
     state = states.get(node, 'plain')
     for node in reversed(unchecked):
         if state != 'submodule':
-            marker = await stat_or_none(workspace, str(node / '.git'))
-            if marker is not None:
-                state = 'clone' if marker.is_dir else 'submodule'
+            state = await _own_git_state(workspace, node, real_working_dir, recorded_submodules) or state
         states[node] = state
     return state
+
+
+async def _own_git_state(
+    workspace: Workspace, node: Path, real_working_dir: Path, recorded_submodules: frozenset[Path] | None
+) -> _GitState | None:
+    """What `node` itself is, from `.gitmodules` or its `.git` entry, or `None` for a directory with neither.
+
+    With `.gitmodules` unreadable (`recorded_submodules` is `None`), a directory without a `.git` entry may be a
+    submodule checked out without its marker, so it counts as a clone: its files are sent as data, not in the
+    application's voice.
+    """
+    if recorded_submodules is not None and node.relative_to(real_working_dir) in recorded_submodules:
+        return 'submodule'
+    marker = await stat_or_none(workspace, str(node / '.git'))
+    if marker is None:
+        return 'clone' if recorded_submodules is None else None
+    return 'clone' if marker.is_dir else 'submodule'
+
+
+async def _read_gitmodules(workspace: Workspace, working_dir: Path) -> frozenset[Path] | None:
+    """The submodule paths the `.gitmodules` in `working_dir` records, relative to it.
+
+    The parent repository's record stands whatever the submodule's own `.git` entry says. Only the working directory's
+    file is read, as the root of the repository nested traversal covers: one below it belongs to a nested clone, whose
+    directories are data already, or to a submodule, which is skipped. A working directory below its repository's root
+    has no `.gitmodules` of its own, so its submodules are told apart by their `.git` entry alone. A missing file, or a
+    directory in its place, records none. Any other read error returns `None` with a warning: recording none would send
+    a markerless submodule's files in the application's voice, so nested files are sent as data for that run instead.
+    """
+    path = working_dir / '.gitmodules'
+    try:
+        text = (await workspace.read_bytes(str(path))).decode('utf-8', errors='replace')
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+        return frozenset()
+    except OSError as error:
+        warnings.warn(
+            f'`RepoContext` could not read {path}: {error}. Nested instruction files are sent as data this run, not in'
+            " the application's voice.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return None
+    paths: set[Path] = set()
+    in_submodule = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line.startswith('['):
+            section = _SECTION_NAME.match(line)
+            in_submodule = section is not None and section.group(1).lower() == 'submodule'
+            continue
+        key, separator, value = line.partition('=')
+        if in_submodule and separator and key.strip().lower() == 'path':
+            paths.add(Path(_config_value(value)))
+    return frozenset(paths)
+
+
+def _config_value(raw: str) -> str:
+    """A Git config value, with its quotes removed, its escapes decoded and an unquoted `#` or `;` comment cut off.
+
+    Whitespace outside the quotes is trimmed; inside them, or escaped, it is kept, as Git keeps it.
+    """
+    chars: list[tuple[str, bool]] = []
+    quoted = False
+    index = 0
+    while index < len(raw):
+        char = raw[index]
+        index += 1
+        if char == '\\' and index < len(raw):
+            chars.append((_CONFIG_ESCAPES.get(raw[index], raw[index]), True))
+            index += 1
+        elif char == '"':
+            quoted = not quoted
+        elif char in '#;' and not quoted:
+            break
+        else:
+            chars.append((char, quoted))
+    start, end = 0, len(chars)
+    while start < end and not chars[start][1] and chars[start][0].isspace():
+        start += 1
+    while end > start and not chars[end - 1][1] and chars[end - 1][0].isspace():
+        end -= 1
+    return ''.join(char for char, _ in chars[start:end])
+
+
+_CONFIG_ESCAPES = {'n': '\n', 't': '\t', 'b': '\b'}
+"""The escapes Git decodes in a config value besides `\\\\` and `\\"`, which stand for themselves."""
+_SECTION_NAME = re.compile(r'\[\s*([A-Za-z0-9.-]*?)(?=[\s".\]]|$)')
+"""A Git config section header's name, before a subsection in quotes or after a `.`."""
 
 
 async def _lower_source(workspace: Workspace, context_file: ContextFile) -> WorkspaceSource:
