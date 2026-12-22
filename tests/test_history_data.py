@@ -291,12 +291,17 @@ def test_excerpt_cuts_a_recorded_file_description_too() -> None:
     ]
 
 
-def test_excerpt_cannot_be_combined_with_max_chars() -> None:
+def test_excerpt_cannot_be_combined_with_another_cut() -> None:
     messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('hi')])]
+    refused = '`excerpt` cannot be combined with `max_chars` or `part_max_chars`'
 
-    with pytest.raises(UserError, match='`excerpt` and `max_chars` cannot be combined'):
+    with pytest.raises(UserError, match=refused):
         render_relabeled_history_as_data(
             messages, tag=ENTRY, describe=None, max_chars=100, excerpt=lambda role, text: None
+        )
+    with pytest.raises(UserError, match=refused):
+        render_relabeled_history_as_data(
+            messages, tag=ENTRY, describe=None, part_max_chars=20, excerpt=lambda role, text: None
         )
 
 
