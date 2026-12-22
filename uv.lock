@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation == 'CPython' and sys_platform != 'emscripten'",
@@ -17,32 +17,32 @@ exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for 
 exclude-newer-span = "P7D"
 
 [options.exclude-newer-package]
-boxd = "2026-11-23T10:00:00Z"
+openai = "2026-12-16T04:00:00Z"
+pydantic-monty-runtime = false
+k8s-agent-sandbox = "2026-11-12T19:37:00Z"
+pydantic-handlebars = false
+hatchet-sdk = "2026-12-02T00:00:00Z"
+pytest-xdist = "2026-12-12T00:00:00Z"
+pydantic-extra-types = false
+pydantic = false
+pydantic-core = false
+pydantic-ai-harness = false
+logfire-api = false
 cassetter = false
 fastmcp = "2026-12-16T00:00:00Z"
-fastmcp-slim = "2026-12-16T00:00:00Z"
-fastmcp-tasks = "2026-12-16T00:00:00Z"
-genai-prices = false
-google-genai = "2026-12-03T00:00:00Z"
-hatchet-sdk = "2026-12-02T00:00:00Z"
-k8s-agent-sandbox = "2026-11-12T19:37:00Z"
 listentome = false
+fastmcp-slim = "2026-12-16T00:00:00Z"
 logfire = false
-logfire-api = false
-logfire-sdk = false
-openai = "2026-12-16T04:00:00Z"
-pydantic = false
-pydantic-ai-harness = false
-pydantic-core = false
-pydantic-extra-types = false
-pydantic-handlebars = false
-pydantic-monty = false
-pydantic-monty-client = false
-pydantic-monty-runtime = false
 pydantic-settings = false
-pytest-xdist = "2026-12-12T00:00:00Z"
+pydantic-monty-client = false
+genai-prices = false
+fastmcp-tasks = "2026-12-16T00:00:00Z"
+pydantic-monty = false
+boxd = "2026-11-23T10:00:00Z"
 semver = "2026-11-26T10:00:00Z"
+google-genai = "2026-12-03T00:00:00Z"
 termflow-md = "2026-12-16T00:00:00Z"
+logfire-sdk = false
 
 [manifest]
 members = [
@@ -7098,7 +7098,6 @@ wheels = [
 [[package]]
 name = "pydantic-ai"
 source = { editable = "." }
-default-groups = ["dev", "lint"]
 dependencies = [
     { name = "pydantic-ai-slim", extra = ["anthropic", "cli", "evals", "google", "logfire", "mcp", "openai", "web"] },
 ]
@@ -7407,7 +7406,6 @@ requires-dist = [
 name = "pydantic-ai-harness"
 source = { editable = "src/pydantic_ai_harness" }
 dependencies = [
-    { name = "anyio" },
     { name = "genai-prices" },
     { name = "httpx2" },
     { name = "pydantic-ai-slim" },
@@ -7589,7 +7587,6 @@ youdotcom = [
 requires-dist = [
     { name = "absurd-sdk", marker = "extra == 'absurd'", specifier = ">=0.5.0,<0.6" },
     { name = "agent-client-protocol", marker = "extra == 'acp'", specifier = ">=1.2.0rc1,<1.3" },
-    { name = "anyio", specifier = ">=4.14.0" },
     { name = "aws-durable-execution-sdk-python", marker = "python_full_version >= '3.11' and extra == 'aws-lambda'", specifier = ">=1.7.0,<4" },
     { name = "beartype", marker = "python_full_version >= '3.15' and extra == 'stackone'", specifier = ">=0.23.0rc2" },
     { name = "boto3", marker = "extra == 'bedrock-agentcore'", specifier = ">=1.42.63,<2" },

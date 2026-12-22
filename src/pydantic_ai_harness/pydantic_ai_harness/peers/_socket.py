@@ -34,6 +34,7 @@ from anyio import (
     Semaphore,
     connect_unix,
     create_task_group,
+    create_unix_listener,
     fail_after,
     sleep,
 )
@@ -555,7 +556,7 @@ def remove_member(directory_fd: int, record: Record, inode: int, socket_inode: i
         socket_name = f'{record.id}.sock'
         if socket_inode:
             unlink_if_unchanged(directory_fd, socket_name, socket_inode)
-        else:  # Cancelled between `bind` and its `chmod`: the id is random, so a socket at the path is ours.
+        else:  # Cancelled before `stat` recorded the socket inode: the id is random, so a socket at the path is ours.
             with suppress(FileNotFoundError):
                 os.unlink(socket_name, dir_fd=directory_fd)
         # Open a private descriptor for `os.listdir` so concurrent calls never share a directory stream offset.
@@ -746,7 +747,6 @@ class _Member:
     record: Record
     network: LocalSocketPeerNetwork
     transport: _Transport
-    listener: socket.socket
     socket_inode: int = 0
     inode: int = 0
     lock_fd: int | None = None
@@ -1056,7 +1056,6 @@ class LocalSocketPeerNetwork:
                 self._address_locks.clear()
                 if transport is not None:  # pragma: no branch
                     for member in all_members:
-                        member.listener.close()
                         await run_sync(remove_member, transport.fd, member.record, member.inode, member.socket_inode)
                         member.close_lock_fd()
                         await self._local.unregister(member.record.address)
@@ -1110,11 +1109,11 @@ class LocalSocketPeerNetwork:
             )
             socket_name = f'{record.id}.sock'
             socket_path = self._directory / socket_name
-            listener = socket.socket(socket.AF_UNIX)
-            member = _Member(record=record, network=self, transport=transport, listener=listener)
+            member = _Member(record=record, network=self, transport=transport)
             self._pending_members.add(member)
             registered_local = False
             started_accept = False
+            socket_listener: SocketListener | None = None
             try:
                 await self._local.register(
                     address,
@@ -1128,10 +1127,9 @@ class LocalSocketPeerNetwork:
                     accepts_messages=accepts_messages,
                 )
                 registered_local = True
-                listener.bind(str(socket_path))
+                socket_listener = await create_unix_listener(socket_path, mode=0o600)
                 fd = await transport.open_directory()
                 try:
-                    await run_sync(partial(os.chmod, socket_name, 0o600, dir_fd=fd), limiter=thread_limiter())
                     member.socket_inode = (
                         await run_sync(
                             partial(os.stat, socket_name, dir_fd=fd, follow_symlinks=False), limiter=thread_limiter()
@@ -1139,8 +1137,6 @@ class LocalSocketPeerNetwork:
                     ).st_ino
                 finally:
                     os.close(fd)
-                listener.listen()
-                socket_listener = await SocketListener.from_socket(listener)
                 task_group.start_soon(member.accept, socket_listener, task_group)
                 started_accept = True
                 member.inode, member.lock_fd = await transport.publish(
@@ -1156,7 +1152,8 @@ class LocalSocketPeerNetwork:
                     if started_accept:
                         member.accepting.cancel()
                         await member.stopped.wait()
-                    listener.close()
+                    elif socket_listener is not None:
+                        await socket_listener.aclose()
                     with suppress(LookupError):
                         fd = await transport.open_directory()
                         try:
@@ -1237,7 +1234,6 @@ class LocalSocketPeerNetwork:
             member.accepting.cancel()
             with CancelScope(shield=True):
                 await member.stopped.wait()
-                member.listener.close()
                 if transport is not None:  # pragma: no branch
                     with suppress(LookupError):
                         fd = await transport.open_directory()
