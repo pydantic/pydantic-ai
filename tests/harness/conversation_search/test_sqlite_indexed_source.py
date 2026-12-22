@@ -325,6 +325,21 @@ class TestSqliteIndexedHistorySource:
 
         assert 'OLDSECRET token' in await _search(_toolset(store, context_lines=0), 'OLDSECRET')
 
+    async def test_a_match_left_out_does_not_hide_one_in_its_context(self, tmp_path: Path) -> None:
+        """A match left out claims no messages around it, so the current value next to it is still found."""
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')]),
+            _reply('x'),
+            ModelRequest(parts=[_secret('NEWSECRET token'), UserPromptPart('go')]),
+            _reply('y'),
+        ]
+        await _seed_run(store, 'r1', messages, conversation_id='c1', minute=1)
+
+        found = await _search(_toolset(store), 'token')
+        assert 'NEWSECRET token' in found
+        assert 'OLDSECRET' not in found
+
     async def test_a_match_left_out_makes_room_for_the_next(self, tmp_path: Path) -> None:
         """The best match holding only a replaced value doesn't take the place of one `limit` would still return."""
         store = SqliteStepStore(database=tmp_path / 'sessions.db')

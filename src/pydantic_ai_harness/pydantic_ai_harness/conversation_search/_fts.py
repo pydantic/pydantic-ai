@@ -1344,9 +1344,17 @@ class _Window:
 
 
 def _matches(
-    reader: _IndexReader, runs: list[RunRecord], terms: list[str], limit: int, context_lines: int
+    reader: _IndexReader,
+    runs: list[RunRecord],
+    terms: list[str],
+    limit: int,
+    context_lines: int,
+    excluded: Collection[tuple[str, int]] = (),
 ) -> list[_Window]:
-    """Rank the in-scope messages holding one of `terms` and return the windows around the best."""
+    """Rank the in-scope messages holding one of `terms` and return the windows around the best.
+
+    A candidate in `excluded`, by run id and position, is passed over before its window claims the messages around it.
+    """
     keys = reader.message_keys({run.run_id: run.conversation_id for run in runs})
     spans = _searchable_spans(keys)
     n = sum(len(keys[run_id]) - start for run_id, start in spans.items())
@@ -1369,7 +1377,7 @@ def _matches(
         if len(windows) == limit:
             break
         run_id, position, _ = candidates[index]
-        if (run_id, position) in shown:
+        if (run_id, position) in shown or (run_id, position) in excluded:
             continue
         start = max(spans[run_id], position - context_lines)
         end = min(len(keys[run_id]), position + context_lines + 1)
@@ -1452,23 +1460,31 @@ class SqliteIndexedHistorySource:
     async def _best(
         self, runs: list[RunRecord], terms: list[str], limit: int, context_lines: int
     ) -> list[HistoryMatch]:
-        """The `limit` best matches still shown once reloaded, asking for more when some are left out."""
-        wanted = limit
+        """The `limit` best matches still shown once reloaded.
+
+        A match left out is ranked again as if it weren't a candidate, so its window neither takes the place of the next
+        best nor hides a match among the messages around it.
+        """
+        excluded: set[tuple[str, int]] = set()
         # Each conversation's statements, read once for every pass.
         histories: dict[str | None, list[ModelMessage] | None] = {}
         while True:
-            windows = await self._index.read(lambda reader: _matches(reader, runs, terms, wanted, context_lines))
+            windows = await self._index.read(
+                lambda reader: _matches(reader, runs, terms, limit, context_lines, excluded)
+            )
             kept = await self._without_rewritten_state(await self._reload(windows), terms, histories)
-            if len(kept) >= limit or len(windows) < wanted:
-                return kept[:limit]
-            wanted *= 2
+            shown = {(window.run.run_id, window.position) for window, _ in kept}
+            left_out = {(window.run.run_id, window.position) for window in windows} - shown
+            if not left_out:
+                return [match for _, match in kept]
+            excluded |= left_out
 
     async def _without_rewritten_state(
         self,
         found: list[tuple[_Window, HistoryMatch]],
         terms: list[str],
         histories: dict[str | None, list[ModelMessage] | None],
-    ) -> list[HistoryMatch]:
+    ) -> list[tuple[_Window, HistoryMatch]]:
         """`found` without the statements of `on_change='rewrite'` keys that a later statement replaced.
 
         The agent's requests leave those values off (`StatePart.on_change`), so a search must not put them back in front
@@ -1483,14 +1499,14 @@ class SqliteIndexedHistorySource:
             if may_hold_state(match.messages):
                 by_conversation.setdefault(window.run.conversation_id, []).append(match)
         shown = await self._shown(by_conversation, histories)
-        kept: list[HistoryMatch] = []
+        kept: list[tuple[_Window, HistoryMatch]] = []
         for window, match in found:
             if id(match) not in shown:
-                kept.append(match)
+                kept.append((window, match))
                 continue
             messages = shown[id(match)]
             if messages is not None and not set(terms).isdisjoint(_words(messages[window.position - window.start])):
-                kept.append(replace(match, messages=messages))
+                kept.append((window, replace(match, messages=messages)))
         return kept
 
     async def _shown(
