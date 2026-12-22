@@ -116,6 +116,11 @@ DECISION_SITES: dict[Site, str] = {
     (HARNESS + 'repo_context/_capability.py', 'RepoContext._reconcile_stated_files#3', AUTHORITY_READ): (
         _RESTATED_AT_THE_LOWER_LEVEL
     ),
+    (HARNESS + 'repo_context/_capability.py', '_noted_before_state', AUTHORITY_READ): (
+        'picks which text a note an earlier version left for an unchanged nested file holds, the walk-up rendering at '
+        "`'operator'` or the raw contents below it, only on the replay path of a run recorded before keyed state; it "
+        "decides whether to skip a workspace call, and the level comes from the workspace's `WorkspaceSource`"
+    ),
     (HARNESS + 'repo_context/_capability.py', '_lower_source', AUTHORITY_READ): (
         "UNVERIFIED: builds a nested file's record: of the `WorkspaceSource`s for the path it was found by and the "
         'file a link resolves to, it keeps the lower, so a link can only lower the record, never lift it'

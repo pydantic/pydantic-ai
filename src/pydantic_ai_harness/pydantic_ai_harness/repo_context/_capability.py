@@ -122,6 +122,10 @@ _GITMODULES_PATCH = 'pydantic_ai_harness:repo_context_gitmodules_submodules'
 """The durable replay patch for reading the working directory's `.gitmodules`, a workspace call each run makes as it
 starts: a run a durable engine recorded before it replays without it, telling submodules apart by their `.git` entry
 alone."""
+_STATE_PATCH = 'pydantic_ai_harness:repo_context_nested_file_state'
+"""The durable replay patch for stating nested files as keyed state, which changed two workspace call sequences: a
+file a link names in a nested clone is looked up again to lower it, and a note an earlier version left no longer skips
+the check that the model wrote the file. A run a durable engine recorded before it replays without those calls."""
 _DEFAULT_NESTED_EXCLUDE = ('node_modules', '.venv', 'venv', 'site-packages', 'vendor', 'third_party')
 _UNPATCHED_NESTED_EXCLUDE = ('node_modules', '.venv', 'venv', 'site-packages')
 """The `nested_exclude` default before `_NESTED_AUTHORITY_PATCH`, which a run recorded before it replays with."""
@@ -458,6 +462,13 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     `_NESTED_AUTHORITY_PATCH`.
     """
 
+    _states_files: bool = field(default=True, init=False, repr=False, compare=False)
+    """Whether nested traversal makes the workspace calls stating a file as keyed state takes this run.
+
+    `False` only for a run a durable engine recorded before it did, which replays along the earlier path: see
+    `_STATE_PATCH`.
+    """
+
     _recorded_submodules: frozenset[Path] | None = field(
         default_factory=frozenset[Path], init=False, repr=False, compare=False
     )
@@ -525,6 +536,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         run._cached_working_dir = None
         run._loaded_file_labels = None
         run._by_authority = True
+        run._states_files = True
         run._recorded_submodules = frozenset()
         # Known before `get_instructions`, which runs before `before_run`, without I/O: `for_run` mustn't reach the
         # workspace. `before_run` also looks for an `authority` mapping entry lowering files where nested traversal reads.
@@ -537,7 +549,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         Asked once, at the same point of every run, before any traversal reads a nested file.
         """
         self._by_authority = await replay_patched(ctx, _NESTED_AUTHORITY_PATCH)
-        if self._by_authority and await replay_patched(ctx, _GITMODULES_PATCH):
+        if not self._by_authority:
+            return
+        reads_gitmodules = await replay_patched(ctx, _GITMODULES_PATCH)
+        self._states_files = await replay_patched(ctx, _STATE_PATCH)
+        if reads_gitmodules:
             working_dir = await self._working_dir(ctx.workspace)
             self._recorded_submodules = await _read_gitmodules(ctx.workspace, working_dir)
 
@@ -955,10 +971,27 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             self._withdraw(directory)
             return
         self._checked_dirs.add(key)
-        if state == 'clone' and not lowered:
-            # A configured name such as `.github/copilot-instructions.md` can sit in a clone of its own inside
-            # `directory`.
+        # A configured name such as `.github/copilot-instructions.md` can sit in a clone of its own inside `directory`.
+        clone = state == 'clone' and not lowered
+        if clone and self._states_files:
             source = await _lower_source(_as_data(ctx.workspace), context_file, self._label(context_file))
+        elif not self._states_files and _noted_before_state(
+            context_file, source, self._label(context_file), in_history.get(key), lowered=lowered or clone
+        ):
+            return
+        await self._state_file(ctx, directory, context_file, source, written_file=written_file, clone=clone)
+
+    async def _state_file(
+        self,
+        ctx: RunContext[AgentDepsT],
+        directory: Path,
+        context_file: ContextFile,
+        source: WorkspaceSource,
+        *,
+        written_file: Path | None,
+        clone: bool,
+    ) -> None:
+        """State `directory`'s file, unless the conversation states it unchanged or the model just wrote it."""
         live = self._live(directory)
         content = context_file_part_content(context_file)
         # Unchanged and still within budget: a file that no longer fits goes on to become a pointer.
@@ -972,6 +1005,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             and await self._same_file(ctx.workspace, written_file, context_file.path)
             and live is None
         ):
+            return
+        if clone and not self._states_files:
+            # A run recorded before keyed state sent a file in a clone as data, without looking it up again.
+            label = self._label(context_file)
+            ctx.enqueue(ContextFilePart(content=content, source=source, path=label, directory=str(directory)))
             return
         self._surface(ctx, directory, context_file, source)
 
@@ -1211,6 +1249,19 @@ def _autoload_view(
     if not paths:
         return workspace
     return AuthorityWorkspace(workspace, authority=dict.fromkeys(paths, 'operator'))
+
+
+def _noted_before_state(
+    context_file: ContextFile, source: WorkspaceSource, label: str, noted: str | None, *, lowered: bool
+) -> bool:
+    """Whether a note an earlier version left, holding `noted`, has the file's text, as that version compared them.
+
+    Only for a run recorded before `_STATE_PATCH`, which returned here before checking whether the model wrote the file.
+    A note in the application's voice held the walk-up's rendering of the file, and a data note the file as written.
+    """
+    raw = context_file_part_content(context_file)
+    rendered = raw if lowered or source.authority != 'operator' else render_context_file(context_file, label=label)
+    return noted in (raw, rendered)
 
 
 def _as_data(workspace: Workspace) -> Workspace:

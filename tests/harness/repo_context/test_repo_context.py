@@ -6,6 +6,7 @@ import functools
 import json
 import shutil
 import sys
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -4306,6 +4307,7 @@ class TestDurableReplayPatch:
         assert asked == [
             'pydantic_ai_harness:repo_context_nested_file_authority',
             'pydantic_ai_harness:repo_context_gitmodules_submodules',
+            'pydantic_ai_harness:repo_context_nested_file_state',
         ]
         assert ('read_bytes', './.gitmodules') in calls
         assert notes == snapshot(
@@ -4346,11 +4348,109 @@ class TestDurableReplayPatch:
         assert asked == [
             'pydantic_ai_harness:repo_context_nested_file_authority',
             'pydantic_ai_harness:repo_context_gitmodules_submodules',
+            'pydantic_ai_harness:repo_context_nested_file_state',
         ]
         # The run recorded no read of `.gitmodules`, so its replay makes none, and `pkg` has no `.git` entry.
         assert ('read_bytes', './.gitmodules') not in workspace.calls
         notes = [(_key(note), _voice(note)) for note in _note_parts(result.all_messages())]
         assert notes == [('repo_context/pkg', 'operator')]
+
+    async def _run_with_state_patch(
+        self,
+        root: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        steps: Sequence[tuple[str, str]],
+        *,
+        patched: bool,
+        filenames: Sequence[str] = ('AGENTS.md', 'CLAUDE.md'),
+        history: list[ModelMessage] | None = None,
+    ) -> tuple[list[tuple[str, str]], list[ModelMessage]]:
+        """The workspace calls and new messages of a run taking every patch, and the keyed-state one if `patched`."""
+
+        async def _patched(self: RunDurability, patch_id: str) -> bool:
+            return patched or patch_id != 'pydantic_ai_harness:repo_context_nested_file_state'
+
+        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        done = _tool_returns(history or [])
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if (returns := _tool_returns(messages) - done) < len(steps):
+                name, args = steps[returns]
+                yield {0: DeltaToolCall(name=name, json_args=args, tool_call_id=f'call-{returns}')}
+            else:
+                yield 'done'
+
+        workspace = _CallLog(Workspace(LocalWorkspaceBackend(working_dir=root)), root)
+        result = await Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[FileSystem(), RepoContext(autoload_instructions=False, filenames=filenames)],
+        ).run('go', workspace=workspace, message_history=history)
+        return workspace.calls, result.new_messages()
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks need privileges on Windows')
+    async def test_run_recorded_before_keyed_state_lowers_a_file_in_a_clone_without_looking_it_up_again(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = tmp_path.resolve()
+        _write(root / 'sub' / 'dep' / '.git' / 'HEAD', 'ref: refs/heads/main')
+        _write(root / 'sub' / 'dep' / 'deep' / 'copilot-instructions.md', 'COPILOT BODY')
+        _write(root / 'sub' / 'one.py', 'one')
+        (root / 'sub' / '.github').symlink_to(root / 'sub' / 'dep' / 'deep', target_is_directory=True)
+        steps = (('read_file', '{"path":"sub/one.py"}'),)
+        filenames = ('.github/copilot-instructions.md',)
+        before, old = await self._run_with_state_patch(root, monkeypatch, steps, patched=False, filenames=filenames)
+        after, new = await self._run_with_state_patch(root, monkeypatch, steps, patched=True, filenames=filenames)
+        # The earlier version sent the file as data with the source it had already looked up.
+        assert [(type(part).__name__, part.path) for part in self._data_notes(old)] == [
+            ('ContextFilePart', 'sub/.github/copilot-instructions.md')
+        ]
+        assert [(_key(note), _voice(note)) for note in _note_parts(new)] == [('repo_context/sub', 'data')]
+        # Keyed state looks it up again through the lowered workspace: the link and its target, once more each, with the
+        # `realpath`s the lookups make, one of them above the working directory, which differs between machines.
+        extra = Counter(after) - Counter(before)
+        assert {name for name, _ in extra} == {'realpath'}
+        assert {path for _, path in extra if path.startswith('.')} == {
+            '.',
+            './sub',
+            './sub/.github',
+            './sub/.github/copilot-instructions.md',
+            './sub/dep/deep/copilot-instructions.md',
+        }
+        assert not Counter(before) - Counter(after)
+
+    async def test_run_recorded_before_keyed_state_skips_the_written_file_check_for_a_noted_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = tmp_path.resolve()
+        _write(root / 'sub' / 'AGENTS.md', 'NESTED BODY')
+        source = await WorkspaceSource.from_workspace(
+            Workspace(LocalWorkspaceBackend(working_dir=root)), 'sub/AGENTS.md', label='sub/AGENTS.md'
+        )
+        note = ContextFilePart(content='NESTED BODY', source=source, path='sub/AGENTS.md', directory=str(root / 'sub'))
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('go'), note]),
+            ModelResponse(parts=[TextPart('ok')]),
+        ]
+        steps = (('write_file', '{"path":"sub/new.py","content":"n"}'),)
+        before, old = await self._run_with_state_patch(root, monkeypatch, steps, patched=False, history=history)
+        (root / 'sub' / 'new.py').unlink()
+        after, new = await self._run_with_state_patch(root, monkeypatch, steps, patched=True, history=history)
+        # The earlier version found the file in its note and returned before comparing it with the written file.
+        assert _note_parts(old) == []
+        assert [(_key(note), note.content) for note in _note_parts(new)] == [('repo_context/sub', 'NESTED BODY')]
+        extra = Counter(after) - Counter(before)
+        assert sorted(extra.elements()) == [('realpath', './sub/AGENTS.md'), ('realpath', './sub/new.py')]
+        assert not Counter(before) - Counter(after)
+
+    @staticmethod
+    def _data_notes(messages: list[ModelMessage]) -> list[ContextFilePart]:
+        return [
+            part
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ContextFilePart)
+        ]
 
     async def test_run_recorded_before_the_patch_keeps_the_earlier_dedup_and_budget(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
