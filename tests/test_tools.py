@@ -5929,22 +5929,21 @@ def test_single_non_strict_model_arg_with_secret_str_invalid_json_args_run_valid
 def test_single_strict_str_model_arg_invalid_json_args_run_validators_twice():
     """A strict model with only `str` fields still builds the JSON validator.
 
-    Its `config` node is strict even though its `str` nodes are skipped by the predicate, so a
-    failed call is re-validated as JSON and its validators run twice. The direct validator is used
-    because it pins the two runs to one validation attempt; an agent run's retry would add
-    further validation attempts of its own.
+    Its `config` node is strict even though its `str` field's node is skipped by the predicate, so
+    a call whose `id` is a number is refused by the handler, re-validated as JSON, refused again,
+    and its validators run twice. The direct validator is used because it pins the two runs to one
+    validation attempt; an agent run's retry would add further validation attempts of its own.
     """
-    calls: list[str] = []
+    calls: list[Any] = []
 
     class Payload(BaseModel):
         model_config = ConfigDict(strict=True)
 
         id: str
-        count: int
 
-        @field_validator('id')
+        @field_validator('id', mode='before')
         @classmethod
-        def count_id(cls, value: str) -> str:
+        def count_id(cls, value: Any) -> Any:
             calls.append(value)
             return value
 
@@ -5952,10 +5951,10 @@ def test_single_strict_str_model_arg_invalid_json_args_run_validators_twice():
         return 'ok'
 
     with pytest.raises(ValidationError) as exc_info:
-        Tool(record).function_schema.validator.validate_json('{"id": "a", "count": "x"}')
+        Tool(record).function_schema.validator.validate_json('{"id": 5}')
 
-    assert [(error['type'], error['loc']) for error in exc_info.value.errors()] == [('int_type', ('count',))]
-    assert calls == ['a', 'a']
+    assert [(error['type'], error['loc']) for error in exc_info.value.errors()] == [('string_type', ('id',))]
+    assert calls == [5, 5]
 
 
 def test_single_strict_model_arg_json_args_forward_validation_context():
