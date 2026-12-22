@@ -12,8 +12,6 @@ description: "Let a local Pydantic AI agent run Python and call its tools from a
 !!! warning "Not a sandbox: do not serve it from a webserver"
     Model-written code runs as a full Python process with the permissions of the user running the agent: it can read and write files, reach the network, read environment variables and credentials, and start processes. Do not run `IPythonCodeMode` in a webserver, or anywhere it handles untrusted input such as user prompts, documents, or web pages, unless the whole agent runs inside a sandbox (a container or VM with only the access it needs). For production and web-facing agents, use the Monty-based [Code Mode](code-mode.md).
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 The kernel always runs on this machine. A run whose workspace is not this machine's own writable folder is refused with [UserError][pydantic_ai.exceptions.UserError] before any code runs, until the kernel can run through the workspace. Use `IPythonCodeMode` with a local or windows, writable workspace (`LocalWorkspace`, or `WindowsWorkspace` on Windows) or no workspace at all, and [Code Mode](code-mode.md) where the workspace is not this machine's own folder.
 
 Refused, with the reason named:
@@ -190,6 +188,10 @@ A shared kernel runs one cell at a time, so runs that use it wait for each other
 - **`mount`, `os_access`, `resource_limits`**: not needed. The kernel has the host's filesystem, environment, and clock, and `timeout` is its one execution limit.
 
 Deferred like Code Mode, with `IPythonCodeMode(id='code', defer_loading=True)`, its wrapper is skipped until the model loads it: the agent's tools are offered and called directly, and move behind `run_code` on the request after the load. See [Wrapper toolsets](../capabilities/on-demand.md#wrapper-toolsets). While `IPythonCodeMode` is part of the agent, loaded or deferred, no tool is recorded as [no longer available](../tools-advanced.md#mid-run-tool-removals): a tool it moved leaves the tools the model is sent without leaving the run, so a call to a tool that really left is refused as an unknown tool.
+
+## Two of them
+
+`IPythonCodeMode` declares the default `id` `'ipython_code_mode'`. Two on one agent that share it are one configuration stated twice: they become one when they agree, and the agent raises a `UserError` when it's built if they differ, since merging them would keep one of two kernels and widen what one of them moves behind `run_code`. To keep two, give each its own `id` and wrap them in [PrefixTools](../capabilities/prefix-tools.md), since both register `run_code`.
 
 ## Telemetry
 

@@ -4,7 +4,7 @@ Durable execution integrations are first-class compatibility targets. The built-
 Prefect and Hatchet in this package, and Absurd, AWS Lambda, Azure Durable Task, pgtask and Render Workflows in
 Pydantic AI Harness.
 
-last checked: 2026-12-14 @ 99fd8198e11524e34b3213088a173ed5ffc8f09d
+last checked: 2026-12-18 @ ef56eb867adec3911e8531b0e97a177f462e1520
 
 - Treat these engines, and third-party ones like Restate, as compatibility checks for core agent semantics, not peripheral adapters.
 - Preserve run context, dependencies, message history, retries, model/profile selection, and toolset lifecycle across durable boundaries.
@@ -37,6 +37,12 @@ If user code can open its own durable unit around tool code in the same process 
 DBOS and Prefect capabilities do. `RunContext.submit_output()` refuses inside a unit, because replaying
 the unit's recorded result wouldn't submit the output again; a unit the capability can't see would
 lose the submission on recovery.
+
+`BaseDurabilityCapability.wrap_run` installs the engine's `external_event_waiter()` for the run.
+Every built-in engine except Render Workflows provides a waiter. On Azure Durable Task, use `AskUser`
+or give `HandleDeferredToolCalls` an `id` so the handler runs as a durable operation. The orchestrator
+can't run a plain callable. Render Workflows refuses a mid-run approval wait because retrying the task
+starts it over rather than resuming at the wait.
 
 When durable units can run in another process (Temporal activities, Render child tasks), give the
 backend a `ParameterTransports` subclass that moves the public `*Params` types across the boundary,
@@ -190,6 +196,14 @@ and `recover(run, *, after=None)` recovers the run from its record, keeping only
 when given. Unwrap a refusal the engine wraps back into `UserError`. Return `False` from
 `can_fork_mid_run` when the engine can't recover from part of its record, and document the limit.
 Start the engine once per class (`scope='class'`, as a `classmethod`), with no real waits.
+
+`expected_units` pins the sequence of non-model units. The suite counts model requests separately:
+`model_request_unit` matches the exact name or that name followed by `:` and a suffix, so fallback
+models can share a prefix. A `limited` case can supply its own model-request count.
+
+The streamed `Coder` shell case shows why the sequence matters. Polling for foreground output in
+workflow code recorded a different number of workspace calls depending on when the command finished.
+Emitting the output after the wait makes DBOS recovery follow the recorded calls.
 
 Each built-in engine already declares its support as plain data in its own package, `_conformance.py`:
 `SUPPORT` (each `Support` with its `reason`, `match`, `check` and `issue` as its level requires) and

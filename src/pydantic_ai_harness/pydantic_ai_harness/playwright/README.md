@@ -11,8 +11,6 @@ JavaScript-rendered SPAs, and interactive multi-step flows.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/playwright/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 > [!NOTE]
 > This README covers driving the browser from the host model: typed,
 > deterministic actions, one tool call at a time. To hand an open-ended goal to
@@ -198,6 +196,10 @@ can be addressed, and lets `defer_loading=True` work without one. Two `Playwrigh
 share it are one browser stated twice: they become one when they agree, and the agent raises a
 `UserError` when it's built if they differ. Merging them instead could widen the egress one of them was given. To keep two, give each its own `id` and wrap them
 in [PrefixTools](https://pydantic.dev/docs/ai/capabilities/prefix-tools/), since both register the same browser tools.
+
+With `defer_loading=True`, a browser the model loads mid-run is closed when it's unloaded, or at run end, and loading
+it again starts a new session. One loaded in an earlier run, and so in the history from the start of this one, stays
+open until run end even if it's unloaded, and loading it again resumes the same session.
 
 ## Authenticated sites
 

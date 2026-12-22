@@ -14,8 +14,6 @@ recovery from failed actions), and the tool returns a text result.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/browser_use/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 !!! note "Which browser capability?"
     This page covers the browser-use integration: one `browse_web` tool that
     hands a goal to an autonomous agent. To have the host model drive the
@@ -357,6 +355,10 @@ keep its tasks read-only or idempotent.
 
 The `browse_web` toolset's `id` is the capability's `id`, or `'browser_use'` when that is unset. A durable
 engine such as Temporal names the toolset's activities after it.
+
+## Two of them
+
+`BrowserUse` declares the default `id` `'browser_use'`. Two on one agent that share it are one browser stated twice: they become one when they agree, and the agent raises a `UserError` when it's built if they differ, since merging them could widen the egress one of them was given. To keep two, give each its own `id` and wrap them in [PrefixTools](../capabilities/prefix-tools.md), since both register `browse_web`.
 
 ## Instructions
 
