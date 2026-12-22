@@ -25,6 +25,7 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.capabilities.abstract import AgentNode, WrapRunHandler
 from pydantic_ai.durable_exec import DurabilityEngineSpec
+from pydantic_ai.exceptions import AgentRunError, UsageLimitExceeded, UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -693,6 +694,34 @@ async def test_a_failing_on_activate_for_a_load_by_the_model_is_a_readable_load_
     assert 'billing cannot activate' not in str(result.output)
     # Its toolset is exited again, it stays unloaded, and it was never active to deactivate.
     assert log == snapshot(['model request', 'billing: toolset enter', 'billing: toolset exit', 'model request'])
+
+
+@pytest.mark.parametrize(
+    'error',
+    [UserError('billing is misconfigured'), UsageLimitExceeded('billing is over its limit')],
+    ids=['user_error', 'usage_limit'],
+)
+async def test_our_own_error_from_on_activate_for_a_load_by_the_model_fails_the_run(
+    error: UserError | AgentRunError,
+) -> None:
+    """Our own errors, which the model can't fix, are raised as they are, as for an always-on capability (#19385)."""
+    log: list[str] = []
+
+    @dataclass
+    class _Failing(_Recorder):
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            raise error
+
+    capability = _Failing(log=log, id='billing', description='The billing.', defer_loading=True)
+    agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability], deps_type=type(None))
+
+    with pytest.raises(type(error)) as raised:
+        await agent.run('hi')
+
+    assert raised.value is error
+
+    # Its toolset is exited again, and it was never active to deactivate.
+    assert log == snapshot(['model request', 'billing: toolset enter', 'billing: toolset exit'])
 
 
 async def test_a_failed_activation_of_a_group_deactivates_the_children_it_had_activated() -> None:

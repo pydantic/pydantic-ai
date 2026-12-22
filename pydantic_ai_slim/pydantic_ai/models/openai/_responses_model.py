@@ -16,7 +16,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, Self, assert_never, cast, overload
 
 import anyio
-from httpx2 import URL as HTTPX2URL, HTTPStatusError, Timeout as HTTPX2Timeout
+from httpx2 import URL as HTTPX2URL, Timeout as HTTPX2Timeout
 from openai import (
     NOT_GIVEN,
     APIConnectionError,
@@ -192,6 +192,7 @@ from ._computer import (
     stored_computer_call,
 )
 from ._errors import (
+    TRANSPORT_STATUS_ERRORS,
     check_azure_content_filter,
     is_azure,
     map_api_errors,
@@ -995,8 +996,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             raise
         except APIConnectionError as e:  # pragma: lax no cover
             raise map_connection_error(e, self.model_name) from e
-        except HTTPStatusError as e:
-            # A status a retrying transport gave up on arrives as `httpx2.HTTPStatusError` instead. As on
+        except TRANSPORT_STATUS_ERRORS as e:
+            # A status a retrying transport gave up on arrives as the client's `HTTPStatusError` instead. As on
             # `responses.create`, it isn't checked for an Azure content filter: it stays a `ModelHTTPError`, so
             # fallback moves on to the next model, see https://github.com/pydantic/pydantic-ai/pull/11934.
             raise map_transport_status_error(e, self.model_name, self._provider.model_id_namespace) from e
@@ -3092,6 +3093,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         # across a second compaction in probing, so each freshly built window plants it explicitly.
         messages = self._trim_before_compaction(messages, standing_prompt_retained=standing_prompt_retained)
         messages = self._restore_response_scoped_tool_call_ids(messages, previous_response_id=previous_response_id)
+        # Already done by `Model.prepare_messages`, unless the request skipped it, as a resumed one does.
+        messages = self._without_carried_thinking(messages)
         profile = self.profile
         context = _ResponsesMapMessagesContext(
             messages=messages,
