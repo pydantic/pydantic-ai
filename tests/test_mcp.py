@@ -1719,7 +1719,7 @@ class TestMCPToolsetIntegration:
             results.append(await agent.run('Hello'))
 
         with (
-            pytest.warns(UserWarning, match='had requests in flight over one kept-alive stdio connection'),
+            pytest.warns(UserWarning, match='had requests in flight over one kept-alive stdio connection') as record,
             anyio.fail_after(READINESS_WAIT_TIMEOUT),
         ):
             async with anyio.create_task_group() as tg:
@@ -1728,6 +1728,7 @@ class TestMCPToolsetIntegration:
                 await opener_opened.wait()
                 tg.start_soon(functools.partial(run, other))
         await transport.close()
+        assert any('or refused if it carries a system prompt' in str(warning.message) for warning in record)
 
         assert received == []
         for result in results:
