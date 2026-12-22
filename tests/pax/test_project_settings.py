@@ -1,5 +1,6 @@
 """`.clai/settings.json`: the walk-up, the layering, the startup report, and asking before it changes how Pax runs."""
 
+import hashlib
 import io
 import json
 import os
@@ -810,11 +811,19 @@ async def test_project_instructions_under_an_earlier_part_are_stated_once() -> N
     assert [statement.key for statement in project_states(result.new_messages())] == ['project_instructions/settings']
 
 
-def test_project_instructions_key() -> None:
-    assert project_instructions_key('/repo/.pax/settings.json') == 'project_instructions/repo/.pax/settings.json'
-    assert project_instructions_key('settings') == 'project_instructions/settings'
-    # A space is no key character, so the path is keyed by its digest; the statement's source still names it.
-    assert project_instructions_key('/my repo/.pax/settings.json') == 'project_instructions/61bccf458540cfd9'
+async def test_project_instructions_under_a_path_no_key_holds_are_keyed_by_its_digest(tmp_path: Path) -> None:
+    """A space is no key character, so the key is the path's digest; the statement's source still names the file."""
+    path = write(tmp_path / 'my repo', {})
+    agent = Agent(
+        TestModel(call_tools=[]),
+        deps_type=type(None),
+        capabilities=[ProjectInstructions[None](text='Rule.', source=str(path))],
+    )
+    result = await agent.run('hi')
+    [stated] = project_states(result.all_messages())
+    digest = hashlib.sha256(str(path).encode()).hexdigest()[:16]
+    assert stated.key == project_instructions_key(str(path)) == f'project_instructions/{digest}'
+    assert isinstance(stated.source, WorkspaceSource) and stated.source.path == str(path)
 
 
 def approved_project(tmp_path: Path) -> tuple[SettingsStore, Callable[[ProjectSettings], Settings], ProjectSettings]:
