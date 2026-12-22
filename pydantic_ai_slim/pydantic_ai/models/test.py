@@ -717,6 +717,8 @@ class _JsonSchemaTestData:
                 while add_prop_key in data:
                     add_prop_key += '_'
                 data[add_prop_key] = self._gen_any(addition_props)
+            elif property_names is False:
+                pass
             else:
                 self._add_generated_property(data, data.keys() | properties.keys(), addition_props, property_names)
 
@@ -729,40 +731,97 @@ class _JsonSchemaTestData:
         )
         return data
 
-    def _usable_property_names(self, property_names: Any) -> dict[str, Any] | None:
+    def _usable_property_names(self, property_names: object) -> dict[str, Any] | Literal[False] | None:
         """`propertyNames` to generate keys from, or `None` to keep the legacy key.
 
-        A schema using a keyword generation ignores (`pattern`, `not`), directly or through a `$ref`, keeps the
-        legacy key, as does a schema with a `$ref` that does not resolve, so a run that passed with it does not
-        newly crash on a generated key.
+        `False` (no property name validates) comes back as `False`, so no key is generated at all. A schema
+        using a keyword generation ignores (`pattern`, `not`, `oneOf`), directly or through a `$ref`, keeps the
+        legacy key, as does a schema with a `$ref` that does not resolve, resolves to a non-dict, or cycles, so
+        a run that passed with it does not newly crash on a generated key.
         """
+        if property_names is False:
+            return False
         if not _utils.is_str_dict(property_names) or self._uses_unsupported_keyword(property_names):
             return None
         return property_names
 
     def _uses_unsupported_keyword(self, schema: object) -> bool:
-        """Whether `schema` uses `pattern` or `not` anywhere, resolving `$ref`s along the way.
+        """Whether `schema` uses `pattern`, `not` or `oneOf` anywhere, resolving `$ref`s along the way.
 
-        A `$ref` that does not resolve also counts, so its legacy key is kept.
+        A `$ref` that does not resolve, resolves to a non-dict, or cycles also counts, so its legacy key is kept.
         """
         seen_refs: set[str] = set()
-        pending: list[Any] = [schema]
+        pending: list[object] = [schema]
         while pending:
-            node = pending.pop()
-            if _utils.is_str_dict(node):
-                if {'pattern', 'not'} & node.keys():
-                    return True
-                ref = node.get('$ref')
-                if isinstance(ref, str) and ref not in seen_refs:
-                    seen_refs.add(ref)
-                    try:
-                        pending.append(self._resolve_ref(ref))
-                    except (KeyError, TypeError):
-                        return True
-                pending.extend(node.values())
-            elif _utils.is_list(node):
-                pending.extend(node)
+            unsupported, children = self._walk_node(pending.pop(), seen_refs)
+            if unsupported:
+                return True
+            pending.extend(children)
         return False
+
+    def _walk_node(self, node: object, seen_refs: set[str]) -> tuple[bool, list[object]]:
+        """One walk node's unsupported flag and the child nodes it contributes."""
+        if _utils.is_list(node):
+            return False, list(node)
+        if not _utils.is_str_dict(node):
+            return False, []
+        if {'pattern', 'not', 'oneOf'} & node.keys():
+            return True, []
+        children: list[object] = list(node.values())
+        ref = node.get('$ref')
+        if isinstance(ref, str):
+            unsupported, resolved = self._ref_walk_target(ref, seen_refs)
+            if unsupported:
+                return True, []
+            children.append(resolved)
+        return False, children
+
+    def _ref_walk_target(self, ref: str, seen_refs: set[str]) -> tuple[bool, dict[str, Any] | None]:
+        """Walk one `$ref`: whether it makes the schema unsupported, and its dict target when usable."""
+        if ref in seen_refs:
+            return True, None
+        seen_refs.add(ref)
+        resolved = self._resolved_dict_ref(ref)
+        return resolved is None, resolved
+
+    def _resolved_dict_ref(self, ref: str) -> dict[str, Any] | None:
+        """The dict a `$ref` resolves to, or `None` when it does not resolve to one."""
+        try:
+            resolved = self._resolve_ref(ref)
+        except (KeyError, TypeError):
+            return None
+        return resolved if _utils.is_str_dict(resolved) else None
+
+    def _key_generation_schema(self, property_names: dict[str, Any]) -> dict[str, Any]:
+        """The schema generation reads for a key, with `minLength: 0` dropped wherever it lands.
+
+        `minLength: 0` generates `''` for every seed, so keys never differ; dropping it lets the seed pick a
+        character. Combinators resolve the way `_gen_any` resolves them (`allOf` merged, `$ref` chain followed,
+        each `anyOf` member prepared), looping because a resolution can expose the next combinator.
+        """
+        schema: dict[str, Any] = {'type': 'string', **property_names}
+        seen_refs: set[str] = set()
+        while True:
+            if _utils.is_list(all_of := schema.get('allOf')) and all_of:
+                schema = self._merge_all_of(schema, all_of)
+                continue
+            if (ref := schema.get('$ref')) and isinstance(ref, str) and ref not in seen_refs:
+                seen_refs.add(ref)
+                resolved = self._resolve_ref(ref)
+                schema = {**schema, **resolved}
+                if '$ref' not in resolved:
+                    del schema['$ref']
+                continue
+            break
+        if _utils.is_list(any_of := schema.get('anyOf')) and any_of:
+            schema = {**schema, 'anyOf': [self._prepared_any_of_member(member) for member in any_of]}
+        if schema.get('minLength') == 0:
+            del schema['minLength']
+        return schema
+
+    def _prepared_any_of_member(self, member: object) -> object:
+        """An `anyOf` member with its own combinators resolved the same way, or the member itself when not a dict."""
+        return self._key_generation_schema(member) if _utils.is_str_dict(member) else member
 
     def _add_generated_property(
         self,
@@ -772,20 +831,7 @@ class _JsonSchemaTestData:
         property_names: dict[str, Any],
     ) -> bool:
         """Add an additional property under a key satisfying `propertyNames`; `False` when no key is left."""
-        # `minLength: 0` generates `''` for every seed, so keys never differ; drop it so the seed picks a character.
-        # Resolve `$ref` and `allOf` first, mirroring `_gen_any`, so the bound stripped is the one generation reads.
-        key_schema = {'type': 'string', **property_names}
-        if _utils.is_list(all_of := key_schema.get('allOf')) and all_of:
-            key_schema = self._merge_all_of(key_schema, all_of)
-        seen_refs: set[str] = set()
-        while (ref := key_schema.get('$ref')) and isinstance(ref, str) and ref not in seen_refs:
-            seen_refs.add(ref)
-            resolved = self._resolve_ref(ref)
-            key_schema = {**key_schema, **resolved}
-            if '$ref' not in resolved:
-                del key_schema['$ref']
-        if key_schema.get('minLength') == 0:
-            del key_schema['minLength']
+        key_schema = self._key_generation_schema(property_names)
         seed = self.seed
         key: str | None = None
         try:
@@ -808,7 +854,7 @@ class _JsonSchemaTestData:
         properties: dict[str, Any],
         addition_props: dict[str, Any] | bool | None,
         min_properties: float,
-        property_names: dict[str, Any] | None,
+        property_names: dict[str, Any] | Literal[False] | None,
     ) -> None:
         """Add optional properties, then additional ones where the schema allows them, until `minProperties` holds.
 
@@ -823,6 +869,8 @@ class _JsonSchemaTestData:
             if (key := next(optional, None)) is not None:
                 data[key] = self._gen_any(properties[key])
             elif addition_props is False:
+                return
+            elif property_names is False:
                 return
             elif property_names is None:
                 while (key := f'additionalProperty_{next(numbers)}') in data or key in properties:
