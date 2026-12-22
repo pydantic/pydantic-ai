@@ -17,6 +17,7 @@ from anthropic.types.beta import (
     BetaCompactionBlock,
     BetaCompactionContentBlockDelta,
     BetaContentBlock,
+    BetaFallbackBlock,
     BetaInputJSONDelta,
     BetaMCPToolResultBlock,
     BetaMCPToolUseBlock,
@@ -197,6 +198,12 @@ class AnthropicStreamedResponse(StreamedResponse):
         match current_block:
             # The SDK builds a block type it doesn't know as a `BetaTextBlock` carrying that type.
             case BetaTextBlock() if current_block.type != 'text':
+                warnings.warn(
+                    f'Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: {current_block.type!r}',
+                    UserWarning,
+                )
+                self._ignored_block_indices.add(event.index)
+            case BetaFallbackBlock():
                 warnings.warn(
                     f'Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: {current_block.type!r}',
                     UserWarning,

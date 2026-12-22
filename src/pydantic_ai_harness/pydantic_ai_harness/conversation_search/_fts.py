@@ -33,6 +33,7 @@ from typing import TypeVar
 
 import anyio.from_thread
 import anyio.to_thread
+from typing_extensions import TypeVarTuple, Unpack
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -104,6 +105,7 @@ from pydantic_ai_harness.step_persistence._messages import keyed_messages, resto
 from pydantic_ai_harness.step_persistence._store import snapshot_references
 
 T = TypeVar('T')
+_Args = TypeVarTuple('_Args')
 
 _logger = logging.getLogger(__name__)
 
@@ -304,7 +306,7 @@ _SCHEMA_OBJECTS = (
 )
 
 _MAX_REMEMBERED_KEYS = 200_000
-"""How many keys of stored messages one source keeps in memory before starting over.
+"""How many keys of stored messages one refresh or reload keeps in memory before starting over.
 
 Each message counts once, plus once per part hash: a request that collects a part per event holds thousands of
 them, at roughly 80 bytes each, so counting messages alone would not bound the memory. Starting over is cheap, since
@@ -312,7 +314,7 @@ them, at roughly 80 bytes each, so counting messages alone would not bound the m
 """
 
 _MAX_PARTS_BYTES = 16_000_000
-"""How much stored JSON the decoded parts one source keeps, for the next version of their message, add up to.
+"""How much stored JSON the decoded parts one refresh or reload keeps, for the next version of their message, add up to.
 
 The decoded parts and their words take a few times that. The cache pays off for requests that collect many small
 parts, so it is weighed in bytes, not parts.
@@ -325,13 +327,16 @@ _PART_KEY_CHARS = 16
 """Hex characters of each part hash the index keeps: 64 bits, so two distinct parts share one only by chance."""
 
 _MAX_LAYOUTS = 500_000
-"""How many part keys the layouts one source keeps hold in total, to put decoded messages together again.
+"""How many part keys the layouts one refresh or reload keeps hold in total, to put decoded messages together again.
 
 Counted in parts, not messages: a request that collects a part per event holds thousands of them.
 """
 
 _PartKey = tuple[str, bytes]
 """A decoded part's cache key: its message's kind and a digest of the part's stored JSON, not the JSON itself."""
+
+_INDEX_WORKERS = 4
+"""How many worker threads one index's refreshes and reloads use at once."""
 
 _PREPARE_BATCH = 200
 """How many stored messages one write of a first index derives, so each write transaction stays short."""
@@ -553,7 +558,12 @@ class _MissingDocument(Exception):
 
 
 class _StoredRecords:
-    """Rebuilds runs' records from a `SqliteStepStore`'s references, deriving each stored message's keys once."""
+    """Rebuilds runs' records from a `SqliteStepStore`'s references, deriving each stored message's keys once.
+
+    Each refresh or reload of the index makes its own and drops it at the end, so they keep nothing between searches:
+    `conversation_search_stored` keeps the keys, and a message that failed to decode is tried again next time, in
+    case the failure was transient.
+    """
 
     def __init__(self, store: SqliteStepStore) -> None:
         self._store = store
@@ -575,20 +585,6 @@ class _StoredRecords:
         """Each recently decoded message without its parts, and its parts' keys, to put it together again."""
         self._layout_parts = 0
         """How many part keys `_layouts` holds, as `_MAX_LAYOUTS` counts them."""
-
-    def forget(self) -> None:
-        """Drop what is kept in memory between loads; `conversation_search_stored` keeps the keys."""
-        self._keys.clear()
-        self._remembered = 0
-        # A message that failed to decode is tried again by the next search, in case the failure was transient.
-        self._undecodable.clear()
-        self.unsaved.clear()
-        self.fresh_words.clear()
-        self.fresh_keys.clear()
-        self._parts.clear()
-        self._parts_size = 0
-        self._layouts.clear()
-        self._layout_parts = 0
 
     def items(self, conn: sqlite3.Connection, run_id: str, *, full: bool) -> list[list[_Item]]:
         """The run's `complete` snapshots as items, oldest first, skipping a snapshot that does not decode.
@@ -1030,10 +1026,17 @@ class _SqliteSearchIndex:
         self._ready = False
         self._format_version = f'{_FORMAT_VERSION}-{_keys_fingerprint()}'
         self._run_format = f'{self._format_version}.{_RECORD_VERSION}'
-        self._rendered = set[tuple[str, str]]()
-        self.records = _StoredRecords(store)
-        self._busy = anyio.Lock()
-        """Held while `records` is in use: concurrent searches on one source take turns at the store."""
+        self._workers = anyio.CapacityLimiter(_INDEX_WORKERS)
+        """The worker threads this index's SQLite work runs on, apart from the default pool.
+
+        Concurrent searches start their own refreshes and reloads, so their number is bounded here. Restoring
+        externalized media from inside one of them takes a thread from the default pool, which they then never hold.
+        """
+        self._every_run = anyio.Lock()
+        """Held by a refresh of every run, so two of them on one source do not index the whole store twice at once."""
+
+    async def _in_worker(self, func: Callable[[Unpack[_Args]], T], *args: *_Args) -> T:
+        return await anyio.to_thread.run_sync(func, *args, limiter=self._workers)
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection]:
@@ -1070,54 +1073,66 @@ class _SqliteSearchIndex:
         Each run is written in its own short transaction, so indexing a large database does not hold the write
         lock other processes' snapshot saves wait on, and indexing cut short resumes where it stopped.
         `every_run` says `run_ids` are all the store's runs, so reading the whole store first pays off.
+
+        Each refresh keeps what it decodes to itself, so refreshes on one source run side by side: a search of one
+        conversation is not held up behind a refresh of every run, such as a first index of a large database built in
+        the background. Two refreshes that both find a run stale both load it; the second write sees the first and
+        leaves it. Refreshes of every run still take turns.
         """
-        async with self._busy:
-            # Check the format again: a process on another release may have taken the index over since.
-            self._ready = False
-            await self._refresh(run_ids, every_run=every_run)
+        if every_run:
+            async with self._every_run:
+                await self._refresh(run_ids, every_run=True)
+        else:
+            await self._refresh(run_ids, every_run=False)
 
     async def _refresh(self, run_ids: Sequence[str], *, every_run: bool) -> None:
-        stale = await anyio.to_thread.run_sync(self._sync_stale, list(run_ids))
+        # Check the format again: a process on another release may have taken the index over since.
+        self._ready = False
+        stale = await self._in_worker(self._sync_stale, list(run_ids))
+        records = _StoredRecords(self._store)
         # Documents a format change re-rendered in this refresh, so each is rendered once, not once per run holding it.
-        self._rendered = set[tuple[str, str]]()
-        try:
-            # A search of one conversation would otherwise derive every other conversation's messages first.
-            if every_run and len(stale) >= _PREPARE_FROM_RUNS:
-                await self._prepare()
-            for run_id, (state, rerender) in stale.items():
-                try:
-                    loaded = await self._load(run_id, rerender)
-                except _Undecodable:
-                    # A stored message whose keys were kept no longer decodes, as the scan logs and skips one.
-                    _logger.warning(
-                        'Run %s left stale: a stored message it holds does not decode', run_id, exc_info=True
-                    )
-                    continue
-                try:
-                    await anyio.to_thread.run_sync(self._sync_replace, run_id, state, loaded, rerender)
-                except _MissingDocument:
-                    _logger.debug('Run %s left stale: a document it needs was dropped meanwhile', run_id)
-                    continue
-                for sha256, *_ in loaded.stored:
-                    self.records.unsaved.pop(sha256, None)
-        finally:
-            # A process keeps nothing between searches: the next one reads the keys back from the index.
-            self.records.forget()
-            self._rendered.clear()
+        rendered = set[tuple[str, str]]()
+        # A search of one conversation would otherwise derive every other conversation's messages first.
+        if every_run and len(stale) >= _PREPARE_FROM_RUNS:
+            await self._prepare(records)
+        for run_id, (state, rerender) in stale.items():
+            await self._refresh_run(records, run_id, state, rendered if rerender else None)
 
-    async def _prepare(self) -> None:
+    async def _refresh_run(
+        self, records: _StoredRecords, run_id: str, state: _State, rendered: set[tuple[str, str]] | None
+    ) -> None:
+        """Re-index one stale run; `rendered` collects what a format change re-rendered, when it applies to the run."""
+        try:
+            redo = None if rendered is None else set(rendered)
+            loaded = await self._in_worker(self._sync_load, records, run_id, redo)
+        except _Undecodable:
+            # A stored message whose keys were kept no longer decodes, as the scan logs and skips one.
+            _logger.warning('Run %s left stale: a stored message it holds does not decode', run_id, exc_info=True)
+            return
+        try:
+            written = await self._in_worker(self._sync_replace, run_id, state, loaded)
+        except _MissingDocument:
+            _logger.debug('Run %s left stale: a document it needs was dropped meanwhile', run_id)
+            return
+        # A skipped or rolled-back write leaves shared documents for the next run to refresh.
+        if written and rendered is not None:
+            rendered.update((m.hash, m.deltas) for m in loaded.messages if m.words is not None)
+        for sha256, *_ in loaded.stored:
+            records.unsaved.pop(sha256, None)
+
+    async def _prepare(self, records: _StoredRecords) -> None:
         """Derive every stored message the index lacks, front to back, a batch per short write transaction."""
         after = ''
         while True:
-            next_after = await anyio.to_thread.run_sync(self._sync_prepare, after)
+            next_after = await self._in_worker(self._sync_prepare, records, after)
             if next_after is None:
                 return
             after = next_after
 
-    def _sync_prepare(self, after: str) -> str | None:
+    def _sync_prepare(self, records: _StoredRecords, after: str) -> str | None:
         with self._connect() as conn:
             with _transaction(conn, 'BEGIN'):
-                prepared, next_after = self.records.prepare(conn, after, _PREPARE_BATCH)
+                prepared, next_after = records.prepare(conn, after, _PREPARE_BATCH)
             if prepared:
                 with _transaction(conn, 'BEGIN IMMEDIATE'):
                     _store_derived(conn, prepared, self._format_version)
@@ -1144,16 +1159,13 @@ class _SqliteSearchIndex:
             if indexed.get(run_id) != (*state, self._run_format)
         }
 
-    async def _load(self, run_id: str, rerender: bool) -> _Loaded:
-        """Load a stale run's record for the index, on a worker thread: decoding and rendering are CPU work."""
-        return await anyio.to_thread.run_sync(self._sync_load, run_id, rerender)
-
-    def _sync_load(self, run_id: str, rerender: bool) -> _Loaded:
+    def _sync_load(self, records: _StoredRecords, run_id: str, rendered: set[tuple[str, str]] | None) -> _Loaded:
         """The run's record as index rows, with the words of each document that may not be stored when it is written.
 
         Those are documents no run holds yet and documents only this run holds, which replacing its rows drops.
+        `rendered`, when another format indexed the run, holds the documents this refresh already rendered again;
+        every other document is rendered.
         """
-        records = self.records
         records.fresh_words.clear()
         # One read transaction, so the words are read from the snapshots the record was built from,
         # even when another process prunes their messages meanwhile.
@@ -1163,7 +1175,7 @@ class _SqliteSearchIndex:
             rows = [item.keys.row for item in record]
             held = _held_elsewhere(conn, rows, run_id, self._format_version)
             # A document held elsewhere is not dropped by replacing this run's rows; a format change renders all again.
-            words = self._document_words(conn, record, rows, set(self._rendered) if rerender else held)
+            words = self._document_words(conn, records, record, rows, held if rendered is None else rendered)
         records.fresh_words.clear()
         referenced = {item.sha256 for snapshot in snapshots for item in snapshot}
         stored = [(sha256, *derived) for sha256, derived in records.unsaved.items() if sha256 in referenced]
@@ -1178,8 +1190,13 @@ class _SqliteSearchIndex:
         ]
         return _Loaded(messages=messages, stored=stored)
 
+    @staticmethod
     def _document_words(
-        self, conn: sqlite3.Connection, record: list[_Item], rows: list[tuple[str, str]], skip: set[tuple[str, str]]
+        conn: sqlite3.Connection,
+        records: _StoredRecords,
+        record: list[_Item],
+        rows: list[tuple[str, str]],
+        skip: set[tuple[str, str]],
     ) -> dict[tuple[str, str], list[str]]:
         """The words of each document of `record` outside `skip`, rendered once each."""
         words: dict[tuple[str, str], list[str]] = {}
@@ -1193,11 +1210,12 @@ class _SqliteSearchIndex:
             else:
                 stored.setdefault(item.sha256, row)
                 skip.add(row)
-        for sha256, found in self.records.words(conn, list(stored)).items() if stored else ():
+        for sha256, found in records.words(conn, list(stored)).items() if stored else ():
             words[stored[sha256]] = found
         return words
 
-    def _sync_replace(self, run_id: str, state: _State, loaded: _Loaded, rerender: bool) -> None:
+    def _sync_replace(self, run_id: str, state: _State, loaded: _Loaded) -> bool:
+        """Write the run's loaded record, unless it changed or was indexed meanwhile; return whether it was written."""
         with self._connect() as conn, _transaction(conn, 'BEGIN IMMEDIATE'):
             # Another process may have indexed this state, or a newer one that is now current,
             # while the run loaded; or deleted the run, whose text must not come back, even
@@ -1209,13 +1227,13 @@ class _SqliteSearchIndex:
             ).fetchone()
             current = conn.execute(_CURRENT_STATE, (_ids([run_id]),)).fetchone()
             if current is None or current[1] != state[0]:
-                return
+                return False
             if indexed in ((*state, self._run_format), (*current[1:], self._run_format)):
-                return
+                return False
             # A process on a release that serializes messages differently took the index over while the run loaded,
             # so its record may be built from that release's keys: it stays stale for the next search to rebuild.
             if self._format(conn) != self._format_version:
-                return
+                return False
             _store_derived(conn, loaded.stored, self._format_version)
             conn.execute('DELETE FROM conversation_search_messages WHERE run_id = ?', (run_id,))
             conn.executemany(
@@ -1247,13 +1265,11 @@ class _SqliteSearchIndex:
                 '(run_id, registration, snapshot_seq, snapshot_count, format_version) VALUES (?, ?, ?, ?, ?)',
                 (run_id, *state, self._run_format),
             )
-        # A skipped or rolled-back write leaves shared documents for the next run to refresh.
-        if rerender:
-            self._rendered.update((m.hash, m.deltas) for m in loaded.messages if m.words is not None)
+        return True
 
     async def read(self, query: Callable[[_IndexReader], T]) -> T:
         """Run `query` against the index in one read transaction, on a worker thread."""
-        return await anyio.to_thread.run_sync(self._sync_read, query)
+        return await anyio.to_thread.run_sync(self._sync_read, query, limiter=self._workers)
 
     def _sync_read(self, query: Callable[[_IndexReader], T]) -> T:
         with self._connect() as conn, _transaction(conn, 'BEGIN'):
@@ -1263,16 +1279,12 @@ class _SqliteSearchIndex:
         self, run_id: str, spans: Sequence[tuple[int, int]]
     ) -> list[tuple[list[tuple[str, str]], list[ModelMessage]]]:
         """The keys and the decoded messages of each `(start, end)` span of the run's record, on a worker thread."""
-        async with self._busy:
-            try:
-                return await anyio.to_thread.run_sync(self._sync_windows, run_id, list(spans))
-            finally:
-                self.records.forget()
+        return await self._in_worker(self._sync_windows, run_id, list(spans))
 
     def _sync_windows(
         self, run_id: str, spans: list[tuple[int, int]]
     ) -> list[tuple[list[tuple[str, str]], list[ModelMessage]]]:
-        records = self.records
+        records = _StoredRecords(self._store)
         with self._connect() as conn, _transaction(conn, 'BEGIN'):
             materialize = records.materializer(conn, full=True)
             record = _rebuild(records.items(conn, run_id, full=True), materialize)

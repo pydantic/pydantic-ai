@@ -32,6 +32,7 @@ from .._instrumentation import (
     redact_binary_content,
     response_attributes,
     response_price_calculation,
+    run_otel_messages,
     safe_to_json,
     serialize_any,
     unowned_state_capability_ids,
@@ -184,7 +185,9 @@ class SessionInstrumentation:
         Attaches the session's own usage, run context, and the conversation to the span, mirroring the
         classic agent-run span's end-of-run contract. No-op (returning `None`) when instrumentation
         is disabled or no span was started. `capability_ids` are the session's capabilities, whose state
-        statements keep their ids (see `unowned_state_capability_ids`).
+        statements keep their ids (see `unowned_state_capability_ids`). `new_message_index` counts
+        `ModelMessage`s (the realtime run result's unit); the span attribute counts `pydantic_ai.all_messages`
+        entries instead.
         """
         settings = self.settings
         span = self.session_span
@@ -214,11 +217,18 @@ class SessionInstrumentation:
         # `logfire.json_schema` entry marks the attribute as a JSON array so the Logfire UI
         # deserializes and renders it as a conversation rather than as a string.
         if messages:
-            attributes['pydantic_ai.all_messages'] = safe_to_json(
-                settings.messages_to_otel_messages(messages, mcp_url_ids=self._withheld_ids(messages, capability_ids))
-            ).decode()
-            if new_message_index is not None:
-                attributes['pydantic_ai.new_message_index'] = new_message_index
+            withheld_ids = self._withheld_ids(messages, capability_ids)
+            if new_message_index is None:
+                attributes['pydantic_ai.all_messages'] = safe_to_json(
+                    settings.messages_to_otel_messages(messages, mcp_url_ids=withheld_ids)
+                ).decode()
+            else:
+                # A seeded request with several role groups becomes several entries, so the index is worked out as
+                # the classic run span works out its own, which also holds for a custom conversion.
+                all_messages, attributes['pydantic_ai.new_message_index'] = run_otel_messages(
+                    settings, messages, messages[new_message_index:], withheld_ids
+                )
+                attributes['pydantic_ai.all_messages'] = all_messages
             schema_properties['pydantic_ai.all_messages'] = {'type': 'array'}
         if self.metadata is not None:
             # Redact binary payloads under `include_binary_content=False`, matching the classic

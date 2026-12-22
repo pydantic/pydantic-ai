@@ -1103,8 +1103,26 @@ async def test_path_authority_keys_resolve_through_links(authority_root: Path) -
         ('operator', {'vendor': 'user'}, 'vendor/ours', 'user'),
         # A raising entry under the directory doesn't raise the rest of it.
         ('none', {'vendor/ours': 'operator'}, 'vendor', 'none'),
-        # Entries match ignoring case.
+        # Entries match ignoring case and Unicode normalization.
         ('operator', {'Vendor/Ours': 'none'}, 'vendor', 'none'),
+        (
+            'operator',
+            {unicodedata.normalize('NFD', 'données/ours'): 'none'},
+            unicodedata.normalize('NFC', 'données'),
+            'none',
+        ),
+        (
+            'operator',
+            {unicodedata.normalize('NFC', 'données/ours'): 'none'},
+            unicodedata.normalize('NFD', 'données'),
+            'none',
+        ),
+        (
+            'operator',
+            {unicodedata.normalize('NFD', 'DONNÉES/ours'): 'none'},
+            unicodedata.normalize('NFC', 'données'),
+            'none',
+        ),
         # Outside the working directory, `'none'` unless an entry contains it.
         ('operator', {}, '..', 'none'),
     ],

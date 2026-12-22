@@ -694,7 +694,8 @@ async def test_a_wake_turn_that_fails_does_not_wake_again(tmp_path: Path) -> Non
     await shell.close(reason)
     assert attempts == 2
     assert not plugin.timers.waiting(conversation_id=conversation_id)
-    # The run of the prompt that followed is sent it, as the run that failed did not take it.
+    # The run that failed took the wake-up into its request, which the session kept, so the run of the
+    # prompt that followed is sent it from there and not a second time.
     messages = shell.session.messages
     prompted = next(
         index
@@ -702,13 +703,15 @@ async def test_a_wake_turn_that_fails_does_not_wake_again(tmp_path: Path) -> Non
         if isinstance(message, ModelRequest)
         and any(isinstance(part, UserPromptPart) and part.content == 'carry on' for part in message.parts)
     )
-    assert [
-        part.content
-        for message in messages[prompted:]
+    wakeups = [
+        (index, part.content)
+        for index, message in enumerate(messages)
         if isinstance(message, ModelRequest)
         for part in message.parts
         if isinstance(part, TimerFiredPart)
-    ] == ['Morning check']
+    ]
+    assert [content for _, content in wakeups] == ['Morning check']
+    assert wakeups[0][0] < prompted
 
 
 async def _failing_shell(tmp_path: Path, agent: Agent[None, str], output: StringIO) -> SessionRuntime[None, str]:
