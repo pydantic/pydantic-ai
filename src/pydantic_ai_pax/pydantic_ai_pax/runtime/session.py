@@ -2047,12 +2047,12 @@ class Session(Generic[DepsT, OutputT]):
         self._steering_ids: set[str] = set()
         self._delivered_steering = 0
         self._steering_delivered_at = 0.0
-        self.on_unread_steering: Callable[[Sequence[str]], bool] | None = None
-        """Called when a turn ends with steering its model never read, with that steering's text; returns whether it was reported."""
-        self.steering_reported = False
-        """Whether `on_unread_steering` reported the last turn's unread steering, so `close()` doesn't list it again."""
+        self._held_steering: list[ModelRequest] = []
+        """The steering the last turn's model never read, as the turn ended first, which the next prompt sends first."""
+        self.on_unread_steering: Callable[[Sequence[str]], None] | None = None
+        """Called with the text of the steering held for the next prompt when a new or resumed conversation drops it."""
         self.unread_steering: list[str] = []
-        """The steering the last turn's model never read, as the turn ended first; a new or resumed conversation clears it."""
+        """The text of the steering held for the next prompt; a new or resumed conversation drops it."""
         self.unknown_outcome_calls: tuple[str, ...] = ()
         """The tools whose calls the last turn left running when it failed or was cancelled, with no recorded outcome.
 
@@ -2282,7 +2282,7 @@ class Session(Generic[DepsT, OutputT]):
             self._messages = []
             self._checkpoint.reset()
             self._auxiliary_usage.clear()
-            self.unread_steering = []
+            self._drop_held_steering()
             # Peer messages were addressed to the conversation this replaces.
             self.peer_input.pending.clear()
             telemetry.record('conversation cleared', messages=cleared)
@@ -2350,7 +2350,7 @@ class Session(Generic[DepsT, OutputT]):
             if self.write_diffs is not None:
                 await to_thread.run_sync(self._copy_write_diffs, source.id, saved.id, copied)
             self._auxiliary_usage.clear()
-            self.unread_steering = []
+            self._drop_held_steering()
             self.peer_input.pending.clear()
             if not truncated:
                 await self._copy_repl(source.id, self.summary.id)
@@ -2626,7 +2626,7 @@ class Session(Generic[DepsT, OutputT]):
             if forking is None and self.write_diffs is not None:
                 await to_thread.run_sync(partial(self.write_diffs.bind_store, self._write_diff_store(), load=True))
             self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
-            self.unread_steering = []
+            self._drop_held_steering()
             self.peer_input.pending.clear()
             self._record_resumed = partial(
                 telemetry.record,
@@ -3059,15 +3059,15 @@ class Session(Generic[DepsT, OutputT]):
             await self._close_retired_models(all_of_them=True)
 
     def steering_status(self) -> str:
-        """The footer divider's steering label: pending, not delivered after the turn, or recently delivered.
+        """The footer divider's steering label: pending, held for the next prompt, or recently delivered.
 
         Empty when there's none. Delivered means included in history, not acknowledged by the provider. The delivered
         count covers the whole turn; it clears a few seconds after the last delivery, or when the turn ends.
         """
         if count := len(self._pending_steering) + len(self._steering_ids):
             return f'Steering at next checkpoint: {count}'
-        if self.unread_steering and not self.running:
-            return f'Not delivered: {len(self.unread_steering)}. Recall and retry.'
+        if self._held_steering and not self.running:
+            return f'Steering held for your next prompt: {len(self._held_steering)}'
         if self._delivered_steering and monotonic() - self._steering_delivered_at < 5:
             return f'Steering delivered: {self._delivered_steering}'
         return ''
@@ -3488,12 +3488,16 @@ class Session(Generic[DepsT, OutputT]):
             deferred_results = (
                 unanswered_deferred_results(pending) if pending is not None and content is not None else None
             )
+            # Before the new prompt, in the history, so each keeps its images and steering metadata. A pause for
+            # deferred tools keeps it held: its calls' results come first.
+            carried = self._take_held_steering() if prompt_parts and pending is None else []
             self._accepting_steering = True
             self.unknown_outcome_calls = ()
             with session_context(self.summary.id), self._folder_authority():
                 return await self._execute_prompt_turn(
                     effective_text,
                     previous=self._messages,
+                    carried=carried,
                     submitted=submitted,
                     content=content,
                     prompt_parts=prompt_parts,
@@ -3509,7 +3513,7 @@ class Session(Generic[DepsT, OutputT]):
         finally:
             # The teardown owner: `_running` clears only here, together with the models settle, so a
             # second prompt cannot enter its models while this turn's stack is still closing. Held
-            # steering was already named for close in `_execute_prompt_turn`'s finally.
+            # steering was already set aside for the next prompt in `_execute_prompt_turn`'s finally.
             self._accepting_steering = self._steering_closed = False
             self._checkpoint.end_turn()
             self._run_context = self._last_context = None
@@ -3529,6 +3533,7 @@ class Session(Generic[DepsT, OutputT]):
         text: str | None,
         *,
         previous: Sequence[ModelMessage],
+        carried: Sequence[ModelRequest],
         submitted: list[ModelRequest],
         content: str | Sequence[UserContent] | None,
         prompt_parts: tuple[UserPromptPart, ...],
@@ -3539,6 +3544,7 @@ class Session(Generic[DepsT, OutputT]):
         deferred_results: DeferredToolResults | None,
     ) -> AgentRunResult[OutputT]:
         """Save and run one submitted turn; `prompt` owns turn setup and the teardown `finally`."""
+        previous = [*previous, *carried]
         try:
             run_id = str(uuid4())
             try:
@@ -3560,6 +3566,8 @@ class Session(Generic[DepsT, OutputT]):
                 # error (or a locked running-turn save) must keep the pause in memory, so a follow-up
                 # prompt still fails it closed instead of running on top of unprocessed tool calls.
                 self._checkpoint.requests = pending
+                # Nothing was saved, so the steering it carried waits for the next prompt again.
+                self._held_steering[:0] = carried
                 raise
             turn_model: str | None = model or self.model
             with (
@@ -3612,12 +3620,15 @@ class Session(Generic[DepsT, OutputT]):
                     await self._save_failed_turn(exc, messages, run_id=run_id, model_name=turn_model)
                     raise
         finally:
-            # Name held steering for close while pending and the last run context are still
-            # readable; `prompt`'s teardown clears them after this.
-            self.unread_steering = self._unread_steering()
-            self.steering_reported = bool(
-                self.unread_steering and self.on_unread_steering and self.on_unread_steering(self.unread_steering)
-            )
+            # Hold the steering the run never read for the next prompt while pending and the last run context are
+            # still readable; `prompt`'s teardown clears them after this.
+            self._held_steering.extend(self._unread_steering())
+            self.unread_steering = [
+                _steering_text(part)
+                for request in self._held_steering
+                for part in request.parts
+                if isinstance(part, UserPromptPart)
+            ]
 
     def _with_skip_response(
         self, skip: SkipModelRequest, messages: list[ModelMessage], *, run_id: str
@@ -3809,16 +3820,27 @@ class Session(Generic[DepsT, OutputT]):
         self._accepting_steering = False
         self._steering_closed = True
 
-    def _unread_steering(self) -> list[str]:
+    def _unread_steering(self) -> list[ModelRequest]:
         pending = self._last_context.pending_messages if self._last_context is not None else None
         queued = [message for entry in pending or () for message in entry.messages]
         return [
-            _steering_text(part)
+            request
             for request in (*self._pending_steering, *queued)
             if isinstance(request, ModelRequest) and saved_metadata(request.metadata, STEERING, FORMER_STEERING)
-            for part in request.parts
-            if isinstance(part, UserPromptPart)
         ]
+
+    def _take_held_steering(self) -> list[ModelRequest]:
+        """The steering held for the next prompt, which this prompt sends, so it is no longer held."""
+        held, self._held_steering = self._held_steering, []
+        self.unread_steering = []
+        return held
+
+    def _drop_held_steering(self) -> None:
+        """Drop the steering held for the next prompt, as its conversation is gone, telling `on_unread_steering`."""
+        if self.unread_steering and self.on_unread_steering is not None:
+            self.on_unread_steering(self.unread_steering)
+        self._held_steering = []
+        self.unread_steering = []
 
     def _report_setup_errors(self, error: BaseException) -> None:
         """Tell `on_setup_error` about each setup failure from one of this session's guards; the turn still fails."""

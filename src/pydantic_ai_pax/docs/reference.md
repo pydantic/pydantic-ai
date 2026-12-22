@@ -1973,8 +1973,10 @@ request already sent. Older queued entries keep their after-turn timing: Enter n
 opens a menu or waits for them. The line below the draft shows checkpoint status without
 replacing the model footer. **Steering at next checkpoint** counts accepted messages still
 waiting for the next model request. **Steering delivered** counts those the turn's run included in its history,
-which is not an acknowledgement from the provider; it clears after 5 seconds, or when the turn ends. If the run stops first, **Not delivered** tells
-you to recall and retry. A draft the run does not take, because it has already ended
+which is not an acknowledgement from the provider; it clears after 5 seconds, or when the turn ends. If the run stops first,
+**Steering held for your next prompt** counts the messages it never read: your next prompt sends them first, in
+order, with their images. Clearing, forking or resuming the conversation first drops them with a
+`Steering not delivered` notice, and closing the session lists them as dropped input. A draft the run does not take, because it has already ended
 while the turn finishes or is not accepting steering, is queued once after any older
 entries to run when the turn ends, and the footer says why (`Run was ending; queued to
 run after it.` or `Run not accepting steering; queued after this turn.`) until the turn
