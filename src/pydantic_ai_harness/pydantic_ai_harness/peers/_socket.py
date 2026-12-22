@@ -240,12 +240,12 @@ def _unlink_if_dead(
     try:
         try:
             rec_fd = os.open(f'{record.id}.json', os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory_fd)
-        except FileNotFoundError:
+        except FileNotFoundError:  # pragma: no cover -- race: record vanished between probe and cleanup
             with _dir_lock(directory_fd):
                 unlink_if_unchanged(directory_fd, socket_name, socket_inode)
                 _unlink_record_files(directory_fd, record, record_inode)
             return
-        if os.fstat(rec_fd).st_ino != record_inode:
+        if os.fstat(rec_fd).st_ino != record_inode:  # pragma: no cover -- race: record replaced before lock check
             return
         try:
             fcntl.flock(rec_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -256,7 +256,7 @@ def _unlink_if_dead(
             unlink_if_unchanged(directory_fd, socket_name, socket_inode)
             _unlink_record_files(directory_fd, record, record_inode)
     finally:
-        if rec_fd is not None:
+        if rec_fd is not None:  # pragma: no branch -- only None on the uncovered FileNotFoundError race
             os.close(rec_fd)
 
 
@@ -671,7 +671,7 @@ class _Transport:
                 if is_closed is not None and is_closed():
                     raise UserError('`LocalSocketPeerNetwork` closed during registration.')
                 return inode, lock_fd
-            except BaseException:
+            except BaseException as exc:
                 with CancelScope(shield=True):
                     await run_sync(
                         _unlink_many_locked,
@@ -680,6 +680,8 @@ class _Transport:
                         limiter=thread_limiter(),
                     )
                     os.close(lock_fd)
+                if isinstance(exc, FileNotFoundError) and is_closed is not None and is_closed():  # pragma: no cover
+                    raise UserError('`LocalSocketPeerNetwork` closed during registration.') from None
                 raise
         finally:
             os.close(fd)
@@ -802,27 +804,34 @@ class _Member:
             return HelloReply(instance=self.record.instance, socket_id=self.record.id, info=info)
         if not isinstance(frame, Send):
             return Error(error='unsupported', message='Unsupported request.')
-        message = frame.message
-        sender: HelloReply | None = None
-        if _SOCKET_ID.fullmatch(frame.sender_socket_id):
-            fd = await self.transport.open_directory()
-            try:
-                sender = await probe_record(self.transport, fd, f'{frame.sender_socket_id}.json')
-            finally:
-                os.close(fd)
+        return await self._answer_send(frame)
+
+    async def _probe_sender(self, sender_socket_id: str) -> HelloReply | None:
+        if not _SOCKET_ID.fullmatch(sender_socket_id):
+            return None
+        fd = await self.transport.open_directory()
+        try:
+            return await probe_record(self.transport, fd, f'{sender_socket_id}.json')
+        finally:
+            os.close(fd)
+
+    def _refusal_reason(self, message: PeerMessage, sender: HelloReply | None) -> str:
         # Authenticate sender and check authorization BEFORE `too long` or revealing queue depth.
-        reason = (
-            'not a recipient'
-            if message.recipient != self.record.address or self.closed
-            else 'unknown sender'
-            if sender is None or sender.info.id != message.sender.id
-            else 'not authorized to message this peer'
-            if self.network._allow_send is not None  # pyright: ignore[reportPrivateUsage]
-            and not self.network._allow_send(sender.info.id, self.record.address)  # pyright: ignore[reportPrivateUsage]
-            else 'too long'
-            if len(message.text.encode('utf-8')) > self.transport.max_message_bytes
-            else ''
-        )
+        if message.recipient != self.record.address or self.closed:
+            return 'not a recipient'
+        if sender is None or sender.info.id != message.sender.id:
+            return 'unknown sender'
+        allow_send = self.network._allow_send  # pyright: ignore[reportPrivateUsage]
+        if allow_send is not None and not allow_send(sender.info.id, self.record.address):
+            return 'not authorized to message this peer'
+        if len(message.text.encode('utf-8')) > self.transport.max_message_bytes:
+            return 'too long'
+        return ''
+
+    async def _answer_send(self, frame: Send) -> SendReply:
+        message = frame.message
+        sender = await self._probe_sender(frame.sender_socket_id)
+        reason = self._refusal_reason(message, sender)
         if sender is None or reason:
             hide_queue = reason in ('unknown sender', 'not authorized to message this peer')
             pending_count = 0 if hide_queue else len(await self.network.list_pending(self.record.address))

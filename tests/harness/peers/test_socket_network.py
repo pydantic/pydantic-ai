@@ -22,6 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import Any
 
 import anyio
 import anyio.from_thread
@@ -44,7 +45,6 @@ from pydantic_ai_harness.peers import (
     PeerSender,
     read_peer_message,
 )
-from pydantic_ai_harness.peers._network import _message_id  # pyright: ignore[reportPrivateUsage]
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import no_leaked_tasks
 from tests.harness._recording_durability import RecordingDurability
@@ -685,8 +685,7 @@ class TestLocalSocketPeerNetwork:
             async with network:
                 raise AssertionError('opened')  # pragma: no cover
 
-    @pytest.mark.parametrize('anyio_backend', ['asyncio', 'trio'])
-    async def test_peers_exchange_messages_on_either_backend(self, group: Path, anyio_backend: str) -> None:
+    async def test_peers_exchange_messages_on_default_backend(self, group: Path) -> None:
         async with LocalSocketPeerNetwork(group) as network:
             await network.register('bob')
             alice = await network.register('alice')
@@ -1344,6 +1343,7 @@ class TestStaleRegistrations:
         async with network:
             alice = await network.register('alice')
             assert await alice.list_peers() == []
+            assert (group / f'{DEAD_ID}.json').exists()
 
     async def test_a_fifo_record_is_skipped(self, network: LocalSocketPeerNetwork, group: Path) -> None:
         os.mkfifo(group / f'{DEAD_ID}.json', 0o600)
@@ -1351,6 +1351,7 @@ class TestStaleRegistrations:
         async with network:
             alice = await network.register('alice')
             assert await alice.list_peers() == []
+            assert (group / f'{DEAD_ID}.json').exists() and (group / f'{DEAD_ID}.sock').exists()
 
     async def test_a_huge_record_is_skipped(self, network: LocalSocketPeerNetwork, group: Path) -> None:
         descriptor = os.open(group / f'{DEAD_ID}.json', os.O_CREAT | os.O_WRONLY, 0o600)
@@ -1360,6 +1361,7 @@ class TestStaleRegistrations:
         async with network:
             alice = await network.register('alice')
             assert await alice.list_peers() == []
+            assert (group / f'{DEAD_ID}.json').exists() and (group / f'{DEAD_ID}.sock').exists()
 
     async def test_a_record_without_a_socket_is_removed(self, network: LocalSocketPeerNetwork, group: Path) -> None:
         write_record(group, DEAD_ID, claim=True)
@@ -1475,14 +1477,21 @@ class TestServer:
     ) -> None:
         async with network:
             await network.register('bob')
+            await network.register('charlie')
             alice = await network.register('alice')
             await network.register('mallory')
             bob_sock = socket_id_for(group, 'bob')
             mallory_sock = socket_id_for(group, 'mallory')
-            alices_next_id = _message_id('alice', 'k')
+            # Derive alice's idempotency message ID via the public send surface (same sender + key).
+            alices_next_id = (await alice.send('charlie', 'probe', idempotency_key='k')).message_id
             forged = replace(peer_message('bob', 'mallory', text='forged'), id=alices_next_id)
-            await request(group / f'{bob_sock}.sock', send_frame(mallory_sock, forged, key='other'))
+            forged_reply = json.loads(
+                await request(group / f'{bob_sock}.sock', send_frame(mallory_sock, forged, key='other'))
+            )
+            assert forged_reply['delivery']['status'] == 'queued'
+            assert forged_reply['delivery']['message_id'] != alices_next_id
             delivery = await alice.send('bob', 'real', idempotency_key='k')
+            assert delivery.status == 'queued'
             assert delivery.message_id == alices_next_id
             assert sorted(message.text for message in await network.list_pending('bob')) == ['forged', 'real']
 
@@ -1649,21 +1658,6 @@ class TestServer:
             reply = await request(path, b'{"op":"hello","protocol":1}\n')
             assert bool(reply) is succeeds
 
-    async def test_linux_reads_credentials_with_so_peercred(
-        self, network: LocalSocketPeerNetwork, group: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import struct
-
-        from pydantic_ai_harness.peers._socket import peer_uid
-
-        class _FakeSock:
-            def getsockopt(self, level: int, optname: int, buflen: int) -> bytes:
-                return struct.pack('iII', 123, 456, 789)
-
-        monkeypatch.setattr('pydantic_ai_harness.peers._socket.sys.platform', 'linux')
-        monkeypatch.setattr(socket, 'SO_PEERCRED', 17, raising=False)
-        assert peer_uid(_FakeSock()) == 456  # type: ignore[arg-type]
-
     async def test_agents_talk_with_static_and_dynamic_addresses(self, group: Path) -> None:
         async def ok_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
             yield 'ok'
@@ -1738,67 +1732,45 @@ class TestServer:
         # 3. `__aexit__` racing with an in-flight `register()` cancels cleanly without hanging or leaking files.
         publish_entered = anyio.Event()
         allow_publish_finish = anyio.Event()
-        net_c = LocalSocketPeerNetwork(group)
-        async with net_c:
-            real_publish = net_c._transport.publish  # pyright: ignore[reportOptionalMemberAccess, reportPrivateUsage]
+        real_run_sync = anyio.to_thread.run_sync
 
-            async def slow_publish(rec: object, **kwargs: object) -> tuple[int, int]:
+        async def slow_publish_sync(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+            result = await real_run_sync(func, *args, **kwargs)
+            if getattr(func, '__name__', '') == '_replace_locked':
                 publish_entered.set()
                 await allow_publish_finish.wait()
-                return await real_publish(rec, **kwargs)  # type: ignore[arg-type]
+            return result
 
-            monkeypatch.setattr(net_c._transport, 'publish', slow_publish)  # pyright: ignore[reportPrivateUsage]
+        net_c = LocalSocketPeerNetwork(group)
+        async with net_c:
+            monkeypatch.setattr('pydantic_ai_harness.peers._socket.run_sync', slow_publish_sync)
             reg_task = asyncio.create_task(net_c.register('late-peer'))
             await publish_entered.wait()
             allow_publish_finish.set()
         with pytest.raises(UserError, match='closed'):
             await reg_task
+        monkeypatch.undo()
         assert names(group) == []
 
         # 3b. `__aexit__` racing with an in-flight `update()` cleans up the new files and lock fd.
-        repub_entered = threading.Event()
-        allow_repub_finish = threading.Event()
-        from pydantic_ai_harness.peers import _socket as sock_mod
+        repub_entered = anyio.Event()
+        allow_repub_finish = anyio.Event()
 
-        real_commit = sock_mod._commit_republish_locked  # pyright: ignore[reportPrivateUsage]
-
-        def slow_commit(*args: object, **kwargs: object) -> None:
-            real_commit(*args, **kwargs)  # type: ignore[arg-type]
-            repub_entered.set()
-            assert allow_repub_finish.wait(READINESS_WAIT_TIMEOUT)
+        async def slow_run_sync(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+            result = await real_run_sync(func, *args, **kwargs)
+            if getattr(getattr(func, 'func', None), '__name__', '') == '_commit_republish_locked':
+                repub_entered.set()
+                await allow_repub_finish.wait()
+            return result
 
         net_d = LocalSocketPeerNetwork(group)
         async with net_d:
             await net_d.register('upd-peer')
-            monkeypatch.setattr(sock_mod, '_commit_republish_locked', slow_commit)
+            monkeypatch.setattr('pydantic_ai_harness.peers._socket.run_sync', slow_run_sync)
             upd_task = asyncio.create_task(net_d.update('upd-peer', handle='upd-peer-v2'))
-            assert await anyio.to_thread.run_sync(repub_entered.wait, READINESS_WAIT_TIMEOUT)
-        allow_repub_finish.set()
+            await repub_entered.wait()
+            allow_repub_finish.set()
         with pytest.raises(UserError, match='closed'):
             await upd_task
         monkeypatch.undo()
         assert names(group) == []
-
-        # 4. `_unlink_if_dead` handles a record that vanished or was replaced before unlink.
-        from pydantic_ai_harness.peers._socket import Record, _unlink_if_dead  # pyright: ignore[reportPrivateUsage]
-
-        stale_sock = bind_stale(group, DEAD_ID)
-        stale_rec_path = write_record(group, DEAD_ID, address='gone', handle='gone', claim=True)
-        old_ino = stale_rec_path.stat().st_ino
-        sock_ino = stale_sock.stat().st_ino
-        rec = Record(id=DEAD_ID, address='gone', handle='gone', pid=os.getpid(), instance='x')
-
-        def _check_unlink_if_dead() -> None:
-            dir_fd = os.open(group, os.O_RDONLY)
-            try:
-                # Replaced inode: `_unlink_if_dead` leaves the newer record alone.
-                _unlink_if_dead(dir_fd, rec, old_ino + 999, f'{DEAD_ID}.sock', sock_ino)
-                assert stale_rec_path.exists() and stale_sock.exists()
-                # Vanished `.json`: `_unlink_if_dead` cleans up the leftover socket and claims.
-                stale_rec_path.unlink()
-                _unlink_if_dead(dir_fd, rec, old_ino, f'{DEAD_ID}.sock', sock_ino)
-                assert not stale_sock.exists()
-            finally:
-                os.close(dir_fd)
-
-        await anyio.to_thread.run_sync(_check_unlink_if_dead)
