@@ -300,7 +300,7 @@ def _resolve_top_level_ref(schema: dict[str, Any]) -> dict[str, Any]:
     """The `$defs` entry a schema's top-level `$ref` points at, or the schema itself."""
     ref = schema.get('$ref')
     if isinstance(ref, str) and ref.startswith('#/$defs/'):
-        defs = schema.get('$defs') or {}
+        defs: dict[str, Any] = schema.get('$defs') or {}
         return defs.get(definition_key(ref, defs), schema)
     return schema
 
