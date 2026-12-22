@@ -1413,28 +1413,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             and self._applies_unit_usage()
         ):
             return False
-        if self._should_record_operation_usage(result, usage_objects, ctx):
+        execution_id = result.side_effects.execution_id if result.side_effects is not None else None
+        if not self._ran_on_live_usage(usage_objects, execution_id, ctx) and self._usage_stamp_matches(
+            result.usage_flow_run_id
+        ):
             # Recorded, not incremented: the operation accumulated this delta across the durable
             # boundary, where the activity's context can't reach the spans open back here. Recording it
             # also credits it to any unit still running on this object, so that unit leaves it out.
             _usage_attribution.record_usage(ctx.usage, result.usage_delta)
         return True
-
-    def _should_record_operation_usage(
-        self, result: CapabilityOperationResult[Any], usage_objects: dict[str, RunUsage], ctx: RunContext[Any]
-    ) -> bool:
-        """Whether the container records an operation result's usage delta into the outer run.
-
-        The caller has already verified the delta carries values. Only when the operation did not already
-        write them to this run's live usage object, and its flow-run stamp matches this run.
-        """
-        if self._ran_on_live_usage(
-            usage_objects,
-            result.side_effects.execution_id if result.side_effects is not None else None,
-            ctx,
-        ):
-            return False
-        return self._usage_stamp_matches(result.usage_flow_run_id)
 
     def _model_request_hook_result(self, result: Any, model: Model, history_watch: HookHistoryWatch | None) -> Any:
         """What a durable model request hook sends back across the boundary.
