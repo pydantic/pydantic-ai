@@ -453,10 +453,7 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
             # `pending` counts this reminder's fires already selected in this same pass, so the
             # same instance listed more than once still respects `max_fires` (its budget is not
             # committed until after injection).
-            if (
-                reminder.max_fires is not None
-                and fires.counts.get(key, 0) + pending.get(key, 0) >= reminder.max_fires
-            ):
+            if reminder.max_fires is not None and fires.counts.get(key, 0) + pending.get(key, 0) >= reminder.max_fires:
                 continue
             text = _render_content(reminder)
             if reminder.skip_unchanged:

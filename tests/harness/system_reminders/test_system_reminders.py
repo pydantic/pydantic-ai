@@ -8,7 +8,7 @@ import logging
 import operator
 import re
 import warnings
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 from unittest.mock import MagicMock
@@ -59,6 +59,7 @@ from pydantic_ai_harness.system_reminders import (
     RestateChangedInstructions,
     SystemReminders,
 )
+from pydantic_ai_harness.system_reminders._capability import _Fires  # pyright: ignore[reportPrivateUsage]
 from tests.conftest import IsDatetime, IsStr, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY, REQUEST_SCOPED_PROMPT_DROPPED
 from tests.harness._recording_durability import (
@@ -83,23 +84,9 @@ pytestmark = [
 ]
 
 
-def _fresh_capability_state() -> Any:
-    """The capability state store of a hand-built `RunContext`, for a fake context to carry."""
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage()).with_capability_state()
-    return ctx._run_state  # pyright: ignore[reportPrivateUsage]
-
-
-_test_run_state: Any = None
-"""The capability state of the one run the hand-built contexts of the current test belong to."""
-
-
-@pytest.fixture(autouse=True)
-def _one_run_per_test() -> Iterator[None]:
-    """Give each test one run's capability state, which every `_ctx()` shares unless given another."""
-    global _test_run_state
-    _test_run_state = _fresh_capability_state()
-    yield
-    _test_run_state = None
+def _run() -> RunContext[None]:
+    """A hand-built run, whose capability state the fake contexts of its model requests share."""
+    return RunContext(deps=None, model=TestModel(), usage=RunUsage()).with_capability_state()
 
 
 def _ctx(
@@ -108,11 +95,13 @@ def _ctx(
     messages: list[ModelMessage] | None = None,
     usage: RunUsage | None = None,
     usage_limits: UsageLimits | None = None,
-    run_state: Any = None,
+    run: RunContext[None] | None = None,
 ) -> Any:
     ctx = MagicMock()
-    # The run's capability state, which the hook keeps its request and fire counts in: by default the test's one run.
-    ctx._run_state = run_state if run_state is not None else _test_run_state
+    # The capability state of the run this request belongs to, which the hook keeps its request and fire counts in.
+    ctx._run_state = (run or _run())._run_state  # pyright: ignore[reportPrivateUsage]
+    # A generated reminder's run carries it onto its messages, which must not reach back into this mock and its state.
+    ctx.conversation_id = None
     ctx.run_step = run_step
     ctx.messages = messages if messages is not None else []
     ctx.usage = usage if usage is not None else RunUsage()
@@ -133,9 +122,9 @@ def _ctx(
     return ctx
 
 
-def _fires(cap: SystemReminders[None], ctx: Any | None = None) -> Any:
-    """`cap`'s request and fire counts in the test's run, or in `ctx`'s."""
-    return cap._fires(ctx or _ctx())  # pyright: ignore[reportPrivateUsage]
+def _fires(cap: SystemReminders[None], run: RunContext[None]) -> _Fires:
+    """`cap`'s request and fire counts in `run`."""
+    return cap._fires(run)  # pyright: ignore[reportPrivateUsage]
 
 
 def _make_request_context(messages: list[ModelMessage]) -> ModelRequestContext:
@@ -152,9 +141,10 @@ async def _run_before(
     messages: list[ModelMessage],
     *,
     ctx: Any | None = None,
+    run: RunContext[None] | None = None,
 ) -> list[ModelMessage]:
-    """Invoke `before_model_request`; return the messages the request goes out with."""
-    run_ctx = ctx or _ctx(messages=list(messages))
+    """Invoke `before_model_request` as a request of `run`; return the messages the request goes out with."""
+    run_ctx = ctx or _ctx(messages=list(messages), run=run)
     request_context = _make_request_context(messages)
     request_context = await cap.before_model_request(run_ctx, request_context)
     return [*request_context.messages, *run_ctx.enqueued]
@@ -422,29 +412,33 @@ class TestSystemRemindersValidation:
 
 class TestStaticCadence:
     async def test_interval_1_fires_every_request(self) -> None:
+        run = _run()
         cap = SystemReminders[None](reminders=[Reminder('always', tag=None)])
         for _ in range(3):
-            seen = await _run_before(cap, _fresh_request())
+            seen = await _run_before(cap, _fresh_request(), run=run)
             assert _fired_text(seen) == 'always'
 
     async def test_interval_3_fires_on_third(self) -> None:
+        run = _run()
         cap = SystemReminders[None](reminders=[Reminder('third', interval=3, tag=None)])
-        assert _fired_text(await _run_before(cap, _fresh_request())) is None
-        assert _fired_text(await _run_before(cap, _fresh_request())) is None
-        assert _fired_text(await _run_before(cap, _fresh_request())) == 'third'
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) is None
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) is None
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) == 'third'
 
     async def test_six_turn_matrix(self) -> None:
+        run = _run()
         cap = SystemReminders[None](
             reminders=[Reminder('every 2', interval=2, tag=None), Reminder('every 3', interval=3, tag=None)]
         )
         expected = [None, 'every 2', 'every 3', 'every 2', None, 'every 2\n\nevery 3']
         for want in expected:
-            assert _fired_text(await _run_before(cap, _fresh_request())) == want
+            assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) == want
 
     async def test_first_after(self) -> None:
+        run = _run()
         cap = SystemReminders[None](reminders=[Reminder('anchor', interval=15, first_after=15, tag=None)])
         for turn in range(1, 31):
-            fired = _fired_text(await _run_before(cap, _fresh_request()))
+            fired = _fired_text(await _run_before(cap, _fresh_request(), run=run))
             assert fired == ('anchor' if turn in (15, 30) else None)
 
 
@@ -461,9 +455,10 @@ class TestTrigger:
         assert _fired_text(await _run_before(cap, _fresh_request())) is None
 
     async def test_trigger_reads_context(self) -> None:
+        run = _run()
         cap = SystemReminders[None](reminders=[Reminder('late', trigger=lambda ctx: ctx.run_step > 10, tag=None)])
-        assert _fired_text(await _run_before(cap, _fresh_request(), ctx=_ctx(run_step=5))) is None
-        assert _fired_text(await _run_before(cap, _fresh_request(), ctx=_ctx(run_step=15))) == 'late'
+        assert _fired_text(await _run_before(cap, _fresh_request(), ctx=_ctx(run_step=5, run=run))) is None
+        assert _fired_text(await _run_before(cap, _fresh_request(), ctx=_ctx(run_step=15, run=run))) == 'late'
 
 
 # --- Max fires ---
@@ -471,28 +466,32 @@ class TestTrigger:
 
 class TestMaxFires:
     async def test_caps_fires(self) -> None:
+        run = _run()
         cap = SystemReminders[None](reminders=[Reminder('limited', max_fires=2, tag=None)])
-        assert _fired_text(await _run_before(cap, _fresh_request())) == 'limited'
-        assert _fired_text(await _run_before(cap, _fresh_request())) == 'limited'
-        assert _fired_text(await _run_before(cap, _fresh_request())) is None
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) == 'limited'
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) == 'limited'
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) is None
 
     async def test_duplicate_instance_respects_max_fires(self) -> None:
+        run = _run()
         # The same Reminder instance listed twice shares one identity budget, so max_fires=1
         # fires it once per turn, not once per list entry.
         r = Reminder('r', max_fires=1, tag=None)
         cap = SystemReminders[None](reminders=[r, r])
-        assert _fired_text(await _run_before(cap, _fresh_request())) == 'r'
-        assert _fired_text(await _run_before(cap, _fresh_request())) is None
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) == 'r'
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) is None
 
     async def test_per_reminder_independence(self) -> None:
+        run = _run()
         cap = SystemReminders[None](
             reminders=[Reminder('once', max_fires=1, tag=None), Reminder('twice', max_fires=2, tag=None)]
         )
-        assert _fired_text(await _run_before(cap, _fresh_request())) == 'once\n\ntwice'
-        assert _fired_text(await _run_before(cap, _fresh_request())) == 'twice'
-        assert _fired_text(await _run_before(cap, _fresh_request())) is None
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) == 'once\n\ntwice'
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) == 'twice'
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) is None
 
     async def test_callback_growing_reminders_does_not_raise(self) -> None:
+        run = _run()
         # A user callback that appends to the reminders list must not desync the fire counts:
         # The fire counts are a dict, so a newly appended reminder just starts at 0 rather than
         # indexing past a once-sized list (which previously raised IndexError). The append
@@ -504,20 +503,21 @@ class TestMaxFires:
                 reminders.append(Reminder('appended', tag=None))
 
         cap = SystemReminders[None](reminders=reminders, on_fire=grow)
-        assert _fired_text(await _run_before(cap, _fresh_request())) == 'first'
-        assert _fired_text(await _run_before(cap, _fresh_request())) == 'first\n\nappended'
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) == 'first'
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) == 'first\n\nappended'
 
     async def test_fire_budget_follows_identity_across_removal(self) -> None:
+        run = _run()
         # The fire counts key on reminder identity, not list index, so removing an earlier
         # reminder does not shift a survivor onto a stale budget slot.
         a = Reminder('a', interval=2, tag=None)  # does not fire on request 1
         b = Reminder('b', max_fires=1, tag=None)  # fires once on request 1
         reminders: list[Reminder[None]] = [a, b]
         cap = SystemReminders[None](reminders=reminders)
-        assert _fired_text(await _run_before(cap, _fresh_request())) == 'b'
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) == 'b'
         reminders.pop(0)  # remove `a`; `b` shifts from index 1 to index 0
         # `b`'s max_fires=1 is spent; the index shift must not revive it.
-        assert _fired_text(await _run_before(cap, _fresh_request())) is None
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run)) is None
 
     async def test_self_appending_dynamic_reminder_does_not_loop(self) -> None:
         # `_collect_dynamic` snapshots the sequence, so a reminder that appends to it does not
@@ -546,9 +546,10 @@ class TestMaxFires:
             dynamic_reminders=[boom],
             on_fire=fired.append,
         )
+        run = _run()
         with pytest.raises(RuntimeError, match='dynamic down'):
-            await _run_before(cap, _fresh_request())
-        assert _fires(cap).counts == {}
+            await _run_before(cap, _fresh_request(), run=run)
+        assert _fires(cap, run).counts == {}
         assert fired == []
 
 
@@ -674,21 +675,23 @@ class TestInjectionMechanics:
         assert history == [original]
 
     async def test_no_injection_when_tail_not_model_request(self) -> None:
+        run = _run()
         fired: list[str] = []
         cap = SystemReminders[None](reminders=[Reminder('r', max_fires=1, tag=None)], on_fire=fired.append)
         prior = ModelResponse(parts=[TextPart('prior')])
-        seen = await _run_before(cap, [prior])
+        seen = await _run_before(cap, [prior], run=run)
         assert seen[-1] is prior
         # No ModelRequest tail: no cadence slot spent, and the fire budget and on_fire untouched.
-        assert _fires(cap).requests == 0
-        assert _fires(cap).counts == {}
+        assert _fires(cap, run).requests == 0
+        assert _fires(cap, run).counts == {}
         assert fired == []
 
     async def test_empty_message_list_is_a_noop(self) -> None:
+        run = _run()
         cap = SystemReminders[None](reminders=[Reminder('r', tag=None)])
-        seen = await _run_before(cap, [])
+        seen = await _run_before(cap, [], run=run)
         assert seen == []
-        assert _fires(cap).requests == 0
+        assert _fires(cap, run).requests == 0
 
     def test_cache_ttl_is_deprecated(self) -> None:
         with pytest.warns(
@@ -726,14 +729,12 @@ class TestOnFire:
 class TestPerRunState:
     async def test_counters_live_on_the_run(self) -> None:
         cap = SystemReminders[None](reminders=[Reminder('r', max_fires=5, tag=None)])
-        await _run_before(cap, _fresh_request())
-        assert _fires(cap).requests == 1
-        assert _fires(cap).counts == {id(cap.reminders[0]): 1}
+        run = _run()
+        await _run_before(cap, _fresh_request(), run=run)
+        assert _fires(cap, run) == _Fires(requests=1, counts={id(cap.reminders[0]): 1})
 
         # Another run of the same instance starts from fresh counts.
-        other_run = _ctx(run_state=_fresh_capability_state())
-        assert _fires(cap, other_run).requests == 0
-        assert _fires(cap, other_run).counts == {}
+        assert _fires(cap, _run()) == _Fires()
 
     async def test_for_run_preserves_config(self) -> None:
         cap = SystemReminders[None](reminders=[Reminder('r', tag=None)], dynamic_reminders=[lambda ctx: None])
@@ -745,10 +746,10 @@ class TestPerRunState:
     async def test_two_runs_independent(self) -> None:
         # One instance, as an agent's would be, fires its `max_fires=1` reminder once in each run.
         cap = SystemReminders[None](reminders=[Reminder('r', max_fires=1, tag=None)])
-        run1, run2 = _fresh_capability_state(), _fresh_capability_state()
-        assert _fired_text(await _run_before(cap, _fresh_request(), ctx=_ctx(run_state=run1))) == 'r'
-        assert _fired_text(await _run_before(cap, _fresh_request(), ctx=_ctx(run_state=run1))) is None
-        assert _fired_text(await _run_before(cap, _fresh_request(), ctx=_ctx(run_state=run2))) == 'r'
+        run1, run2 = _run(), _run()
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run1)) == 'r'
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run1)) is None
+        assert _fired_text(await _run_before(cap, _fresh_request(), run=run2)) == 'r'
 
     async def test_concurrent_agent_runs_keep_their_own_counts(self) -> None:
         cap = SystemReminders[None](reminders=[Reminder('Stay on task.', max_fires=1, tag=None)])

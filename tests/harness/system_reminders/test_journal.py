@@ -9,6 +9,7 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, Text
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.system_reminders import Reminder, ReminderPart, SystemReminders
 from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
+from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 
 
 def _fired(messages: list[ModelMessage]) -> list[tuple[int, str]]:
@@ -22,6 +23,7 @@ def _fired(messages: list[ModelMessage]) -> list[tuple[int, str]]:
     ]
 
 
+@pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
 async def test_recovery_after_tool_units_fires_the_same_reminders() -> None:
     journal: dict[tuple[str, int], object] = {}
     requests: list[int] = []
