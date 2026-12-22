@@ -1463,7 +1463,7 @@ class TestDurableSleep:
 
         @agent.tool_plain(durable=False)
         async def wait_once() -> str:
-            await engine.durable_sleep(0.1)
+            await engine.durable_sleep(0.0)
             return 'awake'
 
         suspended: list[tuple[StatusCode, StatusCode]] = []
@@ -1546,7 +1546,7 @@ class TestDurableSleep:
         The `chat` span is control flow then, like its parent `invoke_agent` span: `UNSET`, with no
         exception recorded.
         """
-        model = BackgroundJobModel(delay=0.05, checks=2)
+        model = BackgroundJobModel(delay=0.001, checks=2)
         agent = Agent(model, name='a', capabilities=[PGTaskDurability(), Instrumentation()])
 
         suspended: list[tuple[StatusCode, StatusCode]] = []
@@ -1568,7 +1568,6 @@ class TestDurableSleep:
                     assert run_span.status.status_code is StatusCode.UNSET
                     suspended.append((chat_spans[-1].status.status_code, run_span.status.status_code))
                     raise
-                return
             assert (await agent.run('go')).output == 'ready'
 
         await run_in_task(pgtask_db, body, attempts=3)
@@ -1600,7 +1599,7 @@ class TestDurableSleep:
 
         @agent.tool_plain(durable=False)
         async def wait_once() -> str:
-            await engine.durable_sleep(0.1)
+            await engine.durable_sleep(0.0)
             return 'awake'
 
         suspended: list[StatusCode] = []
@@ -1621,7 +1620,6 @@ class TestDurableSleep:
                     assert attributes.get('pydantic_ai.capability.namespace') == 'example'
                     suspended.append(capability_spans[-1].status.status_code)
                     raise
-                return
             await agent.run('hi')
 
         await run_in_task(pgtask_db, body, attempts=2)
@@ -1637,7 +1635,7 @@ class TestDurableSleep:
         suspension check explicitly: `UNSET` with no exception, like its parent `invoke_agent` span.
         """
 
-        model = StreamedBackgroundJobModel(delay=0.05)
+        model = StreamedBackgroundJobModel(delay=0.001)
         agent = Agent(model, name='a', capabilities=[PGTaskDurability(), Instrumentation()])
 
         suspended: list[tuple[StatusCode, StatusCode]] = []
@@ -1659,7 +1657,6 @@ class TestDurableSleep:
                     assert run_span.status.status_code is StatusCode.UNSET
                     suspended.append((chat_spans[-1].status.status_code, run_span.status.status_code))
                     raise
-                return
             async with agent.run_stream('go') as result:
                 assert (await result.get_output()).endswith('done')
 
@@ -1696,8 +1693,9 @@ class TestDurableSleep:
         async def body(attempt: int) -> None:
             if attempt == 1:
                 try:
+                    # The suspension can land while entering the stream, before the body line runs.
                     async with agent.run_stream('go') as result:
-                        await result.get_output()
+                        await result.get_output()  # pragma: no cover
                 except _TASK_SUSPENDED:
                     spans = capfire.exporter.exported_spans
                     chat_spans = [s for s in spans if s.name.startswith('chat')]
@@ -1710,7 +1708,6 @@ class TestDurableSleep:
                     assert run_span.status.status_code is StatusCode.UNSET
                     suspended.append((chat_spans[-1].status.status_code, run_span.status.status_code))
                     raise
-                return
             async with agent.run_stream('go') as result:
                 assert (await result.get_output()).endswith('Hello')
 

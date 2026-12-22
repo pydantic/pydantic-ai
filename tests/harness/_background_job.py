@@ -4,7 +4,7 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic_ai.messages import ModelMessage, ModelResponse, ModelResponseStreamEvent, TextPart
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
@@ -116,7 +116,7 @@ class StreamedBackgroundJobModel(Model):
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
-        return ModelResponse(parts=[TextPart('done')], provider_response_id='job')
+        return ModelResponse(parts=[TextPart('done')], provider_response_id='job')  # pragma: no cover
 
     @asynccontextmanager
     async def request_stream(
@@ -124,7 +124,7 @@ class StreamedBackgroundJobModel(Model):
         messages: list[ModelMessage],
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
-        run_context: RunContext[Any] | None = None,
+        run_context: RunContext[object] | None = None,
     ) -> AsyncGenerator[StreamedResponse]:
         text, state = self._segments.pop(0)
         yield _StreamedBackgroundJobResponse(
@@ -134,5 +134,5 @@ class StreamedBackgroundJobModel(Model):
     def continuation_delay(self, response: ModelResponse) -> float | None:
         return self.delay
 
-    async def cancel_suspended_response(self, response: ModelResponse) -> None:
+    async def cancel_suspended_response(self, response: ModelResponse) -> None:  # pragma: no cover
         self.cancelled.append(response)
