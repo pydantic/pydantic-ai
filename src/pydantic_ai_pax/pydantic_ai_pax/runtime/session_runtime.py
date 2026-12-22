@@ -3348,7 +3348,7 @@ def _stream_renderer(
     settings: Settings,
     renderers: Sequence[Renderer],
     smooth: bool = True,
-    is_background_handoff: Callable[[str], bool] | None = None,
+    consume_background_handoff: Callable[[str], bool] | None = None,
     background_completion: BackgroundCompletionLookup | None = None,
 ) -> StreamRenderer:
     """The renderer for a turn's events, configured by the display settings."""
@@ -3365,7 +3365,7 @@ def _stream_renderer(
         tool_calls=settings.tool_calls,
         renderers=renderers,
         smooth=smooth,
-        is_background_handoff=is_background_handoff,
+        is_background_handoff=consume_background_handoff,
         background_completion=background_completion,
     )
 
@@ -3494,7 +3494,7 @@ async def _run_prompt(
         console,
         settings=settings,
         renderers=[*renderers, tasks.row if tasks is not None else question_row],
-        is_background_handoff=background_tools.consume_background_handoff,
+        consume_background_handoff=background_tools.consume_background_handoff,
         background_completion=background_tools.consume_completion_info,
     )
     status.streamed_chars = 0
