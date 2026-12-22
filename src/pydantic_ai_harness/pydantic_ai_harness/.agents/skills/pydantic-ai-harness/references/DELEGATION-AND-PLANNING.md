@@ -452,7 +452,7 @@ Implement two small protocols from `pydantic_ai_harness.peers`:
 - **Durable execution:** All 5 endpoint calls run through `@durable_operation`. Suspensions preserve the mailbox claim until resume; terminal errors release it. On engines that suspend/evict by cancelling (`keeps_tasks_across_waits=False`: Hatchet, AWS Lambda, Absurd, pgtask), `CancelledError` keeps the claim until `claim_ttl_seconds` reaps it, so pass a finite `claim_ttl_seconds` if using `InMemoryPeerNetwork` under those engines.
 - **Bounded storage:** Both built-in networks retain dedup history (`max_pending * 4` IDs per recipient) while an address is registered, claimed, or has pending messages, and reclaim idle unregistered mailboxes automatically.
 - **Security:** Peer messages arrive as untrusted `PeerMessagePart` data (read with `read_peer_message(part)`), never user approval. Require approval on side-effecting tools if peers can reach the agent.
-- **Migrating from V0 (deprecated, removed in a future major release):** Replace `PeerConnection` / `PeerInbox` with `PeerNetwork` / `PeerEndpoint`; replace `LocalPeerInbox(path)` with `SqlitePeerNetwork(path)` (or `InMemoryPeerNetwork()`); replace `InMemoryPeerNetwork.join()`, `Peers(handle=...)`, and `Peers(network, inbox=...)` with `Peers(network, address=...)`.
+- **Migrating from 0.x (removed in 1.0):** Replace `PeerConnection` / `PeerInbox` with `PeerNetwork` / `PeerEndpoint`; replace `LocalPeerInbox(path)` with `SqlitePeerNetwork(path)` (or `InMemoryPeerNetwork()`); replace `InMemoryPeerNetwork.join()`, `Peers(handle=...)`, and `Peers(network, inbox=...)` with `Peers(network, address=...)`.
 
 ## DynamicWorkflow
 
@@ -527,7 +527,7 @@ Gotchas:
 - With `monty_sandbox`, setup errors (bad URL or credentials, a failing pool function) reach the caller;
   a worker crash or lost connection becomes a model retry listing completed sub-agent results. Under
   Temporal the script runs in workflow code, so the worker must be reachable on replay.
-- `defer_loading=True` requires a stable `id`. `workflow.reveal(agent)` adds a sub-agent mid-run.
+- `defer_loading=True` requires a stable `id`. `workflow.reveal_permanently(agent)` adds a sub-agent mid-run.
 - A `WorkflowCallScheduler` gets each call as a `WorkflowCall` (`agent_name`, `start`) and must release
   held calls in `flush`. Under `AWSLambdaDurability` a released call has to await `call.start()`
   without suspending first (no semaphore or other await before it), or it

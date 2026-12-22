@@ -21,7 +21,6 @@ from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelect
 from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._judge import SerializableToolSelector
 from pydantic_ai_harness._tool_names import SelectorCoverage
-from pydantic_ai_harness._warn import renamed_selector
 
 try:
     from stackone_defender import DefenseResult, PromptDefense
@@ -222,9 +221,6 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
     May reference `{tool_name}` and `{risk_level}`; literal braces must be doubled.
     """
 
-    tool_filter: ToolSelector[AgentDepsT] | None = None
-    """Deprecated: renamed to `tools`."""
-
     _defense: PromptDefense = field(init=False, repr=False)
     _coverage: SelectorCoverage = field(init=False, repr=False, compare=False, default_factory=SelectorCoverage)
     _probe: list[bool] = field(init=False, repr=False, compare=False, default_factory=list[bool])
@@ -244,7 +240,6 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         tools: SerializableToolSelector = 'all',
         on_detection: None = None,
         blocked_message: str = _DEFAULT_BLOCKED_MESSAGE,
-        tool_filter: SerializableToolSelector | None = None,
     ) -> PromptInjectionDefender[AgentDepsT]:
         """Build from an agent spec, where `defense` and `on_detection` can only be `None`."""
         return cls(
@@ -257,7 +252,6 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
             tools=tools,
             on_detection=on_detection,
             blocked_message=blocked_message,
-            tool_filter=tool_filter,
         )
 
     def __init_subclass__(cls, **kwargs: object) -> None:
@@ -265,10 +259,6 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         use_default_from_spec(cls, PromptInjectionDefender)
 
     def __post_init__(self) -> None:
-        self.tools, self.tool_filter = (
-            renamed_selector('PromptInjectionDefender', 'tool_filter', self.tool_filter, self.tools),
-            None,
-        )
         try:
             self.blocked_message.format(tool_name='tool', risk_level='high')
         except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:

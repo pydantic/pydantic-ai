@@ -103,7 +103,6 @@ from pydantic_ai_harness._monty_exec import (
 )
 from pydantic_ai_harness._monty_turns import MontyFailure, MontyTurn, TurnRequest, model_safe_result
 from pydantic_ai_harness._mount_guard import requires_read_only_mounts
-from pydantic_ai_harness._warn import renamed_selector
 from pydantic_ai_harness.code_mode._parts import RUN_CODE_KIND, RUN_CODE_TOOL_NAME, RunCodeArgs
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore, PersistentRepl
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
@@ -1300,9 +1299,6 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     )
     """Where sandboxed code runs: an `http://`, `https://`, `ws://`, or `wss://` URL of the server root, with no path, query, or fragment, which connects without a key, or a sync or async function that returns a `pydantic_monty.AsyncMontyRemote`."""
 
-    tool_selector: ToolSelector[AgentDepsT] | None = field(default=None, kw_only=True, repr=False)
-    """Deprecated: renamed to `tools`."""
-
     dynamic_catalog: bool = False
     """Move the sandboxed-tool catalog out of `run_code.description` and into instructions.
 
@@ -1366,10 +1362,6 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     _host_modules_note: str = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        self.tools, self.tool_selector = (
-            renamed_selector('CodeModeToolset', 'tool_selector', self.tool_selector, self.tools),
-            None,
-        )
         modules = self.external_modules or {}
         check_external_modules(modules)
         self._module_functions = module_functions(modules)

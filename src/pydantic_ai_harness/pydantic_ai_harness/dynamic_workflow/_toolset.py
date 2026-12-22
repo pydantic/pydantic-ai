@@ -509,7 +509,7 @@ def _render_catalog(catalog: Mapping[str, WorkflowAgent[AgentDepsT]], *, max_age
 
 @dataclass(kw_only=True)
 class AgentRevealPart(InstructionCapabilityPart, namespace='dynamic_workflow', name='agent_reveal'):
-    """The notice `DynamicWorkflow` enqueues when `reveal()` makes a sub-agent callable mid-run.
+    """The notice `DynamicWorkflow` enqueues when `reveal_permanently()` makes a sub-agent callable mid-run.
 
     Its text carries the new function's signature, so the `run_workflow` description stays frozen and the prompt-cache
     prefix doesn't move. Find announcements in history by this type.
@@ -894,7 +894,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
     agents: list[WorkflowAgent[AgentDepsT]]
     """Sub-agents callable from the orchestration script, each as an async function.
 
-    `DynamicWorkflow.reveal()` is the only supported way to add a sub-agent mid-run.
+    `DynamicWorkflow.reveal_permanently()` is the only supported way to add a sub-agent mid-run.
     The toolset observes appends to this list as the reveal channel. Any entry that
     arrives invalid is a contract violation that raises."""
 
@@ -972,7 +972,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         """Rebuild the name index and the frozen tool description from the current `agents`.
 
         Unusable entries raise `UserError`. `DynamicWorkflow.__post_init__` and
-        `DynamicWorkflow.reveal()` validate entries eagerly, so this fails only when the
+        `DynamicWorkflow.reveal_permanently()` validate entries eagerly, so this fails only when the
         lower-level toolset list was mutated outside those APIs.
         """
         by_name = index_workflow_agents(self.agents)
@@ -991,7 +991,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
 
         Clone shallowly, keeping `agents` shared so reveals stay visible to this run,
         reset the per-run call budget, and rebuild the per-run index. Entries are
-        validated eagerly by `DynamicWorkflow.__post_init__` and `DynamicWorkflow.reveal()`,
+        validated eagerly by `DynamicWorkflow.__post_init__` and `DynamicWorkflow.reveal_permanently()`,
         so a strict rebuild here cannot fail unless this list was mutated outside those
         APIs. That is unsupported and fails fast.
         """
