@@ -13,6 +13,7 @@ from typing_extensions import override
 
 from .. import usage
 from .._framing import noting_transport_tags
+from .._instructions import is_lowered_statement
 from ..exceptions import UnsupportedSettingWarning, UserError
 from ..messages import (
     BinaryContent,
@@ -371,7 +372,11 @@ def _unprepared_trailing_is_tool_returns_and_system(messages: Sequence[ModelMess
     """Whether the unprepared trailing `ModelRequest`(s) contain only tool returns and application-voice parts."""
     parts = _trailing_request_parts(messages)
     return any(isinstance(part, ToolReturnPart) for part in parts) and all(
-        isinstance(part, ToolReturnPart | SystemPromptPart | InstructionDeltaPart) or _is_system_text_part(part)
+        (
+            isinstance(part, ToolReturnPart | SystemPromptPart)
+            or (isinstance(part, InstructionDeltaPart) and not is_lowered_statement(part))
+            or _is_system_text_part(part)
+        )
         for part in parts
     )
 

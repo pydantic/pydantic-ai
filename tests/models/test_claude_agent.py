@@ -1000,6 +1000,40 @@ async def test_tool_return_text_content_replays_into_a_new_session(extra_content
     assert replay_user_blocks[-1] == {'type': 'text', 'text': extra_content}
 
 
+async def test_lowered_authority_instruction_delta_replays_into_a_new_session():
+    """An `on_change='append'` delta from a capability below `'operator'` authority is rendered on the user channel,
+    not in the application's voice, so it must replay into a new session rather than attach via `PostToolUse`."""
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'get_note', {})], stop_reason='tool_use'),
+        FakeResponse([text('Done.')]),
+    )
+    tick = 0
+
+    def note() -> InstructionPart:
+        return InstructionPart(f'Note {tick}', name='note', on_change='append')
+
+    agent = Agent(
+        model,
+        instructions='Base.',
+        capabilities=[Capability[object](instructions=[note], id='untrusted').with_authority('none')],
+    )
+
+    @agent.tool_plain
+    def get_note() -> str:
+        nonlocal tick
+        tick += 1
+        return 'ok'
+
+    result = await agent.run('Read note.')
+
+    assert result.output == 'Done.'
+    first, second = fake.sessions
+    assert (first.tool_results, first.closed, first.post_tool_context) == ([], True, [])
+    replay_user_blocks = second.frames[2]['message']['content']
+    assert replay_user_blocks[0]['type'] == 'tool_result'
+    assert any(block.get('type') == 'text' and 'Note 1' in block.get('text', '') for block in replay_user_blocks[1:])
+
+
 async def test_mismatched_pending_tool_result_replays_into_a_new_session():
     """A follow-up request whose `tool_result` IDs don't match the pending calls cannot continue the turn and replays."""
     model, fake = claude_agent(
