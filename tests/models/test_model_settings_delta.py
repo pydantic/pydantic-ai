@@ -435,6 +435,8 @@ async def test_openrouter_falls_back_to_the_request_level_effort(
         pytest.param('anthropic/claude-fable-5.2', True, id='fable-5-2'),
         pytest.param('anthropic/claude-opus-5', True, id='opus-5'),
         pytest.param('anthropic/claude-haiku-5.5', True, id='haiku-5-5'),
+        pytest.param('anthropic/claude-opus-5.6', True, id='opus-5-6'),
+        pytest.param('anthropic/claude-sonnet-5.6', True, id='sonnet-5-6'),
         pytest.param('anthropic/claude-fable-5', False, id='fable-5'),
         pytest.param('anthropic/claude-sonnet-5', False, id='sonnet-5'),
         pytest.param('openai/gpt-6-astra', True, id='gpt-6-astra'),
@@ -605,6 +607,8 @@ def test_anthropic_falls_back_to_the_request_level_effort(settings: AnthropicMod
         pytest.param('claude-fable-5-2', None, True, id='fable-5-2'),
         pytest.param('claude-fable-5', None, False, id='fable-5'),
         pytest.param('claude-sonnet-5', None, False, id='sonnet-5'),
+        pytest.param('claude-opus-5-6', None, True, id='opus-5-6'),
+        pytest.param('claude-sonnet-5-6', None, True, id='sonnet-5-6'),
         pytest.param(
             'claude-haiku-5-5',
             lambda: AsyncAnthropicVertex(project_id='p', region='us-central1', access_token='x'),

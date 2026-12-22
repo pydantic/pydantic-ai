@@ -1231,8 +1231,8 @@ class ExamplePlugin(Plugin):
 
 ### Stay on under `freehand`: `Plugin.shapes_context`
 
-While the `freehand` plugin is on, every other plugin that changes what the model is sent (instructions, tools,
-history, requests, or prompts) stays off, shown as `included in freehand`. A plugin counts as one unless its class
+While the `freehand` plugin is on in purist mode, every other plugin that changes what the model is sent (instructions,
+tools, history, requests, or prompts) stays off, shown as `included in freehand (purist mode)`. A plugin counts as one unless its class
 sets `shapes_context = False`, as one that only shows, reports, or records should. A drop-in file or a project's
 declaration is not imported to read it, so it always counts.
 
@@ -1564,9 +1564,9 @@ and asks you to remove them before saving a native effort value.
 
 ### Add a sign-in to `/login`: `get_logins()`
 
-`/login NAME` signs in to a subscription: `openai-codex` and `github-copilot`
-ship with Pax, named after the model prefix each one unlocks (the earlier `codex`
-and `copilot` still work), and bare `/login` asks which one to run. A plugin whose
+`/login NAME` signs in to a subscription: `openai-codex`, `github-copilot`, and
+`claude-agent` ship with Pax, named after the model prefix each one unlocks (the
+earlier `codex` and `copilot` still work), and bare `/login` asks which one to run. A plugin whose
 models need a sign-in adds its own name next to them, ideally its model prefix:
 
 ```python
@@ -1663,7 +1663,7 @@ keep the default account under that name. Pax checks it before calling you. With
 message saying the plugin has one account.
 
 Each successful `/login NAME` or `/login NAME@PROFILE` puts the account in
-`/accounts`, under your first model's prefix (`claude-code`, not `claude`), so
+`/accounts`, under your first model's prefix, whatever NAME is, so
 users can add, order, and pick your accounts without typing a profile, and
 `PREFIX@*:MODEL` tries them in that order. So does `PREFIX:MODEL` once two or more
 are listed, if the user turns `accounts.pool` on; `PREFIX@default:MODEL`

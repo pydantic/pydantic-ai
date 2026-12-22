@@ -517,7 +517,8 @@ for endpoints, named accounts, and per-model overrides.
 ### Sign in: `/login` and `/accounts`
 
 `/login openai-codex` signs in with your ChatGPT subscription. `/login github-copilot`
-signs in with GitHub Copilot. Neither needs an API key.
+signs in with GitHub Copilot. `/login claude-agent` signs in through your own Claude
+Code, keeping a login it already has. None of them needs an API key.
 
 `/accounts` shows every account you are signed in to, grouped by provider, with usage
 limits where the provider reports them. Press `a` to add an account, `r` to rename one,

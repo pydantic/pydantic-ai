@@ -14,7 +14,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
 from pydantic_ai_pax.config import AccountSettings, Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import CONNECTIONS, COPILOT_ENV_TOKENS, LOGINS, hosted
+from pydantic_ai_pax.models import CONNECTIONS, COPILOT_ENV_TOKENS, LOGINS, claude_code, hosted
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, ModelRef, base_model, connection_candidates, parse_model
 from pydantic_ai_pax.plugins import (
     ModelProvider,
@@ -49,6 +49,7 @@ def no_api_key(provider: str) -> UserError:
 
 def _check_built(provider: str, built: Mapping[str, str], *, plugin: bool) -> None:
     """Fail when `/model settings` saved a `base_url` or `api_key` that `provider`'s models are not built with."""
+    plugin = plugin or provider == claude_code.ACCOUNT  # Claude Code signs in for itself, as a plugin does.
     if plugin and 'base_url' in built:
         raise no_endpoint(provider)
     if 'api_key' in built:
@@ -135,6 +136,7 @@ def _credential_usable(account_name: str, *, keys: Collection[str], checked: dic
 def _default_account_has_credentials(
     ref: ModelRef,
     *,
+    store: SettingsStore,
     has_override_key: bool,
     keys: Collection[str],
     checked: dict[str, bool],
@@ -142,6 +144,12 @@ def _default_account_has_credentials(
     """Whether the default account of `ref.provider` has usable credentials."""
     from pydantic_ai_pax.config.credential_store import has_credentials
 
+    if ref.provider == claude_code.ACCOUNT:
+        # Claude Code keeps its own login: Pax records the account at `/login`, as it does a plugin's.
+        return any(
+            row.provider == ref.provider and row.profile is None and row.plugin_login is not None
+            for row in store.accounts()
+        )
     if ref.provider == 'github-copilot':
         return has_credentials(account=ref.provider) or any(os.getenv(var) for var in COPILOT_ENV_TOKENS)
     if ref.provider in LOGINS:
@@ -174,7 +182,9 @@ def _account_has_credentials(
             return keyed
         has_override_key = True
     if ref.profile in (None, DEFAULT):
-        return _default_account_has_credentials(ref, has_override_key=has_override_key, keys=keys, checked=checked)
+        return _default_account_has_credentials(
+            ref, store=store, has_override_key=has_override_key, keys=keys, checked=checked
+        )
     acct = account(ref.provider, ref.profile)
     stored = (
         has_credentials(account=acct)
@@ -512,6 +522,8 @@ class ModelResolver:
 
                 limit_retry_after(model=model)
             return model
+        if ref.provider == claude_code.ACCOUNT:
+            return await to_thread.run_sync(partial(claude_code.model, name), abandon_on_cancel=True)
         if ref.profile is not None or built or ref.provider in hosted.ENDPOINTS:
             from pydantic_ai_pax.models import key_profiles
 
