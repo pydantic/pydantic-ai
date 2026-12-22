@@ -864,15 +864,30 @@ async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
     with pytest.raises(UserError, match='Refusing symlink'):
         await SqlitePeerNetwork(parent_link / 'peers.sqlite').register('alice')
 
-    # Refuse an existing group/world-writable non-sticky parent directory
-    writable_dir = tmp_path / 'shared_dir'
-    writable_dir.mkdir()
-    writable_dir.chmod(0o777)
-    try:
-        with pytest.raises(UserError, match='group- or world-writable'):
-            await SqlitePeerNetwork(writable_dir / 'peers.sqlite').register('alice')
-    finally:
-        writable_dir.chmod(0o700)
+    # Refuse an existing group/world-writable parent directory, sticky (like `/tmp`) or not
+    for mode in (0o777, 0o1777):
+        writable_dir = tmp_path / f'shared_dir_{mode:o}'
+        writable_dir.mkdir()
+        writable_dir.chmod(mode)
+        try:
+            with pytest.raises(UserError, match='group- or world-writable'):
+                await SqlitePeerNetwork(writable_dir / 'peers.sqlite').register('alice')
+        finally:
+            writable_dir.chmod(0o700)
+
+    # Refuse a WAL sidecar another user owns
+    real_lstat = os.lstat
+
+    def lstat(path: str | os.PathLike[str]) -> os.stat_result:
+        result = real_lstat(path)
+        if os.fspath(path).endswith('-wal'):
+            return os.stat_result((*result[:4], result.st_uid + 1, *result[5:10]))
+        return result
+
+    monkeypatch.setattr(os, 'lstat', lstat)
+    with pytest.raises(UserError, match='file not owned by current user'):
+        await SqlitePeerNetwork(tmp_path / 'sidecar' / 'peers.sqlite').register('alice')
+    monkeypatch.setattr(os, 'lstat', real_lstat)
 
     db_path = tmp_path / 'priv' / 'peers.sqlite'
     net = SqlitePeerNetwork(db_path)
