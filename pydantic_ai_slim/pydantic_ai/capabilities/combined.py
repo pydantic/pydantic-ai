@@ -2184,7 +2184,7 @@ class _AttemptEdits:
     # The request's messages the hook received, and what they said before it ran.
     received: list[ModelMessage]
     snapshot: MessagesSnapshot
-    # The messages every attempt starts from that `received` doesn't hold, and what they said before the hook ran.
+    # The messages every attempt starts from that `received` doesn't hold, and what all of those said before it ran.
     attempt: list[ModelMessage]
     attempt_snapshot: MessagesSnapshot
     history: _RunHistory
@@ -2206,8 +2206,11 @@ class _AttemptEdits:
         sent = {id(message) for message in messages}
         attempt_messages = request_context._attempt_messages  # pyright: ignore[reportPrivateUsage]
         attempt = [message for message in attempt_messages if id(message) not in sent]
+        # Taken of them all, though: a tool return among the others is matched to its call, which can be in a response
+        # the request's messages hold, so metadata that's only acted on for some calls, like `confirmed`, is checked.
+        attempt_snapshot = snapshot_messages(attempt_messages)
         history = _RunHistory.of(cap_ctx, held)
-        return cls(messages, snapshot_messages(messages), attempt, snapshot_messages(attempt), history)
+        return cls(messages, snapshot_messages(messages), attempt, attempt_snapshot, history)
 
     def hold_added(self, messages: list[ModelMessage] | None = None) -> None:
         """Hold what the hook added to the request's messages or the run's history, or changed in them in place.
