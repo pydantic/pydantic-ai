@@ -82,6 +82,7 @@ from pydantic_ai.toolsets import (
     ToolsetTool,
     WrapperToolset,
 )
+from pydantic_ai.toolsets._tool_search import removed_tool_names
 
 from .capability_models import make_text_response
 from .conftest import IsDatetime
@@ -2890,6 +2891,60 @@ def test_a_compaction_keeps_a_lost_reveal_s_private_tools() -> None:
         [ToolAvailabilityDeltaPart(tools_added=['secret', 'gadget'], _private_tools=['secret'])],
         prompt.parts,
     ]
+
+
+@pytest.mark.parametrize('close', ['close_case', 'close_for_good'])
+async def test_a_compaction_keeps_an_unloaded_capability_s_tool_withdrawn(close: str) -> None:
+    """A compaction that drops an unload's removal records it again after the reveal, so the tool stays withdrawn.
+
+    An unload from code leaves its capability's reveal counted as discovered, so compaction records the reveal again.
+    Without the removal after it, the next request would end on the reveal and tell the model the tool is available.
+
+    Not a VCR test: it pins the records over a hand-built compacted history, which a recorded provider run can't be
+    made to produce.
+    """
+    script = Script(['load_capability', close])
+    agent = script.agent()
+    _with_unloading_tool(agent)
+    first = await agent.run('Was I refunded?')
+    prompt = ModelRequest(parts=[UserPromptPart('Again?')])
+    original = [*first.all_messages(), prompt]
+    summary = ModelRequest(parts=[CompactionPart(content='Summary.')])
+
+    kept = keep_loaded_state(original, [summary, prompt], kept_from=1, deferred_ids={'refunds'})
+
+    assert removed_tool_names(kept) == {'refund_status'}
+    availability = [
+        (part.tools_added, part.tools_removed)
+        for message in kept
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert availability[-1] == ([], ['refund_status'])
+    assert keep_loaded_state(original, kept, kept_from=1, deferred_ids={'refunds'}) == kept
+
+
+def test_a_compaction_leaves_a_removal_a_later_reveal_ended() -> None:
+    """A removal ahead of a compaction isn't recorded again when a reveal after the compaction has ended it.
+
+    Not a VCR test: it pins the records over a hand-built history, a removal ahead of a provider's compaction response
+    and a reveal of the same tool after it, which a recorded provider run can't be made to produce.
+    """
+    original: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Was I refunded?')]),
+        ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['refund_status'])]),
+        ModelRequest(parts=[_REMOVED]),
+    ]
+    history = [
+        *original,
+        ModelResponse(parts=[CompactionPart(content='Summary.')]),
+        ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['refund_status'])]),
+    ]
+
+    kept = keep_loaded_state(original, history, kept_from=len(history), deferred_ids=None)
+
+    assert kept == history
+    assert removed_tool_names(kept) == set()
 
 
 def test_a_compaction_that_keeps_the_load_gets_the_revocation_back_after_it() -> None:
