@@ -3911,8 +3911,12 @@ async def test_openai_responses_partial_invalid_tool_choice_warns_once(allow_mod
     assert len(unavailable) == 1
 
 
-async def test_anthropic_partial_invalid_tool_choice_warns_once(allow_model_requests: None):
-    """A partly invalid `tool_choice` list warns once per request, as on main; resolving it twice warns twice."""
+async def test_anthropic_partial_invalid_tool_choice_warns_from_one_location(allow_model_requests: None):
+    """A partly invalid `tool_choice` list warns from one location per request, as on main.
+
+    Anthropic resolves the choice several times per request on main too, always from its single declarations
+    site, so default filters show the warning once; a second resolution site would add a second location.
+    """
     import warnings
 
     body: dict[str, Any] = {
