@@ -73,6 +73,7 @@ from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
 from pydantic_ai_pax.runtime.session import folder_lowered_paths
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
+from pydantic_ai_pax.runtime.tool_activity import ToolActivityTracker
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.grep_output import grep_argument
@@ -94,7 +95,7 @@ REVIEW_AGENT_NAME = 'Review'
 """The isolated, opt-in specialist allowed to select another working directory."""
 
 TOOL_HINT_DELAY = 1.5
-"""Seconds a foreground tool call runs before the live panel shows the `Ctrl+B` background hint."""
+"""Seconds a foreground tool call runs before the live panel shows its row and the `Ctrl+B` background hint."""
 
 
 def specialists() -> dict[str, SubAgent[object]]:
@@ -669,6 +670,7 @@ class Tasks:
         self._call_previews: dict[str, str] = {}
         self._pending_handoffs: set[str] = set()
         self._first_seen: dict[object, float] = {}
+        self.tool_activity = ToolActivityTracker(clock=lambda: self.clock())
         self.request_picker = request_picker
         self._pending_rows: dict[str, DelegationStartedEvent] = {}
         """Start rows held until their child names its model, by task ID."""
@@ -731,7 +733,8 @@ class Tasks:
         )
 
     def note_tool_call(self, event: AgentStreamEvent) -> None:
-        """Remember a concise command/argument preview for a running call so background completion rows can name it."""
+        """Track a turn's event: the live panel's activity, and a call's preview for its background completion row."""
+        self.tool_activity.observe(event)
         if isinstance(event, CommandStartedEvent) and event.tool_call_id:
             if preview := _first_preview(event.command):
                 self._call_previews[event.tool_call_id] = preview
@@ -744,7 +747,8 @@ class Tasks:
             self._call_previews.pop(event.part.tool_call_id, None)
 
     def clear_turn_tracking(self) -> None:
-        """Drop per-turn previews, handoff markers and unrendered completions once a turn finishes."""
+        """Drop per-turn activity, previews, handoff markers and unrendered completions once a turn finishes."""
+        self.tool_activity.clear()
         self._call_previews.clear()
         self._pending_handoffs.clear()
         # A turn's renderer takes its completions as their events arrive; what is left, none will take.
@@ -1199,7 +1203,19 @@ class Tasks:
             self._tool_panel_row(call, glyph=glyph, now_mono=now_mono) for call in live_tools if call.backgrounded
         )
         hint_tools = self._hint_tools()
-        if has_tasks or hint_tools:
+        inline_hint = not has_tasks and len(hint_tools) == 1
+        rows.extend(
+            self.tool_activity.format_foreground_row(
+                call.call_id,
+                call.tool_name,
+                glyph=glyph,
+                elapsed=now_mono - self._first_seen.get(call.invocation, now_mono),
+                now=now_mono,
+                inline_hint=inline_hint,
+            )
+            for call in hint_tools
+        )
+        if has_tasks or (hint_tools and not inline_hint):
             rows.append(self._panel_hint(has_tasks=has_tasks, hint_tools=hint_tools))
         return tuple(rows)
 
@@ -1261,8 +1277,7 @@ class Tasks:
         accent, muted = theme.sgr(theme.ACCENT), theme.sgr(theme.MUTED)
         can_background = bool(hint_tools) or any(record.backgroundable for record in self._foreground_tasks())
         if not has_tasks:
-            target = f' {terminal_text(hint_tools[0].tool_name, keep="")}' if len(hint_tools) == 1 else ''
-            return f'{accent}Ctrl+B{muted} background{target}\x1b[0m'
+            return f'{accent}Ctrl+B{muted} background\x1b[0m'
         hint = f'{accent}/tasks{muted} inspect'
         if can_background:
             hint += f' · {accent}Ctrl+B{muted} background'
