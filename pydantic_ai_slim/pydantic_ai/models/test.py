@@ -731,19 +731,6 @@ class _JsonSchemaTestData:
         )
         return data
 
-    def _property_name_gen(self, property_names: dict[str, Any], used_property_names: set[str]) -> str | None:
-        """Generate a property name not already used, trying a bounded range of deterministic seeds."""
-        seed = self.seed
-        try:
-            for offset in range(len(used_property_names) + 1):
-                self.seed = seed + offset
-                key = str(self._gen_any({'type': 'string', **property_names}))
-                if key not in used_property_names:
-                    return key
-            return None
-        finally:
-            self.seed = seed
-
     def _add_generated_property(
         self,
         data: dict[str, Any],
@@ -752,7 +739,18 @@ class _JsonSchemaTestData:
         property_names: dict[str, Any],
     ) -> bool:
         """Add an additional property under a key satisfying `propertyNames`; `False` when no key is left."""
-        if (key := self._property_name_gen(property_names, used_property_names)) is None:
+        seed = self.seed
+        key: str | None = None
+        try:
+            for offset in range(len(used_property_names) + 1):
+                self.seed = seed + offset
+                candidate = str(self._gen_any({'type': 'string', **property_names}))
+                if candidate not in used_property_names:
+                    key = candidate
+                    break
+        finally:
+            self.seed = seed
+        if key is None:
             return False
         data[key] = self._gen_any(addition_props or {})
         return True

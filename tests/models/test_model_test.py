@@ -1620,9 +1620,17 @@ def _keywords(schema: Subschema) -> Iterator[str]:
             yield from _keywords(subschema)
 
 
-def test_testmodel_output_dict_enum_propertynames_valid():
-    result = Agent(TestModel(), output_type=dict[_Color, int]).run_sync('hello')
-    assert result.output == {_Color.RED: 0}
+@pytest.mark.parametrize(
+    ('output_type', 'expected'),
+    [
+        pytest.param(dict[_Color, int], {_Color.RED: 0}, id='enum'),
+        pytest.param(dict[Literal['r', 'b'], int], {'r': 0}, id='literal'),
+        pytest.param(dict[UUID, int], {UUID(int=0): 0}, id='uuid'),
+    ],
+)
+def test_testmodel_output_dict_propertynames_valid(output_type: Any, expected: dict[Any, int]):
+    result = Agent(TestModel(), output_type=output_type).run_sync('hello')
+    assert result.output == expected
 
 
 def test_testmodel_tool_argument_dict_enum_propertynames_valid():
