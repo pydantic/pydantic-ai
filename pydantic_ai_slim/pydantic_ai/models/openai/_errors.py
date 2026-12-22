@@ -20,6 +20,11 @@ from openai.types import responses
 from pydantic import BaseModel, ValidationError
 
 from ... import ModelAPIError, ModelHTTPError, _model_errors, _utils
+from ..._http import (
+    LegacyHTTPStatusError as _LegacyHTTPStatusError,
+    LegacyTimeoutException as _LegacyTimeoutException,
+    LegacyTransportError as _LegacyTransportError,
+)
 from ..._utils import is_str_dict as _is_str_dict
 from ...exceptions import (
     ModelConnectionError,
@@ -32,6 +37,11 @@ from .. import (
     _suggest_known_model_id_from_provider_error,  # pyright: ignore[reportPrivateUsage]
 )
 from .._transport_errors import transport_error_message
+
+# A deprecated legacy `httpx.AsyncClient` raises its own errors, which `openai` lets through unwrapped too.
+# TODO(v3): drop the legacy errors, along with legacy `httpx.AsyncClient` support.
+TRANSPORT_STATUS_ERRORS = (httpx2.HTTPStatusError, _LegacyHTTPStatusError)
+"""A status a retrying transport gave up on, on an `httpx2` or a legacy `httpx` client, which `openai` doesn't wrap."""
 
 if TYPE_CHECKING:
     from ...tools import ToolDefinition
@@ -66,7 +76,7 @@ def map_api_errors(
         # The SDK raises the base `APIError` for an error object inside a stream, after the HTTP 200 has already
         # been received; it gets the status the same error has before a stream opens.
         raise _model_errors.stream_error(model_name, e.message, e.body) from e
-    except httpx2.HTTPStatusError as e:
+    except TRANSPORT_STATUS_ERRORS as e:
         raise map_transport_status_error(
             e,
             model_name,
@@ -75,10 +85,10 @@ def map_api_errors(
             tool_defs=tool_defs,
             url_derived_toolset_ids=url_derived_toolset_ids,
         ) from e
-    except httpx2.TransportError as e:
+    except (httpx2.TransportError, _LegacyTransportError) as e:
         # For a streamed request, `openai` reads the body of an error status outside its own transport error handling,
-        # so a connection that breaks off while sending that body surfaces as the raw `httpx2` error.
-        timeout = isinstance(e, httpx2.TimeoutException)
+        # so a connection that breaks off while sending that body surfaces as the raw transport error.
+        timeout = isinstance(e, httpx2.TimeoutException | _LegacyTimeoutException)
         raise _model_errors.connection_error(model_name, transport_error_message(e), e, timeout=timeout) from e
     except OpenAIError as e:
         # The SDK's Bedrock client signs requests with botocore, which refreshes expired temporary credentials as it
@@ -116,7 +126,7 @@ def map_status_error(
 
 
 def map_transport_status_error(
-    e: httpx2.HTTPStatusError,
+    e: httpx2.HTTPStatusError | _LegacyHTTPStatusError,
     model_name: str,
     model_id_namespace: str,
     *,
