@@ -3706,17 +3706,13 @@ async def _drive_streamed(agent: Agent[None, str], surface: str) -> None:
 
 
 def _streamed_agent(capability: AbstractCapability[None], calls: list[int], *, fail: bool = False) -> Agent[None, str]:
-    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
-        calls.append(1)
-        return ModelResponse(parts=[TextPart('x')])
-
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         calls.append(1)
         if fail:
             raise RuntimeError('boom')
         yield 'x'
 
-    return Agent(FunctionModel(model, stream_function=stream), deps_type=type(None), capabilities=[capability])
+    return Agent(FunctionModel(stream_function=stream), deps_type=type(None), capabilities=[capability])
 
 
 class _CancelAtNextAwait(AbstractCapability[None]):
