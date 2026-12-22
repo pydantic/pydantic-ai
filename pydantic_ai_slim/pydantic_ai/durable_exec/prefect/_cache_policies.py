@@ -38,6 +38,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import RunContext, ToolDefinition
+from pydantic_ai.usage import RequestUsage
 
 from ._request_settings import dispatched_request_settings
 
@@ -313,8 +314,12 @@ def _message_field_names(cls: 'type[DataclassInstance]') -> frozenset[str]:
 
 
 def _normalized_field_value(obj: object, name: str, value: Any, *, is_framework: bool) -> Any:
-    """`value` with an id the framework generates per run replaced by a fixed stand-in."""
-    if name == 'audio_seconds' and isinstance(value, float) and value.is_integer():
+    """`value` in the form it is keyed by.
+
+    A per-run framework id becomes a fixed stand-in, and a value a JSON round-trip changes becomes the form both
+    sides share.
+    """
+    if name == 'audio_seconds' and isinstance(obj, RequestUsage) and isinstance(value, float) and value.is_integer():
         # `RequestUsage.audio_seconds` defaults to the integer `0`, so a JSON round-trip reloads it as `0.0`,
         # and Prefect keys `0` and `0.0` apart. Both spell the same value, so they key the same.
         return int(value)

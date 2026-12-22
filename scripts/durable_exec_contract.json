@@ -11012,14 +11012,19 @@
   "pydantic_ai_slim/pydantic_ai/usage.py": {
     "RequestUsage": {
       "engines": [
-        "durable_exec"
+        "durable_exec",
+        "prefect"
       ],
       "kinds": [
-        "annotation_only"
+        "annotation_only",
+        "attribute_read",
+        "import"
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_utils.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_utils.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_normalized_field_value"
       ]
     },
     "RunUsage": {

@@ -8697,7 +8697,19 @@ def test_cache_policy_hashes_roundtripped_message_values_equally():
     assert key_for(RequestUsage(audio_seconds=0)) == key_for(RequestUsage(audio_seconds=0.0))
     assert key_for(RequestUsage(audio_seconds=2)) == key_for(RequestUsage(audio_seconds=2.0))
     assert key_for(RequestUsage(audio_seconds=0.0)) != key_for(RequestUsage(audio_seconds=1.0))
-    assert key_for(RequestUsage(audio_seconds=1.5)) == key_for(RequestUsage(audio_seconds=1.5))
+    assert key_for(RequestUsage(audio_seconds=1.5)) != key_for(RequestUsage(audio_seconds=1))
+
+    # A user dataclass's own `audio_seconds` field is not normalized: `2` and `2.0` keep different keys.
+    @dataclass
+    class Deps:
+        audio_seconds: float
+
+    assert key_for(Deps(audio_seconds=2)) != key_for(Deps(audio_seconds=2.0))
+
+    # A URL whose media type cannot be inferred projects `_media_type` as `None` on both sides of the round-trip.
+    extensionless = ImageUrl(url='https://example.com/cat')
+    assert key_for(extensionless) == key_for(roundtrip(extensionless))
+    assert key_for(extensionless) != key_for(ImageUrl(url='https://example.com/cat', media_type='image/png'))
 
 
 async def test_flow_cache_reuses_result_for_roundtripped_model_response():
@@ -8722,7 +8734,7 @@ async def test_flow_cache_reuses_result_for_roundtripped_media_message():
     executed: list[str] = []
 
     @task(cache_policy=DEFAULT_PYDANTIC_AI_CACHE_POLICY, persist_result=True)
-    async def describe(message: ModelRequest) -> str:
+    async def describe(message: ModelMessage) -> str:
         executed.append('describe')
         return 'described'
 
@@ -8739,7 +8751,7 @@ async def test_flow_cache_reuses_result_for_roundtripped_media_message():
             ]
         )
         loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json([request]))[0]
-        return [await describe(request), await describe(loaded)]  # pyright: ignore[reportArgumentType]
+        return [await describe(request), await describe(loaded)]
 
     assert await compare() == ['described', 'described']
     assert executed == ['describe']
