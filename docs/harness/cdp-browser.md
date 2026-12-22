@@ -332,6 +332,9 @@ browser cannot survive activity replay or a worker restart.
 
 ## Session reuse
 
+For how `'run'` and `'agent'` compare with the other browser capabilities, see
+[session scopes](browser-use.md#session-reuse).
+
 `session_scope` controls how long a Chrome lives:
 
 - `'run'` (the default): each run launches its own Chrome and closes it when the run ends.

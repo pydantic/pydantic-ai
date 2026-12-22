@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
 import os
 import re
 import threading
@@ -26,6 +27,7 @@ import httpx
 import httpx2
 import pytest
 from opentelemetry.trace import get_tracer
+from packaging.version import Version
 from pydantic import BaseModel, Field
 from pydantic.errors import PydanticUserError
 from pydantic_core import PydanticSerializationError
@@ -3240,7 +3242,9 @@ def test_cache_policy_excludes_a_capability_parts_per_record_fields():
 def test_cache_policy_key_of_a_capability_part_without_a_survival_policy_is_pinned():
     """A part with no `compaction_survival` keys as before the field existed, so a flow retried across the upgrade hits.
 
-    The digest comes from main after the rendering change in #14477, before `compaction_survival` was added.
+    The digest for Prefect before 3.9.3 comes from main after the rendering change in #14477, before
+    `compaction_survival` was added. Prefect 3.9.3 and later tag tuples before hashing
+    (https://github.com/PrefectHQ/prefect/pull/23818), so the same projection has a different digest there.
     A set policy stays in the key.
 
     A unit test, because the claim is what the cache key is made of: a recorded run can't expose a key's digest, so the
@@ -3256,7 +3260,11 @@ def test_cache_policy_key_of_a_capability_part_without_a_survival_policy_is_pinn
     part = _CachedPagePart(
         content='Page text.', source=CapabilitySource('reporter', authority='none'), capability_id='reporter'
     )
-    assert key_for(part) == snapshot('193d7a543120168544c75c9d202d7a08')
+    assert key_for(part) == (
+        snapshot('7b00e8580d4e8e5a381daa9b001d4096')
+        if Version(importlib.metadata.version('prefect')) >= Version('3.9.3')
+        else snapshot('193d7a543120168544c75c9d202d7a08')
+    )
     surviving = replace(part, compaction_survival=CompactionSurvival(keep_latest_by=()))
     assert key_for(surviving) != key_for(part)
     # A part kept only for its run keys apart from one kept for the conversation, but the run a compaction stamped
