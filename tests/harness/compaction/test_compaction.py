@@ -12,7 +12,7 @@ import time
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from unittest.mock import AsyncMock, patch
@@ -6181,6 +6181,16 @@ class _BoardPart(
     board_id: str
 
 
+@dataclass(kw_only=True)
+class _ModePart(
+    InstructionCapabilityPart,
+    namespace='test_pinning',
+    name='mode',
+    compaction_survival=CompactionSurvival(keep_latest_by=('slot',)),
+):
+    slot: str
+
+
 def _boards(messages: list[ModelMessage]) -> list[str]:
     return [
         f'{part.board_id}: {part.content}'
@@ -6247,6 +6257,35 @@ class TestSurvivingPartsArePinned:
         assert [
             part.content for message in result for part in message.parts if isinstance(part, MemorySnapshotPart)
         ] == ['- newer']
+
+    async def test_a_sliding_window_leaves_an_older_part_out_of_the_first_user_message_it_keeps(self) -> None:
+        """The first user message a sliding window keeps loses a part of a key whose latest part was dropped.
+
+        The latest is added again ahead of that message, so an older one left in it would be what the model reads last.
+        """
+        older = _ModePart(slot='s', content='MODE=OLD', source=OperatorSource())
+        newer = _ModePart(slot='s', content='MODE=NEW', source=OperatorSource())
+        newer = dataclasses.replace(newer, timestamp=older.timestamp + timedelta(seconds=5))
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('start'), older]),
+            _assistant('x'),
+            ModelRequest(parts=[UserPromptPart('more'), newer]),
+            _assistant('y'),
+            _user('go'),
+        ]
+
+        result = await compacted(SlidingWindowCompaction(keep_messages=1), history)
+
+        # The note, the latest part in a request of its own, then the kept first user message and the tail.
+        assert [[type(part).__name__ for part in message.parts] for message in result] == [
+            ['CompactionPart'],
+            ['_ModePart'],
+            ['UserPromptPart'],
+            ['UserPromptPart'],
+        ]
+        assert [
+            part.content for message in result for part in message.parts if isinstance(part, _ModePart | UserPromptPart)
+        ] == ['MODE=NEW', 'start', 'go']
 
     async def test_a_memory_snapshot_stored_without_a_policy_is_still_kept(self) -> None:
         """A snapshot an earlier release stored has no `compaction_survival`, so core doesn't keep it, but the strategies do.
