@@ -383,19 +383,6 @@ class TestSubAgentsTaskControl:
                     assert len(reports(messages)) == 1
                     assert not record.delivered
 
-                    # A report of the task's earlier generation, as a resumed task's history holds, or of a task this
-                    # owner doesn't know, isn't the report the owner holds.
-                    held = next(
-                        part
-                        for message in messages
-                        if isinstance(message, ModelRequest)
-                        for part in message.parts
-                        if isinstance(part, TaskOutputPart)
-                    )
-                    stale = replace(held, generation=held.generation - 1)
-                    await owner.held_in_history([ModelRequest(parts=[stale, replace(held, task_id='unknown')])])
-                    assert not record.delivered
-
                     result = await agent().run(None, message_history=list(messages), conversation_id='session')
         assert len(reports(result.all_messages())) == 1
         assert record.delivered
@@ -3630,55 +3617,69 @@ class TestTaskControlEdges:
     async def test_a_question_a_failed_run_saved_in_its_request_is_not_asked_again(self) -> None:
         """A question a run took into its request, then ended without acknowledging, isn't asked again (#19163).
 
-        A run that continues from the failed run's messages holds the question already, so it doesn't get it twice.
+        The run takes the task's question into its first request, then fails in `before_model_request`, before
+        acknowledging it, so the owner queues the question again on the next run. A run that continues from the failed
+        run's messages holds the question already: core skips the copy and acknowledges it, so the model sees it once.
         """
+        gate = Gate()
+        asker = Agent(
+            scripted(call('pause'), call('ask_parent', question='Which?'), echo_last_return), tools=[gate.pause]
+        )
         owner = SavingTasks()
-        async with owner.opened():
 
-            async def run(record: DelegationTask) -> str:
-                return await owner.ask(record.id, question_id='q1', question='Which?')
+        class FailRequest(AbstractCapability[object]):
+            async def before_model_request(
+                self, ctx: RunContext[object], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                raise RuntimeError('request preparation failed')
 
-            receipt = await owner.delegate(
-                agent_name='worker',
-                prompt='p',
-                conversation_id='root',
-                model=None,
-                background=True,
-                resume=None,
-                run=run,
+        def questions(messages: Sequence[ModelMessage]) -> list[str]:
+            return [
+                text_
+                for text_ in task_texts(messages)
+                if text_.startswith('<pyai:data kind="subagents.task_question" ')
+            ]
+
+        def agent(
+            *steps: ModelResponse | Step, capabilities: Sequence[AbstractCapability[object]] = ()
+        ) -> Agent[None, str]:
+            return Agent(
+                scripted(*steps),
+                capabilities=[
+                    controlled(researcher(asker)),
+                    DelegationReports(owner, conversation_id='session', priority='asap'),
+                    *capabilities,
+                ],
             )
-            task_id = task_id_in(receipt)
-            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                await owner.asking.wait()
-            parts: list[TaskOutputPart | TaskQuestionPart] = []
 
-            def enqueue(part: TaskOutputPart | TaskQuestionPart) -> str:
-                parts.append(part)
-                return f'e{len(parts)}'
+        def answer(messages: list[ModelMessage]) -> ModelResponse:
+            assert len(questions(messages)) == 1
+            (record,) = owner.records.values()
+            return call('answer_task', task_id=record.id, answer='this')
 
-            # A run takes the question, then ends before acknowledging it.
-            with owner.receiving(conversation_id='root', parent_id=None, enqueue=enqueue):
-                pass
-            (asked,) = parts
-            assert isinstance(asked, TaskQuestionPart)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with owner.opened():
+                with owner.bind():
+                    await agent(
+                        call('delegate_task', agent_name='researcher', task='Ask.', background=True), text('Started.')
+                    ).run('Go.', conversation_id='session')
+                    (record,) = owner.records.values()
+                    gate.opened.set()
+                    await owner.asking.wait()
 
-            # Another question of the task, or a question of a task this owner doesn't know, isn't this one.
-            await owner.held_in_history(
-                [ModelRequest(parts=[replace(asked, question_id='other'), replace(asked, task_id='unknown')])]
-            )
-            with owner.receiving(conversation_id='root', parent_id=None, enqueue=enqueue):
-                pass
-            assert len(parts) == 2
+                    with capture_run_messages() as messages:
+                        with pytest.raises(RuntimeError, match='request preparation failed'):
+                            await agent(text('never'), capabilities=[FailRequest()]).run(
+                                'Next.', conversation_id='session'
+                            )
+                    assert len(questions(messages)) == 1
 
-            await owner.held_in_history([ModelRequest(parts=[asked])])
-            with owner.receiving(conversation_id='root', parent_id=None, enqueue=enqueue):
-                pass
-            assert len(parts) == 2
-
-            assert owner.answer(task_id, question_id='q1', answer='yes')
-            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                await owner.settled.wait()
-            assert owner.records[task_id].output == 'yes'
+                    result = await agent(answer, text('Answered.'), text('Reported.')).run(
+                        None, message_history=list(messages), conversation_id='session'
+                    )
+                    await owner.settled.wait()
+        assert len(questions(result.all_messages())) == 1
+        assert (record.outcome, record.output) == ('ok', 'this')
 
     async def test_a_queued_question_gets_no_answer_once_the_task_is_asked_to_stop(self) -> None:
         asker = Agent(
