@@ -110,9 +110,7 @@ def collect_pinned(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
     latest = {id(part) for part in survivors}
     latest.update(_legacy_snapshot_ids(messages, survivors))
     return [
-        part
-        for part in parts
-        if id(part) in latest or not (keeps_latest(part) or isinstance(part, MemorySnapshotPart))
+        part for part in parts if id(part) in latest or not (keeps_latest(part) or isinstance(part, MemorySnapshotPart))
     ]
 
 
