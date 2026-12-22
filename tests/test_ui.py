@@ -2334,6 +2334,45 @@ async def test_reinject_system_prompt_through_a_wrapper_agent():
     assert seen == snapshot([{'customer': 'contoso'}])
 
 
+async def test_reinject_system_prompt_renders_with_a_copy_of_the_request_messages():
+    """A prompt function editing `ctx.messages` during the reinject render cannot change the outgoing request.
+
+    Not VCR-backed: the claim is about the list the dynamic prompt function is handed during
+    `before_model_request`, which no provider response affects.
+    """
+    captured: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        captured.append(list(messages))
+        return ModelResponse(parts=[TextPart(content='ok')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[ReinjectSystemPrompt()])
+
+    @agent.system_prompt(dynamic=True)
+    def mutating_prompt(ctx: RunContext[object]) -> str:
+        ctx.messages[:] = [ModelRequest(parts=[UserPromptPart(content='injected')])]
+        return 'PROMPT'
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='First message')]),
+        ModelResponse(parts=[TextPart(content='First response')]),
+    ]
+
+    await agent.run('Second message', message_history=history)
+
+    assert len(captured) == 1
+    seen = captured[0]
+    assert [
+        p.content for m in seen if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, SystemPromptPart)
+    ] == snapshot(['PROMPT'])
+    assert not any(
+        isinstance(p, UserPromptPart) and p.content == 'injected'
+        for m in seen
+        if isinstance(m, ModelRequest)
+        for p in m.parts
+    )
+
+
 async def test_reinject_system_prompt_capability_preserves_existing():
     """The `ReinjectSystemPrompt` capability is a no-op if any `SystemPromptPart` is already
     in the history (e.g. from a prior agent). Multi-agent handoff keeps the original system
