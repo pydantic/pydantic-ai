@@ -153,7 +153,7 @@ To find which of these notes affect your code, and what the releases in between 
 
 ### [v2.71.0](https://github.com/pydantic/pydantic-ai/releases/tag/v2.71.0)
 
-- Let [`Peers(network)`][pydantic_ai_harness.peers.Peers] join an [`InMemoryPeerNetwork`][pydantic_ai_harness.peers.InMemoryPeerNetwork] under the agent's `name`, and rename `PeerNetwork` to [`PeerConnection`][pydantic_ai_harness.peers.PeerConnection] ([#13777](https://github.com/pydantic/pydantic-ai/pull/13777))
+- Let [`Peers(network)`][pydantic_ai_harness.peers.Peers] join an [`InMemoryPeerNetwork`][pydantic_ai_harness.peers.InMemoryPeerNetwork] under the agent's `name`, and rename `PeerNetwork` to `PeerConnection` ([#13777](https://github.com/pydantic/pydantic-ai/pull/13777))
 - Add [`StavProvider`][pydantic_ai.providers.stav.StavProvider] for the Stav European inference gateway ([#12750](https://github.com/pydantic/pydantic-ai/pull/12750))
 - Add Otari as an OpenAI-compatible gateway provider ([#13584](https://github.com/pydantic/pydantic-ai/pull/13584))
 - Add `auth` to [`StackOne`][pydantic_ai_harness.stackone.StackOne], deprecating `api_key`, to match the other hosted MCP capabilities ([#13735](https://github.com/pydantic/pydantic-ai/pull/13735))
