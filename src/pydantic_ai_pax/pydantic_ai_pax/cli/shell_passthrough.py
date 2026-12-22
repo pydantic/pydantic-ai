@@ -60,6 +60,8 @@ _FOOTER_LINES = 10
 """Output lines shown when a `!` line that ran out of the transcript ends."""
 _SECRET_POLL = 0.1
 """Seconds between checks whether a `!` line beside the editor reads a password."""
+_ENDED_GRANT_GRACE = 0.1
+"""Seconds a `!` line whose command has ended still waits for a terminal no other line holds."""
 
 
 def _shell_output(command: str, *, exit_code: int | None, content: str) -> list[ModelRequestPart]:
@@ -326,33 +328,53 @@ async def _terminal_on_demand(
     pty: PtyRun, line: BangLine, released: Callable[[], AbstractAsyncContextManager[bool]], finished: anyio.Event
 ) -> None:
     """Give a foreground line the keys while it reads a password, and the terminal once it goes full screen."""
-    while not finished.is_set():
-        if pty.wants_terminal.is_set():
-            return await _take_screen(pty, line, released, finished)
+    # A screen request is taken even when the command has already ended: its held output is still to be shown.
+    while not pty.wants_terminal.is_set():
+        if finished.is_set():
+            return
         # Checked on the clock, not on output: a prompt may go to stderr, or be followed by none.
         if pty.reading_secret() and not line.backgrounded:
             await _relay_secret(pty, released, finished)
         with anyio.move_on_after(_SECRET_POLL):
-            await finished.wait()
+            await _either(finished, pty.wants_terminal)
+    await _take_screen(pty, line, released, finished)
+
+
+async def _either(finished: anyio.Event, requested: asyncio.Event) -> None:
+    """Wait until the command ends or asks for the terminal."""
+    async with anyio.create_task_group() as race:
+
+        async def ask() -> None:
+            await requested.wait()
+            race.cancel_scope.cancel()
+
+        race.start_soon(ask)
+        await finished.wait()
+        race.cancel_scope.cancel()
 
 
 @asynccontextmanager
 async def _granted(
-    released: Callable[[], AbstractAsyncContextManager[bool]], finished: anyio.Event
+    released: Callable[[], AbstractAsyncContextManager[bool]], finished: anyio.Event, *, grace: float = 0
 ) -> AsyncGenerator[bool]:
-    """`released()`, or `False` if the command ends while it waits for another line to give the terminal back."""
+    """`released()`, or `False` once the command has ended and `grace` passed with another line on the terminal.
+
+    With `grace`, an ended command still gets a terminal no one holds, so a full-screen program that exits at
+    once is shown; without it, an ended command gets none.
+    """
     granted = False
     async with AsyncExitStack() as stack:
         async with anyio.create_task_group() as race:
 
             async def stop() -> None:
                 await finished.wait()
+                await anyio.sleep(grace)
                 race.cancel_scope.cancel()
 
             race.start_soon(stop)
             granted = await stack.enter_async_context(released())
             race.cancel_scope.cancel()
-        yield granted and not finished.is_set()
+        yield granted and (bool(grace) or not finished.is_set())
 
 
 async def _take_screen(
@@ -361,13 +383,15 @@ async def _take_screen(
     """Hand a full-screen command the terminal until it ends, or drop its screen when there is none to take."""
     if line.backgrounded:
         return pty.discard_screen()
-    async with _granted(released, finished) as granted:
+    async with _granted(released, finished, grace=_ENDED_GRANT_GRACE) as granted:
         # Its session is no longer on the terminal, or it ended while another line had it.
         if not granted:
             return pty.discard_screen()
         try:
             pty.take_terminal()
             await finished.wait()
+            # A command that ended before the handover may have output left to show.
+            await pty.drain()
         finally:
             pty.close()
 
