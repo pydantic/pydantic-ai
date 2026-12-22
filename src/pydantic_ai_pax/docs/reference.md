@@ -1726,7 +1726,8 @@ them as environment variables.
 
 When saved keys exist, a compatible server's token prompt and OpenRouter's **Use or enter API key** flow
 show a searchable list of names. Choose one, enter a different key privately, or
-choose **No API key** for a compatible server. Esc closes the picker without connecting. Browser
+choose **No API key** for a compatible server, which offers **Enter an API key** and
+**No API key** even when `/keys` is empty. Esc closes the picker without connecting. Browser
 login flows are unchanged. Select keys only for endpoints you trust.
 
 Named keys use the existing credential backend, separate from provider logins and

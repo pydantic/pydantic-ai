@@ -61,7 +61,7 @@ async def ask_new_key(
         placeholder = f'Paste the token; it is saved in /keys as {name}'
         if optional:
             placeholder += ', or leave it empty for no key'
-        choice = await ask_key(label=label, dialogs=dialogs, placeholder=placeholder, optional=optional)
+        choice = await ask_key(label=label, dialogs=dialogs, placeholder=placeholder, optional=optional, saved_as=name)
         span.set('answer', answer_kind(choice))
     if not choice:
         return None if choice is None else ''
@@ -108,22 +108,29 @@ async def _replace(name: str, dialogs: Dialogs) -> bool:
 
 
 async def ask_key(
-    *, label: str, dialogs: Dialogs, placeholder: str = '', optional: bool = False
+    *, label: str, dialogs: Dialogs, placeholder: str = '', optional: bool = False, saved_as: str = ''
 ) -> KeyReference | str | None:
     """A saved key's name, a typed value, or `''` for "No API key" when `optional`; nothing is saved.
 
-    The picker shows only names, and goes straight to typing when `/keys` is empty.
+    The picker shows only names. A required key goes straight to typing when `/keys` is empty.
+    `saved_as` is the name the caller saves a typed key under, if it does.
     """
     keys = await to_thread.run_sync(load_keys, abandon_on_cancel=True)
-    if keys:
+    if keys or optional:
+        if keys:
+            description = 'Choose a saved key for this connection. Only key names are displayed.'
+        else:
+            description = '/keys is empty.'
+            if saved_as:
+                description += f'\nA key entered here is saved there\nfor reuse, as {saved_as}.'
         picked = await dialogs.choose(
             title=label,
             options=[
                 *(Option(value=saved, label=saved) for saved in sorted(keys)),
-                Option(value=_ENTER, label='Enter a different API key'),
+                Option(value=_ENTER, label='Enter a different API key' if keys else 'Enter an API key'),
                 *([Option(value=_NONE, label='No API key')] if optional else []),
             ],
-            description='Choose a saved key for this connection. Only key names are displayed.',
+            description=description,
         )
         if picked is None:
             return None
