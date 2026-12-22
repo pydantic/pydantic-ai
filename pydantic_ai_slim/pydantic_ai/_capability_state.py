@@ -80,6 +80,10 @@ class CapabilityState(Generic[StateT]):
 
     The value lives on the run, not on the capability instance, so concurrent runs of one agent never share it, and
     the capability doesn't need a [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] copy to hold it.
+    `for_run` itself can't read the state: the run holds a value for each capability instance, and can copy the
+    instance `for_run` returns, so a value set there wouldn't follow the copy the hooks run on. Set it up in
+    [`before_run`][pydantic_ai.capabilities.AbstractCapability.before_run],
+    [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] or another hook instead.
     Declare it as a `ClassVar`, so it's never a dataclass field, a constructor parameter or part of an agent spec,
     and read it by calling the attribute with the run context: the first read in a run creates the value with
     `factory`. To update state, mutate the returned object in place. There's no setter: for a counter,
@@ -196,6 +200,14 @@ class CapabilityState(Generic[StateT]):
             raise UserError(
                 f'`{self._label}` requires capability state. Use the context a hook or tool receives, or call '
                 '`with_capability_state()` on a hand-built `RunContext` for testing.'
+            )
+        if _FOR_RUN_STORE.get() is store:
+            raise UserError(
+                f"`{self._label}` can't be used in `for_run`. Capability state lives on the run, held for each "
+                'capability instance, and the run can copy the instance `for_run` returns, such as when it merges '
+                "capabilities with the same `id`, so the copy the hooks run on wouldn't see it. Set up state in "
+                '`before_run`, `on_activate` or another hook, and keep values `for_run` computes as fields on the '
+                'instance it returns.'
             )
         return store.get(capability, self)
 
@@ -418,6 +430,29 @@ class _ToolCallScope:
 _TOOL_CALL_SCOPE: ContextVar[_ToolCallScope | None] = ContextVar('pydantic_ai.capability_state_scope', default=None)
 
 
+_FOR_RUN_STORE: ContextVar[CapabilityStateValues | None] = ContextVar(
+    'pydantic_ai.capability_state_for_run', default=None
+)
+
+
+@contextmanager
+def refusing_state_in_for_run(store: CapabilityStateValues | None) -> Generator[None]:
+    """Refuse `CapabilityState` of `store`, the run's values, to the `for_run` that runs inside this block.
+
+    The run holds a value for each capability instance, and can copy the instance `for_run` returns: `combine` merging
+    capabilities with the same `id`, or `with_authority` lowering one. A value `for_run` set wouldn't follow the copy
+    the hooks run on, and one it read could be a value the hooks never see. Keyed by the store, so a run `for_run`
+    starts, with values of its own, reads them as usual.
+    """
+    # Restored with `set` rather than `reset`, as `tool_call_scope` does.
+    previous = _FOR_RUN_STORE.get()
+    _FOR_RUN_STORE.set(store)
+    try:
+        yield
+    finally:
+        _FOR_RUN_STORE.set(previous)
+
+
 @contextmanager
 def outside_tool_call_scope() -> Generator[None]:
     """Run capability hooks a tool call fires, such as the `on_activate` of a `load_capability` call, on the run's values.
@@ -523,7 +558,7 @@ class CapabilityStateValues:
             self._succeed(previous[1], handle)
         self._handles[id(source)] = (source, handle)
         live_copies[id(handle)] = handle
-        # State read in `for_run`, before the copy existed, moves to it.
+        # State read before the copy existed, such as by `get_workspace`, which runs before `for_run`, moves to it.
         if (moved := self._values.pop(id(source), None)) is not None:
             _, values = self._values.setdefault(id(handle), (handle, {}))
             values.update(moved[1])

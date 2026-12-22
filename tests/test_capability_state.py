@@ -11,7 +11,7 @@ import inspect
 import itertools
 import threading
 from copy import copy
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from functools import partial
 from typing import ClassVar, assert_type
 
@@ -44,6 +44,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage
+from pydantic_ai.workspaces import WorkspaceRef
 
 from ._inline_snapshot import snapshot
 from ._timeouts import READINESS_WAIT_TIMEOUT
@@ -281,8 +282,10 @@ class Copying(AbstractCapability[None]):
         return self.toolset
 
     async def for_run(self, ctx: RunContext[None]) -> Copying:
-        self.requests(ctx).seeded = True
         return copy(self)
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        self.requests(ctx).seeded = True
 
     async def before_model_request(
         self, ctx: RunContext[None], request_context: ModelRequestContext
@@ -296,8 +299,88 @@ async def test_a_for_run_copy_and_the_instance_it_was_made_from_share_state() ->
 
     result = await agent.run('hi')
 
-    # The tool reads the original instance's state, which is the copy's, including what `for_run` set before copying.
+    # The tool reads the original instance's state, which is the copy's, including what the copy's `before_run` set.
     assert result.output == 'seen=2 seeded=True'
+
+
+@dataclass
+class StartsFromState(AbstractCapability[None]):
+    """A capability whose `for_run` computes a field from its state, which the run refuses."""
+
+    @dataclass
+    class Seed:
+        value: int = 0
+
+    seed: ClassVar[CapabilityState[Seed]] = CapabilityState(Seed)
+
+    start: int = 0
+
+    async def for_run(self, ctx: RunContext[None]) -> StartsFromState:
+        return replace(self, start=self.seed(ctx).value)
+
+
+async def test_for_run_cant_read_or_change_state() -> None:
+    """The run can copy what `for_run` returns, and holds a value per instance, so the copy wouldn't see it."""
+    agent = Agent(TestModel(), capabilities=[StartsFromState()], deps_type=type(None))
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('hi')
+    assert str(exc_info.value) == snapshot(
+        "`StartsFromState.seed` can't be used in `for_run`. Capability state lives on the run, held for each capability instance, and the run can copy the instance `for_run` returns, such as when it merges capabilities with the same `id`, so the copy the hooks run on wouldn't see it. Set up state in `before_run`, `on_activate` or another hook, and keep values `for_run` computes as fields on the instance it returns."
+    )
+
+
+@dataclass
+class AskedForWorkspace(AbstractCapability[None]):
+    """A capability whose `get_workspace`, which runs before `for_run`, sets state its `for_run` copy reads."""
+
+    @dataclass
+    class Asked:
+        asked: bool = False
+
+    asked: ClassVar[CapabilityState[Asked]] = CapabilityState(Asked)
+
+    seen: list[bool] = field(default_factory=list[bool])
+
+    def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> None:
+        self.asked(ctx).asked = True
+
+    async def for_run(self, ctx: RunContext[None]) -> AskedForWorkspace:
+        return copy(self)
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        self.seen.append(self.asked(ctx).asked)
+
+
+async def test_state_set_before_for_run_moves_to_its_copy() -> None:
+    capability = AskedForWorkspace()
+
+    await Agent(TestModel(), capabilities=[capability], deps_type=type(None)).run('hi')
+
+    assert capability.seen == [True]
+
+
+async def test_a_run_for_run_starts_uses_its_own_state() -> None:
+    """Only the state of the run resolving `for_run` is refused: a run it starts reads and changes its own."""
+    counter = CallCounter()
+    inner = Agent(FunctionModel(_calls('ping', 2)), capabilities=[counter], deps_type=type(None))
+
+    @inner.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    @dataclass
+    class Delegating(AbstractCapability[None]):
+        async def for_run(self, ctx: RunContext[None]) -> Delegating:
+            await inner.run('inner')
+            return self
+
+    outer = Agent(TestModel(), capabilities=[Delegating(), counter], deps_type=type(None))
+
+    await outer.run('outer')
+
+    # The outer run's hooks read its state after `for_run`.
+    assert counter.reports == {'inner': 2, 'outer': 0}
 
 
 @dataclass
@@ -505,10 +588,10 @@ async def test_for_run_outside_a_run_needs_no_state() -> None:
 
     A unit test: inside a run the context always holds the run's state.
     """
-    capability = CombinedCapability[None]([Copying(), CallCounter()])
+    capability = CombinedCapability[None]([StartsFromState(), CallCounter()])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
 
-    with pytest.raises(UserError, match=r'`Copying.requests` requires capability state'):
+    with pytest.raises(UserError, match=r'`StartsFromState.seed` requires capability state'):
         await capability.for_run(ctx)
     assert await CombinedCapability[None]([CallCounter()]).for_run(ctx) is not None
 
