@@ -80,6 +80,7 @@ from pydantic_ai._utils import (
     fill_run_metadata,
     is_str_dict,
     now_utc,
+    validate_model_response,
 )
 from pydantic_ai._uuid import uuid7
 from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader, lowered_catalog_block_id
@@ -2799,15 +2800,16 @@ async def _add_gate_catalogs(
 async def _get_state(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]], run_context: RunContext[DepsT]
 ) -> tuple[list[StateStatement], set[str]]:
-    """The state the capabilities state this request, and the ids of the capabilities that state any.
+    """The state the capabilities state this request, and the ids of the capabilities whose keys it states in full.
 
     A capability states its state with [`get_state`][pydantic_ai.capabilities.AbstractCapability.get_state], at its
     authority; one that defers loading, or is in a deferred group, isn't asked until it's loaded (`_collect_state`).
     `record_state` records what changed before the hooks, naming each capability as `lowered_block_id` does, so a later
-    run knows whose a key was.
+    run knows whose a key was. The ids are those of the capabilities asked, and of every capability in a deferred tree
+    that isn't loaded, which states nothing: `record_state` withdraws a key of theirs this request doesn't state.
     """
     statements: dict[StateKey, StateStatement] = {}
-    producers: set[str] = set()
+    producers = _unloaded_capability_ids(ctx.deps.root_capability, run_context)
     for source in await ctx.deps.root_capability._collect_state(run_context):  # pyright: ignore[reportPrivateUsage]
         capability = source.capability
         # Stable across runs, unlike the key a run registers a capability with: the records name their producer.
@@ -2821,6 +2823,27 @@ async def _get_state(
         ):
             statements[statement.state_key] = statement
     return list(statements.values()), producers
+
+
+def _unloaded_capability_ids(root: AbstractCapability[Any], run_context: RunContext[DepsT]) -> set[str]:
+    """The `lowered_block_id` of every capability in a tree that defers loading and isn't loaded this request.
+
+    The trees `_collect_state` skips, walked the same way: a container's own children, kept when flattening drops it,
+    so a deferred group's members are its.
+    """
+    unloaded: set[str] = set()
+    pending: list[tuple[AbstractCapability[Any], bool]] = [(root, False)]
+    while pending:
+        capability, skipped = pending.pop()
+        skipped = skipped or not capability._states_now(run_context)  # pyright: ignore[reportPrivateUsage]
+        if skipped:
+            unloaded.add(lowered_block_id(capability))
+        if isinstance(capability, CombinedCapability):
+            sources = capability._instruction_sources  # pyright: ignore[reportPrivateUsage]
+            pending.extend((source, skipped) for source in sources)
+        elif isinstance(capability, WrapperCapability):
+            pending.append((capability.wrapped, skipped))
+    return unloaded
 
 
 def _state_owners(
@@ -3936,6 +3959,15 @@ def _short_circuited_response(task: asyncio.Task[_messages.ModelResponse]) -> _m
         return e.response
 
 
+def _validate_model_request_response_unless_discarded(
+    response: _messages.ModelResponse, *, compaction_only: bool
+) -> _messages.ModelResponse:
+    """Validate `response` unless a compaction-only run discards it without acting on it."""
+    if compaction_only:
+        return response
+    return validate_model_response(response)
+
+
 def _output_submitted(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]]) -> bool:
     return (submission := ctx.deps.run_submission) is not None and submission.status == 'accepted'
 
@@ -4584,6 +4616,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 # The consumer didn't iterate the stream far enough to see the failure.
                 raise error
             self._did_stream = True
+            model_response = validate_model_response(model_response)
             model_response = _stamp_ui_visibility(model_response, wrap_request_context.model_request_parameters)
             replay_sr = CompletedStreamedResponse(
                 model_response,
@@ -4674,6 +4707,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                                     self._record_response_usage(ctx, model_response)
                                 self._append_response(ctx, model_response, record_usage=False)
                             raise
+                        model_response = validate_model_response(model_response)
                     except exceptions.ModelRetry as e:
                         await _settle_pending(_pending, None)
                         self._enforce_usage_limits(ctx, accounted_responses)
@@ -4942,7 +4976,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             verdict.attempt.awaited and verdict.reattempts and response.state != 'interrupted'
         )
         try:
-            return await _after_streamed_model_request(ctx.deps.root_capability, run_context, request_context, response)
+            return validate_model_response(
+                await _after_streamed_model_request(ctx.deps.root_capability, run_context, request_context, response)
+            )
         except exceptions.RetryModelRequest as retry:
             failed.record(request_context, response, start, retry)
             verdict.reject(
@@ -5015,6 +5051,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 return self._end_after_compaction(ctx)
             except exceptions.ModelRetry:
                 raise  # Propagate to outer handler
+            model_response = _validate_model_request_response_unless_discarded(
+                model_response, compaction_only=ctx.deps.compaction_only
+            )
         except exceptions.ModelRetry as e:
             await _settle_pending(state.pending, None)
             self._enforce_usage_limits(ctx, state.accounted_responses)

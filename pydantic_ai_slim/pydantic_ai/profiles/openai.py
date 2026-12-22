@@ -752,6 +752,18 @@ class OpenAIModelProfile(ModelProfile, total=False):
     OpenAI should; for another server that accepts the item, pass
     `profile=OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False)`."""
 
+    openai_responses_background_items_expire: bool
+    """Whether the API deletes a background response's stored items soon after it completes.
+    Default: `False`.
+
+    When enabled, `OpenAIResponsesModel` keeps a background response's empty reasoning item,
+    sends it back by its ID for 5 minutes after the response completed, and after that sends
+    the response without item IDs. `OpenAIProvider` enables it, and it is off for an Azure
+    client. Turning it off drops the empty reasoning item and always sends the response's
+    other items by their IDs, which OpenAI rejects, so only do that for another server that
+    accepts it: `profile=OpenAIModelProfile(openai_responses_background_items_expire=False)`.
+    """
+
     openai_supports_input_token_counting: bool
     """Whether the provider exposes server-side input-token counting (`responses/input_tokens`). Default: `True`.
 

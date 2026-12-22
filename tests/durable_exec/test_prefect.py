@@ -156,6 +156,8 @@ from pydantic_ai.messages import (
     RunInstructionSource,
     ToolResultSource,
     ToolsetInstructionSource,
+    UserSource,
+    _CapabilityInstructionPart,  # pyright: ignore[reportPrivateUsage]
     _PreparedToolsRecord,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import (
@@ -3168,6 +3170,28 @@ def test_cache_policy_keys_answered_by_only_when_set():
 
     assert 'answered_by' not in projected_part(None)
     assert projected_part('alice')['answered_by'] == 'alice'
+
+
+def test_cache_policy_keys_a_lowered_system_prompts_newer_fields_only_when_set():
+    """A lowered system prompt's `dynamic_ref` and `forwarded` stay out of its key while unset, so keys from before
+    they were added are unchanged, and are part of it when set, since `ReinjectSystemPrompt` replaces or removes the
+    part by them.
+
+    A unit test, because the claim is what the cache key is made of.
+    """
+
+    def projected_part(*, dynamic_ref: str | None = None, forwarded: bool = False) -> dict[str, Any]:
+        part = _CapabilityInstructionPart(
+            content=OperatorText('Be brief.'), source=UserSource(), dynamic_ref=dynamic_ref, forwarded=forwarded
+        )
+        [projected] = projected_cache_inputs({'messages': [ModelRequest(parts=[part])]})['messages']
+        return projected['parts'][0]
+
+    unset = projected_part()
+    assert 'dynamic_ref' not in unset
+    assert 'forwarded' not in unset
+    assert projected_part(dynamic_ref='instructions')['dynamic_ref'] == 'instructions'
+    assert projected_part(forwarded=True)['forwarded'] is True
 
 
 def test_cache_policy_excludes_timestamps_on_parts_outside_messages_module():
