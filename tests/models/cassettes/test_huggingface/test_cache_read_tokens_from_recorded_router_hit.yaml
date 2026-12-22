@@ -63,7 +63,7 @@ interactions:
         created: 1797925480
         model: openai/gpt-oss-20b
         provider: Groq
-        system_fingerprint: fp_ce54c53bd5
+        system_fingerprint: scrubbed
         service_tier: flex
         choices:
         - index: 0
