@@ -4418,78 +4418,47 @@ async def test_prompt_cache_key_stream(allow_model_requests: None) -> None:
     assert mock_client.chat_completion_kwargs[-1]['prompt_cache_key'] == 'conv-123'
 
 
-# TODO: replace these tests with recorded ones once a working Mistral API key is available: https://github.com/pydantic/pydantic-ai/issues/19517
-def _watermarking_answer(request: httpx2.Request) -> httpx2.Response:
-    """Answer a chat completion, streaming when the request body asks for it.
-
-    A mock transport stands in for a cassette so the tests assert on the serialized request body the SDK sends.
-    """
-    if json.loads(request.content).get('stream'):
-        chunks = [
-            {
-                'id': 'watermarking-test',
-                'object': 'chat.completion.chunk',
-                'created': 0,
-                'model': 'mistral-small-latest',
-                'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'hello'}, 'finish_reason': None}],
-            },
-            {
-                'id': 'watermarking-test',
-                'object': 'chat.completion.chunk',
-                'created': 0,
-                'model': 'mistral-small-latest',
-                'choices': [{'index': 0, 'delta': {'content': ''}, 'finish_reason': 'stop'}],
-                'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2},
-            },
-        ]
-        body = ''.join(f'data: {json.dumps(chunk)}\n\n' for chunk in chunks) + 'data: [DONE]\n\n'
-        return httpx2.Response(200, content=body, headers={'content-type': 'text/event-stream'})
-    return httpx2.Response(
-        200,
-        json={
-            'id': 'watermarking-test',
-            'object': 'chat.completion',
-            'created': 0,
-            'model': 'mistral-small-latest',
-            'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'hello'}, 'finish_reason': 'stop'}],
-            'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2},
-        },
-    )
-
-
-async def test_watermarking_sent(allow_model_requests: None, request_capture: RequestCapture) -> None:
-    """`mistral_watermarking` serializes as `watermarking: true` in the `/chat/completions` body."""
-    client = request_capture.http_client(transport=httpx2.MockTransport(_watermarking_answer))
-    agent = Agent(MistralModel('mistral-small-latest', provider=MistralProvider(api_key='test', http_client=client)))
+@pytest.mark.vcr()
+async def test_watermarking_sent(
+    allow_model_requests: None, mistral_api_key: str, request_capture: RequestCapture
+) -> None:
+    """`mistral_watermarking` reaches the `/chat/completions` request body when set."""
+    provider = MistralProvider(api_key=mistral_api_key, http_client=request_capture.client)
+    agent = Agent(MistralModel('mistral-small-latest', provider=provider))
 
     result = await agent.run('Say hello.', model_settings=MistralModelSettings(mistral_watermarking=True))
 
-    assert result.output == 'hello'
+    assert result.output
     assert request_capture.body('/chat/completions')['watermarking'] is True
 
 
-async def test_watermarking_unset_without_config(allow_model_requests: None, request_capture: RequestCapture) -> None:
+@pytest.mark.vcr()
+async def test_watermarking_unset_without_config(
+    allow_model_requests: None, mistral_api_key: str, request_capture: RequestCapture
+) -> None:
     """Without `mistral_watermarking`, the request body has no `watermarking` key."""
-    client = request_capture.http_client(transport=httpx2.MockTransport(_watermarking_answer))
-    agent = Agent(MistralModel('mistral-small-latest', provider=MistralProvider(api_key='test', http_client=client)))
+    provider = MistralProvider(api_key=mistral_api_key, http_client=request_capture.client)
+    agent = Agent(MistralModel('mistral-small-latest', provider=provider))
 
     result = await agent.run('Say hello.')
 
-    assert result.output == 'hello'
+    assert result.output
     assert 'watermarking' not in request_capture.body('/chat/completions')
 
 
-async def test_watermarking_stream(allow_model_requests: None, request_capture: RequestCapture) -> None:
-    """`mistral_watermarking` serializes on streaming requests when set, and is absent when unset."""
-    client = request_capture.http_client(transport=httpx2.MockTransport(_watermarking_answer))
-    agent = Agent(MistralModel('mistral-small-latest', provider=MistralProvider(api_key='test', http_client=client)))
+@pytest.mark.vcr()
+async def test_watermarking_stream(
+    allow_model_requests: None, mistral_api_key: str, request_capture: RequestCapture
+) -> None:
+    """`mistral_watermarking` reaches streaming requests when set, and is absent when unset."""
+    provider = MistralProvider(api_key=mistral_api_key, http_client=request_capture.client)
+    agent = Agent(MistralModel('mistral-small-latest', provider=provider))
 
     async with agent.run_stream('Say hello.') as result:
         await result.get_output()
     async with agent.run_stream('Say hello.', model_settings=MistralModelSettings(mistral_watermarking=True)) as result:
-        text = await result.get_output()
+        await result.get_output()
 
-    assert text == 'hello'
     bodies = request_capture.bodies('/chat/completions')
     assert 'watermarking' not in bodies[0]
     assert bodies[1]['watermarking'] is True
