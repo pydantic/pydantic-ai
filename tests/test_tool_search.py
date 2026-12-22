@@ -4495,8 +4495,9 @@ async def test_openai_replays_legacy_tool_search_history_call_only(
 async def test_openai_hosted_tool_search_replay_key_follows_provider_profile() -> None:
     """Each real route replays a hosted search under its own profile's key.
 
-    `OpenAIProvider` (custom `base_url` and the Gateway's OpenAI route included) sends `paths`;
-    an Azure client on `OpenAIProvider`, `AzureProvider`, Doubleword and Codex send `queries`.
+    `OpenAIProvider` and the Gateway's OpenAI route send `paths`; an Azure client on
+    `OpenAIProvider`, `AzureProvider`, `OpenAIProvider(base_url=...)` with
+    `AzureProvider.model_profile`, Doubleword and Codex send `queries`.
     Checked through the mapper on each route's own hosted response because no recording covers
     most of these surfaces.
     """
