@@ -1407,30 +1407,26 @@ class ClaudeCodeTransport(httpx2.AsyncBaseTransport):
         session, kept = await self.sessions.open(
             conversation_id, body, midturn_system_text_count=midturn_system_text_count
         )
-        needs_replay = False
         try:
-            try:
-                first, error = await _first_events(session)
-            except ClaudeSDKError as e:
-                first, error = [], _error_response(500, 'api_error', f'Claude Code failed: {e}')
-            if error is not None:
-                session.broken = True
-                await self.sessions.release(session, kept=kept)
-                return error
-            if session.pending_additional_context is not None:
-                # The post-tool hook never consumed the pending context (for example, a hook timeout or an older
-                # Claude Code binary without `PostToolUseFailure`). Discard this response before streaming it and
-                # replay into a fresh session outside this `try` block so a replay failure cannot double-release.
-                # (`drop_unpaired_native_tool_calls` strips unpaired external/web-search calls whenever text accompanies
-                # `tool_result`, so `session.pending_results` is empty here.)
-                needs_replay = True
-                session.broken = True
-                await self.sessions.release(session, kept=kept)
+            first, error = await _first_events(session)
+        except ClaudeSDKError as e:
+            first, error = [], _error_response(500, 'api_error', f'Claude Code failed: {e}')
         except BaseException:
             session.broken = True
             await self.sessions.release(session, kept=kept)
             raise
-        if needs_replay:
+        if error is not None:
+            session.broken = True
+            await self.sessions.release(session, kept=kept)
+            return error
+        if session.pending_additional_context is not None:
+            # The post-tool hook never consumed the pending context (for example, a hook timeout or an older
+            # Claude Code binary without `PostToolUseFailure`). Discard this response before streaming it and
+            # replay into a fresh session so the instruction is never silently dropped.
+            # (`drop_unpaired_native_tool_calls` strips unpaired external/web-search calls whenever text accompanies
+            # `tool_result`, so `session.pending_results` is empty here.)
+            session.broken = True
+            await self.sessions.release(session, kept=kept)
             return await self._start_turn(conversation_id, body, midturn_system_text_count=0)
         return session, kept, first
 
