@@ -38,6 +38,7 @@ from pydantic_ai.messages import (
     RetryFeedbackPart,
     RetryInfo,
     SpeechPart,
+    StatePart,
     StructuredContent,
     SystemPromptPart,
     TextPart,
@@ -119,6 +120,50 @@ def test_each_element_says_who_it_speaks_for() -> None:
         == '<history_entry role="data" step="1" authority="none" kind="test_history_data.report">report</history_entry>'
     )
     assert lines[-1] == '<history_entry role="summary" step="1" authority="none">summary</history_entry>'
+
+
+def test_a_statement_of_state_carries_its_key_and_a_replaced_rewrite_value_is_left_out() -> None:
+    """Each statement is rendered with its `key`, and a withdrawal says so, as the model's frame does.
+
+    A value of an `on_change='rewrite'` key that a later statement replaces is never sent to the model, so the reader
+    isn't shown it either.
+    """
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                StatePart(key='cart', content='["apple"]', source=UserSource()),
+                StatePart(key='secret', content='v1', on_change='rewrite', source=UserSource()),
+                StatePart(key='budget', content='5 left', source=OperatorSource()),
+                UserPromptPart('hi'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(
+            parts=[
+                StatePart(key='cart', content='', withdrawn=True, source=UserSource()),
+                StatePart(key='secret', content='v2', on_change='rewrite', source=UserSource()),
+                UserPromptPart('again'),
+            ]
+        ),
+    ]
+
+    assert render_history_as_data(messages, tag=ENTRY, include_system=True).split('\n') == [
+        '<history_entry role="data" step="0" authority="user" kind="pydantic_ai.state" key="cart">'
+        '["apple"]</history_entry>',
+        '<history_entry role="system" step="0" authority="operator" key="budget">5 left</history_entry>',
+        '<history_entry role="user" step="0" authority="user">hi</history_entry>',
+        '<history_entry role="assistant" step="1">ok</history_entry>',
+        '<history_entry role="data" step="1" authority="user" kind="pydantic_ai.state" key="cart" change="withdrawn">'
+        '</history_entry>',
+        '<history_entry role="data" step="1" authority="user" kind="pydantic_ai.state" key="secret">v2</history_entry>',
+        '<history_entry role="user" step="1" authority="user">again</history_entry>',
+    ]
+    assert not rendered_history_exceeds(
+        messages,
+        tag=ENTRY,
+        describe=None,
+        limit=len(render_history_as_data(messages, tag=ENTRY)),
+    )
 
 
 def test_system_prompts_and_reasoning_are_left_out_unless_asked_for() -> None:

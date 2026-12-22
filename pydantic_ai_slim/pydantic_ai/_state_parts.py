@@ -927,8 +927,9 @@ def _is_statement(part: ModelRequestPart, record_ids: Collection[str]) -> bool:
 def drop_rewritten_state(messages: list[ModelMessage]) -> list[ModelMessage]:
     """`messages` without the statements of `on_change='rewrite'` keys that `project_state` leaves out.
 
-    For a realtime session's seeded history, which sends every other statement in full: a rewrite key's earlier values
-    are never sent, and neither is its withdrawal.
+    For a realtime session's seeded history, which sends every other statement in full, and for a history rendered as
+    data for another model to read (`render_history_as_data`): a rewrite key's earlier values are never sent, and
+    neither is its withdrawal.
     """
     messages = _revive_unknown_state(messages)
     if not has_state_parts(messages):

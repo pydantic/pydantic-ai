@@ -11,6 +11,7 @@ from typing import Literal, get_args
 from ._capability_parts import effective_authority
 from ._file_descriptions import file_identity, recorded_file_descriptions
 from ._framing import DataTag, RegisteredTag, neutralize_json_tags, neutralize_tags, refuse_framework_tag, wrap as _wrap
+from ._state_parts import drop_rewritten_state
 from .exceptions import UserError
 from .messages import (
     AudioUrl,
@@ -32,6 +33,7 @@ from .messages import (
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
+    StatePart,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -131,7 +133,9 @@ def render_history_as_data(
 
     Each element is `tag`, with the part's `role` (`user`, `assistant`, `tool_call`, `tool_return`, `retry`,
     `summary`, `data` or `system`) and the `authority` it reaches a model with as attributes, plus the `tool` and
-    `call_id` of a tool part, a tool return's `outcome`, a retry's `cause` and a capability part's `kind`. The body is
+    `call_id` of a tool part, a tool return's `outcome`, a retry's `cause`, a capability part's `kind`, and a statement
+    of state's `key`, with `change="withdrawn"` on a withdrawal. A statement of an `on_change='rewrite'` key that a
+    later one replaces is left out, as the model is only sent the latest. The body is
     escaped with [`wrap`][pydantic_ai.framing.wrap] as written, so no part's text can end its element, open another or
     speak in the application's voice, and a line in it that looks like another message stays inside its element.
     A file attached to a user prompt is never sent: the description or text of it that
@@ -250,8 +254,11 @@ def _iter_elements(
     early, such as `rendered_history_exceeds`, renders no more elements than it consumes.
     """
     descriptions = _file_descriptions(messages)
+    # Statements of `on_change='rewrite'` keys the model isn't sent stay out, so the reader isn't shown a value the
+    # application kept from the model. One message for each of `messages`, so the indices still name the originals.
+    shown = drop_rewritten_state(list(messages))
     step = 0
-    for index, message in enumerate(messages):
+    for index, message in enumerate(shown):
         if isinstance(message, ModelResponse):
             step += 1
         for part in message.parts:
@@ -723,11 +730,22 @@ def _describe_capability(
     if part.scope == 'request':
         return None
     text = _text(part.model_content())
+    state = _state_attributes(part)
     if base['authority'] == 'operator':
-        return ('system', text, base) if include_system else None
+        return ('system', text, {**base, **state}) if include_system else None
     # Who wrote it is not the authority the capability's ceiling sends it at: only the user's own source is the user's.
     written = base if isinstance(part.source, UserSource) else {**base, 'authority': 'none'}
-    return 'data', text, {**written, 'kind': part.kind}
+    return 'data', text, {**written, 'kind': part.kind, **state}
+
+
+def _state_attributes(part: CapabilityPart) -> dict[str, str | None]:
+    """A statement of state's `key`, and `change="withdrawn"` on a withdrawal, as the model's frame carries them.
+
+    Without them, statements of different keys read alike, and a withdrawal is an empty element that withdraws nothing.
+    """
+    if not isinstance(part, StatePart):
+        return {}
+    return {'key': part.key, 'change': 'withdrawn' if part.withdrawn else None}
 
 
 def _cut(text: str, max_chars: int) -> str:
