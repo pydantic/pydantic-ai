@@ -193,6 +193,12 @@ def test_account_id_is_scrubbed_from_responses_only():
     request = before_record_request(_request(body=b'{"user_id":"pydantic-ai-test-user"}', **json_headers))
     assert request.body is not None
     assert json.loads(request.body) == {'user_id': 'pydantic-ai-test-user'}
+
+
+def test_system_fingerprint_is_scrubbed_from_responses_only():
+    """`system_fingerprint` identifies the serving backend build, so responses blank it in JSON and event
+    streams while requests keep it."""
+    json_headers = {'content-type': 'application/json'}
     fingerprint_response = before_record_response(
         _response(body=b'{"system_fingerprint":"fp_synthetic"}', **json_headers)
     )
@@ -203,13 +209,13 @@ def test_account_id_is_scrubbed_from_responses_only():
     assert json.loads(fingerprint_request.body) == {'system_fingerprint': 'fp_synthetic'}
     fingerprint_stream = before_record_response(
         _response(
-            body=b'data: {"system_fingerprint":"fp_synthetic","choices":[]}\n\ndata: [DONE]\n\n',
+            body=b'data: {"system_fingerprint":"fp_synthetic","choices":[]}\n\ndata: ["fp_synthetic"]\n\ndata: [DONE]\n\n',
             **{'content-type': 'text/event-stream'},
         )
     )
     assert fingerprint_stream.body is not None
-    assert b'fp_synthetic' not in fingerprint_stream.body
     assert b'"system_fingerprint": "scrubbed"' in fingerprint_stream.body
+    assert b'data: ["fp_synthetic"]' in fingerprint_stream.body
     assert fingerprint_stream.body.endswith(b'data: [DONE]\n\n')
 
 
