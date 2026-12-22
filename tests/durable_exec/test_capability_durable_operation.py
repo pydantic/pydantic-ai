@@ -27,7 +27,6 @@ from inline_snapshot import snapshot
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import Agent, AgentStreamEvent, FinalResultEvent, ModelMessage, ModelSettings
-from pydantic_ai._model_request_attempts import response_end_event
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import AbstractAgent, AgentRunResult
 from pydantic_ai.capabilities import (
@@ -1012,29 +1011,25 @@ async def test_durable_stream_replay_classifies_a_failed_stream_as_the_unit_prep
     assert durable == snapshot(['final_result'])
 
 
-async def test_durable_unit_end_event_response_carries_the_model_id_the_run_records(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The unit builds its end event's response itself, so it carries the `model_id` the run records in history."""
+async def test_durable_unit_end_event_response_carries_the_model_id_the_run_records() -> None:
+    """The unit builds its end event's response itself, so it carries the `model_id` the run records in history.
+
+    The run adds no boundary events of its own around a stream a durable unit already sent, so the end event the
+    `event_stream_handler` gets is the unit's.
+    """
 
     async def stream_hello(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         yield 'hello'
 
-    unit_ends: list[ModelResponseEndEvent] = []
-    build_end = response_end_event
-
-    def capture_end(*args: Any, **kwargs: Any) -> ModelResponseEndEvent:
-        unit_ends.append(end := build_end(*args, **kwargs))
-        return end
-
-    monkeypatch.setattr('pydantic_ai.durable_exec._base.response_end_event', capture_end)
     agent = Agent(
         FunctionModel(stream_function=stream_hello), name='durability_end_event', capabilities=[RecordingDurability()]
     )
+    unit_ends: list[ModelResponseEndEvent] = []
 
     async def handler(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
-        async for _ in stream:
-            pass
+        async for event in stream:
+            if isinstance(event, ModelResponseEndEvent):
+                unit_ends.append(event)
 
     result = await agent.run('hello', event_stream_handler=handler)
 

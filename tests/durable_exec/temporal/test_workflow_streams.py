@@ -2153,7 +2153,7 @@ async def test_a_retried_activity_closes_the_previous_execution_as_superseded(cl
         assert await handle.result() == 'Hello'
         history = await handle.fetch_history()
 
-    run_id = cast(AgentRunResultEvent[str], received.pop()).result.run_id
+    run_id = received.pop().result.run_id
     first = ModelResponseOrigin(run_id=run_id, run_step=1)
     second = ModelResponseOrigin(run_id=run_id, run_step=1, execution_attempt=2)
     assert received == snapshot(

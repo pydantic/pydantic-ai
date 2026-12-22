@@ -18323,6 +18323,9 @@ async def test_replaced_response_answers_its_tool_calls_and_streams_its_replacem
     On SDK v6 it gets a `tool-input-error`; on v5, which has no `tool-input-error`, it stays unannounced, as announcing
     it would have the client run it. The replacement then streams as a step of its own.
     https://github.com/pydantic/pydantic-ai/issues/13260
+
+    Not a VCR test: a hook stopping the stream mid-response is driven by the test, which no provider recording
+    replays.
     """
     first_chunk_sent = asyncio.Event()
 
@@ -18411,6 +18414,8 @@ async def test_output_retry_streams_each_response_as_its_own_step():
 
     Before response start events, both responses streamed inside a single `start-step`/`finish-step` pair, as no
     tool turn separated them. https://github.com/pydantic/pydantic-ai/issues/12829
+
+    Not a VCR test: the output validator's rejection is the test's, and the claim is the adapter's step framing.
     """
 
     async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -18486,6 +18491,9 @@ async def test_a_response_that_does_not_complete_closes_its_tool_call(
     The successor of a superseded response streams the same call again, so answering it would duplicate its result.
     SDK v5 has no `tool-input-error`, and announcing the call to answer it would have the client run it, so on v5 the
     failed response's call stays unannounced.
+
+    Not a VCR test: the events are synthesized, as no provider response ends as `failed` or `superseded` on
+    demand.
     """
     events = _boundary_events(status)
 
@@ -18543,7 +18551,10 @@ async def test_a_response_that_does_not_complete_closes_its_tool_call(
 
 
 async def test_a_failed_response_closes_its_output_tool_call():
-    """A failed response's output tool call is closed as the output tool it is, on SDK v6, as the run never runs it."""
+    """A failed response's output tool call is closed as the output tool it is, on SDK v6, as the run never runs it.
+
+    Not a VCR test: the events are synthesized, as no provider response fails after an output tool call on demand.
+    """
     origin = ModelResponseOrigin(run_id='run', run_step=1)
     call = ToolCallPart(tool_name='final_result', args='{"city": "Paris"}', tool_call_id='call-1')
 
