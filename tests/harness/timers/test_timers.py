@@ -43,6 +43,7 @@ from pydantic_ai_harness import Timers
 from pydantic_ai_harness.timers import TimerFiredPart, TimerRegistry
 from pydantic_ai_harness.timers._timers import bind_timer_run
 from pydantic_graph import End
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._recording_durability import RecordingDurability
 from tests.harness.conftest import IsStr
 
@@ -928,7 +929,7 @@ async def test_a_wakeup_a_bound_run_no_longer_takes_waits_for_the_next_run() -> 
             track=lambda record: None,
         ):
             registry.schedule(prompt='check', delay_seconds=0)
-            with anyio.fail_after(5):
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 while registry.has_active():
                     await anyio.lowlevel.checkpoint()
         assert woken == [None]
