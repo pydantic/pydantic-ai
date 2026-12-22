@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, AgentRunResult, CancellationToken, ToolKind, ToolOutput
-from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, WrapModelRequestHandler
+from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, ToolSearch, WrapModelRequestHandler
 from pydantic_ai.conversation import ConversationTypeAdapter
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, SkipModelRequest, ToolFailed
 from pydantic_ai.messages import (
@@ -2165,6 +2165,48 @@ async def test_a_repeated_private_reveal_is_pruned_to_the_new_tools(protocol: Pr
 
 
 @pytest.mark.moves_cache_prefix(reason='the run loads a capability and then unloads it')
+@pytest.mark.parametrize('protocol', PROTOCOLS)
+async def test_a_private_tool_revealed_by_load_capability_stays_out_of_a_dump(protocol: ProtocolName):
+    """A capability the model loads stamps its `'private'` tool on the reveal, though its definition isn't prepared yet."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if not any(part.tool_name == 'load_capability' for part in returns):
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'example'}, tool_call_id='load-1')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain(ui_visibility='private')
+    def secret_tool() -> str:
+        return SECRET  # pragma: no cover
+
+    @toolset.tool_plain
+    def gadget() -> str:
+        return 'gadget'  # pragma: no cover
+
+    example = Capability[None](id='example', description='Example capability.', defer_loading=True, toolsets=[toolset])
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[example, ToolSearch()])
+
+    result = await agent.run('Use the example tools.')
+
+    reveals = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert reveals == [
+        ToolAvailabilityDeltaPart(
+            tools_added=['gadget', 'secret_tool'], _private_tools=['secret_tool'], tool_call_id='load-1'
+        )
+    ]
+    dumped = dump(protocol, result.all_messages())
+    assert 'secret_tool' not in dumped
+    assert SECRET not in dumped
+    assert dumped.count('gadget') == 1
+
+
 @pytest.mark.parametrize('protocol', PROTOCOLS)
 async def test_private_tool_of_an_unloaded_capability_stays_out_of_the_client_payloads(protocol: ProtocolName):
     """An unloaded capability's record keeps its tools' definitions, so a dump knows a `'private'` one never called."""

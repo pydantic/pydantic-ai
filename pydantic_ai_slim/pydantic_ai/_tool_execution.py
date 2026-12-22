@@ -1395,6 +1395,29 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             ]
         return tool_parts, user_content
 
+    async def _private_of_revealed(self, revealed: list[str], activating_capability_id: str | None) -> list[str]:
+        """Which of `revealed` tools are `'private'`, for the reveal's stamp.
+
+        A load's tools aren't in this step's prepared set yet, so look them up as the next step will see them,
+        with the activating capability loaded.
+        """
+        defs = {name: tool.tool_def for name, tool in (self.tool_manager.tools or {}).items()}
+        if any(name not in defs for name in revealed) and self.tool_manager.ctx is not None:
+            ctx = self.tool_manager.ctx
+            if activating_capability_id is not None:
+                ctx = dataclasses.replace(
+                    ctx,
+                    loaded_capability_ids={*ctx.loaded_capability_ids, activating_capability_id},
+                )
+            defs.update(
+                {name: tool.tool_def for name, tool in (await self.tool_manager.toolset.get_tools(ctx)).items()}
+            )
+        return [
+            name
+            for name in revealed
+            if (tool_def := defs.get(name)) is not None and tool_def.ui_visibility == 'private'
+        ]
+
     async def _call_tool(
         self,
         tool_call: ValidatedToolCall[DepsT] | _messages.ToolCallPart,
@@ -1474,24 +1497,20 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         parts: _FunctionCallParts = [return_part]
         if tools:
             narrowed_call = _messages.ToolCallPart.narrow_type(call)
+            activating_capability_id = (
+                narrowed_call.capability_id if isinstance(narrowed_call, LoadCapabilityCallPart) else None
+            )
             _reject_unloaded_capability_reveals(
                 tools,
                 self.tool_manager,
-                activating_capability_id=(
-                    narrowed_call.capability_id if isinstance(narrowed_call, LoadCapabilityCallPart) else None
-                ),
+                activating_capability_id=activating_capability_id,
             )
             # Only call-level dedupe here: cross-call dedupe and `discovered_tool_names`
             # bookkeeping happen at assembly time in emitted history order, via
             # `_prune_duplicate_tool_reveals` — parallel siblings complete in scheduler order,
             # and the first call to name a tool in *history* must own its reveal.
             revealed = list(dict.fromkeys(tools))
-            private = [
-                name
-                for name in revealed
-                if (tool_def := self.tool_manager.get_tool_def(name)) is not None
-                and tool_def.ui_visibility == 'private'
-            ]
+            private = await self._private_of_revealed(revealed, activating_capability_id)
             parts.append(
                 _messages.ToolAvailabilityDeltaPart(
                     tools_added=revealed, _private_tools=private, tool_call_id=call.tool_call_id
