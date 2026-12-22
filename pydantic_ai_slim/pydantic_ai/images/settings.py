@@ -92,7 +92,7 @@ class ImageGenerationSettings(TypedDict, total=False):
     """
 
     extra_body: Mapping[str, object] | None
-    """Extra body to send to the model. `None` is the same as omitting it.
+    """Extra body to send to the model. `None` sends no extra body.
 
     This follows the existing `ModelSettings` and `EmbeddingSettings` escape-hatch pattern.
     Prefer provider-prefixed typed settings when a setting is part of the supported public API.
