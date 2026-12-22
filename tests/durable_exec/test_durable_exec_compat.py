@@ -1949,7 +1949,7 @@ async def test_tool_return_with_non_user_content_payload_golden() -> None:
         assert unwrap_recorded_tool_call_result(recorded) == _mixed_content_tool()
 
     # The whole-content forms record under the same variant, with the value kept as returned.
-    whole_content_cases: list[tuple[ToolReturn[Any], dict[str, Any]]] = [
+    whole_content_cases: list[tuple[ToolReturn[str], dict[str, Any]]] = [
         (
             ToolReturn('ok', content=cast(Any, {'x': 1})),
             {
