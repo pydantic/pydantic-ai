@@ -610,6 +610,10 @@ def test_json_schema_test_data_min_properties():
 
 
 def test_json_schema_test_data_min_properties_property_names():
+    """Generator-level: pins the exact keys the `minProperties` fill adds, which a VCR test would not assert.
+
+    The public-API path is covered by `test_testmodel_output_dict_literal_minlen_propertynames_valid`.
+    """
     schema: JsonSchema = {
         'type': 'object',
         'minProperties': 2,
@@ -620,7 +624,11 @@ def test_json_schema_test_data_min_properties_property_names():
 
 
 def test_json_schema_test_data_min_properties_property_names_exhausted():
-    """`propertyNames` with fewer keys than `minProperties` stops at the last key it can generate."""
+    """`propertyNames` with fewer keys than `minProperties` stops at the last key it can generate.
+
+    Generator-level: through the public API this run only exhausts retries, so the stopping behavior itself
+    is pinned here rather than in a VCR test.
+    """
     schema: JsonSchema = {
         'type': 'object',
         'minProperties': 2,
@@ -634,6 +642,9 @@ def test_json_schema_test_data_min_properties_property_names_min_length_zero():
     """`minLength: 0` in `propertyNames` still generates distinct keys until `minProperties` holds.
 
     The zero bound counts however the key schema reaches it: directly, through a `$ref`, or through `allOf`.
+
+    Generator-level: the `$ref` and `allOf` key schemas are hand-written JSON Schema no Pydantic dict type
+    emits, so no public-API or VCR test reaches them.
     """
     cases: list[JsonSchema] = [
         {
@@ -673,6 +684,9 @@ def test_json_schema_test_data_property_names_unsupported_keyword_keeps_legacy_k
     That covers a keyword generation ignores (`pattern`, `not`), directly or through a `$ref`, and a `$ref`
     that does not resolve. The legacy key satisfies these schemas, where the generated one-character key
     would not, so a run that passed before must not newly crash.
+
+    Generator-level: these hand-written schemas cannot come from a Pydantic model or a provider exchange, so
+    no public-API or VCR test reaches them.
     """
     cases: list[JsonSchema] = [
         {
@@ -1702,6 +1716,11 @@ def _keywords(schema: Subschema) -> Iterator[str]:
 def test_testmodel_output_dict_propertynames_valid(output_type: TypeForm[object], expected: object):
     result = Agent(TestModel(), output_type=output_type).run_sync('hello')
     assert result.output == expected
+
+
+def test_testmodel_output_dict_literal_minlen_propertynames_valid():
+    result = Agent(TestModel(), output_type=Annotated[dict[Literal['r', 'b'], int], MinLen(2)]).run_sync('hello')
+    assert result.output == {'r': 0, 'b': 0}
 
 
 def test_testmodel_tool_argument_dict_enum_propertynames_valid():
