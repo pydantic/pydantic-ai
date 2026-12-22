@@ -61,7 +61,7 @@ def ops_status() -> str:
     return 'All clear.'
 
 
-def refund_status(order_id: str) -> str:
+def refund_status(order_id: str) -> str:  # pragma: no cover
     """Look up the refund status for an order."""
     return f'{order_id}: refunded'
 
@@ -455,7 +455,7 @@ async def test_dropping_a_clients_load_a_later_step_registers_keeps_the_new_mess
     ]
     script = Script([])
     ops = DynamicCapability[None](lambda ctx: _ops() if ctx.run_step >= 1 else None, per_run_step=True)
-    agent = Agent(FunctionModel(script), output_type=_Answer, capabilities=[_refunds(), ops])
+    agent = Agent(FunctionModel(script), deps_type=type(None), output_type=_Answer, capabilities=[_refunds(), ops])
     history = sanitize_messages(client_messages, resolved_tool_call_ids=['answer'])
     result = await agent.run(message_history=history)
 
@@ -693,7 +693,9 @@ async def test_a_compaction_in_a_response_keeps_a_clients_load_from_counting_as_
         parts=[CompactionPart(content='Summary.'), ToolCallPart('ops_status', tool_call_id='status')]
     )
     responses = iter([compacting, ModelResponse(parts=[TextPart('Done.')])])
-    agent = Agent(FunctionModel(lambda _messages, _info: next(responses)), capabilities=[loadable])
+    agent = Agent(
+        FunctionModel(lambda _messages, _info: next(responses)), deps_type=type(None), capabilities=[loadable]
+    )
     first = await agent.run('Status?', message_history=sanitize_messages(client_messages))
     history = first.all_messages()
 
@@ -748,7 +750,9 @@ async def test_a_clients_load_recorded_again_ahead_of_a_resumed_request_is_not_a
     loadable.model_loadable = True
     capabilities: list[AbstractCapability[None]] = [loadable, *([_DropFirstMessage()] if drop_first else [])]
     model = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('Done.')]))
-    result = await Agent(model, capabilities=capabilities).run(message_history=sanitize_messages(client_messages))
+    result = await Agent(model, deps_type=type(None), capabilities=capabilities).run(
+        message_history=sanitize_messages(client_messages)
+    )
 
     messages = result.conversation.messages
     assert _records(messages[2:3]) == [CapabilityLoadDeltaPart(loaded=['ops'])]

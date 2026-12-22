@@ -538,7 +538,7 @@ async def test_a_client_reveal_a_compaction_in_a_response_records_again_is_still
 
     def agent(model: FunctionModel) -> Agent[None, str]:
         refunds = Capability[None](id='refunds', tools=[refund_status], defer_loading=True)
-        return Agent(model, capabilities=[refunds])
+        return Agent(model, deps_type=type(None), capabilities=[refunds])
 
     client_messages: list[ModelMessage] = [
         ModelRequest(

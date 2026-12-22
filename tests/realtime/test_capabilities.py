@@ -710,7 +710,7 @@ async def test_a_clients_load_of_a_host_only_capability_is_dropped_from_the_seed
         defer_loading = True
         model_loadable = False
 
-        def get_instructions(self) -> str | None:
+        def get_instructions(self) -> str | None:  # pragma: no cover
             return 'Follow the runbook.'
 
     client_messages: list[ModelMessage] = [
@@ -727,7 +727,10 @@ async def test_a_clients_load_of_a_host_only_capability_is_dropped_from_the_seed
 
     model = _RecordingModel()
     await _drain(
-        Agent(instructions='Be helpful.'), model, capabilities=[Ops()], message_history=sanitize_messages(client_messages)
+        Agent(instructions='Be helpful.'),
+        model,
+        capabilities=[Ops()],
+        message_history=sanitize_messages(client_messages),
     )
 
     assert model.instructions == 'Be helpful.'
