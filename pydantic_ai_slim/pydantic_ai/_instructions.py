@@ -1071,9 +1071,8 @@ def update_instruction_history(
 
     recorded = _recorded_instruction_values(messages, baseline) if baseline is not None else None
     if instructions is None:
-        # Unset parts preserve the recorded request text and end the window, so its old changes stop applying. A
-        # window with no blocks and no changes has nothing to end.
-        if baseline is not None and (baseline.instructions or recorded != {}):
+        # Unset parts preserve the recorded request text and end the window, so its old changes stop applying.
+        if _has_window_to_end(baseline, recorded):
             _record_baseline(targets, [])
         return None
     loaded = LoadedInstructionValues.of(messages).values
@@ -1093,7 +1092,7 @@ def update_instruction_history(
     elif any(part.on_change == 'append' for part in normalized):
         baseline = _open_window(targets, normalized, loaded)
     else:
-        if baseline is not None:
+        if _has_window_to_end(baseline, recorded):
             # Nothing appends any more, so only end the window its blocks' old changes belong to.
             _record_baseline(targets, [])
         return normalized
@@ -1103,6 +1102,13 @@ def update_instruction_history(
     for target in targets:
         target.instructions = InstructionPart.join(prefix)
     return prefix
+
+
+def _has_window_to_end(
+    baseline: InstructionBaselinePart | None, recorded: Mapping[InstructionId, str | None] | None
+) -> bool:
+    """Whether there's a window to end: a window with no blocks and no changes has nothing to end."""
+    return baseline is not None and (bool(baseline.instructions) or recorded != {})
 
 
 def _stays_in_window(

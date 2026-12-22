@@ -910,6 +910,18 @@ async def test_instruction_updates_empty_rewrite_part_removes_its_block():
     assert request.instructions == 'Base'
 
 
+async def test_instruction_updates_empty_window_records_its_baseline_once():
+    """A window left with no blocks records its empty baseline once, not again on each later or resumed request."""
+    agent = _state_agent()
+    result = await agent.run('Hi', deps=InstructionPart(content='A', on_change='append'))
+    empty = InstructionPart(content='', on_change='rewrite')
+    requests: list[ModelMessage] = []
+    for prompt in ['Again', 'Once more', 'And again']:
+        result = await agent.run(prompt, message_history=result.all_messages(), deps=empty)
+        requests.extend(message for message in result.new_messages() if isinstance(message, ModelRequest))
+    assert [baseline_of(request) for request in requests] == snapshot([[], None, None])
+
+
 @pytest.mark.parametrize(
     'deps',
     [
