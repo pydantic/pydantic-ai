@@ -5845,6 +5845,9 @@ class CompactionSurvival:
     - `'run'`: until the run that recorded it ends. A compaction in a later run drops it like any other part, so a
       capability whose part describes the current run, like the files it loaded for it, records it again in the run
       that needs it.
+
+    The Pydantic AI Harness compaction strategies don't apply `'run'` yet, and keep such a part in later runs too
+    ([#19612](https://github.com/pydantic/pydantic-ai/issues/19612)).
     """
 
     __repr__ = _utils.dataclasses_no_defaults_repr
