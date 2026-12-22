@@ -241,6 +241,8 @@ Calling the `load_capability` tool reveals capability behavior between requests.
 
 If the agent does not already expose `load_capability`, passing the first deferred capability via `capabilities=` on a later run adds that tool and changes the prompt prefix once.
 
+Lowering a deferred capability's authority mid-conversation, such as an MCP server an application no longer trusts, also changes the prompt prefix once: the catalog in the instructions drops the capability's entry, which goes out as framed data from then on, so the description the application vouched for isn't sent again. See [Instructions below operator authority](custom.md#lowered-instructions).
+
 On OpenAI Responses models before GPT-5.6, a request whose `tool_choice` names a revealed tool declares it in `tools` and misses the cache; see [Prompt caching implications](../tools-advanced.md#tool-choice-caching). With `openai_previous_response_id` or `openai_conversation_id` set, the tool stays out of `tools` and the API rejects the request; see [Tool Choice](../tools-advanced.md#tool-choice).
 
 The tool name `pydantic_ai_deferred_tools` is reserved in runs with a deferred capability, on every provider: a tool with that name raises a [`UserError`][pydantic_ai.exceptions.UserError].
