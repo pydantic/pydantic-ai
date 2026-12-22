@@ -285,7 +285,6 @@ class Memory(AbstractCapability[AgentDepsT]):
             self._note_run_start(ctx)
 
     def _note_run_start(self, ctx: RunContext[AgentDepsT]) -> None:
-        self._run_noted = True
         store, scope = self._resolved_scope if self._resolved_scope is not None else self._resolve_scope(ctx)
         self._run_continues = _continues_earlier_work(ctx)
         # The latest snapshot recorded in the history the run starts with, before any compaction hook runs, so a run
@@ -301,6 +300,8 @@ class Memory(AbstractCapability[AgentDepsT]):
                 "to this run. Attach one, such as `LocalWorkspace('.')`, or pass "
                 '`FileMemoryStore(..., workspace=LocalWorkspaceBackend(...))` to keep them somewhere else.'
             )
+        # Only once it succeeded: a failed load by the model is retried, and must note the run's start again.
+        self._run_noted = True
 
     def resolve_scope(self, ctx: RunContext[AgentDepsT]) -> tuple[MemoryStore, str]:
         """Return the cached run scope, or resolve one for direct toolset use.
