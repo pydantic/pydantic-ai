@@ -4,7 +4,7 @@ from __future__ import annotations as _annotations
 
 import re
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Set as AbstractSet
 from typing import TYPE_CHECKING, Protocol, cast
 
 import pydantic_core
@@ -475,12 +475,19 @@ Anthropic's `tools.0.input_schema.properties.name`), or a `tool_choice` never ma
 """
 
 
-def invalid_tool_name_hint(status_code: int, message: object, tool_defs: Mapping[str, ToolDefinition]) -> str | None:
+def invalid_tool_name_hint(
+    status_code: int,
+    message: object,
+    tool_defs: Mapping[str, ToolDefinition],
+    url_derived_toolset_ids: AbstractSet[str] | None = None,
+) -> str | None:
     """A hint naming a request's tools whose names a provider rejected as outside `[a-zA-Z0-9_-]`, if it did.
 
     `message` is the provider's error message and `tool_defs` the request's tool definitions. The hint names each
     offending tool, its `toolset_id` when set, and how to rename it. It's `None` unless the status is 400, the
-    message points at a tool definition's name field, and a tool in the request has such a name.
+    message points at a tool definition's name field, and a tool in the request has such a name. Toolset ids
+    derived from an MCP server's URL are never named: they identify a private endpoint, like everywhere else the
+    library masks them.
     """
     if status_code != 400 or not isinstance(message, str) or not _TOOL_DEFINITION_NAME_FIELD.search(message):
         return None
@@ -488,12 +495,14 @@ def invalid_tool_name_hint(status_code: int, message: object, tool_defs: Mapping
     if not invalid:
         return None
     # A `toolset_id` is user-chosen, except the framework's own role ids (`<agent>`, `<output>`), which name no
-    # toolset the user registered.
+    # toolset the user registered, and ids derived from an MCP server's URL, which name a private endpoint.
     shown = ', '.join(
         f'{tool_def.name!r}'
         + (
             f' (toolset {toolset_id!r})'
-            if (toolset_id := tool_def.toolset_id) and not toolset_id.startswith('<')
+            if (toolset_id := tool_def.toolset_id)
+            and not toolset_id.startswith('<')
+            and toolset_id not in (url_derived_toolset_ids or frozenset())
             else ''
         )
         for tool_def in invalid[:5]

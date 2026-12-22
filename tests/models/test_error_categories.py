@@ -3722,6 +3722,19 @@ def test_invalid_tool_name_hint_names_and_caps_tools():
     assert "'a.b', 'tool.0', 'tool.1', 'tool.2', 'tool.3' and 2 more." in hint
 
 
+def test_invalid_tool_name_hint_never_names_url_derived_toolset_ids():
+    """An MCP toolset id derived from its server URL identifies a private endpoint, so the hint omits it."""
+    hint = invalid_tool_name_hint(
+        400,
+        "Invalid 'tools[0].name': string does not match pattern.",
+        _INVALID_NAME_TOOL_DEFS,
+        url_derived_toolset_ids={'admin'},
+    )
+    assert hint is not None
+    assert "'admin.tools.list'" in hint
+    assert '(toolset' not in hint
+
+
 def test_invalid_tool_name_hint_survives_pickling():
     """The hint is on the error itself, so it survives the pickling durable execution round trips it through."""
     import pickle

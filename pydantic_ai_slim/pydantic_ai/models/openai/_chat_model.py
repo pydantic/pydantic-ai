@@ -638,6 +638,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 self._provider.model_id_namespace,
                 forced_tool_choice=forced_tool_choice,
                 tool_defs=sent_tool_defs,
+                url_derived_toolset_ids=model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
             ),
             map_decode_errors(self.model_name),
         ):

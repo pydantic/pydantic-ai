@@ -5,7 +5,17 @@ import socket
 import threading
 import typing
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Callable,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+    Set as AbstractSet,
+)
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -224,6 +234,7 @@ def _map_api_errors(
     *,
     strict_schema_limits: bool = False,
     tool_defs: Mapping[str, ToolDefinition] | None = None,
+    url_derived_toolset_ids: AbstractSet[str] | None = None,
 ) -> Generator[None]:
     """Map Bedrock errors to Pydantic AI exceptions.
 
@@ -235,7 +246,12 @@ def _map_api_errors(
         yield
     except ClientError as e:
         raise _map_client_error(
-            e, model_name, model_id_namespace, strict_schema_limits=strict_schema_limits, tool_defs=tool_defs
+            e,
+            model_name,
+            model_id_namespace,
+            strict_schema_limits=strict_schema_limits,
+            tool_defs=tool_defs,
+            url_derived_toolset_ids=url_derived_toolset_ids,
         ) from e
     except (HTTPClientError, BotocoreConnectionError) as e:
         # botocore raises transport failures (timeouts, connection errors) as `BotoCoreError`, not `ClientError`.
@@ -272,6 +288,7 @@ def _map_client_error(
     *,
     strict_schema_limits: bool,
     tool_defs: Mapping[str, ToolDefinition] | None = None,
+    url_derived_toolset_ids: AbstractSet[str] | None = None,
 ) -> ModelAPIError:
     metadata = e.response.get('ResponseMetadata', {})
     status_code = metadata.get('HTTPStatusCode')
@@ -297,7 +314,7 @@ def _map_client_error(
         elif isinstance(message, str) and 'data retention mode' in message.lower():
             hint = _DATA_RETENTION_HINT
         else:
-            hint = _model_errors.invalid_tool_name_hint(status_code, message, tool_defs or {})
+            hint = _model_errors.invalid_tool_name_hint(status_code, message, tool_defs or {}, url_derived_toolset_ids)
         return ModelHTTPError.for_category(
             category or _model_errors.http_status_category(status_code, message),
             status_code=status_code,
@@ -1764,6 +1781,7 @@ class BedrockConverseModel(Model[BaseClient]):
             self._provider.model_id_namespace,
             strict_schema_limits=self._classifies_schema_too_complex(),
             tool_defs=effective_tool_defs,
+            url_derived_toolset_ids=model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
         ):
             if stream:
                 model_response = await _call_bedrock(
