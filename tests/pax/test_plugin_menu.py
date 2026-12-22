@@ -20,7 +20,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import SessionStart
+from pydantic_ai_pax.plugins import Plugin, SessionStart
 from pydantic_ai_pax.plugins.describe import describe
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginLoader
 from pydantic_ai_pax.plugins.menus import Dialogs, SettingsMenu

@@ -57,6 +57,7 @@ from pydantic_ai_pax.ui.menus.plugin_menu import PluginMenu
 FANCY = """
 from pydantic import BaseModel
 from pydantic_ai_pax.plugins import Plugin, PluginHost
+from pydantic_ai_pax.plugins.menus import ActionFieldSource, SettingsMenu
 
 SEEN = []
 
@@ -75,6 +76,24 @@ class Fancy(Plugin[Settings]):
         super().__init__(host, settings)
         SEEN.append(settings.model_dump())
         host.console.print(f'mode={settings.mode} color={settings.color}')
+
+    def settings_menu(self):
+        return SettingsMenu(source=FancySource())
+
+    async def _configure(self):
+        # Stands in for the user choosing a colour in the menu, which needs a terminal.
+        self.host.save_settings(self.settings.model_copy(update={'color': 'green'}))
+        return 'saved'
+
+
+class FancySource(ActionFieldSource):
+    title = 'Fancy'
+
+    def rows(self):
+        return ()
+
+    def current(self, row):
+        return ''
 """
 
 
@@ -375,9 +394,7 @@ async def test_saving_writes_tags_and_keeps_ignored_values(tmp_path: Path) -> No
     harness = Harness(tmp_path)
     harness.fancy('{"mode": "fancy", "color": "red"}', '{"mode": ["fancy-mode"]}')
     await harness.loader.load_all()
-    [entry] = harness.loader.entries()
-    assert entry.loaded is not None
-    await harness.loader.save_settings('fancy', entry.loaded.plugin.settings.model_copy(update={'color': 'green'}))
+    assert await harness.loader.configure('fancy') == 'saved'
     # This build could not judge `mode`, so it wrote the saved value back, still tagged.
     assert harness.store.plugins()[0].settings == {'mode': 'fancy', 'color': 'green'}
     assert tags(harness.store, 'fancy') == {'mode': ['fancy-mode']}

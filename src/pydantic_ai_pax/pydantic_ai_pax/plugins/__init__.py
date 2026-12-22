@@ -1972,6 +1972,9 @@ class Plugin(Generic[SettingsT, DepsT]):
         It shows `settings_menu` and returns what changed. A subclass can't override it: declare the menu with
         `settings_menu` instead.
         """
+        return await self._configure()
+
+    async def _configure(self) -> str:
         menu = self.settings_menu()
         if menu is None:
             raise NotImplementedError(f'{type(self).__name__} has no settings menu.')
