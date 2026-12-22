@@ -1467,7 +1467,7 @@ class SqliteIndexedHistorySource:
         reloads only those it hasn't, so a query many replaced values hold takes a few passes, not one per value.
         """
         excluded: set[tuple[str, int]] = set()
-        shown: dict[tuple[str, int], HistoryMatch] = {}
+        decided: dict[tuple[str, int], HistoryMatch | None] = {}
         # Each conversation's statements, read once for every pass.
         histories: dict[str | None, list[ModelMessage] | None] = {}
         wanted = limit
@@ -1475,16 +1475,33 @@ class SqliteIndexedHistorySource:
             windows = await self._index.read(
                 lambda reader: _matches(reader, runs, terms, wanted, context_lines, excluded)
             )
-            fresh = [window for window in windows if (window.run.run_id, window.position) not in shown]
-            for window, match in await self._without_rewritten_state(await self._reload(fresh), terms, histories):
-                shown[window.run.run_id, window.position] = match
-            left_out = {(window.run.run_id, window.position) for window in fresh}.difference(shown)
-            kept = [shown[key] for window in windows if (key := (window.run.run_id, window.position)) in shown]
+            fresh = [window for window in windows if (window.run.run_id, window.position) not in decided]
+            left_out = await self._decide(fresh, decided, terms, histories)
+            kept = [match for window in windows if (match := decided[window.run.run_id, window.position]) is not None]
             # Without a match left out, there's nothing it could have hidden or taken the place of.
             if len(kept) >= limit or not left_out:
                 return kept[:limit]
             excluded |= left_out
             wanted *= 2
+
+    async def _decide(
+        self,
+        fresh: list[_Window],
+        decided: dict[tuple[str, int], HistoryMatch | None],
+        terms: list[str],
+        histories: dict[str | None, list[ModelMessage] | None],
+    ) -> set[tuple[str, int]]:
+        """Reload `fresh` into `decided`, `None` for a window not shown, and return those the state filter left out.
+
+        A window the reload drops, as it was before that filter, isn't one it left out, so it asks for no more.
+        """
+        decided.update(dict.fromkeys(((window.run.run_id, window.position) for window in fresh), None))
+        reloaded = await self._reload(fresh)
+        left_out = {(window.run.run_id, window.position) for window, _ in reloaded}
+        for window, match in await self._without_rewritten_state(reloaded, terms, histories):
+            decided[window.run.run_id, window.position] = match
+            left_out.discard((window.run.run_id, window.position))
+        return left_out
 
     async def _without_rewritten_state(
         self,
