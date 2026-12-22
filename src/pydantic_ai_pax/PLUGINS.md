@@ -1099,8 +1099,11 @@ The settings are also plain JSON, for scripts:
 
 The built-in `notion` plugin (`pydantic_ai_pax.builtin_plugins.notion`) starts disabled. It adds
 harness `Notion`: the tools of Notion's hosted MCP server, acting with the
-permissions of the Notion account it connects as. That includes tools that
-change pages.
+permissions of the Notion account it connects as. By default it keeps only
+the tools the server marks as read-only (`readOnlyHint`), and drops any tool
+the server leaves unmarked. Switch the Tools row to read and write to get
+the rest. Settings saved before read-only became the default keep the
+choice they were saved with, so check the Tools row after upgrading.
 
 `/plugins enable notion` loads it and opens its settings menu. To change the
 settings later, run `/plugins configure notion` or press `c` on it in
@@ -1116,7 +1119,7 @@ the key and the browser sign-in open as dialogs in the page.
 |---|---|---|
 | Key | none | the `/keys` entry to connect with: pick a saved key by name, or type a new one into a masked field; `R` clears the choice |
 | Sign-in | browser | browser uses the browser sign-in, and choosing it signs in if needed; key only uses the chosen key and never the browser. Choosing a key switches to key only, and `R` on the key switches back |
-| Tools | read and write | read-only keeps only the tools the server marks as read-only |
+| Tools | read-only | read-only keeps only the tools the server marks as read-only |
 | Server instructions | forwarded | whether the Notion server's own instructions reach the agent |
 
 Notion's server has one fixed URL, and the workspace is the one the connected
@@ -2672,7 +2675,7 @@ the browser sign-in's waiting screen as dialogs in the page.
 |---|---|---|
 | Sign-in (`auth`) | Named key from /keys (`"key"`) | `"key"` connects with a `/keys` entry. `"browser"` signs in through the browser |
 | Key (/keys) | not chosen | shown only for `"key"`. Enter opens the saved-key picker, and `R` forgets the choice. Stored as a name, not in settings |
-| Read-only tools (`read_only`) | `false` | keep only the tools Pylon's server labels read-only |
+| Read-only tools (`read_only`) | `true` | keep only the tools Pylon's server labels read-only; settings saved before read-only became the default keep the choice they were saved with |
 | Server instructions (`include_instructions`) | `true` | pass Pylon's own server instructions to the agent |
 
 `/pylon` (or `/pylon status`) prints the current setup without opening the menu, and
