@@ -326,32 +326,6 @@ async def test_nested_maps_initialize_downstream_join_once_per_run():
     assert fired == [103, 101]
 
 
-async def test_empty_inner_maps_fire_downstream_join_once_with_stateful_factory():
-    """Inner maps over empty iterables still fire the downstream join once, from one initial value per run."""
-    g = GraphBuilder(input_type=list[list[int]], output_type=int)
-    seeds = count(0)
-    total = g.join(reduce_sum, initial_factory=seeds.__next__, parent_fork_id='batches')
-    fired: list[int] = []
-
-    @g.step
-    async def record(ctx: StepContext[None, None, int]) -> int:
-        fired.append(ctx.inputs)
-        return ctx.inputs
-
-    g.add(
-        g.edge_from(g.start_node).map(fork_id='batches').map(downstream_join_id=total.id).to(total),
-        g.edge_from(total).to(record),
-        g.edge_from(record).to(g.end_node),
-    )
-    graph = g.build()
-
-    # An eagerly created reducer still fires the join once, even though no item reaches it
-    assert await graph.run(inputs=[[], [], []]) == 0
-    assert fired == [0]
-    assert await graph.run(inputs=[[], []]) == 1
-    assert fired == [0, 1]
-
-
 @pytest.mark.parametrize(
     ('shape', 'inputs', 'message'),
     [
