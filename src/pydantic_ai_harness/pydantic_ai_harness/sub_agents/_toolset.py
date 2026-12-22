@@ -212,6 +212,15 @@ def _live_usage(usage: RunUsage) -> RunUsage:
     return total
 
 
+def _own_budget_reached(exc: UsageLimitExceeded, *, own_budget: bool, child_usage: RunUsage | None) -> bool:
+    """Whether `exc` is a child with its own budget reaching it, which settles softly, rather than a limit above it.
+
+    A limit of a run above the child stops the tree up to the delegation whose own budget it is: the one whose
+    separate usage, `child_usage`, the limit belongs to.
+    """
+    return own_budget and (not isinstance(exc, _ParentUsageLimitExceeded) or exc.usage is child_usage)
+
+
 def _apply_limits_above(
     usage: RunUsage, separate: RunUsage | None, limits_above: tuple[_ParentLimit, ...]
 ) -> Callable[[], None]:
@@ -2347,8 +2356,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 serving_model.output_tools,
             )
         except UsageLimitExceeded as exc:
-            # A limit of a run above the child stops the tree up to the delegation whose own budget it is.
-            if own_budget and (not isinstance(exc, _ParentUsageLimitExceeded) or exc.usage is child_usage):
+            if _own_budget_reached(exc, own_budget=own_budget, child_usage=child_usage):
                 return self._stopped(
                     'budget',
                     sub_agent,
