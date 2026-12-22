@@ -2500,32 +2500,49 @@ def _sampling_request(
     owner: tuple[str, messages.Authority] | None = None
     if run_context is not None and toolset is not None:
         connected, owner = toolset._sampling_owner(run_context)  # pyright: ignore[reportPrivateUsage]
-    if (
-        toolset is not None
-        and mcp_optional_field(params, 'system_prompt', str)
-        and (authority := toolset._lowest_owner_authority) is not None  # pyright: ignore[reportPrivateUsage]
-        and (ambiguous or not connected)
-    ):
-        where = (
-            "it arrived on a kept-alive connection where the run that sent it couldn't be told apart from the run "
-            'that opened it'
-            if ambiguous and run_context is not None
-            else "it arrived outside any agent run, or in a durable execution activity, which the run's toolsets aren't "
-            'attached to'
-            if run_context is None or run_context.tool_manager is None
-            else "it arrived in an agent run whose toolsets don't include it, such as another agent's"
-        )
-        raise exceptions.UserError(
-            f'{toolset.label} refused a sampling request from its server: {where}, and a capability with '
-            f"{authority!r} authority connects to the server, so its system prompt can't be held to that authority. "
-            "Call the server's tools from an agent run that connects to it, without durable execution or under DBOS or "
-            "Prefect, and don't open its connection outside one, as `async with agent:` does, or keep the capability at "
-            "`'operator'` if you trust the server."
-        )
+    if refusal := _sampling_refusal(toolset, params, run_context, ambiguous, connected):
+        raise exceptions.UserError(refusal)
     pai_messages = _mcp.map_from_mcp_params(params)
     if owner is not None:
         pai_messages = _held_system_prompts(pai_messages, *owner)
     return run_context, pai_messages
+
+
+def _sampling_refusal(
+    toolset: MCPToolset[Any] | None,
+    params: mcp_types.CreateMessageRequestParams,
+    run_context: RunContext[object] | None,
+    ambiguous: bool,
+    connected: bool,
+) -> str | None:
+    """The refusal for a sampling request that can't be attributed to its run, with the remedy for its case, or `None` to serve it."""
+    if toolset is None or not mcp_optional_field(params, 'system_prompt', str):
+        return None
+    if (authority := toolset._lowest_owner_authority) is None or (connected and not ambiguous):  # pyright: ignore[reportPrivateUsage]
+        return None
+    kept_alive = ambiguous and run_context is not None
+    where = (
+        "it arrived on a kept-alive connection where the run that sent it couldn't be told apart from the run "
+        'that opened it'
+        if kept_alive
+        else "it arrived outside any agent run, or in a durable execution activity, which the run's toolsets aren't "
+        'attached to'
+        if run_context is None or run_context.tool_manager is None
+        else "it arrived in an agent run whose toolsets don't include it, such as another agent's"
+    )
+    remedy = (
+        'Give each concurrent run, and any code outside a run, its own stdio `MCPToolset`, or connect over '
+        "Streamable HTTP, or keep the capability at `'operator'` if you trust the server."
+        if kept_alive
+        else "Call the server's tools from an agent run that connects to it, without durable execution or under "
+        "DBOS or Prefect, and don't open its connection outside one, as `async with agent:` does, or keep the "
+        "capability at `'operator'` if you trust the server."
+    )
+    return (
+        f'{toolset.label} refused a sampling request from its server: {where}, and a capability with '
+        f"{authority!r} authority connects to the server, so its system prompt can't be held to that authority. "
+        f'{remedy}'
+    )
 
 
 def _held_system_prompts(

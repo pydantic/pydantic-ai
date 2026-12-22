@@ -1741,6 +1741,7 @@ class TestMCPToolsetIntegration:
                 isinstance(content, str)
                 and content.startswith('Refused: ')
                 and "couldn't be told apart from the run that opened it" in content
+                and 'its own stdio `MCPToolset`' in content
                 for content in returns
             )
 
@@ -4413,7 +4414,9 @@ class TestSamplingSystemPromptAuthority:
         toolset._calling_run_contexts = []  # pyright: ignore[reportPrivateUsage]
         for opener in ('docs', 'wiki'):
             toolset._session_run_context = captured[opener]  # pyright: ignore[reportPrivateUsage]
-            with pytest.raises(UserError, match="couldn't be told apart from the run that opened it"):
+            with pytest.raises(
+                UserError, match=r"couldn't be told apart from the run that opened it.*its own stdio `MCPToolset`"
+            ):
                 _sampling_request(toolset, params)
 
     async def test_a_lowered_capabilitys_server_is_refused_sampling_in_another_agents_run(self):
