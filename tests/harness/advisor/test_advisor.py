@@ -1188,7 +1188,6 @@ class TestAdvisor:
                 True,
                 2,
             )
-        assert per_run is not merged
 
     def test_rejects_invalid_options(self) -> None:
         model = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('done')]))
@@ -1504,13 +1503,15 @@ class TestAdvisorNativeOrLocal:
         assert [tool.name for tool in seen[0].function_tools] == ['advisor']
         assert seen[0].native_tools == [AdvisorTool(model='claude-other')]
 
-    async def test_for_run_reuses_an_advisor_without_the_built_local_tool(self) -> None:
+    @pytest.mark.parametrize('local', [True, False])
+    async def test_for_run_reuses_the_advisor(self, local: bool) -> None:
+        """The local consultation count lives on the run, so a run needs no copy of the advisor to keep it."""
         ctx = RunContext(
             deps=None,
             model=_ProviderFunctionModel('anthropic', lambda _m, _i: ModelResponse(parts=[])),
             usage=RunUsage(),
         )
-        advisor = Advisor[None]('anthropic:claude-opus-4-8', local=False, max_uses=1)
+        advisor = Advisor[None]('anthropic:claude-opus-4-8', local=local, max_uses=1)
 
         assert await advisor.for_run(ctx) is advisor
 
