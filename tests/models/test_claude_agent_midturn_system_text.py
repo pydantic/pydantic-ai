@@ -173,6 +173,43 @@ async def test_instruction_delta_on_multi_tool_batch_attaches_once():
     assert replay_session.frames[2]['message']['content'][2]['text'] == session.post_tool_context[0][1]
 
 
+async def test_default_framing_announcement_restarts_once_then_continues_session():
+    """With the default `framing_announcement='when_needed'`, the first `on_change='append'` update adds the framing
+    announcement to the system prompt (restarting the session once), and later updates continue on the live session."""
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'get_note', {'key': 'a'})], stop_reason='tool_use'),
+        FakeResponse([tool_use('toolu_2', 'get_note', {'key': 'b'})], stop_reason='tool_use'),
+        FakeResponse([text('Done.')]),
+    )
+    tick = 0
+
+    def clock() -> InstructionPart:
+        return InstructionPart(f'Minute {tick}', name='clock', on_change='append')
+
+    agent = Agent(model, instructions='Base.', capabilities=[Capability(instructions=[clock], id='clock')])
+
+    @agent.tool_plain
+    def get_note(key: str) -> str:
+        nonlocal tick
+        tick += 1
+        return f'note-{key}'
+
+    result = await agent.run('Read notes a and b.')
+
+    assert result.output == 'Done.'
+    first, second = fake.sessions
+    assert (first.closed, first.tool_results, first.post_tool_context) == (True, [], [])
+    assert len(second.tool_results) == 1
+    assert second.post_tool_context == snapshot(
+        [
+            (
+                'PostToolUse',
+                '<system verified><pyai:context id="capability:clock:clock">\nMinute 2\n</pyai:context></system>',
+            )
+        ]
+    )
+
+
 async def test_direct_request_lookalike_tool_return_preserves_instructions_and_session():
     """Preserving `_FrameworkAdded` on lookalike notes lets direct `model.request` carry over the prior request's
     `instructions`, keeping both the system prompt and the live Claude Code session intact."""
