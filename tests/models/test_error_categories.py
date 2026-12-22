@@ -3833,22 +3833,82 @@ def test_invalid_tool_name_hint_never_names_url_derived_toolset_ids():
     assert '(toolset' not in hint
 
 
-async def test_tool_name_hint_omits_url_derived_toolset_id_from_request(allow_model_requests: None):
+@pytest.mark.parametrize(
+    ('make_model', 'body'),
+    [
+        pytest.param(
+            _openai,
+            {
+                'error': {
+                    'message': "Invalid 'tools[0].function.name': string does not match pattern. "
+                    "Expected a string that matches the pattern '^[a-zA-Z0-9_-]+$'.",
+                    'type': 'invalid_request_error',
+                    'code': 'invalid_value',
+                    'param': 'tools[0].function.name',
+                }
+            },
+            id='openai-chat',
+        ),
+        pytest.param(
+            _openai_responses,
+            {
+                'error': {
+                    'message': "Invalid 'tools[0].name': string does not match pattern. "
+                    "Expected a string that matches the pattern '^[a-zA-Z0-9_-]+$'.",
+                    'type': 'invalid_request_error',
+                    'code': 'invalid_value',
+                    'param': 'tools[0].name',
+                }
+            },
+            id='openai-responses',
+        ),
+        pytest.param(
+            _anthropic,
+            {
+                'type': 'error',
+                'error': {
+                    'type': 'invalid_request_error',
+                    'message': "tools.0.custom.name: String should match pattern '^[a-zA-Z0-9_-]{1,128}$'",
+                },
+            },
+            id='anthropic',
+        ),
+    ],
+)
+async def test_tool_name_hint_omits_url_derived_toolset_id_from_request(
+    allow_model_requests: None, make_model: Callable[[Handler], Model], body: dict[str, Any]
+):
     """With the request's URL-derived ids populated, the hint from a real 400 omits the toolset id."""
-    body: dict[str, Any] = {
-        'type': 'error',
-        'error': {
-            'type': 'invalid_request_error',
-            'message': "tools.0.custom.name: String should match pattern '^[a-zA-Z0-9_-]{1,128}$'",
-        },
-    }
     params = ModelRequestParameters(
         output_mode='text',
         function_tools=[ToolDefinition(name='admin.tools.list', toolset_id='admin')],
         _telemetry_mcp_url_toolset_ids={'admin'},
     )
     with pytest.raises(ModelHTTPError) as exc_info:
-        await _anthropic(_json(400, body)).request(
+        await make_model(_json(400, body)).request(
+            [ModelRequest(parts=[UserPromptPart('hello')])], model_request_parameters=params, model_settings=None
+        )
+
+    assert exc_info.value.hint is not None
+    assert "'admin.tools.list'" in exc_info.value.hint
+    assert '(toolset' not in exc_info.value.hint
+
+
+async def test_tool_name_hint_omits_url_derived_toolset_id_bedrock(allow_model_requests: None):
+    """Bedrock Converse threads the request's URL-derived ids into the hint the same way."""
+    error = _bedrock_error(
+        'ValidationException',
+        "1 validation error detected: Value 'admin.tools.list' at 'toolConfig.tools.1.member.toolSpec.name' "
+        'failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_-]+',
+        400,
+    )
+    params = ModelRequestParameters(
+        output_mode='text',
+        function_tools=[ToolDefinition(name='admin.tools.list', toolset_id='admin')],
+        _telemetry_mcp_url_toolset_ids={'admin'},
+    )
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await _bedrock_model_with_error(error).request(
             [ModelRequest(parts=[UserPromptPart('hello')])], model_request_parameters=params, model_settings=None
         )
 
