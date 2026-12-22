@@ -45,8 +45,8 @@ def is_schema_enforcement_failed(stop_reason: str | None) -> bool:
 
 
 def discard_schema_enforcement_failed_parts(
-    parts: list[ModelResponsePart], stop_reason: str | None
-) -> list[ModelResponsePart]:
+    parts: Sequence[ModelResponsePart], stop_reason: str | None
+) -> Sequence[ModelResponsePart]:
     """Discard every part of a `schema_enforcement_failed` response, per Anthropic's recovery guidance.
 
     The `ModelResponse` stays in history (finish, usage, provider details); only its parts go.

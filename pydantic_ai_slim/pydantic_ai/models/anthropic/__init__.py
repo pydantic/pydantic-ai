@@ -2913,10 +2913,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     )
 
         raw_finish_reason = response.stop_reason
-        items = discard_schema_enforcement_failed_parts(items, raw_finish_reason)
         finish_reason = FINISH_REASON_MAP.get(raw_finish_reason) if raw_finish_reason else None
         model_response = ModelResponse(
-            parts=items,
+            parts=discard_schema_enforcement_failed_parts(items, raw_finish_reason),
             usage=map_usage(response, self._provider.name, self._provider.base_url, self._model_name),
             model_name=response.model,
             provider_response_id=response.id,
