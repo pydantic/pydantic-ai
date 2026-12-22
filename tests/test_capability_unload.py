@@ -965,6 +965,54 @@ async def test_unload_is_a_noop_when_the_capability_is_not_loaded() -> None:
     assert _records(result.all_messages()) == [_UNLOAD]
 
 
+@pytest.mark.parametrize('order', ['reloadable_first', 'for_good_first'])
+async def test_an_unload_for_good_wins_over_a_reloadable_one_already_queued(order: str) -> None:
+    """Two unloads in one step, one reloadable and one not, record a non-reloadable unload in either order."""
+    first, second = ('close_case', 'close_for_good') if order == 'reloadable_first' else ('close_for_good', 'close_case')
+    returns: list[str] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id='load')])
+        if step == 1:
+            return ModelResponse(
+                parts=[ToolCallPart(first, {}, tool_call_id='first'), ToolCallPart(second, {}, tool_call_id='second')]
+            )
+        if step == 2:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id='reload')])
+        return make_text_response('done')
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_refunds()])
+
+    @agent.tool(sequential=True)
+    def close_case(ctx: RunContext[object]) -> str:
+        returns.append(f'close_case: {ctx.unload_capability("refunds")}')
+        return 'ok'
+
+    @agent.tool(sequential=True)
+    def close_for_good(ctx: RunContext[object]) -> str:
+        returns.append(f'close_for_good: {ctx.unload_capability("refunds", reloadable=False)}')
+        return 'ok'
+
+    result = await agent.run('hi')
+
+    messages = result.all_messages()
+    assert returns == [f'{first}: True', f'{second}: False']
+    assert _records(messages) == [_REVOKE]
+    assert code_unloaded_capability_ids(messages) == {'refunds': False}
+    assert parse_loaded_capabilities(messages) == set()
+    reload = next(
+        part
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'reload'
+    )
+    assert reload.content == (
+        "Capability 'refunds' was unloaded and is no longer available: do not call `load_capability` for it again."
+    )
+
+
 async def test_unload_during_the_models_own_load_is_a_noop() -> None:
     """The model's `load_capability` call in the response being executed decides: it isn't loaded yet."""
     results: list[bool] = []
