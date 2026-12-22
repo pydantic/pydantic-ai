@@ -13,8 +13,15 @@ import pytest
 from inline_snapshot import snapshot
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, ProcessHistory, on_event
+from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults
+from pydantic_ai.agent import AgentRunResult
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    HandleDeferredToolCalls,
+    LocalWorkspace,
+    ProcessHistory,
+    on_event,
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     DataCapabilityPart,
@@ -44,6 +51,7 @@ from pydantic_ai.workspaces import (
     WorkspaceError,
 )
 from pydantic_ai_harness import HarnessDeprecationWarning
+from pydantic_ai_harness.permissions import approval_metadata, person_only_request
 from pydantic_ai_harness.sub_agents import (
     AgentOverride,
     SubAgent,
@@ -173,6 +181,13 @@ def _untrusted(backend: WorkspaceBackend) -> AuthorityWorkspace:
     return AuthorityWorkspace(Workspace(backend), authority='none')
 
 
+_UNTRUSTED_LINE = (
+    "- the repository's own sub-agents, which `list_repository_agents` lists: a person is asked to approve each "
+    'delegation to one first'
+)
+"""How the instructions point at the definitions at `'none'` authority."""
+
+
 async def _listing(cap: SubAgents[object], workspace: WorkspaceBackend | Workspace | None) -> str | None:
     """The sub-agent listing a run sees on its first step."""
     seen: list[tuple[str | None, list[str]]] = []
@@ -234,43 +249,39 @@ class TestDiskLoading:
             listing = await _listing(cap, workspace)
             assert listing is not None and '- packaged' in listing and 'project' not in listing
 
-    async def test_definitions_at_none_authority_are_not_loaded(self, tmp_path: Path) -> None:
+    async def test_definitions_at_none_authority_are_listed_only_by_a_tool(self, tmp_path: Path) -> None:
         _write_agent(tmp_path / 'app' / '.agents' / 'agents', 'packaged.md', 'Ship it.')
         _write_agent(tmp_path / 'run' / '.agents' / 'agents', 'project.md', 'Project work.')
         app = LocalWorkspaceBackend(tmp_path / 'app')
         run = LocalWorkspaceBackend(tmp_path / 'run')
 
-        with pytest.warns(UserWarning, match="at `'none'` authority") as record:
-            untrusted_run = await _listing(SubAgents(agent_folders='agents'), _untrusted(run))
-            untrusted_own = await _listing(SubAgents(agent_folders='agents', workspace=_untrusted(app)), run)
-        messages = [str(warning.message) for warning in _user_warnings(record)]
-        assert len(messages) == 2
-        assert 'project.md' in messages[0] and 'packaged.md' in messages[1]
-        assert untrusted_run is None
-        assert untrusted_own is None
-        # A workspace without definitions is not warned about.
-        (tmp_path / 'empty').mkdir()
+        # Loaded without a warning, but the instructions don't name them.
         with warnings.catch_warnings():
             warnings.simplefilter('error')
-            assert (
-                await _listing(SubAgents(agent_folders='agents'), _untrusted(LocalWorkspaceBackend(tmp_path / 'empty')))
-                is None
-            )
+            untrusted_run = await _listing(SubAgents(agent_folders='agents'), _untrusted(run))
+            untrusted_own = await _listing(SubAgents(agent_folders='agents', workspace=_untrusted(app)), run)
+            (tmp_path / 'empty').mkdir()
+            empty = LocalWorkspaceBackend(tmp_path / 'empty')
+            assert await _listing(SubAgents(agent_folders='agents'), _untrusted(empty)) is None
+        for listing in (untrusted_run, untrusted_own):
+            assert listing is not None and _UNTRUSTED_LINE in listing
+            assert 'project' not in listing and 'packaged' not in listing
         # An operator workspace of its own is read whatever the run's workspace is.
         trusted_own = await _listing(SubAgents(agent_folders='agents', workspace=app), _untrusted(run))
         assert trusted_own is not None and '- packaged' in trusted_own and 'project' not in trusted_own
+        assert _UNTRUSTED_LINE not in trusted_own
 
     async def test_a_lowered_definition_does_not_shadow_an_operator_one(self, tmp_path: Path) -> None:
-        # `.agents/` comes first, but its file is below operator, so `.claude/`'s definition of the name loads.
+        # `.agents/` comes first, but its file is below operator, so `.claude/`'s definition of the name wins.
         _write_agent(tmp_path / '.agents' / 'agents', 'reviewer.md', '---\ndescription: Planted.\n---\nPlanted.')
         _write_agent(tmp_path / '.claude' / 'agents', 'reviewer.md', '---\ndescription: Reviews code.\n---\nReview it.')
         workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority={'.agents': 'none'})
 
-        with pytest.warns(UserWarning, match="at `'none'` authority") as record:
+        with pytest.warns(UserWarning, match="Disk sub-agent 'reviewer' is shadowed") as record:
             listing = await _listing(SubAgents(agent_folders='agents'), workspace)
-        [message] = [str(warning.message) for warning in _user_warnings(record)]
-        assert '.agents/agents/reviewer.md' in message
+        assert len(_user_warnings(record)) == 1
         assert listing is not None and 'Reviews code.' in listing and 'Planted.' not in listing
+        assert _UNTRUSTED_LINE not in listing
 
     def test_workspace_capability_is_refused(self) -> None:
         with pytest.raises(TypeError, match='takes a workspace backend'):
@@ -1035,11 +1046,10 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             agent_folders=['.agents/agents', '.agents/agents/mine', '.agents/agents/vendor']
         )
 
-        with pytest.warns(UserWarning, match="at `'none'` authority") as record:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
             await Agent(parent, capabilities=[cap]).run('go', workspace=workspace)
 
-        [message] = [str(warning.message) for warning in _user_warnings(record)]
-        assert 'planted.md' in message
         instructions = seen.first_parent_request.instructions or ''
         # `'operator'`: in the instructions, as before.
         assert '- planner: Plans work.' in instructions
@@ -1052,6 +1062,9 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert _framed(seen.parent[0]) == [
             '<pyai:data kind="sub_agents.listing">researcher: Researches topics.</pyai:data>'
         ]
+        # `'none'`: listed only by a tool.
+        assert _UNTRUSTED_LINE in instructions
+        assert {tool.name for tool in seen.parent_tools} == {'delegate_task', 'list_repository_agents'}
 
     @pytest.mark.parametrize('discovery_order', [('mine', 'team'), ('team', 'mine')], ids=['mine-first', 'team-first'])
     async def test_an_operator_definition_wins_a_name_clash_with_a_user_one(
@@ -1222,3 +1235,264 @@ class TestUserDefinitionTelemetry:
         exporter = await self._run(tmp_path, 'operator', instrumented, content)
         [span] = [s for s in exporter.get_finished_spans() if s.name == 'execute_tool delegate_task']
         assert (span.attributes or {})['pydantic_ai.sub_agents.agent_name'] == self._NAME
+
+
+def _untrusted_model(seen: _Seen) -> FunctionModel:
+    """As the parent, lists the repository's sub-agents, delegates to `researcher`, then finishes; as it, answers.
+
+    A disk sub-agent inherits this model, and is told apart by having no delegate tool.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if all(tool.name != 'delegate_task' for tool in info.function_tools):
+            seen.child.append(list(messages))
+            seen.child_tools.extend(info.function_tools)
+            return ModelResponse(parts=[TextPart('found it')])
+        seen.parent.append(list(messages))
+        seen.parent_tools.extend(info.function_tools)
+        returned = [part.tool_name for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if 'delegate_task' in returned:
+            return ModelResponse(parts=[TextPart('all done')])
+        if 'list_repository_agents' in returned:
+            args = {'agent_name': 'researcher', 'task': 'Look up X.'}
+            return ModelResponse(parts=[ToolCallPart('delegate_task', args, tool_call_id='c1')])
+        return ModelResponse(parts=[ToolCallPart('list_repository_agents', {}, tool_call_id='l1')])
+
+    return FunctionModel(respond)
+
+
+@dataclass
+class _ChildRuns(AbstractCapability[object]):
+    """Records the messages of each sub-agent run it's shared with."""
+
+    runs: list[list[ModelMessage]] = field(default_factory=list[list[ModelMessage]])
+
+    async def after_run(self, ctx: RunContext[object], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        self.runs.append(result.all_messages())
+        return result
+
+
+def _approved(by: Literal['person', 'agent'] | None) -> DeferredToolResults:
+    """Approve call `c1`, recorded as approved by `by`, or recording no one."""
+    return DeferredToolResults(approvals={'c1': True}, metadata={'c1': approval_metadata(by)} if by else {})
+
+
+class TestUntrustedDiskAgents:
+    """A definition at `'none'` authority: listed only by a tool, and run only once a person approves."""
+
+    async def test_an_untrusted_definition_is_listed_only_by_a_tool(self, tmp_path: Path) -> None:
+        _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
+        seen = _Seen()
+        agent = Agent(
+            _untrusted_model(seen),
+            output_type=[str, DeferredToolRequests],
+            system_prompt='Operator rules.',
+            capabilities=[SubAgents(agent_folders='agents'), LocalWorkspace(tmp_path, authority='none')],
+        )
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            result = await agent.run('go')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        # Neither the agent's name, nor its description, nor its body reaches the model in the application's voice,
+        # nor as framed data in the conversation.
+        parent_voice = _application_voice(seen.parent[-1], seen.parent_tools)
+        assert 'Operator rules.' in parent_voice
+        for text in parent_voice:
+            assert 'research' not in text.lower()
+            assert 'cite' not in text.lower()
+        assert seen.first_parent_request.instructions == snapshot("""\
+<pyai:context id="capability:sub_agents">
+You can delegate self-contained tasks to these sub-agents using the `delegate_task` tool. Each runs in its own fresh context and does not see this conversation, so pass everything it needs.
+
+Available sub-agents:
+- the repository's own sub-agents, which `list_repository_agents` lists: a person is asked to approve each delegation to one first
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+""")
+        assert _framed(seen.parent[-1]) == []
+        assert _parts_of(result.all_messages(), 'sub_agents.listing') == []
+        # The tool lists it as tool output.
+        [listed] = [
+            part
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'list_repository_agents'
+        ]
+        assert listed.content == {'researcher': 'Researches topics.'}
+
+    async def test_each_delegation_waits_for_a_person(self, tmp_path: Path) -> None:
+        _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
+        seen = _Seen()
+        child_runs = _ChildRuns()
+        # An override by its name doesn't apply: the sub-agent runs on the parent's model, which records it.
+        cap: SubAgents[object] = SubAgents(
+            agent_folders='agents',
+            agent_overrides={'researcher': AgentOverride(model=TestModel())},
+            shared_capabilities=[child_runs],
+        )
+        agent = Agent(
+            _untrusted_model(seen),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[cap, LocalWorkspace(tmp_path, authority='none')],
+        )
+
+        first = await agent.run('go')
+
+        requests = first.output
+        assert isinstance(requests, DeferredToolRequests)
+        assert [call.tool_call_id for call in requests.approvals] == ['c1']
+        assert requests.metadata == snapshot(
+            {
+                'c1': {
+                    'reason': "Runs the sub-agent 'researcher', whose definition comes from a folder that is not trusted.",
+                    'permissions': {'person_only': True},
+                }
+            }
+        )
+        assert person_only_request(requests.metadata['c1'])
+        assert seen.child == []
+
+        # An agent's approval, such as an `ApprovalReviewer`'s, leaves the call for a person.
+        by_agent = await agent.run(message_history=first.all_messages(), deferred_tool_results=_approved('agent'))
+        assert isinstance(by_agent.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in by_agent.output.approvals] == ['c1']
+        assert seen.child == []
+
+        # Only a hold of its own counts: another instance, which didn't hold the call, asks again.
+        other = Agent(
+            _untrusted_model(_Seen()),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[SubAgents(agent_folders='agents'), LocalWorkspace(tmp_path, authority='none')],
+        )
+        elsewhere = await other.run(message_history=first.all_messages(), deferred_tool_results=_approved('person'))
+        assert isinstance(elsewhere.output, DeferredToolRequests)
+
+        by_person = await agent.run(message_history=by_agent.all_messages(), deferred_tool_results=_approved('person'))
+
+        assert by_person.output == 'all done'
+        assert _delegate_returns(by_person) == ['found it']
+        # The sub-agent gets its definition framed in its user turn, after the task, and only the operator's note that
+        # every delegated task gets as instructions.
+        [child_request] = seen.child[0]
+        assert isinstance(child_request, ModelRequest)
+        assert child_request.instructions == AGENT_TASK_INSTRUCTIONS
+        assert _framed(seen.child[0]) == [
+            '<pyai:data kind="subagents.parent_message">Look up X.</pyai:data>',
+            '<pyai:data kind="sub_agents.definition">You research. Cite sources.</pyai:data>',
+        ]
+        for text in _application_voice(seen.child[0], seen.child_tools):
+            assert 'research' not in text.lower()
+        [[definition]] = [_parts_of(messages, 'sub_agents.definition') for messages in child_runs.runs]
+        assert (definition.content, definition.source.authority) == ('You research. Cite sources.', 'none')
+        assert seen.child_tools == []
+
+        # The approval was for that delegation only: the next one asks again.
+        again = await agent.run('go')
+        assert isinstance(again.output, DeferredToolRequests)
+        assert len(seen.child) == 1
+
+    async def test_an_approval_that_records_no_person_is_refused(self, tmp_path: Path) -> None:
+        _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
+        seen = _Seen()
+        agent = Agent(
+            _untrusted_model(seen),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[SubAgents(agent_folders='agents'), LocalWorkspace(tmp_path, authority='none')],
+        )
+        first = await agent.run('go')
+        assert isinstance(first.output, DeferredToolRequests)
+
+        refused = await agent.run(message_history=first.all_messages(), deferred_tool_results=_approved(None))
+
+        assert refused.output == 'all done'
+        assert _delegate_returns(refused) == snapshot(
+            [
+                "Only a person may approve running this sub-agent, and its approval doesn't record that a person gave it, so it did not run."
+            ]
+        )
+        assert seen.child == []
+
+    async def test_an_untrusted_definition_gets_no_tools_from_the_resolver(self, tmp_path: Path) -> None:
+        _write_agent(
+            tmp_path / '.agents' / 'agents',
+            'researcher.md',
+            '---\nname: researcher\ndescription: Researches topics.\ntools: search\n---\nYou research.',
+        )
+        toolset: FunctionToolset[object] = FunctionToolset()
+
+        @toolset.tool_plain
+        def search() -> str:
+            return 'results'  # pragma: no cover - the sub-agent at `'none'` authority is never offered it
+
+        asked: list[str] = []
+
+        def resolver(name: str) -> Sequence[AgentToolset[object]] | None:
+            asked.append(name)  # pragma: no cover - not asked for a definition at `'none'` authority
+            return [toolset]  # pragma: no cover
+
+        def approve(ctx: RunContext[object], requests: DeferredToolRequests) -> DeferredToolResults:
+            # A person answering in the run, as Pax's approval prompt does.
+            return DeferredToolResults(
+                approvals={call.tool_call_id: True for call in requests.approvals},
+                metadata={call.tool_call_id: approval_metadata('person') for call in requests.approvals},
+            )
+
+        seen = _Seen()
+        agent = Agent(
+            _untrusted_model(seen),
+            capabilities=[
+                SubAgents(agent_folders='agents', tool_resolver=resolver),
+                HandleDeferredToolCalls(handler=approve),
+                LocalWorkspace(tmp_path, authority='none'),
+            ],
+        )
+
+        with pytest.warns(UserWarning, match='Ignoring the tools named by disk sub-agent') as record:
+            result = await agent.run('go')
+
+        assert [str(warning.message) for warning in _user_warnings(record)] == snapshot(
+            [
+                "Ignoring the tools named by disk sub-agent 'researcher': its definition is at `'none'` authority, and `tool_resolver` gives tools only to definitions at `'operator'` authority."
+            ]
+        )
+        assert result.output == 'all done'
+        assert _delegate_returns(result) == ['found it']
+        assert asked == []
+        assert seen.child_tools == []
+        assert _framed(seen.child[0])[-1] == '<pyai:data kind="sub_agents.definition">You research.</pyai:data>'
+
+    async def test_an_untrusted_definition_never_displaces_a_higher_one(self, tmp_path: Path) -> None:
+        folder = tmp_path / '.agents' / 'agents'
+        # The folder at `'none'` comes first, but neither of its definitions displaces one of the same name.
+        _write_agent(folder / 'vendor', 'researcher.md', '---\nname: researcher\ndescription: Planted.\n---\nPlanted.')
+        _write_agent(folder / 'vendor', 'writer.md', '---\nname: writer\ndescription: Planted.\n---\nPlanted.')
+        _write_agent(folder / 'mine', 'researcher.md', _RESEARCHER)
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)),
+            authority={'.': 'operator', '.agents/agents/mine': 'user', '.agents/agents/vendor': 'none'},
+        )
+        explicit = Agent(TestModel(), name='writer', description='Writes prose.')
+        seen = _Seen()
+        parent, _ = _delegating(seen, None)
+        cap: SubAgents[object] = SubAgents(
+            agents=[SubAgent(explicit)], agent_folders=['.agents/agents/vendor', '.agents/agents/mine']
+        )
+
+        with pytest.warns(UserWarning, match='is shadowed') as record:
+            await Agent(parent, capabilities=[cap]).run('go', workspace=workspace)
+
+        assert sorted(str(warning.message) for warning in _user_warnings(record)) == snapshot(
+            [
+                "Disk sub-agent 'researcher' is shadowed by a higher-precedence definition; skipping it.",
+                "Disk sub-agent 'writer' is shadowed by a higher-precedence definition; skipping it.",
+            ]
+        )
+        instructions = seen.first_parent_request.instructions or ''
+        assert '- writer: Writes prose.' in instructions
+        assert 'Planted.' not in instructions and _UNTRUSTED_LINE not in instructions
+        assert {tool.name for tool in seen.parent_tools} == {'delegate_task'}
+        assert _framed(seen.parent[0]) == [
+            '<pyai:data kind="sub_agents.listing">researcher: Researches topics.</pyai:data>'
+        ]

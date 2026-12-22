@@ -25,10 +25,11 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import Authority
 from pydantic_ai.models import KnownModelName, Model, ModelRequestContext
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai.toolsets import AbstractToolset, AgentToolset
+from pydantic_ai.toolsets import AbstractToolset, AgentToolset, CombinedToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
 from pydantic_ai_harness._kept_parts import KeptParts
 from pydantic_ai_harness._report_delivery import enqueue_while_open
@@ -66,8 +67,11 @@ from pydantic_ai_harness.sub_agents._toolset import (
     SELF_AGENT_NAME,
     CountedDelegations,
     RecordedDelegation,
+    RepositoryAgentsToolset,
     SubAgent,
     SubAgentToolset,
+    UntrustedDelegations,
+    UntrustedSubAgent,
     UserSubAgent,
     WorkspaceResolver,
     at_max_depth,
@@ -94,6 +98,21 @@ provide it, or `None` when the name is unknown (the loader warns and skips it)."
 
 def _folder_path(folder: str | Path) -> str:
     return workspace_path(folder) if isinstance(folder, Path) else folder
+
+
+_TIERS: tuple[Authority, ...] = ('operator', 'user', 'none')
+"""The authorities of disk definitions, highest first: on a name clash, a definition wins over a lower one."""
+
+
+def _authority(definition: DiskDefinition) -> Authority:
+    return 'operator' if definition.source is None else definition.source.authority
+
+
+_UNTRUSTED_LISTING = (
+    "- the repository's own sub-agents, which `list_repository_agents` lists: a person is asked to approve each "
+    'delegation to one first'
+)
+"""How the prompt listing points at the disk sub-agents at `'none'` authority, whose names it doesn't hold."""
 
 
 def _without_user_definitions(definitions: list[DiskDefinition]) -> list[DiskDefinition]:
@@ -128,7 +147,7 @@ _SELF_DESCRIPTION = (
 
 @dataclass
 class _UserDefinition(AbstractCapability[object]):
-    """States a disk definition at `'user'` authority in its sub-agent's own conversation, as framed data.
+    """States a disk definition below `'operator'` authority in its sub-agent's own conversation, as framed data.
 
     Its body never goes in the sub-agent's instructions. It goes in the run's first request, and again after a
     compaction dropped it: before the user's prompt when the request holds one, and otherwise, as in a delegated run
@@ -143,7 +162,7 @@ class _UserDefinition(AbstractCapability[object]):
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
-        """Not spec-serializable: `SubAgents` attaches it to the agent it builds from a user-level disk definition."""
+        """Not spec-serializable: `SubAgents` attaches it to the agent it builds from a lowered disk definition."""
         return None
 
     async def for_run(self, ctx: RunContext[object]) -> _UserDefinition:
@@ -270,10 +289,21 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     """Where to load Markdown and standalone Codex TOML definitions from, in addition to `agents`.
     Off by default: only `agents` are exposed unless this is set. Every folder is
     read at the start of each run through the run's workspace (`ctx.workspace`),
-    or through `workspace` when set. A definition file at `'none'`
-    [authority][pydantic_ai.workspaces.Workspace.authority_of] in that workspace is skipped with a warning. One at
-    `'user'` is listed in the parent's conversation as framed data rather than in its instructions, and its body goes
-    in the sub-agent's user turn rather than in the sub-agent's instructions.
+    or through `workspace` when set. A definition takes the
+    [authority][pydantic_ai.workspaces.Workspace.authority_of] of its file in that workspace:
+
+    - `'operator'`: listed in the parent's instructions, with its body as the sub-agent's instructions.
+    - `'user'`: listed in the parent's conversation as framed data rather than in its instructions, with its body in
+      the sub-agent's user turn as framed data rather than in the sub-agent's instructions.
+    - `'none'`: listed only by a `list_repository_agents` tool, as tool output, with its body framed in the sub-agent's
+      user turn like a `'user'` one. Each delegation to it waits for a person's approval: the delegate call raises
+      `ApprovalRequired` with `person_only` metadata (see `person_only_request`), and runs only on an approval
+      recorded with `approval_metadata('person')`.
+
+    On a name clash, a definition at a higher authority wins whatever folder each is in, and the lower one is skipped
+    with a warning. Neither a `'user'` nor a `'none'` definition gets tools from `tool_resolver`, and `agent_overrides`
+    doesn't apply to a `'none'` one. To give a folder's definitions the operator's authority, give the folder
+    `'operator'` authority in the workspace, as trusting it in Pax (`/trust`) does.
 
     - a folder-name `str` (`'agents'` is the conventional layout): load
       from `.agents/<name>/`, `.claude/<name>/`, and `.codex/<name>/` under the workspace's working
@@ -289,7 +319,8 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     agent_overrides: Mapping[str, AgentOverride] = field(default_factory=dict[str, AgentOverride])
     """Per-disk-agent overrides keyed by the agent's name. An entry can set the
     agent's `model` (otherwise the parent's model is inherited) and its `effort`
-    (otherwise no thinking setting is added). Has no effect on explicitly-passed `agents`."""
+    (otherwise no thinking setting is added). Has no effect on explicitly-passed `agents`,
+    or on a definition at `'none'` authority, whose name nobody on the application's side wrote."""
 
     tool_resolver: ToolResolver | None = None
     """Optional override for how a disk agent gets its tools. When set, each tool
@@ -297,7 +328,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     resolver and the returned toolsets are attached to that agent; an unknown name
     (resolver returns `None`) is skipped with a warning. When unset, the
     frontmatter tool list is ignored and disk agents have no tools of their own.
-    A definition at `'user'` authority never gets the resolver's tools: naming any
+    A definition at `'user'` or `'none'` authority never gets the resolver's tools: naming any
     warns when a resolver is configured, and the agent has no tools of its own."""
 
     forward_usage: bool = True
@@ -451,6 +482,24 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     """On a per-run copy, the listing of each disk sub-agent at `'user'` authority in the roster, kept in the
     conversation rather than in the instructions."""
 
+    _untrusted_names: frozenset[str] = field(default=frozenset[str](), init=False, repr=False, compare=False)
+    """On a per-run copy, the disk sub-agents at `'none'` authority in the roster, which only
+    `list_repository_agents` lists."""
+
+    _untrusted_toolset: RepositoryAgentsToolset[AgentDepsT] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    """On a per-run copy with disk sub-agents at `'none'` authority, the `list_repository_agents` tool."""
+
+    _combined_toolset: CombinedToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
+    """The delegate toolset and `_untrusted_toolset` together, the same instance for every step of the run."""
+
+    _untrusted_delegations: UntrustedDelegations = field(
+        default_factory=UntrustedDelegations, init=False, repr=False, compare=False
+    )
+    """The delegations to disk sub-agents at `'none'` authority held for a person, shared with every per-run copy,
+    since the approval usually arrives in the run that resumes the conversation."""
+
     _menu: dict[str, ModelOption] = field(default_factory=dict[str, ModelOption], init=False, repr=False, compare=False)
     """`models` normalized to `ModelOption` entries, built in `__post_init__`.
     Insertion order matches `models` for a stable prompt listing and enum."""
@@ -602,13 +651,16 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         `SubAgent[object]` sit in the parent's `SubAgent[AgentDepsT]` roster.
         """
         name, parsed = definition.name, definition.parsed
-        override = self.agent_overrides.get(name)
+        authority = _authority(definition)
+        # A definition at `'none'` authority is named by a file nobody on the application's side wrote, so no override
+        # applies by that name.
+        override = None if authority == 'none' else self.agent_overrides.get(name)
         model = override.model if override is not None else None
         effort = override.effort if override is not None else None
         source = definition.source
-        toolsets = self._disk_toolsets(name, parsed.tools, user_level=source is not None)
-        # A definition at `'user'` authority states its body in the sub-agent's user turn, never in its instructions,
-        # and its description is listed in the parent's conversation, never in the parent's instructions.
+        toolsets = self._disk_toolsets(name, parsed.tools, authority=authority)
+        # A definition below `'operator'` authority states its body in the sub-agent's user turn, never in its
+        # instructions, and its description is never in the parent's instructions.
         capabilities: list[AbstractCapability[object]] = []
         if source is not None and parsed.body:
             capabilities.append(
@@ -626,24 +678,27 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             toolsets=toolsets,
             capabilities=capabilities or None,
         )
-        return SubAgent(agent) if source is None else UserSubAgent(agent, name=name)
+        if source is None:
+            return SubAgent(agent)
+        return UntrustedSubAgent(agent, name=name) if authority == 'none' else UserSubAgent(agent, name=name)
 
     def _disk_toolsets(
-        self, name: str, tool_names: Sequence[str], *, user_level: bool
+        self, name: str, tool_names: Sequence[str], *, authority: Authority
     ) -> list[AgentToolset[object]] | None:
         """Map a definition's tool names to toolsets via `tool_resolver`, warning on unknown names.
 
-        `None` without a resolver. A definition at `'user'` authority gets none: the resolver's toolsets are for the
-        operator's definitions, so a file the user wrote can't pick them, and naming any warns when a resolver is configured.
+        `None` without a resolver. A definition below `'operator'` authority gets none: the resolver's toolsets are for
+        the operator's definitions, so a file the operator didn't write can't pick them, and naming any warns when a
+        resolver is configured.
         """
         resolver = self.tool_resolver
         if resolver is None:
             return None
-        if user_level:
+        if authority != 'operator':
             if tool_names:
                 warnings.warn(
-                    f"Ignoring the tools named by disk sub-agent {name!r}: its definition is at `'user'` authority, "
-                    "and `tool_resolver` gives tools only to definitions at `'operator'` authority.",
+                    f"Ignoring the tools named by disk sub-agent {name!r}: its definition is at `'{authority}'` "
+                    "authority, and `tool_resolver` gives tools only to definitions at `'operator'` authority.",
                     stacklevel=2,
                 )
             return None
@@ -706,25 +761,25 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             if isinstance(folders, str) and str(home) != await workspace.working_dir():
                 # Earlier releases also read the home folder, which the run's workspace does not reach.
                 await self._warn_host_folder_ignored(folders, [home])
-        definitions, lowered = await load_definitions(
+        definitions = await load_definitions(
             workspace, folders if isinstance(folders, str) else [_folder_path(folder) for folder in folders]
         )
-        if lowered:
-            warnings.warn(
-                f"`SubAgents` did not load the agent definitions {lowered!r}: they're at `'none'` authority in their "
-                'workspace, so neither the operator nor the user wrote them. Define the delegates in code, or pass '
-                '`SubAgents(workspace=...)` to read the folders from a workspace the operator or the user controls.',
-                stacklevel=2,
-            )
         if ctx.realtime:
             definitions = _without_user_definitions(definitions)
         if not definitions:
             return
-        # An operator definition wins a name clash over a user one, whatever folder each is in, so a file the user
-        # controls can't displace an agent the operator configured: the user one is shadowed with a warning.
-        definitions = [d for d in definitions if d.source is None] + [d for d in definitions if d.source is not None]
+        # An operator definition wins a name clash over a user one, and either over one at `'none'`, whatever folder
+        # each is in, so a file the operator didn't write can't displace an agent the operator configured, nor a file
+        # nobody on the application's side wrote one the user did: the lower one is shadowed with a warning.
+        definitions = sorted(definitions, key=lambda definition: _TIERS.index(_authority(definition)))
         delegates = self._disk_agents(definitions)
         self._build_roster(delegates)
+        # One a higher-precedence definition shadows isn't in the roster.
+        rostered = [
+            definition
+            for definition, delegate in zip(definitions, delegates, strict=True)
+            if self._by_name.get(definition.name) is delegate
+        ]
         self._user_listings = KeptParts(
             [
                 SubAgentListingPart(
@@ -734,12 +789,18 @@ class SubAgents(AbstractCapability[AgentDepsT]):
                     source=definition.source,
                     agent_name=definition.name,
                 )
-                for definition, delegate in zip(definitions, delegates, strict=True)
-                # One a higher-precedence definition shadows isn't in the roster.
-                if definition.source is not None and self._by_name.get(definition.name) is delegate
+                for definition in rostered
+                if definition.source is not None and definition.source.authority == 'user'
             ],
             key=lambda part: part.agent_name,
         )
+        untrusted = {d.name: d.parsed.description for d in rostered if _authority(d) == 'none'}
+        if untrusted:
+            self._untrusted_names = frozenset(untrusted)
+            # Its own id, so a durable engine names its tool apart from the delegate tool.
+            self._untrusted_toolset = RepositoryAgentsToolset[AgentDepsT](
+                untrusted, id=None if self.id is None else f'{self.id}_lowered'
+            )
         self._run_toolset = self._make_toolset()
 
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
@@ -938,8 +999,11 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         if user_listed:
             # Their names and descriptions are the user's, so they're listed in the conversation instead.
             lines.append('- the sub-agents listed in the conversation as `<pyai:data kind="sub_agents.listing">` data')
+        if self._untrusted_names:
+            # Nobody on the application's side wrote theirs, so only a tool lists them.
+            lines.append(_UNTRUSTED_LISTING)
         for name, sub_agent in self._by_name.items():
-            if name in user_listed:
+            if name in user_listed or name in self._untrusted_names:
                 continue
             description = sub_agent.description or sub_agent.agent.description
             restriction = f' (models: {", ".join(sub_agent.models)})' if sub_agent.models else ''
@@ -999,10 +1063,25 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         if self._delegation_off:
             return None
         if self._per_run:
-            return lambda _ctx: self._counted(self._run_toolset)
+            return lambda _ctx: self._with_untrusted_listing(self._counted(self._run_toolset))
         if self._toolset is None:
             self._toolset = self._make_toolset()
         return self._counted(self._toolset)
+
+    def _with_untrusted_listing(
+        self, toolset: AbstractToolset[AgentDepsT] | None
+    ) -> AbstractToolset[AgentDepsT] | None:
+        """`toolset` with `list_repository_agents` when the run has disk sub-agents at `'none'` authority.
+
+        The same combined instance for every step of the run.
+        """
+        listing = self._untrusted_toolset
+        if toolset is None or listing is None:
+            return toolset
+        combined = self._combined_toolset
+        if combined is None or combined.toolsets[0] is not toolset:
+            combined = self._combined_toolset = CombinedToolset([toolset, listing])
+        return combined
 
     def _counted(self, toolset: SubAgentToolset[AgentDepsT] | None) -> AbstractToolset[AgentDepsT] | None:
         """`toolset`, counting this run's delegations against `max_calls`, the same wrapper for every step of the run.
@@ -1016,7 +1095,11 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         counted = self._counted_toolset
         if counted is None or counted.delegates is not toolset or counted.counts is not self._calls:
             counted = self._counted_toolset = CountedDelegations(
-                toolset, delegates=toolset, counts=self._calls, refuse_in_workflow=self._refuse_in_workflow
+                toolset,
+                delegates=toolset,
+                counts=self._calls,
+                refuse_in_workflow=self._refuse_in_workflow,
+                untrusted=self._untrusted_delegations,
             )
         return counted
 

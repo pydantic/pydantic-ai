@@ -432,8 +432,11 @@ folder itself, an untrusted session therefore treats these files as yours too. A
 inside a `workspace.untrusted_paths` entry, a dependency folder or a git submodule (see below) gets
 no authority, as it would in a trusted folder. A `/workspace` conversation does not keep these files
 yours: its workspace is a copy of the folder, and takes only the folder's trust. The read-only
-Review specialist keeps the authority for the directory it is sent to. The folder's own agent folders are
-not loaded while it is untrusted; your personal ones are.
+Review specialist keeps the authority for the directory it is sent to. While the folder is untrusted, the
+sub-agents defined in its own agent folders are listed to the model only by the `list_repository_agents`
+tool, as tool output, and each delegation to one waits for your approval, which no session approval covers;
+once approved, the sub-agent gets its definition as the repository's data. Trusting the folder gives them
+full authority. Your personal agent folders are yours either way.
 
 Pax uses the session folder, not the sandbox workspace, to set the maximum authority
 for project MCP servers, even in a `/workspace` conversation. The same cap applies to
@@ -4684,7 +4687,7 @@ reading it as a provider.
 
 The sandbox's files take the [folder trust](#folder-trust) of the folder you ran `/workspace` from: in an
 untrusted folder, the copy's instruction files and skills reach the model as the repository's, not yours, and
-its agent folders are not loaded, as they would not be on this machine. Run `/trust` before `/workspace` if the
+its agent folders' sub-agents are listed to the model only by a tool, and each delegation to one waits for your approval, as on this machine. Run `/trust` before `/workspace` if the
 repository is yours: once a sandbox conversation has run a turn, `/trust yes` does not raise its trust, for the
 rest of that conversation, including resumes and forks. `/trust no` lowers it, and a new `/workspace` picks up the
 new decision. The lowest trust a sandbox conversation has run with is kept in `sessions.db`, so rewinding or

@@ -443,7 +443,7 @@ a turn still running then fails, and the next turn resumes the sandbox with its 
 
 The sandbox's files take the folder trust of the folder you ran `/workspace` from: in an untrusted
 folder, the copy's instruction files and skills reach the model as the repository's, not yours, and
-its agent folders are not loaded, as they would not be on this machine. Once a sandbox conversation has run a turn, `/trust yes` does not raise its trust, for the rest of that
+its agent folders' sub-agents are listed to the model only by a tool, and each delegation to one waits for your approval, as on this machine. Once a sandbox conversation has run a turn, `/trust yes` does not raise its trust, for the rest of that
 conversation, including resumes and forks; `/trust no` lowers it, and a new `/workspace` picks up the new decision.
 
 The sandbox gets your branch, its unpushed commits and your uncommitted changes, untracked files

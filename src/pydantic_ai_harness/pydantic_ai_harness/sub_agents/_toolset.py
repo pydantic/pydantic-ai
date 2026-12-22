@@ -94,6 +94,7 @@ from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_
 from pydantic_ai_harness.deny_unanswered._capability import find_deny_unanswered
 from pydantic_ai_harness.permissions._capability import (
     CarriedLayer,
+    approved_by,
     carried_layers,
     carrying_managed_layer,
     inherited_managed_permissions,
@@ -426,6 +427,76 @@ class UserSubAgent(SubAgent[AgentDepsT]):
     """A sub-agent a definition at `'user'` authority defines: its name is the user's file content."""
 
 
+@dataclass(frozen=True)
+class UntrustedSubAgent(UserSubAgent[AgentDepsT]):
+    """A sub-agent a definition at `'none'` authority defines: a person approves each delegation to it."""
+
+
+_UNRECORDED_APPROVAL = (
+    "Only a person may approve running this sub-agent, and its approval doesn't record that a person gave it, so it "
+    'did not run.'
+)
+"""Why a delegation to an `UntrustedSubAgent` approved without `approval_metadata('person')` is refused."""
+
+
+@dataclass
+class UntrustedDelegations:
+    """Holds each delegation to an `UntrustedSubAgent` until a person approves it.
+
+    Only a hold of its own counts, so an approval given for another reason, such as an approval gate on the delegate
+    tool, can't stand in for it. Holds are kept by conversation and tool call, since the approval usually arrives in
+    the run that resumes the conversation, and each is dropped once answered: every delegation needs its own approval.
+    """
+
+    _held: dict[tuple[str, str], str] = dataclass_field(default_factory=dict[tuple[str, str], str])
+    """The delegate each held call names, by conversation ID and tool call ID."""
+
+    def check(self, ctx: RunContext[Any], agent_name: str) -> str | None:
+        """`None` to run the delegation to `agent_name` that `ctx`'s tool call asks for, or why it is refused.
+
+        Raises:
+            ApprovalRequired: The delegation waits for a person, who approves it with `approval_metadata('person')`.
+        """
+        key = (ctx.conversation_id or '', ctx.tool_call_id or '')
+        held = self._held.pop(key, None)
+        if ctx.tool_call_approved and held == agent_name:
+            by = approved_by(ctx.tool_call_metadata)
+            if by == 'person':
+                return None
+            if by is None:
+                # Refused rather than asked about again, so a handler that records no one ends visibly.
+                return _UNRECORDED_APPROVAL
+            # An agent's approval, such as an `ApprovalReviewer`'s, leaves the call for a person.
+        self._held[key] = agent_name
+        raise ApprovalRequired(
+            metadata={
+                # Escaped, so invisible marks in the name show.
+                'reason': (
+                    f'Runs the sub-agent {agent_name!r}, whose definition comes from a folder that is not trusted.'
+                ),
+                'permissions': {'person_only': True},
+            }
+        )
+
+
+class RepositoryAgentsToolset(FunctionToolset[AgentDepsT]):
+    """`list_repository_agents`, which lists the sub-agents defined at `'none'` authority as tool output."""
+
+    def __init__(self, agents: Mapping[str, str | None], *, id: str | None) -> None:
+        """`agents` maps each such sub-agent's name to its description."""
+        super().__init__(id=id)
+        self._agents = dict(agents)
+        self.add_function(self.list_repository_agents)
+
+    async def list_repository_agents(self, ctx: RunContext[AgentDepsT]) -> dict[str, str | None]:
+        """List the repository's own sub-agents: each one's name, mapped to its description.
+
+        Their definitions come from a folder that isn't trusted, so they aren't listed in your instructions. Delegate to
+        one by name, as to any other sub-agent: a person is asked to approve each delegation to one first.
+        """
+        return dict(self._agents)
+
+
 @dataclass
 class RecordedDelegation:
     """A delegation's result as a durable engine records it, with a `ModelRetry` carried as data."""
@@ -499,6 +570,8 @@ class CountedDelegations(WrapperToolset[AgentDepsT]):
     """This run's delegations by sub-agent name."""
     refuse_in_workflow: bool
     """False for the entire lifetime of a run that scheduled a unit even for a refusal."""
+    untrusted: UntrustedDelegations
+    """Holds each delegation to an `UntrustedSubAgent` for a person, before it is charged."""
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
@@ -506,6 +579,10 @@ class CountedDelegations(WrapperToolset[AgentDepsT]):
         delegates = self.delegates
         if name != delegates._tool_name:  # pyright: ignore[reportPrivateUsage]
             return await super().call_tool(name, tool_args, ctx, tool)
+        # Before the call is charged, so a held call costs nothing.
+        untrusted = delegates._untrusted_delegate(ctx, tool_args)  # pyright: ignore[reportPrivateUsage]
+        if untrusted is not None and (refusal := self.untrusted.check(ctx, untrusted)) is not None:
+            return refusal
         charged = None
         # Checked and charged before any await, so concurrent delegations in one run can't overshoot.
         if (budget := delegates._max_calls_budget(ctx, tool_args)) is not None:  # pyright: ignore[reportPrivateUsage]
@@ -1025,16 +1102,27 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         `None` for a delegate without `max_calls`, or a call the tool will refuse for an unknown delegate or a model key
         off its menu, which costs nothing.
         """
+        if (called := self._called_delegate(ctx, args)) is None:
+            return None
+        agent_name, sub_agent = called
+        try:
+            self._resolve_model_key(agent_name, sub_agent, args.get('model'))
+        except ModelRetry:
+            return None
+        return None if sub_agent.max_calls is None else (agent_name, sub_agent)
+
+    def _called_delegate(
+        self, ctx: RunContext[AgentDepsT], args: Mapping[str, Any]
+    ) -> tuple[str, SubAgent[AgentDepsT]] | None:
+        """The delegate a call to the delegate tool names, with its name; `None` for a name no delegate has."""
         # The tool's schema requires a string `agent_name`, so a call that reaches here has one.
         agent_name: str = args['agent_name']
         if (owner := DelegationTasks.current()) is not None:
             agent_name = owner.aliases.get(agent_name, agent_name)
         try:
-            sub_agent = self._resolve_agent(ctx, agent_name)
-            self._resolve_model_key(agent_name, sub_agent, args.get('model'))
+            return agent_name, self._resolve_agent(ctx, agent_name)
         except ModelRetry:
             return None
-        return None if sub_agent.max_calls is None else (agent_name, sub_agent)
 
     def _budget_exhausted(self, agent_name: str, sub_agent: SubAgent[AgentDepsT]) -> str:
         return self._steer(
@@ -1360,6 +1448,11 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
     def _is_self(self, agent_name: str) -> bool:
         """Whether `agent_name` names the running agent, which `include_self` makes a delegate."""
         return self._include_self and agent_name == SELF_AGENT_NAME
+
+    def _untrusted_delegate(self, ctx: RunContext[AgentDepsT], args: Mapping[str, Any]) -> str | None:
+        """The name a call to the delegate tool delegates to, when that's an `UntrustedSubAgent`, else `None`."""
+        called = self._called_delegate(ctx, args)
+        return called[0] if called is not None and isinstance(called[1], UntrustedSubAgent) else None
 
     def _resolve_agent(self, ctx: RunContext[AgentDepsT], agent_name: str) -> SubAgent[AgentDepsT]:
         """The delegate `agent_name` names, with the running agent resolved at call time for `include_self`.

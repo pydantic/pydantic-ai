@@ -671,7 +671,13 @@ orchestrator = Agent(
 
 Definitions are read at the start of every run from the run's [workspace](../workspace.md), so a sandbox's agent files are found and nothing is read from your home directory. To read them from elsewhere, such as definitions that ship with your application, pass `workspace=LocalWorkspaceBackend('/app')`.
 
-A definition file at `'none'` [authority](../workspace-custom.md#workspace-authority) in the workspace it's read from, such as one in a repository the operator doesn't control, is not loaded, and the run warns naming it: nobody on the application's side wrote it. It's left out before names are compared, so it can't shadow a definition of the same name. Read the folders from a workspace the operator controls with `workspace=` instead.
+Each definition takes the [authority](../workspace-custom.md#workspace-authority) of its file in the workspace it's read from, which decides how much of its text reaches the models in the application's voice:
+
+- `'operator'`: its name and description are listed in the parent's instructions, and its body is the sub-agent's instructions.
+- `'user'`, such as a file in the user's own workspace: it's listed in the parent's conversation as framed data, and its body is framed in the sub-agent's conversation (see below).
+- `'none'`, such as a file in a repository nobody on the application's side controls: only a `list_repository_agents` tool lists it, and each delegation to it waits for a person's approval (see below).
+
+On a name clash, a definition at a higher authority wins, whichever folder each is in, and the lower one is skipped with a warning. To give a repository's own sub-agents full authority, give its folder `'operator'` authority in the workspace, which in [Pax](pax.md) means trusting the workspace with `/trust`. To read definitions from a workspace the operator controls instead, pass `workspace=`.
 
 A definition file at `'user'` authority, such as one in the user's own workspace (`LocalWorkspace(..., authority='user')` or an `authority` mapping entry of `'user'`), is loaded, but none of its text goes in the application's voice:
 
@@ -682,9 +688,18 @@ A definition file at `'user'` authority, such as one in the user's own workspace
 - Its `tools` aren't passed to the `tool_resolver`, whose toolsets are for the operator's definitions: the sub-agent has no tools of its own, and a definition that names any triggers a warning when a resolver is configured.
 - A definition file over 1 MiB (1,048,576 bytes) is skipped with a warning, without blocking the others; a backend that reports no file size reads it in full before that check. A definition at `'operator'` authority has no such limit.
 
-Realtime sessions don't call `before_model_request`, so a session leaves these user-level definitions out, with a warning: its instructions and delegation tool don't mention them.
+Realtime sessions don't call `before_model_request`, so a session leaves these user-level definitions, and those at `'none'` authority, out, with a warning: its instructions and delegation tool don't mention them.
 
 A conversation lists each such sub-agent once, again when its listing changes, and again after a compaction drops it. Like all framing, this is best-effort hardening: the models still read the text. Find the parts in a conversation's history by their [`kind`](../capabilities/custom.md#capability-parts): `'sub_agents.listing'` (namespace `sub_agents`, name `listing`) for a listing in the parent's conversation, and `'sub_agents.definition'` for a definition's body in the sub-agent's.
+
+A definition file at `'none'` authority is loaded too, but none of its text goes in the application's voice, and it never runs without a person's approval:
+
+- It isn't listed in the parent's instructions or conversation. When a run has any, the instructions' listing says that the repository's own sub-agents are listed by the `list_repository_agents` tool, which returns each one's name and description as tool output.
+- Each delegation to it waits for a person. The `delegate_task` call raises `ApprovalRequired` with a `reason` naming the agent and saying its definition comes from a folder that is not trusted, and `{'permissions': {'person_only': True}}`, which `person_only_request` reads. The run ends with [`DeferredToolRequests`](../deferred-tools.md), unless a [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md) handler answers it.
+- The call runs only on an approval recorded as a person's with `approval_metadata('person')` (see [Who approved](permissions.md#who-approved)). An agent's approval, such as an [`ApprovalReviewer`](approval-reviewer.md)'s, leaves it waiting, and an approval that records no one is refused. Every delegation needs its own approval: nothing remembers one for the session, and an approval something else asked for, such as an approval gate on the delegate tool, doesn't count.
+- Once approved, it runs as a `'user'` definition does: its body goes in the sub-agent's user turn as framed data at `'none'` authority, never in its instructions, it gets no tools from `tool_resolver`, and the sub-agent works in the parent's workspace.
+- `agent_overrides` doesn't apply to it, since nobody on the application's side wrote its name: it runs on the parent's model.
+- It never displaces an explicit agent, `self`, or a definition at `'operator'` or `'user'` authority: when one has the same name, this one is skipped with a warning. The 1 MiB limit applies to it as to a `'user'` one.
 
 `agent_folders` controls which folders are read:
 
