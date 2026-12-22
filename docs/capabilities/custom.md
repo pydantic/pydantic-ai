@@ -854,7 +854,7 @@ A key enqueued this way stays live until something withdraws it, by enqueueing a
 
 ### A kind of state of your own
 
-Only for a custom change format, or a kind of state you read back by class: subclass [`StatePart`][pydantic_ai.messages.StatePart] with a `namespace`, and optionally a `description` of what it is. Return an instance as a key's value, and it takes the key it's returned under and the authority of whatever states it. Overriding [`render_change()`][pydantic_ai.messages.StatePart.render_change] says how a change reads, in place of a JSON Patch or a diff: it gets the earlier statement, so annotate it `previous: Self`, and returns the change as text, or `None` to send the full value. The change is sent only when it's shorter than the full value:
+Only for a custom change format, or a kind of state you read back by class: subclass [`StatePart`][pydantic_ai.messages.StatePart] with a `namespace`, and optionally a `description` of what it is. Return an instance as a key's value, and it takes the key it's returned under and the authority of whatever states it. Overriding [`render_change()`][pydantic_ai.messages.StatePart.render_change] says how a change reads, in place of a JSON Patch or a diff: it gets the earlier statement, so annotate it `previous: Self`, and returns the change as text, or `None` to send the full value. For a change your format doesn't describe, returning `super().render_change(previous)` sends the default JSON Patch or diff, labelled as one. The change is sent only when it's shorter than the full value:
 
 ```python {title="state_render_change.py"}
 from collections.abc import Mapping
