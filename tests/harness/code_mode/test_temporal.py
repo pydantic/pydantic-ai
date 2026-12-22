@@ -1748,6 +1748,21 @@ async def test_remote_turns_keep_the_session_after_a_syntax_error_the_server_wil
     assert _NOT_KEPT not in output
 
 
+async def test_remote_turns_bind_a_tool_passed_as_a_value(client: Client, workflow_id: str) -> None:
+    """A tool handed to a helper as a value binds inside the turn and runs as a direct call (#19083).
+
+    The stored session also carries an alias bound in an earlier snippet into a later snippet's turns, and a
+    bound tool returned or passed as an argument renders as its name.
+    """
+    code = (
+        "async def apply(fn, value):\n    return await fn(value=value)\nh = await apply(echo, value='hi')"
+        f'{NEXT_SNIPPET}f = echo{NEXT_SNIPPET}'
+        "[h, await f(value='bye'), echo, await echo(value=echo)]"
+    )
+    output = await _run(client, workflow_id, snippet_agents['default'], code)
+    assert output == "['hi', 'bye', 'echo', 'echo']"
+
+
 _CUT = '[the rest is not shown: a turn returns at most {} bytes]'
 
 
