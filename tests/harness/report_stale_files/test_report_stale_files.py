@@ -24,8 +24,6 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     OperatorSource,
-    SystemPromptPart,
-    TextContent,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
@@ -692,18 +690,14 @@ Changed:
 
 
 def _text(message: ModelMessage) -> str:
-    """The text of the request parts the model was sent, as `prepare_messages` rendered them."""
+    """The text of the user prompts the model was sent, as `prepare_messages` rendered them.
+
+    `FunctionModel` takes no mid-conversation system message, so a statement reaches it as a user prompt.
+    """
     assert isinstance(message, ModelRequest)
-    texts: list[str] = []
-    for part in message.parts:
-        if isinstance(part, SystemPromptPart):
-            texts.append(part.content)
-        elif isinstance(part, UserPromptPart):
-            if isinstance(part.content, str):
-                texts.append(part.content)
-            else:
-                texts.extend(item.content for item in part.content if isinstance(item, TextContent))
-    return ''.join(texts)
+    return ''.join(
+        part.content for part in message.parts if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    )
 
 
 def _ctx(tmp_path: Path, conversation_id: str | None) -> RunContext[None]:
