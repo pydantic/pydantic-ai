@@ -28,6 +28,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    sanitize_messages,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
@@ -504,6 +505,39 @@ async def test_a_host_only_capability_is_loaded_and_unloaded_by_the_application_
     assert [record.reloadable for record in _records(resumed.all_messages())] == [None, False]
 
 
+async def test_a_load_on_a_clients_resumed_request_stays_one_from_the_application() -> None:
+    """A load on the request a run resumes from a client's history goes on a request of its own.
+
+    The client's request is marked as `sanitize_messages` marks one holding a load, so on it the application's load
+    would read as the client's, which a run drops for a capability only application code can load.
+    """
+    client = sanitize_messages(
+        [
+            ModelRequest(parts=[UserPromptPart('Hello')]),
+            ModelResponse(parts=[TextPart('Hi.')]),
+            ModelRequest(parts=[UserPromptPart('Guard it.'), CapabilityLoadDeltaPart(loaded=['guard'])]),
+        ]
+    )
+    model = Model([[_call('work', 'c1')]])
+    guard = _guard()
+    async with _agent(model, guard).iter(message_history=client) as run:
+        assert run.load_capability('guard') is True
+        async for _ in run:
+            pass
+
+    assert guard.seen == ['c1']
+    messages = run.all_messages()
+    assert messages[2].metadata == {'__pydantic_ai__': {'unstated_loads': True}}
+    assert _records(messages[2:3]) == []
+    assert _records(messages[3:4]) == [CapabilityLoadDeltaPart(loaded=['guard'])]
+    assert messages[3].metadata is None
+
+    model = Model([[_call('work', 'c2')]])
+    guard = _guard()
+    await _agent(model, guard).run('Again', message_history=messages)
+    assert guard.seen == ['c2']
+
+
 async def test_unloaded_capability_ids_reads_unloads_by_code_from_history() -> None:
     def ops_status() -> str:
         """Report the operations status."""
@@ -549,7 +583,9 @@ async def test_errors() -> None:
             run.load_capability('nope')
         with pytest.raises(UserError, match=r'Capability Guard\(id=None\) is not registered in this run\.'):
             run.unload_capability(Guard())
-        with pytest.raises(UserError, match="Capability 'always' is not deferred, so it is always active and can't be loaded."):
+        with pytest.raises(
+            UserError, match="Capability 'always' is not deferred, so it is always active and can't be loaded."
+        ):
             run.load_capability('always')
         with pytest.raises(
             UserError, match="Capability 'always' is not deferred, so it is always active and can't be unloaded."
@@ -558,9 +594,13 @@ async def test_errors() -> None:
         async for _ in run:
             pass
 
-    with pytest.raises(UserError, match=r'`AgentRun.load_capability\(\)` is not available because the agent run has ended.'):
+    with pytest.raises(
+        UserError, match=r'`AgentRun.load_capability\(\)` is not available because the agent run has ended.'
+    ):
         run.load_capability('guard')
-    with pytest.raises(UserError, match=r'`AgentRun.unload_capability\(\)` is not available because the agent run has ended.'):
+    with pytest.raises(
+        UserError, match=r'`AgentRun.unload_capability\(\)` is not available because the agent run has ended.'
+    ):
         run.unload_capability('guard')
 
 
@@ -570,7 +610,10 @@ async def test_a_member_of_a_deferred_group_is_loaded_with_the_group() -> None:
     member = Capability[None](id='member', instructions='Member.')
     group = CombinedCapability[None]([member], id='group', description='A group.', defer_loading=True)
     async with _agent(Model(), group).iter('Hello') as run:
-        with pytest.raises(UserError, match="Capability 'member' is part of deferred capability 'group' and loads with it. Load 'group' instead."):
+        with pytest.raises(
+            UserError,
+            match="Capability 'member' is part of deferred capability 'group' and loads with it. Load 'group' instead.",
+        ):
             run.load_capability('member')
         assert run.load_capability('group') is True
         async for _ in run:
