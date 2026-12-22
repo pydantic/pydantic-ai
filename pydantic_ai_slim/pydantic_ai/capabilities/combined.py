@@ -2200,7 +2200,10 @@ class _ErrorHookEdits:
 
 
 def _hold_added_to(history: _RunHistory | _ErrorHookEdits | None) -> None:
-    """Hold what an error hook added to the run's history, when it's held: `history` is `None` at `'operator'`."""
+    """Hold what an error hook added to the run's history, or to the request's messages, when it's held.
+
+    `history` is `None` at `'operator'`.
+    """
     if history is not None:
         history.hold_added()
 
