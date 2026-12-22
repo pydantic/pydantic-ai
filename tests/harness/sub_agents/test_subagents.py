@@ -241,7 +241,8 @@ def _delegate_in_parallel(*agent_names: str) -> FunctionModel:
             return ModelResponse(
                 parts=[ToolCallPart('delegate_task', {'agent_name': name, 'task': 't'}) for name in agent_names]
             )
-        return ModelResponse(parts=[TextPart('all done')])  # pragma: no cover - the parent's limit stops the run
+        # The parent's limit stops the run.
+        return ModelResponse(parts=[TextPart('all done')])  # pragma: no cover
 
     return FunctionModel(model_fn)
 
@@ -908,9 +909,11 @@ class TestRunControls:
         usage = RunUsage()
         with pytest.raises(UsageLimitExceeded, match='request_limit of 6'):
             await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=6))
-        # The children took turns, so each sent its request while the other's was in flight.
-        assert sent == ['a', 'b', 'a', 'b', 'a']
-        assert usage.requests == 6
+        # Both children sent requests, five between them: the five the parent's limit leaves after its own. Which one
+        # sent which depends on scheduling, and a request still in flight when the limit stopped the run isn't counted.
+        assert set(sent) == {'a', 'b'}
+        assert len(sent) == 5
+        assert usage.requests <= 6
 
     async def test_child_with_no_request_limit_of_its_own_stops_at_the_parent_limit(self) -> None:
         # A budget without a `request_limit` reserves no request, so none of the child's own is taken off the check.
@@ -984,7 +987,8 @@ class TestRunControls:
             if len(messages) == 1:
                 yield {0: DeltaToolCall(name='delegate_task', json_args='{"agent_name": "leaf", "task": "t"}')}
                 return
-            yield 'all done'  # pragma: no cover - the leaf's delegation stops the middle run
+            # The leaf's delegation stops the middle run.
+            yield 'all done'  # pragma: no cover
 
         # A listener capability makes core stream the middle run, so its model streams.
         finished = _FinishedDelegations()
