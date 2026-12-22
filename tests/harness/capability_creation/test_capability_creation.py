@@ -1630,8 +1630,12 @@ class TestDeferredLoading:
         await agent.run('go')
         assert (tmp_path / 'ran').exists()
 
-    async def test_rechecks_before_each_authoring_tool_call_but_not_other_tools(self, tmp_path: Path) -> None:
-        # The directory, or a parent, could be replaced after activation, so each authoring call checks again.
+    @pytest.mark.parametrize('prefix', ['', 'creation_'])
+    async def test_rechecks_before_each_authoring_tool_call_but_not_other_tools(
+        self, tmp_path: Path, prefix: str
+    ) -> None:
+        # The directory, or a parent, could be replaced after activation, so each authoring call checks again, under
+        # whatever name a wrapper gives it.
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if len(messages) == 1:
                 return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'capability_creation'})])
@@ -1640,15 +1644,16 @@ class TestDeferredLoading:
                 (tmp_path / 'store').symlink_to(tmp_path / 'vendor', target_is_directory=True)
                 return ModelResponse(parts=[ToolCallPart('other', {})])
             if len(messages) == 5:
-                return ModelResponse(parts=[ToolCallPart('list_authored_capabilities', {})])
+                return ModelResponse(parts=[ToolCallPart(f'{prefix}list_authored_capabilities', {})])
             return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
 
         (tmp_path / 'vendor').mkdir()
+        creation = _deferred(tmp_path / 'store')
         agent = Agent(
             FunctionModel(respond),
             capabilities=[
                 LocalWorkspace(tmp_path, authority={'.': 'operator', 'vendor': 'none'}),
-                _deferred(tmp_path / 'store'),
+                PrefixTools(wrapped=creation, prefix=prefix.rstrip('_')) if prefix else creation,
             ],
         )
 
