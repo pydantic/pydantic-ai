@@ -332,15 +332,8 @@ browser cannot survive activity replay or a worker restart.
 
 ## Session reuse
 
-A session's scope is how long its browser lives: `'call'` is one tool call, `'run'` is one agent run, and
-`'agent'` is across the agent's runs until `aclose()` is called or the `async with` block ends. The three browser
-capabilities support these values for `session_scope`:
-
-| Capability | `'call'` | `'run'` | `'agent'` |
-| --- | --- | --- | --- |
-| [`PlaywrightBrowser`](playwright.md) | not available | always (no `session_scope` parameter) | not available |
-| [`CDPBrowser`](cdp-browser.md) | not available | default | supported |
-| [`BrowserUse`](browser-use.md) | default | not available | supported |
+For how `'run'` and `'agent'` compare with the other browser capabilities, see
+[session scopes](browser-use.md#session-reuse).
 
 `session_scope` controls how long a Chrome lives:
 

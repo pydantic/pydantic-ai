@@ -312,9 +312,9 @@ domain, so add `allowed_domains` to bound where such a request can go.
 
 ## Session reuse
 
-A session's scope is how long its browser lives: `'call'` is one tool call, `'run'` is one agent run, and
-`'agent'` is across the agent's runs until `aclose()` is called or the `async with` block ends. The three browser
-capabilities support these values for `session_scope`:
+`session_scope` controls how long a browser lives, in words the three browser capabilities share: `'call'` is
+one tool call, `'run'` is one agent run, and `'agent'` is across the agent's runs until `aclose()` is called or the
+`async with` block ends. Which values each supports:
 
 | Capability | `'call'` | `'run'` | `'agent'` |
 | --- | --- | --- | --- |
@@ -322,7 +322,7 @@ capabilities support these values for `session_scope`:
 | [`CDPBrowser`](../cdp_browser/README.md) | not available | default | supported |
 | [`BrowserUse`](../browser_use/README.md) | default | not available | supported |
 
-`session_scope` controls how long a browser lives:
+For `BrowserUse`:
 
 - `'call'` (the default): every `browse_web` call gets a fresh session, killed
   when the call ends when cleanup succeeds. No browser state carries over, and
