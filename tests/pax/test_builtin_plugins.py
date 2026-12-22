@@ -685,7 +685,11 @@ async def test_default_plugins_summarize_in_a_long_tool_loop(tmp_path: Path, mon
         profile=ModelProfile(context_window=100_000),
     )
     recorded = _RecordCompactions()
-    monkeypatch.chdir(tmp_path)
+    # `list_files` runs in an empty project, not in `HOME`: the files Pax writes there come and go as it runs (a
+    # search index lock, live-session state), and how much clearing their listings frees decides the fraction.
+    project = tmp_path / 'project'
+    project.mkdir()
+    monkeypatch.chdir(project)
     monkeypatch.setenv('HOME', str(tmp_path))
     inputs(monkeypatch, ['go', '/exit'])
     await chat(
