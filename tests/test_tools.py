@@ -30,6 +30,7 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    SecretStr,
     TypeAdapter,
     ValidationError,
     ValidationInfo,
@@ -5833,19 +5834,26 @@ def test_single_non_strict_model_arg_json_args_keep_python_mode_union_choice():
     assert when == datetime.date(2026, 11, 3)
     assert type(when) is datetime.date
 
+
+def test_single_strict_model_arg_json_args_keep_python_mode_union_choice():
+    """A strict single model keeps the union member the handler picks, because it runs first.
+
+    The handler runs before the JSON fallback, so arguments it accepts — here `5` for
+    `Decimal | float`, where strict `float` accepts an int and strict `Decimal` refuses one —
+    are never re-validated as JSON.
+    """
+
     class StrictAmount(BaseModel):
         model_config = ConfigDict(strict=True)
 
         amount: decimal.Decimal | float
 
-    def record_strict_amount(payload: StrictAmount) -> str:  # pragma: no cover
+    def record(payload: StrictAmount) -> str:  # pragma: no cover
         return 'ok'
 
-    strict_amount = (
-        Tool(record_strict_amount).function_schema.validator.validate_json('{"amount": 5}')['payload'].amount
-    )
-    assert strict_amount == 5.0
-    assert type(strict_amount) is float
+    amount = Tool(record).function_schema.validator.validate_json('{"amount": 5}')['payload'].amount
+    assert amount == 5.0
+    assert type(amount) is float
 
 
 def test_single_non_strict_model_arg_invalid_json_args_run_validators_once():
@@ -5874,6 +5882,65 @@ def test_single_non_strict_model_arg_invalid_json_args_run_validators_once():
 
     assert [(error['type'], error['loc']) for error in exc_info.value.errors()] == [('int_parsing', ('count',))]
     assert calls == ['a']
+
+
+def test_single_non_strict_model_arg_with_secret_str_invalid_json_args_run_validators_once():
+    """A `SecretStr` field's strict `str` node does not count as strict for the JSON fallback.
+
+    `SecretStr` schemas carry a strict `str` node even in a non-strict model, but a strict `str`
+    accepts the same values as Python and as JSON input, so no JSON validator is built and a
+    failed call runs the model's validators once, as on the base.
+    """
+    calls: list[str] = []
+
+    class Payload(BaseModel):
+        secret: SecretStr
+        count: int
+
+        @field_validator('secret')
+        @classmethod
+        def count_secret(cls, value: SecretStr) -> SecretStr:
+            calls.append(value.get_secret_value())
+            return value
+
+    def record(payload: Payload) -> str:  # pragma: no cover
+        return 'ok'
+
+    with pytest.raises(ValidationError) as exc_info:
+        Tool(record).function_schema.validator.validate_json('{"secret": "a", "count": "x"}')
+
+    assert [(error['type'], error['loc']) for error in exc_info.value.errors()] == [('int_parsing', ('count',))]
+    assert calls == ['a']
+
+
+def test_single_strict_str_model_arg_invalid_json_args_run_validators_twice():
+    """A strict model with only `str` fields still builds the JSON validator.
+
+    Its `config` node is strict even though its `str` nodes are skipped by the predicate, so a
+    failed call is re-validated as JSON and its validators run twice.
+    """
+    calls: list[str] = []
+
+    class Payload(BaseModel):
+        model_config = ConfigDict(strict=True)
+
+        id: str
+        count: int
+
+        @field_validator('id')
+        @classmethod
+        def count_id(cls, value: str) -> str:
+            calls.append(value)
+            return value
+
+    def record(payload: Payload) -> str:  # pragma: no cover
+        return 'ok'
+
+    with pytest.raises(ValidationError) as exc_info:
+        Tool(record).function_schema.validator.validate_json('{"id": "a", "count": "x"}')
+
+    assert [(error['type'], error['loc']) for error in exc_info.value.errors()] == [('int_type', ('count',))]
+    assert calls == ['a', 'a']
 
 
 def test_single_strict_model_arg_json_args_forward_validation_context():

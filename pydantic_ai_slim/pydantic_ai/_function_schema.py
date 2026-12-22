@@ -515,6 +515,17 @@ def function_schema(
     )
 
 
+def _strict_single_arg_json_validators(
+    arguments: _ArgumentSchemas, schema: core_schema.CoreSchema, core_config: core_schema.CoreConfig
+) -> list[SchemaValidator]:
+    """A validator of a single argument alone, when its schema is strict somewhere, else empty."""
+    # A strict `str` accepts the same values as Python input and as JSON, so it never needs the
+    # fallback; `SecretStr` and `Path` schemas carry a strict `str` node even in non-strict models.
+    if not arguments.contains(schema, lambda node: node.get('strict') is True and node.get('type') != 'str'):
+        return []
+    return [SchemaValidator(_with_definitions(schema, arguments.definitions), core_config)]
+
+
 def _cleaned_fields(
     schema: core_schema.CoreSchema,
 ) -> tuple[dict[str, core_schema.TypedDictField], list[core_schema.CoreSchema]]:
@@ -1056,15 +1067,6 @@ def _serializer(
     schema: core_schema.CoreSchema, definitions: list[core_schema.CoreSchema], core_config: core_schema.CoreConfig
 ) -> SchemaSerializer:
     return SchemaSerializer(_with_definitions(schema, definitions), core_config)
-
-
-def _strict_single_arg_json_validators(
-    arguments: _ArgumentSchemas, schema: core_schema.CoreSchema, core_config: core_schema.CoreConfig
-) -> list[SchemaValidator]:
-    """A validator of a single argument alone, when its schema is strict somewhere, else empty."""
-    if not arguments.contains(schema, lambda node: node.get('strict') is True):
-        return []
-    return [SchemaValidator(_with_definitions(schema, arguments.definitions), core_config)]
 
 
 def _contains_schema(
