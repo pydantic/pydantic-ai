@@ -651,7 +651,8 @@ def _stale_files(
             for part in getattr(message, 'parts', ())
             if isinstance(part, StaleFilesState)
         ]
-        assert parts, 'expected a stale-file notice in the second run'
+        # A withdrawal is a `StaleFilesState` too, so look for a statement that names the file.
+        assert any(part.text and 'notes.md' in part.text for part in parts), 'expected a stale-file notice'
 
     scenario = Scenario(
         state_calls=(
