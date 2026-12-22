@@ -470,9 +470,6 @@ _hw_race: dict[str, Any] = {}
 async def _hw_delegate_model(messages: list[Any], info: AgentInfo) -> ModelResponse:
     _hw_race['a_in_model'].set()
     await _hw_race['b_released'].wait()
-    # Let the earlier operation's handler finish claiming its write before this response records.
-    for _ in range(200):  # real-wait: yields let the earlier operation's handler claim land first
-        await asyncio.sleep(0)
     return ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=100))
 
 
@@ -487,7 +484,11 @@ class _HandwriteRaceOps(AbstractCapability[None]):
             await _hw_race['b_wrote'].wait()
             await self.a(ctx)
 
-        await asyncio.gather(self.b(ctx), a_after_b_writes())
+        async def b_then_release() -> None:
+            await self.b(ctx)
+            _hw_race['b_released'].set()
+
+        await asyncio.gather(b_then_release(), a_after_b_writes())
 
     @durable_operation('b')
     async def b(self, ctx: RunContext[None]) -> None:
@@ -496,7 +497,6 @@ class _HandwriteRaceOps(AbstractCapability[None]):
             ctx.usage.incr(RunUsage(input_tokens=7))
             _hw_race['b_wrote'].set()
             await _hw_race['a_in_model'].wait()
-        _hw_race['b_released'].set()
 
     @durable_operation('a')
     async def a(self, ctx: RunContext[None]) -> None:

@@ -1386,38 +1386,35 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             )
         await apply_unit_side_effects(ctx, result.side_effects, run_here=run_here)
         value = await self._operation_value(declaration, arguments, result.value, ctx)
-        if self._attributes_operation_usage(result) and self._applies_unit_usage():
-            if self._should_record_operation_usage(result, usage_objects, ctx):
-                # Recorded, not incremented: the operation accumulated this delta across the durable
-                # boundary, where the activity's context can't reach the spans open back here. Recording it
-                # also credits it to any unit still running on this object, so that unit leaves it out.
-                _usage_attribution.record_usage(ctx.usage, result.usage_delta)
+        # A zero-usage operation's attributed result carries an empty delta and must not ask Temporal for the
+        # unit-usage patch, which would record a marker main's replay rejects.
+        if (
+            result.usage_attributed
+            and (result.usage_delta.has_values() or bool(result.usage_delta.unmeasured_requests))
+            and self._applies_unit_usage()
+            and self._should_record_operation_usage(result, usage_objects, ctx)
+        ):
+            # Recorded, not incremented: the operation accumulated this delta across the durable
+            # boundary, where the activity's context can't reach the spans open back here. Recording it
+            # also credits it to any unit still running on this object, so that unit leaves it out.
+            _usage_attribution.record_usage(ctx.usage, result.usage_delta)
             return value
         # A result recorded before operations attributed their usage holds whatever changed on the usage object
-        # while the unit ran, counted as it was then: only when nothing changed on this object meanwhile.
+        # while the unit ran, counted as it was then: only when nothing changed on this object meanwhile. An
+        # attributed result with an empty delta takes this path too and records nothing there.
         usage_delta = ctx.usage - usage_before
         if not usage_delta.has_values() and not usage_delta.unmeasured_requests:
             _usage_attribution.record_usage(ctx.usage, result.usage_delta)
         return value
-
-    def _attributes_operation_usage(self, result: CapabilityOperationResult[Any]) -> bool:
-        """Whether an operation result carries usage its own context recorded, delta included.
-
-        A zero-usage operation's result is attributed with an empty delta; it must not ask Temporal for the
-        unit-usage patch, which would record a marker main's replay rejects.
-        """
-        return result.usage_attributed and (result.usage_delta.has_values() or result.usage_delta.unmeasured_requests)
 
     def _should_record_operation_usage(
         self, result: CapabilityOperationResult[Any], usage_objects: dict[str, RunUsage], ctx: RunContext[Any]
     ) -> bool:
         """Whether the container records an operation result's usage delta into the outer run.
 
-        Only when the delta carries values, the operation did not already write them to this run's
-        live usage object, and its flow-run stamp matches this run.
+        The caller has already verified the delta carries values. Only when the operation did not already
+        write them to this run's live usage object, and its flow-run stamp matches this run.
         """
-        if not (result.usage_delta.has_values() or result.usage_delta.unmeasured_requests):
-            return False
         if self._ran_on_live_usage(
             usage_objects,
             result.side_effects.execution_id if result.side_effects is not None else None,
