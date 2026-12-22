@@ -670,6 +670,21 @@ Changed:
         )
         assert _notices(result.all_messages()) == [[], [], [f'{CHANGED}\n- `config.py`'], [None]]
 
+    async def test_a_run_without_a_workspace_keeps_the_stated_files(self, tmp_path: Path) -> None:
+        """A run that can't see the workspace has nothing new to say, so a later fresh instance still has the files."""
+        config = tmp_path / 'config.py'
+        config.write_text('A = 1\n')
+        agent = _agent(tmp_path, (None, _read('config.py')), (None, 'done'), (None, 'done again'))
+        first = await agent.run('go')
+        config.write_text('A = 2\n')
+        second = await agent.run('again', message_history=first.all_messages())
+        detached = Agent(TestModel(), capabilities=[ReportStaleFiles()])
+        assert _notices((await detached.run('hello')).all_messages()) == [[]]
+        third = await detached.run('no workspace', message_history=second.all_messages())
+        restarted = _agent(tmp_path, *((None, 'unused') for _ in range(4)), (None, 'back'))
+        result = await restarted.run('back again', message_history=third.all_messages())
+        assert _notices(result.all_messages()) == [[], [], [f'{CHANGED}\n- `config.py`'], [], []]
+
     async def test_stale_files_are_stated_again_after_a_compaction(self, tmp_path: Path) -> None:
         @dataclass
         class CompactOnce(AbstractCapability[None]):

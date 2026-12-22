@@ -188,8 +188,13 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
     async def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, StaleFilesState | None]:
         """State the recorded files that changed or were deleted, or withdraw the statement when none is stale.
 
-        The framework records the statement only when it differs from what the model last received.
+        The framework records the statement only when it differs from what the model last received. A run with no
+        workspace attached can't check anything, so it keeps the history's statement as it is.
         """
+        if not ctx.workspace.attached:
+            previous = StaleFilesState.current(ctx.messages, _KEY)
+            kept = None if previous is None else StaleFilesState(content=previous.content, source=previous.source)
+            return {_KEY: kept}
         changed: list[str] = []
         deleted: list[str] = []
         budget = self.max_checked_bytes
