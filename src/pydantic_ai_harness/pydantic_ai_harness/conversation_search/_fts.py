@@ -1443,7 +1443,7 @@ class SqliteIndexedHistorySource:
             conversation = window.run.conversation_id
             if conversation not in histories:
                 histories[conversation] = await self._conversation_history(conversation)
-            messages = drop_rewritten_state(match.messages, history=histories[conversation])
+            messages = drop_rewritten_state(list(match.messages), history=histories[conversation])
             if not set(terms).isdisjoint(_words(messages[window.position - window.start])):
                 kept.append(replace(match, messages=messages))
         return kept
