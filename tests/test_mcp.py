@@ -152,6 +152,7 @@ with try_import() as imports_successful:
         ServerCapabilities,
         _expand_env_vars,  # pyright: ignore[reportPrivateUsage]
         _make_httpx_client_factory,  # pyright: ignore[reportPrivateUsage]
+        _sampling_request,  # pyright: ignore[reportPrivateUsage]
         load_mcp_toolsets,
     )
     from pydantic_ai.messages import TextContent
@@ -4381,9 +4382,6 @@ class TestSamplingSystemPromptAuthority:
         inputs with zero callers: the session run context of a captured opening run, whichever authority it connects
         at. The several-callers case is driven over real stdio in `TestMCPToolsetIntegration`.
         """
-        from pydantic_ai.exceptions import UserError
-        from pydantic_ai.mcp import _sampling_request  # pyright: ignore[reportPrivateUsage]
-
         toolset = MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error')
         captured: dict[str, RunContext[None]] = {}
 
