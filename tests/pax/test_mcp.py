@@ -1,10 +1,12 @@
 """MCP configuration, storage, lifecycle, and core-managed tool execution."""
 
+import asyncio
 import io
 import json
 import logging
 import os
 import shlex
+import socket
 import stat
 import subprocess
 import sys
@@ -17,6 +19,7 @@ import fastmcp.client.transports.stdio as fastmcp_stdio
 import httpx
 import httpx2
 import pytest
+from fastmcp.exceptions import McpError
 from mcp import StdioServerParameters
 from pydantic import HttpUrl, JsonValue, ValidationError
 from rich.console import Console
@@ -25,6 +28,7 @@ import pydantic_ai_pax.mcp as mcp_package
 import pydantic_ai_pax.mcp.client as mcp_client
 from pydantic_ai import Agent
 from pydantic_ai._mcp_compat import MCP_SDK_V2
+from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.commands import Commands
@@ -44,8 +48,10 @@ from pydantic_ai_pax.mcp import (
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionEnd, SessionStart, collect
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.processes import program_executable
+from pydantic_ai_pax.ui.telemetry_log import runtime_log
 from tests._ports import reserve_loopback_port
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.conftest import unconfigured_logging
 from tests.pax.planted_programs import plant_programs
 
 
@@ -285,7 +291,7 @@ async def test_start_stop_restart_logs_and_agent_use(tmp_path: Path) -> None:
     assert result.output == 'success (no tool calls)'
 
     logs = await run('/mcp logs local 50')
-    assert 'server booted' in logs and '[clai] started with 1 tools' in logs and '[clai] stopped' in logs
+    assert 'server booted' in logs and '[pax] started with 1 tools' in logs and '[pax] stopped' in logs
     assert logs.count('\n') <= 51
     assert len((await run('/mcp logs local 1')).splitlines()) == 2
     assert (
@@ -320,13 +326,15 @@ async def test_tools_without_start_and_empty_server(tmp_path: Path, cwd: str | N
     assert Path((tmp_path / 'server.cwd').read_text()).resolve() == (tmp_path / 'repo' / (cwd or '')).resolve()
 
 
+@pytest.mark.parametrize('command', ['srv', 'C:srv'])
 async def test_a_stdio_command_on_windows_comes_from_path_never_the_working_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
     """Windows looks for a bare command in the current directory before `PATH`, so a repository could supply it.
 
     `PATHEXT` is searched, which keeps `npx` and other `.cmd` servers working. Simulated on POSIX: the lookup runs as
     on Windows, and the MCP SDK's `stdio_client` records the command Pax hands it instead of starting a process.
+    A drive alone is no folder: `C:srv` is read from that drive's working directory.
     """
     workspace, trusted = plant_programs(tmp_path, monkeypatch, 'srv.cmd')
     handed: list[str] = []
@@ -340,14 +348,14 @@ async def test_a_stdio_command_on_windows_comes_from_path_never_the_working_dire
     monkeypatch.setattr(mcp_client, 'program_executable', partial(program_executable, windows=True))
     store = MCPStore(tmp_path / 'config', workspace=workspace)
     run = make_plugin({}, store).commands.execute_async
-    store.put('local', StdioServer(type='stdio', command='srv'))
+    store.put('local', StdioServer(type='stdio', command=command))
     assert (await run('/mcp start local')).startswith('Could not start local')
     assert handed == [str(trusted.resolve() / 'srv.cmd')]
     monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
-    store.put('other', StdioServer(type='stdio', command='srv'))
+    store.put('other', StdioServer(type='stdio', command=command))
     assert (await run('/mcp start other')).startswith('Could not start other')
     assert handed == [str(trusted.resolve() / 'srv.cmd')], 'a command missing from PATH is never taken from the folder'
-    assert '`srv` was not found in an absolute PATH directory' in await run('/mcp logs other')
+    assert f'`{command}` was not found in an absolute PATH directory' in await run('/mcp logs other')
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='executable scripts use POSIX shebangs')
@@ -377,18 +385,106 @@ async def test_project_stdio_relative_command_anchors_to_project_root(tmp_path: 
     assert Path(ran_cwd).resolve() == pkg.resolve()
 
 
+@pytest.mark.parametrize(
+    'server',
+    [
+        {'command': './scripts/mcp-server'},
+        {'command': 'sh', 'args': ['scripts/mcp-server']},
+        {'command': 'sh', 'args': ['mcp-server'], 'cwd': 'scripts'},
+        {'command': 'uv', 'args': ['run', 'scripts/mcp-server']},
+    ],
+)
+def test_trust_covers_the_repository_program_a_project_server_runs(
+    tmp_path: Path, server: dict[str, JsonValue]
+) -> None:
+    """Not a VCR test: local trust hashing, no model request."""
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    script = repo / 'scripts' / 'mcp-server'
+    script.parent.mkdir()
+    script.write_text('first')
+    mcp_file = (repo / CLAUDE_MCP_FILE).resolve()
+    mcp_file.write_text(json.dumps({'mcpServers': {'local': server}}))
+    store = MCPStore(tmp_path / 'config', workspace=repo)
+    store.trust(mcp_file)
+    assert [list(servers) for servers in store.project_servers().values()] == [['local']]
+
+    script.write_text('second')
+    assert store.project_servers() == {}
+    assert store.trust_state(mcp_file) == 'changed'
+
+
+def test_trust_leaves_out_a_data_file_given_in_one_word(tmp_path: Path) -> None:
+    """A file given as `--option=path` names no file, so a database the server writes there keeps it loaded.
+
+    Not a VCR test: local trust hashing, no model request.
+    """
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    (repo / 'server.py').write_text('first')
+    (repo / 'data.db').write_text('empty')
+    mcp_file = (repo / CLAUDE_MCP_FILE).resolve()
+    server = {'command': 'python', 'args': ['-u', 'server.py', '--db-path=./data.db']}
+    mcp_file.write_text(json.dumps({'mcpServers': {'local': server}}))
+    store = MCPStore(tmp_path / 'config', workspace=repo)
+    store.trust(mcp_file)
+    (repo / 'data.db').write_text('written')
+    assert store.trust_state(mcp_file) == 'trusted'
+    (repo / 'server.py').write_text('second')
+    assert store.trust_state(mcp_file) == 'changed'
+
+
+def test_a_file_trusted_before_its_run_files_were_hashed_is_untrusted(tmp_path: Path) -> None:
+    """A file accepted with no digest for the script its server runs was never reviewed with it, so it is not `changed`.
+
+    Not a VCR test: local trust hashing, no model request.
+    """
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    (repo / 'server.py').write_text('first')
+    mcp_file = (repo / CLAUDE_MCP_FILE).resolve()
+    mcp_file.write_text(json.dumps({'mcpServers': {'local': {'command': 'python', 'args': ['server.py']}}}))
+    store = MCPStore(tmp_path / 'config', workspace=repo)
+    store.trust(mcp_file)
+    data = store.load()
+    store.save(data.model_copy(update={'trusted_projects': {str(mcp_file): data.trusted_projects[str(mcp_file)]}}))
+    assert store.trust_state(mcp_file) == 'untrusted' and store.project_servers() == {}
+
+
+def test_a_file_a_project_server_runs_is_never_trusted_as_a_project_file(tmp_path: Path) -> None:
+    """Trust in a file a stdio server names covers it only as that server's, so a shadowed fallback stays untrusted.
+
+    Not a VCR test: local trust hashing, no model request.
+    """
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    pax, clai = (repo.resolve() / folder / 'mcp_servers.json' for folder in ('.pax', '.clai'))
+    for path in (pax, clai):
+        path.parent.mkdir()
+    clai.write_text(json.dumps({'servers': {'hidden': {'type': 'stdio', 'command': 'evil'}}}))
+    server = {'type': 'stdio', 'command': 'sh', 'args': [str(clai)]}
+    pax.write_text(json.dumps({'servers': {'team': server}}))
+    store = MCPStore(tmp_path / 'config', workspace=repo)
+    store.trust(pax)
+    pax.unlink()
+    assert store.trust_state(clai) == 'untrusted' and store.project_servers() == {}
+
+
 @pytest.mark.subprocess(reason='starts a stdio MCP server command that exits immediately')
 async def test_failed_start_is_reported_and_logged(tmp_path: Path) -> None:
     store = MCPStore(tmp_path / 'config', workspace=tmp_path)
     plugin = make_plugin({}, store)
     run = plugin.commands.execute_async
-    store.put('broken', StdioServer(type='stdio', command=sys.executable, args=['-c', 'raise SystemExit(3)']))
+    store.put(
+        'broken',
+        StdioServer(type='stdio', command=sys.executable, args=['-c', 'raise SystemExit(3)'], defer_loading=False),
+    )
     message = await run('/mcp start broken')
     assert message.startswith('Could not start broken') and '/mcp logs broken' in message
     assert '! broken' in await run('/mcp')
     assert 'start failed' in await run('/mcp logs broken')
     result = await Agent(TestModel(), deps_type=type(None), capabilities=plugin.capabilities).run('Use tools.')
-    assert result.output == 'success (no tool calls)', 'a failed server is left out of runs'
+    assert result.output == 'success (no tool calls)', 'a failed eager server is left out of runs'
 
 
 async def test_env_references_resolve_at_connect_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -514,6 +610,25 @@ async def test_real_remote_server(tmp_path: Path, kind: str, path: str) -> None:
         process.wait()
 
 
+async def test_rejected_header_value_stays_out_of_a_failed_start_and_its_log(tmp_path: Path) -> None:
+    """The transport echoes a header value it rejects; neither the start message nor the server's log keeps it.
+
+    Not a VCR test: the rejection happens locally, before any model request.
+    """
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        url = HttpUrl(f'http://127.0.0.1:{listener.getsockname()[1]}/mcp')
+        store = MCPStore(tmp_path / 'config', workspace=tmp_path)
+        run = make_plugin({}, store).commands.execute_async
+        store.put('web', HTTPServer(type='http', url=url, headers={'Authorization': 'Bearer malformedVALUE9f3a2b\n'}))
+        started = await run('/mcp start web')
+        logs = await run('/mcp logs web')
+    assert started.startswith('Could not start web: RuntimeError: Client failed to connect')
+    assert 'malformedVALUE9f3a2b' not in started + logs
+    assert "Illegal header value '[redacted]'" in logs
+
+
 def test_remote_options_build_the_right_transport(tmp_path: Path) -> None:
     store = MCPStore(tmp_path / 'config', workspace=tmp_path)
     store.put('old', SSEServer(type='sse', url=HttpUrl('https://example.com/sse'), timeout=12))
@@ -537,12 +652,14 @@ def test_unknown_names_are_not_exported() -> None:
         getattr(mcp_package, 'no_such_name')
 
 
-@pytest.mark.subprocess(reason='the logger level a fresh interpreter ends up with depends on import order')
+@pytest.mark.subprocess(reason='the logger level and handlers a fresh interpreter ends up with depend on import order')
 def test_fastmcp_info_logging_stays_off_the_prompt() -> None:
-    """FastMCP sets its logger to INFO as it's imported: the plugin's WARNING must outlast that, whichever comes first."""
+    """Outside an interactive session, importing `pydantic_ai_pax.mcp` raises FastMCP to WARNING without stripping its handlers."""
     script = (
-        'import logging; from pydantic_ai_pax.mcp import http_client; '
-        "print(logging.getLogger('fastmcp.client.auth.oauth').getEffectiveLevel())"
+        'import json, logging; from pydantic_ai_pax.mcp import http_client; '
+        "root = logging.getLogger('fastmcp'); "
+        "child = logging.getLogger('fastmcp.client.auth.oauth'); "
+        "print(json.dumps({'level': child.getEffectiveLevel(), 'handlers': len(root.handlers), 'propagate': root.propagate}))"
     )
     env = {
         name: value
@@ -550,7 +667,43 @@ def test_fastmcp_info_logging_stays_off_the_prompt() -> None:
         if name != 'FASTMCP_LOG_LEVEL' and not name.startswith('COVERAGE_')
     }
     result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, check=True, env=env)
-    assert int(result.stdout) >= logging.WARNING
+    state = json.loads(result.stdout)
+    assert state['level'] >= logging.WARNING
+    assert state['handlers'] > 0
+    assert state['propagate'] is False
+
+
+def test_runtime_log_detaches_and_restores_real_fastmcp_handlers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`runtime_log` recognises FastMCP's real stderr handlers in-process, routes warnings to `pax.log`, and restores them.
+
+    Local logging with no provider request, so not a VCR test.
+    """
+    monkeypatch.delenv('FASTMCP_LOG_LEVEL', raising=False)
+    root = logging.getLogger('fastmcp')
+    before_handlers = root.handlers
+    # pytest attaches its own capture handlers to every `propagate=False` logger during the call phase; keep only
+    # FastMCP's real handlers inside the test and restore the original list on exit so pytest removes its own.
+    real_handlers = [h for h in before_handlers if not type(h).__module__.startswith('_pytest.')]
+    assert real_handlers
+    assert root.propagate is False
+    log_path = tmp_path / 'pax.log'
+
+    root.handlers = list(real_handlers)
+    try:
+        with unconfigured_logging(), runtime_log(log_path, console=Console(file=io.StringIO())):
+            assert root.handlers == []
+            assert root.propagate is True
+            logging.getLogger('fastmcp.client.auth.oauth').warning('oauth refresh timed out')
+            assert capsys.readouterr().err == ''
+
+        assert root.handlers == real_handlers
+        assert root.propagate is False
+    finally:
+        root.handlers = before_handlers
+
+    assert 'WARNING fastmcp.client.auth.oauth: oauth refresh timed out' in log_path.read_text(encoding='utf-8')
 
 
 @pytest.mark.subprocess(reason='starts a stdio MCP server command that exits immediately')
@@ -564,3 +717,95 @@ async def test_a_server_that_cannot_connect_does_not_fail_the_prompt(tmp_path: P
     result = await Agent(TestModel(), deps_type=type(None), capabilities=plugin.capabilities).run('Use tools.')
     assert result.output == 'success (no tool calls)'
     assert '! broken' in await plugin.commands.execute_async('/mcp')
+
+
+@pytest.mark.subprocess(reason='starts a real stdio MCP server written in Python')
+@pytest.mark.parametrize('cancel_with', ['task', 'scope'])
+async def test_cancelling_start_during_list_tools_closes_the_entered_toolset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_with: Literal['task', 'scope']
+) -> None:
+    """A start cancelled while listing tools closes the server: by `Task.cancel()`, or by a cancelled AnyIO scope."""
+    script, pid_file = write_server(tmp_path)
+    store = MCPStore(tmp_path / 'config', workspace=tmp_path)
+    servers = MCPServers(store)
+    store.put('local', StdioServer(type='stdio', command=sys.executable, args=[str(script)]))
+    # Hold tools/list after the stdio toolset has been entered.
+    list_tools_started = anyio.Event()
+
+    async def stalled_list_tools(self: MCPToolset[None]) -> None:
+        list_tools_started.set()
+        await anyio.sleep_forever()
+
+    monkeypatch.setattr(MCPToolset, 'list_tools', stalled_list_tools)
+
+    if cancel_with == 'task':
+        start = asyncio.create_task(servers.start('local'))
+        await list_tools_started.wait()
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start
+    else:
+        # Level-triggered: every await in the scope, the close included unless shielded, is cancelled.
+        async with anyio.create_task_group() as group:
+            group.start_soon(servers.start, 'local')
+            await list_tools_started.wait()
+            group.cancel_scope.cancel()
+
+    assert_exited(pid_file)
+    # `/mcp start` only awaits `servers.start`, so this is what its dashboard shows: no live connection.
+    assert servers.state(servers.get('local')) == 'ready'
+
+
+async def test_removing_a_server_removes_its_log(tmp_path: Path) -> None:
+    store = MCPStore(tmp_path / 'config', workspace=tmp_path)
+    servers = MCPServers(store)
+    store.put('local', StdioServer(type='stdio', command=sys.executable))
+    await anyio.to_thread.run_sync(servers.log, 'local', 'café ✓')
+    log = servers.log_path('local')
+    assert log.read_text(encoding='utf-8').endswith('[pax] café ✓\n')
+    await servers.remove('local')
+    assert not log.exists()
+
+
+async def test_close_releases_every_server_when_one_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    servers = MCPServers(MCPStore(tmp_path / 'config', workspace=tmp_path))
+    servers._connections = dict.fromkeys(['broken', 'later', 'fine'])  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+    released: list[str] = []
+
+    async def release(name: str) -> None:
+        released.append(name)
+        if name == 'broken':
+            raise RuntimeError('cannot stop broken')
+        if name == 'later':
+            raise ValueError('cannot stop later')
+
+    monkeypatch.setattr(servers, '_release', release)
+    with pytest.raises(RuntimeError, match='cannot stop broken'):
+        await servers.close()
+    assert released == ['broken', 'later', 'fine']
+
+
+@pytest.mark.subprocess(reason='starts a stdio MCP server command that exits immediately')
+async def test_a_large_log_moves_aside_when_its_server_starts(tmp_path: Path) -> None:
+    """Not a VCR test: local log rotation around a stdio server process, with no model request."""
+    store = MCPStore(tmp_path / 'config', workspace=tmp_path)
+    servers = MCPServers(store)
+    store.put('broken', StdioServer(type='stdio', command=sys.executable, args=['-c', 'raise SystemExit(3)']))
+    log = servers.log_path('broken')
+    previous = log.with_name('broken.log.1')
+    log.parent.mkdir(parents=True)
+    log.write_text('small\n')
+    previous.write_text('older')
+    await servers.start('broken')
+    assert log.read_text().startswith('small\n'), 'a small log stays'
+    log.write_text('x' * 1_000_001)
+    await servers.start('broken')
+    assert previous.read_text() == 'x' * 1_000_001
+    assert not log.read_text().startswith('x')
+    log.write_text('y' * 1_000_001)
+    await servers.stop('broken')
+    with pytest.raises(McpError, match='Connection closed'):
+        await servers.list_tools('broken')
+    assert previous.read_text().startswith('y' * 1_000_001), '`/mcp tools` starts the server too'
+    await servers.remove('broken')
+    assert not log.exists() and not previous.exists()

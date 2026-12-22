@@ -7,15 +7,17 @@ replayed from the calls (see `_before`), with the file's last commit as the star
 calls cannot give. In Git, they also list, without a diff, the files changed otherwise since the
 scope began, such as by a shell command (see `_other_changes`). `Uncommitted` and `Branch vs base`
 run Git in the session's workspace; `Uncommitted` lists untracked files as added, as `git status`
-does. The payloads are mirrored by `web-ui/src/protocol.ts`.
+does. Every scope ignores `assume-unchanged` and present `skip-worktree` bits (see `temp_index`).
+The payloads are mirrored by `web-ui/src/protocol.ts`.
 """
 
 import difflib
+import ntpath
 import posixpath
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 from typing import Literal
 
 from anyio import to_thread
@@ -38,7 +40,8 @@ from pydantic_ai_pax.runtime.git_diff import (
     temp_index,
 )
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
-from pydantic_ai_pax.runtime.session import STEERING
+from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
+from pydantic_ai_pax.runtime.session import FORMER_STEERING, STEERING
 
 ChangeScope = Literal['turn', 'session', 'uncommitted', 'branch']
 
@@ -119,7 +122,7 @@ def _file_calls(messages: Sequence[ModelMessage]) -> tuple[list[_FileCall], list
     for message in messages:
         if isinstance(message, ModelRequest):
             prompt = next((part for part in message.parts if is_typed_prompt(part)), None)
-            if prompt is not None and not (message.metadata or {}).get(STEERING):
+            if prompt is not None and not saved_metadata(message.metadata, STEERING, FORMER_STEERING):
                 starts.append(prompt.timestamp)
             found += _returned_calls(message, pending)
             continue
@@ -216,9 +219,18 @@ async def _other_changes(workspace: Path, since: datetime, called: set[str]) -> 
     except (GitError, OSError):
         return []
     try:
-        listing = await git(
-            workspace, 'diff', '--name-status', '-z', '--no-renames', '--relative', 'HEAD', timeout=GIT_TIMEOUT
-        )
+        async with temp_index(workspace, clear_flags=True, timeout=GIT_TIMEOUT) as index:
+            listing = await git(
+                workspace,
+                'diff',
+                '--name-status',
+                '-z',
+                '--no-renames',
+                '--relative',
+                'HEAD',
+                index=index,
+                timeout=GIT_TIMEOUT,
+            )
     except GitError:
         # No commits yet.
         listing = ''
@@ -251,11 +263,11 @@ def _undiffed(path: str, status: FileStatus, note: str) -> FileChange:
     return FileChange(path=path, status=status, diff=Diff(path=path, diff=''), note=note)
 
 
-def _shown_path(path: str, workspace: Path) -> str:
-    """`path` as the workspace-relative POSIX path it names, or the absolute path of one outside the workspace."""
-    full = posixpath.normpath(posixpath.join(workspace.as_posix(), path))
-    root = workspace.as_posix().rstrip('/') + '/'
-    return full.removeprefix(root)
+def _shown_path(path: str, workspace: PurePath) -> str:
+    """`path`, in the workspace's own syntax, as the workspace-relative POSIX path it names, or else as absolute."""
+    syntax = ntpath if isinstance(workspace, PureWindowsPath) else posixpath
+    full = type(workspace)(syntax.normpath(syntax.join(workspace, path)))
+    return (full.relative_to(workspace) if full.is_relative_to(workspace) else full).as_posix()
 
 
 class _Undiffable(Exception):
@@ -324,6 +336,8 @@ async def _committed(workspace: Path, paths: list[str]) -> dict[str, str]:
     """The content in the last commit of each of `paths` the workspace's Git repository tracks, in one Git call."""
     # Git reads one name a line, so a name with a line break in it is never asked for.
     relative = [path for path in paths if not posixpath.isabs(path) and '\n' not in path and '\r' not in path]
+    if not relative:
+        return {}
     try:
         # Outside a repository `cat-file` would quit before reading its input, breaking the pipe.
         await run_git(workspace, 'rev-parse', '--verify', '--quiet', 'HEAD', timeout=GIT_TIMEOUT)
@@ -435,16 +449,19 @@ async def _git_changes(workspace: Path, *, scope: Literal['uncommitted', 'branch
     base: str | None = None
     try:
         if scope == 'branch':
-            base = await base_branch(workspace, timeout=GIT_TIMEOUT)
-            if base is None:
+            resolved = await base_branch(workspace, timeout=GIT_TIMEOUT)
+            if resolved is None:
                 return Changes(scope=scope, note='No base branch found: neither origin/HEAD nor main or master.')
-            against = (await git(workspace, 'merge-base', 'HEAD', base, timeout=GIT_TIMEOUT)).strip()
-            result = await diff_against(workspace, against, diffs=diffs, max_files=MAX_FILES, timeout=GIT_TIMEOUT)
+            base, base_commit = resolved
+            against = (await git(workspace, 'merge-base', 'HEAD', base_commit, timeout=GIT_TIMEOUT)).strip()
         else:
-            async with temp_index(workspace, intent_to_add=True, timeout=GIT_TIMEOUT) as index:
-                result = await diff_against(
-                    workspace, 'HEAD', index=index, diffs=diffs, max_files=MAX_FILES, timeout=GIT_TIMEOUT
-                )
+            against = 'HEAD'
+        async with temp_index(
+            workspace, intent_to_add=scope == 'uncommitted', clear_flags=True, timeout=GIT_TIMEOUT
+        ) as index:
+            result = await diff_against(
+                workspace, against, index=index, diffs=diffs, max_files=MAX_FILES, timeout=GIT_TIMEOUT
+            )
     except GitError as exc:
         return Changes(scope=scope, base=base, note=f'Git could not compare: {exc}')
     return Changes(

@@ -130,6 +130,9 @@ class ImportedSession:
 
     def messages(self) -> list[ModelMessage]:
         """Read the whole transcript. Blocking file IO, so call it off the event loop."""
+        # Only the local user's own sessions, from the other agent's home directory (`CLAUDE_CONFIG_DIR` or
+        # `CODEX_HOME`), are read, so what they typed stays a `UserPromptPart` at user authority. A session file
+        # from anywhere else must not get that: its prompts are another party's words, not this user's.
         return _SOURCES[self.source].messages(self.path)
 
     def tasks(self) -> list[DelegationTask]:

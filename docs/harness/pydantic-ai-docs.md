@@ -9,8 +9,6 @@ description: Give an agent a tool that locates and returns Pydantic AI documenta
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/pydantic_ai_docs/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Pydantic AI Docs: read the current docs page on demand
@@ -63,7 +61,7 @@ The capability also adds a short static instruction telling the model that the `
 
 Each call resolves in this order:
 
-1. **Workspace checkout** -- when `local_docs_path` (or the `PYDANTIC_AI_HARNESS_DOCS_PATH` environment variable) is set and the topic's page exists under it inside the run workspace (`{path}/{topic}.md`, or `{path}/capabilities/overview.md` for `capabilities`), that file is read and returned.
+1. **Workspace checkout** -- when `local_docs_path` (or the `PYDANTIC_AI_HARNESS_DOCS_PATH` environment variable) is set and the topic's page exists under it inside the run workspace (`{path}/{topic}.md`, or `{path}/capabilities/overview.md` for `capabilities`; `PydanticAIDocsTopic.page` names it), that file is read and returned.
 2. **Remote fetch** -- otherwise the page is fetched from the same path under `https://raw.githubusercontent.com/pydantic/pydantic-ai/{remote_ref}/docs/`. `remote_ref` defaults to the installed `pydantic_ai` release tag, such as `v2.69.0`, so the page describes the APIs you have; a dev build without a release tag reads `main`. Pass `remote_ref='main'` to read the latest docs instead.
 3. **Neither resolves** -- a descriptive error naming the local path tried and the URL.
 

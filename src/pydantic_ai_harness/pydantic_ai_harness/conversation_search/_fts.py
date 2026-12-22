@@ -6,6 +6,13 @@ store, so binary content is not copied into the index. A search refreshes a run'
 run's `complete` snapshots changed since they were indexed, so the write path needs no hook, and a
 database written before the index existed is indexed by its first search.
 
+The store keeps each distinct message once, by the SHA-256 of its stored JSON, and a snapshot only references the
+messages it holds. A run repeats every message of the runs it continues, so rebuilding each run's record from decoded
+snapshots would decode the same message once per snapshot of every later run. Instead, what the rebuild and the index
+need of a stored message (its keys, and whether compaction wrote into it) is derived once, kept in
+`conversation_search_stored`, and the record is rebuilt from the snapshots' references alone. A message is only
+decoded the first time it is seen, when compaction edited it, when its words must be written, and to show it.
+
 FTS5 `MATCH` only finds the candidate messages. Ranking is BM25 over the in-scope corpus: FTS5's own
 `bm25()` takes its statistics from the whole table, every conversation in the store.
 """
@@ -14,30 +21,201 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
-from collections import Counter
-from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
+from collections import Counter, OrderedDict
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from itertools import chain
 from typing import TypeVar
 
+import anyio.from_thread
 import anyio.to_thread
+from typing_extensions import TypeVarTuple, Unpack
 
-from pydantic_ai import __version__ as pydantic_ai_version
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import InstructionDeltaPart, ModelMessage, ModelRequest
+from pydantic_ai.messages import (
+    AgentInstructionSource,
+    AudioUrl,
+    BinaryContent,
+    CachePoint,
+    CapabilityLoadDeltaPart,
+    CompactionPart,
+    DocumentUrl,
+    FilePart,
+    ImageUrl,
+    InstructionBaselinePart,
+    InstructionDeltaPart,
+    InstructionId,
+    LoadCapabilityCallPart,
+    LoadCapabilityReturnPart,
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelRequestPart,
+    ModelResponse,
+    ModelResponsePart,
+    ModelSettingsDeltaPart,
+    NativeToolCallPart,
+    NativeToolReturnPart,
+    NativeToolSearchCallPart,
+    NativeToolSearchReturnPart,
+    OperatorSource,
+    OperatorText,
+    RetryFeedbackPart,
+    RetryInfo,
+    SpeechPart,
+    StructuredContent,
+    SystemPromptPart,
+    TextContent,
+    TextPart,
+    ThinkingPart,
+    ToolAvailabilityDeltaPart,
+    ToolCallPart,
+    ToolReturnPart,
+    ToolSearchCallPart,
+    ToolSearchReturnPart,
+    UnknownCapabilityPart,
+    UploadedFile,
+    UserPromptPart,
+    VideoUrl,
+)
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_scores, tokenize
-from pydantic_ai_harness._version import harness_version
-from pydantic_ai_harness.conversation_search._source import HistoryMatch, SnapshotHistorySource, message_hash
+from pydantic_ai_harness._typeguards import is_object_dict, is_object_list
+from pydantic_ai_harness.compaction._receipts import CompactionReceiptPart
+from pydantic_ai_harness.compaction._reset_compaction import CurrentStatePart, ResetNoticePart
+from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, SUMMARY_PREFIX
+from pydantic_ai_harness.conversation_search._source import (
+    HistoryMatch,
+    delta_keys,
+    inherited_count,
+    is_bookkeeping,
+    kept_tail,
+    message_hash,
+    part_hash,
+    part_hashes,
+    without_compaction_artifacts,
+)
 from pydantic_ai_harness.conversation_search._toolset import DEFAULT_BM25_B, DEFAULT_BM25_K1, format_message
+from pydantic_ai_harness.media import MediaStore, restore_media
 from pydantic_ai_harness.step_persistence import RunRecord, SqliteStepStore
+from pydantic_ai_harness.step_persistence._messages import keyed_messages, restore_instructions
+from pydantic_ai_harness.step_persistence._store import snapshot_references
 
 T = TypeVar('T')
+_Args = TypeVarTuple('_Args')
 
-_FORMAT_VERSION = f'1 pydantic-ai {pydantic_ai_version} pydantic-ai-harness {harness_version()}'
-"""Stored with each indexed run, so an upgrade rebuilds rows tokenized and hashed by other code.
+_logger = logging.getLogger(__name__)
 
-Bump the leading number when the rows, the rendering or the dedup keys change without a release.
+
+def _keys_fingerprint() -> str:
+    """Fingerprint fixed messages covering every current request and response part kind.
+
+    The keys hash each message's serialization, which a pydantic-ai release can change. Keys derived before and
+    after such a change would not match, so inherited history would count as new and be found twice.
+    """
+    at = datetime(2000, 1, 1, tzinfo=UTC)
+    data = BinaryContent(data=b'probe', media_type='image/png')
+    probes: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                SystemPromptPart(content='probe', timestamp=at),
+                UserPromptPart(
+                    content=[
+                        'probe',
+                        data,
+                        TextContent(content='probe'),
+                        StructuredContent(value=1),
+                        ImageUrl(url='https://example.com/probe.png'),
+                        DocumentUrl(url='https://example.com/probe.pdf'),
+                        AudioUrl(url='https://example.com/probe.wav'),
+                        VideoUrl(url='https://example.com/probe.mp4'),
+                        UploadedFile(file_id='probe.pdf', provider_name='openai'),
+                        CachePoint(),
+                    ],
+                    timestamp=at,
+                ),
+                SpeechPart(speaker='user', transcript='probe'),
+                ToolSearchReturnPart(content={'discovered_tools': []}, tool_call_id='probe', timestamp=at),
+                LoadCapabilityReturnPart(content={'message': 'probe'}, tool_call_id='probe', timestamp=at),
+                ToolAvailabilityDeltaPart(tools_added=['probe']),
+                CapabilityLoadDeltaPart(loaded=['probe']),
+                ModelSettingsDeltaPart(settings={}),
+                InstructionBaselinePart(instructions=[]),
+                CompactionPart(content='probe'),
+                UnknownCapabilityPart(
+                    kind='probe.event', source=OperatorSource(), content='probe', timestamp=at, record_id='probe'
+                ),
+                ToolReturnPart(tool_name='probe', content={'probe': 1}, tool_call_id='probe', timestamp=at),
+                RetryFeedbackPart(content='probe', retry=RetryInfo('model_retry'), timestamp=at),
+                InstructionDeltaPart(id=InstructionId(AgentInstructionSource(), name='probe'), content='probe'),
+            ]
+        ),
+        ModelResponse(
+            parts=[
+                TextPart(content='probe'),
+                SpeechPart(speaker='assistant', transcript='probe'),
+                CompactionPart(content='probe'),
+                ToolSearchCallPart(args={'queries': ['probe']}, tool_call_id='probe'),
+                LoadCapabilityCallPart(args={'id': 'probe'}, tool_call_id='probe'),
+                NativeToolSearchCallPart(args={'queries': ['probe']}, tool_call_id='probe', provider_name='probe'),
+                NativeToolSearchReturnPart(
+                    content={'discovered_tools': []}, tool_call_id='probe', provider_name='probe', timestamp=at
+                ),
+                ThinkingPart(content='probe', signature='probe'),
+                ToolCallPart(tool_name='probe', args={'probe': 1}, tool_call_id='probe'),
+                NativeToolCallPart(tool_name='probe', args={'probe': 1}, tool_call_id='probe', provider_name='probe'),
+                NativeToolReturnPart(
+                    tool_name='probe', content={'probe': 1}, tool_call_id='probe', provider_name='probe', timestamp=at
+                ),
+                FilePart(content=data),
+            ],
+            model_name='probe',
+            timestamp=at,
+        ),
+        # What compaction writes, each alone, so a release that tells its parts apart differently rebuilds the index.
+        *(
+            ModelRequest(parts=[part])
+            for part in [
+                CompactionPart(content='probe', metadata={SUMMARY_METADATA_KEY: True}),
+                CompactionPart(content='probe', kind='truncation'),
+                SystemPromptPart(content=f'{SUMMARY_PREFIX}probe', timestamp=at),
+                CompactionReceiptPart(
+                    content=OperatorText('probe'), source=OperatorSource(), timestamp=at, record_id='probe'
+                ),
+                ResetNoticePart(
+                    content=OperatorText('probe'),
+                    source=OperatorSource(),
+                    number=1,
+                    work_log=None,
+                    kept_responses=0,
+                    timestamp=at,
+                    record_id='probe',
+                ),
+                CurrentStatePart(content='probe', source=OperatorSource(), timestamp=at, record_id='probe'),
+            ]
+        ),
+    ]
+    keys = [[message_hash(probe), *part_hashes(probe), *delta_keys(probe)] for probe in probes]
+    # Which parts are bookkeeping and which compaction wrote, as the stored keys record them.
+    keys.extend([[str(_keys(probe).consumed), str(_keys(probe).artifacts)] for probe in probes])
+    # The dedup keys intentionally omit instruction bookkeeping. Include its wire representation too.
+    digest = hashlib.sha256(ModelMessagesTypeAdapter.dump_json(probes))
+    digest.update(json.dumps(keys).encode())
+    # The words the index stores, so a release that renders or tokenizes messages differently rebuilds it too.
+    digest.update(json.dumps([_words(probe) for probe in probes]).encode())
+    return digest.hexdigest()[:16]
+
+
+# Bump for changes to rows or schema, or to rendering, tokenization or keys the fixed probes do not show.
+_FORMAT_VERSION = '4'
+
+_RECORD_VERSION = '1'
+"""How a run's record is rebuilt from the store's snapshots; a change re-indexes every run, keeping stored keys.
+
+Bump it when the rebuild changes but a stored message's keys do not.
 """
 
 _State = tuple[str, int, int]
@@ -51,6 +229,7 @@ _CURRENT_STATE = (
 """Each registered run's `_State`. A run deleted and its id reused gets a new registration, so it never matches."""
 
 _TABLES = (
+    'CREATE TABLE IF NOT EXISTS conversation_search_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID',
     'CREATE TABLE IF NOT EXISTS conversation_search_runs ('
     'run_id TEXT PRIMARY KEY, registration TEXT NOT NULL, snapshot_seq INTEGER NOT NULL, '
     'snapshot_count INTEGER NOT NULL, format_version TEXT NOT NULL) WITHOUT ROWID',
@@ -63,6 +242,11 @@ _TABLES = (
     'run_id TEXT NOT NULL, position INTEGER NOT NULL, hash TEXT NOT NULL, deltas TEXT NOT NULL, '
     'PRIMARY KEY (run_id, position)) WITHOUT ROWID',
     'CREATE INDEX IF NOT EXISTS conversation_search_messages_document ON conversation_search_messages (hash, deltas)',
+    # What the record rebuild needs of each stored message, by the store's own key. Hashes only: a message's
+    # words are rendered again when a document needs them, so no text is copied here.
+    'CREATE TABLE IF NOT EXISTS conversation_search_stored ('
+    'sha256 TEXT PRIMARY KEY, hash TEXT NOT NULL, parts TEXT NOT NULL, deltas TEXT NOT NULL, '
+    'consumed INTEGER NOT NULL, artifacts INTEGER NOT NULL) WITHOUT ROWID',
 )
 
 _CREATE_FTS_TABLE = (
@@ -100,20 +284,68 @@ _TRIGGERS = (
     'CREATE TRIGGER IF NOT EXISTS conversation_search_runs_delete AFTER DELETE ON runs BEGIN '
     'DELETE FROM conversation_search_messages WHERE run_id = OLD.run_id; '
     'DELETE FROM conversation_search_runs WHERE run_id = OLD.run_id; END',
+    # A stored message the store releases takes its derived keys along.
+    'CREATE TRIGGER IF NOT EXISTS conversation_search_stored_delete AFTER DELETE ON snapshot_messages BEGIN '
+    'DELETE FROM conversation_search_stored WHERE sha256 = OLD.sha256; END',
 )
 
 _SCHEMA_OBJECTS = (
+    'conversation_search_meta',
     'conversation_search_runs',
     'conversation_search_documents',
     'conversation_search_messages',
     'conversation_search_messages_document',
+    'conversation_search_stored',
     'conversation_search_fts',
     'conversation_search_documents_insert',
     'conversation_search_documents_update',
     'conversation_search_documents_delete',
     'conversation_search_messages_delete',
     'conversation_search_runs_delete',
+    'conversation_search_stored_delete',
 )
+
+_MAX_REMEMBERED_KEYS = 200_000
+"""How many keys of stored messages one refresh or reload keeps in memory before starting over.
+
+Each message counts once, plus once per part hash: a request that collects a part per event holds thousands of
+them, at roughly 80 bytes each, so counting messages alone would not bound the memory. Starting over is cheap, since
+`conversation_search_stored` keeps every key and reading one back is an indexed lookup.
+"""
+
+_MAX_PARTS_BYTES = 16_000_000
+"""How much stored JSON the decoded parts one refresh or reload keeps, for the next version of their message, add up to.
+
+The decoded parts and their words take a few times that. The cache pays off for requests that collect many small
+parts, so it is weighed in bytes, not parts.
+"""
+
+_MAX_CACHED_PART_BYTES = 65_536
+"""The largest stored JSON of a part kept decoded; a larger one, such as restored media, is decoded each time."""
+
+_PART_KEY_CHARS = 16
+"""Hex characters of each part hash the index keeps: 64 bits, so two distinct parts share one only by chance."""
+
+_MAX_LAYOUTS = 500_000
+"""How many part keys the layouts one refresh or reload keeps hold in total, to put decoded messages together again.
+
+Counted in parts, not messages: a request that collects a part per event holds thousands of them.
+"""
+
+_PartKey = tuple[str, bytes]
+"""A decoded part's cache key: its message's kind and a digest of the part's stored JSON, not the JSON itself."""
+
+_INDEX_WORKERS = 4
+"""How many worker threads one index's refreshes and reloads use at once."""
+
+_PREPARE_BATCH = 200
+"""How many stored messages one write of a first index derives, so each write transaction stays short."""
+
+_PREPARE_FROM_RUNS = 50
+"""How many stale runs make a refresh of every run derive every stored message front to back first, not run by run."""
+
+_MEDIA_MARKER = '"__harness_external'
+"""Text every externalized-media marker holds, so a message without it skips the media walk."""
 
 
 with closing(sqlite3.connect(':memory:')) as _conn:
@@ -126,62 +358,547 @@ class _IndexedMessage:
     """One message as the index stores it."""
 
     hash: str
-    """`message_hash` of the message, for the inherited-history dedup."""
+    """The message's `part_hashes`, each cut to `_PART_KEY_CHARS`, space separated, for the inherited-history dedup."""
     deltas: str
-    """Keys of the instruction changes the message carries, space separated."""
-    words: str
-    """The words the search ranks, space separated."""
+    """The message's `delta_keys`, space separated."""
+    words: str | None
+    """The words the search ranks, space separated; `None` when its document is already stored."""
     length: int
     """How many `words` there are, for BM25 length normalization."""
 
 
-def _delta_keys(message: ModelMessage) -> str:
-    """Keys of the instruction changes `message` carries, which `message_hash` leaves out.
+@dataclass(frozen=True, kw_only=True)
+class _Keys:
+    """What the record rebuild and the index need of one message, derived once per stored message."""
 
-    Built from the fields that define a change, not its `repr`: the index stores these keys, so
-    they must match the ones a later pydantic-ai release computes for the same change.
+    hash: str
+    """A key equal for two messages exactly when their `message_hash` is, but not that value itself; see `_keys`."""
+    parts: tuple[str, ...]
+    """Its `part_hashes`, each cut to `_PART_KEY_CHARS`."""
+    deltas: tuple[str, ...]
+    """Its `delta_keys`."""
+    consumed: int
+    """How many of `parts` `_without_held` reads: its parts that are not instruction bookkeeping."""
+    artifacts: bool
+    """Whether `without_compaction_artifacts` changes it."""
+
+    @property
+    def row(self) -> tuple[str, str]:
+        """The `hash` and `deltas` its index row holds."""
+        return ' '.join(self.parts), ' '.join(self.deltas)
+
+
+def _consumed(message: ModelMessage) -> int:
+    if isinstance(message, ModelRequest):
+        return sum(not is_bookkeeping(part) for part in message.parts)
+    return len(message.parts)
+
+
+def _keys(message: ModelMessage, parts: Sequence[str] | None = None) -> _Keys:
+    """`message`'s keys, given its `part_hashes` when they are known.
+
+    Its `hash` is built from the hashes of its parts and of the rest of it, so it is equal for two messages exactly
+    when `message_hash` is, without serializing a message of thousands of parts once more. Part hashes are cut to
+    `_PART_KEY_CHARS`: a message that collects thousands of parts would otherwise store kilobytes of them.
     """
-    if not isinstance(message, ModelRequest):
-        return ''
-    return ' '.join(
-        hashlib.sha256(json.dumps([str(part.id), part.content, part.base_hash, part.authority]).encode()).hexdigest()
-        for part in message.parts
-        if isinstance(part, InstructionDeltaPart)
+    parts = [part[:_PART_KEY_CHARS] for part in (part_hashes(message) if parts is None else parts)]
+    rest = message_hash(replace(message, parts=[]))
+    return _Keys(
+        hash=hashlib.sha256(' '.join([rest, *parts]).encode()).hexdigest(),
+        parts=tuple(parts),
+        deltas=tuple(delta_keys(message)),
+        consumed=_consumed(message),
+        artifacts=without_compaction_artifacts([message]) != [message],
     )
 
 
-def _indexed(history: list[ModelMessage]) -> list[_IndexedMessage]:
-    """A run's record as the index stores it."""
-    indexed: list[_IndexedMessage] = []
-    for message in history:
-        words = tokenize(format_message(message, terms=None))
-        indexed.append(
-            _IndexedMessage(
-                hash=message_hash(message),
-                deltas=_delta_keys(message),
-                words=' '.join(words),
-                length=len(words),
-            )
+def _words(message: ModelMessage) -> list[str]:
+    return tokenize(format_message(message, terms=None))
+
+
+@dataclass(eq=False)
+class _Part:
+    """A decoded part, with its `part_hashes` entry (of a request's part) and words once computed."""
+
+    part: ModelRequestPart | ModelResponsePart
+    size: int
+    """The length of the part's stored JSON, which `_MAX_PARTS_BYTES` weighs it by."""
+    hash: str | None = None
+    words: list[str] | None = None
+
+
+@dataclass(eq=False, kw_only=True)
+class _Item:
+    """One message of a snapshot or of a rebuilt record: a stored message, or a copy compaction edited."""
+
+    keys: _Keys
+    sha256: str | None
+    """The stored message this is, unchanged; `None` for an edited copy."""
+    message: ModelMessage | None = None
+    """The decoded message, once something needed it; always set on an edited copy."""
+
+
+def _edited(message: ModelMessage) -> _Item:
+    return _Item(keys=_keys(message), sha256=None, message=message)
+
+
+def _without_artifacts(item: _Item, materialize: Callable[[_Item], ModelMessage]) -> _Item | None:
+    """`without_compaction_artifacts` of one item: itself, an edited copy, or `None` when nothing is left."""
+    if not item.keys.artifacts:
+        return item
+    cleaned = without_compaction_artifacts([materialize(item)])
+    return _edited(cleaned[0]) if cleaned else None
+
+
+def _without_held(
+    items: Sequence[_Item], held: Counter[str], materialize: Callable[[_Item], ModelMessage]
+) -> list[_Item]:
+    """`_without_held_parts` over items, decoding a message only when some of its parts are dropped.
+
+    A message that keeps every part is equal to itself, so the item stands for it unchanged.
+    """
+    unmatched = Counter(held)
+
+    def is_new(key: str) -> bool:
+        unmatched[key] -= 1
+        return unmatched[key] < 0
+
+    out: list[_Item] = []
+    for item in items:
+        # A message with nothing but instruction bookkeeping, or a response with no parts, keeps nothing.
+        if not item.keys.consumed:
+            continue
+        new = [is_new(key) for key in item.keys.parts[: item.keys.consumed]]
+        if all(new):
+            out.append(item)
+        elif (kept := _kept_parts(materialize(item), new)) is not None:
+            out.append(kept)
+    return out
+
+
+def _kept_parts(message: ModelMessage, new: list[bool]) -> _Item | None:
+    """An edited copy of `message` with the parts `new` marks, or `None` when nothing but bookkeeping is left."""
+    verdicts = iter(new)
+    if isinstance(message, ModelRequest):
+        kept = [part for part in message.parts if is_bookkeeping(part) or next(verdicts)]
+        return None if all(is_bookkeeping(part) for part in kept) else _edited(replace(message, parts=kept))
+    kept_parts = [part for part in message.parts if next(verdicts)]
+    return _edited(replace(message, parts=kept_parts)) if kept_parts else None
+
+
+def _held_elsewhere(
+    conn: sqlite3.Connection, rows: list[tuple[str, str]], run_id: str, format_version: str
+) -> set[tuple[str, str]]:
+    """The documents among `rows` another run indexed in `format_version` points at, through those rows' own index.
+
+    A run of an older format may hold words that format rendered, so its documents are rendered again. The documents
+    table holds the words, which a scan of it would read.
+    """
+    prefix = f'{format_version}.'
+    return {
+        (key, deltas)
+        for key, deltas in conn.execute(
+            "SELECT json_extract(k.value, '$[0]'), json_extract(k.value, '$[1]') FROM json_each(?) k "
+            'WHERE EXISTS (SELECT 1 FROM conversation_search_messages m '
+            'JOIN conversation_search_runs r ON r.run_id = m.run_id '
+            "WHERE m.hash = json_extract(k.value, '$[0]') AND m.deltas = json_extract(k.value, '$[1]') "
+            'AND m.run_id != ? AND substr(r.format_version, 1, ?) = ?)',
+            (json.dumps(list(dict.fromkeys(rows))), run_id, len(prefix), prefix),
         )
-    return indexed
+    }
+
+
+class _Record:
+    """A run's durable record, built from its `complete` snapshots as `SnapshotHistorySource.run_history` builds it.
+
+    The same steps over each message's derived keys, so a message is decoded only where compaction edited it.
+
+    The scan keeps its own copy of these steps, in `run_history` and `_without_held_parts`, on purpose. It works on
+    decoded messages for every other store and hashes parts only where compaction held or replaced messages, while
+    this works on keys derived ahead of time so stored messages need not be decoded. A change to either copy must be
+    made to the other: `test_finds_what_the_scan_finds` and the compaction parity tests compare the two.
+    """
+
+    def __init__(self, materialize: Callable[[_Item], ModelMessage]) -> None:
+        self.items: list[_Item] = []
+        self._hashes: list[str] = []
+        self._parts: Counter[str] = Counter()
+        self._materialize = materialize
+
+    def add(self, snapshot: Sequence[_Item]) -> None:
+        materialize = self._materialize
+        items = [cleaned for item in snapshot if (cleaned := _without_artifacts(item, materialize)) is not None]
+        record_end, snapshot_end, length = kept_tail(self._hashes, [item.keys.hash for item in items])
+        record_start, snapshot_start = record_end - length, snapshot_end - length
+        added = _without_held(items[:snapshot_start], self._parts, materialize)
+        new = items[snapshot_end:]
+        if replaced := self.items[record_end:]:
+            new = _without_held(new, Counter(chain.from_iterable(item.keys.parts for item in replaced)), materialize)
+        self.items[record_start:record_end] = [*added, *items[snapshot_start:snapshot_end]]
+        self._hashes[record_start:record_start] = [item.keys.hash for item in added]
+        self.items.extend(new)
+        self._hashes.extend(item.keys.hash for item in new)
+        self._parts.update(chain.from_iterable(item.keys.parts for item in [*added, *new]))
+
+
+def _rebuild(snapshots: Sequence[Sequence[_Item]], materialize: Callable[[_Item], ModelMessage]) -> list[_Item]:
+    """A run's durable record from its `complete` snapshots."""
+    record = _Record(materialize)
+    for snapshot in snapshots:
+        record.add(snapshot)
+    return record.items
+
+
+class _Undecodable(ValueError):
+    """A stored message that is missing or does not decode, so the snapshots holding it are skipped."""
+
+
+class _MissingDocument(Exception):
+    """A run's row points at a document that was dropped meanwhile; the run stays stale for the next search."""
+
+
+class _StoredRecords:
+    """Rebuilds runs' records from a `SqliteStepStore`'s references, deriving each stored message's keys once.
+
+    Each refresh or reload of the index makes its own and drops it at the end, so they keep nothing between searches:
+    `conversation_search_stored` keeps the keys, and a message that failed to decode is tried again next time, in
+    case the failure was transient.
+    """
+
+    def __init__(self, store: SqliteStepStore) -> None:
+        self._store = store
+        self._keys: dict[str, _Keys] = {}
+        self._remembered = 0
+        """The size of `_keys`, counted as `_MAX_REMEMBERED_KEYS` counts it."""
+        self._undecodable: set[str] = set()
+        self.unsaved: dict[str, tuple[_Keys, list[str]]] = {}
+        """Keys and words decoded here that `conversation_search_stored` does not hold yet."""
+        self.fresh_words: dict[str, list[str]] = {}
+        """The words of the messages the current load decoded, so a new document is not decoded twice."""
+        self.fresh_keys: dict[str, _Keys] = {}
+        """The keys of the messages the latest decode found, which its caller takes out as it reads them."""
+        self._parts: OrderedDict[_PartKey, _Part] = OrderedDict()
+        self._parts_size = 0
+        """The summed `size` of `_parts`, as `_MAX_PARTS_BYTES` counts it."""
+        self._assembled: dict[int, tuple[_Keys, list[str], ModelMessage, list[_PartKey]]] = {}
+        self._layouts: OrderedDict[str, tuple[ModelMessage, list[_PartKey]]] = OrderedDict()
+        """Each recently decoded message without its parts, and its parts' keys, to put it together again."""
+        self._layout_parts = 0
+        """How many part keys `_layouts` holds, as `_MAX_LAYOUTS` counts them."""
+
+    def items(self, conn: sqlite3.Connection, run_id: str, *, full: bool) -> list[list[_Item]]:
+        """The run's `complete` snapshots as items, oldest first, skipping a snapshot that does not decode.
+
+        Call from a worker thread. `full` decodes inline snapshots with their instructions, for showing them.
+        """
+        rows: list[tuple[int, str]] = conn.execute(
+            "SELECT seq, messages FROM snapshots WHERE run_id = ? AND state = 'complete' ORDER BY seq", (run_id,)
+        ).fetchall()
+        references = snapshot_references(conn, [seq for seq, _ in rows])
+        snapshots: list[list[_Item]] = []
+        for seq, messages in rows:
+            try:
+                snapshots.append(self._snapshot(conn, seq, messages, references.get(seq, []), full=full))
+            except sqlite3.Error:
+                # Not the snapshot's fault: indexing the run without it would hide its messages until it changes.
+                raise
+            except Exception:
+                _logger.warning('Skipping unparsable snapshot row for run %s', run_id, exc_info=True)
+        return snapshots
+
+    def _snapshot(
+        self, conn: sqlite3.Connection, seq: int, messages: object, shas: list[str], *, full: bool
+    ) -> list[_Item]:
+        """One snapshot's items: from its references to stored messages, or decoded whole when inline."""
+        if isinstance(messages, str) and messages.startswith('{'):
+            if len(shas) != json.loads(messages)['stored_messages']:
+                raise _Undecodable(f'snapshot {seq} is missing stored messages')
+            keys = self.derive(conn, shas)
+            return [_Item(keys=keys[sha256], sha256=sha256) for sha256 in shas]
+        return self._inline(messages, full=full)
+
+    def _inline(self, messages: object, *, full: bool) -> list[_Item]:
+        """A snapshot written before messages were stored once, decoded whole."""
+        raw = json.loads(str(messages))
+        if not is_object_list(raw):
+            raise _Undecodable('inline snapshot is not a list')
+        keyed = keyed_messages(raw)
+        decoded = self._decode([text for _, text in keyed], instructions={} if full else None)
+        items: list[_Item] = []
+        for (sha256, _), message in zip(keyed, decoded):
+            if not full:
+                # Not stored once, so its words are only kept for this load.
+                self._record(sha256, message)
+                self._drop_layout(sha256)
+            keys = self._keys.get(sha256) or self._remember(sha256, self.fresh_keys.pop(sha256, None) or _keys(message))
+            items.append(_Item(keys=keys, sha256=None if full else sha256, message=message))
+        self._assembled.clear()
+        return items
+
+    def _remember(self, sha256: str, keys: _Keys) -> _Keys:
+        size = 1 + len(keys.parts)
+        if self._remembered + size > _MAX_REMEMBERED_KEYS:
+            self._keys.clear()
+            self._remembered = 0
+        self._keys[sha256] = keys
+        self._remembered += size
+        return keys
+
+    def derive(self, conn: sqlite3.Connection, shas: Sequence[str]) -> dict[str, _Keys]:
+        """Each stored message's keys: remembered, stored, or decoded now and remembered as unsaved."""
+        found = {sha256: keys for sha256 in shas if (keys := self._keys.get(sha256)) is not None}
+        needed = list(dict.fromkeys(sha256 for sha256 in shas if sha256 not in found))
+        if not needed:
+            return found
+        for sha256, hash_, parts, deltas, consumed, artifacts in conn.execute(
+            'SELECT sha256, hash, parts, deltas, consumed, artifacts FROM conversation_search_stored '
+            'WHERE sha256 IN (SELECT value FROM json_each(?))',
+            (json.dumps(needed),),
+        ):
+            found[sha256] = self._remember(
+                sha256,
+                _Keys(
+                    hash=hash_,
+                    parts=tuple(parts.split()),
+                    deltas=tuple(deltas.split()),
+                    consumed=consumed,
+                    artifacts=bool(artifacts),
+                ),
+            )
+        if decode := [sha256 for sha256 in needed if sha256 not in found]:
+            self.messages(conn, decode)
+            for sha256 in decode:
+                found[sha256] = self._remember(sha256, self.fresh_keys.pop(sha256))
+                self.unsaved[sha256] = (found[sha256], self.fresh_words[sha256])
+        return found
+
+    def words(self, conn: sqlite3.Connection, shas: Sequence[str]) -> dict[str, list[str]]:
+        """The words of stored messages' documents: kept from this load, or decoded now."""
+        found = {sha256: words for sha256 in shas if (words := self.fresh_words.get(sha256)) is not None}
+        found.update((sha256, self.unsaved[sha256][1]) for sha256 in shas if sha256 in self.unsaved)
+        if missing := [sha256 for sha256 in shas if sha256 not in found]:
+            self.messages(conn, missing)
+            found.update((sha256, self.fresh_words[sha256]) for sha256 in missing)
+        return found
+
+    def prepare(
+        self, conn: sqlite3.Connection, after: str, limit: int
+    ) -> tuple[list[tuple[str, _Keys, list[str]]], str | None]:
+        """Derive up to `limit` stored messages `conversation_search_stored` lacks, in key order after `after`.
+
+        Reading the store in its own order reads it front to back, which a first index of a large
+        database spends most of its time on. Returns what to store, and where to continue, or `None` at the end.
+        """
+        rows = conn.execute(
+            'SELECT m.sha256, m.message FROM snapshot_messages m '
+            'WHERE m.sha256 > ? AND NOT EXISTS (SELECT 1 FROM conversation_search_stored s WHERE s.sha256 = m.sha256) '
+            'ORDER BY m.sha256 LIMIT ?',
+            (after, limit),
+        ).fetchall()
+        prepared: list[tuple[str, _Keys, list[str]]] = []
+        for sha256, text in rows:
+            try:
+                (message,) = self._decode([text], instructions=None)
+            except sqlite3.Error:
+                # From the media store: not the message's fault.
+                raise
+            except Exception:
+                # Left for the run that holds it, which skips the snapshot and logs why.
+                self._assembled.clear()
+                continue
+            self._record(sha256, message)
+            prepared.append((sha256, self.fresh_keys.pop(sha256), self.fresh_words.pop(sha256)))
+        self._assembled.clear()
+        self._layouts.clear()
+        self._layout_parts = 0
+        return prepared, (rows[-1][0] if len(rows) == limit else None)
+
+    def messages(self, conn: sqlite3.Connection, shas: Sequence[str], *, full: bool = False) -> dict[str, ModelMessage]:
+        """Decode stored messages; `full` restores their instructions, which nothing indexed reads.
+
+        Raises `_Undecodable` when one is missing or does not decode.
+        """
+        if bad := self._undecodable.intersection(shas):
+            raise _Undecodable(f'stored message {next(iter(bad))} does not decode')
+        # Keys an earlier decode left for a caller that only wanted the messages or their words.
+        self.fresh_keys.clear()
+        wanted = list(dict.fromkeys(shas))
+        texts: dict[str, str] = dict(
+            conn.execute(
+                'SELECT sha256, message FROM snapshot_messages WHERE sha256 IN (SELECT value FROM json_each(?))',
+                (json.dumps(wanted),),
+            ).fetchall()
+        )
+        if missing := [sha256 for sha256 in wanted if sha256 not in texts]:
+            raise _Undecodable(f'snapshot references missing stored message {missing[0]}')
+        instructions: dict[str, str] | None = None
+        if full:
+            instructions = dict(
+                conn.execute(
+                    'SELECT i.sha256, i.instructions FROM snapshot_message_instructions mi '
+                    'JOIN snapshot_instructions i ON i.sha256 = mi.instructions_sha256 '
+                    'WHERE mi.message_sha256 IN (SELECT value FROM json_each(?))',
+                    (json.dumps(wanted),),
+                ).fetchall()
+            )
+        try:
+            decoded = self._decode([texts[sha256] for sha256 in wanted], instructions=instructions)
+        except sqlite3.Error:
+            # From the media store: not the message's fault.
+            raise
+        except Exception as error:
+            if len(wanted) == 1:
+                self._undecodable.add(wanted[0])
+                raise _Undecodable(f'stored message {wanted[0]} does not decode') from error
+            # Found one at a time, so only the snapshots holding it are skipped.
+            for sha256 in wanted:
+                self.messages(conn, [sha256], full=full)
+            # One of them raised above.
+            raise  # pragma: no cover
+        if not full:
+            for sha256, message in zip(wanted, decoded):
+                self._record(sha256, message)
+        self._assembled.clear()
+        return dict(zip(wanted, decoded))
+
+    def _decode(self, texts: Sequence[str], *, instructions: Mapping[str, str] | None) -> list[ModelMessage]:
+        """Decode messages from their stored JSON; `instructions=None` drops each request's instructions.
+
+        Without instructions, each message's keys and words land in `fresh_keys` and `fresh_words` too.
+        """
+        objects: list[object] = []
+        for text in texts:
+            value: object = json.loads(text)
+            if instructions is None:
+                if is_object_dict(value) and value.get('kind') == 'request' and 'instructions' in value:
+                    value = {**value, 'instructions': None}
+            else:
+                value = restore_instructions([value], instructions)
+                assert is_object_list(value)
+                value = value[0]
+            media_store = self._store._media_store  # pyright: ignore[reportPrivateUsage]
+            if media_store is not None and _MEDIA_MARKER in text:
+                value = anyio.from_thread.run(_restore, value, media_store)
+            objects.append(value)
+        if instructions is not None:
+            return ModelMessagesTypeAdapter.validate_python(objects)
+        return [self._assemble(value) for value in objects]
+
+    def _record(self, sha256: str, message: ModelMessage) -> None:
+        """Keep the keys and words `_assemble` found for `message`, stored as `sha256`."""
+        self.fresh_keys[sha256], self.fresh_words[sha256], shell, keys = self._assembled.pop(id(message))
+        self._drop_layout(sha256)
+        self._layouts[sha256] = (shell, keys)
+        self._layout_parts += len(keys)
+        while self._layout_parts > _MAX_LAYOUTS:
+            self._layout_parts -= len(self._layouts.popitem(last=False)[1][1])
+
+    def _drop_layout(self, sha256: str) -> None:
+        if (layout := self._layouts.pop(sha256, None)) is not None:
+            self._layout_parts -= len(layout[1])
+
+    def _reassembled(self, sha256: str) -> ModelMessage | None:
+        """A recently decoded message put together from its kept parts, or `None` when some were let go."""
+        if (layout := self._layouts.get(sha256)) is None:
+            return None
+        shell, keys = layout
+        # Only for a part too large to keep, or one let go since; the caller then decodes the message again.
+        if any(key not in self._parts for key in keys):
+            return None
+        return replace(shell, parts=[self._parts[key].part for key in keys])
+
+    def _assemble(self, value: object) -> ModelMessage:
+        """Decode one message part by part, reusing the parts already decoded.
+
+        A request that collects a part per event is stored again with each new part, so most of its parts were
+        decoded, hashed and rendered for the version before.
+        """
+        # Anything else fails to decode, which skips the snapshots holding it.
+        assert is_object_dict(value), 'not a stored message'
+        parts = value.get('parts')
+        assert is_object_list(parts), 'not a stored message'
+        kind = str(value.get('kind'))
+        # In stored order: parts that differ only in key order serialize, and so hash, differently.
+        texts = [json.dumps(part, separators=(',', ':')) for part in parts]
+        keys: list[_PartKey] = [(kind, hashlib.blake2b(text.encode(), digest_size=16).digest()) for text in texts]
+        # Taken before decoding the rest, which can let kept parts go.
+        entries: dict[int, _Part] = {index: self._parts[key] for index, key in enumerate(keys) if key in self._parts}
+        missing = [index for index in range(len(keys)) if index not in entries]
+        (shell,) = ModelMessagesTypeAdapter.validate_python([{**value, 'parts': [parts[i] for i in missing]}])
+        for index, part in zip(missing, shell.parts):
+            entries[index] = self._keep(keys[index], _Part(part=part, size=len(texts[index])))
+        ordered = [entries[index] for index in range(len(keys))]
+        message = replace(shell, parts=[entry.part for entry in ordered])
+        hashes: list[str] = []
+        words: list[str] = []
+        for index, (key, entry) in enumerate(zip(keys, ordered)):
+            if key in self._parts:
+                self._parts.move_to_end(key)
+            part_hash, part_words = self._part_keys(entry, message, index)
+            words.extend(part_words)
+            if part_hash is not None:
+                hashes.append(part_hash)
+        self._assembled[id(message)] = (_keys(message, hashes or None), words, replace(shell, parts=[]), keys)
+        return message
+
+    def _keep(self, key: _PartKey, entry: _Part) -> _Part:
+        """Keep a newly decoded part for the next version of its message, unless it is too large; return it.
+
+        A large part, such as restored media or a long tool return, is decoded each time instead. A message that holds
+        the same part twice keeps the first, so the part is counted once.
+        """
+        if (kept := self._parts.get(key)) is not None:
+            return kept
+        if entry.size <= _MAX_CACHED_PART_BYTES:
+            self._parts[key] = entry
+            self._parts_size += entry.size
+        while self._parts_size > _MAX_PARTS_BYTES:
+            self._parts_size -= self._parts.popitem(last=False)[1].size
+        return entry
+
+    @staticmethod
+    def _part_keys(cached: _Part, message: ModelMessage, index: int) -> tuple[str | None, list[str]]:
+        """The `part_hashes` entry (`None` for instruction bookkeeping) and words of `message`'s part `index`.
+
+        `cached` is that part's cache entry, which keeps them for a request's part.
+        """
+        if not isinstance(message, ModelRequest):
+            if cached.words is None:
+                cached.words = _words(replace(message, parts=[message.parts[index]]))
+            # A response's part is hashed with the rest of its response, so its hash is not kept.
+            return part_hash(message, index), cached.words
+        if cached.words is None:
+            cached.words = _words(ModelRequest(parts=[message.parts[index]]))
+        if cached.hash is None:
+            cached.hash = part_hash(message, index)
+        return cached.hash, cached.words
+
+    def materializer(self, conn: sqlite3.Connection, *, full: bool) -> Callable[[_Item], ModelMessage]:
+        def materialize(item: _Item) -> ModelMessage:
+            if item.message is None:
+                assert item.sha256 is not None, 'an edited copy holds its message'
+                if full or (message := self._reassembled(item.sha256)) is None:
+                    message = self.messages(conn, [item.sha256], full=full)[item.sha256]
+                item.message = message
+            return item.message
+
+        return materialize
+
+
+async def _restore(value: object, media_store: MediaStore) -> object:
+    return await restore_media(value, media_store=media_store)
 
 
 def _searchable_spans(keys: Mapping[str, list[tuple[str, str]]]) -> dict[str, int]:
-    """The position each run's searchable messages start at, given `(hash, delta keys)` per message.
+    """The position each run's searchable messages start at, given the `_row_keys` of each message.
 
-    The same rule the scan applies: runs arrive in `started_at` order, and the leading messages an
-    earlier run already holds, without a new instruction change, are inherited history. A run holding
+    Runs arrive in `started_at` order, and the leading messages left out are those the scan leaves out. A run holding
     nothing else is left out.
     """
-    seen: dict[str, frozenset[str]] = {}
+    seen: set[str] = set()
     spans: dict[str, int] = {}
     for run_id, messages in keys.items():
-        inherited = 0
-        for key, deltas in messages:
-            if key not in seen or not frozenset(deltas.split()) <= seen[key]:
-                break
-            inherited += 1
-        seen.update((key, frozenset(deltas.split())) for key, deltas in messages)
+        inherited = inherited_count([f'{key} {deltas}'.split() for key, deltas in messages], seen)
         if inherited < len(messages):
             spans[run_id] = inherited
     return spans
@@ -264,12 +981,62 @@ class _IndexReader:
         }
 
 
+@dataclass(frozen=True, kw_only=True)
+class _Loaded:
+    """A stale run's record as the index stores it, and the keys and words derived for it that are not stored yet."""
+
+    messages: list[_IndexedMessage]
+    stored: list[tuple[str, _Keys, list[str]]]
+
+
+def _store_derived(
+    conn: sqlite3.Connection, derived: Sequence[tuple[str, _Keys, list[str]]], format_version: str
+) -> None:
+    """Keep each stored message's derived keys, unless another process already did or the store released it.
+
+    Nothing is kept once a process on a release that serializes messages differently took the index over, so the
+    table never mixes keys of two serializations.
+    """
+    conn.executemany(
+        # A message released since it was read would leave keys behind that its delete trigger already missed.
+        'INSERT OR IGNORE INTO conversation_search_stored (sha256, hash, parts, deltas, consumed, artifacts) '
+        'SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM snapshot_messages WHERE sha256 = ?) '
+        "AND EXISTS (SELECT 1 FROM conversation_search_meta WHERE key = 'format' AND value = ?)",
+        [
+            (
+                sha256,
+                keys.hash,
+                ' '.join(keys.parts),
+                ' '.join(keys.deltas),
+                keys.consumed,
+                keys.artifacts,
+                sha256,
+                format_version,
+            )
+            for sha256, keys, _ in derived
+        ],
+    )
+
+
 class _SqliteSearchIndex:
     """The FTS5 index in a `SqliteStepStore`'s database."""
 
     def __init__(self, store: SqliteStepStore) -> None:
         self._store = store
         self._ready = False
+        self._format_version = f'{_FORMAT_VERSION}-{_keys_fingerprint()}'
+        self._run_format = f'{self._format_version}.{_RECORD_VERSION}'
+        self._workers = anyio.CapacityLimiter(_INDEX_WORKERS)
+        """The worker threads this index's SQLite work runs on, apart from the default pool.
+
+        Concurrent searches start their own refreshes and reloads, so their number is bounded here. Restoring
+        externalized media from inside one of them takes a thread from the default pool, which they then never hold.
+        """
+        self._every_run = anyio.Lock()
+        """Held by a refresh of every run, so two of them on one source do not index the whole store twice at once."""
+
+    async def _in_worker(self, func: Callable[[Unpack[_Args]], T], *args: *_Args) -> T:
+        return await anyio.to_thread.run_sync(func, *args, limiter=self._workers)
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection]:
@@ -280,26 +1047,99 @@ class _SqliteSearchIndex:
                     (_ids(_SCHEMA_OBJECTS),),
                 ).fetchone()
                 # Checked first so a reader takes no write lock once the index exists.
-                if present != len(_SCHEMA_OBJECTS):
+                if present != len(_SCHEMA_OBJECTS) or self._format(conn) != self._format_version:
                     with _transaction(conn, 'BEGIN IMMEDIATE'):
                         for statement in (*_TABLES, _CREATE_FTS_TABLE, *_TRIGGERS):
                             conn.execute(statement)
+                        if self._format(conn) != self._format_version:
+                            # Keys derived by another format; runs re-index on their own `format_version`.
+                            conn.execute('DELETE FROM conversation_search_stored')
+                            conn.execute(
+                                "INSERT OR REPLACE INTO conversation_search_meta (key, value) VALUES ('format', ?)",
+                                (self._format_version,),
+                            )
                 self._ready = True
             yield conn
 
-    async def refresh(self, run_ids: Sequence[str], load: Callable[[str], Awaitable[list[_IndexedMessage]]]) -> None:
+    @staticmethod
+    def _format(conn: sqlite3.Connection) -> str | None:
+        """The format the index was built in; only called once `conversation_search_meta` exists."""
+        row = conn.execute("SELECT value FROM conversation_search_meta WHERE key = 'format'").fetchone()
+        return None if row is None else row[0]
+
+    async def refresh(self, run_ids: Sequence[str], *, every_run: bool) -> None:
         """Re-index each of `run_ids` whose registration or `complete` snapshots changed since it was indexed.
 
-        `load` renders a run's current record. Each run is written in its own short
-        transaction, so indexing a large database does not hold the write lock other
-        processes' snapshot saves wait on.
-        """
-        stale = await anyio.to_thread.run_sync(self._sync_stale, list(run_ids))
-        for run_id, state in stale.items():
-            messages = await load(run_id)
-            await anyio.to_thread.run_sync(self._sync_replace, run_id, state, messages)
+        Each run is written in its own short transaction, so indexing a large database does not hold the write
+        lock other processes' snapshot saves wait on, and indexing cut short resumes where it stopped.
+        `every_run` says `run_ids` are all the store's runs, so reading the whole store first pays off.
 
-    def _sync_stale(self, run_ids: list[str]) -> dict[str, _State]:
+        Each refresh keeps what it decodes to itself, so refreshes on one source run side by side: a search of one
+        conversation is not held up behind a refresh of every run, such as a first index of a large database built in
+        the background. Two refreshes that both find a run stale both load it; the second write sees the first and
+        leaves it. Refreshes of every run still take turns.
+        """
+        if every_run:
+            async with self._every_run:
+                await self._refresh(run_ids, every_run=True)
+        else:
+            await self._refresh(run_ids, every_run=False)
+
+    async def _refresh(self, run_ids: Sequence[str], *, every_run: bool) -> None:
+        # Check the format again: a process on another release may have taken the index over since.
+        self._ready = False
+        stale = await self._in_worker(self._sync_stale, list(run_ids))
+        records = _StoredRecords(self._store)
+        # Documents a format change re-rendered in this refresh, so each is rendered once, not once per run holding it.
+        rendered = set[tuple[str, str]]()
+        # A search of one conversation would otherwise derive every other conversation's messages first.
+        if every_run and len(stale) >= _PREPARE_FROM_RUNS:
+            await self._prepare(records)
+        for run_id, (state, rerender) in stale.items():
+            await self._refresh_run(records, run_id, state, rendered if rerender else None)
+
+    async def _refresh_run(
+        self, records: _StoredRecords, run_id: str, state: _State, rendered: set[tuple[str, str]] | None
+    ) -> None:
+        """Re-index one stale run; `rendered` collects what a format change re-rendered, when it applies to the run."""
+        try:
+            redo = None if rendered is None else set(rendered)
+            loaded = await self._in_worker(self._sync_load, records, run_id, redo)
+        except _Undecodable:
+            # A stored message whose keys were kept no longer decodes, as the scan logs and skips one.
+            _logger.warning('Run %s left stale: a stored message it holds does not decode', run_id, exc_info=True)
+            return
+        try:
+            written = await self._in_worker(self._sync_replace, run_id, state, loaded)
+        except _MissingDocument:
+            _logger.debug('Run %s left stale: a document it needs was dropped meanwhile', run_id)
+            return
+        # A skipped or rolled-back write leaves shared documents for the next run to refresh.
+        if written and rendered is not None:
+            rendered.update((m.hash, m.deltas) for m in loaded.messages if m.words is not None)
+        for sha256, *_ in loaded.stored:
+            records.unsaved.pop(sha256, None)
+
+    async def _prepare(self, records: _StoredRecords) -> None:
+        """Derive every stored message the index lacks, front to back, a batch per short write transaction."""
+        after = ''
+        while True:
+            next_after = await self._in_worker(self._sync_prepare, records, after)
+            if next_after is None:
+                return
+            after = next_after
+
+    def _sync_prepare(self, records: _StoredRecords, after: str) -> str | None:
+        with self._connect() as conn:
+            with _transaction(conn, 'BEGIN'):
+                prepared, next_after = records.prepare(conn, after, _PREPARE_BATCH)
+            if prepared:
+                with _transaction(conn, 'BEGIN IMMEDIATE'):
+                    _store_derived(conn, prepared, self._format_version)
+        return next_after
+
+    def _sync_stale(self, run_ids: list[str]) -> dict[str, tuple[_State, bool]]:
+        """Stale runs, and whether their documents must be rendered again because another format indexed them."""
         with self._connect() as conn:
             current: dict[str, _State] = {
                 run_id: (registration, seq, count)
@@ -313,12 +1153,72 @@ class _SqliteSearchIndex:
                     (_ids(run_ids),),
                 )
             }
-        return {run_id: state for run_id, state in current.items() if indexed.get(run_id) != (*state, _FORMAT_VERSION)}
+        return {
+            run_id: (state, run_id in indexed and indexed[run_id][3].partition('.')[0] != self._format_version)
+            for run_id, state in current.items()
+            if indexed.get(run_id) != (*state, self._run_format)
+        }
 
-    def _sync_replace(self, run_id: str, state: _State, messages: list[_IndexedMessage]) -> None:
+    def _sync_load(self, records: _StoredRecords, run_id: str, rendered: set[tuple[str, str]] | None) -> _Loaded:
+        """The run's record as index rows, with the words of each document that may not be stored when it is written.
+
+        Those are documents no run holds yet and documents only this run holds, which replacing its rows drops.
+        `rendered`, when another format indexed the run, holds the documents this refresh already rendered again;
+        every other document is rendered.
+        """
+        records.fresh_words.clear()
+        # One read transaction, so the words are read from the snapshots the record was built from,
+        # even when another process prunes their messages meanwhile.
+        with self._connect() as conn, _transaction(conn, 'BEGIN'):
+            snapshots = records.items(conn, run_id, full=False)
+            record = _rebuild(snapshots, records.materializer(conn, full=False))
+            rows = [item.keys.row for item in record]
+            held = _held_elsewhere(conn, rows, run_id, self._format_version)
+            # A document held elsewhere is not dropped by replacing this run's rows; a format change renders all again.
+            words = self._document_words(conn, records, record, rows, held if rendered is None else rendered)
+        records.fresh_words.clear()
+        referenced = {item.sha256 for snapshot in snapshots for item in snapshot}
+        stored = [(sha256, *derived) for sha256, derived in records.unsaved.items() if sha256 in referenced]
+        messages = [
+            _IndexedMessage(
+                hash=row[0],
+                deltas=row[1],
+                words=None if (found := words.get(row)) is None else ' '.join(found),
+                length=0 if found is None else len(found),
+            )
+            for row in rows
+        ]
+        return _Loaded(messages=messages, stored=stored)
+
+    @staticmethod
+    def _document_words(
+        conn: sqlite3.Connection,
+        records: _StoredRecords,
+        record: list[_Item],
+        rows: list[tuple[str, str]],
+        skip: set[tuple[str, str]],
+    ) -> dict[tuple[str, str], list[str]]:
+        """The words of each document of `record` outside `skip`, rendered once each."""
+        words: dict[tuple[str, str], list[str]] = {}
+        stored: dict[str, tuple[str, str]] = {}
+        for item, row in zip(record, rows):
+            if row in skip or row in words:
+                continue
+            if item.sha256 is None:
+                assert item.message is not None, 'an edited copy holds its message'
+                words[row] = _words(item.message)
+            else:
+                stored.setdefault(item.sha256, row)
+                skip.add(row)
+        for sha256, found in records.words(conn, list(stored)).items() if stored else ():
+            words[stored[sha256]] = found
+        return words
+
+    def _sync_replace(self, run_id: str, state: _State, loaded: _Loaded) -> bool:
+        """Write the run's loaded record, unless it changed or was indexed meanwhile; return whether it was written."""
         with self._connect() as conn, _transaction(conn, 'BEGIN IMMEDIATE'):
             # Another process may have indexed this state, or a newer one that is now current,
-            # while `messages` loaded; or deleted the run, whose text must not come back, even
+            # while the run loaded; or deleted the run, whose text must not come back, even
             # under a new run that reuses its id.
             indexed = conn.execute(
                 'SELECT registration, snapshot_seq, snapshot_count, format_version '
@@ -327,34 +1227,71 @@ class _SqliteSearchIndex:
             ).fetchone()
             current = conn.execute(_CURRENT_STATE, (_ids([run_id]),)).fetchone()
             if current is None or current[1] != state[0]:
-                return
-            if indexed in ((*state, _FORMAT_VERSION), (*current[1:], _FORMAT_VERSION)):
-                return
+                return False
+            if indexed in ((*state, self._run_format), (*current[1:], self._run_format)):
+                return False
+            # A process on a release that serializes messages differently took the index over while the run loaded,
+            # so its record may be built from that release's keys: it stays stale for the next search to rebuild.
+            if self._format(conn) != self._format_version:
+                return False
+            _store_derived(conn, loaded.stored, self._format_version)
             conn.execute('DELETE FROM conversation_search_messages WHERE run_id = ?', (run_id,))
             conn.executemany(
-                # A document other runs hold keeps its row, so a rebuild after an upgrade refreshes its words.
+                # A document other runs hold keeps its row, so a rebuild after a format change refreshes its words.
                 'INSERT INTO conversation_search_documents (hash, deltas, length, words) VALUES (?, ?, ?, ?) '
                 'ON CONFLICT (hash, deltas) DO UPDATE SET words = excluded.words, length = excluded.length '
                 'WHERE words IS NOT excluded.words OR length IS NOT excluded.length',
-                [(m.hash, m.deltas, m.length, m.words) for m in messages],
+                list(
+                    {
+                        (m.hash, m.deltas): (m.hash, m.deltas, m.length, m.words)
+                        for m in loaded.messages
+                        if m.words is not None
+                    }.values()
+                ),
             )
             conn.executemany(
                 'INSERT INTO conversation_search_messages (run_id, position, hash, deltas) VALUES (?, ?, ?, ?)',
-                [(run_id, position, m.hash, m.deltas) for position, m in enumerate(messages)],
+                [(run_id, position, m.hash, m.deltas) for position, m in enumerate(loaded.messages)],
             )
+            (missing,) = conn.execute(
+                'SELECT COUNT(*) FROM conversation_search_messages m LEFT JOIN conversation_search_documents d '
+                'ON d.hash = m.hash AND d.deltas = m.deltas WHERE m.run_id = ? AND d.id IS NULL',
+                (run_id,),
+            ).fetchone()
+            if missing:
+                raise _MissingDocument(run_id)
             conn.execute(
                 'INSERT OR REPLACE INTO conversation_search_runs '
                 '(run_id, registration, snapshot_seq, snapshot_count, format_version) VALUES (?, ?, ?, ?, ?)',
-                (run_id, *state, _FORMAT_VERSION),
+                (run_id, *state, self._run_format),
             )
+        return True
 
     async def read(self, query: Callable[[_IndexReader], T]) -> T:
         """Run `query` against the index in one read transaction, on a worker thread."""
-        return await anyio.to_thread.run_sync(self._sync_read, query)
+        return await anyio.to_thread.run_sync(self._sync_read, query, limiter=self._workers)
 
     def _sync_read(self, query: Callable[[_IndexReader], T]) -> T:
         with self._connect() as conn, _transaction(conn, 'BEGIN'):
             return query(_IndexReader(conn))
+
+    async def windows(
+        self, run_id: str, spans: Sequence[tuple[int, int]]
+    ) -> list[tuple[list[tuple[str, str]], list[ModelMessage]]]:
+        """The keys and the decoded messages of each `(start, end)` span of the run's record, on a worker thread."""
+        return await self._in_worker(self._sync_windows, run_id, list(spans))
+
+    def _sync_windows(
+        self, run_id: str, spans: list[tuple[int, int]]
+    ) -> list[tuple[list[tuple[str, str]], list[ModelMessage]]]:
+        records = _StoredRecords(self._store)
+        with self._connect() as conn, _transaction(conn, 'BEGIN'):
+            materialize = records.materializer(conn, full=True)
+            record = _rebuild(records.items(conn, run_id, full=True), materialize)
+            return [
+                ([item.keys.row for item in record[start:end]], [materialize(item) for item in record[start:end]])
+                for start, end in spans
+            ]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -365,7 +1302,7 @@ class _Window:
     registration: str
     start: int
     keys: list[tuple[str, str]]
-    """`(hash, delta keys)` of each message in the window."""
+    """The `_row_keys` of each message in the window."""
 
 
 def _matches(
@@ -424,11 +1361,9 @@ class SqliteIndexedHistorySource:
         if not store._text_in_database:  # pyright: ignore[reportPrivateUsage]
             # The index would copy text the media store keeps outside the database into it.
             raise UserError('`SqliteIndexedHistorySource` needs a store with the default `media_store` or `None`.')
-        # Every CI Python links a SQLite with FTS5.
-        if not _FTS5_AVAILABLE:  # pragma: no cover
+        if not _FTS5_AVAILABLE:
             raise UserError('`SqliteIndexedHistorySource` needs SQLite built with FTS5, which this Python lacks.')
         self._store = store
-        self._history = SnapshotHistorySource(store)
         self._index = _SqliteSearchIndex(store)
 
     async def search(
@@ -439,44 +1374,68 @@ class SqliteIndexedHistorySource:
         run_id: str | None,
         limit: int,
         context_lines: int,
+        conversation_ids: Collection[str] | None = None,
     ) -> list[HistoryMatch]:
-        """Return up to `limit` BM25-ranked matches for `query`, indexing runs that changed first."""
+        """Return up to `limit` BM25-ranked matches for `query`, indexing runs that changed first.
+
+        `conversation_ids`, when given, limits the search to the runs of those conversations before history they
+        share is told apart, so a fork is not hidden behind history it shares with a conversation left out, as it
+        would be if the matches were filtered afterwards. It replaces `conversation_id`, which must then be `None`.
+        It is not part of `SearchableHistorySource`, so `ConversationSearch` never passes it.
+        """
+        if isinstance(conversation_ids, str):
+            raise TypeError('`conversation_ids` takes a collection of conversation ids, not one id as a string.')
+        if conversation_ids is not None and conversation_id is not None:
+            raise UserError(
+                'Pass either `conversation_id` or `conversation_ids` to `SqliteIndexedHistorySource.search`, not both.'
+            )
         runs = await self._store.list_runs(conversation_id=conversation_id)
         if run_id is not None:
             runs = [run for run in runs if run.run_id == run_id]
+        if conversation_ids is not None:
+            allowed = set(conversation_ids)
+            runs = [run for run in runs if run.conversation_id in allowed]
         # SQLite before 3.42 cuts a JSON string at a NUL, which would let one run id select another's rows.
         if any('\x00' in run.run_id for run in runs):
             raise ValueError('`SqliteIndexedHistorySource` cannot search a run id holding a NUL character.')
         terms = list(dict.fromkeys(tokenize(query)))
         if not terms:
             return []
-        await self._index.refresh([run.run_id for run in runs], self._load)
+        every_run = conversation_id is None and run_id is None and conversation_ids is None
+        await self._index.refresh([run.run_id for run in runs], every_run=every_run)
         windows = await self._index.read(lambda reader: _matches(reader, runs, terms, limit, context_lines))
         return await self._reload(windows)
 
     async def _reload(self, windows: list[_Window]) -> list[HistoryMatch]:
         """Load each window's messages from the store, dropping a window whose run changed since it was ranked."""
-        run_ids = list(dict.fromkeys(window.run.run_id for window in windows))
-        histories = {run_id: await self._history.run_history(run_id=run_id) for run_id in run_ids}
+        by_run: dict[str, list[_Window]] = {}
+        for window in windows:
+            by_run.setdefault(window.run.run_id, []).append(window)
+        loaded: dict[int, tuple[list[tuple[str, str]], list[ModelMessage]]] = {}
+        for run_id, run_windows in by_run.items():
+            spans = [(window.start, window.start + len(window.keys)) for window in run_windows]
+            try:
+                found_windows = await self._index.windows(run_id, spans)
+            except _Undecodable:
+                _logger.warning('Matches in run %s left out: a stored message they show does not decode', run_id)
+                continue
+            for window, found in zip(run_windows, found_windows):
+                loaded[id(window)] = found
         # Read after the histories, so a run id reused before or during the reload is caught.
-        registrations = await self._index.read(lambda reader: reader.registrations(run_ids))
+        registrations = await self._index.read(lambda reader: reader.registrations(list(by_run)))
         matches: list[HistoryMatch] = []
         for window in windows:
-            run_id = window.run.run_id
-            messages = histories[run_id][window.start : window.start + len(window.keys)]
-            keys = [(message_hash(message), _delta_keys(message)) for message in messages]
-            if keys != window.keys or registrations.get(run_id) != window.registration:
+            if (found := loaded.get(id(window))) is None:
+                continue
+            keys, messages = found
+            if keys != window.keys or registrations.get(window.run.run_id) != window.registration:
                 continue
             matches.append(
                 HistoryMatch(
                     messages=messages,
                     conversation_id=window.run.conversation_id,
-                    run_id=run_id,
+                    run_id=window.run.run_id,
                     first_index=window.start,
                 )
             )
         return matches
-
-    async def _load(self, run_id: str) -> list[_IndexedMessage]:
-        # Rendering a long run is CPU work, so it runs off the event loop.
-        return await anyio.to_thread.run_sync(_indexed, await self._history.run_history(run_id=run_id))

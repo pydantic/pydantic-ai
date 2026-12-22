@@ -13,18 +13,25 @@ Core's compaction step calls `keep_loaded_state` once per attempt, after whichev
 compacted, a provider's included. A provider compacting inside a model request runs no hook, so preparing the next
 request calls it too. It's a no-op on a history it already recorded the loads in, and a plain function of messages
 and capability ids, so it runs workflow-side in a durable run.
+
+The same steps call `keep_surviving_parts`, which adds again the capability parts whose kind declares a survival
+policy (see `CompactionSurvival`) that the compaction dropped, in the same place.
 """
 
 from __future__ import annotations
 
 from collections.abc import Collection, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 
-from pydantic_ai._deferred_capabilities import LoadExchanges
-from pydantic_ai._instructions import restated_lowered_instructions
+from pydantic_ai._deferred_capabilities import LoadExchanges, code_unloaded_capability_ids, code_unloaded_prepared_tools
+from pydantic_ai._instructions import loaded_instruction_id, restated_lowered_instructions
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
+    CapabilityPart,
     CompactionPart,
+    InstructionDeltaPart,
+    InstructionId,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
     ModelMessage,
@@ -49,7 +56,8 @@ class _Load:
 def _loads(messages: Sequence[ModelMessage]) -> dict[str, _Load]:
     """The capabilities loaded in the post-compaction window of *messages*, in load order, with the tools each revealed.
 
-    A load is the model's `load_capability` exchange or a `CapabilityLoadDeltaPart`. A model's load reveals its
+    A load is the model's `load_capability` exchange or a `CapabilityLoadDeltaPart`, and one that a later
+    `CapabilityLoadDeltaPart` unloads is left out. A model's load reveals its
     tools in a `ToolAvailabilityDeltaPart` with its call's `tool_call_id`, and a load from code in the one right
     after its delta with the same `tool_call_id`: that of the tool call it was made in, or `None`. A load
     without tools leaves no reveal, so adjacency alone would credit it with someone else's.
@@ -61,6 +69,8 @@ def _loads(messages: Sequence[ModelMessage]) -> dict[str, _Load]:
     for part, previous in _parts_with_previous(post_compaction_window(messages)):
         if isinstance(part, ToolAvailabilityDeltaPart) and (owner := _reveal_owner(part, previous, calls)):
             loads[owner] = _Load(owner, part.tools_added)
+        for capability_id in exchanges.unloads(part):
+            loads.pop(capability_id)
         for capability_id in exchanges.loads(part):
             # Moved to the end, so a capability loaded again keeps its latest place in the load order.
             loads.pop(capability_id, None)
@@ -197,8 +207,8 @@ def keep_tool_discoveries(
     A discovery is lost when *original*'s post-compaction window records it and *compacted*'s doesn't, whether
     it was a local `search_tools` exchange, a provider's native search result or a tool's `ToolReturn(tools=...)`.
     The reveal names the lost tools in the order they were discovered. A tool a capability load revealed is left
-    to that load: it is recorded with it, or unloaded with it. A no-op when nothing was lost, including on its
-    own result.
+    to that load: it is recorded with it, or unloaded with it. A lost tool an earlier reveal recorded as `'private'`
+    is recorded so again, so no client is sent its name. A no-op when nothing was lost, including on its own result.
     """
     # Every reveal counts, a plain tool's cache-safe addition included: each records what the model was shown.
     # Tools the run no longer registers aren't filtered out, as adapters drop names a request doesn't declare.
@@ -207,7 +217,16 @@ def keep_tool_discoveries(
     lost = [name for name in discovered_tool_names_in_order(original) if name not in after and name not in by_loads]
     if not lost:
         return compacted
-    return [*compacted[:index], ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=lost)]), *compacted[index:]]
+    private = {
+        name
+        for message in post_compaction_window(original)
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+        for name in part._private_tools  # pyright: ignore[reportPrivateUsage]
+    }
+    reveal = ToolAvailabilityDeltaPart(tools_added=lost, _private_tools=[name for name in lost if name in private])
+    return [*compacted[:index], ModelRequest(parts=[reveal]), *compacted[index:]]
 
 
 def keep_loaded_state(
@@ -217,14 +236,260 @@ def keep_loaded_state(
     kept_from: int,
     deferred_ids: Collection[str] | None,
 ) -> list[ModelMessage]:
-    """Keep the capability loads and tool discoveries *compacted* lost from *original*.
+    """Keep the capability loads, revocations and tool discoveries *compacted* lost from *original*.
 
-    See `keep_capability_loads` and `keep_tool_discoveries`; *kept_from* is the index in *compacted* where the
+    See `keep_capability_loads`, `keep_capability_revocations` and `keep_tool_discoveries`; *kept_from* is the index in *compacted* where the
     kept messages start. The reveal goes ahead of the load records wherever they go: consecutive requests merge
     when a run starts, and right after a `CapabilityLoadDeltaPart` it would pass for what that load revealed.
     """
+    index = _insert_index(compacted, kept_from)
     result = keep_capability_loads(original, compacted, kept_from=kept_from, deferred_ids=deferred_ids)
-    return keep_tool_discoveries(original, result, index=_insert_index(compacted, kept_from))
+    # After the load records, so a load recorded again can't read as ending a revocation.
+    result = keep_capability_revocations(
+        original, result, index=index + len(result) - len(compacted), deferred_ids=deferred_ids
+    )
+    return keep_tool_discoveries(original, result, index=index)
+
+
+def keep_capability_revocations(
+    original: Sequence[ModelMessage],
+    compacted: list[ModelMessage],
+    *,
+    index: int,
+    deferred_ids: Collection[str] | None,
+) -> list[ModelMessage]:
+    """Record again at *index*, or after the last load or withdrawal of its capability *compacted* kept, each revocation it lost.
+
+    A revocation is an application's unload with `reloadable=False`, which only the application can end, so it
+    outlives the history that recorded it: a compaction that drops its record must not let the model load the
+    capability again. Each is recorded again as a `CapabilityLoadDeltaPart(unloaded=[...], reloadable=False)` of its
+    own, with the `_prepared_tools` its latest unload recorded, for a capability in *deferred_ids* (`None` keeps
+    every one). A compaction can keep a load and drop the revocation that ended it, so the record goes after that
+    load if it's past *index*: ahead of it, the history would read as revoked and then loaded again. It also goes
+    after the withdrawal of the capability's instructions its unload recorded, which the original record came after:
+    ahead of it, the instructions would read as out of scope already, so the withdrawal wouldn't be rendered and the
+    model would read them as still in effect. Where the compaction left an empty request in that place, as one that
+    strips the record from the request it was in does, the record fills it, as `keep_revocations_after_processing`
+    does. A no-op when nothing was lost, including on its own result.
+    """
+    revocations = _lost_revocations(original, compacted, deferred_ids=deferred_ids)
+    if not revocations:
+        return compacted
+    return _record_revocations(compacted, revocations, index=index, fill_empty=True)
+
+
+def _lost_revocations(
+    original: Sequence[ModelMessage], compacted: Sequence[ModelMessage], *, deferred_ids: Collection[str] | None
+) -> list[CapabilityLoadDeltaPart]:
+    """The records of each revocation *compacted* lost from *original*, one per capability."""
+    after = code_unloaded_capability_ids(compacted)
+    lost = [
+        capability_id
+        for capability_id, reloadable in code_unloaded_capability_ids(original).items()
+        if not reloadable
+        and after.get(capability_id) is not False
+        and (deferred_ids is None or capability_id in deferred_ids)
+    ]
+    if not lost:
+        return []
+    # One record per capability, carrying what the latest unload recorded of its tools, so the request keeps offering
+    # them as it did, and the cached prefix holds.
+    prepared = code_unloaded_prepared_tools(original)
+    return [
+        CapabilityLoadDeltaPart(unloaded=[capability_id], reloadable=False, _prepared_tools=prepared.get(capability_id))
+        for capability_id in lost
+    ]
+
+
+def keep_revocations_after_processing(
+    original: Sequence[ModelMessage], processed: list[ModelMessage], *, deferred_ids: Collection[str] | None
+) -> list[ModelMessage]:
+    """Record again each revocation a history processor dropped from *original*, as compaction does.
+
+    A processor that trims or rewrites the history is the application's choice, but a revocation must outlive it like
+    it outlives a compaction, or the model could load the capability again. The record goes right after the message
+    holding the latest compaction part, or else at the start, and in any case after the last load of a revoked
+    capability the processor kept, or the withdrawal of its instructions, as `keep_capability_revocations` places
+    it. Unlike compaction's records, it doesn't skip the requests after a provider's compaction in a response: the
+    processor runs on every request, and the record would go ahead of the new prompt while that is the last message
+    and after it once the model answered, moving the cached prefix. Sending the history merges it into the request
+    after it, tool results first, so it doesn't come between a tool call in that response and its result.
+
+    Where the processor left an empty request in that place, as one that strips the record from the request it
+    recorded it in before does, the record fills it rather than going ahead of it, so such a processor doesn't leave
+    another empty request behind on every step. It doesn't join a request holding anything else, which would tie the
+    record to what the processor does with that request: one that drops each request holding a revocation would
+    drop that request's load or withdrawal with it. A no-op when nothing was dropped, including on its own result,
+    so a processor that keeps dropping it gets it back in the same place on every request.
+    """
+    revocations = _lost_revocations(original, processed, deferred_ids=deferred_ids)
+    if not revocations:
+        return processed
+    processed = _without_records_of(
+        processed, {capability_id for part in revocations for capability_id in part.unloaded}
+    )
+    compaction = latest_compaction_index(processed)
+    return _record_revocations(
+        processed, revocations, index=0 if compaction is None else compaction + 1, fill_empty=True
+    )
+
+
+def _without_records_of(messages: list[ModelMessage], capability_ids: set[str]) -> list[ModelMessage]:
+    """*messages* without the records of a revocation of one of *capability_ids* ahead of its first load or withdrawal.
+
+    Those are the ones a processor moved ahead of the load they ended, which no longer revoke anything: the record
+    placed after the load replaces them, or the processor would move that one too on the next step, and one more
+    record would be kept on each. A record after a load or withdrawal of its capability stays, as the run recorded
+    it there, even when a later load ended it: the application's earlier revocation, which the model was told of.
+    A request left empty without them goes too.
+    """
+    first: dict[str, tuple[int, int]] = {}
+    for position, capability_id in _anchors(messages, capability_ids):
+        first.setdefault(capability_id, position)
+
+    def moved(position: tuple[int, int], part: ModelRequestPart) -> bool:
+        return (
+            isinstance(part, CapabilityLoadDeltaPart)
+            and not part.loaded
+            and part.reloadable is False
+            and len(part.unloaded) == 1
+            and part.unloaded[0] in first
+            and position < first[part.unloaded[0]]
+        )
+
+    kept: list[ModelMessage] = []
+    for index, message in enumerate(messages):
+        if not isinstance(message, ModelRequest):
+            kept.append(message)
+            continue
+        parts = [part for position, part in enumerate(message.parts) if not moved((index, position), part)]
+        if len(parts) == len(message.parts):
+            kept.append(message)
+        elif parts:
+            kept.append(replace(message, parts=parts))
+    return kept
+
+
+def _record_revocations(
+    messages: list[ModelMessage], revocations: list[CapabilityLoadDeltaPart], *, index: int, fill_empty: bool = False
+) -> list[ModelMessage]:
+    """*messages* with *revocations* recorded at *index*, or later, after the last load or withdrawal of a revoked capability.
+
+    When that load or withdrawal is in the last message, the request being sent, which stays last, the records join
+    it after it. With *fill_empty*, an empty request where they go is filled with them rather than kept ahead of them.
+    """
+    revoked = {capability_id for part in revocations for capability_id in part.unloaded}
+    index = max(index, _after_last_anchor(messages, revoked))
+    if index == len(messages) and messages and isinstance(last := messages[-1], ModelRequest):
+        return [*messages[:-1], replace(last, parts=[*last.parts, *revocations])]
+    if fill_empty and index < len(messages) and isinstance(empty := messages[index], ModelRequest) and not empty.parts:
+        return [*messages[:index], replace(empty, parts=[*revocations]), *messages[index + 1 :]]
+    return [*messages[:index], ModelRequest(parts=[*revocations]), *messages[index:]]
+
+
+def _after_last_anchor(messages: Sequence[ModelMessage], capability_ids: set[str]) -> int:
+    """The index right after the last message recording a load or withdrawal of one of *capability_ids*, or `0`.
+
+    A load is a `load_capability` return for a call naming one, or a `CapabilityLoadDeltaPart` loading one, counted
+    whether or not it loaded anything then: once a revocation goes ahead of it, it would. A withdrawal is the
+    `InstructionDeltaPart` withdrawing one's instructions, which its unload recorded ahead of the revocation: after
+    a revocation, the instructions are out of scope already, and the withdrawal isn't rendered, so the model would
+    read them as still in effect.
+    """
+    return max((index + 1 for (index, _), _ in _anchors(messages, capability_ids)), default=0)
+
+
+def _anchors(messages: Sequence[ModelMessage], capability_ids: set[str]) -> Iterator[tuple[tuple[int, int], str]]:
+    """Each load or withdrawal of one of *capability_ids* in *messages*, as `_after_last_anchor` counts them, in order.
+
+    Yields the message index and part index of the part recording it, with the capability it loads or withdraws.
+    """
+    calls: dict[str, str | None] = {}
+    blocks = {loaded_instruction_id(capability_id): capability_id for capability_id in capability_ids}
+    for index, message in enumerate(messages):
+        for position, part in enumerate(message.parts):
+            if isinstance(part, LoadCapabilityCallPart):
+                calls[part.tool_call_id] = part.capability_id
+            for capability_id in _anchored(part, calls, blocks):
+                if capability_id is not None and capability_id in capability_ids:
+                    yield (index, position), capability_id
+
+
+def _anchored(
+    part: ModelRequestPart | ModelResponsePart, calls: dict[str, str | None], blocks: dict[InstructionId, str]
+) -> Sequence[str | None]:
+    """The capabilities *part* loads or withdraws the instructions of, by the `load_capability` *calls* before it."""
+    if isinstance(part, LoadCapabilityReturnPart):
+        return [calls.get(part.tool_call_id)]
+    if isinstance(part, CapabilityLoadDeltaPart):
+        return part.loaded
+    if isinstance(part, InstructionDeltaPart) and part.content is None and part.id is not None:
+        return [blocks.get(part.id)]
+    return []
+
+
+def _created_order(part: CapabilityPart) -> tuple[datetime, str]:
+    """When *part* was created, for finding the latest: a naive `timestamp` a caller passed counts as UTC.
+
+    So a part with a naive one next to one with the default aware `now_utc()` compares, rather than raising.
+    """
+    timestamp = part.timestamp if part.timestamp.tzinfo is not None else part.timestamp.replace(tzinfo=UTC)
+    return timestamp, part.record_id
+
+
+def surviving_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
+    """The latest part per key of each capability part kind with `compaction_survival`, in the order they were found.
+
+    Only the parts in the post-compaction window of *messages* count: one before it is no longer seen by the model.
+    The latest is the one created last: by `timestamp`, then by `record_id`, a UUIDv7 that orders the parts a process
+    created within one clock tick, and then the one found last. Not by position first: a part added again after a
+    compaction that kept an older one of its key goes ahead of that one.
+    """
+    latest: dict[tuple[str, tuple[object, ...]], CapabilityPart] = {}
+    for message in post_compaction_window(messages):
+        for part in message.parts:
+            if not isinstance(part, CapabilityPart) or (key := part._compaction_survival_key()) is None:  # pyright: ignore[reportPrivateUsage]
+                continue
+            if (found := latest.get(key)) is None or _created_order(part) >= _created_order(found):
+                # Moved to the end, so the parts keep the order their latest ones were found in.
+                latest.pop(key, None)
+                latest[key] = part
+    return list(latest.values())
+
+
+def keep_surviving_parts(
+    original: Sequence[ModelMessage],
+    compacted: list[ModelMessage],
+    *,
+    kept_from: int,
+    upcoming: Sequence[ModelMessage] = (),
+) -> list[ModelMessage]:
+    """Add again each capability part that must survive compaction that *compacted* dropped from *original*.
+
+    Such a part is the latest of its kind for its key, as its kind's `keep_latest_by` policy says, in *original*'s
+    post-compaction window. It's dropped when no capability part with its `record_id` is in *compacted*'s, and then
+    it's added again as stored, in a request of its own where the load records go. Unless *compacted*'s window already
+    holds a part of its key created as late or later, such as a fresher state or a redacted replacement a
+    `compact_history` hook wrote: that one supersedes it. So does one in *upcoming*, the messages on their way into
+    that window, such as what a tool enqueued for the request being prepared. A no-op when nothing was dropped,
+    including on its own result.
+    """
+    window = post_compaction_window(compacted)
+    kept = {part.record_id for message in window for part in message.parts if isinstance(part, CapabilityPart)}
+    newest = {part._compaction_survival_key(): part for part in surviving_parts([*window, *upcoming])}  # pyright: ignore[reportPrivateUsage]
+    dropped = [
+        part
+        for part in surviving_parts(original)
+        if part.record_id not in kept
+        and not (
+            (superseding := newest.get(part._compaction_survival_key())) is not None  # pyright: ignore[reportPrivateUsage]
+            and _created_order(superseding) >= _created_order(part)
+        )
+    ]
+    if not dropped:
+        return compacted
+    index = _insert_index(compacted, kept_from)
+    return [*compacted[:index], ModelRequest(parts=[*dropped]), *compacted[index:]]
 
 
 def keep_lowered_instructions(

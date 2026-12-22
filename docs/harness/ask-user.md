@@ -9,8 +9,6 @@ Let the model ask the user multiple-choice questions mid-run and wait for the an
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/ask_user/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Ask User: the model asks multiple-choice questions mid-run
@@ -126,7 +124,7 @@ is the question's call. Treat the history as read-only.
 The context reaches only the answerer; it is not part of the request, its events or deferred
 calls. With `answerer=None`, no answerer is called: deferred hosts supply context from their own
 state. Durable execution can restrict access to context fields; see
-[Temporal's run-context rules](../durable_execution/temporal.md#agent-run-context-and-dependencies).
+[Temporal's run-context rules](temporal.md#agent-run-context-and-dependencies).
 
 ## Adding notes to an answer
 
@@ -170,6 +168,16 @@ can identify the record without matching visible text.
 The user-content origin keeps notes classified as user turns during compaction.
 Without notes, the result is the answer dictionary or decline text.
 
+### Answers from another agent
+
+When something other than the user answers, such as an orchestrating agent that drives the session, set
+`AskUserResponse.answering_agent` to who it was, for example `'the orchestrating agent'`. The default `None` means
+the user answered, and nothing changes. With it set, the result is a string that frames the answer, or the decline,
+in an `<agent_answer answering_agent="...">` tag with a note that it comes from an agent, not the user, so the model
+can tell it apart from its user's own answer. A decline is followed by the same guidance `DECLINED` gives. Such an
+answer carries no notes, which are the user's words. The name must be a nonblank single line of at most 100
+printable characters, and its tags are neutralized wherever it's shown to the model.
+
 Annotate results with [`AskUserResult`][pydantic_ai_harness.ask_user.AskUserResult]. To inspect
 wrapped answers, narrow with `isinstance(result, ToolReturn)` and read `result.return_value`.
 Deferred hosts can pass the result directly to `DeferredToolResults.calls`.
@@ -203,7 +211,7 @@ makes the wait durable on an engine that supports it:
 - On [AWS Lambda durable functions](aws-lambda.md#approvals), the answerer runs in a step that records its response, so
   a replay doesn't ask again. Since it runs in a step, it must return quickly: a person who may take a
   while should answer through a resume token, below.
-- On [Temporal](../durable_execution/temporal.md#waiting-for-approvals-and-answers), the answerer runs in an
+- On [Temporal](temporal.md#waiting-for-approvals-and-answers), the answerer runs in an
   activity of the capability, `agent__<name>__capability__ask_user__ask`, on the worker's own agent, and its
   response is recorded, so a replay doesn't ask again, and the workflow waits for an answer sent through a
   resume token without holding a worker. The same rule applies: return quickly. The answerer gets the
@@ -211,11 +219,19 @@ makes the wait durable on an engine that supports it:
   on it. Keep the capability's `id` stable, since the history records it. The tool runs in an activity, whose
   result can carry events back to the workflow but not one dispatched immediately, like `AskUserRequestedEvent`,
   so that isn't emitted; `AskUserAnsweredEvent` is.
-- On [DBOS](../durable_execution/dbos.md#waiting-for-approvals-and-answers), the answerer runs in a step that records its response, so a
+- On [DBOS](dbos.md#waiting-for-approvals-and-answers), the answerer runs in a step that records its response, so a
   recovered workflow doesn't ask again, and the workflow waits for an answer sent through a resume
   token. The same rule applies: return quickly.
 - On [Absurd](absurd.md#waiting-for-approvals-and-answers), the answerer runs in a step that records its response, so a replay doesn't ask again, and the task is suspended on an Absurd event while it waits for an answer sent through a resume token. The same rule applies: return quickly.
-- On Prefect and other durable engines without support for waiting, the engine refuses
+- On [Hatchet](../durable_execution/hatchet.md#waiting-for-approvals-and-answers), the answerer runs in a child task
+  that the durable task's event log records, so a replay doesn't ask again, and the durable task waits for a Hatchet
+  event sent through a resume token. The same rule applies: return quickly.
+- On [Prefect](prefect.md#waiting-for-approvals-and-answers), the answerer runs in a
+  cached task, so a retried flow run doesn't ask again, and the flow polls the Prefect API, in its own
+  process, for an answer sent through a resume token. The same rule applies: return quickly. The tool runs
+  in a task, which can't carry an event dispatched immediately, so `AskUserRequestedEvent` isn't emitted;
+  `AskUserAnsweredEvent` is.
+- On other durable engines without support for waiting, the engine refuses
   the wait with a `UserError`. A wait in process would not be recorded: a replay would ask the user
   again, could get a different answer than the one the run already acted on and diverge from the
   engine's history, and a restart would lose the wait.
@@ -226,7 +242,8 @@ Slack message, and return `None`. The answer then arrives when your code resolve
 JSON form of an `AskUserResponse`: with `resolve_external_event` from `pydantic_ai.external_events` in
 process, or through the engine's API, such as `resolve_external_event(client, token, payload)` from
 `pydantic_ai.durable_exec.temporal`, `resolve_external_event(token, payload)` from
-`pydantic_ai.durable_exec.dbos`, or AWS Lambda's `SendDurableExecutionCallbackSuccess`.
+`pydantic_ai.durable_exec.dbos` or `pydantic_ai.durable_exec.prefect`, `resolve_external_event(client, token, payload)`
+from `pydantic_ai_harness.azure_durable_task`, or AWS Lambda's `SendDurableExecutionCallbackSuccess`.
 
 ```python
 from pydantic import TypeAdapter
@@ -387,7 +404,7 @@ share it are one answerer stated twice: they become one when they agree, and the
 in [PrefixTools](../capabilities/prefix-tools.md), since both register `ask_user_question`.
 To serve several UIs, pass one answerer that dispatches to them.
 
-## Tracing
+## Telemetry
 
 `AskUser` emits no spans. Core's tool-call span records the questions as the tool's arguments,
 and the two events above carry what was asked and answered. The answers, custom text, notes and

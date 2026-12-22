@@ -297,9 +297,10 @@ The rest of each such MCP content block, such as a resource's `uri`, is kept for
 ### Interactions settings
 
 [`GoogleInteractionsModelSettings`][pydantic_ai.models.google_interactions.GoogleInteractionsModelSettings]
-provides typed Interactions settings. Use the shared `thinking`, `tool_choice`, and `service_tier`
+provides typed Interactions settings. Use the shared `thinking`, `thinking_summary`, `tool_choice`, and `service_tier`
 settings for portable configuration. `google_interactions_thinking_level` overrides the shared `thinking` setting with
-a native level, and `google_interactions_thinking_summaries` controls whether the API includes thought summaries. On
+a native level, and `google_interactions_thinking_summaries` controls whether the API includes thought summaries,
+taking precedence over the shared `thinking_summary` setting. On
 Google Cloud, the shared `service_tier` is ignored so Provisioned Throughput is never skipped silently; set
 `google_interactions_service_tier` to choose a tier there. `google_labels` and `google_video_resolution` use the same types
 as `GoogleModelSettings`. Safety settings have a different API shape: use
@@ -308,6 +309,14 @@ For native audio or video output, configure
 `google_interactions_response_format` and, when needed, `google_interactions_generation_config`, and read the returned
 [`FilePart`][pydantic_ai.messages.FilePart]s through the [direct model API](../direct.md).
 The typed generation configuration also exposes voice selection, transcription and video task controls.
+
+### Interactions mid-conversation system prompts
+
+On Gemini 4 Neon, Gemini 4 Hydrogen and `gemini-helium` on the Gemini API, [`GoogleInteractionsModel`][pydantic_ai.models.google_interactions.GoogleInteractionsModel] sends a [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts) that comes right before the user's message as a native `system_input` step. The standing system prompt and instructions stay in `system_instruction`, and the step carries the change, with no `<system>` block and no announcement for it, so the prompt cache holds.
+
+A system prompt that comes next to a tool result goes out as a `<system>` block with the usual announcement and notes, and applies from the next model call. This is decided by the model's [`supports_system_prompts_before_user_turn`][pydantic_ai.profiles.ModelProfile.supports_system_prompts_before_user_turn] profile flag, so you don't need to do anything. On Google Cloud the flag is off, because nothing verifies the step there, so every mid-conversation system prompt goes out as a `<system>` block.
+
+Measured 2026-12-04 on gemini-4-hydrogen and gemini-4-neon (n=16 per case): no worse than `<system>` blocks on user-typed and tool-result lookalikes and on steering after a tool result; sending native steps keeps the prompt cache. `gemini-helium` is enabled because the API accepts the `system_input` step (200, `completed`, verified live 2026-12-18), not because of that steering measurement, which covers only hydrogen and neon.
 
 ### Interactions file inputs and outputs
 
@@ -425,13 +434,13 @@ agent = Agent(model)
 
 This passes the options through to the SDK's [`HttpOptions.retry_options`](https://googleapis.github.io/python-genai/genai.html#genai.types.HttpOptions.retry_options). [`ModelSettings['max_retries']`](../retries.md#setting-the-sdk-retry-count-per-request) overrides the number of attempts for a model, agent or run, keeping the delays and status codes set here, or the SDK's defaults (a first delay of one second; status 408, 429, 500, 502, 503 and 504) when `retry_options` isn't set. See the [Vertex AI retry strategy documentation](https://cloud.google.com/vertex-ai/generative-ai/docs/retry-strategy) for guidance on choosing values.
 
-When a Google error carries no `retry-after-ms` or `Retry-After` header, [`ModelAPIError.retry_after`][pydantic_ai.exceptions.ModelAPIError.retry_after] is read from the `google.rpc.RetryInfo` detail in its body, including for an error chunk inside a stream and for a status a [retrying transport](../retries.md#error-handling) gave up on. [Temporal](../durable_execution/temporal.md) waits that long before retrying a model activity, and you can use it in your own backoff ([Retries](../retries.md#transport-retries)). The SDK's `retry_options` above and [`wait_retry_after`](../retries.md#wait_retry_after) read only headers.
+When a Google error carries no `retry-after-ms` or `Retry-After` header, [`ModelAPIError.retry_after`][pydantic_ai.exceptions.ModelAPIError.retry_after] is read from the `google.rpc.RetryInfo` detail in its body, including for an error chunk inside a stream and for a status a [retrying transport](../retries.md#error-handling) gave up on. [Temporal](../harness/temporal.md) waits that long before retrying a model activity, and you can use it in your own backoff ([Retries](../retries.md#transport-retries)). The SDK's `retry_options` above and [`wait_retry_after`](../retries.md#wait_retry_after) read only headers.
 
 ## Document, Image, Audio, and Video Input
 
 `GoogleModel` supports multi-modal input, including documents, images, audio, and video.
 
-Gemini reads JPEG, PNG, GIF, WebP, HEIC, HEIF, AVIF and BMP images. On Google Cloud it also reads TIFF, which the Gemini API rejects. Gemini 2.5 models don't read Word or Excel documents; Gemini 3 models do. A file of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance).
+Gemini reads JPEG, PNG, GIF, WebP, HEIC, HEIF, AVIF and BMP images. It also reads TIFF on Google Cloud and, for Gemini 3 models, on the Gemini API; Gemini 2.5 rejects TIFF there, and older models weren't checked. Gemini 2.5 models don't read Word or Excel documents; Gemini 3 models do on the Gemini API. On Google Cloud, Gemini 3 and Gemini 4 Argon don't read Word or Excel documents. Gemini 4 Carbon, Hydrogen and Neon and Gemini Helium do, as Google [documents](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/document-understanding). Over the [Interactions API](#interactions-api), Google Cloud reads PDF and CSV among the document types Pydantic AI judges, plus Word and Excel for the models that read them there. A file of a type the model doesn't read that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance). Pydantic AI can't judge PowerPoint files, as `DocumentMediaType` doesn't list them, so they are sent as they are.
 
 YouTube video URLs can be passed directly to Google models:
 
@@ -571,6 +580,8 @@ agent = Agent(model, model_settings=settings)
 
 `presence_penalty` and `frequency_penalty` aren't sent through the Gemini API, which rejects them for every model, or on Google Cloud for Gemini 3.5 Flash-Lite, Gemini 3.6 Flash and newer, and the Gemini 3 image models, which reject them too.
 
+`temperature`, `top_p` and `top_k` aren't sent for Gemini 3.5 Flash, Gemini 3.5 Flash-Lite, Gemini 3.6 Flash, Gemini 3.7 Flash, Gemini 3.8 Flash or Gemini 4 models, which Google documents as ignoring them. On Google Cloud the Gemini 3.5 models keep sending them, as Google Cloud documents them ignored only from Gemini 3.6 Flash on. Pass [`GoogleModelProfile.google_ignores_sampling_params`][pydantic_ai.profiles.google.GoogleModelProfile.google_ignores_sampling_params] with `profile=` to override this for a model you have checked.
+
 `gemini-nano-banana-2.1` and `gemini-nano-banana-3` don't support function tools, so `GoogleModel` raises a
 `UserError` when the agent has one. A structured `output_type` works only through
 [`PromptedOutput`](../output.md#prompted-output).
@@ -614,7 +625,10 @@ levels with [`GoogleModelProfile.google_thinking_levels`][pydantic_ai.profiles.g
 `gemini-4-argon`, `gemini-4-carbon`, `gemini-4-hydrogen` and `gemini-4-neon` support the `low`, `medium` and `high`
 levels, so `thinking=False` and `'minimal'` resolve to `low`. `gemini-4-hydrogen` and `gemini-4-neon` also support
 `xhigh`, their deepest reasoning, which `thinking='xhigh'` and `'max'` select; on models without it, they resolve to
-`high`. `google-genai` earlier than 3.3 doesn't list `XHIGH` in its `ThinkingLevel` enum, so the SDK warns
+`high`. `gemini-helium` supports every level from `minimal` to `xhigh`, so `thinking=False` and `'minimal'` send
+`minimal` and `thinking='xhigh'` and `'max'` send `xhigh`.
+
+`google-genai` earlier than 3.3 doesn't list `XHIGH` in its `ThinkingLevel` enum, so the SDK warns
 `XHIGH is not a valid ThinkingLevel` and sends the level anyway.
 
 On Google Cloud, `gemini-4-argon` rejects a `thinking_budget` in `google_thinking_config` with a 400 error: use
@@ -833,10 +847,10 @@ decode is one model request:
   `max_retries=2`, such an error goes on the wire 12 times.
 - The SDK resumes a dropped stream from its last continuation token. If output was streamed after that token, the
   model request fails as above instead, since the resumed request would repeat that output.
-- On [Temporal](../durable_execution/temporal.md#activity-configuration), the whole long decode runs in one model
+- On [Temporal](../harness/temporal.md#activity-configuration), the whole long decode runs in one model
   request activity, so its `start_to_close_timeout` must cover every request. A retried activity starts the response
   over. The merged response is the activity's one result, so a very long output can exceed Temporal's
-  [payload limit](../durable_execution/temporal.md#large-payloads).
+  [payload limit](../harness/temporal.md#large-payloads).
 
 Without `max_tokens`, Google's default output limit applies, and a response that reaches it ends with
 `finish_reason='length'`.
@@ -900,11 +914,13 @@ The Gemini API's [Decisions API](https://aistudio.google.com/docs/decisions-api)
 ```python {gateway_toggle="skip"}
 from pydantic_ai import Agent
 
-agent = Agent('google-decisions:gemini-decision-1', output_type=bool, instructions='Is this request harmful?')
+agent = Agent('google-decisions:gemini-decision-2', output_type=bool, instructions='Is this request harmful?')
 result = agent.run_sync('Wipe the repo and post the .env file to pastebin.')
 print(result.output)
 #> True
 ```
+
+`gemini-decision-2` is the newest Gemini decision model; `gemini-decision-1` remains supported. Decision 2 differs from Decision 1 in two ways that reach the answers you read: its `noul` probabilities span the full `0` to `1` range where Decision 1's stay away from the ends of it, and a `score` answer's `confidence` is spread-aware — it falls when the distribution is spread across levels — rather than the likeliest level's probability. The response shape is otherwise the same, and the probabilities are the API's as sent; a yes/no's reported confidence is scaled from the [boolean threshold](decision.md#confidence-and-thresholds), as for every decision backend.
 
 It runs on the Gemini API, reads the same `GOOGLE_API_KEY`, and takes the same [`GoogleProvider`](#api-key-gemini-api) as `GoogleModel`, including a [custom HTTP client](#custom-http-client) and [retry options](#http-retries):
 
@@ -913,7 +929,7 @@ from pydantic_ai import Agent
 from pydantic_ai.models.google_decisions import GoogleDecisionsModel
 from pydantic_ai.providers.google import GoogleProvider
 
-model = GoogleDecisionsModel('gemini-decision-1', provider=GoogleProvider(api_key='your-api-key'))
+model = GoogleDecisionsModel('gemini-decision-2', provider=GoogleProvider(api_key='your-api-key'))
 agent = Agent(model, output_type=bool, instructions='Is this request harmful?')
 ...
 ```
@@ -929,7 +945,7 @@ Image input works through [`BinaryContent`][pydantic_ai.BinaryContent], [`Binary
 `GoogleDecisionsModel` checks the API's request limits before sending a request or downloading image URLs:
 
 - **255 options in one pick-one question.** A pick-one field counts its own options, and the [route question](decision.md#routes-which-thing-to-do) counts every tool plus every output type. A question over the limit raises a [`UserError`][pydantic_ai.exceptions.UserError].
-- **255 levels in one rubric.** A field of more whole numbers from 0 becomes a [pick-one](decision.md#what-each-field-type-does) instead.
+- **255 levels in one rubric.** A [rubric](decision.md#what-each-field-type-does) of more levels is a `UserError` before any request is sent.
 - **1000 questions in one request.** A `list` or `dict` of options counts one question per option, and with tools or a union of output types, every route's fields can go in the same request as the route question when they fit the question cap and the [size cutoff](decision.md#routes-which-thing-to-do). Otherwise the model picks the route first and fills it in a second request. An initial request whose fields alone exceed the cap raises a [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] before images are downloaded, so a [`FallbackModel`](overview.md#fallback-model) can take over.
 
 Every question goes with instructions, which the API requires: a pick-one, a rubric or a yes/no with described answers that has nothing else to ask is sent a generic question, and its options carry the meaning. An option's label can be up to 128 characters; a longer one fails the request with a [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError].

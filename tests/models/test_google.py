@@ -160,6 +160,7 @@ with try_import() as imports_successful:
         _metadata_as_usage,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+    from pydantic_ai.profiles.google import GoogleModelProfile
     from pydantic_ai.providers.gateway import gateway_provider
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
@@ -1075,6 +1076,7 @@ def test_google_json_mode_support_by_image_model(model_name: str, supports_json_
         ('gemini-3.5-flash-lite', False),
         ('gemini-3.8-flash', False),
         ('gemini-4-argon', False),
+        ('gemini-helium', False),
         ('gemini-nano-banana-2.1', False),
         ('gemini-nano-banana-3', False),
         # An unrecognized name, like a tuned model's endpoint, keeps sending them.
@@ -1097,6 +1099,59 @@ def test_google_cloud_penalty_support_by_model(model_name: str, supports_penalti
     assert (penalties <= google_cloud._unsupported_settings()) is not supports_penalties  # pyright: ignore[reportPrivateUsage]
     assert gemini_api.profile.get('google_supports_penalties') is False
     assert penalties <= gemini_api._unsupported_settings()  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'google_cloud', 'ignores_sampling_params'),
+    [
+        ('gemini-3.5-flash', True, False),
+        ('gemini-3.5-flash-lite', True, False),
+        ('gemini-3.5-flash', False, True),
+        ('gemini-3.6-flash', True, True),
+        ('gemini-3.6-flash', False, True),
+    ],
+)
+def test_google_sampling_params_by_route(model_name: str, google_cloud: bool, ignores_sampling_params: bool):
+    """Google Cloud documents the sampling parameters ignored only from Gemini 3.6 Flash on, so the
+    Gemini 3.5 models keep sending them there; the Gemini API documents them ignored for both.
+
+    Unit test: pins profile resolution by model name and route; no request is sent, so there is
+    nothing a cassette could record.
+    """
+    provider: GoogleProvider | GoogleCloudProvider = (
+        GoogleCloudProvider(client=Client(vertexai=True, project='p', location='global'))
+        if google_cloud
+        else GoogleProvider(api_key='key')
+    )
+    model = GoogleModel(model_name, provider=provider)
+    assert model.profile.get('google_ignores_sampling_params', False) is ignores_sampling_params
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'google_cloud', 'override', 'ignores_sampling_params'),
+    [
+        # A user `profile=` wins over both the model-name declaration and the Google Cloud default.
+        ('gemini-3.8-flash', False, False, False),
+        ('gemini-2.5-flash', False, True, True),
+        ('gemini-3.5-flash', True, True, True),
+    ],
+)
+def test_google_sampling_params_profile_override(
+    model_name: str, google_cloud: bool, override: bool, ignores_sampling_params: bool
+):
+    """A user `profile=` wins over both the model-name declaration and the Google Cloud default.
+
+    Unit test: pins profile resolution by model name and route; no request is sent, so there is
+    nothing a cassette could record.
+    """
+    provider: GoogleProvider | GoogleCloudProvider = (
+        GoogleCloudProvider(api_key='test-key') if google_cloud else GoogleProvider(api_key='key')
+    )
+    model = GoogleModel(
+        model_name, provider=provider, profile=GoogleModelProfile(google_ignores_sampling_params=override)
+    )
+    assert model.profile.get('google_ignores_sampling_params', False) is ignores_sampling_params
+    assert ('temperature' in model._unsupported_settings()) is ignores_sampling_params  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_google_model_safety_settings(allow_model_requests: None, google_provider: GoogleProvider):
@@ -4571,6 +4626,113 @@ async def test_google_web_search_grounding_usage(
     assert usage.details['web_search_requests'] == 2
 
 
+def _web_search_call(*queries: str) -> dict[str, Any]:
+    return {'tool_call': {'id': 'search', 'tool_type': 'GOOGLE_SEARCH_WEB', 'args': {'queries': list(queries)}}}
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize(
+    'model_name,chunks,expected',
+    [
+        pytest.param(
+            'gemini-3.8-flash',
+            [([_web_search_call('q1', 'q2')], None), ([_web_search_call('q2', 'q3'), {'text': 'a'}], None)],
+            3,
+            id='overlapping-queries-unioned',
+        ),
+        pytest.param(
+            'gemini-3.8-flash',
+            [
+                ([_web_search_call('q1')], None),
+                ([_web_search_call('q1')], None),
+                ([_web_search_call('q2'), {'text': 'a'}], None),
+            ],
+            2,
+            id='repeated-query-counted-once',
+        ),
+        pytest.param(
+            'gemini-3.8-flash',
+            [([_web_search_call('q1', 'q2')], None), ([{'text': 'a'}], ['grounded'])],
+            1,
+            id='grounding-metadata-wins',
+        ),
+        pytest.param(
+            'gemini-3.8-flash',
+            [([_web_search_call('q1', 'q2')], None), ([{'text': 'a'}], list[str]())],
+            None,
+            id='grounding-metadata-without-queries-wins',
+        ),
+        pytest.param('gemini-3.8-flash', [([_web_search_call(' '), {'text': 'a'}], None)], None, id='no-queries'),
+        *(
+            pytest.param(
+                'gemini-3.8-flash',
+                [
+                    (
+                        [
+                            {'tool_call': {'tool_type': 'GOOGLE_SEARCH_WEB', 'args': {'queries': queries}}},
+                            {'text': 'a'},
+                        ],
+                        None,
+                    )
+                ],
+                None,
+                id=f'queries-not-a-list-{queries}',
+            )
+            for queries in (None, 'q1')
+        ),
+        pytest.param(
+            'gemini-2.5-flash', [([_web_search_call('q1'), {'text': 'a'}], None)], None, id='gemini-2.5-unchanged'
+        ),
+    ],
+)
+async def test_google_web_search_usage_from_tool_calls(
+    allow_model_requests: None,
+    google_provider: GoogleProvider,
+    mocker: MockerFixture,
+    stream: bool,
+    model_name: str,
+    chunks: list[tuple[list[dict[str, Any]], list[str] | None]],
+    expected: int | None,
+):
+    """Without grounding metadata, per-query billing counts the unique queries of the `web_search` tool calls.
+
+    Not a VCR test: Gemini decides per run whether a response carries grounding metadata, and how it splits chunks.
+    """
+
+    def response(parts: list[dict[str, Any]], grounded_queries: list[str] | None) -> GenerateContentResponse:
+        candidate: dict[str, Any] = {'content': {'role': 'model', 'parts': parts}}
+        if grounded_queries is not None:
+            candidate['grounding_metadata'] = {'web_search_queries': grounded_queries}
+        return GenerateContentResponse.model_validate(
+            {
+                'model_version': model_name,
+                'candidates': [candidate],
+                'usage_metadata': {'prompt_token_count': 100, 'total_token_count': 100},
+            }
+        )
+
+    model = GoogleModel(model_name, provider=google_provider)
+    agent = Agent(model=model)
+    if stream:
+        mocker.patch.object(
+            model.client.aio.models,
+            'generate_content_stream',
+            return_value=_aiter_chunks([response(*chunk) for chunk in chunks]),
+        )
+        async with agent.run_stream('Search the web.') as result:
+            await result.get_output()
+    else:
+        # The unary response holds every part and the metadata at once.
+        parts = [part for chunk_parts, _ in chunks for part in chunk_parts]
+        grounded = next((queries for _, queries in chunks if queries is not None), None)
+        mocker.patch.object(model.client.aio.models, 'generate_content', return_value=response(parts, grounded))
+        result = await agent.run('Search the web.')
+
+    usage = result.usage
+    assert usage.details.get('web_search_requests') == expected
+    assert getattr(usage, 'web_searches', None) == expected
+
+
 async def test_google_stream_usage_limit_stops_stream_early(
     allow_model_requests: None, google_provider: GoogleProvider, mocker: MockerFixture
 ):
@@ -4649,6 +4811,7 @@ async def test_google_stream_usage_survives_mid_stream_error(
             provider_response_id='resp-1',
             run_id=IsStr(),
             conversation_id=IsStr(),
+            metadata={'__pydantic_ai__': {'after_model_request_skipped': True}},
             state='interrupted',
         )
     )
@@ -6852,6 +7015,42 @@ async def test_google_failed_tool_return_uses_error_response(google_provider: Go
     )
 
 
+async def test_google_splits_contents_at_every_function_response_boundary(google_provider: GoogleProvider):
+    """Each run of function responses gets its own `Content`, and other parts sit in their own `Content` on either side.
+
+    Unit test (not VCR): the change is how the outbound request body groups parts into `Content`s, and cassette
+    matching ignores the request body, so only the mapped contents show the grouping.
+    """
+    m = GoogleModel('gemini-2.5-flash', provider=google_provider)
+
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart(content='before'),
+                ToolReturnPart(tool_name='a', content='ok', tool_call_id='c1'),
+                ToolReturnPart(tool_name='b', content='fine', tool_call_id='c2'),
+                UserPromptPart(content='after'),
+            ]
+        ),
+    ]
+
+    _, contents = await m._map_messages(messages, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
+
+    assert contents == snapshot(
+        [
+            {'role': 'user', 'parts': [{'text': 'before'}]},
+            {
+                'role': 'user',
+                'parts': [
+                    {'function_response': {'name': 'a', 'response': {'return_value': 'ok'}, 'id': 'c1'}},
+                    {'function_response': {'name': 'b', 'response': {'return_value': 'fine'}, 'id': 'c2'}},
+                ],
+            },
+            {'role': 'user', 'parts': [{'text': 'after'}]},
+        ]
+    )
+
+
 async def test_google_failed_tool_return_keeps_files_out_of_error_payload(google_provider: GoogleProvider):
     """A failed return carrying file content sends the file parts but never folds their references into `error`.
 
@@ -7815,6 +8014,117 @@ async def test_google_non_json_response_body_raises_model_api_error(
     cause = errors.UnknownApiResponseError if call == 'stream' else json.JSONDecodeError
     assert isinstance(exc_info.value.__cause__, cause)
     assert exc_info.value.message.startswith('Failed to decode response as JSON')
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'sent'),
+    [
+        ('gemini-3.8-flash', False),
+        ('gemini-3.6-pro', True),
+    ],
+)
+async def test_google_sampling_params_omitted_on_documented_models(
+    allow_model_requests: None, model_name: str, sent: bool, request_capture: RequestCapture
+):
+    """`temperature`, `top_p` and `top_k` reach the wire only when the model doesn't ignore them.
+
+    No recording was made for this test, so a mock transport answers the request and
+    `request_capture` records what the live code built.
+    """
+
+    async def handler(request: HTTPX2Request) -> HTTPX2Response:
+        return HTTPX2Response(
+            200,
+            json={
+                'candidates': [{'content': {'parts': [{'text': 'ok'}], 'role': 'model'}, 'finishReason': 'STOP'}],
+                'usageMetadata': {'promptTokenCount': 1, 'candidatesTokenCount': 1, 'totalTokenCount': 2},
+            },
+        )
+
+    model = GoogleModel(
+        model_name,
+        provider=GoogleProvider(
+            api_key='test-key',
+            http_client=request_capture.http_client(transport=HTTPX2MockTransport(handler)),
+            base_url='http://localhost',
+        ),
+    )
+    await Agent(model, model_settings={'temperature': 0.5, 'top_p': 0.9, 'top_k': 40}).run('Hello')
+
+    generation_config = request_capture.body(':generateContent')['generationConfig']
+    assert isinstance(generation_config, dict)
+    if sent:
+        assert generation_config['temperature'] == 0.5
+        assert generation_config['topP'] == 0.9
+        assert generation_config['topK'] == 40
+    else:
+        assert 'temperature' not in generation_config
+        assert 'topP' not in generation_config
+        assert 'topK' not in generation_config
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'sent'),
+    [
+        # Google Cloud documents the parameters ignored only from Gemini 3.6 Flash on.
+        ('gemini-3.5-flash', True),
+        ('gemini-3.5-flash-lite', True),
+        ('gemini-3.6-flash', False),
+    ],
+)
+async def test_google_sampling_params_on_google_cloud(allow_model_requests: None, model_name: str, sent: bool):
+    """On Google Cloud the 3.5 models keep sending the sampling parameters; from 3.6 on they are omitted.
+
+    No recording was made for this test, so a mock transport answers the request and the handler
+    records what the live code built. `base_url='http://localhost'` keeps the cassette layer out:
+    `vcr_config` ignores localhost, so the mock transport sees the request.
+    """
+    captured: list[bytes] = []
+
+    async def handler(request: HTTPX2Request) -> HTTPX2Response:
+        captured.append(request.content)
+        return HTTPX2Response(
+            200,
+            json={
+                'candidates': [{'content': {'parts': [{'text': 'ok'}], 'role': 'model'}, 'finishReason': 'STOP'}],
+                'usageMetadata': {'promptTokenCount': 1, 'candidatesTokenCount': 1, 'totalTokenCount': 2},
+            },
+        )
+
+    async with HTTPX2AsyncClient(transport=HTTPX2MockTransport(handler)) as http_client:
+        model = GoogleModel(
+            model_name,
+            provider=GoogleCloudProvider(api_key='test-key', http_client=http_client, base_url='http://localhost'),
+        )
+        await Agent(model, model_settings={'temperature': 0.5, 'top_p': 0.9, 'top_k': 40}).run('Hello')
+
+    generation_config = json.loads(captured[0])['generationConfig']
+    assert isinstance(generation_config, dict)
+    if sent:
+        assert generation_config['temperature'] == 0.5
+        assert generation_config['topP'] == 0.9
+        assert generation_config['topK'] == 40
+    else:
+        assert 'temperature' not in generation_config
+        assert 'topP' not in generation_config
+        assert 'topK' not in generation_config
+
+
+async def test_google_sampling_params_omitted_live(
+    allow_model_requests: None, gemini_api_key: str, request_capture: RequestCapture
+):
+    """The recorded request for a documented model carries none of the ignored sampling parameters."""
+    model = GoogleModel(
+        'gemini-3.8-flash',
+        provider=GoogleProvider(api_key=gemini_api_key, http_client=request_capture.http_client(timeout=30)),
+    )
+    await Agent(model, model_settings={'temperature': 0.5, 'top_p': 0.9, 'top_k': 40}).run('Hello')
+
+    generation_config = request_capture.body(':generateContent')['generationConfig']
+    assert isinstance(generation_config, dict)
+    assert 'temperature' not in generation_config
+    assert 'topP' not in generation_config
+    assert 'topK' not in generation_config
 
 
 @pytest.mark.parametrize('stream', [False, True])
