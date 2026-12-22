@@ -1,5 +1,6 @@
 """A plugin that names its hosted MCP server (`Plugin._mcp_server`) loses its tools, not the prompt, when it fails."""
 
+import importlib
 import io
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCall
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, FunctionToolset
+from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -50,7 +52,7 @@ class Flaky(AbstractCapability[None]):
         toolset = FlakyToolset()
 
         @toolset.tool_plain
-        def flaky_ping() -> str:
+        def flaky_ping() -> str:  # pragma: no cover -- only listed: the tests read which tools a request offers
             return 'pong'
 
         return toolset
@@ -165,6 +167,7 @@ async def test_a_failing_server_costs_later_prompts_its_tools_with_one_warning(
 
 
 def test_a_capability_without_a_toolset_has_none_to_tolerate() -> None:
+    """Not a VCR test: no model request is made, and no hosted-MCP built-in contributes a toolset-less capability."""
     warnings: list[str] = []
     tolerated = ServerFailures('Flaky', warn=warnings.append).tolerate(Toolless())
     assert isinstance(tolerated, ToleratedServer)
@@ -173,5 +176,34 @@ def test_a_capability_without_a_toolset_has_none_to_tolerate() -> None:
 
 
 async def test_a_plugin_that_names_no_server_is_bound_as_it_is() -> None:
+    """Not a VCR test: what's pinned is how the loader binds the capabilities, before any model request."""
     loader, _ = await loaded('Unflagged')
     assert loader.run_capabilities() == loader.capabilities()
+
+
+def test_every_hosted_mcp_builtin_names_its_server() -> None:
+    """Not a VCR test: reads each built-in's declaration. One that drops `_mcp_server` fails every later prompt again."""
+    named: dict[str, str] = {}
+    for declaration in DEFAULT_PLUGINS:
+        module = importlib.import_module(declaration.factory.partition(':')[0])
+        for value in vars(module).values():
+            if (
+                isinstance(value, type)
+                and issubclass(value, Plugin)
+                and value.__module__ == module.__name__
+                and (server := value._mcp_server) is not None  # pyright: ignore[reportPrivateUsage]
+            ):
+                named[module.__name__.rpartition('.')[2]] = server
+    assert named == {
+        'day_ai': 'Day AI',
+        'github': 'GitHub',
+        'google_workspace': 'Google Workspace',
+        'grain': 'Grain',
+        'linear': 'Linear',
+        'logfire_mcp': 'Logfire',
+        'notion': 'Notion',
+        'ordinal': 'Ordinal',
+        'posthog': 'PostHog',
+        'pylon': 'Pylon',
+        'slack': 'Slack',
+    }
