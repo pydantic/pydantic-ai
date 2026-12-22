@@ -1702,6 +1702,7 @@ def open_model_request_span(
     message_json_cache: MessageJsonCache | None = None,
     defer_request_attributes: bool = False,
     run_metadata: Mapping[str, Any] | None = None,
+    is_control_flow: Callable[[Exception], bool] | None = None,
 ) -> Generator[tuple[_FinishModelRequestSpan, ModelRequestContext]]:
     """Open a `chat <model>` CLIENT span; yield `(finish, prepared_request_context)`.
 
@@ -1744,7 +1745,7 @@ def open_model_request_span(
                 record_exception=False,
                 set_status_on_exception=False,
             ) as span,
-            record_uncaught_errors(span, include_content=settings.include_content),
+            record_uncaught_errors(span, include_content=settings.include_content, is_control_flow=is_control_flow),
             record_provider_request_id(span),
         ):
             # Set inside the `with`, because the policy names the span it speaks for.

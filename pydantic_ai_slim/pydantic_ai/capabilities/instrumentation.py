@@ -568,6 +568,9 @@ class Instrumentation(AbstractCapability[Any]):
             message_json_cache=self._message_json_cache,
             defer_request_attributes=True,
             run_metadata=ctx.metadata,
+            # A durable engine suspending this run mid-request (a polling or Retry-After wait) is
+            # control flow: like the parent run span, the chat span stays UNSET.
+            is_control_flow=lambda error: suspends_run(ctx, error),
         ) as (finish, _):
             self._record_step_composition(ctx, request_context)
             captured_response: ModelResponse | None = None

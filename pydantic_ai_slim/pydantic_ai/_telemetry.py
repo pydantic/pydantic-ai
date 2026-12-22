@@ -5,7 +5,7 @@ Public as `RunContext.instrumentation`, a `RunInstrumentation`, for capabilities
 
 from __future__ import annotations as _annotations
 
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -191,6 +191,7 @@ def _open_span(
     content: Mapping[str, AttributeValue] | None,
     links: Sequence[Link] = (),
     parent: Context | None = None,
+    is_control_flow: Callable[[Exception], bool],
 ) -> Generator[Span]:
     if traced_run is None:
         yield INVALID_SPAN
@@ -210,6 +211,9 @@ def _open_span(
             span.set_attribute(_CONTROL_FLOW_ATTR, type(control_flow).__name__)
             raise
         except Exception as error:
+            if is_control_flow(error):
+                span.set_attribute(_CONTROL_FLOW_ATTR, type(error).__name__)
+                raise
             # The type never quotes content, so it is set whether or not the run captures content.
             span.set_attribute('error.type', exception_type_name(error))
             record_exception(span, error, include_content=traced_run.include_content, escaped=False)
@@ -228,7 +232,13 @@ def open_core_span(
 
     Like `RunInstrumentation.open_span`, but not attributed to a capability, as model and tool spans aren't.
     """
-    with _open_span(_traced_run_of(ctx), name, attributes=None, content=content) as span:
+    with _open_span(
+        _traced_run_of(ctx),
+        name,
+        attributes=None,
+        content=content,
+        is_control_flow=lambda error: ctx.durability.is_suspension_error(error),
+    ) as span:
         yield span
 
 
@@ -508,7 +518,8 @@ class RunInstrumentation:
         content. A cancellation is not an error, as in OpenTelemetry's own spans, and neither is a deferral, an
         approval request, a skip or a retried model request (`CallDeferred`, `ApprovalRequired`, `SkipToolValidation`,
         `SkipToolExecution`, `SkipModelRequest`, `RetryModelRequest`): they leave the status unset and set
-        `pydantic_ai.control_flow` to the exception's class name. A tool's `ModelRetry` or `ToolFailed` is an error, as
+        `pydantic_ai.control_flow` to the exception's class name, as is an error the run's durable engine suspends
+        the run with. A tool's `ModelRetry` or `ToolFailed` is an error, as
         it is on the tool call's `execute_tool` span. `links` relate the span to spans that caused it
         without making them its parent, such as the `execute_tool` span of the call that started background work. In a
         Temporal workflow, from `wrap_run` on, a span that covered only replayed work is not exported again.
@@ -538,6 +549,7 @@ class RunInstrumentation:
             content=content,
             links=links,
             parent=self._parent_context(parent),
+            is_control_flow=lambda error: self._ctx.durability.is_suspension_error(error),
         ) as span:
             yield span
 
