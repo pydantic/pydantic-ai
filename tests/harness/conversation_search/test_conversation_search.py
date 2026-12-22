@@ -51,6 +51,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolResultSource,
     ToolReturnPart,
+    UnknownCapabilityPart,
     UserPromptPart,
     UserSource,
     sanitize_messages,
@@ -2376,6 +2377,31 @@ class TestRewrittenStateIsNotRecalled:
         assert 'OLDSECRET token' in await _search(source, 'OLDSECRET', context_lines=0)
         # Narrowed to one run, the other conversation's runs aren't loaded to decide replacements.
         assert 'OLDSECRET token' in await _search(source, 'OLDSECRET', context_lines=0, run_id='r1')
+
+
+    async def test_a_value_stored_by_a_kind_this_process_has_not_imported_is_replaced(self) -> None:
+        """A statement of a `StatePart` kind this process hasn't imported loads as an unknown part, and still counts."""
+
+        def unloaded(value: str) -> ModelRequest:
+            dumped = ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[_secret(value)])], mode='json')
+            dumped[0]['parts'][0]['kind'] = 'elsewhere.secret'
+            with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.secret'"):
+                [message] = ModelMessagesTypeAdapter.validate_python(dumped)
+            assert isinstance(message, ModelRequest) and isinstance(message.parts[0], UnknownCapabilityPart)
+            return message
+
+        store = InMemoryStepStore()
+        first: list[ModelMessage] = [_user('start'), unloaded('OLDSECRET token'), _reply('x')]
+        await _seed_run(store, 'r1', first, conversation_id='c1')
+        source = SnapshotHistorySource(store)
+        assert 'OLDSECRET token' in await _search(source, 'OLDSECRET', context_lines=0)
+
+        later = [*first, unloaded('NEWSECRET token'), _reply('y')]
+        await _seed_run(store, 'r2', later, conversation_id='c1')
+
+        assert (await _search(source, 'OLDSECRET', context_lines=0)).startswith('No matches')
+        assert (await _search(source, 'OLDSECRET', context_lines=0, run_id='r1')).startswith('No matches')
+        assert 'NEWSECRET token' in await _search(source, 'NEWSECRET', context_lines=0)
 
 
 class TestExcerptRendering:
