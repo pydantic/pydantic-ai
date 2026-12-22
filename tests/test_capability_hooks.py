@@ -244,6 +244,22 @@ class TestRunHooks:
             'Return the messages, unchanged or rewritten.'
         )
 
+    async def test_process_history_below_operator_returning_none_raises_user_error_naming_hook(self):
+        @dataclass
+        class ReturnNoneHistoryCap(AbstractCapability[Any]):
+            async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+                return None  # pyright: ignore[reportReturnType]
+
+        agent = Agent(TestModel(), capabilities=[ReturnNoneHistoryCap().with_authority('user')])
+
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('hello')
+
+        assert str(exc_info.value) == (
+            'A `process_history` hook returned `None` instead of a list of messages. '
+            'Return the messages, unchanged or rewritten.'
+        )
+
     async def test_wrap_run(self):
         cap = LoggingCapability()
         agent = Agent(FunctionModel(simple_model_function), capabilities=[cap])
@@ -4029,6 +4045,33 @@ class TestToolValidateErrorHooks:
         agent = Agent(TestModel(), capabilities=[hooks])
 
         @agent.tool_plain
+        def add(a: int, b: int) -> int:  # pragma: no cover
+            return a + b
+
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('add two numbers')
+
+        assert str(exc_info.value) == (
+            'An `on_tool_validate_error`, `after_tool_validate` or `wrap_tool_validate` hook returned `None` '
+            'instead of validated tool arguments. '
+            'Return a `dict` of validated tool arguments to recover from the validation error, or raise to let it propagate.'
+        )
+
+    async def test_held_deferral_then_after_tool_validate_none_raises_user_error(self):
+        hooks = Hooks()
+
+        @hooks.on.after_tool_validate
+        async def return_none(
+            ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any
+        ) -> dict[str, Any]:
+            return None  # pyright: ignore[reportReturnType]
+
+        def deferring_validator(ctx: RunContext[Any], *, a: int, b: int) -> None:
+            raise CallDeferred()
+
+        agent = Agent(TestModel(), capabilities=[hooks])
+
+        @agent.tool_plain(args_validator=deferring_validator)
         def add(a: int, b: int) -> int:  # pragma: no cover
             return a + b
 
