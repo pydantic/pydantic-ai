@@ -385,8 +385,8 @@ string.
 
 ## Lifecycle
 
-`PlaywrightBrowser` always uses one browser per run; see [session scopes](browser-use.md#session-reuse) to compare
-with `CDPBrowser` and `BrowserUse`.
+`PlaywrightBrowser` always uses one session per run (it has no `session_scope` parameter); see
+[session scopes](browser-use.md#session-reuse) to compare with `CDPBrowser` and `BrowserUse`.
 
 Each run gets a
 [`PlaywrightBrowserSession`][pydantic_ai_harness.playwright.PlaywrightBrowserSession]

@@ -382,7 +382,7 @@ string.
 
 ## Lifecycle
 
-`PlaywrightBrowser` always uses one browser per run; see
+`PlaywrightBrowser` always uses one session per run (it has no `session_scope` parameter); see
 [session scopes](../browser_use/README.md#session-reuse) to compare with `CDPBrowser` and `BrowserUse`.
 
 Each run gets a `PlaywrightBrowserSession` that starts or connects to Chromium

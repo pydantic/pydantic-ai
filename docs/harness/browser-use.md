@@ -319,7 +319,7 @@ one tool call, `'run'` is one agent run, and `'agent'` is across the agent's run
 | --- | --- | --- | --- |
 | [`PlaywrightBrowser`](playwright.md) | not available | always (no `session_scope` parameter) | not available |
 | [`CDPBrowser`](cdp-browser.md) | not available | default | supported |
-| [`BrowserUse`](browser-use.md) | default | not available | supported |
+| `BrowserUse` | default | not available | supported |
 
 For `BrowserUse`:
 
