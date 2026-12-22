@@ -36,11 +36,15 @@ def _file_text(part: ContextFilePart | ContextFileState) -> str | None:
 
 
 def _changes_a_file(part: ContextFilePart | ContextFileState, sent: dict[tuple[str, ...], str | None]) -> bool:
-    """Whether `part` sends a file with other text than `sent` last held for it, which it records in `sent`."""
+    """Whether `part` sends a file with other text than `sent` last held for it, which it records in `sent`.
+
+    A file's first statement isn't a reload, but one after a withdrawal, as of a file deleted and recreated, is.
+    """
     key, text = _file_key(part), _file_text(part)
+    stated_before = key in sent
     earlier = sent.get(key)
     sent[key] = text
-    return text is not None and earlier not in (None, text)
+    return text is not None and stated_before and earlier != text
 
 
 _CODEX_GLOBAL_FILE = '~/.codex/AGENTS.md'

@@ -181,6 +181,10 @@ async def test_a_nested_file_stated_in_another_voice_is_a_reload_only_when_its_t
     fourth = await _read_nested(root, third.all_messages(), path_authority=lowered)
     assert [part.statement_type for part in _nested_statements(fourth)] == ['withdrawal']
     assert NOTICE not in await turn(fourth)
+    # Recreating it states it again, which the model reads as new instructions.
+    (root / 'sub' / 'AGENTS.md').write_text('Nested rule three.\n')
+    fifth = await _read_nested(root, fourth.all_messages(), path_authority=lowered)
+    assert NOTICE in await turn(fifth)
 
 
 def _nested_statements(result: AgentRunResult[str]) -> list[ContextFileState]:
