@@ -493,8 +493,9 @@ class PendingMessageQueue(list[PendingMessage]):
         # them before the calls of the response it's handling, and refuses calls not yet started once one is queued
         # after that. Held here rather than on the record, which reaches history; not pickled either.
         self._host_records: dict[int, CapabilityLoadRecord] = {}
-        # The capabilities history loaded at the last step boundary, which the application's loads and unloads are
-        # answered against: the run's own set changes while a step runs, in another thread than theirs.
+        # The capabilities history loaded at the last step boundary, plus the queued changes a step has taken off the
+        # queue but not yet recorded (see `_apply_to_boundary`), which the application's loads and unloads are answered
+        # against: the run's own set changes while a step runs, in another thread than theirs.
         self._loaded_at_boundary: frozenset[str] = frozenset()
         self._closed = False
         self._lock = threading.Lock()
@@ -737,7 +738,22 @@ class PendingMessageQueue(list[PendingMessage]):
             target.append(record)
         self._capability_loads = kept
         self._forget_taken_host_records()
+        self._apply_to_boundary(taken)
         return taken
+
+    def _apply_to_boundary(self, records: Sequence[CapabilityLoadRecord]) -> None:
+        """Apply the taken `records` to the capabilities loaded at the boundary. The caller holds the lock.
+
+        The run refreshes that set from history only once it has recorded them, and an application change made in
+        between must see them: an unload of a capability whose load was just taken would otherwise find nothing to
+        unload, and a load of one whose unload was would find it still loaded.
+        """
+        loaded = set(self._loaded_at_boundary)
+        for record in records:
+            if isinstance(record, CapabilityLoadDeltaPart):
+                loaded.difference_update(record.unloaded)
+                loaded.update(record.loaded)
+        self._loaded_at_boundary = frozenset(loaded)
 
     def _queued_record(self, capability_id: str, *, unload: bool) -> int | None:
         """The index of the queued record that unloads (or else loads) `capability_id`. The caller holds the lock."""
@@ -755,6 +771,7 @@ class PendingMessageQueue(list[PendingMessage]):
         with self._lock:
             loads, self._capability_loads = self._capability_loads, []
             self._host_records = {}
+            self._apply_to_boundary(loads)
             return loads
 
     def pop_capability_unloads(self) -> list[CapabilityLoadRecord]:
