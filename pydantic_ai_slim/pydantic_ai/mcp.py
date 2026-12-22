@@ -818,7 +818,7 @@ class MCPToolResultMetadata:
     """Cleaned top-level `CallToolResult._meta` (excluding MCP-reserved prefixes and `'fastmcp'`)."""
 
     content_meta: tuple[MCPContentMeta, ...] = ()
-    """Per-block `_meta` for assistant-visible content blocks that carried `_meta`."""
+    """Per-block application `_meta` for assistant-visible content blocks that carried any."""
 
     user_content: tuple[MCPUserContent, ...] = ()
     """Content blocks restricted to `annotations.audience == ['user']`, excluded from model prompts."""
@@ -2804,7 +2804,7 @@ def _clean_user_block_wire(block: dict[str, Any]) -> dict[str, Any]:
 def _build_mcp_content_meta_wire(
     index: int, assistant_index: int, part: mcp_types.ContentBlock
 ) -> MCPContentMetaWire | None:
-    """Build a JSON-native per-block `_meta` wire entry for an assistant-visible MCP block, if any `_meta` exists."""
+    """Build a per-block application `_meta` wire entry for an assistant-visible MCP block, if it carries any."""
     meta = _application_meta(part.meta)
     resource_meta = _application_meta(part.resource.meta) if isinstance(part, mcp_types.EmbeddedResource) else None
     if meta is None and resource_meta is None:
