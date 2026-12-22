@@ -74,7 +74,7 @@ def workspace(tmp_path: Path) -> Workspace:
 def _run_context(workspace: Workspace) -> RunContext[object]:
     return RunContext[object](
         deps=None, model=TestModel(), usage=RunUsage(), prompt=None, messages=[], run_step=0, workspace=workspace
-    )
+    ).with_capability_state()
 
 
 def _write(path: Path, content: str) -> Path:
