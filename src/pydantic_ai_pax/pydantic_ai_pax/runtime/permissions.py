@@ -292,9 +292,13 @@ def _reasons_by_glob(store: SettingsStore | None = None, managed: LoadedManaged 
     return reasons
 
 
+_PEERS_FACTORY = 'pydantic_ai_pax.builtin_plugins.peers'
+
+
 def _peer_declaration_paths(declaration: PluginSettings) -> list[str]:
     raw_path = declaration.settings.get('path')
-    if declaration.id != 'peers' or not isinstance(raw_path, str) or not raw_path:
+    factory_module = (declaration.factory or '').partition(':')[0]
+    if factory_module != _PEERS_FACTORY or not isinstance(raw_path, str) or not raw_path:
         return []
     resolved = Path(raw_path).expanduser()
     if not resolved.is_absolute():

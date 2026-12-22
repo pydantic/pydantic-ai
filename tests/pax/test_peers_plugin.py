@@ -320,6 +320,27 @@ async def test_live_protected_paths_updates_mid_session_when_peers_path_changes(
         assert [call.tool_name for call in ext_res.output.approvals] == ['write_file']
         assert external_db.read_bytes() != b'corrupt'
 
+        # A built-in `peers` factory declared under a custom plugin id (e.g. `/plugins add my_peers ...`) is protected too.
+        alias_db = tmp_path / 'alias-peers.sqlite'
+        shell.context.store.save_plugin(
+            PluginSettings(
+                id='my_peers',
+                factory='pydantic_ai_pax.builtin_plugins.peers:PeersPlugin',
+                enabled=True,
+                settings={'backend': 'sqlite', 'path': str(alias_db), 'auto_wake': False},
+            )
+        )
+        alias_agent = Agent(
+            await write_path(alias_db),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[LocalWorkspace(tmp_path), FileSystem[None](), shell.permissions[0]],
+        )
+        alias_res = await alias_agent.run('overwrite aliased peer db')
+        assert isinstance(alias_res.output, DeferredToolRequests)
+        assert [call.tool_name for call in alias_res.output.approvals] == ['write_file']
+        assert not alias_db.exists()
+
         # Custom socket directory path is protected too (without trailing `*`).
         shell.context.store.save_plugin(
             PluginSettings(
