@@ -760,7 +760,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 
 @dataclass
-class ReadOnly(AbstractCapability[None]):
+class ReadOnly(AbstractCapability[Any]):
     """Keeps the agent from changing anything, while your UI's read-only toggle is on."""
 
     model_loadable: bool = field(default=False, init=False)
@@ -769,7 +769,7 @@ class ReadOnly(AbstractCapability[None]):
         return 'Read files, but do not change any.'
 
     async def before_tool_execute(
-        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
     ) -> dict[str, Any]:
         if tool_def.name == 'delete_file':
             raise ModelRetry('Read-only mode is on, so nothing was deleted.')
@@ -802,6 +802,7 @@ async def main():
             if Agent.is_call_tools_node(node):
                 # The user switched read-only mode on while the model was answering.
                 agent_run.load_capability(read_only)
+    assert agent_run.result is not None
     print(agent_run.result.output)
     #> Read-only mode is on, so nothing was deleted.
 ```
