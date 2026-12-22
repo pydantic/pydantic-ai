@@ -22,7 +22,7 @@ import subprocess
 import sys
 import warnings
 import weakref
-from collections.abc import AsyncGenerator, Callable, Generator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -83,7 +83,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
 
 from ._regex_steps import linearity_failure
-from .conftest import IsStr, try_import
+from .conftest import IsStr, no_leaked_tasks, try_import
 from .test_lowered_instructions import INLINE, last_request_texts
 
 with try_import() as logfire_imports_successful:
@@ -878,6 +878,337 @@ class TestMCPToolsetIntegration:
             assert await toolset.list_tools()
         assert not toolset.is_running
         assert not toolset.client.is_connected()
+
+    class _Worker:
+        """A long-lived task that makes the calls it's given, like a queue consumer."""
+
+        def __init__(self, tg: asyncio.TaskGroup):
+            self._calls: asyncio.Queue[tuple[Callable[[], Awaitable[object]], asyncio.Future[None]] | None] = (
+                asyncio.Queue()
+            )
+            tg.create_task(self._work())
+
+        async def _work(self) -> None:
+            while (item := await self._calls.get()) is not None:
+                call, done = item
+                await call()
+                done.set_result(None)
+
+        def submit(self, call: Callable[[], Awaitable[object]]) -> asyncio.Future[None]:
+            done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            self._calls.put_nowait((call, done))
+            return done
+
+        async def make(self, call: Callable[[], Awaitable[object]]) -> None:
+            await self.submit(call)
+
+        async def inside(self, toolset: MCPToolset[Any], entered: asyncio.Event, release: asyncio.Event) -> None:
+            async with toolset:
+                entered.set()
+                await release.wait()
+
+        def stop(self) -> None:
+            self._calls.put_nowait(None)
+
+    async def test_session_closes_after_overlapping_runs_of_long_lived_tasks(self):
+        toolset = MCPToolset(FastMCP('server'))
+        connected_after: list[bool] = []
+
+        with no_leaked_tasks():
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT), asyncio.TaskGroup() as tg:
+                workers = self._Worker(tg), self._Worker(tg)
+                # The run that opened the session ends first each time, and the workers take turns opening it.
+                for first, second in (workers, workers[::-1], workers):
+                    first_in, second_in, first_out, second_out = (asyncio.Event() for _ in range(4))
+                    first_done = first.submit(lambda: first.inside(toolset, first_in, first_out))
+                    await first_in.wait()
+                    second_done = second.submit(lambda: second.inside(toolset, second_in, second_out))
+                    await second_in.wait()
+                    first_out.set()
+                    await first_done
+                    assert toolset.client.is_connected()
+                    second_out.set()
+                    await second_done
+                    connected_after.append(toolset.client.is_connected())
+                for worker in workers:
+                    worker.stop()
+        assert connected_after == [False, False, False]
+
+    async def test_session_leaves_a_client_open_for_its_other_users(self):
+        client = Client(FastMCP('server'))
+        toolset = MCPToolset(client)
+        with no_leaked_tasks():
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT), asyncio.TaskGroup() as tg:
+                workers = self._Worker(tg), self._Worker(tg)
+                async with client:
+                    for first, second in (workers, workers[::-1]):
+                        first_in, second_in, first_out, second_out = (asyncio.Event() for _ in range(4))
+                        first_done = first.submit(lambda: first.inside(toolset, first_in, first_out))
+                        await first_in.wait()
+                        second_done = second.submit(lambda: second.inside(toolset, second_in, second_out))
+                        await second_in.wait()
+                        first_out.set()
+                        await first_done
+                        second_out.set()
+                        await second_done
+                        assert await client.list_tools() == []
+                assert not client.is_connected()
+                for worker in workers:
+                    worker.stop()
+
+    @pytest.mark.skipif(
+        not MCP_SDK_V2 or Version(importlib.metadata.version('fastmcp-slim')) < Version('4.1.4'),
+        reason='FastMCP before 4.1.4 stops the current session on any exit',
+    )
+    async def test_exit_keeps_a_session_opened_after_the_client_was_closed(self):
+        client = Client(FastMCP('server'))
+        with no_leaked_tasks():
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT), asyncio.TaskGroup() as tg:
+                other = self._Worker(tg)
+                async with MCPToolset(client):
+                    await client.close()
+                    await other.make(client.__aenter__)
+                assert client.is_connected()
+                await other.make(lambda: client.__aexit__(None, None, None))  # pyright: ignore[reportUnknownMemberType]
+                assert not client.is_connected()
+                other.stop()
+
+    async def test_entry_cancelled_at_any_point_leaves_no_task_behind(self):
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            for ticks in itertools.count():  # pragma: no branch
+                toolset = MCPToolset(FastMCP('server'))
+                toolset_ref = weakref.ref(toolset)
+                with no_leaked_tasks():
+                    entry = asyncio.create_task(toolset.__aenter__())
+                    # real-wait: each iteration yields one scheduler tick, so the entry is cancelled at every tick
+                    for _ in range(ticks):
+                        await asyncio.sleep(0)
+                    if entry.done():
+                        await toolset.__aexit__(None, None, None)
+                        assert not toolset.is_running
+                        assert not toolset.client.is_connected()
+                        del entry, toolset
+                        # No collection needed: the holder's outcome is read, so nothing cycles back to it.
+                        assert toolset_ref() is None
+                        break
+                    entry.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await entry
+                assert not toolset.is_running
+                assert not toolset.client.is_connected()
+                del entry, toolset
+
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 has no holder task')
+    async def test_entry_cancelled_again_during_holder_exit_leaves_no_task_behind(self):
+        started = asyncio.Event()
+        shutting_down = asyncio.Event()
+        finish_shutdown = asyncio.Event()
+
+        shutdown_cut_by: list[tuple[object, ...]] = []
+
+        @asynccontextmanager
+        async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+            started.set()
+            yield {}
+            shutting_down.set()
+            try:
+                await finish_shutdown.wait()
+            except asyncio.CancelledError as e:
+                shutdown_cut_by.append(e.args)
+                raise
+
+        toolset = MCPToolset(FastMCP('server', lifespan=lifespan))
+        with no_leaked_tasks():
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                entry = asyncio.create_task(toolset.__aenter__())
+                await started.wait()
+                entry.cancel('first')
+                await shutting_down.wait()
+                holders = [t for t in asyncio.all_tasks() if t.get_name() == 'mcp-client-holder']
+                assert len(holders) == 1
+                entry.cancel('second')
+                with pytest.raises(asyncio.CancelledError) as exc_info:
+                    await entry
+                assert exc_info.value.args == ('first',)
+                assert shutdown_cut_by == [('second',)]
+                assert holders[0].done()
+                assert holders[0].cancelled()
+                assert not toolset.is_running
+                assert not toolset.client.is_connected()
+                del entry, holders, toolset
+
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 has no holder task')
+    async def test_anyio_cancel_after_native_cancel_reaches_holder_exit(self):
+        started = asyncio.Event()
+        shutting_down = asyncio.Event()
+        shutdown_cut_by: list[tuple[object, ...]] = []
+
+        @asynccontextmanager
+        async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+            started.set()
+            yield {}
+            shutting_down.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError as e:
+                shutdown_cut_by.append(e.args)
+                raise
+
+        toolset = MCPToolset(FastMCP('server', lifespan=lifespan))
+        scope = anyio.CancelScope()
+
+        async def enter_in_scope() -> None:
+            with scope:
+                await toolset.__aenter__()
+
+        with no_leaked_tasks():
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                entry = asyncio.create_task(enter_in_scope())
+                await started.wait()
+                entry.cancel('first')
+                await shutting_down.wait()
+                holders = [t for t in asyncio.all_tasks() if t.get_name() == 'mcp-client-holder']
+                assert len(holders) == 1
+                scope.cancel()
+                await asyncio.wait((entry,))
+                assert entry.cancelled()
+                assert len(shutdown_cut_by) == 1
+                message = shutdown_cut_by[0][0]
+                assert isinstance(message, str)
+                assert message.startswith('Cancelled via cancel scope')
+                assert holders[0].done()
+                assert holders[0].cancelled()
+                assert not toolset.is_running
+                assert not toolset.client.is_connected()
+                del entry, holders
+
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 has no holder task')
+    async def test_entry_cancelled_by_anyio_scope_alone_leaves_no_task_behind(self):
+        started = asyncio.Event()
+        shutdown_finished: list[bool] = []
+
+        @asynccontextmanager
+        async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+            started.set()
+            yield {}
+            await asyncio.sleep(0)
+            shutdown_finished.append(True)
+
+        toolset = MCPToolset(FastMCP('server', lifespan=lifespan))
+        scope = anyio.CancelScope()
+
+        async def enter_in_scope() -> None:
+            with scope:
+                await toolset.__aenter__()
+
+        with no_leaked_tasks():
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                entry = asyncio.create_task(enter_in_scope())
+                await started.wait()
+                holders = [t for t in asyncio.all_tasks() if t.get_name() == 'mcp-client-holder']
+                assert len(holders) == 1
+                scope.cancel()
+                await asyncio.wait((entry,))
+                assert entry.done()
+                assert shutdown_finished == [True]
+                assert holders[0].done()
+                assert not toolset.is_running
+                assert not toolset.client.is_connected()
+                del entry, holders
+
+    async def test_closed_session_releases_the_run_that_opened_it(self):
+        class Deps:
+            pass
+
+        toolset = MCPToolset[Deps](FastMCP('server'))
+        agent = Agent(
+            FunctionModel(lambda _, __: ModelResponse(parts=[TextPart('done')])), deps_type=Deps, toolsets=[toolset]
+        )
+
+        async def run() -> tuple[weakref.ref[Deps], asyncio.Event]:
+            deps = Deps()
+            loop = asyncio.get_running_loop()
+            released = asyncio.Event()
+            deps_ref = weakref.ref(deps, lambda _: loop.call_soon_threadsafe(released.set))
+            await agent.run('Hello', deps=deps)
+            return deps_ref, released
+
+        with no_leaked_tasks():
+            deps_ref, released = await run()
+        gc.collect()
+        # A single collection can leave finalizer tasks queued on the loop still holding the run.
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            await released.wait()
+        assert deps_ref() is None
+
+    def test_event_loop_that_ends_with_the_toolset_entered_closes_the_session(self):
+        toolset = MCPToolset(FastMCP('server'))
+
+        async def end_during_a_run() -> None:
+            entered = asyncio.Event()
+
+            async def run() -> None:
+                async with toolset:
+                    entered.set()
+                    await asyncio.Event().wait()
+
+            task = asyncio.create_task(run())
+            await entered.wait()
+            assert not task.done()
+
+        asyncio.run(end_during_a_run())
+        assert not toolset.is_running
+        assert not toolset.client.is_connected()
+
+        asyncio.run(toolset.__aenter__())
+        assert toolset.is_running
+        asyncio.run(toolset.__aexit__(None, None, None))
+        assert not toolset.is_running
+
+    def test_exit_on_another_event_loop_does_not_wait_for_the_first(self):
+        toolset = MCPToolset(MCPServer('server'))  # pyright: ignore[reportUnknownArgumentType]
+        first_loop = asyncio.new_event_loop()
+        try:
+            first_loop.run_until_complete(toolset.__aenter__())
+            # The session's tasks belong to `first_loop`, which isn't running.
+            with pytest.raises(RuntimeError, match='attached to a different loop'):
+                asyncio.run(asyncio.wait_for(toolset.__aexit__(None, None, None), READINESS_WAIT_TIMEOUT))
+            assert not toolset.is_running
+        finally:
+            for task in asyncio.all_tasks(first_loop):
+                task.cancel()
+            first_loop.run_until_complete(asyncio.sleep(0))
+            first_loop.close()
+
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 exits the client in the closing task')
+    async def test_close_cancelled_while_holder_exits_still_closes_the_session(self):
+        shutting_down = asyncio.Event()
+        finish_shutdown = asyncio.Event()
+
+        @asynccontextmanager
+        async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+            yield {}
+            shutting_down.set()
+            await finish_shutdown.wait()
+
+        toolset = MCPToolset(FastMCP('server', lifespan=lifespan))
+        with no_leaked_tasks():
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                await toolset.__aenter__()
+                closer = asyncio.create_task(toolset.__aexit__(None, None, None))
+                await shutting_down.wait()
+                holders = [t for t in asyncio.all_tasks() if t.get_name() == 'mcp-client-holder']
+                assert len(holders) == 1
+                closer.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await closer
+                assert not holders[0].done()
+                finish_shutdown.set()
+                await asyncio.wait((holders[0],))
+                assert not holders[0].cancelled()
+                assert holders[0].result() is None
+                assert not toolset.is_running
+                assert not toolset.client.is_connected()
 
     @pytest.mark.parametrize(
         'cancel',
