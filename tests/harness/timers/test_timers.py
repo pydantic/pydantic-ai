@@ -41,9 +41,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness import Timers
 from pydantic_ai_harness.timers import TimerFiredPart, TimerRegistry
-from pydantic_ai_harness.timers._timers import bind_timer_run
 from pydantic_graph import End
-from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._recording_durability import RecordingDurability
 from tests.harness.conftest import IsStr
 
@@ -629,7 +627,7 @@ async def test_requeued_stale_wakeup_does_not_overwrite_newer_fire() -> None:
 
         # Fire 1 lands in-flight while the run pauses on PendingModelResponse (closing the queue without
         # acknowledging fire 1). Fire 2 fires in after_run while the queue is closed and lands in pending;
-        # when wrap_run exits, requeueing unacknowledged fire 1 must not overwrite fire 2.
+        # when `Timers` deactivates, requeueing unacknowledged fire 1 must not overwrite fire 2.
         async def pause_after_first_fire(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             await clock.advance(10)
             return ModelResponse(parts=[TextPart('working')], state='suspended', provider_response_id='job-1')
@@ -916,34 +914,30 @@ async def test_a_copy_loaded_mid_run_binds_the_run_and_wakes_it() -> None:
 
 
 async def test_a_wakeup_a_bound_run_no_longer_takes_waits_for_the_next_run() -> None:
-    """A run still bound after it stopped taking messages leaves the wake-up pending, and the host is woken."""
+    """A timer that fires once the run stops taking messages, before `Timers` unbinds, waits for the next run."""
+    clock = FakeClock()
     woken: list[str | None] = []
-    taken: list[str] = []
-    registry = TimerRegistry(on_wakeup=woken.append)
-    async with registry.opened():
-        with bind_timer_run(
-            registry,
-            conversation_id=None,
-            enqueue=lambda part, priority: None,
-            dequeue=lambda enqueue_id: False,
-            track=lambda record: None,
-        ):
-            registry.schedule(prompt='check', delay_seconds=0)
-            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                while registry.has_active():
-                    await anyio.lowlevel.checkpoint()
-        assert woken == [None]
-        # The next run to bind takes it.
-        with bind_timer_run(
-            registry,
-            conversation_id=None,
-            enqueue=lambda part, priority: taken.append(part.content) or 'enqueued',
-            dequeue=lambda enqueue_id: False,
-            track=lambda record: None,
-        ):
-            pass
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep, on_wakeup=woken.append)
 
-    assert taken == ['check']
+    async def fire(ctx: RunContext[None]) -> None:
+        # Deactivated before `Timers`, which was activated first, so the run is still bound.
+        await clock.advance(10)
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    async with registry.opened():
+        registry.schedule(prompt='check', delay_seconds=10, conversation_id='c1')
+        agent = Agent(
+            _streaming_model(respond),
+            capabilities=[Timers(registry=registry, conversation_id='c1'), Hooks(deactivate=fire)],
+        )
+        await agent.run('go')
+        assert woken == ['c1']
+
+        result = await agent.run(None)
+
+    assert [part.content for part in _timer_wakeups(result.all_messages())] == ['check']
 
 
 async def test_zero_delay_timer_delivers_during_active_run() -> None:
