@@ -3050,7 +3050,7 @@ class Session(Generic[DepsT, OutputT]):
         """The footer divider's steering label: pending, not delivered after the turn, or recently delivered.
 
         Empty when there's none. Delivered means included in history, not acknowledged by the provider. The delivered
-        count clears 5 seconds after the last delivery, or when the turn ends.
+        count covers the whole turn; it clears a few seconds after the last delivery, or when the turn ends.
         """
         if count := len(self._pending_steering) + len(self._steering_ids):
             return f'Steering at next checkpoint: {count}'

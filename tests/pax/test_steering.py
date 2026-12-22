@@ -1593,39 +1593,36 @@ async def test_steering_delivered_clears_after_a_few_seconds_and_when_the_turn_e
 ) -> None:
     now = 0.0
     monkeypatch.setattr(session_module, 'monotonic', lambda: now)
-    started, release, held, finish = anyio.Event(), anyio.Event(), anyio.Event(), anyio.Event()
+    started = [anyio.Event() for _ in range(3)]
+    release = [anyio.Event() for _ in range(3)]
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        tools = ['work', 'hold'][sum(isinstance(m, ModelResponse) for m in messages) :]
-        yield {0: DeltaToolCall(name=tools[0])} if tools else 'done'
+        step = sum(isinstance(m, ModelResponse) for m in messages)
+        yield {0: DeltaToolCall(name='work', json_args=f'{{"step": {step}}}')} if step < 3 else 'done'
 
     agent = Agent(FunctionModel(stream_function=respond))
 
     @agent.tool_plain
-    async def work() -> str:
-        started.set()
-        await release.wait()
-        return 'done'
-
-    @agent.tool_plain
-    async def hold() -> str:
-        held.set()
-        await finish.wait()
+    async def work(step: int) -> str:
+        started[step].set()
+        await release[step].wait()
         return 'done'
 
     session = Session(agent, deps=None)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(session.prompt, 'start')
-            await started.wait()
-            assert session.steer('correction')
-            release.set()
-            await held.wait()
-            assert session.steering_status() == 'Steering delivered: 1'
-            now = 4.9
-            assert session.steering_status() == 'Steering delivered: 1'
-            now = 5.0
+            for step, now in enumerate((0.0, 4.0)):
+                await started[step].wait()
+                assert session.steer('correction')
+                release[step].set()
+                await started[step + 1].wait()
+                assert session.steering_status() == f'Steering delivered: {step + 1}'
+            now = 8.9
+            assert session.steering_status() == 'Steering delivered: 2'
+            now = 9.0
             assert session.steering_status() == ''
-            now = 0.0
-            finish.set()
+            now = 4.0
+            assert session.steering_status() == 'Steering delivered: 2'
+            release[2].set()
     assert session.steering_status() == ''
