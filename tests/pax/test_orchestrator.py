@@ -155,7 +155,7 @@ def prompt_of(messages: Sequence[ModelMessage]) -> str:
 def orchestrator_messages(messages: Sequence[ModelMessage]) -> list[str]:
     """The orchestrator's messages a session's history holds, as its peer `orchestrator`'s, oldest first."""
     return [
-        part.content
+        part.message.text
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
