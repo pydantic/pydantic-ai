@@ -688,6 +688,29 @@ def restate_state_hooks_dropped(
             target.parts = placed(target.parts, changes)
 
 
+def withdraw_state_of(
+    persisted: Sequence[ModelMessage], targets: Sequence[ModelRequest], capability_ids: Collection[str]
+) -> None:
+    """Withdraw on `targets` each live key whose latest statement in `persisted` one of `capability_ids` made.
+
+    For the capabilities a hook unloaded after `record_state` recorded the request's state, while they were still
+    loaded: their keys are withdrawn on the request the unload is recorded on, as their instructions are, rather than on
+    the next one. A key no capability stated, or that another capability stated last, isn't touched.
+    """
+    if not may_hold_state(persisted):
+        return
+    history = StateFold.of(persisted, window=False)
+    live = history.values.live()
+    changes: list[ModelRequestPart] = [
+        _fresh(last, content=None)
+        for key, last in history.parts.items()
+        if key in live and last.capability_id in capability_ids
+    ]
+    if changes:
+        for target in targets:
+            target.parts = placed(target.parts, changes)
+
+
 def record_state_after_compaction(
     history: Sequence[ModelMessage],
     shown: Sequence[ModelMessage],

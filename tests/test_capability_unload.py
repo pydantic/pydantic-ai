@@ -3131,3 +3131,76 @@ async def test_unloading_a_deferred_container_withdraws_the_state_inside_it(cont
 
     assert _state_records(result.all_messages()) == [('refund_case', 'open', False), ('refund_case', '', True)]
     assert StatePart.current(result.all_messages(), 'refund_case') is None
+
+
+
+def _unloading_hooks(where: str) -> Hooks[object]:
+    """Hooks that unload `refunds` on the third request, from `where`: the request after its tool's results, or the
+    retry of the second, on the response calling its tool."""
+    hooks = Hooks[object]()
+    unloaded: list[bool] = []
+
+    @hooks.on.before_model_request
+    async def unload_before(ctx: RunContext[object], request_context: ModelRequestContext) -> ModelRequestContext:
+        if where == 'before_model_request' and ctx.run_step == 3:
+            unloaded.append(ctx.unload_capability('refunds'))
+        return request_context
+
+    @hooks.on.after_model_request
+    async def unload_and_retry(
+        ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if where == 'after_model_request' and ctx.run_step == 2 and not unloaded:
+            unloaded.append(ctx.unload_capability('refunds'))
+            raise RetryModelRequest()
+        return response
+
+    return hooks
+
+
+@pytest.mark.parametrize('where', ['before_model_request', 'after_model_request'])
+async def test_an_unload_from_a_model_request_hook_withdraws_the_state_on_the_request_it_is_recorded_on(
+    where: str,
+) -> None:
+    """The step's state is recorded before its hooks run, while the capability is still loaded, so a hook's unload
+    withdraws the keys after them, on the request that records the unload and withdraws the instructions."""
+    script = Script(['load_capability', 'refund_status'])
+    agent = Agent(FunctionModel(script), capabilities=[_stateful_refunds(), _unloading_hooks(where)])
+
+    result = await agent.run('Was I refunded?')
+
+    messages = result.all_messages()
+    assert _state_records(messages) == [('refund_case', 'open', False), ('refund_case', '', True)]
+    [unload_request] = [message for message in messages if isinstance(message, ModelRequest) and _records([message])]
+    assert any(isinstance(part, StatePart) and part.withdrawn for part in unload_request.parts)
+    assert StatePart.current(messages, 'refund_case') is None
+    # The request the unload is recorded on is the first one sent without the capability, and the last the model saw.
+    sent = script.seen[2]
+    texts = [str(part.content) for message in sent for part in message.parts if isinstance(part, UserPromptPart)]
+    assert any(f'"{_REFUNDS_BLOCK}"' in text and 'This context has been withdrawn' in text for text in texts)
+    [stated, withdrawn] = _state_texts(sent)
+    assert 'open' in stated
+    assert 'This context has been withdrawn' in withdrawn
+
+
+@pytest.mark.parametrize('stateful', [True, False])
+async def test_an_unload_from_a_hook_leaves_a_key_no_capability_stated_live(stateful: bool) -> None:
+    """A key in history no capability stated, which nothing on the agent can withdraw, stays live across the unload,
+    whether the unloaded capability had keys of its own to withdraw or not."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hi'), StatePart(key='note', content='A note.', source=UserSource())]),
+        ModelResponse(parts=[TextPart('Hello.')]),
+    ]
+    script = Script(['load_capability', 'refund_status'], skip=1)
+    refunds = _stateful_refunds() if stateful else _refunds()
+    agent = Agent(FunctionModel(script), capabilities=[refunds, _unloading_hooks('before_model_request')])
+
+    result = await agent.run('Was I refunded?', message_history=history)
+
+    assert _records(result.new_messages()) == [_UNLOAD]
+    assert [(key, withdrawn) for key, _, withdrawn in _state_records(result.all_messages())] == [
+        ('note', False),
+        *([('refund_case', False), ('refund_case', True)] if stateful else []),
+    ]
+    note = StatePart.current(result.all_messages(), 'note')
+    assert note is not None and note.content == 'A note.'
