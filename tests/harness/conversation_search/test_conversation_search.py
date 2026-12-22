@@ -2351,7 +2351,11 @@ class TestRewrittenStateIsNotRecalled:
             store, 'r2', [_user('other'), ModelRequest(parts=[_secret('NEWSECRET token')])], conversation_id='c2'
         )
 
-        assert 'OLDSECRET token' in await _search(SnapshotHistorySource(store), 'OLDSECRET', context_lines=0)
+        source = SnapshotHistorySource(store)
+
+        assert 'OLDSECRET token' in await _search(source, 'OLDSECRET', context_lines=0)
+        # Narrowed to one run, the other conversation's runs aren't loaded to decide replacements.
+        assert 'OLDSECRET token' in await _search(source, 'OLDSECRET', context_lines=0, run_id='r1')
 
 
 class TestExcerptRendering:
