@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import anyio.to_thread
 
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
@@ -29,6 +30,10 @@ if TYPE_CHECKING:
     from pydantic_ai.capabilities.abstract import ValidatedToolArgs
     from pydantic_ai.messages import ToolCallPart
     from pydantic_ai.tools import ToolDefinition
+
+_CHECK_ON_ACTIVATE_PATCH = 'pydantic_ai_harness:capability_creation_check_on_activate'
+"""The durable replay patch for checking a deferred copy's workspace when it activates, which added workspace calls at
+the load: a run a durable engine recorded before it replays without them, checked before each authoring tool call."""
 
 _DEFAULT_GUIDANCE = (
     'You can author new pydantic-ai capabilities at runtime with `author_capability(name, code)`. '
@@ -141,9 +146,13 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
         """Refuse to become active, before any authoring tool is offered, when the workspace doesn't allow authoring.
 
         That's as the run starts for a capability that's always on or loaded in the history the run resumes from, and
-        when it loads with `defer_loading`. The `UserError` fails the run either way.
+        when it loads with `defer_loading`. The `UserError` fails the run either way. A deferred copy in a run a durable
+        engine recorded before this replays without it (see `_CHECK_ON_ACTIVATE_PATCH`), as does one loaded after a
+        wait on pgtask, where a patch first asked after the run suspended answers that way: the check before each
+        authoring tool call still refuses.
         """
-        await self._check_workspace(ctx.workspace)
+        if not self.defer_loading or await replay_patched(ctx, _CHECK_ON_ACTIVATE_PATCH):
+            await self._check_workspace(ctx.workspace)
 
     async def before_tool_execute(
         self, ctx: RunContext[AgentDepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs

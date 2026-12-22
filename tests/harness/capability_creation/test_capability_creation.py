@@ -27,6 +27,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import RunDurability
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
@@ -1602,6 +1603,24 @@ class TestDeferredLoading:
         )
         with pytest.raises(UserError, match="has `'none'` authority"):
             await agent.run('go on', message_history=history)
+
+    async def test_a_run_recorded_before_the_patch_checks_at_the_authoring_call(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A replayed run keeps the earlier path: the load makes no workspace calls, and the authoring call refuses.
+        async def _unpatched(self: RunDurability, patch_id: str) -> bool:
+            return False
+
+        monkeypatch.setattr(RunDurability, '_patched', _unpatched)
+        agent = Agent(
+            _loading_model(tmp_path),
+            capabilities=[LocalWorkspace(tmp_path, authority='none'), _deferred(tmp_path / 'store')],
+        )
+        with capture_run_messages() as messages, pytest.raises(UserError, match="has `'none'` authority"):
+            await agent.run('go')
+        loaded = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        assert [part.tool_name for part in loaded] == ['load_capability']
+        assert not (tmp_path / 'ran').exists()
 
     async def test_authors_at_operator_authority(self, tmp_path: Path) -> None:
         agent = Agent(
