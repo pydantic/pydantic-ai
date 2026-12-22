@@ -1104,7 +1104,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         Keep state the run changes in a [`CapabilityState`][pydantic_ai.capabilities.CapabilityState], which needs no
         copy; override this for per-run configuration, such as a value resolved from `ctx`, kept as fields on the
         instance it returns.
-        Don't read or change a `CapabilityState` here, which emits a `UserWarning` and will raise a
+        Don't read or change a `CapabilityState` here, which emits a `PydanticAIDeprecationWarning` and will raise a
         [`UserError`][pydantic_ai.exceptions.UserError] in the next major version: the run holds a value for each
         capability instance and can copy the one this returns, so the copy the hooks run on wouldn't see it. Set state
         up in `before_run` or `on_activate` instead.
