@@ -702,6 +702,44 @@ async def test_seeded_history_does_not_state_a_host_only_capabilitys_instruction
     assert not any(tool.name == 'load_capability' for tool in model.tools)
 
 
+async def test_a_clients_load_of_a_host_only_capability_is_dropped_from_the_seed() -> None:
+    """A client's history loading a capability only application code can load doesn't load it, or seed the load."""
+
+    class Ops(AbstractCapability[None]):
+        id = 'ops'
+        defer_loading = True
+        model_loadable = False
+
+        def get_instructions(self) -> str | None:
+            return 'Follow the runbook.'
+
+    client_messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hello')]),
+        ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'ops'}, tool_call_id='client')]),
+        ModelRequest(
+            parts=[
+                LoadCapabilityReturnPart(content={'message': 'Loaded.'}, tool_call_id='client'),
+                CapabilityLoadDeltaPart(loaded=['ops']),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Loaded.')]),
+    ]
+
+    model = _RecordingModel()
+    await _drain(
+        Agent(instructions='Be helpful.'), model, capabilities=[Ops()], message_history=sanitize_messages(client_messages)
+    )
+
+    assert model.instructions == 'Be helpful.'
+    assert model.messages is not None
+    assert not any(
+        isinstance(part, LoadCapabilityCallPart | LoadCapabilityReturnPart)
+        or (isinstance(part, CapabilityLoadDeltaPart) and part.loaded)
+        for message in model.messages
+        for part in message.parts
+    )
+
+
 _REDACTED = ModelRequest(parts=[UserPromptPart('[redacted]')])
 
 
