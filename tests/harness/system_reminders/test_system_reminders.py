@@ -1076,6 +1076,31 @@ class TestLLMReminder:
         )
         assert '<reminder_goal>Write a haiku about penguins.</reminder_goal>' not in store['prompt']
 
+    async def test_goal_is_the_current_run_prompt_for_a_subclass_reminder(self) -> None:
+        # Not a VCR test: the reminder is a subclass with its own `__call__`, so the goal reaches its prompt
+        # through `LLMReminder._generate`, a path the built-in test above never exercises.
+        store: dict[str, str] = {}
+
+        class OwnCall(LLMReminder[None]):
+            async def __call__(self, ctx: RunContext[None]) -> str | GeneratedReminder | None:
+                return await super().__call__(ctx)
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(model_fn),
+            deps_type=type(None),
+            capabilities=[SystemReminders[None](dynamic_reminders=[OwnCall(interval=1, model=_capture_model(store))])],
+        )
+        first = await agent.run('Write a haiku about penguins.')
+        store.clear()
+        await agent.run('Calculate the invoice total for PO-17.', message_history=first.all_messages())
+        assert store['prompt'].startswith(
+            'Original goal:\n<reminder_goal>Calculate the invoice total for PO-17.</reminder_goal>'
+        )
+        assert '<reminder_goal>Write a haiku about penguins.</reminder_goal>' not in store['prompt']
+
     @pytest.mark.parametrize('own_call', [False, True], ids=['built-in', 'own __call__'])
     async def test_goal_is_the_window_prompt_in_a_run_recorded_before_the_run_scoped_goal(
         self, monkeypatch: pytest.MonkeyPatch, own_call: bool
