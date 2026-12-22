@@ -2,7 +2,7 @@
 
 Read this before changing how a run starts, steps, retries, streams, pauses or ends: `_agent_graph.py`, `_tool_execution.py`, `agent/`, `run.py`, `result.py`, `_run_context.py`, `output.py`, `_output.py`, `exceptions.py`, `settings.py`, and the run-facing parts of `usage.py` and `_cancel.py`. For ownership across the package see [Pydantic AI Slim Architecture](pydantic-ai-slim.md); for anything that writes or renders history see [Message History & Prompt Caching](message-history-and-caching.md).
 
-last checked: 2026-12-03 @ aca91ff2c1d4e9cb87acbcb84810c7de396186e3
+last checked: 2026-12-18 @ ef56eb867adec3911e8531b0e97a177f462e1520
 
 ## What the area is for
 
@@ -29,13 +29,14 @@ Each rule names its source. A PR that changes one of these changes documented be
 - Hook order per stage is `wrap_*` enter, `before_*`, the operation (`on_*_error` if it fails), `after_*`, `wrap_*` exit. A wrapper that returns without calling its handler skips `before_*` and `after_*`. (#7053)
 - `wrap_model_request` may call its handler once; a second call is a `UserError`. Other `wrap_*` handlers may be called again. (#7053)
 - `wrap_model_request` and `before_model_request` run once per step; `prepare_model_request`, the wrapper model, token counting, usage checks and `on_model_request_error` / `after_model_request` run once per attempt. What `prepare_model_request` changes is never persisted to history. (#9348)
-- `RetryModelRequest` may be raised only from `prepare_model_request`, `on_model_request_error`, and `after_model_request` on a non-streamed request; anywhere else it's a `UserError` (`_agent_graph.py`, the two `RetryModelRequest` messages). A step makes at most `MAX_MODEL_REQUEST_ATTEMPTS` (100) attempts. (#9348)
+- Only `prepare_model_request`, `on_model_request_error` and `after_model_request` can raise `RetryModelRequest`, within an attempt. From `before_model_request` or `wrap_model_request`, which run once per step before any attempt, it's a `UserError` (`_outside_attempts`). On a stream, `after_model_request` can reject a response the consumer read to the end without cancelling it, and the next attempt streams after the rejected one. `run_stream()` never takes another attempt's stream, and a consumer that stopped early or cancelled can't receive a replacement, so a retry in either case raises `UserError` (`_after_streamed_model_request`). (#16045, #18304) A step makes at most `MAX_MODEL_REQUEST_ATTEMPTS` (100) attempts. (#9348)
 - On an attempt at another model than the step's (`ModelFallback`), instructions and model settings re-resolve for that model, hook edits still apply, and the response's tool calls are checked against the model that served it. (#9348, #13679)
 - `request_context.messages` is the request only; `ctx.messages` is the persistent history. (#7053)
 - Tools are not an exception boundary: an exception a tool doesn't turn into `ModelRetry` or `ToolFailed` ends the run. Centralized handling belongs in a tool hook. (#5585)
 
 ### Counting and limits
 
+- A run with a `request_limit` reserves a request before it sends it, and one with a `tool_calls_limit` reserves each call of a tool-call batch before it runs the batch (`_usage_reservations.py`). Concurrent runs and MCP sampling that share usage count outstanding reservations when they check `request_limit` and `tool_calls_limit`. A reservation isn't a billed request or call: the loop releases it even if the step fails. (#18372)
 - A step counts once in `usage.requests`, in `ModelRequestNode._append_response`, when its response is committed, whatever produced it. `request_limit` counts steps, not attempts, and is checked at step start before `wrap_model_request`. A failed attempt's reported usage still counts toward token and cost limits. (#7053, #9348)
 - Billed usage is never dropped or double counted: a streamed attempt billed before it failed keeps its usage, attempts already described aren't recorded again, and a resumed suspended response counts only in the run that produced it. (#14399, #10078, #11068, #11413)
 - `tool_calls_limit` is checked up front for all function calls of a response, before any runs (`_ToolCallProcessor.run`).
@@ -55,16 +56,19 @@ Each rule names its source. A PR that changes one of these changes documented be
 
 ### Retries
 
+- Exhausting a tool's retry budget raises `ToolRetriesExceeded`. Exhausting the run's output retry budget raises `OutputRetriesExceeded`. (#15863)
 - Per-tool retries live in `ToolManager` (`_check_max_retries`). The run-wide output budget lives in `GraphAgentState.output_retries_used` and is enforced by `consume_output_retry` on the text and empty-response paths. Output-tool failures add to the same counter without checking it.
 
 ### Deferred tools and pauses
 
-- A run pauses with `DeferredToolRequests` for external, unapproved, `CallDeferred` and `ApprovalRequired` calls, collected and resolved as one batch at the end of the step. Resuming needs a result (or `'skip'`) for every eligible call; duplicate tool call ids fail closed. (`_ToolCallProcessor._resumed_results_to_run`)
+- A deferred call needn't pause the run. Deferred tool handlers get a chance to answer first. An in-run wait emits wait events and can continue without waiting for work marked `'drain'`. (#15582, #15578, #17854)
+- If the calls remain unresolved, a run pauses with `DeferredToolRequests` for external, unapproved, `CallDeferred` and `ApprovalRequired` calls, collected and resolved as one batch at the end of the step. Resuming needs a result (or `'skip'`) for every eligible call; duplicate tool call ids fail closed. (`_ToolCallProcessor._resumed_results_to_run`)
 - Resuming a pause with no prompt and no `deferred_tool_results` pauses again without a model request, including a mixed pause where other tools ran. (#13051)
 - Content enqueued at a `DeferredToolRequests` or `PendingModelResponse` pause keeps the pause. (#13054, #11752)
 
 ### Cancellation, teardown and history
 
+- The current run context and the context installed by `wrap_run` apply while the run steps, not to application code between steps. On failure the run stops its in-flight work before unwinding `wrap_run`. (#18137, #17854)
 - Cancellation always cancels, and never discards completed work: completed sibling tool returns are recorded in an `interrupted` request before the error propagates, under every strategy. (#6460, #10049, #14324)
 - External cancellation stays `CancelledError`; first-party `cancel()` raises `RunCancelled` with a frozen copy of the messages, classified once at the outer edge of the run: `_PreparedAgentRun.open()` for an agent run, `_RealtimeRunEdge.translate_cancellation()` for a realtime session. `wrap_run` / `on_run_error` may observe a cancel but never recover it. (#9394, #9605, #9709) The bookkeeping is in [Cancellation Internals](pydantic-ai-slim.md#cancellation-internals).
 - Tool results that finish in the same wakeup are emitted in call order, so durable replays match. (#12675)

@@ -66,6 +66,7 @@ from pydantic_ai_harness.compaction._handler import (
     TRIGGER_FIELDS,
     context_for_compaction,
     count_failed_nested_usage,
+    current_standing,
     declines_for_request_limit,
     handler_result,
     is_manual,
@@ -810,7 +811,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         if cutoff is None:
             return None
 
-        # The standing system prompt as core counts it, verbatim: a history from an earlier release can hold its
+        # The standing system prompt as core counts it: a history from an earlier release can hold its
         # summaries there as `SystemPromptPart`s, which stay (they are already sent on every request) until a reset.
         system_parts, after_standing = split_standing_prompt(messages)
         # Same length as `messages`: only parts inside a message are split.
@@ -849,12 +850,14 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         # on. So only the standing system prompt goes ahead of it; the recent user turns `keep_user_messages` keeps
         # follow it.
         summary_message = summary_request(summary, created_at)
-        standing: list[ModelMessage] = [ModelRequest(parts=system_parts)] if system_parts else []
 
         if previous_summary is not None:
             # The new summary was written as an update of the newest earlier one, so it supersedes any
             # the cutoff kept. Without an anchor the new summary never saw them, so they stay.
             preserved = without_legacy_summaries(preserved)
+        # An appended prompt reads as its latest statement, so a superseded or withdrawn one isn't sent again.
+        current = current_standing(system_parts, messages, [*extra, *preserved])
+        standing: list[ModelMessage] = [ModelRequest(parts=current)] if current else []
         result: list[ModelMessage] = [*standing, summary_message, *extra, *preserved]
         result = reinject_pinned(messages, result, protected_tail=len(preserved))
         if self.receipts:
