@@ -2940,6 +2940,17 @@ class TestInjection:
         assert '- likes tea' in _memory_contexts(sent[2])[0]
         assert _memory_request_indexes(second.all_messages()) == [len(second.all_messages()) - 2]
 
+    async def test_memory_loaded_mid_run_refuses_a_file_store_without_a_workspace(self) -> None:
+        # It misses `before_run`, so the check runs when it's loaded, before its tools are offered.
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'memory'}, tool_call_id='load')])
+
+        memory = Memory(store=FileMemoryStore('.memory'), description='Long-term memory.', defer_loading=True)
+        agent = Agent(FunctionModel(model), capabilities=[memory])
+
+        with pytest.raises(UserError, match="keeps memory files in the run's workspace, but none is attached"):
+            await agent.run('remember this')
+
     async def test_snapshot_without_user_prompt_goes_to_last_request(self) -> None:
         store = InMemoryMemoryStore()
         await _seed(store, 'main/MEMORY.md', '- likes tea')

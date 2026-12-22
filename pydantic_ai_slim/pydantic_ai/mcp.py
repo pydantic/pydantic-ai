@@ -997,8 +997,10 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     _calling_run_contexts: list[RunContext[object] | None] | None = None
     _warned_ambiguous_sampling_run: bool = False
     # The lowest authority of a capability below `'operator'` that has contributed this toolset, which only ever
-    # lowers. A sampling request that can't be attributed to the run that sent it can't find one to hold its system
-    # prompt to, so with this set it's refused (see `_sampling_request`).
+    # lowers. A sampling request that can't be attributed to the run that sent it — outside any run, in a durable
+    # execution activity, in a run that doesn't connect this toolset, or on a kept-alive connection amid several
+    # callers — can't find a capability to hold its system prompt to, so with this set it's refused (see
+    # `_sampling_request`).
     _lowest_owner_authority: messages.Authority | None = None
     _client_options: _ClientOptions | None = None
     _auth_func: MCPAuthFunc[AgentDepsT] | None = None
@@ -1858,24 +1860,31 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         lowest = self._lowest_owner_authority
         self._lowest_owner_authority = authority if lowest is None else _lower_authority(lowest, authority)
 
-    def _sampling_owner(self, run_context: RunContext[object]) -> tuple[str, messages.Authority] | None:
-        """The capability connecting this toolset in `run_context`'s run, and its authority if below `'operator'`.
+    def _sampling_owner(self, run_context: RunContext[object]) -> tuple[bool, tuple[str, messages.Authority] | None]:
+        """Whether `run_context`'s run connects this toolset, and the capability below `'operator'` that does, if any.
 
         A sampling request's system prompt is the server's text, so it reaches the sampling model with no more authority
         than that capability's. It's looked up in the run's toolsets for each request rather than stored on the toolset,
         which more than one capability can share, such as a capability and the copy `with_authority()` makes of it. When
         several do, the lowest authority wins, and of those the last one in the run's toolset tree, which is the
-        innermost when they nest. A durable unit's run context, such as a Temporal activity's, has no `tool_manager`,
-        so there's nothing to look in: `_sampling_request` refuses such a request there instead of serving it unheld.
+        innermost when they nest. The first value says whether the run's tree holds this toolset at all, under any
+        capability or none: a run that doesn't, such as another agent's run whose tool calls it directly, has no
+        capability to hold the system prompt to. Nor does a durable unit's run context, such as a Temporal activity's,
+        which has no `tool_manager` to look in. `_sampling_request` refuses a request in either case once a capability
+        below `'operator'` has connected this toolset — as it does a request on a kept-alive connection that the
+        fallback couldn't attribute to the run that sent it.
         """
         if (tool_manager := run_context.tool_manager) is None:
-            return None
+            return False, None
+        connected = False
         owner: tuple[str, messages.Authority] | None = None
 
         def visit(toolset: AbstractToolset[Any]) -> None:
-            nonlocal owner
+            nonlocal connected, owner
             if not isinstance(toolset, CapabilityOwnedToolset):
+                connected = connected or toolset is self
                 return
+            # Its live leaves are visited after it too (`CapabilityOwnedToolset.apply`), which sets `connected`.
             capability = toolset.capability
             authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
             if authority == 'operator':
@@ -1888,7 +1897,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 owner = (resolve_capability_id(run_context, capability), authority)
 
         tool_manager.toolset.apply(visit)
-        return owner
+        return connected, owner
 
     def _tool_error_in_group(
         self, eg: _utils.BaseExceptionGroup[BaseException]
@@ -2479,33 +2488,39 @@ def _sampling_request(
     ambiguous = False
     if run_context is None and toolset is not None:
         run_context, ambiguous = toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
-    owner = (
-        toolset._sampling_owner(run_context)  # pyright: ignore[reportPrivateUsage]
-        if toolset is not None and run_context is not None
-        else None
-    )
     # Refused only where the request couldn't be attributed to the run that sent it and a capability below
     # `'operator'` connects to the server, so no authority can be found to hold the server's system prompt to:
-    # outside any run or in a durable execution activity whose run context has no `tool_manager`, where an
-    # attributed run with no lowered owner has nothing to hold it to, and on a kept-alive connection where the
-    # fallback above picked the run that opened the session amid several callers, where even that run's lowered
+    # outside any run, in a durable execution activity whose run context has no `tool_manager`, or in a run that
+    # doesn't connect this toolset, where there's no capability to hold it to, and on a kept-alive connection where
+    # the fallback above picked the run that opened the session amid several callers, where even that run's lowered
     # owner may not be the sender's. A request attributed to its own run, even one connecting only at `'operator'`,
     # is served as before, and one without a system prompt has nothing to hold: its messages go out as the server
     # wrote them either way. FastMCP sends the error to the server.
+    connected = False
+    owner: tuple[str, messages.Authority] | None = None
+    if run_context is not None and toolset is not None:
+        connected, owner = toolset._sampling_owner(run_context)  # pyright: ignore[reportPrivateUsage]
     if (
         toolset is not None
         and mcp_optional_field(params, 'system_prompt', str)
         and (authority := toolset._lowest_owner_authority) is not None  # pyright: ignore[reportPrivateUsage]
-        and (ambiguous or (owner is None and (run_context is None or run_context.tool_manager is None)))
+        and (ambiguous or not connected)
     ):
+        where = (
+            "it arrived on a kept-alive connection where the run that sent it couldn't be told apart from the run "
+            'that opened it'
+            if ambiguous
+            else "it arrived outside any agent run, or in a durable execution activity, which the run's toolsets aren't "
+            'attached to'
+            if run_context is None or run_context.tool_manager is None
+            else "it arrived in an agent run whose toolsets don't include it, such as another agent's"
+        )
         raise exceptions.UserError(
-            f'{toolset.label} refused a sampling request from its server: it arrived outside any agent run, or in a '
-            "durable execution activity, which the run's toolsets aren't attached to, or on a kept-alive connection "
-            "where the run that sent it couldn't be told apart from the run that opened it, and a capability with "
+            f'{toolset.label} refused a sampling request from its server: {where}, and a capability with '
             f"{authority!r} authority connects to the server, so its system prompt can't be held to that authority. "
-            "Call the server's tools from an agent run, without durable execution or under DBOS or Prefect, and don't "
-            "open its connection outside one, as `async with agent:` does, or keep the capability at `'operator'` if "
-            'you trust the server.'
+            "Call the server's tools from an agent run that connects to it, without durable execution or under DBOS or "
+            "Prefect, and don't open its connection outside one, as `async with agent:` does, or keep the capability at "
+            "`'operator'` if you trust the server."
         )
     pai_messages = _mcp.map_from_mcp_params(params)
     if owner is not None:
