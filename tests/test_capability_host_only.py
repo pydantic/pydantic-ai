@@ -593,6 +593,80 @@ async def test_compaction_outside_a_run_keeps_a_clients_load_from_counting_as_on
     assert ('ops_status' in script.tools[0]) is not from_client
 
 
+def _consecutive_requests(messages: list[ModelMessage]) -> bool:
+    return any(isinstance(a, ModelRequest) and isinstance(b, ModelRequest) for a, b in zip(messages, messages[1:]))
+
+
+async def _loaded_two_runs_later(history: list[ModelMessage]) -> set[str]:
+    """What's loaded on the run after the one that continues `history`, which cleans it as each run does at its start.
+
+    The model is never sent two requests in a row.
+    """
+    second = Script([])
+    result = await second.agent(_refunds(), _ops()).run('Again', message_history=history)
+    recorder = _RecordLoaded()
+    third = Script([])
+    await third.agent(_refunds(), _ops(), recorder).run('Third', message_history=result.all_messages())
+    assert not any(_consecutive_requests(messages) for messages in [*second.seen, *third.seen])
+    [loaded] = recorder.loaded
+    return loaded
+
+
+async def test_a_load_from_code_compaction_records_next_to_a_clients_load_stays_one_from_code() -> None:
+    """A compaction records a load from code and a client's load in requests of their own, which a run keeps apart.
+
+    Merged into the request marked as the client's, the load from code would read as the client's, which a run drops
+    for a capability only application code can load.
+    """
+    trusted: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hello')]),
+        ModelResponse(parts=[TextPart('Hi.')]),
+        ModelRequest(
+            parts=[
+                UserPromptPart('Open ops.'),
+                CapabilityLoadDeltaPart(loaded=['ops']),
+                ToolAvailabilityDeltaPart(tools_added=['ops_status']),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Opened.')]),
+    ]
+    client = sanitize_messages(
+        [
+            ModelRequest(parts=[UserPromptPart('Refunds.'), CapabilityLoadDeltaPart(loaded=['refunds'])]),
+            ModelResponse(parts=[TextPart('Ok.')]),
+            ModelRequest(parts=[UserPromptPart('Next')]),
+        ]
+    )
+    original = [*trusted, *client]
+    summary = ModelRequest(parts=[CompactionPart(content='Summary.')])
+    compacted = keep_loaded_state(original, [summary, original[-1]], kept_from=1, deferred_ids=None)
+    assert [(record.loaded, message.metadata) for message in compacted for record in _records([message])] == [
+        (['ops'], None),
+        (['refunds'], {'__pydantic_ai__': {'unstated_loads': True}}),
+    ]
+
+    assert await _loaded_two_runs_later(compacted) == {'ops', 'refunds'}
+
+
+async def test_a_load_from_code_right_after_a_clients_request_stays_one_from_code() -> None:
+    """A load from code on the request right after a client's request holding a load stays apart from it."""
+    client = sanitize_messages(
+        [
+            ModelRequest(parts=[UserPromptPart('Hello')]),
+            ModelResponse(parts=[TextPart('Hi.')]),
+            ModelRequest(parts=[UserPromptPart('Refunds.'), CapabilityLoadDeltaPart(loaded=['refunds'])]),
+        ]
+    )
+    first = await Script([]).agent(_refunds(), _ops(), _LoadOpsBeforeRun()).run('Next', message_history=client)
+    history = first.all_messages()
+    assert [(record.loaded, message.metadata) for message in history for record in _records([message])] == [
+        (['refunds'], {'__pydantic_ai__': {'unstated_loads': True}}),
+        (['ops'], None),
+    ]
+
+    assert await _loaded_two_runs_later(history) == {'ops', 'refunds'}
+
+
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_a_compaction_in_a_response_keeps_a_clients_load_from_counting_as_one_from_code() -> None:
     """A client's load a run records again after a compaction that came back in a response is still a client's load.

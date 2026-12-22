@@ -8165,7 +8165,9 @@ def _move_parts_from_between_tool_results(request: ModelRequest) -> ModelRequest
     return replace(request, parts=[*request.parts[:first], *kept, *moved, *request.parts[last + 1 :]])
 
 
-def _merge_consecutive_messages(messages: list[ModelMessage]) -> list[ModelMessage]:
+def _merge_consecutive_messages(
+    messages: list[ModelMessage], *, keep_client_loads_apart: bool = False
+) -> list[ModelMessage]:
     """Normalize the history's shape by merging consecutive same-role messages into one.
 
     Neither adds nor removes content — it only combines adjacent `ModelRequest`s (or adjacent
@@ -8174,17 +8176,23 @@ def _merge_consecutive_messages(messages: list[ModelMessage]) -> list[ModelMessa
     merged only has the parts between its tool results moved after them. Runs last, after
     the repair passes have settled call/result pairing, so it operates on a valid history and never
     separates a result from the call it answers.
+
+    With `keep_client_loads_apart`, for the history a run keeps, two requests aren't merged if that would mark a
+    load or tool reveal from code as a client's (see `_marks_code_loads_as_clients`). The copy sent to the model
+    merges them still.
     """
     clean_messages: list[ModelMessage] = []
     for message in messages:
         if isinstance(message, ModelRequest):
-            _append_request(clean_messages, message)
+            _append_request(clean_messages, message, keep_client_loads_apart=keep_client_loads_apart)
         elif isinstance(message, ModelResponse):  # pragma: no branch
             _append_response(clean_messages, message)
     return clean_messages
 
 
-def _append_request(clean_messages: list[ModelMessage], message: ModelRequest) -> None:
+def _append_request(
+    clean_messages: list[ModelMessage], message: ModelRequest, *, keep_client_loads_apart: bool = False
+) -> None:
     """Append `message` to `clean_messages`, merged into the last message if that's a request it can join."""
     last_message = clean_messages[-1] if len(clean_messages) > 0 else None
     if (
@@ -8196,6 +8204,7 @@ def _append_request(clean_messages: list[ModelMessage], message: ModelRequest) -
             or not message.instructions
             or last_message.instructions == message.instructions
         )
+        and not (keep_client_loads_apart and _marks_code_loads_as_clients(last_message, message))
         # We intentionally don't block merging when `conversation_id` or application metadata
         # differ. These fields are only bookkeeping for callers; they're never part of what gets
         # sent to the model. Refusing to merge on a mismatch would leave two consecutive requests
@@ -8213,6 +8222,32 @@ def _append_request(clean_messages: list[ModelMessage], message: ModelRequest) -
         clean_messages[-1] = merged_message
     else:
         clean_messages.append(_move_parts_from_between_tool_results(message))
+
+
+def _marks_code_loads_as_clients(first: ModelRequest, second: ModelRequest) -> bool:
+    """Whether merging `first` and `second` would mark a load or tool reveal from code as a client's.
+
+    The mark `sanitize_messages` puts on a request from a client's history holding a load (see `_UNSTATED_LOADS_KEY`)
+    covers the whole request, and the merged request keeps it. So when only one of them is marked, the other mustn't
+    hold a load or a reveal of tools: a run would take it for the client's, and drop it if only application code can
+    load the capability.
+    """
+    first_marked, second_marked = _holds_unstated_loads(first), _holds_unstated_loads(second)
+    if first_marked == second_marked:
+        return False
+    unmarked = second if first_marked else first
+    return any(
+        isinstance(part, LoadCapabilityReturnPart)
+        or (isinstance(part, CapabilityLoadDeltaPart) and bool(part.loaded))
+        or (isinstance(part, ToolAvailabilityDeltaPart) and bool(part.tools_added))
+        for part in unmarked.parts
+    )
+
+
+def _holds_unstated_loads(message: ModelMessage) -> bool:
+    """Whether `message` holds loads from a client's history, as `sanitize_messages` marked it."""
+    namespace = (message.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
+    return _utils.is_str_dict(namespace) and namespace.get(_UNSTATED_LOADS_KEY) is True
 
 
 def _merged_reserved_metadata(first: ModelRequest, second: ModelRequest) -> dict[str, Any] | None:
@@ -8287,7 +8322,9 @@ def _is_request_scoped(part: ModelRequestPart) -> bool:  # pyright: ignore[repor
     return isinstance(part, SystemPromptPart | CapabilityPart) and part.scope == 'request'
 
 
-def _clean_message_history(messages: list[ModelMessage], *, repair_last_response: bool = False) -> list[ModelMessage]:
+def _clean_message_history(
+    messages: list[ModelMessage], *, repair_last_response: bool = False, keep_client_loads_apart: bool = False
+) -> list[ModelMessage]:
     """Make the message history provider-valid and normalize its shape, out of the box.
 
     An ordered pipeline of pure `list[ModelMessage] -> list[ModelMessage]` passes over regular,
@@ -8306,11 +8343,11 @@ def _clean_message_history(messages: list[ModelMessage], *, repair_last_response
        before the merge changes message boundaries. Frontier-gated by `repair_last_response` so
        the last response's still-answerable calls are left alone.
     3. `_merge_consecutive_messages` (normalize) — last, once call/result pairing is valid, so it
-       never separates a result from its call.
+       never separates a result from its call. `keep_client_loads_apart` is passed on to it.
     """
     messages = _drop_orphaned_tool_results(messages)
     messages = _repair_dangling_tool_calls(messages, repair_last_response=repair_last_response)
-    messages = _merge_consecutive_messages(messages)
+    messages = _merge_consecutive_messages(messages, keep_client_loads_apart=keep_client_loads_apart)
     return messages
 
 

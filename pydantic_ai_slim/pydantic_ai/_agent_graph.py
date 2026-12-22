@@ -2291,7 +2291,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         answering it would record a response after the paused calls, so their results could never be given. It
         raises before anything is recorded, as for a history that ends on the paused response.
         """
-        messages = _clean_message_history(stored)
+        messages = _clean_message_history(stored, keep_client_loads_apart=True)
         if self.deferred_tool_results is not None:
             return messages, None
         answered = _answered_at_pause(messages)
@@ -2621,7 +2621,7 @@ def first_step_selection_messages(
     parts on a fresh run and its instructions. It shares `UserPromptNode`'s history cleanup and
     prompt extraction so the two can't drift.
     """
-    messages = _clean_message_history(list(message_history or []))
+    messages = _clean_message_history(list(message_history or []), keep_client_loads_apart=True)
     if has_deferred_tool_results:
         # The first request holds the results of tools that run with the selected model.
         return messages, user_prompt
@@ -9729,8 +9729,8 @@ def _merged_stored_tail(
         first -= 1
     if not appended or first == boundary:
         return None
-    stored = _merge_consecutive_messages(given[first:boundary])
-    merged = _merge_consecutive_messages([*stored, *appended])
+    stored = _merge_consecutive_messages(given[first:boundary], keep_client_loads_apart=True)
+    merged = _merge_consecutive_messages([*stored, *appended], keep_client_loads_apart=True)
     if len(merged) != len(stored):
         return None
     parts = merged[-1].parts
