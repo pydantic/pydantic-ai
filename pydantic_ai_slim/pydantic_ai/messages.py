@@ -2082,8 +2082,9 @@ Only `'no_output'` carries fixed framework text, so only it reaches the model in
 
 [Decision models][pydantic_ai.models.decision.DecisionModel] are the exception: they render the feedback
 themselves, as a step taken for the prompt rather than in the user voice, whatever its cause.
-[`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends it as a `developer`
-message, so the model doesn't read it as a newer request.
+[`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends the agent loop's fixed
+`'no_output'` text as a `developer` message, so the model doesn't read it as a newer request, and any other
+feedback as the same fenced user message every other model gets.
 """
 
 RetryCauseT_co = TypeVar(
@@ -3265,8 +3266,9 @@ class RetryFeedbackPart:
 
     [Decision models][pydantic_ai.models.decision.DecisionModel] are the exception: they render the
     feedback themselves, as a step taken for the prompt rather than in the user voice, whatever its cause.
-    [`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends it as a
-    `developer` message, so the model doesn't read it as a newer request.
+    [`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends the agent loop's
+    fixed `'no_output'` text as a `developer` message, so the model doesn't read it as a newer request, and any
+    other feedback as the same fenced user message every other model gets.
     """
 
     content: list[pydantic_core.ErrorDetails] | str
