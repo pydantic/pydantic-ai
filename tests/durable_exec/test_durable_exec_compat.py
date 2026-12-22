@@ -1756,7 +1756,7 @@ async def test_tool_return_falsy_content_plain_matches_durable(content: Any) -> 
     def tool() -> ToolReturn:
         return ToolReturn('ok', content=content)
 
-    async def run(*capabilities: AbstractCapability[Any]) -> tuple[str, list[Any]]:
+    async def run(*capabilities: AbstractCapability[Any]) -> tuple[str, list[Any], list[Any]]:
         agent = Agent(
             TestModel(),
             name='compat',
@@ -1771,7 +1771,16 @@ async def test_tool_return_falsy_content_plain_matches_durable(content: Any) -> 
             for part in message.parts
             if isinstance(part, ToolReturnPart)
         ]
-        return result.output, tool_return_contents
+        # The falsy `ToolReturn.content` reaches the model only as a dropped `UserPromptPart` content, so compare
+        # those too: a durable run restoring it as truthy content would append different prompt content.
+        user_prompt_contents = [
+            part.content
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, UserPromptPart)
+        ]
+        return result.output, tool_return_contents, user_prompt_contents
 
     plain = await run()
     durable = await run(JournalDurability())
