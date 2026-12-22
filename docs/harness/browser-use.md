@@ -14,8 +14,6 @@ recovery from failed actions), and the tool returns a text result.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/browser_use/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 !!! note "Which browser capability?"
     This page covers the browser-use integration: one `browse_web` tool that
     hands a goal to an autonomous agent. To have the host model drive the
@@ -60,7 +58,7 @@ browser-use runs that loop as an agent: it indexes the
 live DOM into numbered elements, feeds the model page state (optionally with
 screenshots), plans, detects loops, and recovers from failed actions.
 `BrowserUse` integrates it the way the harness integrates other agents (see
-[Subagents](subagents.md) and `ExaAgent` on [Exa Search](exa-search.md)): as a
+[Sub-agents](subagents.md) and `ExaAgent` on [Exa Search](exa-search.md)): as a
 delegation target rather than a set of low-level tools. The host agent stays
 high-level and calls `browse_web` with a goal; the sub-agent does the browsing
 and reports back.

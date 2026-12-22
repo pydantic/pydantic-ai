@@ -287,6 +287,13 @@ class AnthropicModelProfile(ModelProfile, total=False):
     [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError] before it's sent.
     """
 
+    anthropic_supports_strict_tool_definition: bool
+    """Whether a tool can be sent with `strict`, where `supports_json_schema_output` is on. Default: `True`.
+
+    When False, a tool with `strict=True` is sent without it, as on a model without structured outputs, and Pydantic AI
+    still validates the model's arguments. Native output is unaffected.
+    """
+
     anthropic_supports_message_batches: bool
     """Whether the endpoint serves the Claude API's
     [Message Batches](https://platform.claude.com/docs/en/build-with-claude/batch-processing). Default: `False`.

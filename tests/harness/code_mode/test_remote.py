@@ -115,7 +115,7 @@ async def test_code_mode_runs_remotely(monty_relay: MontyRelay, tmp_path: Path) 
         _snippets_model(
             'value = await add(a=2, b=3)\nprint("remote tool result", value)',
             'from pathlib import Path\nprint(Path("/workspace/input.txt").read_text())\nvalue * 10',
-            'import asyncio\nfirst, second = await asyncio.gather(add(a=1, b=1), add(a=2, b=2))\n[first, second, barrier()]',
+            'import asyncio\nfirst, second = await asyncio.gather(add(a=1, b=1), add(a=2, b=2))\n[first, second, await barrier()]',
         ),
         capabilities=[
             CodeMode(

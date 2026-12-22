@@ -199,7 +199,7 @@ def _module_dependencies(name: str, sources: dict[str, Path]) -> set[str]:
     return targets
 
 
-def reload_clai(build: Callable[[], T]) -> T:
+def reload_pax(build: Callable[[], T]) -> T:
     """Order reloads from current source imports; restore bindings if reload or rebuild fails."""
     modules = {
         name: module

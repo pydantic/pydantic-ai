@@ -35,7 +35,7 @@ from typing import Annotated, Any, Generic, Literal
 from pydantic import Strict, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.in_flight import InFlightWork
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -67,7 +67,12 @@ from pydantic_ai_harness.code_mode._streaming import (
     decode_partial_args,
     parse_code,
 )
-from pydantic_ai_harness.code_mode._toolset import RunCodeExecution, global_mode_is_sequential
+from pydantic_ai_harness.code_mode._toolset import (
+    RunCodeExecution,
+    RunningCell,
+    global_mode_is_sequential,
+    running_cell_scope,
+)
 
 MAX_SPECULATIONS_PER_PART = 32
 """Upper bound on early launches per streamed `run_code` part.
@@ -502,8 +507,8 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
     ) -> None:
         """Record this step's dispatch ingredients; called by `CodeModeToolset.get_tools`.
 
-        Eligibility is resolved here: allowlisted names, minus `sequential` tools, whose
-        rendering as `def` gives execution an ordering contract that an early launch would break.
+        Eligibility is resolved here: allowlisted names, minus `sequential` tools, which
+        execution runs alone at their call, an ordering that an early launch would break.
         """
         if self.allowlist == 'declared':
             eligible = frozenset(
@@ -665,7 +670,7 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
                 # claims it at execution. If another part claims it first, the execution
                 # prefetch launches the deficit.
                 continue
-            await self._launch(part_ctx, watch, step, extracted, phase='streaming')
+            await self._launch(part_ctx, watch, step, extracted, code, phase='streaming')
 
     def _decode(self, watch: _PartWatch) -> str | None:
         """The code streamed so far, or `None` when it is undecodable or over the scan budget."""
@@ -719,6 +724,7 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
         watch: _PartWatch,
         step: _StepIngredients[AgentDepsT],
         extracted: _ExtractedCall,
+        code: str,
         *,
         phase: Literal['streaming', 'execution'],
     ) -> None:
@@ -729,7 +735,9 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
         tool_manager = ToolManager(
             toolset=step.wrapped,
             root_capability=parent_manager.root_capability if parent_manager is not None else None,
-            ctx=ctx,
+            # The stream hook's context is `CodeMode`'s own, but the launched tool is the application's: it runs
+            # unattributed and outside capability dispatch, as its cold call from `run_code` does.
+            ctx=replace(ctx._attributed_to(None), capability_active=None),  # pyright: ignore[reportPrivateUsage]
             tools=step.wrapped_tools,
         )
         args = schema_arg_names(step.wrapped_tools[original_name].tool_def, extracted.kwargs)
@@ -747,8 +755,10 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
             # An error settles on the call, as for a cold call: the registry would otherwise end the
             # run over a launch nobody may claim. A cancellation still propagates, so the handle settles
             # as cancelled.
+            cell = RunningCell(watch.tool_call_id, code, {launch_id: call_part}, {})
             try:
-                call.outcome = await run_nested_call(tool_manager, call_part)
+                with running_cell_scope(lambda: cell):
+                    call.outcome = await run_nested_call(tool_manager, call_part)
             except (asyncio.CancelledError, KeyboardInterrupt, SystemExit, GeneratorExit):
                 raise
             except BaseException as exc:
@@ -871,7 +881,7 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
                 continue
             if watch.launched >= self.launch_cap:
                 return
-            await self._launch(ctx, watch, step, extracted, phase='execution')
+            await self._launch(ctx, watch, step, extracted, code, phase='execution')
 
     def _watch_for(self, ctx: RunContext[AgentDepsT], execution: RunCodeExecution) -> _PartWatch:
         """The watch for an executing part, created when the stream never showed the part."""
@@ -905,7 +915,7 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
                 if call.unsafe_epoch != self._unsafe_epoch:
                     continue
                 # Consume exceptional launches before adoption raises, so a retry can run cold.
-                if call.outcome is not None and call.outcome.usage_limit_exceeded is not None:
+                if call.outcome is not None and isinstance(call.outcome.run_ending_error, UsageLimitExceeded):
                     continue
                 queue.remove(call)
                 return call

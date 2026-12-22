@@ -245,7 +245,7 @@ def indexed(capfire: CaptureLogfire, instrument_all_agents: None) -> Callable[[]
 
     def read() -> list[int | None]:
         return [
-            span['attributes'].get('smart_search.indexed_files')
+            span['attributes'].get('pydantic_ai.smart_search.indexed_files')
             for span in capfire.exporter.exported_spans_as_dict()
             if span['name'] == 'smart search'
         ]

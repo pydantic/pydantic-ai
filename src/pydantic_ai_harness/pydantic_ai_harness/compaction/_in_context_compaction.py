@@ -9,9 +9,12 @@ from dataclasses import KW_ONLY, dataclass, replace
 from itertools import islice
 from typing import Literal
 
+from pydantic_ai._genai_prices import best_effort_price
+from pydantic_ai._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
+from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.direct import model_request
-from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
+from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.framing import neutralize_tags, register_tag, wrap
 from pydantic_ai.messages import (
     CapabilityPart,
@@ -28,8 +31,8 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings, ToolChoice, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai.usage import RequestUsage
-from pydantic_ai_harness._usage import reserved_usage_limits
+from pydantic_ai.usage import RequestUsage, UsageLimits
+from pydantic_ai_harness._usage import request_step_usage_limits
 from pydantic_ai_harness.compaction._handler import (
     current_standing,
     declines_for_request_limit,
@@ -226,7 +229,9 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
     estimated smaller. A `'context_overflow'` is always left to it, since this request carries the whole history.
     The record request counts as a request of the run, against its `request_limit` too, and on a compaction asked for
     automatically (any reason but `'manual'` or `'context_overflow'`) it's not made when it would leave no request after
-    the one being compacted for.
+    the one being compacted for. With `count_tokens_before_request`, its input tokens are counted ahead of it and
+    checked against the run's token limits and, priced, its `cost_limit`: over one, or when counting fails, an
+    automatic compaction leaves the request to the next capability that compacts, and a `'manual'` one raises.
 
     ```python
     from pydantic_ai import Agent
@@ -311,6 +316,41 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
         )
         return result
 
+    async def _declines_counted_tokens(
+        self,
+        ctx: RunContext[AgentDepsT],
+        request: CompactionRequest,
+        limits: UsageLimits | None,
+        sent: list[ModelMessage],
+        settings: ModelSettings | None,
+        parameters: ModelRequestParameters,
+    ) -> bool:
+        """With `count_tokens_before_request`, whether the record request is over a token limit, counted ahead of it.
+
+        The record request carries the whole history, so it's the one most likely to be over a limit. Its counted
+        input tokens are checked against the token limits and, priced, the cost limit. Over one, or when counting
+        fails, a `'manual'` compaction raises, and any other leaves the request to the next capability, recorded on a
+        `compact_messages` span.
+        """
+        if limits is None or not limits.count_tokens_before_request:
+            return False
+        model = request.conversation_request.model
+        try:
+            error = await _counted_over_limit(ctx, limits, model, sent, settings, parameters)
+        except ModelAPIError as failed:
+            error = failed
+            skipped = 'summary_failed'
+        else:
+            skipped = 'usage_limit'
+        if error is None:
+            return False
+        if is_manual(request.reason):
+            raise error
+        record_failed_compaction(
+            ctx, strategy=self.strategy_id, skipped=skipped, error=error, messages=request.messages
+        )
+        return True
+
     async def _request_record(
         self, ctx: RunContext[AgentDepsT], request: CompactionRequest, kept_from: int
     ) -> tuple[ModelResponse, _Record | None] | None:
@@ -331,14 +371,22 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
         parameters = _current_instructions(_text_parameters(conversation.parameters, model), messages[-1])
         # Prepared like the conversation's own request, so the prefix goes out as the bytes the provider cached.
         sent = model.prepare_messages(_with_instruction(prefix, instruction, ctx.conversation_id), parameters)
-        # A request of the run, like a summary's, so it's checked against the request limit too.
-        if (limits := reserved_usage_limits(ctx.usage_limits)) is not None:  # pragma: no branch
+        settings = _text_settings(conversation.settings, parameters)
+        # A request of the run, like a summary's, so it's checked against the request limit too. It's also reserved
+        # until it's counted, so that runs sharing the usage can't send requests past the limit meanwhile.
+        limits = request_step_usage_limits(ctx)
+        if limits is not None:  # pragma: no branch
             limits.check_before_request(nested_usage(ctx).usage)
+        if await self._declines_counted_tokens(ctx, request, limits, sent, settings, parameters):
+            return None
+        reservation = RequestReservation(ctx.usage)
+        if ctx.usage_limits is not None:  # pragma: no branch
+            reservation.reserve(ctx.usage_limits)
         try:
             response = await model_request(
                 model,
                 sent,
-                model_settings=_text_settings(conversation.settings, parameters),
+                model_settings=settings,
                 model_request_parameters=parameters,
                 instrument=False,
             )
@@ -351,6 +399,9 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
                 ctx, strategy=self.strategy_id, skipped='summary_failed', error=error, messages=messages
             )
             return None
+        finally:
+            # With no `await` before the count below, so no other run sees the request both reserved and counted.
+            reservation.release()
         ctx.usage.requests += 1
         _count_attempts(ctx, response.failed_attempts)
         if response.state == 'suspended':
@@ -366,6 +417,39 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
             max_quote_chars=self.max_quote_chars,
         )
         return response, record
+
+
+async def _counted_over_limit(
+    ctx: RunContext[AgentDepsT],
+    limits: UsageLimits,
+    model: Model,
+    sent: list[ModelMessage],
+    settings: ModelSettings | None,
+    parameters: ModelRequestParameters,
+) -> UsageLimitExceeded | None:
+    """The limit *sent*'s counted input tokens exceed, for this request or added to the run's usage, or `None`."""
+    # The request sent afterwards warns about settings the model ignores, so counting doesn't warn again, as in core.
+    with suppress_unsupported_setting_warnings():
+        counted = await model.count_tokens(sent, settings, parameters)
+    # Priced as core prices a request it counts: output tokens don't exist yet, so this is a lower bound, which only
+    # catches a request whose input alone puts the run over its cost limit.
+    price = best_effort_price(
+        counted,
+        model_name=model.model_name,
+        provider_api_url=model.base_url,
+        provider_name=model.system,
+        pricing_provider=model._pricing_provider_stamp,  # pyright: ignore[reportPrivateUsage]
+    )
+    counted.cost = price.total_price if price is not None else None
+    usage = nested_usage(ctx).usage
+    usage.incr(counted)
+    try:
+        limits.check_per_request_input_tokens(counted.input_tokens)
+        limits.check_tokens(usage)
+        limits.check_cost(usage, warn_if_cost_unavailable=False)
+    except UsageLimitExceeded as error:
+        return error
+    return None
 
 
 def _count_unused(ctx: RunContext[AgentDepsT], response: ModelResponse) -> None:

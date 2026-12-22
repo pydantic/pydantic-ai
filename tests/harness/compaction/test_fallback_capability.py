@@ -7,10 +7,27 @@ import pytest
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, CompactionThreshold
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior
-from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.messages import (
+    CompactionPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import Model
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.compaction import FallbackCompaction, SummarizingCompaction, compact_now, pin
+from pydantic_ai.usage import RequestUsage
+from pydantic_ai_harness.compaction import (
+    FallbackCompaction,
+    SlidingWindowCompaction,
+    SummarizingCompaction,
+    compact_now,
+    pin,
+)
 
 
 def history() -> list[ModelMessage]:
@@ -100,6 +117,56 @@ async def test_a_manual_summary_failure_falls_back_to_the_next_strategy() -> Non
     assert isinstance(compacted[0].parts[0], CompactionPart)
 
 
+@pytest.mark.parametrize(('threshold', 'compacts'), [(400, True), (1000, False)])
+async def test_a_summary_whose_kept_tail_is_the_whole_history_falls_back(threshold: int, compacts: bool) -> None:
+    """The trigger counts the reported usage, which the kept tail's text estimate can't see (#15452).
+
+    When the whole history fits `keep_tokens` by its text, the summary has nothing to summarize and declines, so the
+    next strategy compacts the request rather than the chain sending it whole.
+    """
+    sent: list[list[ModelMessage]] = []
+
+    def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+        raise AssertionError('Nothing is left to summarize.')
+
+    def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(messages)
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    messages: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('Earlier question'),
+        ModelResponse(parts=[TextPart('Earlier reply')]),
+        ModelRequest.user_text_prompt('Look up the policy'),
+        ModelResponse(parts=[ToolCallPart('lookup', {}, 'lookup-1')]),
+        ModelRequest(parts=[ToolReturnPart('lookup', 'Policy 17', 'lookup-1')]),
+        # Tool definitions and the system prompt count in the reported usage, not in the messages' text.
+        ModelResponse(parts=[TextPart('Policy 17 applies.')], usage=RequestUsage(input_tokens=600, output_tokens=50)),
+    ]
+    chain = FallbackCompaction[None](
+        fallback_chain=[
+            SummarizingCompaction(FunctionModel(summarize), keep_tokens=300),
+            SlidingWindowCompaction(keep_messages=3, preserve_first_user_message=False),
+        ]
+    )
+    agent = Agent(
+        FunctionModel(reply), deps_type=type(None), capabilities=[CompactionThreshold(tokens=threshold), chain]
+    )
+
+    result = await agent.run('Next?', message_history=messages)
+
+    [request] = sent
+    if compacts:
+        assert messages[0] not in request
+        # The window moves its cut back across the tool return to keep the call it answers.
+        assert messages[3] in request
+        assert messages[4] in request
+        assert messages[-1] in request
+        assert len(result.compactions) == 1
+    else:
+        assert request[:-1] == messages
+        assert result.compactions == []
+
+
 async def test_pins_survive_and_compacted_history_persists() -> None:
     pinned = pin('durable state')
     messages = [ModelRequest(parts=[pinned]), *history()]
@@ -130,29 +197,3 @@ def _pinned_layout(messages: list[ModelMessage], pinned: UserPromptPart) -> list
             assert isinstance(prompt, UserPromptPart)
             layout.append(str(prompt.content))
     return layout
-
-
-@pytest.mark.parametrize(
-    'tokens,fraction,window,fallback',
-    [
-        (0, None, None, 100),
-        (1, 0.5, None, 100),
-        (None, 0.0, None, 100),
-        (None, 1.1, None, 100),
-        (None, float('nan'), None, 100),
-        (None, None, 0, 100),
-        (None, None, None, 0),
-    ],
-)
-def test_invalid_background_triggers(
-    tokens: int | None, fraction: float | None, window: int | None, fallback: int
-) -> None:
-    with pytest.raises(ValueError):
-        FallbackCompaction(
-            fallback_chain=[Tail()],
-            max_tokens=tokens,
-            max_fraction=fraction,
-            context_window=window,
-            fallback_context_window=fallback,
-            background_start=0.5,
-        )

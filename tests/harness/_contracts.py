@@ -14,7 +14,7 @@ from _pytest.mark import ParameterSet
 
 from .. import capability_cases as core
 from ..append_only import discover_capabilities
-from ..capability_cases import CORE_CAPABILITY_PACKAGES, Calls, CapabilityCase, Contract
+from ..capability_cases import CORE_CAPABILITY_PACKAGES, CapabilityCase, Contract
 from .capability_cases import CASES as HARNESS_CASES, HARNESS_CAPABILITY_PACKAGES
 
 CASES: dict[str, CapabilityCase] = {**core.CASES, **HARNESS_CASES}
@@ -38,20 +38,17 @@ def contract_cases(contract: Contract, *, runs_calls: bool = False) -> list[Para
 
 
 def case_marks(case: CapabilityCase, *, runs_calls: bool) -> list[pytest.MarkDecorator]:
-    """The marks `contract_cases` gives `case`'s param, for a test that parametrizes the cases itself."""
-    return [] if case.calls is None else calls_marks(case.calls, runs_calls=runs_calls)
-
-
-def calls_marks(calls: Calls, *, runs_calls: bool) -> list[pytest.MarkDecorator]:
-    """The marks a param that builds `calls` needs, and, with `runs_calls`, one that also runs them.
+    """The marks a param that builds `case`'s calls needs, and, with `runs_calls`, one that also runs them.
 
     Calls that rewrite history are marked `moves_cache_prefix`. Run calls that launch a Python interpreter are marked
     `subprocess`, conditionally, as a route or engine that refuses them may do so before the process starts.
     """
+    if case.calls is None:
+        return []
     marks: list[pytest.MarkDecorator] = []
-    if reason := calls.moves_cache_prefix:
+    if reason := case.moves_cache_prefix:
         marks.append(pytest.mark.moves_cache_prefix(reason=reason))
-    if runs_calls and (reason := calls.launches_python):
+    if runs_calls and (reason := case.launches_python):
         marks.append(pytest.mark.subprocess(reason=reason, conditional=True))
     return marks
 

@@ -138,7 +138,8 @@ from pydantic_ai_harness import (
 def file_key(call: ToolCallPart) -> str | None:
     if call.tool_name != 'read_file':
         return None
-    return call.args_as_dict().get('path')
+    path = call.args_as_dict().get('path')
+    return path if isinstance(path, str) else None
 
 
 agent = Agent(
@@ -229,7 +230,8 @@ retry, reasoning, enabled tool, and conversation-state settings are not inherite
 (for example a decision model) needs `model=` set or the first compaction raises `UserError`.
 Useful keyword options: `model_settings`, `summarization_capabilities` (outer capabilities do not
 run on the summary call), `retries=1`, `incremental=True` (update the previous summary rather than
-re-summarize), `incremental_instruction` (notes appended to the built-in update instruction, also between
+re-summarize, carrying the user's requirements over, when the summary prompt has a Requirements section,
+until they lift or replace one), `incremental_instruction` (notes appended to the built-in update instruction, also between
 chunks; `summary_prompt` and `instructions` are unchanged), `keep_user_messages=False`, `tool_return_max_chars=None` (renders tool results whole; set an `int` to cap summarizer input size and cost, reduce chunking on a smaller-window `model`, or protect a summarizer with an unknown window), `summary_prompt` (must
 contain `{messages}` and no other replacement field; any other prompt emits a `HarnessDeprecationWarning`
 and will raise `ValueError` in a future release; a custom prompt replaces the default's rule that instructions
@@ -292,7 +294,8 @@ default half the window), the rest are reduced by `still_matters` rank (summariz
 results are cut to `truncated_result_chars`), and the remainder dropped. Steps holding a user prompt
 are never dropped. `judge_capabilities` attaches capabilities to the internal judge agent (outer
 capabilities do not run on judge requests; built once at construction). All
-judge requests of one compaction count as one request; judgements are cached per instance by task and
+judge requests of one compaction count as one request, plus each further
+request a judge makes (a retry, say); judgements are cached per instance by task and
 step. Failures, `not_smaller` and the `request_limit` decline work as on `SummarizingCompaction`: only a
 `'manual'` compaction raises a judge error; wrap in `FallbackCompaction` to fall back there.
 
@@ -305,18 +308,11 @@ returns or user prompts.
 
 ### `FallbackCompaction`
 
-`FallbackCompaction(fallback_chain, fallback_on=(ModelAPIError, FallbackExceptionGroup, UnexpectedModelBehavior), *, max_tokens=None, max_fraction=None, context_window=None, fallback_context_window=200_000, tokenizer=None, background_start=None)`:
+`FallbackCompaction(fallback_chain, fallback_on=(ModelAPIError, FallbackExceptionGroup, UnexpectedModelBehavior), *, tokenizer=None)`:
 when compaction is requested, asks each strategy in turn: the first result wins, one returning `None`
 leaves it to the next, and one raising a `fallback_on` exception falls back; the last one is re-raised
-if all fail. It reports the winning strategy's handler id. Experimental `background_start` (such as
-`0.85`) runs the first strategy early in a background task once the context passes that fraction of
-`max_tokens`/`max_fraction`, and uses its held result when compaction is requested, falling back to
-the chain when it is stale or failed. The background run uses reason `'threshold'` (the request-limit decline
-applies); a stale result's tokens still count in the run that took it. `max_tokens`/`max_fraction`/`context_window`/`fallback_context_window`
-only size `background_start` and never trigger; set without `background_start` they raise `TypeError`.
-Not supported under durable execution. The task can outlive a run, so call `discard_background_compaction()`
-when a conversation ends and `await compaction.aclose()` when done with the instance;
-`take_background_compaction(...)` applies a held result outside a run and returns `None` when there is none.
+if all fail. It reports the winning strategy's handler id. `max_tokens`/`max_fraction`/`context_window`/
+`fallback_context_window` and `background_start` raise `TypeError`.
 
 ```python
 from pydantic_ai import Agent
@@ -404,7 +400,7 @@ have run. A call core skipped once a final result was processed also sets it, th
 nothing marks it as skipped yet (#13390). `ResetNoticePart.work_log_incomplete` carries it, so later resets
 keep it set.
 `restate=` takes an async `RunContext -> str | CurrentStatePart | None` whose result goes in a
-`<current_state>` frame after the notice; a string is recorded as the callable's output
+`<pyai:data kind="reset_compaction.state">` frame after the notice; a string is recorded as the callable's output
 (`ToolResultSource`), and a `CurrentStatePart` keeps the source you give it. It runs as the `restate` durable operation, and
 an exception it raises fails the request. The span gets `compaction.reset.number`.
 
@@ -496,9 +492,15 @@ events. Span and receipt strategy values are stable snake-case ids (`summarizing
 
 - `pin(text)` (from `pydantic_ai_harness.compaction`) returns a `UserPromptPart` to place in a
   `ModelRequest` in history; every strategy preserves or re-injects it. `Planning` does not need it.
-  Pass `source='tool'` or `source='model'` for content the user didn't write, so it reaches the model
-  as `<pinned source="...">` data rather than as the user's words. `Memory`'s `MemorySnapshotPart` counts as
-  pinned too: harness strategies keep it (provider-native compaction drops it).
+  Pass `source='tool'` or `source='model'` for content the user didn't write: `pin()` then returns a
+  `PinnedPart` (a data capability part with a `ToolResultSource` or `ModelSource`) that reaches the model
+  as `<pinned>` data behind a note, in the application's voice, naming who wrote it, rather than as the
+  user's words. Use `is_pinned(part)` to find pins of any kind: a search for `UserPromptPart` alone misses
+  these. `is_pinned` also recognizes any capability part whose kind declares `compaction_survival`
+  (such as `Memory`'s `MemorySnapshotPart`): the harness strategies keep the latest part of each key,
+  chosen by core's rule, and core adds it back after any other compaction, provider-native included. A
+  `MemorySnapshotPart` stored by an earlier release, without that policy, is still kept by the harness
+  strategies (the latest one of its scope); core doesn't add it back.
 - On-demand capability loads and tool search discoveries a compaction drops are recorded again right
   after it by core, whichever handler compacted, as a `CapabilityLoadDeltaPart` plus a
   `ToolAvailabilityDeltaPart`, so their tools and instructions come back. Summaries leave load records out.
@@ -578,7 +580,7 @@ agent = Agent(
 ```
 
 Key parameters: `bands` (largest matching `over` wins; below the smallest passes through),
-`per_tool` (replaces `bands` for named tools), `tool_filter` (which tools are touched at all),
+`per_tool` (replaces `bands` for named tools), `tools` (which tools are touched at all),
 `over_tokens=False` / `tokenizer`, `strip_ansi=False`, `serializer` (`indented_json` or
 `json_lines` so structured spills page by line), `summary_prompt` (must contain `{tool_name}` and
 `{output}`), `store`. `Truncate(strategy=head_tail, max_chars=4_000, then=None, *, keep_tail_lines=0)`,
@@ -602,6 +604,10 @@ handle or summary; the payload is part of the operation input, and a custom `Ove
 treat a repeated `write` of a key as an overwrite. Distinct from `ClampOversizedMessages`, which
 clamps model responses, not tool returns. With `CodeMode`, the limits apply to the `run_code` return,
 not to each tool call inside the script.
+In traces, a reduction sets `pydantic_ai.tool_output_limits.action`, `original_size`, `reduced_size` and
+`size_unit` on the call's `execute_tool` span. `fallback_from` names the band's action when it could
+not run: a failing store or summarizer, or `Truncate` or `Summarize` on a binary return. A
+`ToolReturn`'s `content` uses the `pydantic_ai.tool_output_limits.content.*` prefix.
 
 ## WarnOnCacheBusts
 
@@ -669,6 +675,8 @@ else the run raises `UserError`; the names `tool_search`, `tool_describe` and `t
 loses provider-side strict schema validation. Two merge into one (default `id='tool_bridge'`). It orders itself just inside `ToolSearch` and
 outside other wrappers (`SetToolMetadata`, `PrefixTools`); `CodeMode` wraps it. Recognize `tool_call` by its kind,
 `TOOL_CALL_KIND` (`tool_bridge.tool_call`, from `pydantic_ai_harness.tool_bridge`), not its name.
+With `defer_loading=True`, its wrapper is skipped until the model loads it: the agent's tools
+are offered directly, then move behind the dispatchers on the request after the load (moving the cached prefix once).
 
 ## LabelCrossModelHistory
 
@@ -713,8 +721,8 @@ capabilities = [
 
 `ConvertFiles` orders itself ahead of `FileUnderstanding` regardless of list order: a converted image is readable, so `FileUnderstanding` leaves it alone. Converted
 images are cached by content hash and target type (`max_cached`, `max_cached_bytes`, least recently used dropped first). Each
-conversion emits a `convert_file` span with `convert_files.source_media_type`, `target_media_type`, `source_bytes`,
-`target_bytes` and `cache_hit`. Under a durable engine each conversion is a durable operation named `convert` (recorded once, not recomputed on replay; the image rides the engine's payloads, so Temporal's payload limit applies), the instance cache is skipped, and `id` must stay stable; otherwise it runs in a worker thread.
+conversion emits a `convert_file` span with `pydantic_ai.convert_files.source_media_type`, `target_media_type`, `source_bytes`,
+`target_bytes`, `cache_hit` and `outcome` (`converted` or `failed`); `error` only with `trace_include_content`. Under a durable engine each conversion is a durable operation named `convert` (recorded once, not recomputed on replay; the image rides the engine's payloads, so Temporal's payload limit applies), the instance cache is skipped, and `id` must stay stable; otherwise it runs in a worker thread.
 
 ## Media externalization (not a capability)
 

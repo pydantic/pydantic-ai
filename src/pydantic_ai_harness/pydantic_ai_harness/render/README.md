@@ -14,8 +14,6 @@ If you only need background execution, a native Render task around `agent.run(..
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/render/) | [Detailed reference](#task-definitions-and-chained-task-runs)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Render Workflows: each model request and tool call as its own task run
@@ -501,6 +499,12 @@ arguments](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/
 - **Execution attempts:** The Render SDK doesn't tell a running task which attempt it is, so the
   [`execution_attempt`](https://pydantic.dev/docs/ai/api/pydantic-ai/messages/#pydantic_ai.messages.ModelResponseOrigin.execution_attempt) on the
   [`origin`](https://pydantic.dev/docs/ai/core-concepts/agent/#replaced-responses) of a retried model request's events stays `1`.
+- **Approvals and answers mid-run:** Waiting inside a run for an approval or an answer, through a
+  [`HandleDeferredToolCalls`](https://pydantic.dev/docs/ai/capabilities/handle-deferred-tool-calls/#a-handler-that-takes-a-token) handler
+  that takes a token or [`AskUser`](https://pydantic.dev/docs/ai/harness/ask-user/), isn't supported, and the run raises a
+  `UserError`. Render Workflows has no wait, signal or checkpoint a task could
+  resume from, so a wait would hold the task in process, and a retried task would ask the question again. End the run
+  with [`DeferredToolRequests`](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/) output instead, and start a new run with the results.
 - **Waits between checks:** Render Workflows has no durable timer, so the waits between checks of a background
   response or a [`BatchModelRequests`](https://pydantic.dev/docs/ai/core-concepts/batch/#durable-execution) batch are plain sleeps in the entry task: it has to stay up for as
   long as the batch takes, within its timeout, and a retried entry task submits a waiting request again in a new

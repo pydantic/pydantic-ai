@@ -11,8 +11,6 @@ JavaScript-rendered SPAs, and interactive multi-step flows.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/playwright/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 > [!NOTE]
 > This README covers driving the browser from the host model: typed,
 > deterministic actions, one tool call at a time. To hand an open-ended goal to
@@ -589,9 +587,12 @@ These paths stay outside the policy:
 - **`103 Early Hints` and `<link rel="preconnect">`.** HTTP/2 `103 Early Hints`
   `Link` preloads and preconnects, and `<link rel="preconnect">` hints, bypass
   DevTools `Fetch` interception.
-- **Browser-generated reports and payment manifests.** `Reporting API` reports,
-  Network Error Logging (NEL) reports, and `PaymentRequest` method-manifest
-  requests bypass DevTools `Fetch` interception wherever Chromium sends them.
+- **Browser-generated reports and payment manifests.** `PaymentRequest`
+  method-manifest requests bypass DevTools `Fetch` interception, and so do
+  `Reporting API` and Network Error Logging (NEL) reports in a browser reached
+  over `cdp_url`. A browser the session launches under an enforced policy sends
+  no such reports, unless the session cannot read Playwright's own
+  `--disable-features` list from its installed driver.
 
 Where these paths matter, enforce egress outside the browser with a firewall or a
 filtering proxy that also covers UDP.

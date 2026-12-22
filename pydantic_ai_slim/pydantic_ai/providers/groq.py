@@ -62,6 +62,8 @@ def meta_groq_model_profile(model_name: str) -> ModelProfile | None:
 class GroqProvider(Provider[AsyncGroq]):
     """Provider for Groq API."""
 
+    credential_env_vars = ('GROQ_API_KEY',)
+
     @property
     def name(self) -> str:
         return 'groq'
@@ -167,7 +169,7 @@ class GroqProvider(Provider[AsyncGroq]):
             assert base_url is None, 'Cannot provide both `groq_client` and `base_url`'
             self._client = groq_client
         else:
-            api_key = api_key or os.getenv('GROQ_API_KEY')
+            api_key = api_key or self.credential_from_env()
             base_url = base_url or os.getenv('GROQ_BASE_URL', 'https://api.groq.com')
 
             if not api_key:

@@ -17,6 +17,7 @@ from temporalio.workflow import ActivityConfig, ChildWorkflowConfig
 from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
+from pydantic_ai._run_context import tool_function_scope
 from pydantic_ai.durable_exec._engine_support import revalidate_function_args
 from pydantic_ai.durable_exec._non_retryable import NON_RETRYABLE_ERRORS, is_non_retryable as _shared_is_non_retryable
 from pydantic_ai.durable_exec._toolset import (
@@ -297,7 +298,7 @@ def payload_size_errors(subject: str, remedy: str) -> Generator[None]:
             'your tools or models return, configure Temporal external storage (or a claim-check '
             '`payload_codec`) on your `DataConverter` — `PydanticAIPlugin` preserves it, and it covers '
             'every payload in both directions. '
-            'See https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#large-payloads'
+            'See https://pydantic.dev/docs/ai/harness/temporal/#large-payloads'
         ) from exc
 
 
@@ -445,7 +446,9 @@ async def call_tool_in_activity(
     tool: ToolsetTool[AgentDepsT],
 ) -> CallToolResult:
     args = revalidate_function_args(toolset, tool, tool_args)
-    return await wrap_tool_call_result(toolset.call_tool(name, args, ctx, tool))
+    # The activity restores the run's context, so mark it here: a run a toolset starts isn't asked about by it.
+    with tool_function_scope():
+        return await wrap_tool_call_result(toolset.call_tool(name, args, ctx, tool))
 
 
 def temporalize_toolset(

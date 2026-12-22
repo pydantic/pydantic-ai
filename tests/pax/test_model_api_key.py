@@ -8,21 +8,25 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from anthropic import AsyncAnthropic
 from keyring.errors import KeyringError
 from rich.console import Console
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
-from pydantic_ai.models.openai import OpenAIResponsesModel
+from pydantic_ai.models.anthropic import AnthropicModel
+from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+from pydantic_ai.models.openrouter import OpenRouterModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers import Provider
 from pydantic_ai_pax.builtin_plugins.web.menu_forms import menu_info, run_action
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference, save_key
-from pydantic_ai_pax.config.credential_store import save_codex_credentials
+from pydantic_ai_pax.config.credential_store import save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import key_profiles
+from pydantic_ai_pax.models import compatible, key_profiles, openrouter
+from pydantic_ai_pax.models.connections import save_token_connection
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm
 from pydantic_ai_pax.models.profiles import KEY_NAME
 from pydantic_ai_pax.models.resolver import ModelResolver
@@ -39,7 +43,7 @@ def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SettingsStore:
     """The environment's key, a saved `/keys` entry, and a `work` profile with a key of its own."""
     monkeypatch.setenv('OPENAI_API_KEY', 'sk-env')
     save_key(name='TEAM_KEY', value='sk-team')
-    save_codex_credentials(account='openai@work', value=json.dumps({'token': 'sk-work'}))
+    save_credentials(account='openai@work', value=json.dumps({'token': 'sk-work'}))
     return SettingsStore(tmp_path / 'config.db')
 
 
@@ -78,7 +82,7 @@ async def test_models_that_take_their_key_elsewhere_fail_clearly(store: Settings
     models = resolver(store, {'single': ModelProvider(prefix='single', resolve=lambda name: TestModel())})
     store.save_chain(name='both', models=['openai:gpt-5', 'openai:gpt-4.1'])
     for name, provider in (
-        ('openrouter:openai/gpt-5', 'openrouter'),
+        ('github-copilot:gpt-5', 'github-copilot'),
         ('openai-codex:gpt-5', 'openai-codex'),
         ('snowflake:claude-sonnet-4-5', 'snowflake'),
         ('single:x', 'single'),
@@ -88,6 +92,81 @@ async def test_models_that_take_their_key_elsewhere_fail_clearly(store: Settings
         store.save_model_settings(name, {'api_key': 'TEAM_KEY'})
         with pytest.raises(UserError, match=f'{provider} takes no API key from /model settings'):
             await models.resolve(name)
+
+
+async def test_connection_models_accept_saved_api_key_in_model_settings(
+    store: SettingsStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OpenRouter and compatible servers accept per-model `/keys` overrides in `/model settings`."""
+    models = resolver(store)
+    monkeypatch.setenv('OPENROUTER_API_KEY', 'never-sent')
+    monkeypatch.setenv('OPENAI_API_KEY', 'never-sent')
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'never-sent')
+
+    # Unset row notes point to the connection or profile sign-in, never environment variables.
+    or_row = FieldMenu(ModelSettingsSource(store, 'openrouter:openai/gpt-5', offer_keys=True)).row_for('api_key')
+    assert or_row is not None and (or_row.choices, or_row.note) == (('TEAM_KEY',), 'from the openrouter connection')
+    oc_row = FieldMenu(ModelSettingsSource(store, 'openai-compatible:my/model', offer_keys=True)).row_for('api_key')
+    assert oc_row is not None and (oc_row.choices, oc_row.note) == (
+        ('TEAM_KEY',),
+        'from the openai-compatible connection',
+    )
+    ac_row = FieldMenu(ModelSettingsSource(store, 'anthropic-compatible:glm-5.3')).row_for('api_key')
+    assert ac_row is not None and ac_row.note == 'from the anthropic-compatible connection'
+    or_work_row = FieldMenu(ModelSettingsSource(store, 'openrouter@work:openai/gpt-5')).row_for('api_key')
+    assert or_work_row is not None and or_work_row.note == 'from the openrouter@work sign-in'
+
+    # OpenRouter with per-model api_key works even without a saved connection.
+    store.save_model_settings('openrouter:openai/gpt-5', {'api_key': 'TEAM_KEY'})
+    built_or = await models.resolve('openrouter:openai/gpt-5')
+    assert isinstance(built_or, OpenRouterModel) and built_or.client.api_key == 'sk-team'
+    # `@default` inherits the plain model's api_key.
+    default_or = FieldMenu(ModelSettingsSource(store, 'openrouter@default:openai/gpt-5')).row_for('api_key')
+    assert default_or is not None and default_or.note == 'from TEAM_KEY, saved for openrouter:openai/gpt-5'
+    built_or_default = await models.resolve('openrouter@default:openai/gpt-5')
+    assert isinstance(built_or_default, OpenRouterModel) and built_or_default.client.api_key == 'sk-team'
+
+    # OpenAI-compatible and Anthropic-compatible with both base_url + api_key work without a saved connection.
+    store.save_model_settings(
+        'openai-compatible:my/model', {'base_url': 'https://lab.example/v1', 'api_key': 'TEAM_KEY'}
+    )
+    built_oc = await models.resolve('openai-compatible:my/model')
+    assert isinstance(built_oc, OpenAIChatModel)
+    assert (
+        built_oc.client.api_key == 'sk-team' and str(built_oc.client.base_url).rstrip('/') == 'https://lab.example/v1'
+    )
+
+    store.save_model_settings(
+        'anthropic-compatible:glm-5.3', {'base_url': 'https://lab.example/v1', 'api_key': 'TEAM_KEY'}
+    )
+    built_ac = await models.resolve('anthropic-compatible:glm-5.3')
+    assert isinstance(built_ac, AnthropicModel) and isinstance(built_ac.client, AsyncAnthropic)
+    assert built_ac.client.api_key == 'sk-team' and built_ac.base_url == 'https://lab.example'
+
+    # Compatible server with saved connection + api_key override uses connection URL and overridden key.
+    save_token_connection(
+        compatible.Connection(url='http://localhost:8000', token=KeyReference(name='TEAM_KEY')),
+        account='openai-compatible',
+    )
+    save_key(name='OTHER_KEY', value='sk-other')
+    store.save_model_settings('openai-compatible:served', {'api_key': 'OTHER_KEY'})
+    built_override = await models.resolve('openai-compatible:served')
+    assert isinstance(built_override, OpenAIChatModel)
+    assert built_override.client.api_key == 'sk-other'
+    assert str(built_override.client.base_url).rstrip('/') == 'http://localhost:8000/v1'
+
+    # Deprecated `vllm:` prefix accepts api_key too.
+    save_token_connection(compatible.Connection(url='http://vllm.local:8000'), account='vllm')
+    store.save_model_settings('vllm:llama', {'api_key': 'OTHER_KEY'})
+    built_vllm = await models.resolve('vllm:llama')
+    assert isinstance(built_vllm, OpenAIChatModel) and built_vllm.client.api_key == 'sk-other'
+
+    # Deleted key fails closed for both OpenRouter and compatible connections.
+    save_token_connection(openrouter.Connection(token=KeyReference(name='TEAM_KEY')), account='openrouter')
+    for model_name in ('openrouter:openai/gpt-5', 'openai-compatible:served'):
+        store.save_model_settings(model_name, {'api_key': 'GONE_KEY'})
+        with pytest.raises(UserError, match='Saved API key GONE_KEY is missing'):
+            await models.resolve(model_name)
 
 
 def test_the_row_offers_saved_keys_and_names_the_environment_key(
@@ -114,7 +193,7 @@ def test_the_row_offers_saved_keys_and_names_the_environment_key(
     monkeypatch.delenv('OPENAI_API_KEY')
     unset = FieldMenu(ModelSettingsSource(store, 'openai:gpt-4.1')).row_for('api_key')
     assert unset is not None and unset.note == ''
-    for name, settings_as in (('openrouter:openai/gpt-5', None), ('single:x', None), ('chain:both', 'openai:gpt-5')):
+    for name, settings_as in (('github-copilot:gpt-5', None), ('single:x', None), ('chain:both', 'openai:gpt-5')):
         assert FieldMenu(ModelSettingsSource(store, name, settings_as=settings_as)).row_for('api_key') is None
 
 
@@ -134,6 +213,7 @@ def test_each_provider_names_its_key_variable(monkeypatch: pytest.MonkeyPatch) -
     assert key_profiles.key_variables('google-cloud') == key_profiles.key_variables('litellm') == ()
     assert key_profiles.key_variables('cloudflare') == ('CLOUDFLARE_API_TOKEN',)
     assert key_profiles.key_variables('cloudflare-decisions') == ('CLOUDFLARE_API_TOKEN',)
+    assert key_profiles.key_variables('openrouter-decisions') == ('OPENROUTER_API_KEY',)
     assert [key_profiles.key_variables(provider) for provider in ('orcarouter', 'refuseless')] == [
         ('ORCAROUTER_API_KEY',),
         ('REFUSELESS_API_KEY',),

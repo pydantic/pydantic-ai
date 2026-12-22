@@ -27,6 +27,7 @@ from pydantic_ai import (
     ModelResponseEndEvent,
     ModelResponseOrigin,
     ModelResponseStartEvent,
+    ModelSelectionContext,
     RequestUsage,
     RetryFeedbackPart,
     TextPart,
@@ -36,6 +37,9 @@ from pydantic_ai._run_context import RunContext
 from pydantic_ai.agent import Agent, capture_run_messages
 from pydantic_ai.capabilities import (
     CombinedCapability,
+    CompactionRequest,
+    CompactionResult,
+    SelectModel,
     ToolSearch,
     UseThreadExecutor,
 )
@@ -48,6 +52,7 @@ from pydantic_ai.capabilities.abstract import (
     WrapToolValidateHandler,
 )
 from pydantic_ai.capabilities.hooks import Hooks
+from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -88,7 +93,7 @@ from pydantic_ai.output import ToolOutput
 from pydantic_ai.result import FinalResult
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.tool_manager import ToolManager
-from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ExternalToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_graph import End
@@ -432,6 +437,224 @@ class TestModelRequestHooks:
         agent = Agent(FunctionModel(simple_model_function), capabilities=[ModifyResponseCap()])
         result = await agent.run('hello')
         assert result.output == 'modified by after hook'
+
+    @pytest.mark.parametrize('implementation', ['capability', 'Hooks', 'lowered'])
+    async def test_before_model_request_returning_none_raises_user_error(self, implementation: str):
+        capability: Any
+        if implementation in ('capability', 'lowered'):
+
+            class ReturnNoneCap(AbstractCapability[None]):
+                async def before_model_request(
+                    self, ctx: RunContext[None], request_context: ModelRequestContext
+                ) -> ModelRequestContext:
+                    return None  # pyright: ignore[reportReturnType]
+
+            capability = ReturnNoneCap()
+            if implementation == 'lowered':
+                capability = capability.with_authority('user')
+        else:
+            hooks = Hooks()
+
+            @hooks.on.before_model_request
+            async def _(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+                return None  # pyright: ignore[reportReturnType]
+
+            capability = hooks
+
+        agent = Agent(TestModel(), capabilities=[capability])
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('hello')
+        assert str(exc_info.value) == (
+            'A `before_model_request` hook returned `None` instead of a `ModelRequestContext`. '
+            'Return a `ModelRequestContext`.'
+        )
+
+    @pytest.mark.parametrize('implementation', ['capability', 'Hooks'])
+    @pytest.mark.parametrize('instrumented', [False, True])
+    async def test_after_model_request_returning_none_raises_user_error(self, implementation: str, instrumented: bool):
+        capability: Any
+        if implementation == 'capability':
+
+            class ReturnNoneCap(AbstractCapability[None]):
+                async def after_model_request(
+                    self,
+                    ctx: RunContext[None],
+                    *,
+                    request_context: ModelRequestContext,
+                    response: ModelResponse,
+                ) -> ModelResponse:
+                    return None  # pyright: ignore[reportReturnType]
+
+            capability = ReturnNoneCap()
+        else:
+            hooks = Hooks()
+
+            @hooks.on.after_model_request
+            async def _(
+                ctx: RunContext[Any],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                return None  # pyright: ignore[reportReturnType]
+
+            capability = hooks
+
+        agent = Agent(TestModel(), capabilities=[capability, *([Instrumentation()] if instrumented else [])])
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('hello')
+        assert str(exc_info.value) == (
+            'A `wrap_model_request` or `after_model_request` hook returned `None` instead of a `ModelResponse`. '
+            'Return a `ModelResponse`.'
+        )
+
+    async def test_after_model_request_none_mid_chain_replaced_by_later_hook_still_completes(self):
+        seen: list[ModelResponse | None] = []
+
+        class ReplaceResponseCap(AbstractCapability[Any]):
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse | None,
+            ) -> ModelResponse:
+                seen.append(response)
+                return make_text_response('replaced')
+
+        class ReturnNoneCap(AbstractCapability[Any]):
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                return None  # pyright: ignore[reportReturnType]
+
+        agent = Agent(FunctionModel(simple_model_function), capabilities=[ReplaceResponseCap(), ReturnNoneCap()])
+        result = await agent.run('hello')
+        assert seen == [None]
+        assert result.output == 'replaced'
+
+    @pytest.mark.parametrize('instrumented', [False, True])
+    async def test_outer_wrap_replacing_after_model_request_none_still_completes(self, instrumented: bool):
+        class OuterWrapReplacesCap(AbstractCapability[Any]):
+            async def wrap_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                handler: Any,
+            ) -> ModelResponse:
+                await handler(request_context)
+                return make_text_response('outer')
+
+        class ReturnNoneCap(AbstractCapability[Any]):
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                return None  # pyright: ignore[reportReturnType]
+
+        agent = Agent(
+            FunctionModel(simple_model_function),
+            capabilities=[OuterWrapReplacesCap(), ReturnNoneCap(), *([Instrumentation()] if instrumented else [])],
+        )
+        result = await agent.run('hello')
+        assert result.output == 'outer'
+
+    async def test_after_model_request_returning_none_raises_user_error_in_run_stream(self):
+        class ReturnNoneCap(AbstractCapability[Any]):
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                return None  # pyright: ignore[reportReturnType]
+
+        agent = Agent(
+            FunctionModel(simple_model_function, stream_function=simple_stream_function),
+            capabilities=[ReturnNoneCap()],
+        )
+        with pytest.raises(UserError) as exc_info:
+            async with agent.run_stream('hello') as stream:
+                await stream.get_output()
+        assert str(exc_info.value) == (
+            'A `wrap_model_request` or `after_model_request` hook returned `None` instead of a `ModelResponse`. '
+            'Return a `ModelResponse`.'
+        )
+
+    @pytest.mark.parametrize('streaming', [False, True])
+    @pytest.mark.parametrize('calls_handler', [False, True])
+    @pytest.mark.parametrize('instrumented', [False, True])
+    async def test_wrap_model_request_returning_none_raises_user_error(
+        self, streaming: bool, calls_handler: bool, instrumented: bool
+    ):
+        class ReturnNoneCap(AbstractCapability[Any]):
+            async def wrap_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                handler: Any,
+            ) -> ModelResponse:
+                if calls_handler:
+                    await handler(request_context)
+                return None  # pyright: ignore[reportReturnType]
+
+        model: Any = (
+            FunctionModel(simple_model_function, stream_function=simple_stream_function) if streaming else TestModel()
+        )
+        agent = Agent(model, capabilities=[ReturnNoneCap(), *([Instrumentation()] if instrumented else [])])
+        with pytest.raises(UserError) as exc_info:
+            if streaming:
+                async with agent.run_stream('hello') as stream:
+                    await stream.get_output()
+            else:
+                await agent.run('hello')
+        assert str(exc_info.value) == (
+            'A `wrap_model_request` or `after_model_request` hook returned `None` instead of a `ModelResponse`. '
+            'Return a `ModelResponse`.'
+        )
+
+    async def test_wrap_model_request_returning_none_in_compact_history_still_completes(self):
+        """A compaction run discards the response, so a `wrap_model_request` returning `None` there completes."""
+
+        class CompactAndReturnNone(AbstractCapability[Any]):
+            async def compact_history(
+                self, ctx: RunContext[Any], request: CompactionRequest
+            ) -> CompactionResult | None:
+                raise NotImplementedError
+
+            async def wrap_model_request(
+                self,
+                ctx: RunContext[Any],
+                *,
+                request_context: ModelRequestContext,
+                handler: Any,
+            ) -> ModelResponse:
+                return None  # pyright: ignore[reportReturnType]
+
+        agent = Agent(TestModel(), capabilities=[CompactAndReturnNone()])
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('hi')]),
+            ModelResponse(parts=[TextPart('hello')]),
+            ModelRequest(parts=[UserPromptPart('next')]),
+        ]
+        compacted = await agent.compact_history(history)
+        # The hook never called its handler, so nothing compacted and the history is as given.
+        assert compacted.compactions == []
+        assert [type(message).__name__ for message in compacted.all_messages()] == [
+            'ModelRequest',
+            'ModelResponse',
+            'ModelRequest',
+        ]
 
     async def test_after_model_request_sees_the_settings_before_model_request_set(self):
         """`ctx.model_settings` in `after_model_request` is what a `before_model_request` hook set, as the model got."""
@@ -1719,6 +1942,150 @@ class TestStreamingHooks:
         async with agent.run_stream('hello') as stream:
             await stream.get_output()
         assert 'after_model_request' in cap.log
+
+    async def test_interrupted_stream_response_is_not_acted_on_when_resumed(self):
+        """A resumed run doesn't act on a response `after_model_request` never saw.
+
+        A stream cut off by an error records its response as `'interrupted'` without running the hooks. A run
+        resumed with no new prompt keeps that response for its history and billing, closes out its tool call, and
+        sends a request after it, so the call never runs unchecked.
+
+        A unit test rather than a VCR test: resuming from history is framework-internal, so there is no provider
+        request to record, and a `FunctionModel` stream that raises stands in for the cut-off response.
+        """
+        tools_run: list[str] = []
+
+        async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            yield {0: DeltaToolCall(name='do_work', json_args='{}', tool_call_id='call-1')}
+            raise RuntimeError('stream broke')
+
+        agent = Agent(FunctionModel(simple_model_function, stream_function=stream_function))
+
+        @agent.tool_plain
+        def do_work() -> str:  # pragma: no cover
+            tools_run.append('do_work')
+            return 'worked'
+
+        with capture_run_messages() as messages:
+            with pytest.raises(RuntimeError, match='stream broke'):
+                async with agent.run_stream('go') as result:
+                    await result.get_output()  # pragma: no cover
+
+        assert isinstance(messages[-1], ModelResponse)
+        assert messages[-1].state == 'interrupted'
+        assert tools_run == []
+
+        # Any results raise, empty ones and ones for other calls too: resuming with them would act on the response.
+        for results in (
+            DeferredToolResults(approvals={'call-1': True}),
+            DeferredToolResults(),
+            DeferredToolResults(approvals={'other-call': True}),
+        ):
+            with pytest.raises(UserError, match='cut off before its checks ran'):
+                await agent.run(message_history=messages, deferred_tool_results=results)
+        assert tools_run == []
+
+        result = await agent.run(message_history=messages)
+        assert tools_run == []
+        assert result.output == 'response from model'
+        assert result.all_messages()[2] == snapshot(
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='do_work',
+                        content='The tool call was interrupted before a result was produced.',
+                        tool_call_id='call-1',
+                        metadata={'pydantic_ai_synthesized_tool_return': True},
+                        timestamp=IsDatetime(),
+                        outcome='interrupted',
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            )
+        )
+
+    async def test_model_selection_on_resume_sees_the_interrupted_calls_closed_out(self):
+        """A resumed run's model selection sees the history the run sends: the unchecked calls closed out, not pending.
+
+        A unit test rather than a VCR test: model selection previews framework-internal history, so there is no
+        provider request to record, and a `FunctionModel` stream that raises stands in for the cut-off response.
+        """
+        sent: list[list[ModelMessage]] = []
+
+        async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            yield {0: DeltaToolCall(name='do_work', json_args='{}', tool_call_id='call-1')}
+            raise RuntimeError('stream broke')
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(list(messages))
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(respond, stream_function=stream_function))
+
+        @agent.tool_plain
+        def do_work() -> str:  # pragma: no cover
+            return 'worked'
+
+        with capture_run_messages() as messages:
+            with pytest.raises(RuntimeError, match='stream broke'):
+                async with agent.run_stream('go') as result:
+                    await result.get_output()  # pragma: no cover
+
+        selected: list[list[ModelMessage]] = []
+
+        def select(ctx: ModelSelectionContext[object]) -> Model:
+            selected.append(list(ctx.messages))
+            return FunctionModel(respond)
+
+        await agent.run(message_history=messages, capabilities=[SelectModel(select)])
+
+        [selection_messages] = selected
+        closing = selection_messages[-1]
+        assert isinstance(closing, ModelRequest)
+        assert [(part.tool_call_id, part.outcome) for part in closing.parts if isinstance(part, ToolReturnPart)] == [
+            ('call-1', 'interrupted')
+        ]
+        assert [part.tool_call_id for part in sent[0][-1].parts if isinstance(part, ToolReturnPart)] == ['call-1']
+
+    async def test_interrupted_text_response_is_not_taken_as_output_when_resumed(self):
+        """A resumed run doesn't take a cut-off text response as its output: it asks the model again.
+
+        With no prompt, no instructions and no tool call to close out, the request after the unchecked text is empty,
+        so the model sees the conversation end on that text.
+
+        A unit test rather than a VCR test: resuming from history is framework-internal, so there is no provider
+        request to record, and a `FunctionModel` stream that raises stands in for the cut-off response.
+        """
+        requests_seen: list[list[ModelMessage]] = []
+
+        async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'A partial ans'
+            raise RuntimeError('stream broke')
+
+        def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            requests_seen.append(messages)
+            return ModelResponse(parts=[TextPart('A complete answer.')])
+
+        agent = Agent(FunctionModel(model_function, stream_function=stream_function))
+
+        with capture_run_messages() as messages:
+            with pytest.raises(RuntimeError, match='stream broke'):
+                async with agent.run_stream('go') as result:
+                    await result.get_output()
+
+        assert isinstance(messages[-1], ModelResponse)
+        assert messages[-1].state == 'interrupted'
+
+        result = await agent.run(message_history=messages)
+        assert result.output == 'A complete answer.'
+        [sent] = requests_seen
+        cut_off, after = sent[-2:]
+        assert isinstance(cut_off, ModelResponse)
+        assert (cut_off.state, cut_off.parts) == ('interrupted', [TextPart('A partial ans')])
+        assert isinstance(after, ModelRequest)
+        assert after.parts == []
 
 
 class TestWrapRunEventStream:

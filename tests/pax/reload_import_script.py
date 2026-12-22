@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 import pydantic_ai_pax
-from pydantic_ai_pax.runtime.reloading import reload_clai
+from pydantic_ai_pax.runtime.reloading import reload_pax
 
 
 def conditional_source(mode: str) -> str:
@@ -145,7 +145,7 @@ def main(root: Path, mode: str) -> None:
     if mode in ('import_error', 'build_error', 'cycle', 'syntax', 'invalid_guard'):
         expected = {'cycle': CycleError, 'syntax': SyntaxError, 'invalid_guard': TypeError}.get(mode, RuntimeError)
         with pytest.raises(expected):
-            reload_clai(build)
+            reload_pax(build)
         assert vars(consumer) == original_consumer
         assert vars(provider) == original_provider
         assert 'pydantic_ai_pax.reload_bridge' not in sys.modules
@@ -154,7 +154,7 @@ def main(root: Path, mode: str) -> None:
         provider_path.write_text("NEW = 'new'\n")
         consumer_path.write_text(new_consumer)
 
-    assert reload_clai(lambda: consumer.VALUE) == 'new'
+    assert reload_pax(lambda: consumer.VALUE) == 'new'
     assert sys.modules['pydantic_ai_pax.reload_consumer'] is consumer
     assert sys.modules['pydantic_ai_pax.reload_provider'] is provider
     assert 'pydantic_ai_pax.unused' not in sys.modules

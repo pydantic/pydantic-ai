@@ -56,6 +56,8 @@ class Client:
     queue: asyncio.Queue[str] = field(default_factory=asyncio.Queue[str])
     watching: set[str] | None = None
     """Conversation IDs; `None` until it sends `watch`, meaning the default session."""
+    shown: str | None = None
+    """The conversation it shows, the first it watches, which archiving and deleting refuse."""
     unwatch: dict[str, Callable[[], None]] = field(default_factory=dict[str, Callable[[], None]])
     """What stops counting it as a watcher of each live session it watches, by `LiveSession.id`."""
 
@@ -102,6 +104,8 @@ class Hub:
             if client.watching is not None and old in client.watching:
                 client.watching.discard(old)
                 client.watching.add(new)
+            if client.shown == old:
+                client.shown = new
 
     def send(self, clients: Iterable[Client], text: str) -> None:
         """Queue `text` for `clients`; one too far behind is dropped and told to reconnect."""

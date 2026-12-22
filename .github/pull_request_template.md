@@ -8,6 +8,9 @@
 <!-- and assigned to you. Unassigned PRs may be auto-closed. -->
 <!-- Trivial fixes (typos, broken links, small doc improvements) don't need an issue. -->
 
+<!-- Below the issue link, write the PR's opening explanation. -->
+<!-- State what this PR changes, then why: the problem or issue it solves. -->
+
 <!-- For a version-policy-permitted compatibility impact, add the `compatibility impact` label -->
 <!-- and place this warning immediately after the PR's opening explanation: -->
 <!-- > [!WARNING] -->

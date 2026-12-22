@@ -14,7 +14,7 @@ from pydantic_ai.capabilities import (
     LocalWorkspace,
     WrapperCapability,
 )
-from pydantic_ai.exceptions import UsageLimitExceeded
+from pydantic_ai.exceptions import RequestLimitApproachingWarning, UsageLimitExceeded
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -37,6 +37,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.session import Session
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
+from tests.pax.function_models import without_working_directory
 
 
 @dataclass
@@ -71,7 +72,7 @@ def _busy_model(sent: list[Sent], tool: str, *, calls: int = 100) -> FunctionMod
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         # Request-scoped prompts are in the request just sent only.
-        sent.append(_sent(messages[-1], info))
+        sent.append(_sent(without_working_directory(messages[-1:])[0], info))
         if sent[-1].tool_choice == 'none' or len(sent) > calls:
             yield 'what I found so far'
         else:
@@ -151,9 +152,16 @@ async def test_session_follows_a_changed_request_limit() -> None:
 
 
 async def test_no_usage_limits_add_nothing() -> None:
-    """A host that passes no `usage_limits` still has its turn stopped by core's default limit, as before."""
+    """A host that passes no `usage_limits` still has its turn stopped by core's default limit, as before.
+
+    Core warns as the turn nears that limit, which says nothing about Pax: the warning is pinned only so the turn
+    can reach the limit.
+    """
     sent: list[Sent] = []
-    with pytest.raises(UsageLimitExceeded):
+    with (
+        pytest.warns(RequestLimitApproachingWarning, match='about to make model request 40 of the 50'),
+        pytest.raises(UsageLimitExceeded),
+    ):
         await Session(_busy_agent(sent), deps=None).prompt('look around')
     assert len(sent) == UsageLimits().request_limit
     assert all(request.notes == [] and request.tool_choice is None for request in sent)

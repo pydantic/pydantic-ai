@@ -428,6 +428,18 @@ async def test_batch_rejects_a_workload_identity() -> None:
         await model.batch_encode(_request())
 
 
+async def test_batch_group_follows_the_http_client_headers() -> None:
+    async def group(**headers: str) -> str:
+        client = AsyncOpenAI(api_key='placeholder', http_client=httpx2.AsyncClient(headers=headers))
+        model = OpenAIResponsesModel('gpt-4.1-nano', provider=OpenAIProvider(openai_client=client))
+        return (await model.batch_encode(_request())).group
+
+    first = await group(**{'x-routing': 'a'})
+    assert first != await group(**{'x-routing': 'b'})
+    assert first == await group(**{'X-Routing': 'a'})
+    assert first != await group()
+
+
 async def test_batch_rejects_an_http_client_auth() -> None:
     """An HTTP client's `auth` can send any credential, which the client's headers don't show, so its group can't either."""
     client = AsyncOpenAI(api_key='placeholder', http_client=httpx2.AsyncClient(auth=('tenant-a', 'secret')))
