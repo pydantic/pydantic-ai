@@ -1248,6 +1248,7 @@ async def test_consecutive_wake_cap_run_depth_and_late_socket_messages(tmp_path:
 
         await receiver.on_turn_start(TurnStart(text='', automated=True))
         await receiver_agent.run('automated turn does not reset cap', conversation_id='receiver')
+        assert (await ep_sender.send('receiver', 'idle-after-automated', idempotency_key='k-auto')).status == 'queued'
         assert len(wakes) == wakes_at_cap
 
         await receiver.on_turn_start(TurnStart(text='hi', automated=False))

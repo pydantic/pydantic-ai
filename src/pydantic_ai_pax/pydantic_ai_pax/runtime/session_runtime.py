@@ -16,7 +16,7 @@ from contextlib import (
 from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from pathlib import Path
-from typing import Generic, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
+from typing import Generic, TypeAlias, TypeVar, cast
 
 from anyio import (
     CancelScope,
@@ -58,6 +58,7 @@ from pydantic_ai_harness.plan_mode import plan_approval_ask
 from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_harness.sub_agents import DelegationTask, SubAgents, TaskQuestionAskedEvent
+from pydantic_ai_pax.builtin_plugins import peers as _peers_plugin
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import TerminalAnswerer, terminal_plan_approver
 from pydantic_ai_pax.builtin_plugins.coder import CoderSettings, operator_paths
 from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE
@@ -1191,12 +1192,6 @@ class Inbox:
         return self.texts.popleft()
 
 
-@runtime_checkable
-class _HasProtectedGlobs(Protocol):
-    @property
-    def protected_globs(self) -> tuple[str, ...]: ...
-
-
 @dataclass(kw_only=True)
 class SessionRuntime(Generic[DepsT, OutputT]):
     """One live session and its prompt loop; one turn is one `TurnStart`, one agent run, one `TurnEnd`.
@@ -1631,11 +1626,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._permissions = perms[0]
 
     def _sync_peer_protected_paths(self) -> None:
-        """Include any custom storage globs from a loaded `peers` plugin in `protected_paths`."""
+        """Include any custom storage globs from the built-in `peers` plugin in `protected_paths`."""
         extra = [
             glob_pattern
             for plugin in self.loader.loaded_plugins()
-            if isinstance(plugin, _HasProtectedGlobs)
+            if isinstance(plugin, _peers_plugin.PeersPlugin)
             for glob_pattern in plugin.protected_globs
         ]
         if extra:
@@ -2395,7 +2390,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def _show_status_segments(self) -> None:
         """Paint the status segments of the plugins loaded now."""
         self.status.status_segments = tuple(self.loader.status_segments())
-        self._sync_peer_protected_paths()
 
     def _live_segment(self) -> str:
         """How many sessions are live in this Pax, and how many other ones wait on the user."""
