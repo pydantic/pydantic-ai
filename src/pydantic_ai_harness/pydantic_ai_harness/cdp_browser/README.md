@@ -183,8 +183,10 @@ caps every call (the model can ask for fewer steps, not more). Every model reque
 limits; the drive stops as `stuck` when the limit leaves no room for another request plus the outer model's request to
 read the report.
 
-Page text and control labels are untrusted. Instructions tell driver models to treat them as data, but a page can still
-influence what they pick.
+Page text and control labels are untrusted. The decision and tiebreak models pick from choices that name a control
+only by its number (`Click element 3`), so page text stays out of their output schema; each control's label, nearby
+text, value, and options are in the page data under that name. Instructions tell driver models to treat that data as
+data, but a page can still influence what they pick.
 
 ## Overlay
 
