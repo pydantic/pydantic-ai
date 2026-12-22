@@ -7,6 +7,7 @@ agent run (e.g. the path-traversal guard on `FileStepStore`).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sqlite3
@@ -84,7 +85,7 @@ def build_run_context(
     conversation_id: str | None = None,
     messages: list[ModelMessage] | None = None,
 ) -> RunContext[Any]:
-    """Fabricate a minimal `RunContext` for direct hook invocation."""
+    """Fabricate a minimal `RunContext` for direct hook invocation, with the capability state a run holds."""
     return RunContext[Any](
         deps=deps,
         model=TestModel(),
@@ -94,7 +95,7 @@ def build_run_context(
         run_step=run_step,
         run_id=run_id,
         conversation_id=conversation_id,
-    )
+    ).with_capability_state()
 
 
 def make_simple_agent(capabilities: list[Any]) -> Agent[object, str]:
@@ -1975,7 +1976,7 @@ class TestOnRunErrorSnapshot:
     async def test_on_run_error_without_stashed_history_saves_nothing(self) -> None:
         """Direct-hook: no node boundary reached -> no snapshot, `run_failed` still emitted.
 
-        Covers the `stashed is None` branch -- `on_run_error` invoked before any
+        Covers the branch with no stashed history -- `on_run_error` invoked before any
         `after_node_run` stashed the live history.
         """
         store = InMemoryStepStore()
@@ -2934,6 +2935,40 @@ class TestLiveHistoryInvariant:
         assert isinstance(snap.messages[-1], ModelRequest)
         assert any(
             isinstance(part, ToolReturnPart) and part.tool_call_id == 'lookup-1' for part in snap.messages[-1].parts
+        )
+
+    async def test_rescue_when_each_node_runs_in_its_own_task(self) -> None:
+        """The stash is held by the run, so a node driven from another task still leaves it for `on_run_error`.
+
+        A context variable set in a task's `after_node_run` doesn't reach the task that later fails, which left the
+        error path with nothing to save.
+        """
+        store = InMemoryStepStore()
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not any(isinstance(m, ModelResponse) for m in messages):
+                return ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id='lookup-1')])
+            raise RuntimeError('provider down on request 2')
+
+        agent: Agent[object, str] = Agent(FunctionModel(model), capabilities=[StepPersistence(store=store)])
+
+        @agent.tool_plain
+        def lookup() -> str:
+            return 'ok'
+
+        with pytest.raises(RuntimeError, match='provider down on request 2'):
+            async with agent.iter('go', run_id='per-task') as run:
+                node: Any = run.next_node
+                while True:
+                    node = await asyncio.create_task(run.next(node))
+
+        snapshots = await store.list_snapshots(run_id='per-task', include_interrupted=True)
+        # The settled `CallToolsNode` save, then the error path's save of the request it failed on, which
+        # `_prepare_request` stamped after the boundary.
+        assert [snapshot.state for snapshot in snapshots] == ['complete', 'complete']
+        assert any(
+            isinstance(part, ToolReturnPart) and part.tool_call_id == 'lookup-1'
+            for part in snapshots[-1].messages[-1].parts
         )
 
 
