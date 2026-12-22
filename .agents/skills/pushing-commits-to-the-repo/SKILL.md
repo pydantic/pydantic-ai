@@ -572,6 +572,7 @@ before every push: the merge queue tests the PR against the current target branc
    douwebot review is only a note, since only you can judge it obviously trivial. A bot's standing request for
    changes (`bot_changes`) clears once you have handled every finding and dismissed it with
    [`dismiss-addressed-bot-review`](dismiss-addressed-bot-review) (step 4).
+   A douwebot request clears only when a maintainer dismisses it, or an agent dismisses it with the helper's `--decision-url` flag (step 4).
    It lists every review body and top-level comment with content, APPROVED reviews included, until you
    acknowledge each one after handling it: `pr-readiness ack <pr> <id>...`. Acknowledgements are local, not GitHub replies,
    and are bound to the body read: an edited body is listed again.
@@ -696,7 +697,7 @@ before every push: the merge queue tests the PR against the current target branc
    ```
 
    The final flag attests that you assessed every blocker, including review-body findings.
-   The helper rejects human verdicts, unresolved threads involving that bot, and changed or closed heads.
+   The helper rejects human verdicts, unresolved threads involving that bot, a douwebot verdict without `--decision-url`, and changed or closed heads.
    Multiple workflows share a bot account; identify the review by its body and originating run.
    Read the resulting PR review state; another active request may still block review eligibility.
    If dismissal fails, report the actual error and leave that close-out item pending.
