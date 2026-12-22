@@ -7,6 +7,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
+from pydantic import TypeAdapter
+from typing_extensions import TypedDict
+
 from pydantic_ai._framing import resembles_frame
 from pydantic_ai.capabilities import AbstractCapability, on_event
 from pydantic_ai.exceptions import UserError
@@ -30,6 +33,16 @@ _CONVERSATIONS_KEPT = 1024
 
 _KEY = 'stale_files'
 """The key `ReportStaleFiles` states its `StaleFilesState` under."""
+
+
+class _Stated(TypedDict):
+    """The `value` of a `StaleFilesState`'s content."""
+
+    changed: list[str]
+    deleted: list[str]
+
+
+_STATED = TypeAdapter(_Stated)
 
 
 class StaleFilesState(
@@ -96,7 +109,9 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
     `max_checked_bytes`, keeps how it was last found and is checked again on the next request.
 
     Observations are kept per conversation, in memory on the instance the agent was built with, so a run
-    continued from an earlier run's `message_history` hears about changes made between the runs.
+    continued from an earlier run's `message_history` hears about changes made between the runs. A run without
+    records of the files its history states as stale, such as one in a new process, keeps them stated until the
+    model reads or writes them again.
 
     ```python
     from pydantic_ai import Agent
@@ -184,9 +199,36 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
                 changed.append(path)
             elif reported == 'deleted':
                 deleted.append(path)
+        carried_changed, carried_deleted = await self._unrecorded_stated(ctx)
+        changed += carried_changed
+        deleted += carried_deleted
         if not (changed or deleted):
             return {_KEY: None}
         return {_KEY: await self._statement(ctx.workspace, changed, deleted)}
+
+    async def _unrecorded_stated(self, ctx: RunContext[AgentDepsT]) -> tuple[list[str], list[str]]:
+        """The changed and deleted files the history states as stale that this instance has no record of.
+
+        A run in a new process or instance, or one whose records were evicted, keeps them stated rather than telling
+        the model they're fresh: only a file this instance checked or saw read again is withdrawn.
+        """
+        previous = StaleFilesState.current(ctx.messages, _KEY)
+        if previous is None:
+            return [], []
+        content = previous.content
+        assert isinstance(content, StructuredContent), 'a `StaleFilesState` states a `StructuredContent`'
+        stated = _STATED.validate_python(content.value)
+        changed = await self._unrecorded(ctx.workspace, stated['changed'])
+        return changed, await self._unrecorded(ctx.workspace, stated['deleted'])
+
+    async def _unrecorded(self, workspace: Workspace, names: list[str]) -> list[str]:
+        """The paths named by `names`, as the file tools take them, that this instance has no record of here."""
+        paths = [await workspace.resolve(name) for name in names]
+        return [
+            path
+            for path in paths
+            if (observation := self._observations.get(path)) is None or observation.workspace != workspace.ref
+        ]
 
     async def _check(
         self, workspace: Workspace, path: str, observation: _Observation, budget: int

@@ -614,6 +614,23 @@ Changed:
         assert isinstance(current.content, StructuredContent)
         assert current.content.value == {'changed': ['config.py'], 'deleted': []}
 
+    async def test_a_fresh_instance_keeps_the_stated_files_until_it_sees_them_read(self, tmp_path: Path) -> None:
+        """A conversation continued in a new process or instance has no records, which doesn't make files fresh."""
+        config = tmp_path / 'config.py'
+        config.write_text('A = 1\n')
+        first_agent = _agent(tmp_path, (None, _read('config.py')), (None, 'done'), (None, 'done again'))
+        first = await first_agent.run('go')
+        config.write_text('A = 2\n')
+        second = await first_agent.run('again', message_history=first.all_messages())
+        restarted = _agent(
+            tmp_path, *((None, 'unused') for _ in range(3)), (None, 'still'), (None, _read('config.py')), (None, 'done')
+        )
+        third = await restarted.run('and again', message_history=second.all_messages())
+        assert StaleFilesState.current(third.all_messages(), 'stale_files') is not None
+        # Only the re-read, which the new instance saw, withdraws the statement.
+        result = await restarted.run('read it', message_history=third.all_messages())
+        assert _notices(result.all_messages()) == [[], [], [f'{CHANGED}\n- `config.py`'], [], [], [None]]
+
     async def test_stale_files_are_stated_again_after_a_compaction(self, tmp_path: Path) -> None:
         @dataclass
         class CompactOnce(AbstractCapability[None]):
