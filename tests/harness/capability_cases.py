@@ -60,6 +60,7 @@ from pydantic_ai_harness import (
     FallbackCompaction,
     FileSystem,
     FirecrawlSearch,
+    Freehand,
     Goal,
     Grain,
     InContextCompaction,
@@ -206,6 +207,13 @@ _NESTED_AUTHORITY_PATCH_STEP = 'DBOS.patch-pydantic_ai_harness:repo_context_nest
 """The DBOS patch step that gates `RepoContext`'s nested-file authority, which a durable run records."""
 
 _NESTED_AUTHORITY_PATCH_UNIT = 'pydantic_ai:patch:pydantic_ai_harness:repo_context_nested_file_authority'
+"""The step AWS Lambda, Absurd and pgtask record the same patch as."""
+
+_GITMODULES_PATCH_STEP = 'DBOS.patch-pydantic_ai_harness:repo_context_gitmodules_submodules'
+"""The DBOS patch step that gates `RepoContext`'s read of the working directory's `.gitmodules`, asked right after
+the nested-file authority patch."""
+
+_GITMODULES_PATCH_UNIT = 'pydantic_ai:patch:pydantic_ai_harness:repo_context_gitmodules_submodules'
 """The step AWS Lambda, Absurd and pgtask record the same patch as."""
 
 
@@ -1199,9 +1207,11 @@ CASES: dict[str, CapabilityCase] = {
             'than merging'
         )
     ),
-    '_DefaultCaching': CapabilityCase(Anonymous('Coder-local caching default; it yields to any `cache` already set')),
+    '_DefaultCaching': CapabilityCase(
+        Anonymous('Coding-harness caching default; it yields to any `cache` already set')
+    ),
     '_SetToolStrict': CapabilityCase(
-        Anonymous('Coder-local strict default; it only fills a `strict` still unset, so the first wins')
+        Anonymous('Coding-harness strict default; it only fills a `strict` still unset, so the first wins')
     ),
     '_ReportExhaustedRetries': CapabilityCase(
         Anonymous(
@@ -1216,7 +1226,7 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             streams=True,
             # The bundled `Skills` asks its replay patches, which DBOS records as steps, before its workspace calls,
-            # and `RepoContext` asks its own after the first three workspace calls.
+            # and `RepoContext` asks its own two after the first three workspace calls, then reads `.gitmodules`.
             # `shell` runs in the workflow, so it emits its output once the command ends rather than polling it beside
             # the launcher, which would record a timing-dependent number of steps (#18452).
             dbos=(
@@ -1224,17 +1234,18 @@ CASES: dict[str, CapabilityCase] = {
                 SKILLS_NAME_CLASH_STEP,
                 *_workspace_steps(3),
                 _NESTED_AUTHORITY_PATCH_STEP,
-                *_workspace_steps(52),
+                _GITMODULES_PATCH_STEP,
+                *_workspace_steps(53),
             ),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
             temporal=(
-                *('capability__workspace__call',) * 30,
+                *('capability__workspace__call',) * 31,
                 'toolset__file_system__call_tool',
                 *('capability__workspace__call',) * 4,
                 'toolset__shell__call_tool',
             ),
             prefect=(
-                *('Capability: workspace.call',) * 9,
+                *('Capability: workspace.call',) * 10,
                 'Call Tool: write_file',
                 *('Capability: workspace.call',) * 4,
                 'Call Tool: edit_file',
@@ -1248,7 +1259,8 @@ CASES: dict[str, CapabilityCase] = {
                 LAMBDA_SKILLS_NAME_CLASH_STEP,
                 *('capability__workspace.call',) * 3,
                 _NESTED_AUTHORITY_PATCH_UNIT,
-                *('capability__workspace.call',) * 6,
+                _GITMODULES_PATCH_UNIT,
+                *('capability__workspace.call',) * 7,
                 'function_toolset__file_system.call_tool:write_file',
                 *('capability__workspace.call',) * 4,
                 'function_toolset__file_system.call_tool:edit_file',
@@ -1262,7 +1274,8 @@ CASES: dict[str, CapabilityCase] = {
                 LAMBDA_SKILLS_NAME_CLASH_STEP,
                 *('capability__workspace.call',) * 3,
                 _NESTED_AUTHORITY_PATCH_UNIT,
-                *('capability__workspace.call',) * 6,
+                _GITMODULES_PATCH_UNIT,
+                *('capability__workspace.call',) * 7,
                 'function_toolset__file_system.call_tool:write_file',
                 *('capability__workspace.call',) * 4,
                 'function_toolset__file_system.call_tool:edit_file',
@@ -1276,7 +1289,8 @@ CASES: dict[str, CapabilityCase] = {
                 LAMBDA_SKILLS_NAME_CLASH_STEP,
                 *('capability__workspace.call',) * 3,
                 _NESTED_AUTHORITY_PATCH_UNIT,
-                *('capability__workspace.call',) * 6,
+                _GITMODULES_PATCH_UNIT,
+                *('capability__workspace.call',) * 7,
                 'function_toolset__file_system.call_tool:write_file',
                 *('capability__workspace.call',) * 4,
                 'function_toolset__file_system.call_tool:edit_file',
@@ -1284,6 +1298,96 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 4,
                 'function_toolset__shell.call_tool:shell',
+            ),
+        ),
+    ),
+    '_FreehandToolOutputs': CapabilityCase(
+        Anonymous('Freehand-local spill policy composes with standalone output policies')
+    ),
+    '_FreehandGuidance': CapabilityCase(
+        Rejected(
+            'Freehand-local guidance; its `freehand_instructions` id is set per instance, so a second copy raises '
+            'rather than merging'
+        )
+    ),
+    '_EditableTranscript': CapabilityCase(
+        Anonymous('Freehand-local workspace transcript sync; each Freehand instance manages its own path')
+    ),
+    '_TurnMeter': CapabilityCase(Anonymous('Freehand-local per-turn status meter; a hook that composes')),
+    'Freehand': CapabilityCase(
+        Anonymous('a packaged harness; composing two is composing their members'),
+        build=_workspace(Freehand),
+        calls=CALLS['Freehand'],
+        moves_cache_prefix=REQUEST_SCOPED_PROMPT_DROPPED,
+        streams=(
+            Stream('instructions', 'operator', 'operator', None),
+            Stream('tool_definitions', 'operator', 'operator', None),
+            Stream('tool_returns', 'tool-result', 'none', None),
+            # Per-turn `FreehandMeterPart` and `FreehandTranscriptNotePart` status notices.
+            Stream('capability_parts', 'operator', 'operator', None),
+            # New or modified user-turn entries adopted from a workspace-edited `transcript.json`.
+            Stream(
+                'capability_parts',
+                'model',
+                'none',
+                None,
+                unsent='the public calls run a shell command without editing `transcript.json`',
+            ),
+        ),
+        durable_steps=DurableSteps(
+            dbos=(
+                'capability__workspace.call',
+                'capability__freehand_transcript.write_transcript',
+                *_workspace_steps(16),
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+            ),
+            temporal=(
+                'capability__workspace__call',
+                'capability__freehand_transcript__write_transcript',
+                'toolset__shell__call_tool',
+                'capability__freehand_transcript__read_transcript',
+                'capability__freehand_transcript__write_transcript',
+                'capability__freehand_transcript__read_transcript',
+                'capability__freehand_transcript__write_transcript',
+            ),
+            prefect=(
+                'Capability: workspace.call',
+                'Capability: freehand_transcript.write_transcript',
+                'Call Tool: shell',
+                'Capability: freehand_transcript.read_transcript',
+                'Capability: freehand_transcript.write_transcript',
+                'Capability: freehand_transcript.read_transcript',
+                'Capability: freehand_transcript.write_transcript',
+            ),
+            aws_lambda=(
+                'capability__workspace.call',
+                'capability__freehand_transcript.write_transcript',
+                'function_toolset__shell.call_tool:shell',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+            ),
+            absurd=(
+                'capability__workspace.call',
+                'capability__freehand_transcript.write_transcript',
+                'function_toolset__shell.call_tool:shell',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+            ),
+            pgtask=(
+                'capability__workspace.call',
+                'capability__freehand_transcript.write_transcript',
+                'function_toolset__shell.call_tool:shell',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
             ),
         ),
     ),
@@ -1541,40 +1645,48 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('one per workspace root'),
         build=_repo_context,
         calls=CALLS['RepoContext'],
-        # Not a measure of #14492 (capability instruction ids under Temporal): the calls only read files. The
-        # nested file costs a `realpath` of itself, the authority of the file it resolves to, and a `stat` of
-        # `src/.git` to tell a submodule or clone apart.
+        # Not a measure of #14492 (capability instruction ids under Temporal): the calls only read files. The run
+        # reads the working directory's `.gitmodules` once, and the nested file costs a `realpath` of itself, the
+        # authority of the file it resolves to, and a `stat` of `src/.git` to tell a submodule or clone apart.
         durable_steps=DurableSteps(
             streams=True,
-            dbos=('capability__workspace.call', _NESTED_AUTHORITY_PATCH_STEP, *_workspace_steps(29)),
+            dbos=(
+                'capability__workspace.call',
+                _NESTED_AUTHORITY_PATCH_STEP,
+                _GITMODULES_PATCH_STEP,
+                *_workspace_steps(30),
+            ),
             temporal=(
-                *('capability__workspace__call',) * 16,
+                *('capability__workspace__call',) * 17,
                 'toolset__file_system__call_tool',
                 *('capability__workspace__call',) * 10,
             ),
             prefect=(
-                *('Capability: workspace.call',) * 16,
+                *('Capability: workspace.call',) * 17,
                 'Call Tool: read_file',
                 *('Capability: workspace.call',) * 10,
             ),
             aws_lambda=(
                 'capability__workspace.call',
                 _NESTED_AUTHORITY_PATCH_UNIT,
-                *('capability__workspace.call',) * 15,
+                _GITMODULES_PATCH_UNIT,
+                *('capability__workspace.call',) * 16,
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 10,
             ),
             absurd=(
                 'capability__workspace.call',
                 _NESTED_AUTHORITY_PATCH_UNIT,
-                *('capability__workspace.call',) * 15,
+                _GITMODULES_PATCH_UNIT,
+                *('capability__workspace.call',) * 16,
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 10,
             ),
             pgtask=(
                 'capability__workspace.call',
                 _NESTED_AUTHORITY_PATCH_UNIT,
-                *('capability__workspace.call',) * 15,
+                _GITMODULES_PATCH_UNIT,
+                *('capability__workspace.call',) * 16,
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 10,
             ),
@@ -2187,7 +2299,25 @@ CASES: dict[str, CapabilityCase] = {
         ),
         calls=CALLS['CodeMode'],
         # Runs non-eager, as every durable engine turns eager execution off, so #14498 isn't measured here.
-        durable_steps=ECHO_STEPS,
+        # CodeMode asks its `tool_as_value` patch at the first catalog render, so engines that record a
+        # patch answer as a step list that marker first.
+        durable_steps=DurableSteps(
+            dbos=('DBOS.patch-pydantic_ai_harness.code_mode.tool_as_value',),
+            temporal=('toolset__echo__call_tool',),
+            prefect=('Call Tool: echo',),
+            aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai_harness.code_mode.tool_as_value',
+                'function_toolset__echo.call_tool:echo',
+            ),
+            absurd=(
+                'pydantic_ai:patch:pydantic_ai_harness.code_mode.tool_as_value',
+                'function_toolset__echo.call_tool:echo',
+            ),
+            pgtask=(
+                'pydantic_ai:patch:pydantic_ai_harness.code_mode.tool_as_value',
+                'function_toolset__echo.call_tool:echo',
+            ),
+        ),
     ),
     'IPythonCodeMode': CapabilityCase(
         Collides('`run_code` is reserved, so a second one is rejected by name'),

@@ -20,7 +20,7 @@ from pydantic_ai_harness.compaction._handler import (
     traced_compaction,
     with_part,
 )
-from pydantic_ai_harness.compaction._pinning import reinject_pinned
+from pydantic_ai_harness.compaction._pinning import keeps_latest, reinject_pinned
 from pydantic_ai_harness.compaction._receipts import (
     ReceiptInfo,
     discover_transcript_handle,
@@ -176,7 +176,11 @@ def _only_bookkeeping(message: ModelMessage, standing: list[SystemPromptPart]) -
 
 
 def _user_content(first: ModelRequest, standing: list[SystemPromptPart]) -> list[ModelMessage]:
-    """The first user message as it's kept after the note: without the standing prompt, notes and harness data."""
+    """The first user message as it's kept after the note: without the standing prompt, notes and harness data.
+
+    Nor a capability part that survives compaction: `reinject_pinned` adds the latest of its key again ahead of this
+    message, so one kept here would be an older one the model reads after it.
+    """
     parts = [
         part
         for part in first.parts
@@ -184,6 +188,7 @@ def _user_content(first: ModelRequest, standing: list[SystemPromptPart]) -> list
         and not isinstance(part, CompactionPart)
         and not is_receipt_part(part)
         and not is_harness_data(part)
+        and not keeps_latest(part)
     ]
     if len(parts) == len(first.parts):
         return [first]
