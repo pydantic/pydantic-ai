@@ -175,6 +175,7 @@ class TestRunHooks:
         assert 'after_run' in cap.log
 
     async def test_after_run_hook_returns_none_raises_user_error_naming_hook(self):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
         hooks = Hooks()
 
         @hooks.on.after_run
@@ -192,6 +193,7 @@ class TestRunHooks:
         )
 
     async def test_wrap_run_hook_returns_none_raises_user_error_naming_hook(self):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
         hooks = Hooks()
 
         @hooks.on.run
@@ -210,6 +212,7 @@ class TestRunHooks:
         )
 
     async def test_none_return_replaced_by_later_hook_does_not_raise(self):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
         hooks = Hooks()
         original_results: list[AgentRunResult[Any]] = []
 
@@ -229,6 +232,7 @@ class TestRunHooks:
         assert result is original_results[0]
 
     async def test_process_history_hook_returns_none_raises_user_error_naming_hook(self):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
         hooks = Hooks()
 
         @hooks.on.process_history
@@ -246,6 +250,8 @@ class TestRunHooks:
         )
 
     async def test_process_history_below_operator_returning_none_raises_user_error_naming_hook(self):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
+
         @dataclass
         class ReturnNoneHistoryCap(AbstractCapability[Any]):
             async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -3094,6 +3100,7 @@ class TestNodeRunHooks:
 
     @pytest.mark.parametrize('streaming', [False, True])
     async def test_after_node_run_hook_returns_none_raises_user_error_naming_hook(self, streaming: bool):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
 
         hooks = Hooks()
 
@@ -3130,6 +3137,7 @@ class TestNodeRunHooks:
 
     @pytest.mark.parametrize('streaming', [False, True])
     async def test_wrap_node_run_hook_returns_none_raises_user_error_naming_hook(self, streaming: bool):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
 
         hooks = Hooks()
 
@@ -3164,6 +3172,7 @@ class TestNodeRunHooks:
 
     @pytest.mark.parametrize('streaming', [False, True])
     async def test_before_node_run_hook_returns_none_raises_user_error_naming_hook(self, streaming: bool):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
         hooks = Hooks()
 
         @hooks.on.before_node_run
@@ -3185,6 +3194,8 @@ class TestNodeRunHooks:
         )
 
     async def test_outer_wrap_node_run_replacing_inner_none_still_completes(self):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
+
         @dataclass
         class ReturnNoneWrapCap(AbstractCapability[Any]):
             async def wrap_node_run(self, ctx: RunContext[Any], *, node: Any, handler: Any) -> Any:
@@ -3203,6 +3214,7 @@ class TestNodeRunHooks:
         assert result.output == 'replaced'
 
     async def test_later_before_node_run_hook_replacing_none_still_completes(self):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
         hooks = Hooks()
         seen: list[AgentNode[Any]] = []
 
@@ -3237,6 +3249,7 @@ class TestNodeRunHooks:
 
 class TestRunErrorHooks:
     async def test_on_run_error_hook_returns_none_raises_user_error_naming_hook(self):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
         hooks = Hooks()
 
         @hooks.on.run_error
@@ -3257,6 +3270,7 @@ class TestRunErrorHooks:
         )
 
     async def test_wrap_run_recovers_error_with_none_raises_user_error_naming_hook(self):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
         hooks = Hooks()
 
         @hooks.on.run
@@ -3280,6 +3294,8 @@ class TestRunErrorHooks:
         )
 
     async def test_after_run_none_after_on_run_error_recovery_raises_user_error_naming_hook(self):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
+
         @dataclass
         class RecoverThenNoneCap(AbstractCapability[Any]):
             async def on_run_error(self, ctx: RunContext[Any], *, error: BaseException) -> AgentRunResult[Any]:
@@ -3302,6 +3318,7 @@ class TestRunErrorHooks:
         )
 
     async def test_finalize_failure_on_recovery_keeps_original_error(self):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
         """A finalize failure other than the `None` check keeps the pre-check handling on recovery."""
 
         @dataclass
@@ -3340,6 +3357,7 @@ class TestRunErrorHooks:
 
     @pytest.mark.parametrize('streaming', [False, True])
     async def test_on_node_run_error_hook_returns_none_raises_user_error_naming_hook(self, streaming: bool):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
         hooks = Hooks()
 
         @hooks.on.node_run_error
@@ -3887,6 +3905,7 @@ class TestToolValidateErrorHooks:
         assert 'hello recovered-name' in result.output
 
     async def test_on_tool_validate_error_hook_returns_none_raises_user_error_naming_hook(self):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
         hooks = Hooks()
 
         @hooks.on.tool_validate_error
@@ -3914,6 +3933,7 @@ class TestToolValidateErrorHooks:
         )
 
     async def test_on_tool_validate_error_none_does_not_record_validation_as_successful(self):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
         hooks = Hooks()
 
         @hooks.on.tool_validate_error
@@ -3943,6 +3963,7 @@ class TestToolValidateErrorHooks:
         assert not any(isinstance(event, FunctionToolCallEvent) and event.args_valid for event in events)
 
     async def test_on_tool_validate_error_none_then_deferral_raises_user_error(self):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
         hooks = Hooks()
 
         @hooks.on.tool_validate_error
@@ -3974,6 +3995,7 @@ class TestToolValidateErrorHooks:
         )
 
     async def test_on_tool_validate_error_none_then_wrap_deferral_raises_user_error(self):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
         hooks = Hooks()
 
         @hooks.on.tool_validate_error
@@ -4008,6 +4030,7 @@ class TestToolValidateErrorHooks:
         )
 
     async def test_after_tool_validate_hook_returns_none_raises_user_error_naming_hook(self):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
         hooks = Hooks()
 
         @hooks.on.after_tool_validate
@@ -4032,6 +4055,7 @@ class TestToolValidateErrorHooks:
         )
 
     async def test_wrap_tool_validate_hook_returns_none_raises_user_error_naming_hook(self):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
         hooks = Hooks()
 
         @hooks.on.tool_validate
@@ -4056,6 +4080,7 @@ class TestToolValidateErrorHooks:
         )
 
     async def test_held_deferral_then_after_tool_validate_none_raises_user_error(self):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
         hooks = Hooks()
 
         @hooks.on.after_tool_validate
@@ -4083,6 +4108,7 @@ class TestToolValidateErrorHooks:
         )
 
     async def test_on_tool_validate_error_none_replaced_by_after_tool_validate_completes(self):
+        """Not a VCR test: the defect is in a hook's client-side return value, which no provider recording can produce."""
         hooks = Hooks()
 
         @hooks.on.tool_validate_error
