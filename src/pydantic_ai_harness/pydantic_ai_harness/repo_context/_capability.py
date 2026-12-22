@@ -620,9 +620,10 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         Every file is withdrawn under `nested_inject='pointer'`, which states none. Otherwise a file in a directory
         `nested_exclude` covers, or that Strategy 1 loaded, is withdrawn, and one stated at more authority than the
         workspace gives its file now (`authority_of`) is stated again at the lower level, so a compaction never restates
-        it in a voice the workspace took from its author. Only the workspace's authority is checked here: a directory
-        that became a nested clone since, which RepoContext lowers itself, is lowered by its next traversal. None of
-        this reads the file: the next traversal of its directory does.
+        it in a voice the workspace took from its author. Only the workspace's authority for the path the file was found
+        by is checked here, not a link's target: a lowered link target, or a directory that became a nested clone since,
+        which RepoContext lowers itself, is lowered by its directory's next traversal. None of this reads the file: the
+        next traversal of its directory does.
         """
         working_dir = await self._working_dir(workspace)
         for key, part in self._stated_files.items():
