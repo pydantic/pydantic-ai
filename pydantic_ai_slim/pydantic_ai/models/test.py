@@ -768,12 +768,16 @@ class _JsonSchemaTestData:
         property_names: dict[str, Any],
     ) -> bool:
         """Add an additional property under a key satisfying `propertyNames`; `False` when no key is left."""
+        # `minLength: 0` generates `''` for every seed, so keys never differ; drop it so the seed picks a character.
+        key_schema = {'type': 'string', **property_names}
+        if key_schema.get('minLength') == 0:
+            del key_schema['minLength']
         seed = self.seed
         key: str | None = None
         try:
             for offset in range(len(used_property_names) + 1):
                 self.seed = seed + offset
-                candidate = str(self._gen_any({'type': 'string', **property_names}))
+                candidate = str(self._gen_any(key_schema))
                 if candidate not in used_property_names:
                     key = candidate
                     break

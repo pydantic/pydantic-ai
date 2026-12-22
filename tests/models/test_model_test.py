@@ -630,6 +630,17 @@ def test_json_schema_test_data_min_properties_property_names_exhausted():
     assert _JsonSchemaTestData(schema).generate() == {'r': 0}
 
 
+def test_json_schema_test_data_min_properties_property_names_min_length_zero():
+    """`minLength: 0` in `propertyNames` still generates distinct keys until `minProperties` holds."""
+    schema: JsonSchema = {
+        'type': 'object',
+        'minProperties': 2,
+        'propertyNames': {'type': 'string', 'minLength': 0},
+        'additionalProperties': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(schema).generate() == {'a': 0, 'b': 0}
+
+
 def test_json_schema_test_data_property_names_unsupported_keyword_keeps_legacy_key():
     """`propertyNames` using a keyword generation ignores (`pattern`, `not`) keeps the legacy key.
 
@@ -652,6 +663,11 @@ def test_json_schema_test_data_property_names_unsupported_keyword_keeps_legacy_k
             'propertyNames': {'$ref': '#/$defs/Key'},
             'additionalProperties': {'type': 'integer'},
             '$defs': {'Key': {'type': 'string', 'pattern': '^ad'}},
+        },
+        {
+            'type': 'object',
+            'propertyNames': {'$ref': '#/nowhere'},
+            'additionalProperties': {'type': 'integer'},
         },
     ]
     for schema in cases:
