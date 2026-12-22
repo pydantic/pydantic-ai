@@ -221,7 +221,7 @@ async def test_login_shows_the_link_and_takes_a_pasted_code(tmp_path: Path, monk
     assert LINK in output.getvalue()
     assert 'over SSH' in output.getvalue()
     assert 'good-code' not in output.getvalue()
-    assert (await to_thread.run_sync(claude_code.status)).loggedIn
+    assert (await to_thread.run_sync(claude_code.status)).logged_in
 
 
 async def test_a_profile_signs_in_to_its_own_claude_code_config_dir(
@@ -232,8 +232,8 @@ async def test_a_profile_signs_in_to_its_own_claude_code_config_dir(
     fake_claude(tmp_path, monkeypatch)
     message = await claude_code.login(console=Console(file=io.StringIO()), account='claude-agent@work')
     assert message == 'Claude Code profile work connected (user@example.com max). Use claude-agent@work:MODEL.'
-    assert (await to_thread.run_sync(partial(claude_code.status, 'work'))).loggedIn
-    assert not (await to_thread.run_sync(claude_code.status)).loggedIn
+    assert (await to_thread.run_sync(partial(claude_code.status, 'work'))).logged_in
+    assert not (await to_thread.run_sync(claude_code.status)).logged_in
     assert claude_code.profile_config_dir('work') == tmp_path / 'pydantic-ai-pax' / 'claude-agent' / 'work'
 
 
@@ -243,7 +243,7 @@ async def test_a_cancelled_paste_signs_nothing_in(tmp_path: Path, monkeypatch: p
     message = await claude_code.login(console=Console(file=io.StringIO()))
     assert message == claude_code.CANCELLED
     assert isinstance(message, SignInCancelled)
-    assert not (await to_thread.run_sync(claude_code.status)).loggedIn
+    assert not (await to_thread.run_sync(claude_code.status)).logged_in
 
 
 @pytest.mark.subprocess(reason='`claude auth login` reads a pasted code from a real pipe and exits')
@@ -252,7 +252,7 @@ async def test_a_rejected_code_fails_the_login(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(claude_code.line_input, 'read_line', pasted(['wrong-code']))
     with pytest.raises(UserError, match='Invalid code'):
         await claude_code.login(console=Console(file=io.StringIO()))
-    assert not (await to_thread.run_sync(claude_code.status)).loggedIn
+    assert not (await to_thread.run_sync(claude_code.status)).logged_in
 
 
 @pytest.mark.parametrize(
@@ -337,7 +337,7 @@ def test_logout_signs_claude_code_out(tmp_path: Path, monkeypatch: pytest.Monkey
 
 
 def test_claude_code_is_not_installed_says_how(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(claude_code, '_bundled_cli', lambda: None)
+    monkeypatch.setitem(sys.modules, 'claude_agent_sdk', None)
     monkeypatch.setattr(claude_code, 'windows_program', no_program)
     monkeypatch.setattr(claude_code.shutil, 'which', no_which)
     monkeypatch.setattr(Path, 'is_file', not_a_file)
@@ -594,7 +594,7 @@ async def test_dialogs_cancelling_the_waiting_screen_cancels_the_sign_in(
     fake_claude(tmp_path, monkeypatch)
     message = await claude_code.login(console=Console(file=io.StringIO()), dialogs=ScriptedDialogs([Back()]))
     assert message == claude_code.CANCELLED
-    assert not (await to_thread.run_sync(claude_code.status)).loggedIn
+    assert not (await to_thread.run_sync(claude_code.status)).logged_in
 
 
 async def test_dialogs_sign_in_without_a_link_reports_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -628,21 +628,15 @@ def test_authorization_url_times_out_when_no_link_is_printed() -> None:
     assert claude_code.authorization_url(running, timeout=0) is None
 
 
-def test_claude_command_finds_the_bundled_cli(monkeypatch: pytest.MonkeyPatch) -> None:
-    bundled = Path('/x/claude')
-    monkeypatch.setattr(claude_code, '_bundled_cli', lambda: bundled)
-    assert claude_code.claude_command() == [str(bundled)]
-
-
 def test_claude_command_finds_the_users_cli(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(claude_code, '_bundled_cli', lambda: None)
+    monkeypatch.setitem(sys.modules, 'claude_agent_sdk', None)
     monkeypatch.setattr(claude_code, 'windows_program', which_claude)
     monkeypatch.setattr(claude_code.shutil, 'which', which_claude)
     assert claude_code.claude_command() == ['/bin/claude']
 
 
 def test_claude_command_finds_a_cli_in_its_usual_locations(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(claude_code, '_bundled_cli', lambda: None)
+    monkeypatch.setitem(sys.modules, 'claude_agent_sdk', None)
     monkeypatch.setattr(claude_code, 'windows_program', no_program)
     monkeypatch.setattr(claude_code.shutil, 'which', no_which)
     monkeypatch.setattr(Path, 'is_file', always_a_file)
@@ -655,7 +649,7 @@ def test_claude_command_finds_a_cli_in_its_usual_locations(monkeypatch: pytest.M
 def test_claude_command_looks_where_the_sdk_does(
     location: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(claude_code, '_bundled_cli', lambda: None)
+    monkeypatch.setitem(sys.modules, 'claude_agent_sdk', None)
     monkeypatch.setattr(claude_code.shutil, 'which', no_which)
     monkeypatch.setattr(Path, 'home', lambda: tmp_path)
     (tmp_path / location).parent.mkdir(parents=True)
@@ -773,7 +767,7 @@ async def test_finished_reports_a_status_pax_cannot_read(tmp_path: Path, monkeyp
 
 
 def logged_out(profile: str | None = None) -> claude_code.AuthStatus:
-    return claude_code.AuthStatus(loggedIn=False)
+    return claude_code.AuthStatus()
 
 
 async def test_finished_fails_when_claude_code_is_not_logged_in(

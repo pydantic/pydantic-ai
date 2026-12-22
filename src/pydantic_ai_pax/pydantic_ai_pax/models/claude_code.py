@@ -26,7 +26,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NoReturn
 
 from anyio import to_thread
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic.alias_generators import to_camel
 from rich.console import Console
 from rich.style import Style
 from rich.text import Text
@@ -58,6 +59,7 @@ STOP_TIMEOUT = 5.0
 _PASTE_PROMPT = 'Paste the code Claude Code shows (Esc cancels): '
 _URL = re.compile(r'https://[^\s\x07\x1b]+')
 _CSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
+_NUMBER = re.compile(r'\d+')
 """One terminal control sequence, as Claude Code colors its output with."""
 _OTHER_LOGIN = frozenset(
     {
@@ -271,10 +273,11 @@ async def ensure_sdk(console: Console) -> None:
 class AuthStatus(BaseModel):
     """What `claude auth status --json` says about a Claude Code login."""
 
-    loggedIn: bool = False
-    authMethod: str | None = None
+    model_config = ConfigDict(alias_generator=to_camel)
+
+    logged_in: bool = False
     email: str | None = None
-    subscriptionType: str | None = None
+    subscription_type: str | None = None
 
 
 def claude_command() -> list[str]:
@@ -283,8 +286,12 @@ def claude_command() -> list[str]:
     Raises:
         UserError: When Claude Code cannot be found.
     """
-    if (bundled := _bundled_cli()) is not None:
-        return [str(bundled)]
+    add_sdk_path()
+    with suppress(ImportError):
+        package = Path(str(importlib.import_module('claude_agent_sdk').__file__)).parent
+        bundled = package / '_bundled' / ('claude.exe' if os.name == 'nt' else 'claude')
+        if bundled.is_file():
+            return [str(bundled)]
     found = windows_program('claude') if os.name == 'nt' else shutil.which('claude')
     if found is not None:
         return [found]
@@ -307,19 +314,6 @@ def claude_command() -> list[str]:
         'Claude Code is not installed. Run /login claude-agent to install the Claude Agent SDK, with its '
         'bundled Claude Code, in the Python Pax runs on, or install Claude Code itself.'
     )
-
-
-def _bundled_cli() -> Path | None:
-    """The `claude` executable bundled with the installed `claude-agent-sdk`, when there is one."""
-    add_sdk_path()
-    try:
-        module = importlib.import_module('claude_agent_sdk')
-    except ImportError:
-        return None
-    path = (
-        Path(str(getattr(module, '__file__', ''))).parent / '_bundled' / ('claude.exe' if os.name == 'nt' else 'claude')
-    )
-    return path if path.is_file() else None
 
 
 def profile_config_dir(profile: str) -> Path:
@@ -360,7 +354,7 @@ def status(profile: str | None = None) -> AuthStatus:
 def signed_in(profile: str | None = None) -> bool:
     """Whether Claude Code has a login for the default or a profile's account."""
     try:
-        return status(profile).loggedIn
+        return status(profile).logged_in
     except UserError:
         return False
 
@@ -462,7 +456,7 @@ async def login(
     _, profile = split_profile(account)
     who = _account_label(profile)
     await ensure_sdk(console)
-    if reuse and (info := await to_thread.run_sync(partial(status, profile))).loggedIn:
+    if reuse and (info := await to_thread.run_sync(partial(status, profile))).logged_in:
         return f'{_connected(info, profile)} Run /login {_model_prefix(profile)} again to switch accounts.'
     running = await to_thread.run_sync(partial(start_login, profile))
     try:
@@ -560,13 +554,13 @@ async def _finished(running: RunningLogin, profile: str | None) -> str:
     if running.process.returncode != 0:
         raise UserError(_failure(lines))
     info = await to_thread.run_sync(partial(status, profile))
-    if not info.loggedIn:
+    if not info.logged_in:
         raise UserError(_failure(lines))
     return _connected(info, profile)
 
 
 def _connected(info: AuthStatus, profile: str | None) -> str:
-    details = ' '.join(filter(None, [info.email, info.subscriptionType]))
+    details = ' '.join(filter(None, [info.email, info.subscription_type]))
     suffix = f' ({details})' if details else ''
     return f'{_account_label(profile)} connected{suffix}. Use {_model_prefix(profile)}:MODEL.'
 
@@ -585,10 +579,6 @@ def _model_prefix(profile: str | None) -> str:
     return account(ACCOUNT, profile)
 
 
-def _no_link() -> str:
-    return f'claude auth login showed no sign-in link within {URL_TIMEOUT:g} seconds.'
-
-
 def _timed_out(profile: str | None) -> str:
     return f'Claude Code login timed out. Run /login {_model_prefix(profile)} to try again.'
 
@@ -597,7 +587,7 @@ def _failed(running: RunningLogin) -> NoReturn:
     """Raise the failure for a `claude auth login` that printed no link."""
     if running.process.poll() is not None:
         raise UserError(_failure(_complete(running)))
-    raise UserError(_no_link())
+    raise UserError(f'claude auth login showed no sign-in link within {URL_TIMEOUT:g} seconds.')
 
 
 def _strip(line: str) -> str:
@@ -650,7 +640,7 @@ def default_model(models: Sequence[str]) -> str:
 
 def _version(model: str) -> tuple[int, ...]:
     """The numbers in a model's name, so `claude-opus-5-5` sorts above `claude-fable-5-2`."""
-    return tuple(int(number) for number in re.findall(r'\d+', _bare(model)))
+    return tuple(int(number) for number in _NUMBER.findall(_bare(model)))
 
 
 def _bare(model: str) -> str:

@@ -1223,7 +1223,7 @@ class PluginLogin:
 
     For sign-ins that store credentials, such as the subscription behind a `ModelProvider`. Keep
     secrets in the keyring, never in plugin settings, and raise `UserError` when signing in fails.
-    Name it after the model prefix it unlocks, as Pax's own `openai-codex` and `github-copilot` are.
+    Name it after the model prefix it unlocks, as Pax's own, such as `openai-codex`, are.
     NAME cannot be a sign-in Pax ships (including the earlier `codex` and `copilot`); when two
     plugins add one name, the later one wins. Unloading the plugin removes it. Once the sign-in
     succeeds, `models` (as `PREFIX:NAME`, such as a `ModelProvider`'s `names`) are added to the saved

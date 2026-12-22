@@ -1565,7 +1565,7 @@ answer; the right-hand panel says why.
 
 In the web UI, `/accounts` and `/login` open the Settings window's **Keys & accounts**
 section, beside the saved `/keys`, with the same steps behind each account's button. There,
-ChatGPT/Codex and GitHub Copilot sign in behind a waiting screen showing the link or code, an
+ChatGPT/Codex, GitHub Copilot and Claude Code sign in behind a waiting screen showing the link or code, an
 API-key account saves its key in `/keys` (as `PROVIDER_PROFILE` unless you pick a saved one),
 and connections and plugins' sign-ins are run as `/login NAME` in the terminal. Usage shows
 only in the terminal. `/login NAME` typed in the page opens in the terminal that runs Pax;
@@ -5810,7 +5810,7 @@ supplies a workspace, such as a sandbox, takes its place, and a run's own
 `workspace=` replaces it for that run. Commands get this process's environment
 minus LLM provider API keys and any variables a `PAX_DOTENV_VARS` it inherits names
 (see [Environment variables](#environment-variables)). Model names resolve as in `pax`, the agent's own
-and any a run passes, so `openai-codex:` and `github-copilot:` use the sign-ins
+and any a run passes, so `openai-codex:`, `github-copilot:` and `claude-agent:` use the sign-ins
 saved with `/login`. Pax's per-model defaults apply too, such as prompt
 caching. Without `model`, every run must pass one.
 
@@ -5860,7 +5860,7 @@ What it serves:
 - **The model** is `-m`, else `PAX_MODEL` (or `CLAI_MODEL`), else your saved `model`, as in `pax`.
   `--request-limit`, `--database`, and `-x` / `--plugin` work as in `pax` too. Model names resolve as in
   `pax`, including plugin-contributed model providers, `/model settings`, `chain:` fallback chains, and
-  `openai-codex:` / `github-copilot:` sign-ins saved with `/login`. The model you launched with stays the
+  `openai-codex:` / `github-copilot:` / `claude-agent:` sign-ins saved with `/login`. The model you launched with stays the
   session default, and, unless the launch model is a `chain:` fallback chain, the session also offers your
   saved non-chain models through ACP's `model` config option (a `chain:` launch omits that option so saved
   models do not override the chain). With `--stock`, `/model settings`, `/keys`, plugin model providers,
@@ -5901,11 +5901,11 @@ What it serves:
   ([#4302](https://github.com/pydantic/pydantic-ai/issues/4302)). Pass `--stock` to opt out and serve
   `open_stock_agent` alone (`coder`, `repo_context`, and `compaction`, with no saved or drop-in
   plugins). MCP servers the client offers are not connected yet; stderr names them.
-- **Signing in**: `/login openai-codex`, `/login github-copilot`, `/login PROVIDER@PROFILE`, `/keys`
+- **Signing in**: `/login openai-codex`, `/login github-copilot`, `/login claude-agent`, `/login PROVIDER@PROFILE`, `/keys`
   with `/model settings`, and provider keys in the environment all work (with `--stock`, `/model settings`
   does not apply). To a client that can run ACP Terminal Auth, `pax acp` offers `--login`, which the
   client adds to the command it runs `pax acp` with: `pax acp --login` (or `pax --login`, for a client
-  that replaces the arguments) opens the `openai-codex` and `github-copilot` sign-in picker and exits
+  that replaces the arguments) opens the `openai-codex`, `github-copilot` and `claude-agent` sign-in picker and exits
   when it is done, with status 0 once signed in. For a key, run `pax --login PROVIDER@PROFILE` in a
   terminal yourself. A client says it can run Terminal Auth with `auth.terminal`, or with
   `_meta["terminal-auth"]`, as older clients and the ACP Registry's check do.
