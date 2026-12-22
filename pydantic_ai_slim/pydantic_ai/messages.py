@@ -5604,7 +5604,7 @@ class WorkspaceSource:
 
     Built only with [`from_workspace`][pydantic_ai.messages.WorkspaceSource.from_workspace], which asks the workspace
     for the [authority][pydantic_ai.workspaces.Workspace.authority_of] of the file: there's no constructor to state it
-    yourself.
+    yourself. [`lowered`][pydantic_ai.messages.WorkspaceSource.lowered] makes a copy with less authority, never more.
     """
 
     path: str
@@ -5641,6 +5641,34 @@ class WorkspaceSource:
         object.__setattr__(source, 'path', path if label is None else label)
         object.__setattr__(source, 'authority', await _workspace_authority(workspace, path))
         object.__setattr__(source, 'source_kind', 'workspace')
+        return source
+
+    def lowered(self, authority: Authority) -> WorkspaceSource:
+        """A copy of this source at the lower of its own authority and `authority`, keeping its `path`.
+
+        For a capability that knows a file is less trusted than its workspace says, such as a file inside a nested
+        clone of a third-party repository, without asking the workspace again. It can only lower: asking for more
+        authority than the source has returns a copy at the source's own authority. It always returns a new source.
+
+        ```python
+        from pydantic_ai.messages import WorkspaceSource
+        from pydantic_ai.workspaces import Workspace
+
+
+        async def nested_clone_source(workspace: Workspace, path: str) -> WorkspaceSource:
+            source = await WorkspaceSource.from_workspace(workspace, path)
+            # A file in a nested clone is data, even in an `'operator'` workspace.
+            return source.lowered('none')
+        ```
+
+        Args:
+            authority: The most authority the copy may have.
+        """
+        source = type(self).__new__(type(self))
+        # Frozen, and with no generated `__init__`, so the fields are set the way `from_workspace` sets them.
+        object.__setattr__(source, 'path', self.path)
+        object.__setattr__(source, 'authority', _lower_authority(self.authority, authority))
+        object.__setattr__(source, 'source_kind', self.source_kind)
         return source
 
 
@@ -6030,6 +6058,22 @@ class CapabilityPart:
             if not _is_key_value(self._attribute_value(name)):
                 raise UserError(f'{owner} renders `{name}` as an attribute, so it must be a string or an integer.')
         self._check_compaction_survival(owner)
+
+    def __setstate__(self, state: dict[str, Any] | tuple[dict[str, Any] | None, dict[str, Any]]) -> None:
+        # A part pickled before its kind declared `compaction_survival`, as a durable engine's codec or a custom store
+        # holds it, loads with none, as a stored history does (`_stored_without_compaction_survival`), not its class's.
+        # A kind with `@dataclass(slots=True)` is pickled as its `__dict__` and its slots.
+        if isinstance(state, tuple):
+            attributes, slots = state
+            self.__dict__.update(attributes or {})
+            for name, value in slots.items():
+                object.__setattr__(self, name, value)
+            stored = {*(attributes or {}), *slots}
+        else:
+            _utils.dataclass_setstate(self, state)
+            stored = set(state)
+        if 'compaction_survival' not in stored:
+            object.__setattr__(self, 'compaction_survival', None)
 
     def _check_compaction_survival(self, owner: str) -> None:
         """Raise unless the part can be kept across compaction as its `compaction_survival` says."""

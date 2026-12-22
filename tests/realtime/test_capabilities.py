@@ -225,6 +225,31 @@ async def test_capability_instructions_reach_session() -> None:
     assert 'Speak like a pirate.' in model.instructions
 
 
+async def test_session_instructions_read_what_on_activate_set_up() -> None:
+    """A session resolves its instructions after its capabilities activate, as a standard run's first request does.
+
+    Not a VCR test: it's about the order of the session's setup, which a recording model shows without a provider.
+    """
+
+    @dataclass
+    class Ledger(AbstractCapability[None]):
+        entries: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str])
+
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            self.entries(ctx).append('connected')
+
+        def get_instructions(self) -> Callable[[RunContext[None]], str]:
+            def ledger(ctx: RunContext[None]) -> str:
+                return f'Ledger: {self.entries(ctx)}'
+
+            return ledger
+
+    model = _RecordingModel()
+    await _drain(Agent(), model, capabilities=[Ledger()])
+    assert model.instructions is not None
+    assert "Ledger: ['connected']" in model.instructions
+
+
 async def test_capability_state_ends_with_the_session() -> None:
     """A session's capability state lasts until its run lifecycle ends, as a run's does, and is dropped then."""
 

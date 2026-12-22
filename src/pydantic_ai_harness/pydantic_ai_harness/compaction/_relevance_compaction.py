@@ -22,6 +22,7 @@ import anyio
 from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent
+from pydantic_ai._history_data import drop_replaced_context_prompts
 from pydantic_ai._state_parts import drop_rewritten_state
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
@@ -424,8 +425,9 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
     ) -> _Judged:
         """The judgements of *steps*, with what judging cost checked against the run's limits."""
         # A replaced value of an `on_change='rewrite'` key was never sent to the model, even when what replaced it is in
-        # a later step, so the judge isn't shown it. One message for each of *messages*, so the steps index it too.
-        shown = drop_rewritten_state(list(messages))
+        # a later step, and a dynamic system prompt that a later step replaced or withdrew no longer applies, so the
+        # judge is shown neither. One message for each of *messages*, so the steps index it too.
+        shown = drop_replaced_context_prompts(drop_rewritten_state(list(messages)), history=messages)
         judged = await self._judge_steps(
             ctx,
             _clamp_middle(self._task(messages, focus), self.judge_context_tokens),
@@ -577,8 +579,9 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             # Only the standing system prompt goes ahead of a summary, so the head's requests are summarized too:
             # the summary carries the user's original request.
             summarized = [*_without_compaction_records(head), *summarized]
-            # As the judge isn't, the summarizer isn't shown a replaced value of an `on_change='rewrite'` key.
-            shown = drop_rewritten_state(summarized, history=messages)
+            # As the judge isn't, the summarizer isn't shown a replaced value of an `on_change='rewrite'` key, or a
+            # dynamic system prompt that no longer applies.
+            shown = drop_replaced_context_prompts(drop_rewritten_state(summarized, history=messages), history=messages)
             summary_message, summary_usage = await self._summary_request(
                 self.summarizer, messages, ctx, head, shown, request.focus, judge_usage
             )

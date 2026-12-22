@@ -5299,6 +5299,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 _tool_concurrency_limiter=_concurrency.normalize_to_limiter(self._max_tool_concurrency),
             ).for_run_step(run_context)
             await _reject_realtime_gated_tools(tool_manager.toolset, run_context)
+            # As the graph activates after a step's `for_run_step`, before it resolves the step's instructions: so an
+            # instruction function reads what `on_activate` set up. On the session's stack, so the capabilities are
+            # deactivated before the toolset exits.
+            await session_stack.enter_async_context(_activated(run_context, context_values, enabled=run_lifecycle))
             tool_defs = tool_manager.tool_defs
 
             # Resolve authored instructions, then fold in toolset-contributed
@@ -5382,13 +5386,12 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 },
                 context_values=context_values,
             )
-            async with _activated(run_context, context_values, enabled=run_lifecycle):
-                setup_user.close()
-                setup_run.close()
-                try:
-                    yield resolution
-                finally:
-                    yielded = True
+            setup_user.close()
+            setup_run.close()
+            try:
+                yield resolution
+            finally:
+                yielded = True
 
         if yielded:
             # Reached on the normal path, and when the run-lifecycle hooks suppressed a caller-side
