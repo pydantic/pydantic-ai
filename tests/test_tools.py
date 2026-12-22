@@ -5760,7 +5760,11 @@ def test_single_strict_model_arg_tool_call_validates_json_args_as_json(args: str
 
 
 def test_single_strict_model_arg_json_validation_keeps_error_locations_and_python_mode():
-    """JSON-mode errors keep the model's own locations, and Python input still refuses a date string."""
+    """JSON-mode errors keep the model's own locations, and Python input still refuses a date string.
+
+    The direct validator is used because the assertions pin the exact error type and location in
+    each mode; through an agent run those errors surface only as retry-prompt content.
+    """
 
     class Launch(BaseModel):
         model_config = ConfigDict(strict=True)
@@ -5786,7 +5790,9 @@ def test_single_model_arg_with_strict_field_validates_json_args_as_json():
     """A field-level `strict=True` also triggers JSON validation for a single model parameter.
 
     The model itself is not strict, but the strict `date` field refuses the JSON string as Python
-    input, so a JSON validator is built for the argument.
+    input, so a JSON validator is built for the argument. The direct validator is used because it
+    also pins the Python-mode refusal at the validation layer, which an agent run would fold into
+    a retry prompt.
     """
 
     class Launch(BaseModel):
@@ -5811,7 +5817,9 @@ def test_single_non_strict_model_arg_json_args_keep_python_mode_union_choice():
     """A smart union in a single non-strict model keeps the member Python-mode validation picks.
 
     The JSON re-validation is a fallback for content the handler refuses, so JSON-string arguments
-    a non-strict model already accepts yield the same value as before.
+    a non-strict model already accepts yield the same value as before. The direct validator is used
+    because the assertions are on the validated value and its exact type per union member, without
+    a run whose retry handling is not under test.
     """
 
     class Amount(BaseModel):
@@ -5840,7 +5848,8 @@ def test_single_strict_model_arg_json_args_keep_python_mode_union_choice():
 
     The handler runs before the JSON fallback, so arguments it accepts — here `5` for
     `Decimal | float`, where strict `float` accepts an int and strict `Decimal` refuses one —
-    are never re-validated as JSON.
+    are never re-validated as JSON. The direct validator is used because the handler-first order
+    is a validation-layer property, asserted here on the validated value and its exact type.
     """
 
     class StrictAmount(BaseModel):
@@ -5860,7 +5869,9 @@ def test_single_non_strict_model_arg_invalid_json_args_run_validators_once():
     """A non-strict single model runs its validators once for invalid JSON-string arguments.
 
     No JSON validator is built for a schema that is strict nowhere, so a failed call is not
-    re-validated and the handler's error is the one reported.
+    re-validated and the handler's error is the one reported. The direct validator is used because
+    it pins how many times validators run in one validation attempt; an agent run would obscure
+    which validation pass a call came from.
     """
     calls: list[str] = []
 
@@ -5889,7 +5900,9 @@ def test_single_non_strict_model_arg_with_secret_str_invalid_json_args_run_valid
 
     `SecretStr` schemas carry a strict `str` node even in a non-strict model, but a strict `str`
     accepts the same values as Python and as JSON input, so no JSON validator is built and a
-    failed call runs the model's validators once, as on the base.
+    failed call runs the model's validators once, as on the base. The direct validator is used
+    because it pins how many times validators run in one validation attempt; an agent run would
+    obscure which validation pass a call came from.
     """
     calls: list[str] = []
 
@@ -5917,7 +5930,9 @@ def test_single_strict_str_model_arg_invalid_json_args_run_validators_twice():
     """A strict model with only `str` fields still builds the JSON validator.
 
     Its `config` node is strict even though its `str` nodes are skipped by the predicate, so a
-    failed call is re-validated as JSON and its validators run twice.
+    failed call is re-validated as JSON and its validators run twice. The direct validator is used
+    because it pins the two runs to one validation attempt; an agent run's retry would add
+    further validation attempts of its own.
     """
     calls: list[str] = []
 
