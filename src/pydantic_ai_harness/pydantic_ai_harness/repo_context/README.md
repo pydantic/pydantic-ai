@@ -206,7 +206,8 @@ So is a directory that the working directory's `.gitmodules` lists as a submodul
 repository in a `.git` directory, and one checked out without its `.git` file
 has none. Only the working directory's `.gitmodules` is read, once per run, so
 below the repository root submodules are told apart by their `.git` entry
-alone; a missing or unreadable `.gitmodules` lists none.
+alone; a missing `.gitmodules`, or a directory in its place, lists none, and any
+other error reading it fails the run.
 The working directory itself is never skipped, and `nested_exclude=()` leaves
 the `.git` and `.gitmodules` checks in place. A directory holding a `.git`
 directory that `.gitmodules` doesn't list, such as a repository cloned into the
@@ -406,7 +407,7 @@ Nested traversal now sends a nested instruction file in the voice its own author
 
 Nested traversal now sends a nested instruction file again when it changed since a note in the conversation inlined it. To compare them, a run's first traversal of such a directory makes the workspace calls a first surface makes, so a durable run that traversed one before the upgrade records fewer workspace calls than its replay makes: let such runs finish or version the deployment first.
 
-Nested traversal now also skips a directory the working directory's `.gitmodules` lists as a submodule, even when its `.git` entry is a directory or missing; before, such a directory was surfaced as data or, without a `.git` entry, as an ordinary directory. With nested traversal on, each run reads `.gitmodules` once as it starts, one more workspace call. A durable run recorded before the upgrade replays without that read on Temporal, DBOS, AWS Lambda and Absurd, through a replay patch. Prefect and Azure Durable Task can't gate the change, so finish their in-flight runs that use `RepoContext` before upgrading.
+Nested traversal now also skips a directory the working directory's `.gitmodules` lists as a submodule, even when its `.git` entry is a directory or missing; before, such a directory was surfaced as data or, without a `.git` entry, as an ordinary directory. With nested traversal on, each run reads `.gitmodules` once as it starts, one more workspace call. A durable run recorded before the upgrade replays without that read on Temporal, DBOS, AWS Lambda, Absurd and pgtask, through a replay patch. Prefect and Azure Durable Task can't gate the change, so finish their in-flight runs that use `RepoContext` before upgrading; other engines are tracked in [#17467](https://github.com/pydantic/pydantic-ai/issues/17467).
 
 ## Telemetry
 

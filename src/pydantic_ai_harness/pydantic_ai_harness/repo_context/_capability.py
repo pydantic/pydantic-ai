@@ -1189,12 +1189,13 @@ async def _read_gitmodules(workspace: Workspace, working_dir: Path) -> frozenset
     The parent repository's record stands whatever the submodule's own `.git` entry says. Only the working directory's
     file is read, as the root of the repository nested traversal covers: one below it belongs to a nested clone, whose
     directories are data already, or to a submodule, which is skipped. A working directory below its repository's root
-    has no `.gitmodules` of its own, so its submodules are told apart by their `.git` entry alone. A file that is
-    missing or can't be read records none.
+    has no `.gitmodules` of its own, so its submodules are told apart by their `.git` entry alone. A missing file, or a
+    directory in its place, records none; any other read error propagates, as a failed instruction-file read does,
+    since recording none would send a markerless submodule's files in the application's voice.
     """
     try:
         text = (await workspace.read_bytes(str(working_dir / '.gitmodules'))).decode('utf-8', errors='replace')
-    except OSError:
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
         return frozenset()
     paths: set[Path] = set()
     in_submodule = False
