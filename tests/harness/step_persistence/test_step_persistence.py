@@ -67,6 +67,7 @@ from pydantic_ai_harness.step_persistence import (
 )
 from pydantic_ai_harness.step_persistence._context import current_run_id
 from pydantic_ai_harness.step_persistence._store import _validate_id  # pyright: ignore[reportPrivateUsage]
+from pydantic_graph import End
 from tests.conftest import IsStr, legacy_retry_prompt_part
 from tests.harness._tool_calls import call_tools
 from tests.harness.step_persistence._histories import (
@@ -2958,8 +2959,8 @@ class TestLiveHistoryInvariant:
 
         with pytest.raises(RuntimeError, match='provider down on request 2'):
             async with agent.iter('go', run_id='per-task') as run:
-                node: Any = run.next_node
-                while True:
+                node = run.next_node
+                while not isinstance(node, End):  # pragma: no branch
                     node = await asyncio.create_task(run.next(node))
 
         snapshots = await store.list_snapshots(run_id='per-task', include_interrupted=True)
