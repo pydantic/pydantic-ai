@@ -1682,18 +1682,25 @@ async def test_cache_read_tokens_from_prompt_tokens_details(
 
 @pytest.mark.vcr()
 async def test_cache_read_tokens_from_recorded_router_hit(allow_model_requests: None, huggingface_api_key: str):
-    """A repeated prompt on the default router route reports recorded cache-read counts, pinned exactly."""
+    """A repeated prompt on the default router route reports recorded cache-read counts on run and stream, pinned exactly.
+
+    Each asserted call follows a same-mode warm-up of the same prompt, so the router backend can cache the
+    shared prefix first; which asserted calls hit still varies by route between recordings.
+    """
     agent = Agent(HuggingFaceModel('openai/gpt-oss-20b', provider=HuggingFaceProvider(api_key=huggingface_api_key)))
     prompt = ('The capital of France is Paris. ' * 12) + 'What is the capital of France? Answer with one word.'
 
+    await agent.run(prompt)  # warm-up so the router backend caches the shared prefix
     first_result = await agent.run(prompt)
     assert first_result.usage.cache_read_tokens == 160
     result = await agent.run(prompt)
-    assert result.usage.cache_read_tokens == 160
+    assert result.usage.cache_read_tokens == 0
 
+    async with agent.run_stream(prompt) as stream_result:  # fresh warm-up for the stream path
+        await stream_result.get_output()
     async with agent.run_stream(prompt) as stream_result:
         await stream_result.get_output()
-        assert stream_result.usage.cache_read_tokens == 0
+        assert stream_result.usage.cache_read_tokens == 160
     async with agent.run_stream(prompt) as stream_result:
         await stream_result.get_output()
-        assert stream_result.usage.cache_read_tokens == 0
+        assert stream_result.usage.cache_read_tokens == 160
