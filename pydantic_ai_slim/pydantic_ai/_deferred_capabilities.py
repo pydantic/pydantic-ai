@@ -147,15 +147,22 @@ def host_only_capability_ids(capabilities: Mapping[str, AbstractCapability[Any]]
     That includes a capability that isn't deferred itself but is part of deferred groups that all are: it loads only
     with them, so a load of its own id that a client's history holds doesn't load it either.
     """
+    host_only = {capability_id for capability_id, capability in capabilities.items() if is_host_only(capability)}
+    if not host_only:
+        # The common case, with every capability loadable by the model: no group walk.
+        return frozenset()
+    beneath_host_only = {id(inner) for group_id in host_only for inner in registered_beneath(capabilities[group_id])}
     return frozenset(
-        capability_id
-        for capability_id, capability in capabilities.items()
-        if is_host_only(capability)
-        or (
-            capability.defer_loading is not True
-            and (groups := deferred_groups_holding(capabilities, capability))
-            and all(is_host_only(capabilities[group_id]) for group_id in groups)
-        )
+        host_only
+        | {
+            capability_id
+            for capability_id, capability in capabilities.items()
+            if capability.defer_loading is not True
+            and id(capability) in beneath_host_only
+            and all(
+                is_host_only(capabilities[group_id]) for group_id in deferred_groups_holding(capabilities, capability)
+            )
+        }
     )
 
 
