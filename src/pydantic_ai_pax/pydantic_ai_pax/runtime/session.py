@@ -1832,6 +1832,11 @@ def _steering_text(part: UserPromptPart) -> str:
     return ' '.join(item if isinstance(item, str) else '[image]' for item in part.content)
 
 
+def _steering_texts(requests: Sequence[ModelRequest]) -> list[str]:
+    """The text of each steering prompt in `requests`, in order."""
+    return [_steering_text(part) for request in requests for part in request.parts if isinstance(part, UserPromptPart)]
+
+
 def _first_title(text: str | None) -> str:
     """A new conversation's title: its first prompt's printable text on one line, cut to 64 characters."""
     printable = ''.join(c for c in (text or '') if c.isprintable() or c.isspace())
@@ -3488,9 +3493,7 @@ class Session(Generic[DepsT, OutputT]):
             deferred_results = (
                 unanswered_deferred_results(pending) if pending is not None and content is not None else None
             )
-            # Before the new prompt, in the history, so each keeps its images and steering metadata. A pause for
-            # deferred tools keeps it held: its calls' results come first.
-            carried = self._take_held_steering() if prompt_parts and pending is None else []
+            carried = self._take_held_steering(prompt=bool(prompt_parts), pending=pending)
             self._accepting_steering = True
             self.unknown_outcome_calls = ()
             with session_context(self.summary.id), self._folder_authority():
@@ -3623,12 +3626,7 @@ class Session(Generic[DepsT, OutputT]):
             # Hold the steering the run never read for the next prompt while pending and the last run context are
             # still readable; `prompt`'s teardown clears them after this.
             self._held_steering.extend(self._unread_steering())
-            self.unread_steering = [
-                _steering_text(part)
-                for request in self._held_steering
-                for part in request.parts
-                if isinstance(part, UserPromptPart)
-            ]
+            self.unread_steering = _steering_texts(self._held_steering)
 
     def _with_skip_response(
         self, skip: SkipModelRequest, messages: list[ModelMessage], *, run_id: str
@@ -3829,8 +3827,14 @@ class Session(Generic[DepsT, OutputT]):
             if isinstance(request, ModelRequest) and saved_metadata(request.metadata, STEERING, FORMER_STEERING)
         ]
 
-    def _take_held_steering(self) -> list[ModelRequest]:
-        """The steering held for the next prompt, which this prompt sends, so it is no longer held."""
+    def _take_held_steering(self, *, prompt: bool, pending: DeferredToolRequests | None) -> list[ModelRequest]:
+        """The held steering this turn sends before its prompt, in the history, so it is no longer held.
+
+        Each request keeps its images and steering metadata. A turn without a prompt sends none, and neither does one
+        resuming a pause for deferred tools, whose first request carries the calls' results.
+        """
+        if not prompt or pending is not None:
+            return []
         held, self._held_steering = self._held_steering, []
         self.unread_steering = []
         return held
