@@ -18,6 +18,7 @@ from rich.console import Console
 
 from pydantic_ai import (
     Agent,
+    AgentRunResult,
     DeferredToolRequests,
     ModelMessage,
     ModelRequest,
@@ -224,6 +225,7 @@ async def test_live_protected_paths_updates_mid_session_when_peers_path_changes(
     )
     await shell.loader.load_all()
     try:
+        shell.run_plugins()
         perms = shell.permissions[0]
         assert isinstance(perms, Permissions)
         # Initial custom path is protected once the plugin loads.
@@ -240,6 +242,7 @@ async def test_live_protected_paths_updates_mid_session_when_peers_path_changes(
             )
         )
         await shell.loader.reload('peers')
+        shell.run_plugins()
         assert any(str(late_db) in path and path.endswith('*') for path in perms.protected_paths)
         # Previous custom path stays protected too (monotonic union never shrinks).
         assert any(str(initial_db) in path and path.endswith('*') for path in perms.protected_paths)
@@ -771,14 +774,12 @@ async def test_idle_reload_keeps_auto_wake_working(tmp_path: Path, backend: Peer
         shell.commands.execute_async = track_reload
         shell.send_input('/plugins reload peers')
         await shell.loader.load_all()
-        assert _peers_plugin(shell)._active_runs == 0  # pyright: ignore[reportPrivateUsage]
 
         async def drive_idle_reload() -> None:
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await reloaded_event.wait()
                 await anyio.wait_all_tasks_blocked()
                 plugin_after = _peers_plugin(shell)
-                assert plugin_after._active_runs == 0  # pyright: ignore[reportPrivateUsage]
                 assert plugin_after.network is not None and plugin_after.address is not None
                 await plugin_after.network.deliver(
                     sender=PeerSender(id='alice', handle='alice'),
@@ -931,7 +932,9 @@ async def test_sqlite_crash_recovery_and_dead_peer_reaping(tmp_path: Path) -> No
     await contender.on_session_start(SessionStart(agent=Agent(TestModel())))
     assert contender.address is None
     # Sub-agent run with a different conversation_id and `/peers` while contended stay safely inactive.
-    await contender._ensure_registered('other-conv')  # pyright: ignore[reportPrivateUsage]
+    await Agent(TestModel(), deps_type=type(None), capabilities=list(contender.get_capabilities())).run(
+        'hi', conversation_id='other-conv'
+    )
     assert 'not active' in await contender.get_commands()[0].handler(['list'])  # type: ignore[misc]
     await contender._watcher_tick()  # pyright: ignore[reportPrivateUsage]
     assert contender.address is None
@@ -947,7 +950,7 @@ async def test_sqlite_crash_recovery_and_dead_peer_reaping(tmp_path: Path) -> No
     await plugin_b._watcher_tick()  # pyright: ignore[reportPrivateUsage]
     listing = await plugin_b.get_commands()[0].handler(['list'])  # type: ignore[misc]
     assert 'alpha' not in listing and 'No other peer sessions online.' in listing
-    assert plugin_b._other_peers_count == 0  # pyright: ignore[reportPrivateUsage]
+    assert plugin_b.get_status_segments()[0]() == ''
 
     # 2. A stale row left registered in SQLite (with or without a lock file) is recovered when a new shell resumes it.
     raw_net = SqlitePeerNetwork(db_path)
@@ -967,7 +970,6 @@ async def test_sqlite_crash_recovery_and_dead_peer_reaping(tmp_path: Path) -> No
 
     # Live peer B's watcher sees the resumed peer automatically and updates the status bar without `/peers`.
     await plugin_b._watcher_tick()  # pyright: ignore[reportPrivateUsage]
-    assert plugin_b._other_peers_count == 1  # pyright: ignore[reportPrivateUsage]
     assert plugin_b.get_status_segments()[0]() == 'peer:beta'
 
     # Clean up live plugins (and verify LLM `list_peers` tool also reaps a dead peer).
@@ -1199,8 +1201,7 @@ async def test_consecutive_wake_cap_run_depth_and_late_socket_messages(tmp_path:
         assert sender.network is not None and receiver.network is not None
         ep_sender = sender.network.endpoint('sender')
 
-        # Nested foreground runs stay active until outer `_on_run_end`; a failing `Agent.run` does NOT mark
-        # pending messages seen and propagates the exception cleanly.
+        # A failing `Agent.run` does NOT mark pending messages seen and propagates the exception cleanly.
         async def failing_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             assert (await ep_sender.send('receiver', 'during-turn', idempotency_key='k1')).status == 'delivered'
             assert wakes == []
@@ -1212,36 +1213,41 @@ async def test_consecutive_wake_cap_run_depth_and_late_socket_messages(tmp_path:
         with pytest.raises(RuntimeError, match='model blew up'):
             await failing_agent.run('trigger failure', conversation_id='receiver')
         assert wakes == []
-        # Also verify nested foreground run depth keeps `_active_runs > 0` until the outer run exits.
-        await receiver._on_run_start('receiver')  # pyright: ignore[reportPrivateUsage]
-        await receiver._on_run_start('receiver')  # pyright: ignore[reportPrivateUsage]
-        await receiver._on_run_end('receiver', succeeded=False)  # pyright: ignore[reportPrivateUsage]
-        assert wakes == []
-        await receiver._on_run_end('receiver', succeeded=False)  # pyright: ignore[reportPrivateUsage]
-        assert wakes == []
-        # Because the failed run did not mark 'during-turn' as seen, a later refresh still wakes!
-        await receiver._refresh_counts(wake_if_new=True)  # pyright: ignore[reportPrivateUsage]
+
+        # Nested foreground runs stay active until the outer run exits: inner completion must NOT wake while
+        # the outer run is still running, then outer completion wakes once (also waking for 'during-turn').
+        async def inner_run() -> AgentRunResult[str]:
+            assert (await ep_sender.send('receiver', 'after-inner', idempotency_key='k-nest')).status == 'queued'
+            assert wakes == []
+            return None  # type: ignore[return-value]
+
+        async def outer_run() -> AgentRunResult[str]:
+            await receiver.track_run('receiver', inner_run)
+            assert wakes == []
+            return None  # type: ignore[return-value]
+
+        await receiver.track_run('receiver', outer_run)
         assert len(wakes) == 1
 
         # Burst of messages before the woken turn starts only consumes 1 wake credit, not 2!
+        receiver_agent = Agent(
+            TestModel(call_tools=[]), deps_type=type(None), capabilities=list(receiver.get_capabilities())
+        )
         assert (await ep_sender.send('receiver', 'burst-1', idempotency_key='kb1')).status == 'queued'
         assert (await ep_sender.send('receiver', 'burst-2', idempotency_key='kb2')).status == 'queued'
-        assert receiver._consecutive_peer_wakes == 1  # pyright: ignore[reportPrivateUsage]
-        await receiver._on_run_start('receiver')  # pyright: ignore[reportPrivateUsage]
-        await receiver._on_run_end('receiver', succeeded=True)  # pyright: ignore[reportPrivateUsage]
+        await receiver_agent.run('consume burst', conversation_id='receiver')
 
         # Second automated wake hits max_consecutive_peer_wakes=2; third is capped until user turn resets counter.
+        wakes_before_second = len(wakes)
         assert (await ep_sender.send('receiver', 'idle-2', idempotency_key='k2')).status == 'queued'
-        assert receiver._consecutive_peer_wakes == 2  # pyright: ignore[reportPrivateUsage]
-        await receiver._on_run_start('receiver')  # pyright: ignore[reportPrivateUsage]
-        await receiver._on_run_end('receiver', succeeded=True)  # pyright: ignore[reportPrivateUsage]
+        assert len(wakes) == wakes_before_second + 1
+        await receiver_agent.run('consume second', conversation_id='receiver')
         wakes_at_cap = len(wakes)
         assert (await ep_sender.send('receiver', 'idle-3', idempotency_key='k3')).status == 'queued'
         assert len(wakes) == wakes_at_cap
 
         await receiver.on_turn_start(TurnStart(text='', automated=True))
-        await receiver._on_run_start('receiver')  # pyright: ignore[reportPrivateUsage]
-        await receiver._on_run_end('receiver', succeeded=True)  # pyright: ignore[reportPrivateUsage]
+        await receiver_agent.run('automated turn does not reset cap', conversation_id='receiver')
         assert len(wakes) == wakes_at_cap
 
         await receiver.on_turn_start(TurnStart(text='hi', automated=False))
@@ -1268,8 +1274,7 @@ async def test_consecutive_wake_cap_run_depth_and_late_socket_messages(tmp_path:
             sent_at=datetime.now(UTC),
         )
         no_msg._on_socket_message('s-no', disabled_msg)  # pyright: ignore[reportPrivateUsage]
-        assert no_msg._seen_pending_ids == set()  # pyright: ignore[reportPrivateUsage]
-        assert no_msg._pending_count == 1  # pyright: ignore[reportPrivateUsage]
+        assert '(1 unread)' in str(no_msg.get_status_segments()[0]())
         assert no_msg_wakes == []
         await no_msg.on_session_end(SessionEnd(reason='exit'))
 
@@ -1296,8 +1301,9 @@ async def test_consecutive_wake_cap_run_depth_and_late_socket_messages(tmp_path:
         await held.on_session_start(SessionStart(agent=Agent(TestModel())))
         assert (await ep_sender.send('held-peer', 'm1', idempotency_key='q1')).status == 'queued'
         assert (await ep_sender.send('held-peer', 'm2', idempotency_key='q2')).status == 'queued'
-        await held._on_run_start('held-peer')  # pyright: ignore[reportPrivateUsage]
-        await held._on_run_end('held-peer', succeeded=True)  # pyright: ignore[reportPrivateUsage]
+        await Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=list(held.get_capabilities())).run(
+            'consume m1/m2', conversation_id='held-peer'
+        )
         assert (await ep_sender.send('held-peer', 'm3', idempotency_key='q3')).status == 'queued'
         assert calls[0] == 2  # False didn't consume the 1-wake budget; True did; after run, 3rd was capped!
         await held.on_session_end(SessionEnd(reason='exit'))
@@ -1374,16 +1380,17 @@ async def test_sqlite_switch_delete_multibyte_truncation_and_db_error_resilience
     async def fail_db(*args: object, **kwargs: object) -> object:
         raise sqlite3.OperationalError('database is locked')
 
+    monkeypatch.setattr(plugin.network, 'update', fail_db)
+    monkeypatch.setattr(plugin.network, 'list_pending', fail_db)
+    await Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=list(plugin.get_capabilities())).run(
+        'run during transient db lock', conversation_id='conv-1'
+    )
     await plugin.network.deliver(
         sender=PeerSender(id='other', handle='other'),
         recipient='conv-1',
         text='arrived-during-lock',
         idempotency_key='k-lock',
     )
-    monkeypatch.setattr(plugin.network, 'update', fail_db)
-    monkeypatch.setattr(plugin.network, 'list_pending', fail_db)
-    await plugin._on_run_start('conv-1')  # pyright: ignore[reportPrivateUsage]
-    await plugin._on_run_end('conv-1', succeeded=True)  # pyright: ignore[reportPrivateUsage]
     wakes.clear()
     await plugin._watcher_tick()  # pyright: ignore[reportPrivateUsage]
     assert wakes == []
@@ -1586,7 +1593,7 @@ async def test_peers_helper_and_callback_edge_cases(tmp_path: Path) -> None:
         plugin = _peers_plugin(shell)
         assert plugin.address is not None
         plugin._on_socket_message('other-address', sample_msg)  # pyright: ignore[reportPrivateUsage]
-        assert plugin._pending_count == 0  # pyright: ignore[reportPrivateUsage]
+        assert plugin.get_status_segments()[0]() == ''
 
         dup_msg = PeerMessage(
             id='msg-dup',
@@ -1597,6 +1604,6 @@ async def test_peers_helper_and_callback_edge_cases(tmp_path: Path) -> None:
         )
         plugin._on_socket_message(plugin.address, dup_msg)  # pyright: ignore[reportPrivateUsage]
         plugin._on_socket_message(plugin.address, dup_msg)  # pyright: ignore[reportPrivateUsage]
-        assert plugin._pending_count == 1  # pyright: ignore[reportPrivateUsage]
+        assert '(1 unread)' in str(plugin.get_status_segments()[0]())
     finally:
         await shell.close('exit')

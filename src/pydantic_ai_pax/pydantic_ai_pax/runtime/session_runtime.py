@@ -16,7 +16,7 @@ from contextlib import (
 from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from pathlib import Path
-from typing import Generic, TypeAlias, TypeVar, cast
+from typing import Generic, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
 
 from anyio import (
     CancelScope,
@@ -1191,6 +1191,12 @@ class Inbox:
         return self.texts.popleft()
 
 
+@runtime_checkable
+class _HasProtectedGlobs(Protocol):
+    @property
+    def protected_globs(self) -> tuple[str, ...]: ...
+
+
 @dataclass(kw_only=True)
 class SessionRuntime(Generic[DepsT, OutputT]):
     """One live session and its prompt loop; one turn is one `TurnStart`, one agent run, one `TurnEnd`.
@@ -1623,11 +1629,17 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         )
         self.permissions = perms
         self._permissions = perms[0]
-        self.loader.on_protected_paths = self._add_protected_paths
 
-    def _add_protected_paths(self, paths: Sequence[str]) -> None:
-        """Extend the session's protected globs with state paths contributed by a loaded plugin."""
-        self._permissions.protected_paths = tuple(dict.fromkeys((*self._permissions.protected_paths, *paths)))
+    def _sync_peer_protected_paths(self) -> None:
+        """Include any custom storage globs from a loaded `peers` plugin in `protected_paths`."""
+        extra = [
+            glob_pattern
+            for plugin in self.loader.loaded_plugins()
+            if isinstance(plugin, _HasProtectedGlobs)
+            for glob_pattern in plugin.protected_globs
+        ]
+        if extra:
+            self._permissions.protected_paths = tuple(dict.fromkeys((*self._permissions.protected_paths, *extra)))
 
     def _existing_capabilities(self) -> tuple[AgentCapability[DepsT], ...]:
         """Supplied capabilities, plugin capabilities, and the agent's own capabilities (excluding session plan mode)."""
@@ -1657,6 +1669,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         mount stays within every `FileSystem`, `ToolGuardrail`, `ToolCallJudge`, `Hooks` and `Permissions`
         the run has.
         """
+        self._sync_peer_protected_paths()
         supplied = (*self.plugins, *self.loader.run_capabilities())
         own = agent_capabilities(self.agent)
         existing = self._existing_capabilities()
@@ -2382,6 +2395,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def _show_status_segments(self) -> None:
         """Paint the status segments of the plugins loaded now."""
         self.status.status_segments = tuple(self.loader.status_segments())
+        self._sync_peer_protected_paths()
 
     def _live_segment(self) -> str:
         """How many sessions are live in this Pax, and how many other ones wait on the user."""

@@ -20,8 +20,9 @@ from collections.abc import Awaitable, Callable, Sequence
 
 if sys.platform != 'win32':
     import fcntl
-else:  # pragma: no cover -- Windows-only import
-    import msvcrt
+else:
+    # Windows-only stdlib module for byte-range file locking.
+    import msvcrt  # pragma: no cover
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -165,7 +166,8 @@ def _release_windows_lock(fd: int, lock_path: Path, *, locking: Callable[[int, i
 
 def _try_acquire_lock(lock_path: Path, *, create: bool) -> int | None:
     """Acquire a non-blocking exclusive OS file lock on `lock_path` (POSIX flock or Windows msvcrt)."""
-    if sys.platform == 'win32':  # pragma: no cover -- tested via `_try_acquire_windows_lock` on POSIX
+    # Windows branch is covered on POSIX via `_try_acquire_windows_lock`.
+    if sys.platform == 'win32':  # pragma: no cover
         return _try_acquire_windows_lock(lock_path, create=create, locking=msvcrt.locking, lk_nblck=msvcrt.LK_NBLCK)
     flags = os.O_RDWR | (os.O_CREAT if create else 0) | os.O_NOFOLLOW
     for _ in range(2):
@@ -179,17 +181,21 @@ def _try_acquire_lock(lock_path: Path, *, create: bool) -> int | None:
             os.close(fd)
             return None
         try:
-            if os.fstat(fd).st_ino == os.lstat(lock_path).st_ino:  # pragma: no branch -- race with concurrent unlink
+            # Verify the locked fd still matches the directory entry in case another peer unlinked it concurrently.
+            if os.fstat(fd).st_ino == os.lstat(lock_path).st_ino:  # pragma: no branch
                 return fd
-        except OSError:  # pragma: no cover -- lock file unlinked between flock and lstat
+        except OSError:  # pragma: no cover
             pass
-        os.close(fd)  # pragma: no cover -- only reached on inode race
-    return None  # pragma: no cover -- lock file replaced on both attempts
+        # Only reached if the lock file was unlinked or replaced between open and lstat.
+        os.close(fd)  # pragma: no cover
+    # Only reached if the lock file was replaced on both attempts.
+    return None  # pragma: no cover
 
 
 def _release_lock(fd: int, lock_path: Path) -> None:
     """Release and remove `lock_path` safely for the current OS."""
-    if sys.platform == 'win32':  # pragma: no cover -- tested via `_release_windows_lock` on POSIX
+    # Windows branch is covered on POSIX via `_release_windows_lock`.
+    if sys.platform == 'win32':  # pragma: no cover
         _release_windows_lock(fd, lock_path, locking=msvcrt.locking, lk_unlck=msvcrt.LK_UNLCK)
         return
     try:
@@ -294,7 +300,9 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
             ),
         )
 
-    def get_protected_paths(self) -> Sequence[str]:
+    @property
+    def protected_globs(self) -> tuple[str, ...]:
+        """Protected path globs for this plugin's resolved peer storage location."""
         return self._protected_globs
 
     def get_commands(self) -> Sequence[Command]:
@@ -541,7 +549,8 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
                 await self._refresh_other_peers()
             return
         stamp = await anyio.to_thread.run_sync(_sqlite_stamp, self.storage_path)
-        if self._active_runs > 0:  # pragma: no cover -- run started while stating DB
+        # Skip if a foreground run started while statting the database.
+        if self._active_runs > 0:  # pragma: no cover
             return
         if stamp == self._last_sqlite_stamp:
             if self._other_peers_count > 0:
@@ -657,7 +666,8 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
     ) -> Literal['ok', 'handle_taken', 'address_busy']:
         assert self.network is not None
         workspace, safe_title = bounded_metadata(conversation_id, candidate, str(self.host.directory), title)
-        for attempt in range(2):
+        retried = False
+        while True:
             try:
                 await self.network.register(
                     conversation_id,
@@ -673,18 +683,19 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
                 if 'already in use' in message:
                     return 'handle_taken'
                 if 'already registered' in message:
-                    if attempt == 0 and self.settings.backend == 'sqlite' and self._lock_fd is not None:
+                    if not retried and self.settings.backend == 'sqlite' and self._lock_fd is not None:
+                        retried = True
                         await self.network.unregister(conversation_id)
                         continue
                     return 'address_busy'
                 raise
-        return 'address_busy'  # pragma: no cover -- unreachable after unregister retry
 
     async def _register_conversation(self, conversation_id: str, title: str, *, wake_if_new: bool) -> bool:
         async with self._reg_lock:
             if self.network is None or self._is_sandboxed():
                 return False
-            if self._address == conversation_id:  # pragma: no cover -- concurrent ensure_registered race
+            # Guard against a concurrent `_ensure_registered` call winning the lock first.
+            if self._address == conversation_id:  # pragma: no cover
                 return True
             if self.settings.backend == 'sqlite' and not await self._acquire_sqlite_lock(conversation_id):
                 return False
@@ -881,6 +892,35 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
             max_received_per_request=self.settings.max_received_per_request,
         )
 
+    async def track_run(
+        self, address: str, handler: Callable[[], Awaitable[AgentRunResult[Any]]]
+    ) -> AgentRunResult[Any]:
+        """Track a foreground run's lifecycle so status, polling, and wakes ignore forks and commands."""
+        succeeded = False
+        try:
+            await self._on_run_start(address)
+            result = await handler()
+            succeeded = True
+            return result
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self._on_run_end(address, succeeded=succeeded)
+
+    async def bind_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT] | None:
+        """Bind `Peers` plus foreground run lifecycle tracking for `ctx`, or `None` when inactive/sandboxed."""
+        if self._is_sandboxed(ctx.messages):
+            if self._address is not None:
+                await self._unregister_current()
+                self._clear_conversation_state()
+            return None
+        await self._ensure_registered(ctx.conversation_id)
+        peers = self.run_peers(ctx)
+        if peers is None:
+            return None
+        assert self._address is not None
+        bound = await peers.for_run(ctx)
+        return CombinedCapability([_RunLifecycle[DepsT](self, self._address), bound])
+
 
 @dataclass
 class _RunLifecycle(AbstractCapability[DepsT]):
@@ -896,15 +936,7 @@ class _RunLifecycle(AbstractCapability[DepsT]):
         *,
         handler: Callable[[], Awaitable[AgentRunResult[Any]]],
     ) -> AgentRunResult[Any]:
-        succeeded = False
-        try:
-            await self.plugin._on_run_start(self.address)  # pyright: ignore[reportPrivateUsage]
-            result = await handler()
-            succeeded = True
-            return result
-        finally:
-            with anyio.CancelScope(shield=True):
-                await self.plugin._on_run_end(self.address, succeeded=succeeded)  # pyright: ignore[reportPrivateUsage]
+        return await self.plugin.track_run(self.address, handler)
 
 
 @dataclass
@@ -919,15 +951,5 @@ class _RunPeers(AbstractCapability[DepsT]):
     id: str | None = field(default='pax_peers', kw_only=True)
 
     async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
-        if self.plugin._is_sandboxed(ctx.messages):  # pyright: ignore[reportPrivateUsage]
-            if self.plugin._address is not None:  # pyright: ignore[reportPrivateUsage]
-                await self.plugin._unregister_current()  # pyright: ignore[reportPrivateUsage]
-                self.plugin._clear_conversation_state()  # pyright: ignore[reportPrivateUsage]
-            return self
-        await self.plugin._ensure_registered(ctx.conversation_id)  # pyright: ignore[reportPrivateUsage]
-        peers = self.plugin.run_peers(ctx)
-        if peers is None:
-            return self
-        assert self.plugin._address is not None  # pyright: ignore[reportPrivateUsage]
-        bound = await peers.for_run(ctx)
-        return CombinedCapability([_RunLifecycle[DepsT](self.plugin, self.plugin._address), bound])  # pyright: ignore[reportPrivateUsage]
+        bound = await self.plugin.bind_run(ctx)
+        return self if bound is None else bound
