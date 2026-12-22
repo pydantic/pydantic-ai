@@ -69,10 +69,9 @@ from pydantic_ai_harness.pgtask._context import _occurrences  # pyright: ignore[
 from tests.durable_exec.counting_mcp import counting_mcp_server
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 from tests.harness.dynamic_workflow._concurrent_sub_agents import EXPECTED, build_orchestrator, summarize_model
-from tests.models.test_streamed_continuation import _ScriptedModel, _StreamSegment  # pyright: ignore[reportPrivateUsage]
 
 from ...conftest import try_import
-from .._background_job import BackgroundJobModel
+from .._background_job import BackgroundJobModel, StreamedBackgroundJobModel
 from .._replay_divergence_cases import FALLBACK_CODE, falling_back_toolset, lookup_agents, run_code_model
 from .._tool_calls import StartSecondCallFirst
 from ._task import PGTaskDatabase, checkpoints, run_in_task, tool_result
@@ -1616,6 +1615,10 @@ class TestDurableSleep:
                     assert capability_spans
                     assert all(s.status.status_code is StatusCode.UNSET for s in capability_spans)
                     assert not any(e.name == 'exception' for s in capability_spans for e in s.events)
+                    # The suspending span names the suspension, alongside the capability's namespace.
+                    attributes = capability_spans[-1].attributes or {}
+                    assert attributes.get('pydantic_ai.control_flow') == 'TaskSuspended'
+                    assert attributes.get('pydantic_ai.capability.namespace') == 'example'
                     suspended.append(capability_spans[-1].status.status_code)
                     raise
                 return
@@ -1634,24 +1637,7 @@ class TestDurableSleep:
         suspension check explicitly: `UNSET` with no exception, like its parent `invoke_agent` span.
         """
 
-        class StreamedBackgroundJob(_ScriptedModel):
-            def continuation_delay(self, response: ModelResponse) -> float | None:
-                return 0.05
-
-        model = StreamedBackgroundJob(
-            segments=[
-                _StreamSegment(
-                    texts=['part '],
-                    state='suspended',
-                    provider_response_id='job1',
-                    input_tokens=1,
-                    output_tokens=1,
-                ),
-                _StreamSegment(
-                    texts=['done'], state='complete', provider_response_id='job1', input_tokens=1, output_tokens=1
-                ),
-            ]
-        )
+        model = StreamedBackgroundJobModel(delay=0.05)
         agent = Agent(model, name='a', capabilities=[PGTaskDurability(), Instrumentation()])
 
         suspended: list[tuple[StatusCode, StatusCode]] = []
@@ -1695,7 +1681,7 @@ class TestDurableSleep:
             if calls['n'] == 1:
                 yield 'Hel'
                 raise ModelHTTPError.for_category(
-                    ModelRateLimitError, status_code=429, model_name='fn', retry_after=5.0
+                    ModelRateLimitError, status_code=429, model_name='fn', retry_after=0.0
                 )
             yield 'Hello'
 

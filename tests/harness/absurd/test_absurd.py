@@ -89,10 +89,9 @@ from pydantic_ai_harness.absurd._operation_backend import (
 )
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
-from tests.models.test_streamed_continuation import _ScriptedModel, _StreamSegment  # pyright: ignore[reportPrivateUsage]
 from tests.rejected_response_utils import ANNOUNCEMENT, ANSWER, always_announce, answer, is_announcement
 
-from .._background_job import BackgroundJobModel
+from .._background_job import BackgroundJobModel, StreamedBackgroundJobModel
 from .._replay_divergence_cases import FALLBACK_CODE, falling_back_toolset, lookup_agents, run_code_model
 from .._tool_calls import StartSecondCallFirst
 from ._task import checkpoints, reenter_running_task, running_task_context, tool_result, wake_sleeping_task
@@ -1563,24 +1562,7 @@ class TestDurableSleep:
         suspension check explicitly: `UNSET` with no exception, like its parent `invoke_agent` span.
         """
 
-        class StreamedBackgroundJob(_ScriptedModel):
-            def continuation_delay(self, response: ModelResponse) -> float | None:
-                return 60
-
-        model = StreamedBackgroundJob(
-            segments=[
-                _StreamSegment(
-                    texts=['part '],
-                    state='suspended',
-                    provider_response_id='job1',
-                    input_tokens=1,
-                    output_tokens=1,
-                ),
-                _StreamSegment(
-                    texts=['done'], state='complete', provider_response_id='job1', input_tokens=1, output_tokens=1
-                ),
-            ]
-        )
+        model = StreamedBackgroundJobModel(delay=60)
         agent = Agent(model, name='a', capabilities=[AbsurdDurability(), Instrumentation()])
 
         async with running_task_context(absurd) as ctx:
