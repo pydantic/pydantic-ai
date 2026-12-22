@@ -1092,6 +1092,8 @@ async def test_zai_max_tokens_sent_as_max_tokens(allow_model_requests: None):
 
     Z.AI silently ignores `max_completion_tokens`, which the OpenAI chat schema prefers, so the
     provider profile turns that preference off; otherwise the setting would go out unenforced.
+    This is not a VCR test because the default cassette matchers ignore the request body: a request
+    that sent `max_completion_tokens` would still replay against a recording.
     """
     message = ChatCompletionMessage(role='assistant', content='Hello')
     completion = chat.ChatCompletion.model_construct(
