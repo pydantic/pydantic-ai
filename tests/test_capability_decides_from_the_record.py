@@ -119,12 +119,12 @@ DECISION_SITES: dict[Site, str] = {
         "instead of in the application's voice: a filter that can only lower the file, never a decision that "
         'grants anything'
     ),
-    (HARNESS + 'report_stale_files/_capability.py', 'ReportStaleFiles._notice', AUTHORITY_READ): (
-        "records the least trusted of the changed files' `WorkspaceSource`s as the notice's source: it chooses "
+    (HARNESS + 'report_stale_files/_capability.py', 'ReportStaleFiles._statement', AUTHORITY_READ): (
+        "records the least trusted of the stale files' `WorkspaceSource`s as the statement's source: it chooses "
         'the record, and can only lower it'
     ),
     (HARNESS + 'report_stale_files/_capability.py', '_render', FRAME_MATCH): (
-        "keeps a path that looks like a framework frame out of the notice's operator-voice text, counting it "
+        "keeps a path that looks like a framework frame out of the statement's operator-voice text, counting it "
         'instead: a filter that only removes text, never a decision that grants anything'
     ),
     (HARNESS + 'skills/_capability.py', 'Skills.for_run', AUTHORITY_READ): _SKILL_LISTED_AS_DATA,

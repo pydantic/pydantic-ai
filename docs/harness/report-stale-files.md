@@ -46,10 +46,10 @@ flowchart TB
 ```
 
 - It records the content hash of every file a [`FileSystem`](filesystem.md) tool reads or writes, from the `FileReadEvent` and `FileWrittenEvent` it emits. A file tool of your own takes part by emitting the same events. The model's own writes and edits refresh the record, so they are not reported.
-- Before each model request, it reads the recorded files through the run's [workspace](../workspace.md) (`ctx.workspace`), so it works the same on a local directory, a remote sandbox, or a filesystem-only workspace. The files whose bytes no longer match their record are stated as a `StaleFilesState`, a [statement of state](../capabilities/custom.md#state):
+- Before each model request, it reads the recorded files through the run's [workspace](../workspace.md) (`ctx.workspace`), so it works the same on a local directory, a remote sandbox, or a filesystem-only workspace. The files whose bytes no longer match their record are stated as a `StaleFilesState`, a [statement of state](../capabilities/custom.md#state), listed under `Changed:` and `Deleted:`. The model is told what they are with each full statement, in the application's voice: "Files you read or wrote that changed or were deleted in the workspace since, so what you saw of them is out of date. Read a changed file again before relying on it or editing it."
 
     ```text
-    These files changed in the workspace after you last read or wrote them, so what you saw of them is out of date. Read them again before relying on them or editing them:
+    Changed:
     - `src/config.py`
     ```
 
@@ -63,7 +63,7 @@ flowchart TB
 | Option | Default | What it does |
 |---|---|---|
 | `max_tracked_files` | `100` | How many files to record per conversation. Past it, the least recently read or written file is dropped. |
-| `max_reported_files` | `20` | How many paths one notice names. The rest are counted (`- and 3 more`). |
+| `max_reported_files` | `20` | How many paths one statement names. The rest are counted (`- and 3 more`). |
 | `max_checked_bytes` | `8 << 20` (8 MiB) | How many bytes of recorded files to read before one request, most recently read or written first. A file that doesn't fit in what is left is not checked on that request. |
 
 Every check reads each recorded file in full, which detects a rewrite that keeps the size. Before every request, each recorded file costs a `realpath`, a `stat` and a read, one file after another, even when nothing changed. On a remote workspace each is a round trip, and on a backend without native `realpath` that one runs a shell command, so with the defaults a remote sandbox can pay up to 300 sequential round trips per request. `max_checked_bytes` bounds the bytes read; lower `max_tracked_files` if requests slow down.

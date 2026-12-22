@@ -52,10 +52,13 @@ flowchart TB
 - Before each model request, it reads the recorded files through the run's workspace (`ctx.workspace`), so it works
   the same on a local directory, a remote sandbox, or a filesystem-only workspace. The files whose bytes no longer
   match their record are stated as a `StaleFilesState`, a
-  [statement of state](https://pydantic.dev/docs/ai/capabilities/custom/#state):
+  [statement of state](https://pydantic.dev/docs/ai/capabilities/custom/#state), listed under `Changed:` and
+  `Deleted:`. The model is told what they are with each full statement, in the application's voice: "Files you read
+  or wrote that changed or were deleted in the workspace since, so what you saw of them is out of date. Read a
+  changed file again before relying on it or editing it."
 
   ```text
-  These files changed in the workspace after you last read or wrote them, so what you saw of them is out of date. Read them again before relying on them or editing them:
+  Changed:
   - `src/config.py`
   ```
 
@@ -84,7 +87,7 @@ flowchart TB
 | Option | Default | What it does |
 |---|---|---|
 | `max_tracked_files` | `100` | How many files to record per conversation. Past it, the least recently read or written file is dropped. |
-| `max_reported_files` | `20` | How many paths one notice names. The rest are counted (`- and 3 more`). |
+| `max_reported_files` | `20` | How many paths one statement names. The rest are counted (`- and 3 more`). |
 | `max_checked_bytes` | `8 << 20` (8 MiB) | How many bytes of recorded files to read before one request, most recently read or written first. A file that doesn't fit in what is left is not checked on that request. |
 
 Every check reads each recorded file in full, which detects a rewrite that keeps the size. Before every request, each

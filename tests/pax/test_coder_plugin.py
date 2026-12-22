@@ -348,11 +348,7 @@ async def test_coder_plugin_combines_with_plain_wrap_up_at_limits(tmp_path: Path
     assert [(part.content, part.limit) for part in overridden_parts] == [('Run override.', 'request_limit')]
 
 
-CHANGED = (
-    'These files changed in the workspace after you last read or wrote them, so what you saw of them is out of date. '
-    'Read them again before relying on them or editing them:\n'
-    '- `notes.txt`'
-)
+CHANGED = 'Changed:\n- `notes.txt`'
 
 
 def coder_capabilities(**settings: JsonValue) -> list[AgentCapability[None]]:

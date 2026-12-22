@@ -11,6 +11,7 @@ import anyio.to_thread
 import pytest
 from inline_snapshot import snapshot
 
+import pydantic_ai_harness.report_stale_files as report_stale_files
 from pydantic_ai import Agent, RunContext, StructuredContent
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, LocalWorkspace
@@ -44,11 +45,8 @@ from tests.harness.file_system.test_windows_paths import DriveBackend
 Step = tuple[Callable[[], object] | None, ToolCallPart | str]
 """What happens in the workspace while the model answers a request, and the model's answer."""
 
-DELETED = 'These files you read or wrote were deleted from the workspace:'
-CHANGED = (
-    'These files changed in the workspace after you last read or wrote them, so what you saw of them is out of date. '
-    'Read them again before relying on them or editing them:'
-)
+DELETED = 'Deleted:'
+CHANGED = 'Changed:'
 
 
 def _notices(messages: list[ModelMessage]) -> list[list[str | None]]:
@@ -172,9 +170,7 @@ class TestReportStaleFiles:
             (None, 'done'),
         )
         result = await agent.run('go')
-        assert _notices(result.all_messages()) == snapshot(
-            [[], [], ['These files you read or wrote were deleted from the workspace:\n- `old.py`'], []]
-        )
+        assert _notices(result.all_messages()) == snapshot([[], [], ['Deleted:\n- `old.py`'], []])
 
     async def test_file_replaced_by_a_directory_is_reported_deleted_once(self, tmp_path: Path) -> None:
         target = tmp_path / 'data.txt'
@@ -321,10 +317,10 @@ class TestReportStaleFiles:
         assert _notices(result.all_messages())[-1] == snapshot(
             [
                 """\
-These files changed in the workspace after you last read or wrote them, so what you saw of them is out of date. Read them again before relying on them or editing them:
+Changed:
 - `changed.txt`
 
-These files you read or wrote were deleted from the workspace:
+Deleted:
 - `deleted.txt`
 - and 1 more\
 """
@@ -477,7 +473,7 @@ These files you read or wrote were deleted from the workspace:
                     'none',
                     StructuredContent(
                         content="""\
-These files changed in the workspace after you last read or wrote them, so what you saw of them is out of date. Read them again before relying on them or editing them:
+Changed:
 - `config.py`\
 """,
                         value={'changed': ['config.py'], 'deleted': []},
@@ -676,6 +672,8 @@ These files changed in the workspace after you last read or wrote them, so what 
         with pytest.warns(PydanticAIDeprecationWarning, match='`StaleFilesPart` is no longer sent'):
             from pydantic_ai_harness.report_stale_files import StaleFilesPart as Deprecated
         assert Deprecated is StaleFilesPart
+        with pytest.raises(AttributeError, match="has no attribute 'Missing'"):
+            _ = report_stale_files.Missing
         old = StaleFilesPart(
             content=f'{CHANGED}\n- `config.py`', source=OperatorSource(), scope='request', changed=('config.py',)
         )

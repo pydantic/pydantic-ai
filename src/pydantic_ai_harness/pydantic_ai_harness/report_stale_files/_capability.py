@@ -22,11 +22,8 @@ from pydantic_ai.workspaces import Workspace, WorkspaceError, WorkspacePaths, Wo
 from pydantic_ai_harness.file_system import FileReadEvent, FileWrittenEvent
 from pydantic_ai_harness.file_system._content import bytes_hash
 
-_CHANGED = (
-    'These files changed in the workspace after you last read or wrote them, so what you saw of them is out of date. '
-    'Read them again before relying on them or editing them:'
-)
-_DELETED = 'These files you read or wrote were deleted from the workspace:'
+_CHANGED = 'Changed:'
+_DELETED = 'Deleted:'
 
 _CONVERSATIONS_KEPT = 1024
 """How many conversations' observations an instance keeps, most recently used first."""
@@ -35,13 +32,23 @@ _KEY = 'stale_files'
 """The key `ReportStaleFiles` states its `StaleFilesState` under."""
 
 
-class StaleFilesState(StatePart, namespace='report_stale_files', name='state', tag='stale_files'):
+class StaleFilesState(
+    StatePart,
+    namespace='report_stale_files',
+    name='state',
+    description=(
+        'Files you read or wrote that changed or were deleted in the workspace since, so what you saw of them is out '
+        'of date. Read a changed file again before relying on it or editing it.'
+    ),
+):
     """The files `ReportStaleFiles` currently reports as changed or deleted, as a statement of state.
 
     Its `content` is a [`StructuredContent`][pydantic_ai.messages.StructuredContent] whose `value` holds every
     changed and deleted file found, named as the file tools take them, as `{'changed': [...], 'deleted': [...]}`; its
-    text names at most `max_reported_files`. Its source is the workspace the files are in, so a workspace with less
-    than `'operator'` authority gets it as data rather than in the application's voice. Read the current one with
+    text lists them under `Changed:` and `Deleted:`, naming at most `max_reported_files`. The kind's `description`,
+    which the model is told in the application's voice with each full statement, says what the files are and what to
+    do about them. Its source is the workspace the files are in, so a workspace with less than `'operator'` authority
+    gets the files as data rather than in the application's voice. Read the current one with
     `StaleFilesState.current(messages, 'stale_files')`.
     """
 
@@ -107,7 +114,7 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
     """How many files to record per conversation; past it, the least recently read or written is dropped."""
 
     max_reported_files: int = 20
-    """How many paths one notice names; the rest are counted."""
+    """How many paths one statement names; the rest are counted."""
 
     max_checked_bytes: int = 8 << 20
     """How many bytes of recorded files to read before each request, most recently read or written first.
