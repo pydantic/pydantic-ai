@@ -996,24 +996,24 @@ wheels = [
 
 [[package]]
 name = "boxlite"
-version = "0.10.7"
+version = "0.10.8"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f1/b1/a445910349760041c290bc1a7227fc68cb5b2f19b845ad660841165fdaa0/boxlite-0.10.7-cp311-cp311-macosx_14_0_arm64.whl", hash = "sha256:9758254058b1ff0de5d5c2a1338e87ecd071d2704ba90ac70c42a5a81a83cb9a", size = 40618823, upload-time = "2026-10-18T01:34:00.027Z" },
-    { url = "https://files.pythonhosted.org/packages/c0/fe/3769052575c7b3bea2164b5f44af774d577fbb72529ff78f8d46d8f74c43/boxlite-0.10.7-cp311-cp311-manylinux_2_28_aarch64.whl", hash = "sha256:8e5b065c7476b4a87ef21d18e1522054461e7a3ba339050334d180923bcb57f1", size = 42888082, upload-time = "2026-10-18T01:34:03.769Z" },
-    { url = "https://files.pythonhosted.org/packages/6b/e9/2d2476edfb04f85168363a39d27746f0864c80d4031dcc3efcd84bcf9bbc/boxlite-0.10.7-cp311-cp311-manylinux_2_28_x86_64.whl", hash = "sha256:40c0c0cf551e29837642e5bd81c9e3e00baec1f4cd93e0dac5c012a8a8223953", size = 38895777, upload-time = "2026-10-18T01:34:08.257Z" },
-    { url = "https://files.pythonhosted.org/packages/48/36/35d0ff82b375969906f7f3b080ef7fbbb8371a2b58ffddc9c0cd3427b071/boxlite-0.10.7-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:97a3c9a7fba9b76182fafe5696288efba4c5e2057530942146192360d8378463", size = 40622820, upload-time = "2026-10-18T01:34:12.737Z" },
-    { url = "https://files.pythonhosted.org/packages/48/13/0691b95b587a8af4ab215ba204bd7ae86caf78dc54baa12e63601925d928/boxlite-0.10.7-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:024c9de004355a595ba54c23648c713c0e6f76f68034d31fa148c181cef51bee", size = 42879965, upload-time = "2026-10-18T01:34:17.267Z" },
-    { url = "https://files.pythonhosted.org/packages/9c/63/389cf73c6dbd0c115601b60528942edbf0485fc002c40f58de4761e269d5/boxlite-0.10.7-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:8d29b231dfca853a3d75165b45ab4b0fd2edbc7fe5ee4067c5caf8b2e5f7d7c5", size = 38893454, upload-time = "2026-10-18T01:34:21.841Z" },
-    { url = "https://files.pythonhosted.org/packages/69/8c/2e78a99992d1b5acb0d3bbcce99fa078a92095e4c53cc3de090be51d831c/boxlite-0.10.7-cp313-cp313-macosx_14_0_arm64.whl", hash = "sha256:dce36e669094d382e09496ec844d5dfef6b3c6fec07a0f44a6f56c3ed7b86fe3", size = 40622921, upload-time = "2026-10-18T01:34:26.35Z" },
-    { url = "https://files.pythonhosted.org/packages/77/0b/e8a16f2d3e029c72f70b73380a0bf624af712ee62fee2afcabb5fc751924/boxlite-0.10.7-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:615e0d43c0792aaaf10c6730666552263f94b3c3c607ce2812938c202bb70b2a", size = 42876826, upload-time = "2026-10-18T01:34:31.104Z" },
-    { url = "https://files.pythonhosted.org/packages/6b/ff/fa26bcb7af001d84d25e9eef17689324bbdfc1944e44c7dd3196831568d5/boxlite-0.10.7-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:81b2579749d29a89481863e37b27c6c919a8279573a8601826eaed1430a6e5e4", size = 38892539, upload-time = "2026-10-18T01:34:35.588Z" },
-    { url = "https://files.pythonhosted.org/packages/e2/13/6d1baf5a822d736e218e7b8d3305839ca1b2a97a31c9a954f26856a6bd4a/boxlite-0.10.7-cp314-cp314-macosx_14_0_arm64.whl", hash = "sha256:fd11510b9e3f2d1dc38e706dfa2eb569671e7079468bb9075f250804306fa133", size = 40621587, upload-time = "2026-10-18T01:34:39.858Z" },
-    { url = "https://files.pythonhosted.org/packages/9a/f0/dfd7ed9c4da7f89feed52ebb782c4a7a0799ca8e97e648358c664489e78b/boxlite-0.10.7-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:29e281a415627a76b0d7c0cd254b649c8db172a1d0356850f2c42c9c8b0c3e79", size = 42885269, upload-time = "2026-10-18T01:34:44.757Z" },
-    { url = "https://files.pythonhosted.org/packages/85/01/63eb2bba2581ff912a575930c40ce2feb090ddcda5404112edf4a2b69b8e/boxlite-0.10.7-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:417a8ed052796179a0680f9a58ab0cc0c302c635c7e4d207d2071ee5c4c25705", size = 38895278, upload-time = "2026-10-18T01:34:48.677Z" },
-    { url = "https://files.pythonhosted.org/packages/d2/0b/6807ba036c3818bbcc62c7ca7c61fd6c4534c958001fcb05f3cfff258d50/boxlite-0.10.7-cp314-cp314t-macosx_14_0_arm64.whl", hash = "sha256:f36f9af56f355d08776f782963fa71a7868d028723df24efd9fc01c27142783f", size = 40620576, upload-time = "2026-10-18T01:34:52.543Z" },
-    { url = "https://files.pythonhosted.org/packages/4a/48/21e952ec2b65f827c7245c3008d48a550bdef9f22e5bb90afbc08889a72a/boxlite-0.10.7-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:04c9b6b7c8fcde53246f5fd6f86ee9a11676142ad55cef59fdde5cb339a0c612", size = 42876965, upload-time = "2026-10-18T01:34:56.785Z" },
-    { url = "https://files.pythonhosted.org/packages/fb/aa/f26445cbc397256edb2b73abb67a7f4345a1bdca3cfa358be211f60ac811/boxlite-0.10.7-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:b9586e737242bed22f9a875846c09d98c2998d778c530647590764fd13b42450", size = 38892912, upload-time = "2026-10-18T01:35:00.586Z" },
+    { url = "https://files.pythonhosted.org/packages/00/0c/f8a3dc0b957c7b72eda9db9481a651ed087537ac5bd8954b275294f32135/boxlite-0.10.8-cp311-cp311-macosx_14_0_arm64.whl", hash = "sha256:f4677dea3e6482310ac605ed24457905a544dbd3a07d24ad44adf1b5d6591658", size = 40808688, upload-time = "2026-10-23T17:06:11.135Z" },
+    { url = "https://files.pythonhosted.org/packages/ba/05/e2f08bdf77e282a986dc8ebd1cf73ba7ad450ae7c2ee53699af2f1cc1c45/boxlite-0.10.8-cp311-cp311-manylinux_2_28_aarch64.whl", hash = "sha256:ed52ffab5280122b8a29dc2f77df66e63cb6c39ce94812227859c2f24ac60a05", size = 43048826, upload-time = "2026-10-23T17:06:14.367Z" },
+    { url = "https://files.pythonhosted.org/packages/32/37/0ea7c3724bf508403e6d673881ebbc609f2daa401ad295354d53a2a44a6f/boxlite-0.10.8-cp311-cp311-manylinux_2_28_x86_64.whl", hash = "sha256:bf8ee64adac854c128c8bc51e673c16748f08400718926b066fc6515b0566c5e", size = 39022221, upload-time = "2026-10-23T17:06:17.729Z" },
+    { url = "https://files.pythonhosted.org/packages/5b/ca/2dfb72f7346f2ae7833f9f0c10749ce421aa75809954caf3a30aa467d470/boxlite-0.10.8-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:61a2a2fa3ee757f6bd6d982cfaad0c9b40eb7d5dd8d0dc0ff2b328e47b34d555", size = 40801869, upload-time = "2026-10-23T17:06:21.457Z" },
+    { url = "https://files.pythonhosted.org/packages/02/35/3c7919bec86adb5de209c55c32cc757b20f80384c05c56d36a3660f42982/boxlite-0.10.8-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:284df47fd38829a7f58b52c261e6285b90e7f9c0d1fb366382053cea369188d9", size = 43044049, upload-time = "2026-10-23T17:06:24.529Z" },
+    { url = "https://files.pythonhosted.org/packages/59/fb/c25d3ad019f359c2e5ed94ac820bb3b1e2a8d08424403b0cb13095eb5681/boxlite-0.10.8-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:2061e6a0e725b73fed044decd4c57c3840457ffb1e919bd3e7d381f66f99b34e", size = 39015401, upload-time = "2026-10-23T17:06:27.639Z" },
+    { url = "https://files.pythonhosted.org/packages/8b/f5/aece4fc7fbf55e4c989cb8fba61b103a2f032d65d12a73451a0a2bfa8a7b/boxlite-0.10.8-cp313-cp313-macosx_14_0_arm64.whl", hash = "sha256:83dc0e81f5184c06f9a8ce702f2c0a5067b9528c2886d743a8c70ee9f996556f", size = 40800467, upload-time = "2026-10-23T17:06:31.088Z" },
+    { url = "https://files.pythonhosted.org/packages/7e/2c/82d5112949b862a935066d43bed012ad087854eb7c0e1cf1b9f4e8d72ba8/boxlite-0.10.8-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:f4184c20effa9770987b72e808200f72dfc32d84014f6b7cf3e0fa1a2810cb29", size = 43043443, upload-time = "2026-10-23T17:06:34.095Z" },
+    { url = "https://files.pythonhosted.org/packages/78/a5/5768eaaad42cb56450a581a95228c4fafb920f93533a251a5c7671deec6c/boxlite-0.10.8-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:6943c4715d3af83017656038a75295f9621b4c5ea9d47ada25e817aa04134555", size = 39015225, upload-time = "2026-10-23T17:06:37.278Z" },
+    { url = "https://files.pythonhosted.org/packages/94/a8/2e8ba023457883956464067ca390457500ff61d1848adaf4f2aa6392b428/boxlite-0.10.8-cp314-cp314-macosx_14_0_arm64.whl", hash = "sha256:e932948ef70d1d68f81560a0f9eb5dd7e86d55dac0bc956150ad4d3746953bf1", size = 40801650, upload-time = "2026-10-23T17:06:40.305Z" },
+    { url = "https://files.pythonhosted.org/packages/d5/97/9c20121fc574663203b4be7b2822ed35b9599b275cc8b123c595ca59a803/boxlite-0.10.8-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:c4497fbafaa96addd22ecee06d8f32d89c74437cc6ea38ab63f11d96f082c7eb", size = 43048023, upload-time = "2026-10-23T17:06:43.528Z" },
+    { url = "https://files.pythonhosted.org/packages/e6/c8/b845c974c3080745636dbed464242088ec0bfe43926ff0b6b6b829741d36/boxlite-0.10.8-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:b4cbbed750a41d9c6e0324f5aaa70951363d6b66a5e8414f8fcaf445554c8de3", size = 39014377, upload-time = "2026-10-23T17:06:47.24Z" },
+    { url = "https://files.pythonhosted.org/packages/10/82/a341fb922869dc43e3dacdb3a74aab342315178ef0f84169f2dfa78fb4af/boxlite-0.10.8-cp314-cp314t-macosx_14_0_arm64.whl", hash = "sha256:fee7769a165271012be1878e904da66ced19a4b82b3a55b3153634d39a48d13a", size = 40800921, upload-time = "2026-10-23T17:06:50.421Z" },
+    { url = "https://files.pythonhosted.org/packages/59/2e/d01df4c9c9d54feb9deba50db77d2b644e05d932c2f983683d1d3714050d/boxlite-0.10.8-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:25a160236ebd19c4bf09884a81d3865eb82555dc0f22406f07acc3d791ec7fc4", size = 43044012, upload-time = "2026-10-23T17:06:54.066Z" },
+    { url = "https://files.pythonhosted.org/packages/5f/2f/da242d11a0be153b9698ac15a4daa9b42b9ac616984e5d77b6dda3c03d0b/boxlite-0.10.8-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:cf605309b6a19b9b75f34bf26d1bf887ab0396783febbf2d2a7c59b8a3016879", size = 39020301, upload-time = "2026-10-23T17:06:57.169Z" },
 ]
 
 [[package]]
@@ -2340,11 +2340,11 @@ wheels = [
 
 [[package]]
 name = "docutils"
-version = "0.22.4"
+version = "0.23.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/ae/b6/03bb70946330e88ffec97aefd3ea75ba575cb2e762061e0e62a213befee8/docutils-0.22.4.tar.gz", hash = "sha256:4db53b1fde9abecbb74d91230d32ab626d94f6badfc575d6db9194a49df29968", size = 2291750, upload-time = "2025-12-18T19:00:26.443Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/aa/ff/f2b6db8d41a56842f480de6ee43f5112f5b40981d99327d3733731b1c376/docutils-0.23.1.tar.gz", hash = "sha256:8a83ac8810e41228b6f20e96a183abd2460a1757f78e2603e3d4b31fe7d29622", size = 2304939, upload-time = "2026-12-01T15:56:28.485Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/02/10/5da547df7a391dcde17f59520a231527b8571e6f46fc8efb02ccb370ab12/docutils-0.22.4-py3-none-any.whl", hash = "sha256:d0013f540772d1420576855455d050a2180186c91c15779301ac2ccb3eeb68de", size = 633196, upload-time = "2025-12-18T19:00:18.077Z" },
+    { url = "https://files.pythonhosted.org/packages/be/fd/feddc9e9b09e73ae49bca0e684b3ac24527e8d14b19acdebb5d9ca25599d/docutils-0.23.1-py3-none-any.whl", hash = "sha256:08633ce67a7bf227823a363043f0b0e7b6d731e473276349f3a44f5cba39b0e4", size = 634982, upload-time = "2026-12-01T15:56:22.876Z" },
 ]
 
 [[package]]
@@ -6770,7 +6770,7 @@ name = "protobuf-py"
 version = "0.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "protobuf-py-ext", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32'" },
+    { name = "protobuf-py-ext", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'ARM64' and sys_platform == 'win32')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/72/ed/02fd902d9c51b7ff53dfc9a745eb11490722edfd30073af889e171f07b8e/protobuf_py-0.1.1.tar.gz", hash = "sha256:6bd08ac4d8f1661965bbe2685429d79043704cdd1ee720a7a89617331742240b", size = 133525, upload-time = "2026-06-24T19:02:15.271Z" }
 wheels = [
@@ -7426,7 +7426,7 @@ boxd = [
     { name = "boxd" },
 ]
 boxlite = [
-    { name = "boxlite", marker = "python_full_version < '3.15' and ((platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux'))" },
+    { name = "boxlite", marker = "(python_full_version < '3.15' and platform_machine == 'arm64' and sys_platform == 'darwin') or (python_full_version < '3.15' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version < '3.15' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
 ]
 cdp-browser = [
     { name = "idna" },
@@ -7557,7 +7557,7 @@ slack = [
     { name = "pydantic-ai-slim", extra = ["mcp"] },
 ]
 smol = [
-    { name = "smolmachines", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
+    { name = "smolmachines", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
 ]
 sprites = [
     { name = "sprites-py" },
@@ -7582,7 +7582,7 @@ requires-dist = [
     { name = "beartype", marker = "python_full_version >= '3.15' and extra == 'stackone'", specifier = ">=0.23.0rc2" },
     { name = "boto3", marker = "extra == 'bedrock-agentcore'", specifier = ">=1.42.63,<2" },
     { name = "boxd", marker = "extra == 'boxd'", specifier = ">=0.3.3,<0.4" },
-    { name = "boxlite", marker = "python_full_version < '3.15' and ((platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin' and extra == 'boxlite') or (platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'boxlite') or (platform_machine == 'x86_64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'boxlite'))", specifier = ">=0.10.7,<0.11" },
+    { name = "boxlite", marker = "(python_full_version < '3.15' and platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin' and extra == 'boxlite') or (python_full_version < '3.15' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'boxlite') or (python_full_version < '3.15' and platform_machine == 'x86_64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'boxlite')", specifier = ">=0.10.7,<0.11" },
     { name = "browser-use", marker = "python_full_version >= '3.11' and extra == 'browser-use'", specifier = ">=0.13.6,<0.14" },
     { name = "datamodel-code-generator", marker = "extra == 'dynamic-output'", specifier = ">=0.103.0,<0.104" },
     { name = "daytona", marker = "extra == 'daytona'", specifier = ">=0.226.1,<1" },
@@ -7640,7 +7640,7 @@ requires-dist = [
     { name = "pyyaml", marker = "extra == 'skills'", specifier = ">=6.0.2" },
     { name = "render", marker = "extra == 'render'", specifier = ">=1.6.0" },
     { name = "ripgrep", marker = "sys_platform != 'android' and extra == 'coder'", specifier = "==14.1.0" },
-    { name = "smolmachines", marker = "platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin' and extra == 'smol' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'smol'", specifier = ">=1.22.2,<2" },
+    { name = "smolmachines", marker = "(platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin' and extra == 'smol') or (platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'smol') or (platform_machine == 'x86_64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'smol')", specifier = ">=1.22.2,<2" },
     { name = "sprites-py", marker = "extra == 'sprites'", specifier = ">=0.7.0,<0.8" },
     { name = "stackone-defender", marker = "python_full_version >= '3.11' and extra == 'prompt-injection-defender'", specifier = ">=0.7.3,<0.8" },
     { name = "stackone-defender", marker = "python_full_version >= '3.11' and extra == 'prompt-injection-defender-ml'", specifier = ">=0.7.3,<0.8" },
@@ -7905,8 +7905,8 @@ hatchet = [
     { name = "hatchet-sdk" },
 ]
 huggingface = [
-    { name = "hf-xet", version = "1.2.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and (platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64')" },
-    { name = "hf-xet", version = "1.4.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and (platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64')" },
+    { name = "hf-xet", version = "1.2.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.14' and platform_machine == 'AMD64') or (python_full_version >= '3.14' and platform_machine == 'aarch64') or (python_full_version >= '3.14' and platform_machine == 'amd64') or (python_full_version >= '3.14' and platform_machine == 'arm64') or (python_full_version >= '3.14' and platform_machine == 'x86_64')" },
+    { name = "hf-xet", version = "1.4.3", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.14' and platform_machine == 'AMD64') or (python_full_version < '3.14' and platform_machine == 'aarch64') or (python_full_version < '3.14' and platform_machine == 'amd64') or (python_full_version < '3.14' and platform_machine == 'arm64') or (python_full_version < '3.14' and platform_machine == 'x86_64')" },
     { name = "huggingface-hub", version = "1.3.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
     { name = "huggingface-hub", version = "1.16.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
 ]
@@ -8017,7 +8017,7 @@ requires-dist = [
     { name = "griffelib", specifier = ">=2.0" },
     { name = "groq", marker = "extra == 'groq'", specifier = ">=0.25.0,<2" },
     { name = "hatchet-sdk", marker = "extra == 'hatchet'", specifier = ">=2.0.0,<3" },
-    { name = "hf-xet", marker = "(platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64') and extra == 'huggingface'", specifier = "<1.5.0" },
+    { name = "hf-xet", marker = "(platform_machine == 'AMD64' and extra == 'huggingface') or (platform_machine == 'aarch64' and extra == 'huggingface') or (platform_machine == 'amd64' and extra == 'huggingface') or (platform_machine == 'arm64' and extra == 'huggingface') or (platform_machine == 'x86_64' and extra == 'huggingface')", specifier = "<1.5.0" },
     { name = "httpx", marker = "extra == 'retries'", specifier = ">=0.27" },
     { name = "httpx2", specifier = ">=2.7" },
     { name = "huggingface-hub", marker = "extra == 'huggingface'", specifier = ">=1.3.4,<2.0.0" },
