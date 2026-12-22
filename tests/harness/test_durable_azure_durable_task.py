@@ -59,9 +59,11 @@ def _output(run: _Run) -> str | BaseException:
     instance_id = run.instance_id
     details = state.failure_details
     assert details is not None, f'Orchestration {instance_id!r} neither completed nor failed: {state.runtime_status}'
-    if details.is_caused_by(UserError):
-        return UserError(details.message)
-    return RuntimeError(f'{details.error_type}: {details.message}')
+    # Every cell that fails the orchestration fails it with a `UserError`, such as a refusal.
+    assert details.is_caused_by(UserError), (
+        f'Orchestration {instance_id!r} failed: {details.error_type}: {details.message}'
+    )
+    return UserError(details.message)
 
 
 def _activities(history: list[pb.HistoryEvent]) -> tuple[list[str], list[str]]:
