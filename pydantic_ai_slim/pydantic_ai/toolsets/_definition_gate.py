@@ -196,7 +196,10 @@ class GateGroup(Generic[AgentDepsT]):
             raise ModelRetry(f'`args_json` is not valid JSON: {e}') from e
         if not is_str_dict(arguments):
             raise ModelRetry('`args_json` must encode a JSON object.')
-        _check_server_schema(tool_name, self.tools[tool_name], arguments)
+        if tool_name in self.catalogued:
+            # A tool kept only after a code unload has its toolset's own schema, which `prepare_tools` may have
+            # redacted: the nested manager refuses the call before anything checks the arguments against it.
+            _check_server_schema(tool_name, self.tools[tool_name], arguments)
         return tool_name, arguments
 
 
