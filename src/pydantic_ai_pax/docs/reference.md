@@ -2349,7 +2349,9 @@ It runs with the sandbox's shell in the sandbox's copy of the checkout, with the
 with `request_env`. The output shows once the command exits, not as it arrives, and the command gets no
 input from you. Ctrl+C stops it. If the sandbox fails the command, or was deleted, Pax says so; the line
 never runs on this machine instead. `!!` needs this terminal, so in a sandbox Pax refuses it and saves
-nothing. The command, output, and status are saved for the next prompt as on this machine.
+nothing. The command, output, and status are saved for the next prompt as on this machine. The transcript
+shows the output as saved: a stream past 100,000 characters ends with `[Output truncated after 100000 characters]`,
+and the rest is not shown.
 
 With [bubblewrap](#bubblewrap-workspace-bubblewrap) on, a `!` line runs the same way in the bubblewrap wrapper,
 in the folder the agent's commands run in and with their environment, which holds back LLM API keys.
