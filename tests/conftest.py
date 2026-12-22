@@ -222,6 +222,9 @@ def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
         ['netstat', '-ano', '-p', 'tcp'], capture_output=True, encoding='oem', errors='replace', check=False
     )
     terminalreporter.write_line(f'TCP connections in TIME_WAIT: {connections.stdout.count("TIME_WAIT")}')
+    # Sockets this process still holds open, which a leak would grow; the last column is the owner's process ID.
+    held = sum(line.split()[-1:] == [str(os.getpid())] for line in connections.stdout.splitlines())
+    terminalreporter.write_line(f'TCP connections held by this process: {held}')
 
 
 if TYPE_CHECKING:
