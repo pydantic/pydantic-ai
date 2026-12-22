@@ -17,7 +17,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from pydantic_ai import Agent, ModelRetry, PydanticAIDeprecationWarning, RunContext
+from pydantic_ai import Agent, ModelRetry, PydanticAIDeprecationWarning, RunContext, UsageLimitExceeded
 from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import (
     FunctionToolResultEvent,
@@ -266,6 +266,53 @@ async def test_only_safe_output_tools_remain_in_the_last_tenth_of_requests(
     assert offered[1:] == [{'safeoutputs_probe', 'safeoutputs_submit_pull_request_review'}] * 2
 
 
+@pytest.mark.parametrize('safe_output_emitted', [False, True])
+async def test_withdrawn_calls_in_the_last_tenth_end_the_run_at_its_request_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, safe_output_emitted: bool
+) -> None:
+    """A model that keeps calling a withdrawn tool runs out of retries inside the reserve: that is its request limit."""
+    sink = tmp_path / 'safeoutputs.jsonl'
+    monkeypatch.setenv('GH_AW_SAFE_OUTPUTS', str(sink))
+    offered: list[set[str]] = []
+
+    def probe() -> str:
+        return 'nothing new'
+
+    def submit_pull_request_review(message: str) -> str:
+        sink.write_text(json.dumps({'type': 'submit_pull_request_review', 'message': message}) + '\n')
+        return 'posted'
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages
+        offered.append({tool_def.name for tool_def in info.function_tools})
+        if len(offered) == 1:
+            name = 'safeoutputs_submit_pull_request_review' if safe_output_emitted else 'safeoutputs_probe'
+            return ModelResponse(parts=[ToolCallPart(name, {'message': 'posted'} if safe_output_emitted else {})])
+        # `Task` was offered before the reserve, and is refused without running inside it.
+        return ModelResponse(parts=[ToolCallPart('Task', {'description': 'dig', 'prompt': 'dig deeper'})])
+
+    safe_outputs = FunctionToolset([probe, submit_pull_request_review]).prefixed('safeoutputs')
+    agent = workflow.build_agent()
+    with agent.override(model=streaming_model(respond)):
+        # With a limit of 100 and 89 requests spent, the first request is the 90th, outside the last tenth.
+        run = agent.run(
+            'Review',
+            toolsets=[safe_outputs],
+            usage_limits=UsageLimits(request_limit=100),
+            usage=RunUsage(requests=89),
+        )
+        if safe_output_emitted:
+            assert (await run).output == 'Request limit reached after the safe output was emitted'
+        else:
+            with pytest.raises(UsageLimitExceeded):
+                await run
+    assert 'Task' in offered[0]
+    # The refused calls ran out of retries before the 100th request.
+    assert 2 < len(offered) < 11
+    failure: dict[str, object] = {} if safe_output_emitted else {'failure': {'kind': 'request_limit'}}
+    assert workflow.result_metadata['provider_health'] == {**cli.provider_health(), **failure}
+
+
 async def test_safe_output_past_its_limit_is_answered_and_no_longer_offered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -382,19 +429,12 @@ async def test_attention_request_limit_is_enforced_and_reported(
     """Attention keeps read-only tools and reports its smaller request budget."""
     monkeypatch.setenv('GITHUB_WORKFLOW', cli.ATTENTION_WORKFLOW)
     monkeypatch.setenv('GH_AW_SAFE_OUTPUTS', str(tmp_path / 'safeoutputs.jsonl'))
-    # This run has no safe-output tools, so the last tenth's reserve would leave it none; the reserve has its own test.
-    def no_request_budget_notice(ctx: RunContext[object]) -> str | None:
-        del ctx
-        return None
-
-    monkeypatch.setattr(cli, 'request_budget_notice', no_request_budget_notice)
-    requests = 0
+    offered: list[set[str]] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal requests
         del messages
-        requests += 1
-        assert {tool.name for tool in info.function_tools} == {'read_file', 'list_files', 'grep'}
+        offered.append({tool.name for tool in info.function_tools})
+        # Called from memory in the last tenth too, where it is refused without running.
         return ModelResponse(parts=[ToolCallPart('list_files', {'path': '.'})])
 
     agent = workflow.build_agent()
@@ -407,7 +447,9 @@ async def test_attention_request_limit_is_enforced_and_reported(
             agent=agent,
         )
     assert exit_code == 1
-    assert requests == 50
+    # The last tenth of the 50 requests offers only safe-output tools, and this run has none. Its refused calls
+    # run out of retries on the last request, which reports the request limit all the same.
+    assert offered == [{'read_file', 'list_files', 'grep'}] * 45 + [set()] * 5
     result_lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith('{')]
     assert len(result_lines) == 1
     assert result_lines[0]['provider_health']['failure'] == {'kind': 'request_limit'}

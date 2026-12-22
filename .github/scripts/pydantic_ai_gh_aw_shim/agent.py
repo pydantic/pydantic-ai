@@ -72,22 +72,23 @@ class WorkflowPolicy(AbstractCapability[object]):
                 if _model is not None:
                     await stack.enter_async_context(_model.client)
                 return await handler()
-        except UsageLimitExceeded as exc:
-            if cli.safe_output_pending():
-                error = exc
+        except BaseException as caught:
+            request_limit = ctx.usage_limits.request_limit if ctx.usage_limits else None
+            limit_or_error = cli.as_request_limit(caught, ctx.usage, request_limit)
+            if isinstance(limit_or_error, UsageLimitExceeded) and not cli.safe_output_pending():
+                return TypeAdapter(AgentRunResult[object]).validate_python(
+                    {
+                        'output': 'Request limit reached after the safe output was emitted',
+                        'messages': ctx.messages,
+                        'usage': ctx.usage,
+                        'run_id': ctx.run_id,
+                        'conversation_id': ctx.conversation_id,
+                    }
+                )
+            error = limit_or_error
+            if limit_or_error is caught:
                 raise
-            return TypeAdapter(AgentRunResult[object]).validate_python(
-                {
-                    'output': 'Request limit reached after the safe output was emitted',
-                    'messages': ctx.messages,
-                    'usage': ctx.usage,
-                    'run_id': ctx.run_id,
-                    'conversation_id': ctx.conversation_id,
-                }
-            )
-        except BaseException as exc:
-            error = exc
-            raise
+            raise limit_or_error from caught
         finally:
             timer.cancel()
             cli.run_deadline = None

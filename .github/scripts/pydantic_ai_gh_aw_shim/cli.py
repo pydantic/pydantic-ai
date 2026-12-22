@@ -81,7 +81,7 @@ from pydantic_ai.capabilities import (
     WrapRunHandler,
     WrapToolExecuteHandler,
 )
-from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, ToolRetriesExceeded
 from pydantic_ai.mcp import load_mcp_toolsets
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -357,6 +357,30 @@ def request_budget_notice(ctx: RunContext[object]) -> str | None:
     if request_limit is None or request_limit - ctx.usage.requests > request_limit // 10:
         return None
     return REQUEST_BUDGET_NOTICE
+
+
+def as_request_limit(error: BaseException, usage: RunUsage, request_limit: int | None) -> BaseException:
+    """`error` as the request limit it stands for, when the model spent the request reserve calling withdrawn tools.
+
+    The last tenth of the run's requests offers only the safe-output tools. A call to another tool is refused
+    without running, and a model that keeps calling one runs out of that tool's retries before the limit. That ends
+    the run inside its reserve as surely as reaching the limit would, so it is reported, and once the safe output is
+    written succeeds, the same way.
+    """
+    if (
+        not isinstance(error, ToolRetriesExceeded)
+        or error.last_cause != 'unavailable_tool'
+        or request_limit is None
+        # The reserve was in force for the request that made the call, as `request_budget_notice` decided before it.
+        or request_limit - (usage.requests - 1) > request_limit // 10
+    ):
+        return error
+    limit_error = UsageLimitExceeded(
+        f'The model kept calling {error.tool_name!r} in the last tenth of the request_limit of {request_limit}, '
+        'where only the safe-output tools are offered'
+    )
+    limit_error.__cause__ = error
+    return limit_error
 
 
 # `output_type=str` ends the run on any text-only response, even when the model
@@ -1743,7 +1767,8 @@ async def run(
     try:
         async with agent:
             result = await agent.run(RUN_TRIGGER, usage_limits=limits, usage=run_usage)
-    except Exception as exc:
+    except Exception as caught:
+        exc = as_request_limit(caught, run_usage, limits.request_limit)
         # The limit is checked before a request, so a safe-output tool called on the
         # last one has already run: the task is done, only the closing turn is lost.
         if isinstance(exc, UsageLimitExceeded) and not safe_output_pending():

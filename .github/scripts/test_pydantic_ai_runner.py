@@ -1669,6 +1669,44 @@ def test_run_offers_only_safe_output_tools_in_the_last_tenth_of_requests(
     assert glob_returns[27] == "Tool 'Glob' is no longer available, so it wasn't run."
 
 
+@pytest.mark.parametrize('safe_output_emitted', [False, True])
+def test_withdrawn_calls_in_the_last_tenth_end_the_run_at_its_request_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, safe_output_emitted: bool
+):
+    """A model that keeps calling a withdrawn tool runs out of retries inside the reserve: that is its request limit."""
+    sink = tmp_path / 'outputs.jsonl'
+    monkeypatch.setenv('GH_AW_SAFE_OUTPUTS', str(sink))
+    monkeypatch.setenv('GITHUB_WORKSPACE', str(tmp_path))
+    # With a limit of 40 the last tenth is requests 37 to 40.
+    monkeypatch.setattr(shim, 'run_request_limit', lambda: 40)
+    emitted: list[dict[str, object]] = []
+    monkeypatch.setattr(shim, 'emit', lambda obj: emitted.append(dict(obj)))  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    requests = 0
+
+    def _respond(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal requests
+        requests += 1
+        if safe_output_emitted and requests == 36:
+            return ModelResponse(parts=[ToolCallPart('mcp__safeoutputs__submit_pull_request_review', {'body': 'posted'})])
+        # Keeps calling `Glob` into the last tenth, where it is refused without running.
+        return ModelResponse(parts=[ToolCallPart('Glob', {'pattern': '*'})])
+
+    exit_code = _run_shim(_respond, sink, mcp_tool_names=True)
+    # The refused calls ran out of retries before the 40th request.
+    assert 37 < requests < 40
+    [result] = [e for e in emitted if e.get('type') == 'result']
+    if safe_output_emitted:
+        assert exit_code == 0
+        assert (result.get('is_error'), result.get('result')) == (
+            False,
+            'request limit reached after the safe output was emitted',
+        )
+    else:
+        assert exit_code == 1
+        assert result.get('is_error') is True
+        assert result.get('provider_health') == {**shim.provider_health(), 'failure': {'kind': 'request_limit'}}
+
+
 def test_safe_output_past_its_limit_does_not_spend_the_tool_retry(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """A sweep that called `noop` three times died on the second rejection with `exceeded max retries count of 1`."""
     monkeypatch.setenv('GITHUB_WORKFLOW', 'Pydantic AI Streaming Resilience Sweep')
