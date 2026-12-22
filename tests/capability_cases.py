@@ -857,14 +857,14 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: ModelFallback(TestModel()),
         calls=CALLS['ModelFallback'],
         # Prefect, AWS Lambda, Absurd and pgtask name a model request's unit after its model, so the fallback model's
-        # request is a unit of its own.
+        # request is a unit of its own. Temporal and Azure Durable Task count it as one of the step's model requests.
         durable_steps=DurableSteps(
             temporal=ECHO_STEPS.temporal,
             prefect=('Model Request: conformance:fallback', *ECHO_STEPS.prefect),
             aws_lambda=('model.request.conformance:fallback', *ECHO_STEPS.aws_lambda),
             absurd=('model.request.conformance:fallback', *ECHO_STEPS.absurd),
             pgtask=('model.request.conformance:fallback', *ECHO_STEPS.pgtask),
-            azure_durable_task=('model.request.conformance:fallback', *ECHO_STEPS.azure_durable_task),
+            azure_durable_task=ECHO_STEPS.azure_durable_task,
         ),
     ),
     'RetryOnModelErrors': CapabilityCase(

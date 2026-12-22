@@ -38,13 +38,6 @@ SUPPORT: Mapping[str, Support] = {
         match='`IPythonCodeMode` does not support durable execution with',
         issue=14494,
     ),
-    'ModelFallback': Support(
-        'broken',
-        "a failed model request reaches the orchestrator as `TaskFailedError`, not as the model's error, so "
-        "`FallbackModel` doesn't fall back",
-        match=r'TaskFailedError: \w+: Activity task #\d+ failed: the step model is unavailable',
-        issue=13318,
-    ),
     'Timers': Support(
         'refused',
         'in-process timers cannot survive replay or worker restart',
