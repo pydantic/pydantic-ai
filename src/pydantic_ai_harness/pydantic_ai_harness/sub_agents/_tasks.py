@@ -68,6 +68,11 @@ class _Bound:
 
 _BOUND = _Bound()
 
+
+def _parent_task(parent_id: str | None | _Bound) -> str | None:
+    """The task a delegation's `parent_id` names: the one `DelegationTasks.child_id` returns when it was left out."""
+    return _CHILD.get() if isinstance(parent_id, _Bound) else parent_id
+
 NOT_BACKGROUNDABLE = 'This workspace is owned by the parent run and cannot run background children'
 """Why a delegation can't run in the background."""
 
@@ -1049,7 +1054,7 @@ class DelegationTasks:
         `child_id` returns. `dispatch` is where the delegating run's model made the call, which keeps the child's
         report in its place among the reports of the tasks started in the same step.
         """
-        parent = _CHILD.get() if isinstance(parent_id, _Bound) else parent_id
+        parent = _parent_task(parent_id)
         if not self._open:
             raise RuntimeError('Delegation task owner is closed')
         if background and not backgroundable:
@@ -1802,7 +1807,7 @@ class DelegationTasks:
         question = self._questions.get(task_id)
         if question is None or question.question_id != question_id or question.answer.done():
             return False
-        parent = _CHILD.get() if isinstance(parent_id, _Bound) else parent_id
+        parent = _parent_task(parent_id)
         self._resolve(task_id, question, answer, self._tracker(in_flight, parent))
         return True
 
