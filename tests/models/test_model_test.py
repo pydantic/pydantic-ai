@@ -1723,6 +1723,237 @@ def _keywords(schema: Subschema) -> Iterator[str]:
             yield from _keywords(subschema)
 
 
+class _RecursiveSchemaNode(BaseModel):
+    name: str
+    children: list[_RecursiveSchemaNode]
+
+
+class _RecursiveSchemaOptionalNode(BaseModel):
+    name: str
+    parent: _RecursiveSchemaOptionalNode | None
+
+
+class _RecursiveSchemaMappingNode(BaseModel):
+    name: str
+    children: dict[str, _RecursiveSchemaMappingNode]
+
+
+class _RecursiveSchemaLeaf(BaseModel):
+    name: str
+
+
+class _RecursiveSchemaBranch(BaseModel):
+    name: str
+    child: _RecursiveSchemaBranch | _RecursiveSchemaLeaf
+
+
+def test_recursive_schema_tool_args():
+    generated_nodes: list[_RecursiveSchemaNode] = []
+
+    def plant(left: _RecursiveSchemaNode, right: _RecursiveSchemaNode) -> str:
+        generated_nodes.extend((left, right))
+        return f'{len(left.children)}:{len(right.children)}'
+
+    result = Agent(TestModel(), tools=[plant]).run_sync('hello')
+
+    assert result.output == snapshot('{"plant":"0:0"}')
+    assert generated_nodes == [
+        _RecursiveSchemaNode(name='a', children=[]),
+        _RecursiveSchemaNode(name='a', children=[]),
+    ]
+
+
+def test_recursive_schema_structured_output():
+    result = Agent(TestModel(), output_type=_RecursiveSchemaOptionalNode).run_sync('hello')
+
+    assert result.output == _RecursiveSchemaOptionalNode(name='a', parent=None)
+
+
+def test_recursive_schema_additional_properties():
+    generated_nodes: list[_RecursiveSchemaMappingNode] = []
+
+    def inspect(node: _RecursiveSchemaMappingNode) -> None:
+        generated_nodes.append(node)
+
+    Agent(TestModel(), tools=[inspect]).run_sync('hello')
+
+    assert generated_nodes == [_RecursiveSchemaMappingNode(name='a', children={})]
+
+
+def test_recursive_schema_union():
+    result = Agent(TestModel(), output_type=_RecursiveSchemaBranch).run_sync('hello')
+
+    assert result.output == _RecursiveSchemaBranch(name='a', child=_RecursiveSchemaLeaf(name='a'))
+
+
+class _RecursiveDiscriminatedLeaf(BaseModel):
+    kind: Literal['leaf'] = 'leaf'
+    name: str
+
+
+class _RecursiveDiscriminatedBranch(BaseModel):
+    kind: Literal['branch'] = 'branch'
+    child: Annotated[_RecursiveDiscriminatedBranch | _RecursiveDiscriminatedLeaf, Field(discriminator='kind')]
+
+
+class _RecursiveDiscriminatedRoot(BaseModel):
+    node: Annotated[_RecursiveDiscriminatedBranch | _RecursiveDiscriminatedLeaf, Field(discriminator='kind')]
+
+
+def test_recursive_discriminated_union_schema():
+    result = Agent(TestModel(), output_type=_RecursiveDiscriminatedRoot).run_sync('hello')
+
+    assert result.output == _RecursiveDiscriminatedRoot(
+        node=_RecursiveDiscriminatedBranch(
+            child=_RecursiveDiscriminatedLeaf(name='a'),
+        )
+    )
+
+
+class _RecursiveRequiredSelf(BaseModel):
+    a: _RecursiveRequiredSelf
+
+
+class _RecursiveAnyOfFallback(BaseModel):
+    x: _RecursiveRequiredSelf | str
+
+
+def test_recursive_schema_any_of_fallback_when_required_key_is_unproductive():
+    result = Agent(TestModel(), output_type=_RecursiveAnyOfFallback).run_sync('hello')
+
+    assert result.output == _RecursiveAnyOfFallback(x='a')
+
+
+def test_recursive_schema_generation_step_budget(monkeypatch: pytest.MonkeyPatch):
+    """Drive the private generator directly: this hand-written `$defs` cycle has no typed-model equivalent, no
+    request is involved, and an agent run would only wrap the same call in retries."""
+    monkeypatch.setattr('pydantic_ai.models.test._MAX_GENERATION_STEPS', 5)
+    defs = {f'D{i}': {'anyOf': [{'$ref': f'#/$defs/D{(i + 1) % 6}'} for _ in range(3)]} for i in range(6)}
+    with pytest.raises(UserError, match='within 5 steps'):
+        _JsonSchemaTestData({'$defs': defs, '$ref': '#/$defs/D0'}).generate()
+
+
+def test_recursive_schema_generation_stops_at_unproductive_branches():
+    """Drive the private generator directly: these hand-written schemas pin raw generator results (sentinel
+    propagation as `UserError`, valid empty containers) that no request is involved in producing."""
+    recursive_any_of: JsonSchema = {
+        '$defs': {'Node': {'anyOf': [{'$ref': '#/$defs/Node'}]}},
+        '$ref': '#/$defs/Node',
+    }
+    with pytest.raises(UserError, match='no finite instance'):
+        _JsonSchemaTestData(recursive_any_of).generate()
+
+    recursive_min_properties: JsonSchema = {
+        '$defs': {
+            'Node': {
+                'type': 'object',
+                'minProperties': 1,
+                'additionalProperties': {'$ref': '#/$defs/Node'},
+            }
+        },
+        '$ref': '#/$defs/Node',
+    }
+    with pytest.raises(UserError, match='no finite instance'):
+        _JsonSchemaTestData(recursive_min_properties).generate()
+
+    recursive_prefix_items: JsonSchema = {
+        '$defs': {'Node': {'type': 'array', 'prefixItems': [{'$ref': '#/$defs/Node'}]}},
+        '$ref': '#/$defs/Node',
+    }
+    assert _JsonSchemaTestData(recursive_prefix_items).generate() == []
+
+    recursive_prefix_min_items: JsonSchema = {
+        '$defs': {'Node': {'type': 'array', 'prefixItems': [{'$ref': '#/$defs/Node'}], 'minItems': 1}},
+        '$ref': '#/$defs/Node',
+    }
+    with pytest.raises(UserError, match='no finite instance'):
+        _JsonSchemaTestData(recursive_prefix_min_items).generate()
+
+    recursive_min_items: JsonSchema = {
+        '$defs': {'Node': {'type': 'array', 'minItems': 1, 'items': {'$ref': '#/$defs/Node'}}},
+        '$ref': '#/$defs/Node',
+    }
+    with pytest.raises(UserError, match='no finite instance'):
+        _JsonSchemaTestData(recursive_min_items).generate()
+
+    # An unproductive prefix slot ends the array there; the `items` value must not spill into it.
+    prefix_then_items: JsonSchema = {
+        '$defs': {
+            'N': {
+                'type': 'object',
+                'required': ['a'],
+                'properties': {'a': {'$ref': '#/$defs/N'}},
+            }
+        },
+        'type': 'array',
+        'prefixItems': [{'$ref': '#/$defs/N'}],
+        'items': {'type': 'integer'},
+    }
+    assert _JsonSchemaTestData(prefix_then_items).generate() == []
+
+    # Every `oneOf` member is unproductive, so generation ends with no finite instance.
+    recursive_one_of: JsonSchema = {
+        '$defs': {
+            'Node': {
+                'type': 'object',
+                'required': ['a'],
+                'properties': {'a': {'$ref': '#/$defs/Node'}},
+            }
+        },
+        'oneOf': [{'$ref': '#/$defs/Node'}],
+    }
+    with pytest.raises(UserError, match='no finite instance'):
+        _JsonSchemaTestData(recursive_one_of).generate()
+
+    # The `propertyNames` filler is recursive too, so `minProperties` cannot be reached through it either.
+    recursive_property_names: JsonSchema = {
+        '$defs': {
+            'Node': {
+                'type': 'object',
+                'propertyNames': {'enum': ['a', 'b']},
+                'additionalProperties': {'$ref': '#/$defs/Node'},
+                'minProperties': 1,
+            }
+        },
+        '$ref': '#/$defs/Node',
+    }
+    with pytest.raises(UserError, match='no finite instance'):
+        _JsonSchemaTestData(recursive_property_names).generate()
+
+
+def test_percent_encoded_ref_cycle_falls_back_to_as_written_reading():
+    """Drive the private generator directly: the percent-encoded `$defs` name is a hand-written schema shape with
+    no typed-model equivalent, and no request is involved in pinning the fallback reading.
+
+    The decoded reading resolves `#/$defs/y%20z` to the cyclic `y z` definition, so generation stops at the
+    recursive sentinel; the as-written retry then finds no `y%20z` member and its `KeyError` is final, as on
+    `main`. Without the retry the sentinel would surface as a `UserError` instead.
+    """
+    schema: JsonSchema = {
+        '$defs': {'y z': {'$ref': '#/$defs/y%20z'}},
+        '$ref': '#/$defs/y%20z',
+    }
+    with pytest.raises(KeyError, match=r'y%20z'):
+        _JsonSchemaTestData(schema).generate()
+
+
+@pytest.mark.parametrize(
+    'items',
+    [
+        pytest.param({'type': 'integer'}, id='plain'),
+        pytest.param({'anyOf': [{'type': 'integer'}, {'type': 'string'}]}, id='anyOf'),
+    ],
+)
+def test_generation_step_budget_does_not_cap_finite_schemas(monkeypatch: pytest.MonkeyPatch, items: JsonSchema):
+    """Drive the private generator directly: pinning the budget against first-choice evaluations needs a patched
+    limit and a shrunk input, which no agent run can express; no request is involved."""
+    monkeypatch.setattr('pydantic_ai.models.test._MAX_GENERATION_STEPS', 5)
+    schema: JsonSchema = {'type': 'array', 'items': items, 'minItems': 6}
+    generated = _JsonSchemaTestData(schema).generate()
+
+    assert len(generated) == 6
+
+
 @pytest.mark.parametrize(
     ('output_type', 'expected'),
     [

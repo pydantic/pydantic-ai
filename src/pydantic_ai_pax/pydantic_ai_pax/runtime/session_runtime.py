@@ -605,6 +605,7 @@ def create_shell(
         can_wake=None if headless else (lambda: shell.can_wake),
         idle=lambda: shell.idle,
         interrupt=lambda: shell.interrupts.cancel(exit_on_repeat=False),
+        interrupt_without_hold=lambda: shell.interrupts.cancel(exit_on_repeat=False, hold=False),
         sessions=sessions,
         setting=context.setting,
         tasks=lambda: shell.tasks if shell.session.delegations is not None else None,
@@ -641,6 +642,7 @@ def create_shell(
     # Your home's own files stay at `'operator'` authority in a folder you do not trust.
     session.operator_paths = partial(_operator_paths, loader)
     context.plugin_models = loader.model_names
+    context.sole_context = loader.sole_context
     context.settings_model = lambda model: loader.settings_model(chain_settings_model(context.chains(), model))
     session.untrusted_paths = lambda: context.settings.workspace_untrusted_paths
     session.global_instruction_files = lambda: active_global_file_paths(loader.loaded_plugins())
@@ -1849,7 +1851,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         code = args[0].strip() if args else ''
         if not code:
             raise ValueError("Usage: /monty CODE runs your own cell in Monty, this session's run_code sandbox.")
-        if not (self.speculation.enabled or self.context.settings.code_mode):
+        if not (self.speculation.enabled or self.speculation.code_mode):
             raise ValueError('Code mode is off, so there is no Monty sandbox. Turn it on with /set run.code_mode true.')
         if self.context.settings.code_mode_backend == 'ipython':
             raise ValueError(
@@ -2945,6 +2947,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
         started = time.monotonic()
         completed = await self._run_interruptible_turn(run_turn, batch=batch)
+        hold = not completed and self.interrupts.last_hold
         if not completed and not cleaned:  # pragma: lax no cover -- a cancel before the run took its first step
             await self._cleanup_interrupted_turn(previous_tasks)
         self._unsaved_prompts.clear()
@@ -2967,7 +2970,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             visible=False,
         )
         self._run_ended = False
-        self._finish_interrupted(completed=completed)
+        self._finish_interrupted(completed=completed, hold=hold)
         return self.interrupts.exit_requested
 
     def _clear_delivered_wakes(self) -> None:
@@ -2980,10 +2983,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._wake_requested = False
         self._peer_wake_requested = False
 
-    def _finish_interrupted(self, *, completed: bool) -> None:
+    def _finish_interrupted(self, *, completed: bool, hold: bool) -> None:
+        """Batch the queued follow-ups of an interrupted turn, or else, with `hold`, hold wake-ups for the user."""
         interrupted = not completed and not self.interrupts.exit_requested
         self._batch_after_interrupt = interrupted and bool(self._runnable_queued())
-        if interrupted and not self._batch_after_interrupt:
+        if interrupted and hold and not self._batch_after_interrupt:
             self._hold_wakes_after_interrupt()
 
     def _count_failure(self, ended: TurnEnd | None) -> None:
@@ -3348,7 +3352,7 @@ def _stream_renderer(
     settings: Settings,
     renderers: Sequence[Renderer],
     smooth: bool = True,
-    is_background_handoff: Callable[[str], bool] | None = None,
+    consume_background_handoff: Callable[[str], bool] | None = None,
     background_completion: BackgroundCompletionLookup | None = None,
 ) -> StreamRenderer:
     """The renderer for a turn's events, configured by the display settings."""
@@ -3365,7 +3369,7 @@ def _stream_renderer(
         tool_calls=settings.tool_calls,
         renderers=renderers,
         smooth=smooth,
-        is_background_handoff=is_background_handoff,
+        is_background_handoff=consume_background_handoff,
         background_completion=background_completion,
     )
 
@@ -3494,7 +3498,7 @@ async def _run_prompt(
         console,
         settings=settings,
         renderers=[*renderers, tasks.row if tasks is not None else question_row],
-        is_background_handoff=background_tools.consume_background_handoff,
+        consume_background_handoff=background_tools.consume_background_handoff,
         background_completion=background_tools.consume_completion_info,
     )
     status.streamed_chars = 0
