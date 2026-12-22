@@ -1128,6 +1128,7 @@ def takes_run_context(callable_obj: Callable[..., Any]) -> bool:
 
     Returns:
         `True` if the callable takes a `RunContext` as first argument, `False` otherwise.
+        A type alias whose value can't be resolved returns `False` and doesn't raise.
 
     Raises:
         UserError: If the callable has annotations that cannot be resolved at runtime.
@@ -1149,7 +1150,8 @@ def is_call_ctx(annotation: Any) -> bool:
         seen_aliases.add(id(alias))
         try:
             annotation = alias.__value__
-        except NameError:  # An alias whose value can't be resolved is not a `RunContext`.
+        except Exception:  # We can't tell whether such an alias is a `RunContext`, so we return
+            # False and a callable with an unrelated alias keeps working.
             return False
     return annotation is RunContext or get_origin(annotation) is RunContext
 

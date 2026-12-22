@@ -3195,22 +3195,38 @@ def drop_first(ctx: RunContext[None], messages: list[ModelMessage]) -> list[Mode
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+@pytest.mark.parametrize(
+    'alias_definition',
+    [
+        # Reading the alias value raises NameError: `ModelMessage` exists only under TYPE_CHECKING.
+        'type History = list[ModelMessage]',
+        # Reading it raises AttributeError: `myapp.history` exists only under TYPE_CHECKING.
+        'type History = list[myapp.history.Message]',
+        # Reading it raises TypeError: a string cannot be unioned with None.
+        "type History = 'list[ModelMessage]' | None",
+    ],
+    ids=['name-error', 'attribute-error', 'type-error'],
+)
 async def test_history_processor_with_unresolvable_type_alias(
-    function_model: FunctionModel, create_module: Callable[[str], Any]
+    function_model: FunctionModel, create_module: Callable[[str], Any], alias_definition: str
 ):
     """A processor whose message type is an alias with an unresolvable value still runs.
 
-    The alias is not a `RunContext`, and its value cannot be resolved because `ModelMessage` is
-    imported only under `if TYPE_CHECKING:`, so the processor keeps being called with just the
-    messages, as it was before aliases were unwrapped when checking for `RunContext`.
+    The alias is not a `RunContext`, and its value cannot be resolved, so the processor keeps
+    being called with just the messages, as it was before aliases were unwrapped when checking
+    for `RunContext`.
     """
-    mod = create_module("""
+    mod = create_module(f"""
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pydantic_ai import ModelMessage
 
-type History = list[ModelMessage]
+import types
+
+myapp = types.SimpleNamespace()
+
+{alias_definition}
 
 
 def keep_recent(messages: History) -> History:
