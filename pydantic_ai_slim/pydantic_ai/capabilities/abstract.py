@@ -15,7 +15,7 @@ from typing_extensions import TypedDict, deprecated
 
 from pydantic_ai import _utils
 from pydantic_ai._capability_loads import deferred_capability_ids, keep_revocations_after_processing
-from pydantic_ai._enqueue import hold_added_messages, snapshot_messages
+from pydantic_ai._enqueue import emptied_standing_statements, hold_added_messages, snapshot_messages
 from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._instructions import (
     AgentInstruction,
@@ -416,7 +416,9 @@ async def _compact_history_held(
 
     The history it returns replaces the run's, so it's held as what `process_history` returns is. Its own
     `CompactionResult.part`, the summary standing in for the history it replaced, is the one `CompactionPart` it can
-    add: core checks that part as a compaction's, and a request-side one is sent as data with no authority.
+    add: core checks that part as a compaction's, and a request-side one is sent as data with no authority. It may
+    also put back an emptied copy of a dynamic system prompt's statement it was given (see
+    `emptied_standing_statements`), which says nothing.
     """
     held = _held_to_ceiling(ctx, 'compact_history')
     if held is None:
@@ -424,7 +426,8 @@ async def _compact_history_held(
     snapshot = snapshot_messages(request.messages)
     result = await compact(ctx, request)
     if result is not None:
-        hold_added_messages(result.messages, snapshot, *held, allowed=result.part)
+        allowed = [result.part, *emptied_standing_statements(result.messages, snapshot)]
+        hold_added_messages(result.messages, snapshot, *held, allowed=allowed)
     return result
 
 

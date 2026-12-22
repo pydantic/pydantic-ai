@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import threading
-from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -1444,7 +1444,7 @@ def hold_added_messages(
     capability_id: str,
     ceiling: Authority,
     *,
-    allowed: ModelRequestPart | None = None,
+    allowed: Sequence[ModelRequestPart] = (),
 ) -> None:
     """Hold what a capability below operator authority added to `messages` in a hook to its ceiling, in place.
 
@@ -1453,8 +1453,8 @@ def hold_added_messages(
     is held as `ctx.enqueue` holds it, and an added or changed `ModelResponse`, or `instructions` no request it
     received had, raises `UserError`. A typed tool return it received that only has new `content` or `metadata` its kind
     declares no shape for isn't held: that's tool output whoever writes it, as a plain `ToolReturnPart`'s is. Held in
-    place, so the history the deprecated mirroring already appended them to is held too. `allowed` is a part the
-    hook may add whatever its kind, by identity: a compaction's own `CompactionPart`.
+    place, so the history the deprecated mirroring already appended them to is held too. `allowed` are parts the
+    hook may add whatever their kind, by identity, such as a compaction's own `CompactionPart`.
     """
     added = _Added(snapshot)
     for message in messages:
@@ -1467,6 +1467,48 @@ def hold_added_messages(
                 _request_within_ceiling(replace(message, parts=[]), capability_id, ceiling)
         if isinstance(message, ModelRequest):
             _hold_added_parts(message, added, capability_id, ceiling, allowed)
+
+
+def emptied_standing_statements(messages: Sequence[ModelMessage], snapshot: MessagesSnapshot) -> list[SystemPromptPart]:
+    """The new statements in the standing system prompt of `messages` that empty one the hook received.
+
+    A compaction keeps every part of the standing system prompt, and a dynamic prompt appended to as it changes (one
+    with a `context_id`) can have a later statement the compaction keeps or another opening statement: Pydantic AI
+    Harness's strategies then put back a copy of the latest statement with no text, which sends nothing but keeps the
+    prompt's function running. That copy is new, so it would be held as the capability's own instruction and leave
+    the standing prompt short. It says nothing, and it only carries over what a statement the hook received said, its
+    `context_id` and the function that refills it among them, so a capability at any authority may put it back.
+
+    Only such a copy counts: one with empty `content`, in the standing system prompt, that says the same as a received
+    appended statement, compared before the hook ran, but for its `content`. New or changed text, a statement without
+    a `context_id`, or one the hook emptied in place, which is the run's own, is held as anything else is.
+    """
+    received = [
+        said
+        for item in snapshot.received
+        if isinstance(said := snapshot.said[id(item)], SystemPromptPart) and said.context_id is not None
+    ]
+    return [part for part in _standing_system_prompt(messages) if _empties_one_of(part, received, snapshot)]
+
+
+def _empties_one_of(part: SystemPromptPart, received: Sequence[SystemPromptPart], snapshot: MessagesSnapshot) -> bool:
+    """Whether `part` is a new copy of one of the `received` statements, as the hook received it, with no text."""
+    return (
+        part.content == ''
+        and id(part) not in snapshot.said
+        and any(says_the_same(part, replace(said, content='')) for said in received)
+    )
+
+
+def _standing_system_prompt(messages: Sequence[ModelMessage]) -> Iterator[SystemPromptPart]:
+    """The `SystemPromptPart`s the leading requests of `messages` open with, up to a request-scoped one."""
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            return
+        for part in message.parts:
+            if not isinstance(part, SystemPromptPart) or part.scope == 'request':
+                return
+            yield part
 
 
 def _is_legacy_discovery(part: object) -> TypeGuard[ToolReturnPart[Any, Any]]:
@@ -1574,15 +1616,16 @@ def _hold_added_parts(
     added: _Added,
     capability_id: str,
     ceiling: Authority,
-    allowed: ModelRequestPart | None,
+    allowed: Sequence[ModelRequestPart],
 ) -> None:
     """Hold the parts a hook added to `request`, except `allowed`, giving it new `parts` only when one was held.
 
     The requests are usually the run's own history objects, so one the hook added nothing to keeps its list.
     """
+    allowed_ids = {id(part) for part in allowed}
     parts = [
         held_part(part, capability_id, ceiling)
-        if part is not allowed and added(part, request) and not added.only_changed_plain_fields(part)
+        if id(part) not in allowed_ids and added(part, request) and not added.only_changed_plain_fields(part)
         else part
         for part in request.parts
     ]

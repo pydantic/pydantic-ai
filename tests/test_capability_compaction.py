@@ -853,6 +853,13 @@ def _rewrites_the_standing_system_prompt(request: CompactionRequest) -> Compacti
     )
 
 
+def _keeps_only_the_standing_prompt(request: CompactionRequest) -> CompactionResult:
+    """Only the standing system prompt, without the result's own part."""
+    return CompactionResult(
+        messages=[ModelRequest(parts=[_opening_prompt(request)])], part=CompactionPart(content='lost'), handler='h'
+    )
+
+
 def _edits_the_standing_system_prompt_in_place(request: CompactionRequest) -> CompactionResult:
     """The standing system prompt itself, with other text."""
     _opening_prompt(request).content = 'You are a parrot.'
@@ -871,6 +878,8 @@ def _edits_the_standing_system_prompt_in_place(request: CompactionRequest) -> Co
         ),
         (_rewrites_the_standing_system_prompt, "compacted by 'h' must open with the standing system prompt"),
         (_edits_the_standing_system_prompt_in_place, "compacted by 'h' must open with the standing system prompt"),
+        # Nothing to hold, so core's own checks still apply.
+        (_keeps_only_the_standing_prompt, "compacted by 'h' must contain its `CompactionResult.part`"),
     ],
 )
 async def test_a_lowered_compactor_cannot_write_what_its_ceiling_does_not_cover(build: CompactionBuilder, match: str):
@@ -923,6 +932,65 @@ async def test_a_lowered_compactor_s_own_compaction_part_is_kept(build: Compacti
     assert result.output == 'hello'
     [record] = result.compactions
     assert any(part is record.part for message in result.all_messages() for part in message.parts)
+
+
+def _restates_the_opening_statement(**changes: Any) -> CompactionBuilder:
+    """A summary after the opening system prompt statement, put back as a copy with `changes`."""
+
+    def build(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        restated = replace(_opening_prompt(request), **changes)
+        return CompactionResult(
+            messages=[ModelRequest(parts=[restated, part]), request.messages[-1]], part=part, handler='h'
+        )
+
+    return build
+
+
+def _lowered_agent_with_an_appended_prompt(build: CompactionBuilder) -> Agent[None, str]:
+    agent = Agent(seen_by([]), capabilities=[RequestOnce(), Returns(build, id='plugin').with_authority('none')])
+
+    @agent.system_prompt(on_change='append')
+    def database() -> str:
+        return 'Use the staging database.'
+
+    return agent
+
+
+async def test_a_lowered_compactor_can_put_back_an_empty_statement_of_an_appended_prompt():
+    """An emptied copy of a dynamic prompt's statement says nothing, so a lowered compactor can keep it standing.
+
+    Pydantic AI Harness's strategies put one back to keep the prompt's function running. Held as the compactor's own
+    instruction, it would leave the standing system prompt a part short.
+    """
+    result = await _lowered_agent_with_an_appended_prompt(_restates_the_opening_statement(content='')).run('hi')
+    assert result.output == 'hello'
+    assert len(result.compactions) == 1
+    assert not any(isinstance(part, CapabilityPart) for message in result.all_messages() for part in message.parts)
+
+
+@pytest.mark.parametrize(
+    'changes',
+    [
+        {'content': 'Use the production database.'},
+        {'content': '', 'context_id': 'system_prompt:other'},
+        {'content': '', 'dynamic_ref': 'other'},
+    ],
+    ids=['new text', 'another prompt', 'another function'],
+)
+async def test_a_lowered_compactor_cannot_restate_an_appended_prompt_otherwise(changes: dict[str, Any]):
+    """Only an emptied copy of a received statement is put back as it is: other text, or another prompt, is held."""
+    agent = _lowered_agent_with_an_appended_prompt(_restates_the_opening_statement(**changes))
+    with pytest.raises(UserError, match="compacted by 'h' must open with the standing system prompt"):
+        await agent.run('hi')
+
+
+async def test_a_lowered_compactor_cannot_empty_a_static_system_prompt():
+    """A statement without a `context_id` isn't one a dynamic prompt's function refills, so emptying it is held."""
+    compactor = Returns(_restates_the_opening_statement(content=''), id='plugin').with_authority('none')
+    agent = Agent(TestModel(), system_prompt='You are a pirate.', capabilities=[RequestOnce(), compactor])
+    with pytest.raises(UserError, match="compacted by 'h' must open with the standing system prompt"):
+        await agent.run('hi')
 
 
 async def test_a_lowered_compactor_that_declines_leaves_the_request_to_the_next():
