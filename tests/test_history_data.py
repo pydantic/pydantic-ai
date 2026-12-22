@@ -7,6 +7,7 @@ records, whose matchers are not sensitive to the request body. The callers' own 
 
 from __future__ import annotations as _annotations
 
+import random
 import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -486,6 +487,50 @@ def test_a_capped_part_escapes_the_same_as_the_whole_text() -> None:
                 ENTRY, cut, role='tool_return', step='0', tool='fetch', call_id='c1', outcome='success'
             )
             assert render_history_as_data(messages, tag=ENTRY, part_max_chars=cap) == expected, (text, cap)
+
+
+def test_a_capped_part_escapes_the_same_as_the_whole_text_for_generated_inputs() -> None:
+    """Generated inputs escape under a cap exactly as escaping the whole text first, across caps.
+
+    Pins the invariant `_finished`'s prefix relies on: no opener pattern's lookahead crosses another `<`, and the
+    runs before its bounded tail are whitespace, backslashes and a slash the prefix extends through.
+    """
+    rng = random.Random(20261222)
+    fragments = [
+        'a',
+        'bb',
+        '<',
+        ' ',
+        '  ',
+        '\t',
+        '\\',
+        '\\\\',
+        '/',
+        'system',
+        'system>',
+        'system"',
+        '<!--',
+        '<![CDATA[',
+        '<?',
+        'x',
+        'é',
+        '<system>',
+        '/system"',
+        '"',
+        'pyai:data',
+    ]
+    for _ in range(300):
+        text = ''.join(rng.choice(fragments) for _ in range(rng.randint(1, 40)))
+        cap = rng.randint(1, 60)
+        messages: list[ModelMessage] = [ModelRequest(parts=[ToolReturnPart('fetch', text, tool_call_id='c1')])]
+        escaped = history_data_module.neutralize_json_tags(
+            history_data_module._MARKUP_OPENER.sub('&lt;', text)  # pyright: ignore[reportPrivateUsage]
+        )
+        cut = history_data_module._cut(history_data_module.neutralize_tags(escaped), cap)  # pyright: ignore[reportPrivateUsage]
+        expected = history_data_module._wrap(  # pyright: ignore[reportPrivateUsage]
+            ENTRY, cut, role='tool_return', step='0', tool='fetch', call_id='c1', outcome='success'
+        )
+        assert render_history_as_data(messages, tag=ENTRY, part_max_chars=cap) == expected, (text, cap)
 
 
 def test_markup_that_could_hide_a_later_entry_is_escaped() -> None:
