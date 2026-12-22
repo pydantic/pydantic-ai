@@ -488,6 +488,11 @@ def _check_ssh_workspace(merged: SSHWorkspace[None]) -> None:
     assert (merged.destination, merged.env, merged.read_only) == ('second', None, False)
 
 
+# TODO(#19591): drop once a code-unloaded capability's lowered definitions keep their gate tool.
+_PLAN_APPROVAL_DROPS_GATE = (
+    'approving the plan unloads the guard, and the lowered `exit_plan_mode` loses its gate tool (#19591)'
+)
+
 _SANDBOX = 'two coexist; the first supplies the run workspace, as core picks the first supplier'
 _DURABILITY = (
     'a durability engine is one per agent; `from_agent` rejects a second when the engine looks '
@@ -1600,6 +1605,7 @@ CASES: dict[str, CapabilityCase] = {
             _check_plan_mode_guard,
         ),
         calls=CALLS['PlanModeGuard'],
+        moves_cache_prefix=_PLAN_APPROVAL_DROPS_GATE,
         durable_steps=DurableSteps(
             dbos=(),
             temporal=('toolset__plan_mode__call_tool',),
@@ -1612,6 +1618,7 @@ CASES: dict[str, CapabilityCase] = {
     'PlanMode': CapabilityCase(
         Anonymous('a packaged harness; composing two is composing their members'),
         calls=CALLS['PlanMode'],
+        moves_cache_prefix=_PLAN_APPROVAL_DROPS_GATE,
         durable_steps=DurableSteps(
             dbos=(),
             temporal=('toolset__plan_mode__call_tool',),
