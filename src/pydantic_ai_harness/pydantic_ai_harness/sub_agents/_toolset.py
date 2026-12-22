@@ -222,25 +222,29 @@ def _own_budget_reached(exc: UsageLimitExceeded, *, own_budget: bool, child_usag
 
 
 def _apply_limits_above(
-    usage: RunUsage, separate: RunUsage | None, limits_above: tuple[_ParentLimit, ...]
+    ctx: RunContext[Any], separate: RunUsage | None, limits_above: tuple[_ParentLimit, ...]
 ) -> Callable[[], None]:
     """Set `limits_above` for a child's run, and make `separate`, its own usage, visible to them meanwhile.
 
-    `separate` is `None` for a child that counts into `usage`. With no limits above it, nothing reads its usage, so it
-    isn't registered. Returns what undoes both, which the caller calls once the child has ended.
+    `separate` is `None` for a child that counts into the delegating run's usage. With no limits above it, nothing
+    reads its usage, so it isn't registered, and the delegating run's usage isn't read: a durable unit like a Temporal
+    activity has none. Returns what undoes both, which the caller calls once the child has ended.
     """
     token = _limits_above.set(limits_above)
-    siblings: list[RunUsage] | None = None
+    registered: tuple[int, list[RunUsage]] | None = None
     if separate is not None and limits_above:
-        siblings = _separate_usage.setdefault(id(usage), [])
+        key = id(ctx.usage)
+        siblings = _separate_usage.setdefault(key, [])
         siblings.append(separate)
+        registered = key, siblings
 
     def undo() -> None:
         _limits_above.reset(token)
-        if siblings is not None:
+        if registered is not None:
+            key, siblings = registered
             siblings[:] = [running for running in siblings if running is not separate]
             if not siblings:
-                del _separate_usage[id(usage)]
+                del _separate_usage[key]
 
     return undo
 
@@ -2062,7 +2066,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             resume=resume,
         )
         token = _depth.set(_depth.get() + 1)
-        undo_limits = _apply_limits_above(ctx.usage, child_usage, limits_above)
+        undo_limits = _apply_limits_above(ctx, child_usage, limits_above)
         try:
             ended = await self._settle(
                 agent_name,
