@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Literal, Required, cast
+from typing import Any, Literal, NamedTuple, Required, cast
 
 from pydantic import ConfigDict, TypeAdapter, with_config
 from typing_extensions import TypedDict
@@ -78,13 +78,22 @@ _ScopedFieldKey = Literal[
     'fishaudio_text_format',
     'fishaudio_verbatim',
 ]
-_SCOPED_FIELDS: tuple[tuple[_ScopedFieldKey, str, bool, bool], ...] = (
-    ('fishaudio_tag_audio_events', 'tag_audio_events', True, False),
-    ('fishaudio_num_speakers', 'num_speakers', False, False),
-    ('fishaudio_min_speakers', 'min_speakers', False, False),
-    ('fishaudio_max_speakers', 'max_speakers', False, False),
-    ('fishaudio_text_format', 'text_format', False, True),
-    ('fishaudio_verbatim', 'verbatim', True, True),
+
+
+class _ScopedField(NamedTuple):
+    key: _ScopedFieldKey
+    wire_name: str
+    is_bool: bool
+    scope: Literal['diarization', 'pro', 'v2_pro']
+
+
+_SCOPED_FIELDS: tuple[_ScopedField, ...] = (
+    _ScopedField('fishaudio_tag_audio_events', 'tag_audio_events', is_bool=True, scope='pro'),
+    _ScopedField('fishaudio_num_speakers', 'num_speakers', is_bool=False, scope='diarization'),
+    _ScopedField('fishaudio_min_speakers', 'min_speakers', is_bool=False, scope='diarization'),
+    _ScopedField('fishaudio_max_speakers', 'max_speakers', is_bool=False, scope='diarization'),
+    _ScopedField('fishaudio_text_format', 'text_format', is_bool=False, scope='v2_pro'),
+    _ScopedField('fishaudio_verbatim', 'verbatim', is_bool=True, scope='v2_pro'),
 )
 
 
@@ -227,8 +236,9 @@ class FishAudioTranscriptionModel(TranscriptionModel):
         profile = self.profile
         is_pro = self._model_name in _PRO_MODEL_NAMES
         is_v2_pro = self._model_name == _V2_PRO_MODEL_NAME
+        supports_diarization = bool(profile.get('supports_diarization'))
         warn_unsupported_common_settings(self.model_name, typed_settings, profile)
-        _validate_speaker_settings(typed_settings, is_pro=is_pro)
+        _validate_speaker_settings(typed_settings, supports_diarization=supports_diarization)
         form_fields = _build_form_fields(self.model_name, typed_settings, profile, is_pro=is_pro, is_v2_pro=is_v2_pro)
 
         extensions = _FISH_AUDIO_PRO_EXTENSIONS if is_pro else _FISH_AUDIO_LEGACY_EXTENSIONS
@@ -251,7 +261,6 @@ class FishAudioTranscriptionModel(TranscriptionModel):
             typed_settings.get('extra_headers'),
         )
         params = tuple(merge_extra_query([], typed_settings.get('extra_query'))) or None
-        self._provider._refresh_http_client()  # pyright: ignore[reportPrivateUsage]
         payload, response_headers = await post_json(
             self._provider.client,
             f'{self.base_url}/v1/asr',
@@ -302,8 +311,8 @@ class FishAudioTranscriptionModel(TranscriptionModel):
         )
 
 
-def _validate_speaker_settings(settings: FishAudioTranscriptionSettings, *, is_pro: bool) -> None:
-    if not is_pro:
+def _validate_speaker_settings(settings: FishAudioTranscriptionSettings, *, supports_diarization: bool) -> None:
+    if not supports_diarization:
         return
     num = settings.get('fishaudio_num_speakers')
     min_s = settings.get('fishaudio_min_speakers')
@@ -345,7 +354,14 @@ def _build_form_fields(
     if profile.get('supports_diarization') and (diarize := settings.get('diarize')) is not None:
         fields.append(('diarize', (None, 'true' if diarize else 'false')))
 
-    _append_model_scoped_fields(fields, model_name, settings, is_pro=is_pro, is_v2_pro=is_v2_pro)
+    _append_model_scoped_fields(
+        fields,
+        model_name,
+        settings,
+        is_pro=is_pro,
+        is_v2_pro=is_v2_pro,
+        supports_diarization=bool(profile.get('supports_diarization')),
+    )
 
     if (keyterms := settings.get('keyterms')) and profile.get('supports_keyterms'):
         fields.extend(('keyterms', (None, term)) for term in keyterms)
@@ -390,14 +406,16 @@ def _append_model_scoped_fields(
     *,
     is_pro: bool,
     is_v2_pro: bool,
+    supports_diarization: bool,
 ) -> None:
-    for key, wire, is_bool, requires_v2_pro in _SCOPED_FIELDS:
-        if (val := settings.get(key)) is None:
+    scope_enabled = {'diarization': supports_diarization, 'pro': is_pro, 'v2_pro': is_v2_pro}
+    for spec in _SCOPED_FIELDS:
+        if (val := settings.get(spec.key)) is None:
             continue
-        if not (is_v2_pro if requires_v2_pro else is_pro):
-            warn_unsupported_setting(model_name, key, stacklevel=6)
+        if not scope_enabled[spec.scope]:
+            warn_unsupported_setting(model_name, spec.key, stacklevel=6)
             continue
-        fields.append((wire, (None, ('true' if val else 'false') if is_bool else str(val))))
+        fields.append((spec.wire_name, (None, ('true' if val else 'false') if spec.is_bool else str(val))))
 
 
 def _map_timestamps(

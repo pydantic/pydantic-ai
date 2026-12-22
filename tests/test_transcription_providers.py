@@ -1896,20 +1896,25 @@ async def test_fishaudio_transcription_instrumentation_redacts_content(capfire: 
 
 
 async def test_fishaudio_transcription_diarize_respects_profile_overrides():
-    """Not a VCR test: pins that `diarize` and `timestamps='segment'` follow `profile=` overrides."""
+    """Not a VCR test: pins that `diarize`, speaker counts, and `timestamps='segment'` follow `profile=` overrides."""
     requests: list[httpx2.Request] = []
     client = _httpx2_client(lambda req: httpx2.Response(200, json={'text': 'ok', 'segments': []}), requests)
     provider = FishAudioProvider(api_key='fish-test', http_client=client)
 
-    # Disabling diarization via `profile=` warns and omits `diarize` on the wire even on `transcribe-2-pro`.
+    # Disabling diarization via `profile=` warns and omits `diarize` and speaker counts even on `transcribe-2-pro`.
     disabled = FishAudioTranscriptionModel(
         'transcribe-2-pro', provider=provider, profile={'supports_diarization': False}
     )
-    with pytest.warns(UnsupportedSettingWarning, match='diarize'):
-        await disabled.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(diarize=True))
-    assert ('diarize', 'true') not in _multipart_field_values(requests[-1].content)
+    with pytest.warns(UnsupportedSettingWarning) as disabled_warnings:
+        await disabled.transcribe(
+            AUDIO, settings=FishAudioTranscriptionSettings(diarize=True, fishaudio_num_speakers=2)
+        )
+    disabled_msgs = [str(w.message) for w in disabled_warnings]
+    assert any('diarize' in m for m in disabled_msgs)
+    assert any('fishaudio_num_speakers' in m for m in disabled_msgs)
+    assert _multipart_field_values(requests[-1].content) == []
 
-    # Enabling diarization via `profile=` on an unlisted model forwards `diarize` and warns on segment+diarize=False.
+    # Enabling diarization via `profile=` on an unlisted model forwards `diarize` and speaker counts, and validates them.
     enabled = FishAudioTranscriptionModel(
         'future-pro-model',
         provider=provider,
@@ -1918,8 +1923,11 @@ async def test_fishaudio_transcription_diarize_respects_profile_overrides():
             'supported_timestamp_granularities': frozenset({'word', 'segment'}),
         },
     )
-    await enabled.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(diarize=True))
-    assert ('diarize', 'true') in _multipart_field_values(requests[-1].content)
+    await enabled.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(diarize=True, fishaudio_num_speakers=2))
+    assert _multipart_field_values(requests[-1].content) == [('diarize', 'true'), ('num_speakers', '2')]
+
+    with pytest.raises(UserError, match='integer >= 1'):
+        await enabled.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(fishaudio_num_speakers=0))
 
     with pytest.warns(UnsupportedSettingWarning, match="timestamps='segment'"):
         await enabled.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(timestamps='segment', diarize=False))
