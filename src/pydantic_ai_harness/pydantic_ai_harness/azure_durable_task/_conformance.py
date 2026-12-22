@@ -32,12 +32,6 @@ SUPPORT: Mapping[str, Support] = {
         '`monty_sandbox` set to a Monty server that stores sessions',
         match="`CodeMode` can't run snippets in this Azure Durable Task orchestration",
     ),
-    'Freehand': Support(
-        'broken',
-        'adopting an edited transcript parses it on a worker thread, which orchestrator code refuses',
-        match=r'returned UserError: Agent code awaited non-durable work inside a Durable Task orchestration',
-        issue=19458,
-    ),
     'IPythonCodeMode': Support(
         'refused',
         "it refuses durable execution, as an engine can't replay a kernel's state",

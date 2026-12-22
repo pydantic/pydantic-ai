@@ -201,6 +201,33 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
         coverage.save()
 
 
+def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+    """On Windows, report the dynamic TCP port range and how much of it is spent, for #19426.
+
+    A Windows job ran out of ephemeral ports (`WinError 10055`) creating an event loop. Each test's loop takes
+    loopback ports for its self-pipe, which wait in `TIME_WAIT` after it closes. This shows whether that, or a
+    small dynamic range left by excluded port ranges, is what ran out.
+    """
+    if sys.platform != 'win32':
+        return
+    import subprocess
+
+    terminalreporter.section('Windows dynamic TCP ports (#19426)')
+    for command in (
+        ['netsh', 'int', 'ipv4', 'show', 'dynamicport', 'tcp'],
+        ['netsh', 'int', 'ipv4', 'show', 'excludedportrange', 'protocol=tcp'],
+    ):
+        shown = subprocess.run(command, capture_output=True, encoding='oem', errors='replace', check=False)
+        terminalreporter.write_line(f'$ {" ".join(command)}\n{shown.stdout.strip()}')
+    connections = subprocess.run(
+        ['netstat', '-ano', '-p', 'tcp'], capture_output=True, encoding='oem', errors='replace', check=False
+    )
+    terminalreporter.write_line(f'TCP connections in TIME_WAIT: {connections.stdout.count("TIME_WAIT")}')
+    # Sockets this process still holds open, which a leak would grow; the last column is the owner's process ID.
+    held = sum(line.split()[-1:] == [str(os.getpid())] for line in connections.stdout.splitlines())
+    terminalreporter.write_line(f'TCP connections held by this process: {held}')
+
+
 if TYPE_CHECKING:
     from blockbuster import BlockBuster
     from opentelemetry.sdk.trace import ReadableSpan
@@ -1927,6 +1954,11 @@ def elevenlabs_api_key() -> str:
 @pytest.fixture(scope='session')
 def deepgram_api_key() -> str:
     return os.getenv('DEEPGRAM_API_KEY', 'mock-api-key')
+
+
+@pytest.fixture(scope='session')
+def fishaudio_api_key() -> str:
+    return os.getenv('FISH_API_KEY', 'mock-api-key')
 
 
 @pytest.fixture(scope='session')

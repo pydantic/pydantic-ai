@@ -1103,7 +1103,6 @@ DECLARES_CALLS = Contract(
         ),
         **dict.fromkeys(
             (
-                'Peers',
                 'Pixeltable',
                 'RequireVerification',
                 'ToolCallJudge',

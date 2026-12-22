@@ -593,7 +593,9 @@ and applied on a `'manual'` compaction. A `'context_overflow'` is always left to
 that holds a provider's compaction. The record request counts in `usage.requests` and against
 `request_limit`, like a summary's, and on an automatic compaction (any reason but `'manual'` or `'context_overflow'`) it isn't
 made when it would leave no request after the one it precedes (`'request_limit'`). While it is in flight it is
-reserved against the run's `RunUsage`, so runs sharing that usage can't send more requests than `request_limit` allows. With
+reserved against the run's `RunUsage`, so runs sharing that usage can't send more requests than `request_limit` allows. It
+gets the settings the run's capabilities add with `resolve_model_settings`, such as a gateway credential, like the run's
+own requests. With
 `count_tokens_before_request`, its input tokens are counted ahead of it and checked against the run's
 token limits and, priced as core prices them, its `cost_limit`; over one, or when counting fails, an automatic compaction leaves
 the request to the next handler (`'usage_limit'`, or `'summary_failed'`) and a `'manual'` one raises. A record a
@@ -952,6 +954,22 @@ model knows results are missing. A later clear takes the latest compaction part'
 earlier summary's text ahead of the note and adding up the counts. With nothing to clear, or less
 than `min_clear_tokens` to reclaim, it leaves the request to the next capability.
 
+A history held at a `CompactionThreshold` crosses it again after a few requests, and each time only
+the results that just fell outside `keep_pairs` are left to clear: clearing them rewrites the prompt
+cache from the oldest of them on, for a few hundred tokens. `min_clear_fraction` applies to every
+`'threshold'` request. With `min_clear_fraction=0.25`, clearing must reclaim at least a quarter of
+the history's estimated tokens. Otherwise `ClearToolResults` declines. If another capability can
+serve the request, like a summarizer, it gets a turn. Requests with another reason, like a `/compact`
+command or a context overflow, ignore the fraction.
+
+Past 90% of the serving model's context window, as `CompactionThreshold` measures it, the fraction
+no longer applies: the next request may overflow, so `ClearToolResults` clears whatever it can.
+When the window isn't known, the ceiling is 90% of 200,000 tokens, the window `CompactionThreshold` falls back to.
+
+`Coder` sets `min_clear_fraction=0.25`. Only its own `ClearToolResults` serves its 70% threshold,
+so a small clear waits until the old results add up to a quarter of the history or the history
+passes 90% of the window. A summarizer next to `Coder` keeps its own threshold.
+
 ## `WarnNearLimits` thresholds
 
 Warnings start at `warning_threshold` (default `0.7` of the limit) and turn CRITICAL for iterations
@@ -1046,7 +1064,9 @@ can fall back. `skip_on` was removed with the `'tier_failed'` skip it selected.
 
 Clearing, deduplicating, clamping, and summarizing rewrite message content, invalidating the
 provider's prompt cache from the edit onward, so the next request pays a cache write.
-`ClearToolResults`' `min_clear_tokens` skips a clear that reclaims too little to be worth it. For
+`ClearToolResults`' `min_clear_tokens` skips a clear that reclaims too little to be worth it, and
+`min_clear_fraction` leaves a threshold's clear that reclaims too small a share of the history to
+the next compaction capability. For
 `ClampOversizedMessages` the bust is unavoidable: the alternative is a failed request.
 
 `ResetCompaction` keeps the standing system prompt as it was, so the cached prefix stays valid
@@ -1086,7 +1106,8 @@ being compacted, scoped to the originating model so a summary fallback capabilit
 Explicit tools-off `tool_choice` (`'none'`, `[]`, or `ToolOrOutput(function_tools=[])`) is also
 preserved as `'none'`. Output-shaping, timeout, retry, reasoning, enabled tool, `extra_body`, and
 server-side conversation settings are not inherited, and a summarizer with its own `model` inherits
-nothing.
+nothing. Of the `claude_agent_*` settings, only `claude_agent_config_dir` is inherited:
+`claude_agent_inherit_mcp_servers` and `claude_agent_keep_transcripts` are not.
 
 `model_settings` merges over the inherited settings and the summary model's defaults without
 mutating the model or the dictionary. `summarization_capabilities` attaches capabilities to the
