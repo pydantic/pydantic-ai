@@ -135,7 +135,8 @@ def _needs_preparation(model: models.Model, msgs: list[messages.ModelMessage]) -
     # conversation that capability holds with a model of its own (see `conversation_owner`). There, the user content
     # is the capability's, and goes out as framed data when the capability has no authority.
     owner = conversation_owner()
-    if any(is_held_as_data(part, owner) for part in parts):
+    requests = [message for message in msgs if isinstance(message, messages.ModelRequest)]
+    if any(is_held_as_data(part, owner) for request in requests for part in request.parts):
         return True
     if not any(isinstance(part, messages.ToolAvailabilityDeltaPart) for part in parts):
         return False

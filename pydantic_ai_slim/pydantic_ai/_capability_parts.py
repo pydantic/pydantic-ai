@@ -153,9 +153,7 @@ def system_prompts_below_operator_as_data(
         # The same list when nothing changes, so `prepare_messages` still returns the history it was given then.
         return messages if isinstance(messages, list) else list(messages)
     return [
-        replace(m, parts=[_as_data(part, owner) for part in m.parts])
-        if isinstance(m, ModelRequest)
-        else m
+        replace(m, parts=[_as_data(part, owner) for part in m.parts]) if isinstance(m, ModelRequest) else m
         for m in messages
     ]
 
