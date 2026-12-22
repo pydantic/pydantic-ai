@@ -103,11 +103,13 @@ _WHAT: dict[PermissionAction, str] = {'command': 'command', 'write': 'file write
 
 _PROGRAM_END = r"""(\.(exe|cmd|bat))?["']?"""
 """What may follow a program's name before its arguments: a Windows suffix such as `.exe`, and a closing quote."""
+_GIT_C_OPTION = r'(?:\s+-C\s+\S+)?'
+"""An optional `-C <dir>`, which `git` takes before its subcommand: `git -C repo push` runs on `repo`'s repository."""
 
 DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
     rf'\brm{_PROGRAM_END}\s+(-\S*[rRf]|--recursive\b|--force\b)',
-    rf'\bgit{_PROGRAM_END}\s+push\b',
-    rf'\bgit{_PROGRAM_END}\s+(reset\s+--hard|clean)\b',
+    rf'\bgit{_PROGRAM_END}{_GIT_C_OPTION}\s+push\b',
+    rf'\bgit{_PROGRAM_END}{_GIT_C_OPTION}\s+(reset\s+--hard|clean)\b',
     r'\bsudo\b',
     r'\b(curl|wget|ssh|scp|sftp|rsync|ftp|telnet|nc|ncat)\b',
     rf'\b(pip3?|npm|pnpm|yarn|gem|cargo|brew|apt|apt-get){_PROGRAM_END}\s+(install|add)\b',
