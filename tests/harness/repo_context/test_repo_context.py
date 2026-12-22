@@ -882,7 +882,6 @@ class TestToolset:
         await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
         assert offered == [{'load_capability'}]
 
-
     async def test_a_copy_loaded_mid_run_loads_its_files_when_it_is_loaded(self, tmp_path: Path) -> None:
         """A deferred `RepoContext` misses `before_run`, so it loads the autoloaded files in `on_activate`."""
         _write(tmp_path / 'AGENTS.md', 'Always answer in haiku.')
@@ -903,6 +902,17 @@ class TestToolset:
 
         # Not before the load, and in the instructions the load reveals after it.
         assert ['Always answer in haiku.' in text for text in seen] == [False, True]
+
+    async def test_a_copy_loaded_mid_run_without_a_workspace_fails_the_run(self) -> None:
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+            yield {0: DeltaToolCall(name='load_capability', json_args='{"id": "repo"}', tool_call_id='load')}
+
+        agent = Agent(
+            FunctionModel(stream_function=respond),
+            capabilities=[RepoContext[object](id='repo', description='Repository context.', defer_loading=True)],
+        )
+        with pytest.raises(UserError, match='`RepoContext` needs a workspace'):
+            await agent.run('go')
 
 class TestScanAssets:
     async def test_full_shape(self, tmp_path: Path, workspace: Workspace) -> None:

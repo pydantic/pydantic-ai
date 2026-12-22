@@ -536,7 +536,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             await self._prepare_run(ctx)
 
     async def _prepare_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        await self._load_run_context(ctx)
+        # Only once it succeeded: a failed load by the model is retried, and must prepare again.
         self._run_prepared = True
+
+    async def _load_run_context(self, ctx: RunContext[AgentDepsT]) -> None:
         require_workspace(ctx.workspace, 'RepoContext', ctx.messages)
         if self.nested_traversal:
             await self._start_nested_traversal(ctx)
