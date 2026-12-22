@@ -4017,6 +4017,30 @@ class TestToolValidateErrorHooks:
             'Return a `dict` of validated tool arguments to recover from the validation error, or raise to let it propagate.'
         )
 
+    async def test_wrap_tool_validate_hook_returns_none_raises_user_error_naming_hook(self):
+        hooks = Hooks()
+
+        @hooks.on.tool_validate
+        async def return_none(
+            ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any, handler: Any
+        ) -> dict[str, Any]:
+            return None  # pyright: ignore[reportReturnType]
+
+        agent = Agent(TestModel(), capabilities=[hooks])
+
+        @agent.tool_plain
+        def add(a: int, b: int) -> int:  # pragma: no cover
+            return a + b
+
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('add two numbers')
+
+        assert str(exc_info.value) == (
+            'An `on_tool_validate_error`, `after_tool_validate` or `wrap_tool_validate` hook returned `None` '
+            'instead of validated tool arguments. '
+            'Return a `dict` of validated tool arguments to recover from the validation error, or raise to let it propagate.'
+        )
+
     async def test_on_tool_validate_error_none_replaced_by_after_tool_validate_completes(self):
         hooks = Hooks()
 
