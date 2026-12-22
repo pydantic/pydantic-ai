@@ -2264,7 +2264,7 @@ starts at once and runs as in the background, so Esc and Ctrl+C still stop the t
 
 When Pax runs on a terminal on macOS or Linux, the command runs on a
 pseudo-terminal of its own, as it would in your shell. What you type goes to Pax, except at a
-password prompt such as `sudo`'s; start a command that asks you anything else, such as `rm -i`, with `!!`.
+password prompt such as `sudo`'s while the command is in the foreground; start a command that asks you anything else, such as `rm -i`, with `!!`.
 Programs see a terminal: Pax sets `PAGER` and `GIT_PAGER` to `cat` so `git log`
 prints instead of paging, and drops colours and other terminal control sequences
 from the transcript. Elsewhere, such as on Windows or with input piped into Pax,

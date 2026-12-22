@@ -61,7 +61,8 @@ model and account switching.
 Pax runs commands and edits files as you, outside any sandbox. By default,
 [`/permissions auto`](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#permissions)
 (backed by harness [`Permissions`](permissions.md)) runs file edits and most commands without asking, but asks
-before commands that delete, push, rewrite history, use `sudo`, reach the network, or install packages,
+before commands it recognizes as ones that delete (`rm -rf`), push, rewrite history, use `sudo`, reach the
+network (`curl`), or install packages,
 and before changes to Pax's own settings or the web orchestrator's state. That is a convenience, not a
 sandbox: `/permissions read-only` asks before every file write and command, and `/permissions full` runs
 everything without asking. Run Pax in a project you trust, or in a [sandbox](#sandboxes).
@@ -143,7 +144,7 @@ A few keys to know:
 | <kbd>@</kbd> then <kbd>Tab</kbd> | Complete a file path. |
 | <kbd>Ctrl</kbd>+<kbd>D</kbd> or `/exit` | Quit, and print the command that resumes the session. Pax lists unsaved queued messages as it quits. It reports undelivered steering when the turn ends. |
 
-Run `/input` to change these keys and how Pax labels them, and `/input test` to see what your terminal
+Run `/input` to change the send, steer, newline, question and queue keys and how Pax labels keys, and `/input test` to see what your terminal
 actually sends. See [Keyboard setup](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#keyboard-setup).
 
 While a turn runs, <kbd>Enter</kbd> steers it: the model reads your message at its next request.
@@ -163,7 +164,7 @@ the instruction files and skills it found there. Answer **Yes** for your own pro
 default, is for code someone else wrote: the agent still reads, edits, and runs code there, but the
 folder's instruction files and skills reach the model as the repository's, not yours, and its agent
 folders are not loaded. The answer covers the whole repository, except dependency folders such as
-`node_modules` and Git submodules, which never get your trust. `/trust` shows or changes it. See
+`node_modules` and Git submodules, which do not inherit it. `/trust` shows or changes it. See
 [folder trust](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#folder-trust)
 in the reference.
 
@@ -297,7 +298,8 @@ conversation it runs in the sandbox.
 
 The prompt stays usable while the command runs: <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> stops it, and
 <kbd>Ctrl</kbd>+<kbd>B</kbd> moves it to the background. Use `!!` for interactive programs, such as `!!python`,
-to give them the whole terminal. See [Shell commands](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#shell-commands-with-)
+to give them the whole terminal; a sandbox refuses `!!`. An interactive or full-screen program saves only its
+exit status. See [Shell commands](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#shell-commands-with-)
 in the reference.
 
 ![Running git log and the project's CLI with !](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/shell.png)
