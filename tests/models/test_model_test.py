@@ -1699,7 +1699,7 @@ def _keywords(schema: Subschema) -> Iterator[str]:
         pytest.param(dict[UUID, int], {UUID(int=0): 0}, id='uuid'),
     ],
 )
-def test_testmodel_output_dict_propertynames_valid(output_type: Any, expected: dict[Any, int]):
+def test_testmodel_output_dict_propertynames_valid(output_type: TypeForm[object], expected: object):
     result = Agent(TestModel(), output_type=output_type).run_sync('hello')
     assert result.output == expected
 
