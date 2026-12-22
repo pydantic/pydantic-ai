@@ -806,7 +806,8 @@ def _register_builtin_commands(
         Command(
             name='login',
             description=(
-                'Sign in: openai-codex, github-copilot, or one a plugin adds; NAME@PROFILE adds another account'
+                'Sign in: openai-codex, github-copilot, claude-agent, or one a plugin adds; '
+                'NAME@PROFILE adds another account'
             ),
             handler=models.login,
             complete=lambda args: login_names(models.logins()) if len(args) <= 1 else (),

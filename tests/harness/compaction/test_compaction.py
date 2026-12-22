@@ -9,7 +9,6 @@ import dataclasses
 import json
 import re
 import time
-import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -40,6 +39,7 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     CompactionThreshold,
     FileUnderstanding,
+    Instrumentation,
     ModelFallback,
     ReinjectSystemPrompt,
     ToolSearch,
@@ -114,7 +114,7 @@ from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settin
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
-from pydantic_ai_harness import BackgroundTools, HarnessDeprecationWarning, Memory
+from pydantic_ai_harness import BackgroundTools, Memory
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.code_mode import RunCodeCallPart
 from pydantic_ai_harness.compaction import (
@@ -245,6 +245,9 @@ def _make_ctx(
         conversation_id: str | None = None
         tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
         trace_include_content: bool = False
+        # No resolved capabilities, like a context outside an instrumented run: the summarizer follows the global
+        # instrumentation.
+        root_capability: None = None
         # Like a context outside an agent run's event stream, so no compaction events are emitted.
         _event_stream_buffer: None = None
         # A declared field, like the real `RunContext`: a strategy reached from
@@ -1442,27 +1445,8 @@ class TestCompaction:
         ],
     )
     def test_validation_summary_prompt_fields(self, summary_prompt: str | None):
-        with pytest.warns(
-            HarnessDeprecationWarning, match=r'`summary_prompt` must contain a `\{messages\}` placeholder'
-        ) as warned:
+        with pytest.raises(ValueError, match=r'`summary_prompt` must contain a `\{messages\}` placeholder'):
             SummarizingCompaction(model='test', summary_prompt=summary_prompt)  # pyright: ignore[reportArgumentType]
-        assert warned[0].filename == __file__
-
-    async def test_focusing_an_invalid_summary_prompt_does_not_warn_again(self):
-        prompts: list[str] = []
-
-        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            prompts.append(_request_texts(messages)[-1])
-            return ModelResponse(parts=[TextPart('summary')])
-
-        with pytest.warns(HarnessDeprecationWarning):
-            comp = SummarizingCompaction(
-                model=FunctionModel(summarize), summary_prompt='Summarize the conversation.', keep_messages=1
-            )
-        with warnings.catch_warnings():
-            warnings.simplefilter('error')
-            await compacted(comp, [_user('first'), _assistant(_LONG_REPLY), _user('next')], focus='the deploy plan')
-        assert prompts[0].endswith('\n\nGive particular weight to: the deploy plan')
 
     async def test_summary_prompt_with_escaped_braces_is_accepted(self):
         prompts: list[str] = []
@@ -4732,6 +4716,28 @@ class TestCompactionSpan:
         assert 'baggage_conflict.gen_ai.conversation.id' not in summary_run['attributes']
         # It shares the parent's conversation, so it has no other top-level conversation to record.
         assert 'pydantic_ai.root_conversation_id' not in summary_run['attributes']
+
+    @pytest.mark.usefixtures('instrument_all_agents')
+    async def test_summary_run_follows_the_parents_content_setting(self, capfire: CaptureLogfire) -> None:
+        """A parent that records no content keeps the transcript out of the summary run's spans too, whatever the
+        process-wide instrumentation records."""
+        history: list[ModelMessage] = [_user('the secret plan'), _assistant('noted'), _user('q1'), _assistant('a1')]
+        summarizer = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart(content='the summary')]))
+        agent = Agent(
+            TestModel(),
+            name='outer',
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                SummarizingCompaction(summarizer, keep_messages=1),
+                Instrumentation(settings=InstrumentationSettings(include_content=False)),
+            ],
+        )
+
+        await agent.run('next', message_history=history)
+
+        spans = capfire.exporter.exported_spans_as_dict()
+        assert 'summarizing_compaction' in agent_run_names(capfire)
+        assert not [span['name'] for span in spans if 'the secret plan' in repr(span['attributes'])]
 
     async def test_span_emitted_when_a_threshold_compacts(self, capfire: CaptureLogfire) -> None:
 

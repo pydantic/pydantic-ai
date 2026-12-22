@@ -26,7 +26,7 @@ log in, or run a prompt. Once the prompt is ready, a background thread imports
 them, so the first prompt usually finds them loaded; if it arrives sooner, it waits
 for the rest of those imports. Enabled plugins still load before the first prompt;
 their initialization contributes to startup time.
-`/login` offers both Codex and GitHub Copilot without loading their integrations for
+`/login` offers Codex, GitHub Copilot and Claude Code without loading their integrations for
 completion. Copilot requests use your saved login through the lazy provider resolver.
 
 Once enabled plugins have loaded, the terminal prints a line for each loaded
@@ -3169,7 +3169,7 @@ each page the model sees, declare `KeenableSearch` under the same id, which take
 the built-in's place:
 
 ```text
-/plugins add web_search pydantic_ai_harness.keenable:KeenableSearch '{"num_results": 10}'
+/plugins add web_search pydantic_ai_harness.keenable:KeenableSearch '{"max_results": 10}'
 ```
 
 That declaration is not deferred: its tools are in every request.

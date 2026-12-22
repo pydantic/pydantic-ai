@@ -2089,10 +2089,12 @@ RetryFeedbackCause: TypeAlias = Literal['validation_error', 'no_output', 'model_
 
 Only `'no_output'` carries fixed framework text, so only it reaches the model in the system voice.
 
-[Decision models][pydantic_ai.models.decision.DecisionModel] are the exception: they render the feedback
-themselves, as a step taken for the prompt rather than in the user voice, whatever its cause.
-[`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends it as a `developer`
-message, so the model doesn't read it as a newer request.
+[Decision models][pydantic_ai.models.decision.DecisionModel] render the feedback themselves, with the same text:
+the shared request preparation leaves it untranslated, a state sends it as a `retry` step taken for the prompt,
+and each backend that sends messages picks the voice.
+[`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends the agent loop's fixed
+`'no_output'` text as a `developer` message, so the model doesn't read it as a newer request, and any other
+feedback as the same fenced user message every other model gets.
 """
 
 RetryCauseT_co = TypeVar(
@@ -3272,10 +3274,12 @@ class RetryFeedbackPart:
     (https://github.com/pydantic/pydantic-ai/issues/6404), and keeping the presentation out of the
     history keeps a cached prefix valid across providers.
 
-    [Decision models][pydantic_ai.models.decision.DecisionModel] are the exception: they render the
-    feedback themselves, as a step taken for the prompt rather than in the user voice, whatever its cause.
-    [`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends it as a
-    `developer` message, so the model doesn't read it as a newer request.
+    [Decision models][pydantic_ai.models.decision.DecisionModel] render the feedback themselves, with the
+    same text: `prepare_messages` leaves it untranslated, a state sends it as a `retry` step taken for the
+    prompt, and each backend that sends messages picks the voice.
+    [`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends the agent loop's
+    fixed `'no_output'` text as a `developer` message, so the model doesn't read it as a newer request, and any
+    other feedback as the same fenced user message every other model gets.
     """
 
     content: list[pydantic_core.ErrorDetails] | str
@@ -3286,8 +3290,8 @@ class RetryFeedbackPart:
 
     A string comes from a [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] your own code raised, and
     goes out in the user voice inside a `<pyai:retry_feedback>` fence, since output validators commonly
-    interpolate the output they reject (except on a decision model, as above); or, for a
-    `'no_output'` cause, it's the framework's own fixed text.
+    interpolate the output they reject; or, for a `'no_output'` cause, it's the framework's own fixed
+    text.
     """
 
     _: KW_ONLY
@@ -5873,6 +5877,20 @@ class CompactionSurvival:
     single latest part of the kind.
     """
 
+    lifetime: Annotated[
+        Literal['conversation', 'run'], pydantic.Field(exclude_if=lambda lifetime: lifetime == 'conversation')
+    ] = 'conversation'
+    """How long a part of the kind is kept across compaction.
+
+    - `'conversation'`: for as long as it's the latest of its key, in any later run too.
+    - `'run'`: until the run that recorded it ends. A compaction in a later run drops it like any other part, so a
+      capability whose part describes the current run, like the files it loaded for it, records it again in the run
+      that needs it.
+
+    The Pydantic AI Harness compaction strategies don't apply `'run'` yet, and keep such a part in later runs too
+    ([#19612](https://github.com/pydantic/pydantic-ai/issues/19612)).
+    """
+
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
@@ -6011,6 +6029,14 @@ class CapabilityPart:
 
     record_id: str = field(default_factory=lambda: str(uuid7()))
     """A unique id for this record, generated once and stored with it. Never sent to the model."""
+
+    origin_run_id: Annotated[str | None, pydantic.Field(exclude_if=lambda run_id: run_id is None)] = None
+    """The [`run_id`][pydantic_ai.messages.ModelRequest.run_id] of the run that recorded the part, once a compaction has
+    added it again, for a kind whose [`lifetime`][pydantic_ai.messages.CompactionSurvival.lifetime] is `'run'`.
+
+    `None` until then, and on every other part: the part's run is that of the message it's in. Set when a compaction
+    adds the part again, so the part stops being kept after its run, wherever it ends up. Never sent to the model.
+    """
 
     rendering: CapabilityPartRendering = field(default_factory=CapabilityPartRendering)
     """How the part is rendered, taken from its class when it's created and stored with it."""
@@ -6378,7 +6404,12 @@ def _class_compaction_survival(
             f'Capability part {cls.__qualname__} keeps its latest part per {", ".join(map(repr, missing))}, but '
             'declares no such field.'
         )
-    return CompactionSurvival(keep_latest_by=tuple(keep_latest_by))
+    if compaction_survival.lifetime not in ('conversation', 'run'):
+        raise UserError(
+            f"Capability part {cls.__qualname__} takes `lifetime` as `'conversation'` or `'run'`, "
+            f'not {compaction_survival.lifetime!r}.'
+        )
+    return CompactionSurvival(keep_latest_by=tuple(keep_latest_by), lifetime=compaction_survival.lifetime)
 
 
 def _declared_fields(cls: type[CapabilityPart]) -> set[str]:
