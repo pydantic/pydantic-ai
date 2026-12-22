@@ -69,14 +69,17 @@ never happens:
   cell you could not settle rather than chasing it.
 - Keep a running findings file at
   `$GITHUB_WORKSPACE/.comparison-drift-findings.md`, a scratch file that is
-  never committed. After each page, append every confirmed row (page, current text, proposed text, source
-  links) and a line saying the page is done. Earlier context may be compacted
-  away, so re-read this file instead of re-verifying quotes you already
-  confirmed.
-- When a "budget nearly spent" notice appears, stop researching at once. File
-  the issue from the findings file, list the pages you did not finish under
-  `## Not re-checked this run`, and give `Last checked` rows only for the pages
-  you finished. If the file holds no factual rows, call
+  never committed. After each page, append every confirmed row (page, current
+  text, proposed text, source links) and a line saying the page is done.
+- Before starting each new page, re-read the findings file. Earlier context
+  may be compacted away, and this keeps every confirmed row in your recent
+  context, so you never re-verify a quote you already confirmed.
+- When a "budget nearly spent" notice appears, only the safe-output tools are
+  left, so you cannot read the file any more. Stop researching at once and file
+  the issue from the confirmed rows already in your context (the last re-read
+  of the findings file plus anything confirmed since). List the pages you did
+  not finish under `## Not re-checked this run`, and give `Last checked` rows
+  only for the pages you finished. If you have no factual rows, call
   `mcp__safeoutputs__noop` instead.
 
 ## Deduplication
