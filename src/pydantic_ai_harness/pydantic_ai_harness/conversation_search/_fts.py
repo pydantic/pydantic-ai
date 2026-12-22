@@ -103,7 +103,7 @@ from pydantic_ai_harness.conversation_search._source import (
 from pydantic_ai_harness.conversation_search._toolset import (
     DEFAULT_BM25_B,
     DEFAULT_BM25_K1,
-    first_statements,
+    conversation_statements,
     format_message,
     may_hold_state,
 )
@@ -1443,18 +1443,17 @@ class SqliteIndexedHistorySource:
                 continue
             conversation = window.run.conversation_id
             if conversation not in histories:
-                histories[conversation] = await self._conversation_history(conversation)
+                histories[conversation] = await self._conversation_statements(conversation)
             messages = drop_rewritten_state(list(match.messages), history=histories[conversation])
             if not set(terms).isdisjoint(_words(messages[window.position - window.start])):
                 kept.append(replace(match, messages=messages))
         return kept
 
-    async def _conversation_history(self, conversation_id: str | None) -> list[ModelMessage]:
-        """The durable records of every run of `conversation_id`, oldest run first, one after another."""
+    async def _conversation_statements(self, conversation_id: str | None) -> list[ModelMessage]:
+        """The statements in the durable records of every run of `conversation_id`, oldest run first."""
         source = SnapshotHistorySource(self._store)
         runs = [run for run in await self._store.list_runs() if run.conversation_id == conversation_id]
-        whole = [message for run in runs for message in await source.run_history(run_id=run.run_id)]
-        return first_statements(whole)
+        return conversation_statements([await source.run_history(run_id=run.run_id) for run in runs])
 
     async def _reload(self, windows: list[_Window]) -> list[tuple[_Window, HistoryMatch]]:
         """Load each window's messages from the store, dropping a window whose run changed since it was ranked."""

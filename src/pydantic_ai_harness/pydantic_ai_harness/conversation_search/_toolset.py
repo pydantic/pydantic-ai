@@ -15,8 +15,8 @@ import json
 import math
 import typing
 import warnings
-from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, assert_never, get_args
 
 import anyio
@@ -458,26 +458,24 @@ def may_hold_state(messages: Sequence[ModelMessage]) -> bool:
     )
 
 
-def first_statements(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
-    """`messages` with each statement only where it first appears, for runs' histories put one after another.
+def conversation_statements(histories: Iterable[Sequence[ModelMessage]]) -> list[ModelMessage]:
+    """Each statement in the runs' `histories` once, in order, as the `history` `drop_rewritten_state` decides against.
 
-    A run's history repeats the statements it inherited, with their `record_id`, and a repeated copy would read as a
-    later statement that replaced the earlier one.
+    A run's history repeats the statements it inherited, with their `record_id`: a repeated copy would read as a later
+    statement that replaced the earlier one. Only the statements are kept, so deciding for each run or match doesn't
+    rescan the conversation.
     """
     seen: set[str] = set()
-    kept: list[ModelMessage] = []
-    for message in messages:
-        if isinstance(message, ModelRequest):
-            parts: list[ModelRequestPart] = []
+    statements: list[ModelRequestPart] = []
+    for messages in histories:
+        for message in messages:
+            if not isinstance(message, ModelRequest):
+                continue
             for part in message.parts:
-                if isinstance(part, StatePart | UnknownCapabilityPart):
-                    if part.record_id in seen:
-                        continue
+                if isinstance(part, StatePart | UnknownCapabilityPart) and part.record_id not in seen:
                     seen.add(part.record_id)
-                parts.append(part)
-            message = replace(message, parts=parts)
-        kept.append(message)
-    return kept
+                    statements.append(part)
+    return [ModelRequest(parts=statements)]
 
 
 async def without_rewritten_state(
@@ -497,17 +495,17 @@ async def without_rewritten_state(
         return histories
 
     searched = {run.conversation_id for run in runs if run.run_id in histories}
-    whole: dict[str | None, list[ModelMessage]] = {}
+    whole: dict[str | None, list[Sequence[ModelMessage]]] = {}
     for run in runs:
         if run.conversation_id not in searched:
             continue
         messages = histories.get(run.run_id)
         if messages is None:
             messages = await source.run_history(run_id=run.run_id)
-        whole.setdefault(run.conversation_id, []).extend(messages)
-    whole = {conversation: first_statements(messages) for conversation, messages in whole.items()}
+        whole.setdefault(run.conversation_id, []).append(messages)
+    statements = {conversation: conversation_statements(records) for conversation, records in whole.items()}
     return {
-        run.run_id: drop_rewritten_state(histories[run.run_id], history=whole[run.conversation_id])
+        run.run_id: drop_rewritten_state(histories[run.run_id], history=statements[run.conversation_id])
         for run in runs
         if run.run_id in histories
     }
