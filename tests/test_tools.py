@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import decimal
 import importlib.util
 import inspect
 import json
@@ -31,7 +32,9 @@ from pydantic import (
     Field,
     TypeAdapter,
     ValidationError,
+    ValidationInfo,
     WithJsonSchema,
+    field_validator,
 )
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import PydanticSerializationError, SchemaValidator, core_schema
@@ -5728,8 +5731,8 @@ def test_single_base_model_arg_tool_call_accepts_wrapped_input_with_defaults():
 def test_single_strict_model_arg_tool_call_validates_json_args_as_json(args: str):
     """A single strict model parameter accepts JSON values in its JSON form, unwrapped or enveloped.
 
-    Tool-call arguments arrive as JSON, and a strict model takes a `date` from a string only when it
-    validates JSON, as the same model does next to a second parameter.
+    Arguments that arrive as a JSON string are validated as JSON, and a strict model takes a `date`
+    from a string only when it validates JSON, as the same model does next to a second parameter.
     """
 
     class Launch(BaseModel):
@@ -5771,10 +5774,75 @@ def test_single_strict_model_arg_json_validation_keeps_error_locations_and_pytho
 
     with pytest.raises(ValidationError) as exc_info:
         validator.validate_json('{"name": "Apollo", "when": "not-a-date"}')
-    assert [error['loc'] for error in exc_info.value.errors()] == [('when',)]
+    assert [(error['type'], error['loc']) for error in exc_info.value.errors()] == [('date_parsing', ('when',))]
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError) as exc_info:
         validator.validate_python({'name': 'Apollo', 'when': '2026-11-03'})
+    assert [(error['type'], error['loc']) for error in exc_info.value.errors()] == [('date_type', ('when',))]
+
+
+def test_single_non_strict_model_arg_json_args_keep_python_mode_union_choice():
+    """A smart union in a single non-strict model keeps the member Python-mode validation picks.
+
+    The JSON re-validation is a fallback for content the handler refuses, so JSON-string arguments
+    a non-strict model already accepts yield the same value as before.
+    """
+
+    class Amount(BaseModel):
+        amount: decimal.Decimal | float
+
+    def record_amount(payload: Amount) -> str:  # pragma: no cover
+        return 'ok'
+
+    amount = Tool(record_amount).function_schema.validator.validate_json('{"amount": 5}')['payload'].amount
+    assert amount == 5.0
+    assert type(amount) is float
+
+    class When(BaseModel):
+        when: datetime.date | datetime.datetime
+
+    def record_when(payload: When) -> str:  # pragma: no cover
+        return 'ok'
+
+    when = Tool(record_when).function_schema.validator.validate_json('{"when": "2026-11-03T00:00:00"}')['payload'].when
+    assert when == datetime.date(2026, 11, 3)
+    assert type(when) is datetime.date
+
+
+def test_single_strict_model_arg_json_args_forward_validation_context():
+    """The JSON fallback validator receives the run's validation context.
+
+    The `date` field makes the handler refuse the JSON-string arguments, so validation reaches the
+    JSON fallback; its field validator reads the context the agent was given.
+    """
+
+    class Launch(BaseModel):
+        model_config = ConfigDict(strict=True)
+
+        when: datetime.date
+        x: int
+
+        @field_validator('x')
+        @classmethod
+        def increment_value(cls, value: int, info: ValidationInfo) -> int:
+            return value + (info.context['increment'] if info.context else 0)
+
+    received: list[Launch] = []
+
+    def model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            args = '{"when": "2026-11-03", "x": 0}'
+            return ModelResponse(parts=[ToolCallPart(tool_name='record', args=args, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def record(launch: Launch) -> str:
+        received.append(launch)
+        return 'ok'
+
+    result = Agent(FunctionModel(model), tools=[record], validation_context={'increment': 10}).run_sync('go')
+
+    assert result.output == 'done'
+    assert received == [Launch(when=datetime.date(2026, 11, 3), x=10)]
 
 
 def test_tool_ctx_agent():

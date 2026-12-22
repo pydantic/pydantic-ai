@@ -1225,7 +1225,7 @@ def _build_schema(
             # `accepted_keys` lets the validator tell that wrapper shape apart from genuine unwrapped
             # input for a model with a field (or alias) named `name`; `function_schema` fills it from
             # the generated JSON schema so we don't rebuild the model's schema just to read its keys.
-            # `json_validators` gets a validator of the argument alone built the same way, so the
+            # `function_schema` also fills `json_validators`, from the cleaned core schema, so the
             # validator can validate JSON input as JSON (see `_validate_single_arg`).
             accepted_keys: set[str] = set()
             json_validators: list[SchemaValidator] = []
@@ -1276,15 +1276,21 @@ def _validate_single_arg(
         return {name: handler(value.value)}
 
     def validate(content: Any) -> Any:
-        if info.mode == 'json':
-            # A wrap validator receives JSON input parsed into Python objects, and `handler` validates
-            # what it is given as Python input. A strict model takes a `date` or a `UUID` from a string
-            # only when it validates JSON, so the content is validated as JSON, as the arguments of a
-            # function with several parameters are. Validating the argument alone keeps the model's
-            # own error locations.
+        if info.mode != 'json':
+            return handler(content)
+        # A wrap validator receives JSON input parsed into Python objects, and `handler` validates
+        # what it is given as Python input. A strict model takes a `date` or a `UUID` from a string
+        # only when it validates JSON, so content the handler refuses is validated as JSON, as the
+        # arguments of a function with several parameters are. The handler still runs first, so every
+        # input it accepts keeps its result — validating as JSON first could let a smart union pick a
+        # different member. Validating the argument alone keeps the model's own error locations.
+        # The JSON form is dumped before `handler` runs, as a `before` validator may change it in place.
+        json_content = to_json(content)
+        try:
+            return handler(content)
+        except ValidationError:
             [json_validator] = json_validators
-            return json_validator.validate_json(to_json(content), context=info.context)
-        return handler(content)
+            return json_validator.validate_json(json_content, context=info.context)
 
     if not _is_wrapped_single_arg(value, name):
         # Plain unwrapped model input, as emitted against the flattened JSON schema.
