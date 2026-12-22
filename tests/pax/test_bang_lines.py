@@ -433,6 +433,29 @@ async def test_a_command_that_steps_the_editor_aside_while_a_line_waits_goes_fir
         assert entered == [True]
 
 
+async def test_an_idle_command_waits_for_a_line_holding_the_terminal(tmp_path: Path) -> None:
+    """A command or menu entering `_released()` while a `!` line holds the terminal waits, so it never reads its keys."""
+    entered: list[int] = []
+    done = anyio.Event()
+
+    async def command() -> None:
+        async with runtime._released():  # pyright: ignore[reportPrivateUsage]
+            entered.append(live.stepped_aside)
+        done.set()
+
+    async with live_shell(tmp_path) as (runtime, live), anyio.create_task_group() as group:
+        async with runtime._line_terminal() as granted:  # pyright: ignore[reportPrivateUsage]
+            assert granted
+            group.start_soon(command)
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await anyio.wait_all_tasks_blocked()
+            assert entered == []
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await done.wait()
+        # The command had the editor stepped aside on its own, after the line gave the terminal back.
+        assert entered == [1]
+
+
 async def test_a_failed_save_keeps_finished_lines_for_the_next(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     async with live_shell(tmp_path) as (runtime, _):
         await runtime._dispatch_input('!echo kept')  # pyright: ignore[reportPrivateUsage]
