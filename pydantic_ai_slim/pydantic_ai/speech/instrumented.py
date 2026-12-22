@@ -169,8 +169,10 @@ class InstrumentedSpeechModel(WrapperSpeechModel):
         span_name = f'{operation} {self.model_name}'
 
         attributes: dict[str, AttributeValue] = {
+            # Not in `opentelemetry-semantic-conventions` 0.66b2 `GenAiOperationNameValues`; mirrors
+            # `images/instrumented.py` (`'image_generation'`) and `transcription/instrumented.py` (`'transcription'`).
             'gen_ai.operation.name': operation,
-            # Matches `realtime/_instrumentation.py` (OTel GenAI semconv output type value).
+            # `GenAiOutputTypeValues.SPEECH` in `opentelemetry-semantic-conventions` 0.66b2 (matches `realtime/_instrumentation.py`).
             'gen_ai.output.type': 'speech',
             **self.model_attributes(self.wrapped),
             **_operational_setting_attributes(settings),

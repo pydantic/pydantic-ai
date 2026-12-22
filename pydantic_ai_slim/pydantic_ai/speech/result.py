@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Sequence
+from contextlib import aclosing
 from dataclasses import KW_ONLY, dataclass, field
 from datetime import datetime
 from time import perf_counter
@@ -276,7 +277,7 @@ class StreamedSpeechResult:
     def time_to_first_chunk(self, request_start: float) -> float | None:
         return self._response.time_to_first_chunk(request_start)
 
-    async def stream_events(self) -> AsyncIterator[SpeechStreamEvent]:
+    async def stream_events(self) -> AsyncGenerator[SpeechStreamEvent]:
         """Yield `SpeechStreamEvent` items from the stream."""
         if self._started:
             raise UserError('Speech stream has already been consumed.')
@@ -294,16 +295,12 @@ class StreamedSpeechResult:
                 await cast(AsyncGenerator[SpeechStreamEvent, None], events).aclose()
         self._finished = True
 
-    async def stream_audio(self) -> AsyncIterator[bytes]:
+    async def stream_audio(self) -> AsyncGenerator[bytes]:
         """Yield raw audio byte chunks from the stream."""
-        events = self.stream_events()
-        try:
+        async with aclosing(self.stream_events()) as events:
             async for event in events:
                 if isinstance(event, SpeechAudioChunk):
                     yield event.data
-        finally:
-            if isinstance(events, AsyncGenerator):
-                await cast(AsyncGenerator[SpeechStreamEvent, None], events).aclose()
 
     async def get_result(self) -> SpeechResult:
         """Return the complete `SpeechResult`, draining the stream first if uniterated.

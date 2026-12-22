@@ -170,6 +170,7 @@ class FishAudioSpeechModel(SpeechModel):
         audio_bytes, timestamps, provider_details = _decode_fish_response(
             self.model_name, response.content, response.text, wants_timestamps=wants_timestamps
         )
+        # Verified live (2026-12-22): Fish Audio emits placeholder `riff=0xffffff24 data=0xffffff00` WAV headers.
         audio_bytes, sample_rate, duration_seconds = finalize_audio_metadata(audio_bytes, output_format, sample_rate)
         return SpeechResult(
             audio=BinaryAudio(data=audio_bytes, media_type=output_format_media_type(output_format)),

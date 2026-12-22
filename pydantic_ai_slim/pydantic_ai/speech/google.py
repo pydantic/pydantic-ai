@@ -373,6 +373,12 @@ def _extract_audio_bytes(model_name: str, response: GenerateContentResponse) -> 
     return b''.join(data for data, _ in items), mime_type
 
 
+def _is_wav_chunk(data: bytes, raw_mime: str) -> bool:
+    return raw_mime.lower().startswith('audio/wav') or (
+        len(data) >= 12 and data[:4] == b'RIFF' and data[8:12] == b'WAVE'
+    )
+
+
 def _convert_stream_chunk(
     data: bytes,
     raw_mime: str,
@@ -380,7 +386,7 @@ def _convert_stream_chunk(
     requested_format: SpeechOutputFormat | None,
     emitted_wav_header: bool,
 ) -> tuple[bytes, bool]:
-    is_wav = raw_mime.lower().startswith('audio/wav') or data[:4] == b'RIFF'
+    is_wav = _is_wav_chunk(data, raw_mime)
     if requested_format == 'pcm' and is_wav:
         pcm = pcm_from_wav(
             repair_wav_header(data),
@@ -400,7 +406,7 @@ def _normalize_google_audio(
     raw_mime: str,
     requested_format: SpeechOutputFormat | None,
 ) -> tuple[bytes, SpeechOutputFormat, int, float | None]:
-    is_wav = raw_mime.lower().startswith('audio/wav') or data[:4] == b'RIFF'
+    is_wav = _is_wav_chunk(data, raw_mime)
     sample_rate = parse_pcm_sample_rate(raw_mime) or _GOOGLE_SAMPLE_RATE
     if is_wav:
         repaired = repair_wav_header(data)

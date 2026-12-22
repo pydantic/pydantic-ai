@@ -97,9 +97,10 @@ async def test_google_validation_and_warnings():
 
     def ok_google(request: httpx2.Request) -> httpx2.Response:
         if 'streamGenerateContent' in str(request.url):
+            event = f'data: {json.dumps(body)}\n\n'
             return httpx2.Response(
                 200,
-                content=f'data: {json.dumps(body)}\n\n'.encode(),
+                content=(event + event).encode(),
                 headers={'content-type': 'text/event-stream'},
             )
         return httpx2.Response(200, json=body)
@@ -137,4 +138,4 @@ async def test_google_validation_and_warnings():
     assert result.output_format == 'wav'
     with wave.open(io.BytesIO(result.audio.data), 'rb') as wav:
         assert wav.getframerate() == 24000
-        assert wav.getnframes() == 240
+        assert wav.getnframes() == 480
