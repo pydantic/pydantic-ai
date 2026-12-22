@@ -968,7 +968,9 @@ async def test_unload_is_a_noop_when_the_capability_is_not_loaded() -> None:
 @pytest.mark.parametrize('order', ['reloadable_first', 'for_good_first'])
 async def test_an_unload_for_good_wins_over_a_reloadable_one_already_queued(order: str) -> None:
     """Two unloads in one step, one reloadable and one not, record a non-reloadable unload in either order."""
-    first, second = ('close_case', 'close_for_good') if order == 'reloadable_first' else ('close_for_good', 'close_case')
+    first, second = (
+        ('close_case', 'close_for_good') if order == 'reloadable_first' else ('close_for_good', 'close_case')
+    )
     returns: list[str] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
