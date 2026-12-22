@@ -826,35 +826,44 @@ class TestFreehandEditableTranscript:
 
     @pytest.mark.moves_cache_prefix(reason='Freehand rejects or reverts the edited transcript.')
     @pytest.mark.parametrize(
-        ('edited', 'error'),
+        ('edited_json', 'error', 'author'),
         [
-            pytest.param([{'kind': _QUOTED_MARKER, 'parts': []}], None, id='invalid-kind-tag'),
             pytest.param(
-                [
-                    {
-                        'kind': 'request',
-                        'parts': [
-                            {
-                                'part_kind': 'tool-return',
-                                'tool_name': 'shell',
-                                'content': 'x',
-                                'tool_call_id': _QUOTED_MARKER,
-                            }
-                        ],
-                    }
-                ],
+                json.dumps([{'kind': _QUOTED_MARKER, 'parts': []}]),
                 None,
+                'workspace transcript file',
+                id='invalid-kind-tag',
+            ),
+            pytest.param(
+                json.dumps(
+                    [
+                        {
+                            'kind': 'request',
+                            'parts': [
+                                {
+                                    'part_kind': 'tool-return',
+                                    'tool_name': 'shell',
+                                    'content': 'x',
+                                    'tool_call_id': _QUOTED_MARKER,
+                                }
+                            ],
+                        }
+                    ]
+                ),
+                None,
+                'workspace transcript file',
                 id='forged-tool-call-id',
             ),
             pytest.param(
                 None,
                 ModelHTTPError(400, 'test', body={'error': {'message': f'Invalid content: {_QUOTED_MARKER!r}'}}),
+                'model API',
                 id='provider-error-body',
             ),
         ],
     )
     async def test_edit_failure_note_keeps_quoted_text_out_of_operator_voice(
-        self, tmp_path: Path, edited: list[dict[str, object]] | None, error: ModelHTTPError | None
+        self, tmp_path: Path, edited_json: str | None, error: ModelHTTPError | None, author: str
     ) -> None:
         """Text the model wrote in the edited file, or a provider error echoes, reaches the model only as data."""
         transcript_file = tmp_path / 'transcript.json'
@@ -866,8 +875,8 @@ class TestFreehandEditableTranscript:
             step += 1
             if step == 1:
                 # `None` rewrites the same messages with new bytes: a valid edit the provider then rejects.
-                content = edited if edited is not None else json.loads(transcript_file.read_text('utf-8'))
-                transcript_file.write_text(json.dumps(content, indent=1), encoding='utf-8')
+                rewritten = json.dumps(json.loads(transcript_file.read_text('utf-8')), indent=1)
+                transcript_file.write_text(edited_json if edited_json is not None else rewritten, encoding='utf-8')
                 return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo edited'})])
             if step == 2 and error is not None:
                 raise error
@@ -888,6 +897,7 @@ class TestFreehandEditableTranscript:
         details = [part for part in request_parts if isinstance(part, FreehandTranscriptDetailPart)]
         assert len(details) == 1
         assert _QUOTED_MARKER in details[0].content
+        assert details[0].source == ModelSource(author)
         assert effective_authority(details[0]) == 'none'
 
         # On the wire, the marker is only ever inside the detail's data frame, never in the application's voice.
