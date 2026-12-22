@@ -452,6 +452,28 @@ def run_sequential_agent(prompt: str) -> str:
     return str(sequential_agent.run_sync(prompt).output)
 
 
+def _tool_as_value_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
+    for message in messages:
+        for part in message.parts:
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code':
+                return ModelResponse(parts=[TextPart(content=f'done: {part.content}')])
+    code = 'async def apply(fn):\n    return await fn(a=3, b=4)\nawait apply(add)'
+    return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': code}, tool_call_id='tav_tc')])
+
+
+tool_as_value_agent = Agent(
+    FunctionModel(_tool_as_value_model),
+    name='code_mode_dbos_tool_as_value_agent',
+    toolsets=[FunctionToolset(tools=[add], id='math')],
+    capabilities=[CodeMode(), DBOSDurability()],
+)
+
+
+@DBOS.workflow()
+def run_tool_as_value_agent(prompt: str) -> str:
+    return str(tool_as_value_agent.run_sync(prompt).output)
+
+
 _nested_tool_call_state_agents: dict[str, Agent[None, str]] = {}
 """The agent each `test_nested_tool_call_hooks_read_state` case builds, which needs the case's spill directory."""
 
@@ -572,6 +594,34 @@ def test_sequential_tools_are_async_unless_the_workflow_was_recorded_before_that
     catalog = _sequential_catalogs[0]
     assert ('\ndef add(' in catalog) is recorded_before
     assert ('async def add(' in catalog) is not recorded_before
+
+
+@pytest.mark.parametrize('recorded_before', [False, True])
+def test_tool_passed_as_value_binds_unless_the_workflow_was_recorded_before_that(
+    dbos_instance: DBOS, monkeypatch: pytest.MonkeyPatch, recorded_before: bool
+) -> None:
+    """A workflow recorded before tools could be passed as values keeps the `NameError` on replay (#19083).
+
+    Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it, so the
+    recorded retry is what the model sees and the tool never runs.
+    """
+    _additions.clear()
+    if recorded_before:
+
+        async def before_the_patch(patch_name: str) -> bool:
+            return False
+
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+
+    with SetWorkflowID(str(uuid.uuid4())):
+        output = run_tool_as_value_agent('unpatched' if recorded_before else 'patched')
+
+    if recorded_before:
+        assert "name 'add' is not defined" in output
+        assert _additions == []
+    else:
+        assert output == 'done: 7'
+        assert _additions == [(3, 4)]
 
 
 def test_remote_code_mode_with_an_id_runs_in_dbos_workflow(dbos_instance: DBOS) -> None:

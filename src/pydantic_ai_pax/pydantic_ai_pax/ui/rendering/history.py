@@ -21,6 +21,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.peers import PeerMessagePart
 from pydantic_ai_harness.sub_agents import TaskOutputPart
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
@@ -78,6 +79,7 @@ async def render_history(
                 style=theme.color(theme.MUTED),
             )
             console.print()
+        handoffs = background_handoffs(messages)
         seen_runs: set[str] = set()
         for message in messages:
             # A prompt in a run already shown was a steer, which the transcript never echoed.
@@ -85,7 +87,7 @@ async def render_history(
             if message.run_id is not None:
                 seen_runs.add(message.run_id)
             if isinstance(message, ModelRequest):
-                await _render_request(message, steered=steered, console=console, renderer=renderer)
+                await _render_request(message, steered=steered, handoffs=handoffs, console=console, renderer=renderer)
                 continue
             await _render_response(message, renderer=renderer)
         await renderer.finish()
@@ -93,7 +95,31 @@ async def render_history(
         surface.refresh()
 
 
-async def _render_request(request: ModelRequest, *, steered: bool, console: Console, renderer: StreamRenderer) -> None:
+def background_handoffs(messages: Sequence[ModelMessage]) -> set[int]:
+    """The `id()`s of the tool returns a later background result answers: the receipts of background calls.
+
+    A result answers the earliest unanswered successful return of the same tool and call id, so a call that reuses the
+    id before the result arrives keeps its own row. This covers every background call, whether Ctrl+B or a
+    `BackgroundTools` selector put it there, since their receipts read the same.
+    """
+    unanswered: dict[tuple[str, str], list[ToolReturnPart]] = {}
+    handoffs: set[int] = set()
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            continue
+        for part in message.parts:
+            if isinstance(part, ToolReturnPart) and part.outcome == 'success':
+                unanswered.setdefault((part.tool_call_id, part.tool_name), []).append(part)
+            elif isinstance(part, BackgroundToolResultPart) and (
+                receipts := unanswered.get((part.tool_call_id, part.tool_name))
+            ):
+                handoffs.add(id(receipts.pop(0)))
+    return handoffs
+
+
+async def _render_request(
+    request: ModelRequest, *, steered: bool, handoffs: set[int], console: Console, renderer: StreamRenderer
+) -> None:
     """Echo `request`'s typed prompts, unless it is a steer, and show its peer messages and tool results."""
     for part in request.parts:
         match part:
@@ -107,7 +133,11 @@ async def _render_request(request: ModelRequest, *, steered: bool, console: Cons
             case TaskOutputPart():
                 await renderer.render_task_report(part)
             case ToolReturnPart():
+                if id(part) in handoffs:
+                    renderer.replay_background_handoff(part.tool_call_id)
                 await renderer.on_stream_event(FunctionToolResultEvent(part))
+            case BackgroundToolResultPart():
+                await renderer.render_background_completion(part)
             case ShellOutputPart() | MontyCellPart():
                 await renderer.finish()
                 if isinstance(part, ShellOutputPart):

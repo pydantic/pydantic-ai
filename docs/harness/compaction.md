@@ -15,8 +15,6 @@ On OpenAI and Anthropic, core also ships [provider-native compaction](../capabil
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/compaction/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Compaction: keep the history inside the context window
@@ -618,7 +616,11 @@ The standing system prompt, kept user turns, the recent tail, pinned parts and r
 
 Each summary request counts in the run's `usage.requests`, so a `UsageLimits` request limit can catch a runaway compaction and request or iteration limiters count compaction calls. Its tokens and cost are the compaction's [`usage`][pydantic_ai.capabilities.CompactionResult.usage], which Pydantic AI adds to the run's usage and checks against its token and cost limits. The nested summary run inherits the parent usage limits, with a finite request limit reduced by one so it can't spend the slot approved for the pending parent request. On an automatic compaction (any reason but `'manual'` or `'context_overflow'`), a summary that would leave no request after the one it precedes under `request_limit` isn't written: running out of requests means wrapping up, not summarizing. The strategy then leaves the request to the next capability and records `compaction.skipped='request_limit'` on a `compact_messages` span. It is filed under the parent run's `conversation_id`, so its requests, spans, and cost group with that conversation.
 
+Because the nested summary run inherits the limits, [`count_tokens_before_request`][pydantic_ai.usage.UsageLimits.count_tokens_before_request] counts each summary request's input tokens ahead of it and checks them against `per_request_input_tokens_limit` and the run's token and cost limits, as for the run's own requests. A summary over one raises [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] before it's sent, which [propagates](#a-summary-that-fails) even on an automatic compaction. That differs from [`InContextCompaction`](#incontextcompaction-the-conversations-model-compacts-in-place), whose record request over a counted limit is left to the next handler on an automatic compaction. To fall back on a summary over a limit too, wrap it in a [`FallbackCompaction`](#fallbackcompaction-recover-when-a-strategy-fails) with `UsageLimitExceeded` in `fallback_on`.
+
 With a durable-execution capability attached, the summary call runs as a contributed durable operation, so replay uses the recorded summary instead of calling the model again (an operation retried before its result was recorded calls it again, once per chunk for a [chunked](#a-history-larger-than-the-summarizers-window) summary); with `model` unset, it uses the run's model. Durable execution recovers the operation by the capability's stable default `id`. Overriding it orphans recorded operations of in-flight workflows, so keep it fixed once a workflow is live.
+
+With [`count_tokens_before_request=True`][pydantic_ai.usage.UsageLimits.count_tokens_before_request], a summarizer model that can't count tokens, such as an `openai-codex:` or `openai-chatgpt:` model, writes the summary without the up-front count, and the token and cost limits are checked against its response instead.
 
 ## `InContextCompaction`: the conversation's model compacts in place
 

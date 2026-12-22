@@ -10,8 +10,6 @@ description: "Make Pydantic AI agents durable with DBOS, checkpointing model req
 
 Import [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability] and its supporting types from `pydantic_ai_harness.dbos`, and install the `pydantic-ai-harness[dbos]` extra. The code lives in `pydantic_ai.durable_exec.dbos` until Pydantic AI v3, when it moves to the harness. Both paths give the same objects, so imports from `pydantic_ai.durable_exec.dbos` keep working until v3, and switching between them doesn't change any recorded workflow or step name. The deprecated `DBOSAgent` is not re-exported here; it stays importable from the core path until v3.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ## Durable Execution
 
 DBOS workflows make your program **durable** by checkpointing its state in a database. If your program ever fails, when it restarts all your workflows will automatically resume from the last completed step.

@@ -56,7 +56,7 @@ from pydantic_ai_harness._inherited_settings import (
     inherited_settings_adapter,
 )
 from pydantic_ai_harness._message_text import with_text
-from pydantic_ai_harness._usage import request_step_usage_limits
+from pydantic_ai_harness._usage import request_step_usage_limits, run_with_count_tokens_fallback
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
     positional_args_deprecated,
@@ -1158,13 +1158,18 @@ async def write_summary(
             if calls:
                 usage = usage.following(ctx, uncounted=uncounted_usage)
             with second_model_prompt():
-                result = await agent.run(
-                    prompt,
-                    model_settings=run_settings,
-                    conversation_id=ctx.conversation_id,
-                    usage=usage.usage,
-                    usage_limits=request_step_usage_limits(ctx),
-                    event_stream_handler=summarizer.event_stream_handler,
+                # The summarizer's model can differ from the run's, and may not count tokens ahead of a request.
+                result = await run_with_count_tokens_fallback(
+                    lambda limits: agent.run(
+                        prompt,
+                        model_settings=run_settings,
+                        conversation_id=ctx.conversation_id,
+                        usage=usage.usage,
+                        usage_limits=limits,
+                        event_stream_handler=summarizer.event_stream_handler,
+                    ),
+                    request_step_usage_limits(ctx),
+                    usage.usage,
                 )
             summary = result.output
             calls += 1

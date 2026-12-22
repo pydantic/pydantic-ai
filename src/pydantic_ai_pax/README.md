@@ -12,7 +12,7 @@ with a harness of your own. Pax is also a terminal
 [interface](https://pydantic.dev/docs/ai/overview/interfaces/) for any
 [Pydantic AI](https://pydantic.dev/docs/ai/) agent.
 
-Pax is in beta, on the road to 1.0 alongside the Harness. If you try it out, please let us know
+If you try Pax, please let us know
 what you think in [our Slack](https://logfire.pydantic.dev/docs/join-slack/) or in a
 [GitHub issue](https://github.com/pydantic/pydantic-ai/issues).
 
@@ -323,7 +323,14 @@ remember-my-choice option. It never approves tools: approvals require explicitly
 
 Start a line with `!` to run it as a shell command, without asking the model. The command and
 its output are saved, so the model sees them on your next prompt. In a `/workspace` conversation it runs in
-the sandbox. Use `!!` for interactive programs, such as `!!python`, to give them the whole terminal.
+the sandbox. The prompt stays usable while it runs, with a row above it showing the command, its time and
+latest output: <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> stops it, and <kbd>Ctrl</kbd>+<kbd>B</kbd> moves it to the
+background. A `!` line typed during a turn starts at once and runs as in the background, so <kbd>Esc</kbd> and
+<kbd>Ctrl</kbd>+<kbd>C</kbd> still stop the turn. A line running in the background shows its ID in its row, such as
+`sh1`: `/tasks stop sh1` stops it. A line
+that ran out of the transcript prints its last output lines when it ends. Keys go to Pax, not the command, except
+at a password prompt such as `sudo`'s; a full-screen program such as `!vim` still gets the terminal, and `!!` gives
+interactive programs, such as `!!python`, the whole terminal from the start.
 
 ![Running git log and the project's CLI with !](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/shell.png)
 

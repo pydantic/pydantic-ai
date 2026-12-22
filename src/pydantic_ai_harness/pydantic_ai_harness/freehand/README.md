@@ -2,8 +2,6 @@
 
 `Freehand` gives a Pydantic AI agent a minimal coding environment: one `shell` tool, a short descriptive runtime prompt, a workspace `transcript.json` file the model manages itself, and a per-turn status meter. Modeled on [Microsoft FreeHand](https://github.com/microsoft/FreeHand), it is a regular combined capability built from [`Shell`](https://pydantic.dev/docs/ai/harness/shell/), [`ToolOutputLimits`](https://pydantic.dev/docs/ai/harness/tool-output-limits/), and `Freehand`'s own transcript-sync and meter hooks, serving as a lightweight alternative to [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) with fewer tools and no automatic compaction, leaving context management to the model.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 > [!WARNING]
 > **`LocalWorkspace(root)` does not confine `Freehand`'s shell.** Commands run unrestricted on your machine as you and can reach paths outside `root`. Use a [sandbox workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/#supported-workspaces) (Modal, E2B, Docker, Render, Sprites, Daytona, OpenSandbox) for isolation, or add [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/) when command approval is required.
 

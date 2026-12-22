@@ -1327,12 +1327,24 @@ summarizing. The strategy then leaves the request to the next capability and rec
 under the parent run's `conversation_id`, so its requests, spans, and cost group with that
 conversation.
 
+Because the nested summary run inherits the limits, `count_tokens_before_request` counts each
+summary request's input tokens ahead of it and checks them against `per_request_input_tokens_limit`
+and the run's token and cost limits, as for the run's own requests. A summary over one raises
+`UsageLimitExceeded` before it's sent, which propagates even on an automatic compaction. That
+differs from `InContextCompaction`, whose record request over a counted limit is left to the next
+handler on an automatic compaction. To fall back on a summary over a limit too, wrap it in a
+`FallbackCompaction` with `UsageLimitExceeded` in `fallback_on`.
+
 With a durable-execution capability attached, the summary call runs as a contributed durable
 operation, so replay uses the recorded summary instead of calling the model again (an operation
 retried before its result was recorded calls it again, once per chunk for a chunked summary); with `model`
 unset, it uses the run's model. Durable execution recovers the operation by the capability's stable
 default `id`. Overriding it orphans recorded operations of in-flight workflows, so keep it fixed
 once a workflow is live.
+
+With `count_tokens_before_request=True`, a summarizer model that can't count tokens, such as an
+`openai-codex:` or `openai-chatgpt:` model, writes the summary without the up-front count, and the
+token and cost limits are checked against its response instead.
 
 ## `DeduplicateFileReads.file_key`
 

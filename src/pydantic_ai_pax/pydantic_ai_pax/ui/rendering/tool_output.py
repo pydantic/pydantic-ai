@@ -7,7 +7,7 @@ handles by the harness, which writes them.
 import io
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Literal
@@ -18,6 +18,8 @@ from rich.console import Console, Group
 from rich.text import Text
 
 from pydantic_ai import AgentStreamEvent, FunctionToolCallEvent, FunctionToolResultEvent, ToolCallPart
+from pydantic_ai.messages import TextContent, UserContent
+from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileEditedEvent, FileWrittenEvent
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from pydantic_ai_harness.shell._persistent import command_output
@@ -26,7 +28,47 @@ from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import JOINERS_AND_MARKS, MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.command_syntax import highlight_command
+from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.native_tool_calls import NativeToolResultEvent
+
+BACKGROUND_HANDOFF_TEXT = 'moved to background · /tasks to inspect'
+"""Transcript result row shown when Ctrl+B moves a running tool call to the background."""
+
+BackgroundOutcome = Literal['ok', 'failed', 'cancelled', 'error']
+
+_BACKGROUND_OUTCOME_LABELS: dict[BackgroundOutcome, tuple[str, str]] = {
+    'ok': ('finished in background', theme.SUCCESS),
+    'cancelled': ('cancelled in background', theme.WARNING),
+    'failed': ('failed in background', theme.ERROR),
+    'error': ('error in background', theme.ERROR),
+}
+
+
+@dataclass(frozen=True, kw_only=True)
+class BackgroundCompletionInfo:
+    """Display metadata for one finished backgrounded tool call."""
+
+    tool_name: str
+    preview: str = ''
+    outcome: BackgroundOutcome = 'ok'
+    elapsed: float | None = None
+
+
+BackgroundCompletionLookup = Callable[[str], BackgroundCompletionInfo | None]
+"""Consumes display metadata for a delivered `BackgroundToolResultPart` by `EnqueuedMessagesEvent.enqueue_id`."""
+
+
+def _background_output_text(content: str | Sequence[UserContent]) -> str:
+    if isinstance(content, str):
+        return content
+    parts: list[str] = []
+    for item in content:
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, TextContent):
+            parts.append(item.content)
+    return '\n'.join(parts)
+
 
 ColorSystemName = Literal['standard', '256', 'truecolor', 'windows']
 
@@ -166,6 +208,11 @@ def tool_arguments_text(arguments: Mapping[str, object], *, max_chars: int) -> T
 
 
 _SGR = re.compile(r'(\x1b\[[0-9;]*m)')
+
+
+def strip_sgr(text: str) -> str:
+    """Remove ANSI SGR colour and style sequences from `text`."""
+    return _SGR.sub('', text)
 
 
 def shell_text(text: str, decoder: AnsiDecoder) -> Text:
@@ -309,14 +356,53 @@ _MAX_PREVIEW_LINE = 4_096
 
 
 @dataclass
-class ShellPreview:
+class ShellLineBuffer:
+    """Incremental newline and carriage-return splitter shared by live shell previews and activity tails."""
+
+    pending: str = ''
+    carriage_return: bool = False
+    cut: bool = False
+    """Whether a line exceeded the line length cap and lost its end."""
+
+    def _append_char(self, char: str, *, max_line: int, on_overwrite: Callable[[str], object] | None) -> None:
+        if self.carriage_return:
+            if on_overwrite is not None:
+                on_overwrite(self.pending)
+            self.pending = ''
+            self.carriage_return = False
+        if len(self.pending) < max_line:
+            self.pending += char
+        else:
+            self.cut = True
+
+    def feed(
+        self,
+        text: str,
+        *,
+        max_line: int,
+        on_line: Callable[[str], bool | None],
+        on_overwrite: Callable[[str], object] | None = None,
+    ) -> None:
+        """Split `text` on newlines and carriage returns, invoking `on_line(line)` until it returns `False`."""
+        for char in text:
+            if char == '\r':
+                self.carriage_return = True
+                continue
+            if char != '\n':
+                self._append_char(char, max_line=max_line, on_overwrite=on_overwrite)
+                continue
+            line = self.pending
+            self.pending = ''
+            self.carriage_return = False
+            if on_line(line) is False:
+                break
+
+
+@dataclass
+class ShellPreview(ShellLineBuffer):
     """Count displayed logical lines across output chunks."""
 
     completed_lines: int = 0
-    cut: bool = False
-    """Whether a preview line was wider than the terminal and lost its end."""
-    pending: str = ''
-    carriage_return: bool = False
     decoder: AnsiDecoder = field(default_factory=AnsiDecoder)
 
     @property
@@ -479,8 +565,15 @@ class ToolOutput:
         """Name a call whose header was not printed, for a result row that lands under other output."""
         self._labels[tool_call_id] = label
 
+    def render_background_handoff(self, tool_call_id: str, *, name: str) -> None:
+        """Print the background-handoff result row for a call moved to the background with Ctrl+B."""
+        self._outputs.pop(tool_call_id, None)
+        self._shells.pop(tool_call_id, None)
+        self._row(tool_call_id, BACKGROUND_HANDOFF_TEXT, role=theme.MUTED, name=name)
+        self.console.print()
+
     def render_result(self, event: FunctionToolResultEvent) -> None:
-        """Mark a call that failed, was refused, was interrupted, or has to be retried; a success shows only a native call's summary."""
+        """Mark a call that failed, was refused, was interrupted, or has to be retried."""
         reason = tool_failure_reason(event, change=self._file_changes.change(event.part.tool_call_id))
         pending = self._outputs.pop(event.part.tool_call_id, None)
         if pending is not None and isinstance(event.part.content, str):
@@ -495,31 +588,51 @@ class ToolOutput:
             self._row(event.part.tool_call_id, summary, role=theme.MUTED, name=event.part.tool_name)
             self.console.print()
 
+    def render_background_completion(
+        self, part: BackgroundToolResultPart, info: BackgroundCompletionInfo | None = None
+    ) -> None:
+        """Print a transcript row for a settled background tool call, with expandable Ctrl+O output."""
+        tool_name = info.tool_name if info is not None else part.tool_name
+        preview = info.preview if info is not None else ''
+        outcome: BackgroundOutcome = (
+            'failed'
+            if part.outcome == 'denied'
+            else (info.outcome if info is not None else ('failed' if part.outcome == 'failed' else 'ok'))
+        )
+        label, role = _BACKGROUND_OUTCOME_LABELS[outcome]
+        parts = [label]
+        if info is not None and info.elapsed is not None:
+            parts.append(format_duration(info.elapsed))
+        output = _background_output_text(part.content)
+        call_key = f'bg:{part.tool_call_id}'
+        self.header(call_key, name=tool_name, argument=preview)
+        block = self._row(call_key, ' · '.join(parts), role=role, expandable=bool(output.strip()))
+        if block is not None and output.strip():
+            block.extend(output)
+        self._labels.pop(call_key, None)
+        self.console.print()
+
     def _shell_chunk(self, event: CommandOutputEvent) -> None:
         preview = self._shells.setdefault(event.tool_call_id, ShellPreview())
-        for char in event.text:
-            if preview.completed_lines >= self.shell_lines:
-                break
-            if char == '\n':
-                self._shell_line(event.tool_call_id, preview)
-                preview.carriage_return = False
-            elif char == '\r':
-                preview.carriage_return = True
-            else:
-                if preview.carriage_return:
-                    shell_text(preview.pending, preview.decoder)
-                    preview.pending = ''
-                    preview.carriage_return = False
-                if len(preview.pending) < _MAX_PREVIEW_LINE:
-                    preview.pending += char
-                else:
-                    preview.cut = True
+        if preview.completed_lines >= self.shell_lines:
+            return
 
-    def _shell_line(self, tool_call_id: str | None, preview: ShellPreview) -> None:
+        def emit(line: str) -> bool:
+            self._shell_line(event.tool_call_id, preview, line)
+            return preview.completed_lines < self.shell_lines
+
+        preview.feed(
+            event.text,
+            max_line=_MAX_PREVIEW_LINE,
+            on_line=emit,
+            on_overwrite=lambda previous: shell_text(previous, preview.decoder),
+        )
+
+    def _shell_line(self, tool_call_id: str | None, preview: ShellPreview, raw_line: str | None = None) -> None:
         if not (self._blank_owed and self._owed == tool_call_id):
             # Output under another call's header starts its own block.
             self.separate()
-        line = shell_text(preview.pending, preview.decoder)
+        line = shell_text(preview.pending if raw_line is None else raw_line, preview.decoder)
         preview.cut = preview.cut or line.cell_len > self.console.width
         self.console.print(
             line,
@@ -535,7 +648,7 @@ class ToolOutput:
     def _shell_finished(self, event: CommandFinishedEvent) -> None:
         """One row: the exit status and line count, and the log when output was cut or keeps coming.
 
-        Without `show_output` no output is shown: the events carry the raw output, before the harness masks secrets.
+        Without `show_output` no output is shown.
         """
         preview = self._shells.pop(event.tool_call_id, ShellPreview())
         if preview.pending and preview.completed_lines < self.shell_lines:
