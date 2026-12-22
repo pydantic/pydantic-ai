@@ -506,10 +506,14 @@ async def test_a_scan_out_of_time_ranks_the_newest_runs_it_loaded(
     assert (matches.searched_messages, matches.total_messages) == (2, None)
 
 
-async def test_a_scan_out_of_time_still_leaves_out_a_value_a_run_it_did_not_load_replaced(
+async def test_a_scan_past_its_deadline_still_reads_the_run_that_replaced_a_value(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The deadline bounds what the scan ranks, not the runs that tell which values were replaced (#19490)."""
+    """The deadline bounds what the scan ranks, not the runs that tell which values were replaced (#19490).
+
+    The search is narrowed to the older run, so the run whose statement replaced its value is read only to decide
+    replacements, after the deadline has passed.
+    """
     monkeypatch.setattr(coder_recall, '_SCAN_SECONDS', 0)
     started = datetime.now(UTC)
 
@@ -522,7 +526,7 @@ async def test_a_scan_out_of_time_still_leaves_out_a_value_a_run_it_did_not_load
     ]
     newer: list[ModelMessage] = [*older, ModelRequest(parts=[secret('NEWSECRET token'), UserPromptPart('go')])]
 
-    class SlowOldRun:
+    class SlowNewRun:
         async def list_runs(self) -> list[RunRecord]:
             return [
                 RunRecord(run_id='old', conversation_id='chat', started_at=started),
@@ -530,22 +534,19 @@ async def test_a_scan_out_of_time_still_leaves_out_a_value_a_run_it_did_not_load
             ]
 
         async def run_history(self, *, run_id: str) -> list[ModelMessage]:
-            if run_id == 'old':
-                # The deadline is past, so loading this run is cut; deciding replacements reads it afterwards.
+            if run_id == 'new':
+                # Waits, so a read bounded by the deadline, which has passed, would be cut here.
                 await anyio.sleep(0)
-                return older
-            return newer
+                return newer
+            return older
 
     index = open_search_index(SqliteSessionStore(database=tmp_path / 'sessions.db').database)
     assert index is not None and not index.ready
-    source = IndexedHistorySource(index, SlowOldRun())
-    found = await source.search('start', conversation_id=None, run_id=None, limit=10, context_lines=0)
+    source = IndexedHistorySource(index, SlowNewRun())
+    [match] = await source.search('start', conversation_id=None, run_id='old', limit=10, context_lines=0)
 
-    [match] = found
-    assert match.run_id == 'new'
+    assert match.run_id == 'old'
     assert 'OLDSECRET' not in repr(match.messages)
-    assert isinstance(found, HistoryMatches)
-    assert found.total_messages is None
 
 
 async def test_a_scan_leaves_out_a_value_a_later_run_replaced(tmp_path: Path) -> None:
