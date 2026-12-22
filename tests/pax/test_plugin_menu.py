@@ -632,19 +632,14 @@ async def test_enable_and_add_commands_open_the_settings_menu(tmp_path: Path, mo
     assert await loader.command(['add', 'added', 'tuned_module']) == 'Added and loaded added.\nConfigured added.'
 
 
-async def test_a_configure_override_is_not_a_settings_menu(tmp_path: Path) -> None:
-    """Pax ignores a `Plugin.configure()` override, which showed a terminal-only menu before 1.0."""
-    loader = make_loader(tmp_path)
-    (loader.plugins_dir / 'custom.py').write_text(
-        'from pydantic_ai_pax.plugins import Plugin\n'
-        'class Custom(Plugin):\n'
-        '    async def configure(self) -> str:\n'
-        "        return 'custom'\n"
-    )
-    assert await loader.command(['enable', 'custom']) == 'Enabled custom.', 'no menu opens on enable'
-    assert not loader.configurable('custom')
-    with pytest.raises(ValueError, match='custom has no settings menu'):
-        await loader.command(['configure', 'custom'])
+def test_overriding_configure_raises() -> None:
+    """Pax 1.0 no longer calls a `Plugin.configure()` override, which showed a terminal-only menu before."""
+
+    async def configure(self: Plugin) -> str:
+        return 'custom'
+
+    with pytest.raises(TypeError, match=r'Custom overrides `Plugin\.configure\(\)`.*`settings_menu\(\)` instead'):
+        type('Custom', (Plugin,), {'configure': configure})
 
 
 def test_a_long_plugin_name_leaves_the_details_room(

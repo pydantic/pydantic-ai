@@ -1647,8 +1647,7 @@ class SessionPlugins(Generic[DepsT]):
         async with self._settings_open(name) as loaded:
             if loaded.plugin.settings_menu() is None:
                 raise ValueError(f'Plugin {name} has no settings menu; replace its declaration with /plugins add.')
-            # The base method: Pax ignores a subclass's override, which plugins could define before 1.0.
-            return await Plugin.configure(loaded.plugin)
+            return await loaded.plugin.configure()
 
     @asynccontextmanager
     async def _settings_open(self, name: str, *, locked: bool = False) -> AsyncGenerator[LoadedPlugin[DepsT]]:

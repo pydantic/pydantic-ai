@@ -1873,6 +1873,11 @@ class Plugin(Generic[SettingsT, DepsT]):
             _validate_requires(cls.settings_type, cls.requires)
         if 'credentials' in vars(cls):
             _validate_credentials(cls)
+        if 'configure' in vars(cls):
+            raise TypeError(
+                f'{cls.__name__} overrides `Plugin.configure()`, which Pax 1.0 no longer calls: '
+                'declare its settings and return its menu from `settings_menu()` instead.'
+            )
 
     def __init__(self, host: PluginHost[DepsT], settings: SettingsT) -> None:
         """Keep the host and validated settings; override to set up state the `get_*` methods share."""
@@ -1964,8 +1969,8 @@ class Plugin(Generic[SettingsT, DepsT]):
     async def configure(self) -> str:
         """Show the settings menu in the terminal: `/plugins configure NAME`, `c` in `/plugins`, and on enable or add.
 
-        It shows `settings_menu` and returns what changed. Pax never calls a subclass's override: declare the menu
-        with `settings_menu` instead.
+        It shows `settings_menu` and returns what changed. A subclass can't override it: declare the menu with
+        `settings_menu` instead.
         """
         menu = self.settings_menu()
         if menu is None:

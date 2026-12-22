@@ -95,7 +95,7 @@ contributes nothing:
 | `get_logins()` | sign-ins added to `/login` |
 | `get_side_panels()` | pages the web UI shows beside the conversation |
 | `settings_menu()` | the settings menu `/plugins` opens, declared so any surface can show it |
-| `configure()` | opens the declared menu; call it, but don't override it: Pax ignores an override |
+| `configure()` | opens the declared menu; call it, but don't override it: overriding it raises `TypeError` |
 | `on_session_start` / `on_session_end` / `on_turn_start` / `on_turn_end` / `on_conversation_changed` / `on_conversation_deleted` / `on_history_replaced` / `on_command_end` / `on_plugin_load_failed` / `on_task_progress` / `on_fork_end` / `on_install_progress` / `on_transcript_selection` | handlers for Pax's own moments |
 
 The class says what settings it takes, and `self.host` is what it can reach at
@@ -1081,9 +1081,8 @@ keeps the screen to itself until it closes.
 
 Declare every menu with `settings_menu()`; an action can open further dialogs through
 the `Dialogs` it is given. Calling `self.configure()` opens the declared menu, as a
-command can. Pax ignores an override of `configure()`: before 1.0 an override could
-show a terminal-only menu, but now a plugin whose only menu was such an override has
-no settings menu.
+command can. Before 1.0 a plugin could override `configure()` to show a terminal-only
+menu; from 1.0 defining a plugin class that overrides it raises `TypeError`.
 
 Plugin settings are plaintext SQLite. Never save a token, API key, or client
 secret in them: keep it in `/keys` with `choose_key` or `save_key`, save only
