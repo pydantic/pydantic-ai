@@ -4281,7 +4281,10 @@ def _run_scoped_history(run_id: str | None) -> list[ModelMessage]:
 
 
 async def test_a_run_scoped_part_survives_a_compaction_in_its_own_run():
-    """Added again like any surviving part, carrying its run, so a compaction in a later run still drops it."""
+    """Added again like any surviving part, carrying its run, so a compaction in a later run still drops it.
+
+    A conversation-scoped part restored by the same compaction is added again exactly as stored, without the stamp.
+    """
     calls = iter([ToolCallPart('load_files', {}), ToolCallPart('compact_now', {})])
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -4291,7 +4294,7 @@ async def test_a_run_scoped_part_survives_a_compaction_in_its_own_run():
 
     @agent.tool
     def load_files(ctx: RunContext[Any]) -> str:
-        ctx.enqueue(_LoadedFilesPart(content='files v1', source=OperatorSource()))
+        ctx.enqueue(_board('a', 'a v1'), _LoadedFilesPart(content='files v1', source=OperatorSource()))
         return 'loaded'
 
     @agent.tool
@@ -4302,15 +4305,19 @@ async def test_a_run_scoped_part_survives_a_compaction_in_its_own_run():
     result = await agent.run('one', run_id='first')
 
     messages = result.all_messages()
-    assert _capability_contents(messages) == ['files v1']
+    assert _capability_contents(messages) == ['a v1', 'files v1']
     [restored] = [part for message in messages for part in message.parts if isinstance(part, _LoadedFilesPart)]
     assert restored.origin_run_id == 'first'
+    [board] = [part for message in messages for part in message.parts if isinstance(part, _BoardStatePart)]
+    assert board.origin_run_id is None
+    [stored] = ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[board])], mode='json')[0]['parts']
+    assert 'origin_run_id' not in stored
 
     later = await Agent(seen_by([]), capabilities=[RequestOnce(), Summarize()]).run(
         'two', message_history=messages, run_id='second'
     )
 
-    assert _capability_contents(later.all_messages()) == []
+    assert _capability_contents(later.all_messages()) == ['a v1']
 
 
 @pytest.mark.parametrize('run_id', ['earlier', None], ids=['earlier-run', 'no-run-id'])
