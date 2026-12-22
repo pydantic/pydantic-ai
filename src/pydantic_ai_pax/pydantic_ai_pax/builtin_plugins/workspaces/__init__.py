@@ -58,6 +58,8 @@ def describe(workspace: Workspace) -> str:
 class WorkspacesPlugin(Plugin[WorkspacesSettings]):
     """Checkouts of a repository on their own branch: /worktrees makes, lists, and destroys them."""
 
+    shapes_context = False
+
     scope = 'process'
     """One registry for the process; `host.directory` follows the session that runs `/worktrees`."""
 

@@ -19,6 +19,7 @@ from pydantic_ai.messages import (
     BaseToolCallPart,
     BaseToolReturnPart,
     BinaryContent,
+    CachePoint,
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
     CapabilityPart,
@@ -28,10 +29,12 @@ from pydantic_ai.messages import (
     ModelRequestAttempt,
     ModelResponse,
     RunInstructionSource,
+    TextContent,
     ToolAvailabilityDeltaPart,
     ToolReturnPart,
     ToolsetInstructionSource,
     UploadedFile,
+    _CapabilityInstructionPart,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import RunContext, ToolDefinition
@@ -44,9 +47,14 @@ if TYPE_CHECKING:
 _NON_SERIALIZABLE = '<non-serializable>'
 _BINARY_KEY = '__pydantic_ai_binary__'
 _TYPE_KEY = f'{_BINARY_KEY}type'
-"""Tags a file item's projection with its type. Starts with `_BINARY_KEY`, so an ordinary dict's copy of it is escaped."""
+"""Tags a content item's projection with its type.
 
-_FILE_ITEM_TYPES = (FileUrl, BinaryContent, UploadedFile)
+Starts with `_BINARY_KEY`, so an ordinary dict's copy of it is escaped.
+"""
+
+_TYPE_TAGGED_ITEMS = (FileUrl, BinaryContent, UploadedFile, TextContent, CachePoint)
+"""The content items whose projection carries `_TYPE_KEY`: file items, text items (`StructuredContent` included) and
+cache points, any of which a task input can hold beside a plain dict with the same fields."""
 
 
 class _ProjectedDict(dict[str, Any]):
@@ -333,7 +341,14 @@ def _unset_delta_fields(obj: CapabilityLoadDeltaPart | ToolAvailabilityDeltaPart
             )
             if unset
         }
-    return set() if obj.tools_removed else {'tools_removed'}
+    return {
+        name
+        for name, unset in (
+            ('tools_removed', not obj.tools_removed),
+            ('_private_tools', not obj._private_tools),  # pyright: ignore[reportPrivateUsage]
+        )
+        if unset
+    }
 
 
 def _excluded_fields(obj: object, *, message_fields: frozenset[str]) -> frozenset[str]:
@@ -383,7 +398,23 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
     if isinstance(obj, CapabilityPart) and obj.compaction_survival is None:
         # A set policy stays in the key: it decides which parts later requests carry after a compaction.
         unset.add('compaction_survival')
+    if isinstance(obj, _CapabilityInstructionPart):
+        unset |= _unset_lowered_system_prompt_fields(obj)
     return frozenset(unset)
+
+
+def _unset_lowered_system_prompt_fields(part: _CapabilityInstructionPart) -> set[str]:
+    """The fields of `_unset_newer_fields` that only a lowered system prompt has.
+
+    Set, each stays in the key: `ReinjectSystemPrompt` replaces a part with a `dynamic_ref` and removes a forwarded one,
+    so either changes what later requests send.
+    """
+    unset: set[str] = set()
+    if part.dynamic_ref is None:
+        unset.add('dynamic_ref')
+    if not part.forwarded:
+        unset.add('forwarded')
+    return unset
 
 
 def _unset_newer_tool_definition_fields(tool: ToolDefinition) -> set[str]:
@@ -427,8 +458,8 @@ def _strip_dataclass_fields(obj: 'DataclassInstance') -> dict[str, Any]:
             value = _normalized_field_value(obj, f.name, getattr(obj, f.name), is_framework=is_framework)
             result[f.name] = _strip_cache_excluded_fields(value)
     projected = _project_dict(result, lambda item: item)
-    if isinstance(obj, _FILE_ITEM_TYPES):
-        # Otherwise a dict with the same fields would share the file item's key and could replay its result.
+    if isinstance(obj, _TYPE_TAGGED_ITEMS):
+        # Otherwise a dict with the same fields would share the item's key and could replay its result.
         return _ProjectedDict({_TYPE_KEY: to_qualified_name(type(obj)), **projected})
     return projected
 

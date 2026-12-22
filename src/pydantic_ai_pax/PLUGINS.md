@@ -1099,8 +1099,11 @@ The settings are also plain JSON, for scripts:
 
 The built-in `notion` plugin (`pydantic_ai_pax.builtin_plugins.notion`) starts disabled. It adds
 harness `Notion`: the tools of Notion's hosted MCP server, acting with the
-permissions of the Notion account it connects as. That includes tools that
-change pages.
+permissions of the Notion account it connects as. By default it keeps only
+the tools the server marks as read-only (`readOnlyHint`), and drops any tool
+the server leaves unmarked. Switch the Tools row to read and write to get
+the rest. Settings saved before read-only became the default keep the
+choice they were saved with, so check the Tools row after upgrading.
 
 `/plugins enable notion` loads it and opens its settings menu. To change the
 settings later, run `/plugins configure notion` or press `c` on it in
@@ -1116,7 +1119,7 @@ the key and the browser sign-in open as dialogs in the page.
 |---|---|---|
 | Key | none | the `/keys` entry to connect with: pick a saved key by name, or type a new one into a masked field; `R` clears the choice |
 | Sign-in | browser | browser uses the browser sign-in, and choosing it signs in if needed; key only uses the chosen key and never the browser. Choosing a key switches to key only, and `R` on the key switches back |
-| Tools | read and write | read-only keeps only the tools the server marks as read-only |
+| Tools | read-only | read-only keeps only the tools the server marks as read-only |
 | Server instructions | forwarded | whether the Notion server's own instructions reach the agent |
 
 Notion's server has one fixed URL, and the workspace is the one the connected
@@ -1466,7 +1469,7 @@ settings using the former import paths are redirected to the new modules.
 
 | Id | Backed by | Settings | Does |
 |---|---|---|---|
-| `freehand` (off until enabled) | `pydantic_ai_pax.builtin_plugins.freehand` | `{}` | minimal coding harness (`Freehand`): one `shell` tool, short descriptive prompt, self-managed `transcript.json` (in git-ignored `.pydantic-ai-harness/` with full prompts and tool output), and per-turn status meter; enabling it replaces `coder` and `compaction` (no file tools, skills, sub-agents, Review, conversation search, or automatic compaction) |
+| `freehand` (off until enabled) | `pydantic_ai_pax.builtin_plugins.freehand` | `{}` | minimal coding harness (`Freehand`): one `shell` tool, short descriptive prompt, self-managed `transcript.json` (in git-ignored `.pydantic-ai-harness/` with full prompts and tool output), and per-turn status meter; while it is on, every other plugin that changes what the model is sent stays off (`included in freehand`), so no file tools, skills, sub-agents, Review, conversation search, automatic compaction, instruction files, MCP servers, or integrations; display, telemetry, `workspace`, `hooks`, and `spend_limits` stay on. With `ask_user` off, a command that needs approval is denied unless `/permissions full` is set. Nothing saved changes: turning it off restores the plugins as they were, and a plugin disabled meanwhile stays disabled |
 | `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
 | `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": false, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, Agent Skills with a `/command` each, and `search_conversation_history` recall over saved sessions; `pax`'s own agent turns on `sub_agents` |
 | `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{"questions": true, "question_timeout_seconds": null}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
@@ -1640,7 +1643,9 @@ saved session, whatever its repository, through harness `SqliteIndexedHistorySou
 `sessions.db` (`PaxProcess.search_index`). The index is built in the background from session start,
 by one Pax process at a time (`sessions.db.search-index.lock`), committing as it goes, so a build cut
 short resumes; until this process's build finishes, search scans this conversation and the sessions in
-the same repository and its verified worktrees (or the exact directory outside Git) as before.
+the same repository and its verified worktrees (or the exact directory outside Git) as before,
+loading runs newest first for at most 30 seconds and ranking what it loaded, with the result
+saying older messages were not searched (`HistoryMatches(total_messages=None)`).
 Sessions with no step records (imports that were never continued) are only reached by that scan.
 While it is on only by default, earlier sessions are restricted to those held with the current model
 (excluding imported sessions with no recorded model), matching background naming's privacy default;
@@ -1864,12 +1869,12 @@ which every build reads. With `summarization` and `native` on (the default, tagg
 through `host.conversation.compact_history`, so the provider's compaction request reads the conversation's
 prompt cache; it declines on a model without `supports_compaction_on_demand`, a `FallbackModel`, or a focus,
 and a provider error falls back to the summary. With `search_history` on and saved sessions, it also binds
-harness `ConversationSearch(<session step store's search index, or SnapshotHistorySource until it is built>,
-scope='conversation')`, so the model can search what compaction dropped from the current conversation only,
-and starts building that index at session start as `coder` does; while `coder`'s `conversation_search`
-(on by default), another plugin, or a supplied agent already binds `ConversationSearch`, `compaction`
-yields to it via `plugins/compatibility.py` (`YIELDS`), so this setting only takes effect when none of
-those provides it, whatever the strategy. `/plugins disable compaction` turns automatic compaction, `/compact`,
+harness `ConversationSearch(<session step store's search index>, scope='conversation')`, which indexes the
+current conversation's changed runs on each search, so the model can search what compaction dropped from the
+current conversation only; it starts no build of every conversation's index, which only `coder`'s search needs.
+While `coder`'s `conversation_search` (on by default), another plugin, or a supplied agent already binds
+`ConversationSearch`, `compaction` yields to it via `plugins/compatibility.py` (`YIELDS`), so this setting only
+takes effect when none of those provides it, whatever the strategy. `/plugins disable compaction` turns automatic compaction, `/compact`,
 and its context warning off. Its `threshold`, `threshold_tokens`, `protected_tokens` and `context_window` also
 bound the web orchestrator's chat, which truncates whatever the `strategy`, and at the defaults while the plugin
 is off (see **Its conversation** under the web plugin). Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
@@ -2670,7 +2675,7 @@ the browser sign-in's waiting screen as dialogs in the page.
 |---|---|---|
 | Sign-in (`auth`) | Named key from /keys (`"key"`) | `"key"` connects with a `/keys` entry. `"browser"` signs in through the browser |
 | Key (/keys) | not chosen | shown only for `"key"`. Enter opens the saved-key picker, and `R` forgets the choice. Stored as a name, not in settings |
-| Read-only tools (`read_only`) | `false` | keep only the tools Pylon's server labels read-only |
+| Read-only tools (`read_only`) | `true` | keep only the tools Pylon's server labels read-only; settings saved before read-only became the default keep the choice they were saved with |
 | Server instructions (`include_instructions`) | `true` | pass Pylon's own server instructions to the agent |
 
 `/pylon` (or `/pylon status`) prints the current setup without opening the menu, and

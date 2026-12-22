@@ -179,7 +179,7 @@ jobs:
           # `uv.lock`, `tests/conftest.py`, ...) are outside them and still run everything.
           is_clai2() {
             case "$1" in
-              src/pydantic_ai_pax/*|src/pydantic_clai2/*|tests/pax/*) ;;
+              src/pydantic_ai_pax/*|tests/pax/*) ;;
               *) return 1 ;;
             esac
           }
@@ -1389,10 +1389,31 @@ jobs:
             --shards "$SPLITS" --shard "$SHARD" --exclude tests/durable_exec > "$RUNNER_TEMP/shard-args.txt"
           mapfile -t shard_args < "$RUNNER_TEMP/shard-args.txt"
           read -ra test_paths <<< "$TEST_PATHS"
+          # On 3.14, `tests/test_examples.py` runs in the `run the docs examples` step below instead.
+          examples_args=()
+          if [[ "$PYTHON_VERSION" == "3.14" ]]; then
+            examples_args=(--ignore=tests/test_examples.py)
+          fi
           # `--store-durations` (from `pytest-split`) records this shard's durations for the next run.
           uv run --all-packages --all-extras "${runner[@]}" --durations=100 -n logical --dist=loadgroup \
-            --ignore=tests/durable_exec -m "not temporal" "${shard_args[@]}" "${test_paths[@]}" \
+            --ignore=tests/durable_exec "${examples_args[@]}" -m "not temporal" "${shard_args[@]}" "${test_paths[@]}" \
             --store-durations --clean-durations --durations-path "$RUNNER_TEMP/test-durations.json"
+        env:
+          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-all-extras-${{ matrix.shard }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
+
+      # On 3.14, where `TYPECHECK_EXAMPLES` is on, `tests/test_examples.py` starts with one pyright run per Python
+      # version the docs examples target, while the workers wait for its result. Inside a shard, after the workers had
+      # grown on the shard's other modules, that peak took the runner down (#18659), so the module runs here instead, on
+      # fresh workers, once per run. Not on a harness-only change, whose shards don't run it either.
+      - name: run the docs examples
+        if: >-
+          matrix.python-version == '3.14' && matrix.shard == 1 && needs.classify.outputs.harness_only != 'true'
+        shell: bash
+        run: |
+          export COVERAGE_PROCESS_START="$PWD/pyproject.toml"
+          uv run --all-packages --all-extras coverage run -m pytest --durations=100 -n logical --dist=loadgroup \
+            tests/test_examples.py
         env:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-all-extras-${{ matrix.shard }}
 
@@ -3207,7 +3228,6 @@ jobs:
           "$smoke_dir/bin/pai" --help
           "$smoke_dir/bin/clai" --help
           "$smoke_dir/bin/pax" --help
-          "$smoke_dir/bin/clai2" --help
           "$smoke_dir/bin/python" -I src/pydantic_ai_pax/scripts/check_web_assets.py src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/web/static
 
       - name: Inspect package version

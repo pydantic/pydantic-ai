@@ -910,6 +910,24 @@ class _WindowsBackend:
         raise NotImplementedError
 
 
+class _WindowsRealpathBackend(_WindowsBackend):
+    """A `'windows'` workspace that records each path it follows symlinks in, and follows only `links`."""
+
+    def __init__(self, root: str | None, links: Mapping[str, str] | None = None) -> None:
+        self.root = root
+        self.links = links or {}
+        self.looked_up: list[str] = []
+
+    async def working_dir(self) -> str:
+        if self.root is None:
+            raise WorkspaceError('no working directory')
+        return self.root
+
+    async def realpath(self, path: str) -> str:
+        self.looked_up.append(path)
+        return self.links.get(path, path)
+
+
 class TestPermissionRules:
     @pytest.mark.parametrize(
         ('command', 'verdict'),
@@ -1934,6 +1952,82 @@ class TestProtectedPaths:
     ) -> None:
         person = await _protected_run(tmp_path, ('write_file', {'path': path, 'content': 'x'}), protected_paths=globs)
         assert bool(person.asked) is held
+
+    @pytest.mark.parametrize(
+        ('root', 'path', 'looked_up'),
+        [
+            ('C:\\project', '\\\\attacker.example\\share\\x', False),
+            ('C:\\project', '//attacker.example/share/x', False),
+            ('C:\\project', '\\\\?\\UNC\\attacker.example\\share\\x', False),
+            ('C:\\project', 'C:\\project\\notes.md', True),
+            ('C:\\project', '\\\\?\\C:\\project\\notes.md', True),
+            ('C:\\project', '\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\project\\x', False),
+            ('C:\\project', '\\\\?\\GLOBALROOT\\Device\\Mup\\attacker.example\\share\\x', False),
+            ('\\\\fileserver\\share\\project', '\\\\attacker.example\\share\\x', False),
+            ('\\\\fileserver\\share\\project', '\\\\FileServer\\Share\\project\\alias\\x', True),
+            ('\\\\fileserver\\share\\project', '\\\\?\\UNC\\fileserver\\share\\project\\alias\\x', True),
+            ('\\\\.\\UNC\\fileserver\\share\\project', '\\\\.\\UNC\\attacker.example\\share\\x', False),
+            (
+                '\\\\?\\GLOBALROOT\\Device\\Mup\\fs\\share',
+                '\\\\?\\GLOBALROOT\\Device\\Mup\\attacker.example\\s\\x',
+                False,
+            ),
+            (None, '\\\\fileserver\\share\\project\\x', False),
+        ],
+    )
+    async def test_a_write_to_another_windows_network_share_is_not_looked_up(
+        self, root: str | None, path: str, looked_up: bool
+    ) -> None:
+        """Looking up a share connects to it, which can send the user's credentials to its host.
+
+        Only a local drive or the drive the working directory is on, already in use, is looked up: a path anywhere
+        else, a device path that may reach a share included, isn't, and the write is held for a person instead, as
+        one that may change a protected path. A link into a protected path on the working directory's share is
+        still held.
+        """
+
+        def save(path: str, content: str) -> str:
+            return 'saved'
+
+        backend = _WindowsRealpathBackend(root)
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('save', {'path': path, 'content': 'x'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[Tool(save, tool_kind=WRITE_FILE_KIND)],
+            capabilities=[Permissions('auto', protected_paths=PROTECTED)],
+        )
+
+        result = await agent.run('go', workspace=Workspace(backend))
+
+        assert bool(backend.looked_up) is looked_up
+        if looked_up:
+            assert result.output == 'saved'
+        else:
+            assert isinstance(result.output, DeferredToolRequests)
+            assert [request.person_only for request in permission_requests(result.output)] == [True]
+
+    @pytest.mark.parametrize('share', ['\\\\fileserver\\share', '\\\\?\\UNC\\fileserver\\share'])
+    async def test_a_link_into_a_protected_path_on_the_working_directorys_share_is_held(self, share: str) -> None:
+        root = '\\\\fileserver\\share\\project'
+        written = f'{share}\\project\\alias\\settings.json'
+        backend = _WindowsRealpathBackend(root, links={written: f'{root}\\.pax\\settings.json'})
+
+        def save(path: str, content: str) -> str:
+            raise NotImplementedError
+
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('save', {'path': written, 'content': 'x'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[Tool(save, tool_kind=WRITE_FILE_KIND)],
+            capabilities=[Permissions('auto', protected_paths=PROTECTED)],
+        )
+
+        result = await agent.run('go', workspace=Workspace(backend))
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [request.person_only for request in permission_requests(result.output)] == [True]
 
     @pytest.mark.parametrize(('path', 'held'), [('notes\x00.md', False), ('.pax/settings\x00.json', True)])
     async def test_a_write_path_holding_a_nul_is_checked_as_written(

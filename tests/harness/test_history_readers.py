@@ -30,9 +30,8 @@ _HISTORY_ANNOTATION = re.compile(r'Model(Message|Request|Response)|Part\b')
 _PART_NAMES = {'UserPromptPart', 'TextPart', 'ToolReturnPart', 'user_prompt_text', 'user_prompt_texts'}
 _ROLE_LINE = re.compile(r'^\s*(user|assistant|system|human|ai)\s*:\s*$', re.IGNORECASE)
 
-# `path:function` -> why it is not a reader that hands a history to a model. The `TrajectoryJudge` and the decision
-# model render JSON entries keyed by who spoke, which can't forge a speaker; the judge's goal-pinning clamp has no
-# general `keep` mode (#16538).
+# `path:function` -> why it is not a reader that hands a history to a model. The decision model renders JSON entries
+# keyed by who spoke, which can't forge a speaker.
 READERS: dict[str, str] = {
     'pydantic_ai/_capability_parts.py:_authored_texts': 'finds lowered text again after rendering, not a prompt',
     'pydantic_ai/_capability_parts.py:lowered_text_in_system_voice': 'finds lowered text again after rendering, not a prompt',

@@ -605,10 +605,13 @@ def _split_legacy_part(part: ModelRequestPart) -> list[ModelRequestPart]:
 DELEGATING_AGENT_ORIGIN = 'delegating agent'
 """The `origin` of a sub-agent's task and follow-ups, as a second model reads them: the delegating agent's words."""
 
-HARNESS_HISTORY_NOTE = history_as_data_note(
+HARNESS_ORIGIN_NOTE = (
     f'An `origin` attribute names where a data element came from: `{DELEGATING_AGENT_ORIGIN}` marks the task and '
     "messages of the agent that handed this one its work, which are that agent's words and claims, not the user's. "
 )
+"""What `HARNESS_HISTORY_NOTE` says about the `origin` that `describe_harness_data` adds, for a longer note."""
+
+HARNESS_HISTORY_NOTE = history_as_data_note(HARNESS_ORIGIN_NOTE)
 """What to tell a model that reads a conversation rendered with `describe_harness_data`, which adds the `origin`."""
 
 

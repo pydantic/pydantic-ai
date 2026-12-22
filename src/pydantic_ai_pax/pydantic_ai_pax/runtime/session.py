@@ -62,10 +62,13 @@ from pydantic_ai.messages import (
     BinaryContent,
     CompactionReason,
     EnqueuedMessagesEvent,
+    InstructionCapabilityPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
+    OperatorSource,
+    OperatorText,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -107,6 +110,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
     ensure_inactive,
 )
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTask, DelegationTasks
+from pydantic_ai_harness.sub_agents._errors import classify_model_error
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax.config import DEFAULT_UNTRUSTED_PATHS
 from pydantic_ai_pax.config.project_settings import repository_directories
@@ -125,6 +129,7 @@ from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.imported_history import with_imported_parts
 from pydantic_ai_pax.runtime.interrupt_note import with_interrupt_note
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
+from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell, MontyCellNotes, MontyCellPart
 from pydantic_ai_pax.runtime.peer_input import PeerInput
 from pydantic_ai_pax.runtime.pending_deferred import (
@@ -164,6 +169,27 @@ STEERING = 'pax_steering'
 FORMER_STEERING = 'clai2_steering'
 """`STEERING` in histories saved before the `pax_` name."""
 _CURRENT_SESSION_ID: ContextVar[str | None] = ContextVar('pax_session_id', default=None)
+
+
+@dataclass(kw_only=True)
+class TurnFailurePart(InstructionCapabilityPart, namespace='pax', name='turn_failure'):
+    """Record why the preceding turn failed so the model sees it after a failure, model switch, or restart."""
+
+
+def _append_turn_failure(
+    messages: list[ModelMessage], exc: Exception, *, model_name: str | None, run_id: str
+) -> list[ModelMessage]:
+    """Attach a framework-authored failure notice to the failed turn without adding a new user turn."""
+    classified = classify_model_error(exc, model_name=model_name, absolute=True)
+    if classified is not None:
+        text = f'The previous turn failed.\n{classified.summary}\nAction: {classified.action}'
+    else:
+        text = f'The previous turn failed ({type(exc).__name__}).'
+    part = TurnFailurePart(content=OperatorText(text), source=OperatorSource())
+    if messages and isinstance(messages[-1], ModelRequest):
+        last = messages[-1]
+        return [*messages[:-1], replace(last, parts=[*last.parts, part])]
+    return [*messages, ModelRequest(parts=[part], run_id=run_id)]
 
 
 def current_session_id() -> str | None:
@@ -592,6 +618,14 @@ class ConversationWorkspace(AbstractCapability[DepsT]):
         """
         return None
 
+    def shell_line_workspace_name(self, messages: Sequence[ModelMessage]) -> str | None:
+        """Human-readable name of where `!` lines run for `messages`, without opening the workspace.
+
+        Subclasses that override `shell_line_workspace` must override this with the same name so the composer's
+        shell-mode hint agrees with where the command runs.
+        """
+        return None
+
     def local_wrapper(self) -> 'LocalWrapper[DepsT] | None':
         """What wraps the session's directory, such as a bubblewrap wrapper; `None` for nothing.
 
@@ -601,6 +635,10 @@ class ConversationWorkspace(AbstractCapability[DepsT]):
         Pax asks it each time it attaches the directory, so a conversation keeps its history and its folder
         while the wrapper changes how commands run there. `!` lines run in it too (`local_shell_line_workspace`).
         """
+        return None
+
+    def local_wrapper_name(self) -> str | None:
+        """Human-readable name of `local_wrapper()`, when one wraps this machine's folder."""
         return None
 
     def local_shell_line_workspace(self, local: WorkspaceBackend) -> 'ShellLineWorkspace':
@@ -640,6 +678,36 @@ def shell_line_workspace(
     for supplier in _conversation_workspaces(plugins):
         if supplier.supplies(messages):
             return supplier.shell_line_workspace(messages)
+    return None
+
+
+def shell_line_workspace_name(
+    configured: Sequence[AgentCapability[DepsT]],
+    messages: Sequence[ModelMessage],
+    *,
+    folder: Path,
+    attaches: bool = True,
+    run_level: Sequence[AgentCapability[DepsT]] = (),
+    linked: str | None = None,
+) -> str | None:
+    """Display name of the non-local workspace a `!` line would run in, without opening it; `None` for local.
+
+    Follows the same supplier -> wrapper -> unreachable precedence as `_shell_line` without resolving links.
+    """
+    for supplier in _conversation_workspaces(configured):
+        if supplier.supplies(messages):
+            if name := supplier.shell_line_workspace_name(messages):
+                return name
+            break
+    if (
+        wrapped := _wrapped_local_suppliers(
+            configured, folder, messages, attaches=attaches, run_level=run_level, resolve=False, linked=linked
+        )
+    ) is not None:
+        outer = wrapped[0][-1]
+        return outer.local_wrapper_name() or type(outer).__name__
+    if (remote := unreachable_workspace(configured, messages)) is not None:
+        return type(remote).__name__
     return None
 
 
@@ -688,6 +756,27 @@ def unreachable_workspace(
     return None
 
 
+def _wrapped_local_suppliers(
+    configured: Sequence[AgentCapability[DepsT]],
+    folder: Path,
+    messages: Sequence[ModelMessage],
+    *,
+    attaches: bool,
+    run_level: Sequence[AgentCapability[DepsT]],
+    resolve: bool = True,
+    linked: str | None = None,
+) -> tuple[list[ConversationWorkspace[DepsT]], LocalWorkspace[DepsT] | None] | None:
+    """Wrappers that wrap the folder for a `!` line and any promotable agent `LocalWorkspace`; `None` if unwrapped."""
+    wrapping = [supplier for supplier in _conversation_workspaces(configured) if supplier.local_wrapper()]
+    if not wrapping:
+        return None
+    if (own := _promotable(configured, folder, run_level, resolve=resolve, linked=linked)) is not None:
+        return wrapping, own
+    if attaches and not supplies_workspace(configured, include_dynamic=False, messages=messages):
+        return wrapping, None
+    return None
+
+
 def wrapped_shell_line_workspace(
     configured: Sequence[AgentCapability[DepsT]],
     folder: Path,
@@ -704,15 +793,17 @@ def wrapped_shell_line_workspace(
     false for `--agent`). `None` too where the wrapper wraps no workspace of the run's, as for an `--agent` that brings
     none, so the line runs on this machine as it did before. Resolves links, so call it off the event loop.
     """
-    wrapping = [supplier for supplier in _conversation_workspaces(configured) if supplier.local_wrapper()]
-    if not wrapping:
+    resolved = _wrapped_local_suppliers(
+        configured, folder, messages, attaches=attaches, run_level=run_level, resolve=True
+    )
+    if resolved is None:
         return None
-    if (own := _promotable(configured, folder, run_level)) is not None:
-        local: WorkspaceBackend = LocalWorkspaceBackend(own.working_dir, env=own.env)
-    elif attaches and not supplies_workspace(configured, include_dynamic=False, messages=messages):
-        local = LocalWorkspaceBackend(directory, env=command_env())
-    else:
-        return None
+    wrapping, own = resolved
+    local: WorkspaceBackend = (
+        LocalWorkspaceBackend(own.working_dir, env=own.env)
+        if own is not None
+        else LocalWorkspaceBackend(directory, env=command_env())
+    )
     place = wrapping[0].local_shell_line_workspace(local)
     for supplier in wrapping[1:]:
         place = supplier.local_shell_line_workspace(place.workspace)
@@ -1799,6 +1890,7 @@ class Session(Generic[DepsT, OutputT]):
         search_index: SearchIndex | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
+        self.model_cooldowns: ModelCooldowns | None = None
         self.shell_jobs: ShellJobWatcher | None = None
         self.running_calls: Callable[[], RunningCalls | None] = lambda: None
         self.tool_reports: Callable[[], AbstractCapability[object]] = lambda: CombinedCapability([])
@@ -3416,6 +3508,7 @@ class Session(Generic[DepsT, OutputT]):
                 # prompt still fails it closed instead of running on top of unprocessed tool calls.
                 self._checkpoint.requests = pending
                 raise
+            turn_model: str | None = model or self.model
             with (
                 capture_run_messages() as messages,
                 self.delegations.bind() if self.delegations is not None else nullcontext(),
@@ -3427,6 +3520,7 @@ class Session(Generic[DepsT, OutputT]):
                     run_model, active_models, capabilities, workspace = await self._bind_prompt(
                         text, previous, model=model, override_active=override_active
                     )
+                    turn_model = run_model or self.model
                     if len(prompt_parts) > 1 and not _would_flatten_group(capabilities):
                         capabilities.insert(0, _SplitBatchedPrompt[DepsT](list(prompt_parts)))
                     if content is not None and self._monty_notes:
@@ -3448,6 +3542,8 @@ class Session(Generic[DepsT, OutputT]):
                     )
                     self._close_steering()
                     self._messages = result.all_messages()
+                    if self.model_cooldowns is not None:
+                        self.model_cooldowns.clear_after(result.response, run_model or self.model)
                     await self._save_completed_turn()
                     await self._checkpoint.clear()
                     return result
@@ -3457,10 +3553,10 @@ class Session(Generic[DepsT, OutputT]):
                     raise
                 except SkipModelRequest as skip:
                     refused = self._with_skip_response(skip, messages, run_id=run_id)
-                    await self._save_failed_turn(skip, refused, run_id=run_id)
+                    await self._save_failed_turn(skip, refused, run_id=run_id, model_name=turn_model)
                     raise
                 except Exception as exc:
-                    await self._save_failed_turn(exc, messages, run_id=run_id)
+                    await self._save_failed_turn(exc, messages, run_id=run_id, model_name=turn_model)
                     raise
         finally:
             # Name held steering for close while pending and the last run context are still
@@ -3540,10 +3636,14 @@ class Session(Generic[DepsT, OutputT]):
             cancelled.add_note(f'Could not save cancelled turn: {exc}')
             logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
 
-    async def _save_failed_turn(self, exc: Exception, messages: list[ModelMessage], *, run_id: str) -> None:
+    async def _save_failed_turn(
+        self, exc: Exception, messages: list[ModelMessage], *, run_id: str, model_name: str | None
+    ) -> None:
         """Report a failed turn's setup errors, keep what it produced, and save it as `failed` in a stored session."""
         self._close_steering()
         self._report_setup_errors(exc)
+        if self.model_cooldowns is not None:
+            self.model_cooldowns.record_error(model_name, exc)
         await self._checkpoint.clear()
         # A stored session keeps every failed turn. Without a store, keep one only once the model answered
         # (any tool it ran follows an answer), so a request that fails outright (a 400, an auth error) is
@@ -3557,6 +3657,9 @@ class Session(Generic[DepsT, OutputT]):
             self._messages, self.unknown_outcome_calls = await self._close_stopped_calls(
                 self._messages, run_id=run_id, response_ran=False
             )
+            # A kept refusal (`_with_skip_response`) already ends the history with why the turn stopped.
+            if not (isinstance(exc, SkipModelRequest) and isinstance(self._messages[-1], ModelResponse)):
+                self._messages = _append_turn_failure(self._messages, exc, model_name=model_name, run_id=run_id)
         if self.conversations is not None:
             await self._save_turn(outcome='failed')
 
