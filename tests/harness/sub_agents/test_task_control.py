@@ -5373,11 +5373,11 @@ async def test_unclassified_subagent_exception_leaves_error_summary_unset() -> N
     assert [e.error_summary for e in observed if e.outcome != 'ok'] == [None]
 
 
-def _task_reports(ctx: RunContext[Any]) -> DelegationReports:
+def _task_reports(ctx: RunContext[None]) -> DelegationReports:
     """The `DelegationReports` the delegate tool passed the task run `ctx` belongs to, naming its owner and task."""
     found: list[DelegationReports] = []
 
-    def visit(capability: AbstractCapability[Any]) -> None:
+    def visit(capability: AbstractCapability[None]) -> None:
         if isinstance(capability, DelegationReports):
             found.append(capability)
 
@@ -5387,7 +5387,7 @@ def _task_reports(ctx: RunContext[Any]) -> DelegationReports:
     return reports
 
 
-def _deferred(*agents: SubAgent[Any]) -> SubAgents[Any]:
+def _deferred(*agents: SubAgent[None]) -> SubAgents[None]:
     """`SubAgents` with task control that the model loads with `load_capability`."""
     return SubAgents(
         agents=agents, task_control=TaskControl(), defer_loading=True, description='Delegates tasks to sub-agents.'
@@ -5409,7 +5409,7 @@ class TestLoadedMidRun:
         gate = Gate()
         tasks: list[DelegationReports] = []
 
-        async def pause(ctx: RunContext[Any]) -> str:
+        async def pause(ctx: RunContext[None]) -> str:
             """Wait for the gate."""
             tasks.append(_task_reports(ctx))
             return await gate.pause()
@@ -5453,7 +5453,7 @@ class TestLoadedMidRun:
         gate = Gate()
         tasks: list[DelegationReports] = []
 
-        async def pause(ctx: RunContext[Any]) -> str:
+        async def pause(ctx: RunContext[None]) -> str:
             """Wait for the gate."""
             tasks.append(_task_reports(ctx))
             return await gate.pause()

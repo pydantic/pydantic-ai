@@ -1078,7 +1078,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """
         # The tool's schema requires a string `agent_name`, so a call that reaches here has one.
         agent_name: str = args['agent_name']
-        if (owner := DelegationTasks.current()) is not None:
+        if (owner := self._tasks_of(ctx)[0]) is not None:
             agent_name = owner.aliases.get(agent_name, agent_name)
         try:
             sub_agent = self._resolve_agent(ctx, agent_name)
@@ -1426,7 +1426,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             if agent is None:  # pragma: no cover - the running agent is always set during a run
                 raise UserError('Delegating to the running agent requires `RunContext.agent`.')
             return SubAgent(agent, name=SELF_AGENT_NAME)
-        owner = DelegationTasks.current()
+        # The owner the run's tasks go to, as plan mode reads it, not just the one bound to the execution context.
+        owner = self._tasks_of(ctx)[0]
         if owner is not None and agent_name in owner.agents:
             return owner.agents[agent_name]
         created = self._created_agents(ctx)
@@ -1903,7 +1904,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         taken = {*self._agents, *self._remote, *created, *reserved}
         if self._include_self:
             taken.add(SELF_AGENT_NAME)
-        if (owner := DelegationTasks.current()) is not None:
+        if (owner := self._tasks_of(ctx)[0]) is not None:
             # They resolve first, so a created namesake would be unreachable.
             taken.update(owner.agents, owner.aliases)
         if name in taken:

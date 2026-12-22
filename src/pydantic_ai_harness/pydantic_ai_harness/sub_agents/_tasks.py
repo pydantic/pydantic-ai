@@ -1912,7 +1912,9 @@ def tasks_of_run(
     """
     if (task := task_handle(ctx)) is not None:
         return task.owner, task.task_id
-    if opened is not None and (owner := opened()) is not None:
+    # A context built without a run, such as an application's own, has no run state, so no owner the run opened.
+    has_state = ctx._run_state is not None  # pyright: ignore[reportPrivateUsage]
+    if opened is not None and has_state and (owner := opened()) is not None:
         return owner, None
     return _CURRENT.get(), _CHILD.get()
 
