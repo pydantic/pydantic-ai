@@ -47,7 +47,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import AgentDepsT, RunContext, RunDurability, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
-from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import (
     LocalWorkspaceBackend,
     ReadOnlyWorkspace,
@@ -199,15 +199,16 @@ async def test_temporal_delegate_with_its_own_model_does_not_read_the_parent_mod
     assert result == 'worker'
 
 
-def _endless_worker(name: str, *, sent: list[str] | None = None) -> Agent[None, str]:
+def _endless_worker(name: str, *, sent: list[str] | None = None, tokens: int | None = None) -> Agent[None, str]:
     """An agent whose model calls a tool on every request, so only a usage limit stops it.
 
     With `sent`, its model awaits before it answers, so parallel runs have requests in flight at once, and records
-    each request it's sent there.
+    each request it's sent there. With `tokens`, each response reports that many input tokens.
     """
 
     def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        return ModelResponse(parts=[ToolCallPart('noop', {})])
+        usage = RequestUsage(input_tokens=tokens) if tokens is not None else RequestUsage()
+        return ModelResponse(parts=[ToolCallPart('noop', {})], usage=usage)
 
     async def awaiting_worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         assert sent is not None
@@ -960,6 +961,7 @@ class TestRunControls:
         worker_a, worker_b = _endless_worker('a'), _endless_worker('b')
         parent = Agent(
             _delegate_in_parallel('a', 'b'),
+            deps_type=type(None),
             capabilities=[
                 SubAgents(
                     agents=[
@@ -982,6 +984,7 @@ class TestRunControls:
         worker_a, worker_b = _endless_worker('a', sent=sent), _endless_worker('b', sent=sent)
         parent = Agent(
             _delegate_in_parallel('a', 'b'),
+            deps_type=type(None),
             capabilities=[
                 SubAgents(
                     agents=[
@@ -1001,6 +1004,7 @@ class TestRunControls:
         # A budget without a `request_limit` reserves no request, so none of the child's own is taken off the check.
         parent = Agent(
             _delegate_then_finish('worker'),
+            deps_type=type(None),
             capabilities=[
                 SubAgents(
                     agents=[
@@ -1017,16 +1021,41 @@ class TestRunControls:
             await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=6))
         assert usage.requests == 6
 
+    async def test_child_with_own_budget_stops_at_the_parent_token_limit(self) -> None:
+        # The parent's token ceiling counts the child's tokens while it runs, not only once its usage is added.
+        def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 't'})],
+                usage=RequestUsage(input_tokens=10),
+            )
+
+        parent = Agent(
+            FunctionModel(parent_fn),
+            deps_type=type(None),
+            capabilities=[
+                SubAgents(
+                    agents=[SubAgent(_endless_worker('worker', tokens=10), usage_limits=UsageLimits(request_limit=50))]
+                )
+            ],
+        )
+        usage = RunUsage()
+        with pytest.raises(UsageLimitExceeded, match='total_tokens_limit of 35'):
+            await parent.run('go', usage=usage, usage_limits=UsageLimits(total_tokens_limit=35))
+        # The parent's request and three of the child's: a fourth would start past the ceiling.
+        assert (usage.requests, usage.total_tokens) == (4, 40)
+
     async def test_nested_child_with_own_budget_stops_at_the_top_level_limit(self) -> None:
         # The limit of every run above a child applies to it, not only its parent's own budget.
         leaf = _endless_worker('leaf')
         middle = Agent(
             _delegate_then_finish('leaf'),
             name='middle',
+            deps_type=type(None),
             capabilities=[SubAgents(agents=[SubAgent(leaf, usage_limits=UsageLimits(request_limit=50))])],
         )
         parent = Agent(
             _delegate_then_finish('middle'),
+            deps_type=type(None),
             capabilities=[SubAgents(agents=[SubAgent(middle, usage_limits=UsageLimits(request_limit=50))])],
         )
         usage = RunUsage()
@@ -1041,10 +1070,12 @@ class TestRunControls:
         middle = Agent(
             _delegate_then_finish('leaf'),
             name='middle',
+            deps_type=type(None),
             capabilities=[SubAgents(agents=[SubAgent(leaf, usage_limits=UsageLimits(request_limit=50))])],
         )
         parent = Agent(
             _delegate_then_finish('middle'),
+            deps_type=type(None),
             capabilities=[SubAgents(agents=[SubAgent(middle, usage_limits=UsageLimits(request_limit=3))])],
         )
         usage = RunUsage()
