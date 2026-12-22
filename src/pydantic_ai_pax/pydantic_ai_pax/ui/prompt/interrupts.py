@@ -39,6 +39,11 @@ class Interrupts:
         """Called when the newest operation's interrupting state or cleanup stage changes."""
         self._last: float | None = None
         self.exit_requested = False
+        self.last_hold = True
+        """Whether the operation `run` last returned `False` for was cancelled to hold the session's wake-ups.
+
+        Ctrl+C, Esc and a plain `cancel` hold; `cancel(hold=False)` does not, unless another cancel of it holds.
+        """
         self._runs: list[_Run] = []
         """Operations `run` awaits now, newest last.
 
@@ -97,11 +102,14 @@ class Interrupts:
         """Seconds the operation `run` awaits now has been running; `0` when none is."""
         return self._clock() - self._runs[-1].started if self._runs else 0
 
-    def cancel(self, *, exit_on_repeat: bool = True) -> bool:
-        """Interrupt active work from an editor key without sending a process signal."""
+    def cancel(self, *, exit_on_repeat: bool = True, hold: bool = True) -> bool:
+        """Interrupt active work from an editor key without sending a process signal.
+
+        Without `hold`, the operation reports `last_hold` as `False`, unless another cancel of it holds.
+        """
         if not self._runs:
             return False
-        self._runs[-1].cancel(exit_on_repeat)
+        self._runs[-1].cancel(exit_on_repeat, hold)
         return True
 
     def focus(self, *, signals: bool) -> None:
@@ -120,9 +128,11 @@ class Interrupts:
 
         task = asyncio.create_task(invoke())
 
-        def cancel(exit_on_repeat: bool) -> None:
+        def cancel(exit_on_repeat: bool, hold: bool) -> None:
             if exit_on_repeat:
                 self.press()
+            # Any cancel that holds wins: the user's Esc after a cancel that does not still holds.
+            entry.hold = entry.hold or hold
             if not entry.interrupted:
                 entry.interrupted = True
                 entry.interrupted_at = self._clock()
@@ -134,7 +144,7 @@ class Interrupts:
             # A Python signal handler can run between any two bytecodes, including inside asyncio's
             # own callbacks, such as `asyncio.shield` checking and then setting its result.
             # Cancelling from the loop keeps those steps whole and also wakes an idle selector.
-            loop.call_soon_threadsafe(cancel, True)
+            loop.call_soon_threadsafe(cancel, True, True)
 
         handler = _Handler(handle=on_signal, loop=loop)
         entry = _Run(cancel=cancel, started=self._clock(), handler=handler, visible=visible)
@@ -147,7 +157,7 @@ class Interrupts:
                 await asyncio.wait({task})
             except asyncio.CancelledError:
                 entry.external = True
-                cancel(False)
+                cancel(False, True)
                 # Wait out its cleanup without cancelling it again, which would pierce a shield it holds. The shield
                 # stops anyio re-cancelling this wait on every await; a plain `Task.cancel` still lands and is absorbed.
                 with anyio.CancelScope(shield=True):
@@ -156,6 +166,7 @@ class Interrupts:
                             await asyncio.wait({task})
                 raise
             if entry.interrupted and task.cancelled():
+                self.last_hold = entry.hold
                 return False
             await task  # Re-raise the operation's failure, or a cancellation that was not ours.
             return True
@@ -199,13 +210,15 @@ class Interrupts:
 
 @dataclass(kw_only=True, eq=False)
 class _Run:
-    cancel: Callable[[bool], None]
+    cancel: Callable[[bool, bool], None]
     started: float
     handler: '_Handler'
     visible: bool = True
     interrupted: bool = False
     interrupted_at: float | None = None
     external: bool = False
+    hold: bool = False
+    """Whether a cancel of it asked to hold the session's wake-ups."""
     stage: InterruptStage = ''
 
 

@@ -368,8 +368,19 @@ _RunHook: TypeAlias = Literal[
     'wrap_node_run',
     'on_node_run_error',
 ]
-_HeldHook: TypeAlias = _ModelRequestHook | _RunHook
-"""A hook in which what a capability below `'operator'` adds to the run's history is held to its authority."""
+_OutputHook: TypeAlias = Literal[
+    'before_output_validate',
+    'after_output_validate',
+    'wrap_output_validate',
+    'on_output_validate_error',
+    'before_output_process',
+    'after_output_process',
+    'wrap_output_process',
+    'on_output_process_error',
+]
+_HeldHook: TypeAlias = _ModelRequestHook | _RunHook | _OutputHook
+"""A hook in which what a capability below `'operator'` adds to the run's history, or the retry it asks for, is held to
+its authority."""
 
 
 def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _HeldHook) -> tuple[str, Authority] | None:

@@ -40,7 +40,7 @@ Pydantic AI is one part of a stack: the [Harness SDK](https://pydantic.dev/docs/
 
 These are not exclusive. Keep your Vercel AI SDK frontend and run a Pydantic AI backend behind it: [`VercelAIAdapter`](../ui/vercel-ai.md) speaks the Vercel AI Data Stream Protocol, so `useChat` and AI Elements render a Python agent's runs without frontend changes. [AG-UI](../ui/ag-ui.md) is the same deal for any AG-UI frontend.
 
-*Last checked: 2026-09-24*
+*Last checked: 2026-12-22*
 
 ## Sources
 
