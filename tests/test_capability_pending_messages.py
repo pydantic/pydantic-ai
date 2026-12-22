@@ -3683,7 +3683,7 @@ class _WakeUpOwner(AbstractCapability[object]):
     ) -> None:
         self.copies = copies
         self.content = content
-        self.at_end = at_end
+        self.at_end: PendingMessagePriority | None = at_end
         self.again = again
         self.fail = fail
         self.events: list[EnqueuedMessagesEvent] = []
