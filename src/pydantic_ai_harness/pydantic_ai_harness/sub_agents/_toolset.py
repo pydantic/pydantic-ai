@@ -76,6 +76,7 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai_harness._code_tools import reserve_nested_call
 from pydantic_ai_harness._models import is_request_response_model
+from pydantic_ai_harness._report_delivery import delivers_in_call_order
 from pydantic_ai_harness._standalone_toolset import recording_ctx
 from pydantic_ai_harness._sub_agent_output import (
     ServingModelRecorder,
@@ -1123,7 +1124,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 )
                 return ended.result()
 
-            with dispatched_from(ctx):
+            with dispatched_from(ctx, in_call_order=await delivers_in_call_order(ctx, can_hold=True)):
                 return await owner.delegate(
                     agent_name=agent_name,
                     prompt=task,
@@ -1401,7 +1402,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             if after is not None and not background and backgroundable:
                 group.start_soon(self._background_after, ctx, owner, task_id, after)
             try:
-                with dispatched_from(ctx):
+                with dispatched_from(ctx, in_call_order=await delivers_in_call_order(ctx, can_hold=True)):
                     output = await owner.delegate(
                         agent_name=agent_name,
                         prompt=start.prompt,

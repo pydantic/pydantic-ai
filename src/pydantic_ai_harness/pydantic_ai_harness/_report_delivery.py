@@ -6,8 +6,18 @@ from typing import Any, TypeVar
 
 from pydantic_ai import RunContext
 from pydantic_ai._enqueue import PendingMessagePriority
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelRequestPart, ModelResponse
+
+CALL_ORDER_PATCH = 'pydantic_ai_harness.call_order_delivery'
+"""The durable replay patch for delivering background results and task reports in the order the model made the calls.
+
+A run a durable engine recorded before that change delivered each one as soon as it finished, so its replay keeps
+first-completion delivery: holding a result back would leave out a model request its history recorded.
+`BackgroundTools` and `SubAgents` declare it, so a run that can hold one back on an engine that replays its code asks
+it as it starts (see `delivers_in_call_order`).
+"""
 
 _KeyT = TypeVar('_KeyT')
 _ItemT = TypeVar('_ItemT')
@@ -34,6 +44,17 @@ def position_in_response(ctx: RunContext[Any], tool_call_id: str | None) -> int:
     call_ids = [part.tool_call_id for part in response.tool_calls] if response else []
     # A call the model didn't make, such as one a capability builds and runs itself, sorts after the step's own.
     return call_ids.index(tool_call_id) if tool_call_id in call_ids else len(call_ids)
+
+
+async def delivers_in_call_order(ctx: RunContext[Any], *, can_hold: bool) -> bool:
+    """Whether this run holds a finished result or report back until the calls the model made before it have finished.
+
+    Not a run an engine that replays its code recorded before that change (see `CALL_ORDER_PATCH`). `can_hold` says
+    whether the run can have more than one call running at once, so that one could be held back; it must give the same
+    answer for the whole run, as the patch is asked as the run starts only when it's `True`. An engine that runs the
+    code once, like Prefect, never asks: holding a result back changes no unit it recorded.
+    """
+    return not (can_hold and ctx.durability.replays_code) or await replay_patched(ctx, CALL_ORDER_PATCH)
 
 
 def unregister_from_stack(stacks: dict[_KeyT, list[_ItemT]], key: _KeyT, item: _ItemT) -> None:

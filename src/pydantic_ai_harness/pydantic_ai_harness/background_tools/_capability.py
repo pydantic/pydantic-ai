@@ -22,6 +22,7 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentNode,
     CapabilityOrdering,
+    DurableTraits,
     NodeResult,
     RawToolArgs,
     SetToolMetadata,
@@ -51,7 +52,7 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets import AbstractToolset, PreparedToolset, ToolsetTool, WrapperToolset
 from pydantic_ai_harness._background_completion import BackgroundToolResultPart, make_background_result
-from pydantic_ai_harness._report_delivery import position_in_response
+from pydantic_ai_harness._report_delivery import CALL_ORDER_PATCH, delivers_in_call_order, position_in_response
 
 if TYPE_CHECKING:
     from pydantic_ai.capabilities import WrapRunHandler, WrapToolExecuteHandler
@@ -93,6 +94,12 @@ def _in_flight_unavailable(ctx: RunContext[Any]) -> UserError | None:
     except UserError as error:
         return error
     return None
+
+
+def _can_hold(ctx: RunContext[Any]) -> bool:
+    """Whether a result can be held back for an earlier call in this run, which needs the engine to track background
+    work: not on DBOS, which refuses `ctx.in_flight` for the whole run."""
+    return _in_flight_unavailable(ctx) is None
 
 
 def _foreground_reason(ctx: RunContext[Any]) -> str | None:
@@ -881,6 +888,11 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         default_factory=dict[str, tuple[int, int]], init=False, repr=False, compare=False
     )
     """Where the model made each call in `_works`, by the ID of its in-flight work."""
+    _in_call_order: bool = field(default=True, init=False, repr=False, compare=False)
+    """The run's `replay_patched` answer for `CALL_ORDER_PATCH`, set by `for_run`.
+
+    `False` for the whole of a run a durable engine recorded before results were delivered in call order, so that run
+    delivers each result as soon as it finishes, as its recorded history expects."""
     _work_ids: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
     """Live work IDs allocated by this capability (attached and detached), for O(1) collision checks."""
     _work_id_next: dict[str, int] = field(default_factory=dict[str, int], init=False, repr=False, compare=False)
@@ -911,8 +923,17 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         # Measured against this class, so a subclass that adds its own hooks still warns.
         return self._realtime_uncalled_hooks_overriding(BackgroundTools)
 
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(replay_patches=(CALL_ORDER_PATCH,))
+
+    def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
+        # `CALL_ORDER_PATCH` is the only patch this declares: see `delivers_in_call_order`.
+        return ctx.durability.replays_code and _can_hold(ctx)
+
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> BackgroundTools[AgentDepsT]:
-        return replace(self)
+        run = replace(self)
+        run._in_call_order = await delivers_in_call_order(ctx, can_hold=_can_hold(ctx))
+        return run
 
     async def _background_mode(
         self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition
@@ -1341,9 +1362,11 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         try:
             while True:
                 # Only the completions that arrived since the last check, so each one is checked once. A retry
-                # held behind an earlier call that never finishes would otherwise never end the run.
-                self._raise_if_retries_exhausted(ctx, self._completed[checked:])
-                checked = len(self._completed)
+                # held behind an earlier call that never finishes would otherwise never end the run. A run recorded
+                # before call-order delivery holds nothing back, and checked only at `'all'`.
+                if until == 'all' or self._in_call_order:
+                    self._raise_if_retries_exhausted(ctx, self._completed[checked:])
+                    checked = len(self._completed)
                 # A call that failed before the wait began isn't live any more, so the flag, not `works`, says one has.
                 if self._failed or (until == 'first' and self._deliverable()) or settled.all:
                     break
@@ -1373,8 +1396,11 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         """The finished calls to deliver now, in the order they were dispatched.
 
         A call waits for every call the model made before it in the same step, so the results reach the history in
-        the same order however the calls' timing goes, as a durable replay and the prompt cache need.
+        the same order however the calls' timing goes, as a durable replay and the prompt cache need. A run recorded
+        before that (see `CALL_ORDER_PATCH`) delivers every finished call, in the order they finished.
         """
+        if not self._in_call_order:
+            return list(self._completed)
         finished = {completion.dispatched for completion in self._completed}
         # The first position still running in each step. A call whose completion is in but whose task hasn't
         # returned yet holds nothing back.
@@ -1390,7 +1416,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
 
     def _deliver_completed(self, ctx: RunContext[AgentDepsT], *, held: bool = False) -> None:
         """Queue the finished calls that are due, or with `held`, every finished call, in dispatch order."""
-        if held:
+        if held and self._in_call_order:
             deliverable = sorted(self._completed, key=lambda completion: completion.dispatched)
         else:
             deliverable = self._deliverable()

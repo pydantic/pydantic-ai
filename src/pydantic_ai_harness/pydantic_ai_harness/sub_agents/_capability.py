@@ -29,7 +29,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
 from pydantic_ai_harness._kept_parts import KeptParts
-from pydantic_ai_harness._report_delivery import enqueue_while_open
+from pydantic_ai_harness._report_delivery import CALL_ORDER_PATCH, enqueue_while_open
 from pydantic_ai_harness._workspace import require_workspace, secondary_workspace, workspace_path
 from pydantic_ai_harness.permissions._capability import CarriedLayer, carried_layers
 from pydantic_ai_harness.sub_agents._control import (
@@ -597,12 +597,16 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         return toolsets
 
     def durable_traits(self) -> DurableTraits:
-        return DurableTraits(replay_patches=(_REFUSAL_PATCH, PLAIN_DELEGATION_PATCH))
+        return DurableTraits(replay_patches=(_REFUSAL_PATCH, PLAIN_DELEGATION_PATCH, CALL_ORDER_PATCH))
 
     def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
         if patch_id == PLAIN_DELEGATION_PATCH:
             # Only an engine that runs function tools in workflow code runs a plain delegation there.
             return ctx.durability.runs_function_tools_inline and self._has_delegates() and not self._records_every()
+        if patch_id == CALL_ORDER_PATCH:
+            # Only a run with background tasks can hold a report back: see `delivers_in_call_order`.
+            owner = DelegationTasks.current()
+            return ctx.durability.replays_code and (self.task_control is not None or owner is not None)
         if patch_id != _REFUSAL_PATCH:
             return super()._needs_replay_patch(ctx, patch_id)
         owner = DelegationTasks.current()

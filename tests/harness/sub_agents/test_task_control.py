@@ -79,7 +79,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolDenied
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, RunDurability, ToolDefinition, ToolDenied
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import WorkspaceBackend
 from pydantic_ai_harness.sub_agents import (
@@ -434,6 +434,59 @@ class TestSubAgentsTaskControl:
             (True, False),
             (False, True),
         ]
+
+    async def test_a_run_recorded_before_call_order_reports_tasks_as_they_finish(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A durable run recorded before reports were delivered in call order replays with them as they finished.
+
+        Not a VCR test: what's pinned is the order a mocked replay patch answer gives, which no request shows. The
+        engine replays the run's code and answers the patch `False`, as for a history recorded before it, so the
+        `fast` report isn't held behind `slow`, which the model called first.
+        """
+        asked: list[str] = []
+
+        async def recorded_before(self: RunDurability, patch_id: str) -> bool:
+            if patch_id != 'pydantic_ai_harness.call_order_delivery':
+                return True
+            asked.append(patch_id)
+            return False
+
+        monkeypatch.setattr(RunDurability, 'replays_code', property(lambda self: True))
+        monkeypatch.setattr(RunDurability, '_patched', recorded_before)
+        gate = Gate()
+        slow = Agent(scripted(call('pause'), text('slow result')), tools=[gate.pause])
+        fast = Agent(TestModel(call_tools=[], custom_output_text='fast result'))
+
+        async def after_fast_finishes(messages: list[ModelMessage]) -> ModelResponse:
+            owner = DelegationTasks.current()
+            assert owner is not None
+            while not any(r.agent_name == 'fast' and r.status == 'finished' for r in owner.records.values()):
+                await anyio.lowlevel.checkpoint()
+            gate.opened.set()
+            return text('Waiting for the reports.')
+
+        parent = Agent(
+            scripted(
+                ModelResponse(
+                    parts=[
+                        ToolCallPart('delegate_task', {'agent_name': 'slow', 'task': 'Slow.', 'background': True}),
+                        ToolCallPart('delegate_task', {'agent_name': 'fast', 'task': 'Fast.', 'background': True}),
+                    ]
+                ),
+                after_fast_finishes,
+                text('Done.'),
+            ),
+            capabilities=[controlled(SubAgent(slow, name='slow'), SubAgent(fast, name='fast'))],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+        reports = task_texts(result.all_messages())
+        assert [('slow result' in report, 'fast result' in report) for report in reports] == [
+            (False, True),
+            (True, False),
+        ]
+        assert asked
 
     async def test_resuming_a_task_whose_report_is_held_delivers_that_report_first(self) -> None:
         """A message to a task whose report waits behind an earlier call resumes it without losing that report."""

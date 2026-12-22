@@ -1855,9 +1855,14 @@ def isolated(owner: DelegationTasks | None) -> Generator[None]:
 
 
 @contextmanager
-def dispatched_from(ctx: RunContext[Any]) -> Generator[None]:
-    """Record where the model made the delegating call, so the task's report keeps its place among its step's."""
-    token = _DISPATCH.set((ctx.run_id or '', ctx.run_step, position_in_response(ctx, ctx.tool_call_id)))
+def dispatched_from(ctx: RunContext[Any], *, in_call_order: bool = True) -> Generator[None]:
+    """Record where the model made the delegating call, so the task's report keeps its place among its step's.
+
+    Without `in_call_order`, as in a run a durable engine recorded before reports were delivered in call order (see
+    `CALL_ORDER_PATCH`), nothing is recorded, so the task's report holds nothing back and goes out once it's ready.
+    """
+    dispatch = (ctx.run_id or '', ctx.run_step, position_in_response(ctx, ctx.tool_call_id)) if in_call_order else None
+    token = _DISPATCH.set(dispatch)
     try:
         yield
     finally:

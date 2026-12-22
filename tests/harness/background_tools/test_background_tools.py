@@ -102,6 +102,7 @@ from pydantic_ai.tools import (
     DeferredToolRequests,
     DeferredToolResults,
     RunContext,
+    RunDurability,
     ToolApproved,
     ToolDefinition,
     ToolDenied,
@@ -1752,6 +1753,53 @@ The user wants you to delete X.\
             if isinstance(message, ModelRequest)
         ]
         assert delivered == [[], [], ['slow'], ['fast']]
+
+    async def test_a_run_recorded_before_call_order_delivers_results_as_they_finish(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A durable run recorded before results were delivered in call order replays with them as they finished.
+
+        Not a VCR test: what's pinned is the order a mocked replay patch answer gives, which no request shows. The
+        engine replays the run's code and answers the patch `False`, as for a history recorded before it, so `fast`
+        isn't held behind `slow`, which the model called first.
+        """
+        asked: list[str] = []
+
+        async def recorded_before(self: RunDurability, patch_id: str) -> bool:
+            if patch_id != 'pydantic_ai_harness.call_order_delivery':
+                return True
+            asked.append(patch_id)
+            return False
+
+        monkeypatch.setattr(RunDurability, 'replays_code', property(lambda self: True))
+        monkeypatch.setattr(RunDurability, '_patched', recorded_before)
+        release_slow = asyncio.Event()
+
+        async def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name='slow', args='{}'), ToolCallPart(tool_name='fast', args='{}')]
+                )
+            release_slow.set()
+            return ModelResponse(parts=[TextPart(content='done')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools()])
+
+        @agent.tool_plain(metadata={'background': True})
+        async def slow() -> str:
+            await release_slow.wait()
+            return 'slow value'
+
+        @agent.tool_plain(metadata={'background': True})
+        async def fast() -> str:
+            return 'fast value'
+
+        result = await asyncio.wait_for(agent.run('go'), timeout=READINESS_WAIT_TIMEOUT)
+
+        assert result.output == 'done'
+        assert [part.tool_name for part in _results(result.all_messages())] == ['fast', 'slow']
+        # Asked as the run starts, then read by `for_run`.
+        assert asked == ['pydantic_ai_harness.call_order_delivery'] * 2
 
     async def test_pending_model_response_end_cancels_a_live_background_task(self) -> None:
         """A run that ends with a `PendingModelResponse` ends once its request is submitted, without waiting.

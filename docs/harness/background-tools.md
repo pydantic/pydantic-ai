@@ -216,6 +216,8 @@ for the next [`ModelRequest`][pydantic_ai.messages.ModelRequest].
 
 Results of background calls the model made in the same response arrive in the order it made them: a call that
 finishes first waits for the ones made before it, so the history is the same however the calls' timing goes.
+A durable run recorded before this ordering, on an engine that replays the run's code, such as Temporal, keeps
+delivering each result as soon as it finishes when it replays, as its history expects.
 
 - **History and UI adapters:** Find follow-ups in history by `BackgroundToolResultPart`; its
   `tool_name`, `tool_call_id`, and `outcome` fields identify the call. The Vercel AI and AG-UI
