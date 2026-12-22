@@ -56,6 +56,10 @@ with try_import() as otel_imports_successful:
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+with try_import() as optional_speech_providers_installed:
+    from pydantic_ai.providers.google import GoogleProvider
+    from pydantic_ai.providers.openai import OpenAIProvider
+
 pytestmark = [pytest.mark.usefixtures('allow_model_requests')]
 
 
@@ -654,16 +658,6 @@ async def test_speech_core_edge_cases():
     assert el_model.system == 'elevenlabs'
     fa_model = infer_speech_model('fishaudio:s3-pro', provider_factory=lambda _: FishAudioProvider(api_key='k'))
     assert fa_model.system == 'fishaudio'
-    from unittest.mock import MagicMock
-
-    mock_prov = MagicMock()
-    mock_prov.name = 'openai'
-    assert infer_speech_model('openai:tts-1', provider_factory=lambda _: mock_prov).system == 'openai'
-    assert infer_speech_model('gateway/openai:tts-1', provider_factory=lambda _: mock_prov).system == 'openai'
-    assert (
-        infer_speech_model('google:gemini-2.5-flash-preview-tts', provider_factory=lambda _: mock_prov).system
-        == 'openai'
-    )
     with gen_override_check(model):
         pass
 
@@ -681,36 +675,14 @@ async def test_speech_core_edge_cases():
     async with TestSpeechModel().generate_stream('Hi.') as two_chunk_resp:
         evs = [e async for e in two_chunk_resp.stream_events()]
         assert len([e for e in evs if isinstance(e, SpeechAudioChunk)]) == 2
-    async with TestSpeechModel().generate_stream('Hi.') as ts_only_resp:
-        inst_ts = InstrumentedSpeechModel(
-            TestSpeechModel(),
-            options=InstrumentationSettings(tracer_provider=TracerProvider(), include_content=False),
-        )
-        async with inst_ts.generate_stream('Hi.', settings={'timestamps': True}) as inst_resp:
-            assert [e async for e in inst_resp.stream_events()]
-        assert ts_only_resp.text == 'Hi.'
 
-    # instrument_speech_model with InstrumentationSettings, cost=None/sample_rate=None/provider_response_id=None.
+    # instrument_speech_model with InstrumentationSettings and SpeechGenerator.instrument_all(True).
     from pydantic_ai.speech import instrument_speech_model
 
     inst_default = instrument_speech_model(model, True)
     assert isinstance(inst_default, InstrumentedSpeechModel)
     assert instrument_speech_model(inst_default, True) is inst_default
     assert isinstance(instrument_speech_model(model, InstrumentationSettings()), InstrumentedSpeechModel)
-
-    class _NoIdTestSpeechModel(TestSpeechModel):
-        async def generate(self, text: str, *, settings: SpeechSettings | None = None) -> SpeechResult:
-            res = await super().generate(text, settings=settings)
-            res.provider_response_id = None
-            return res
-
-    inst_mp3 = InstrumentedSpeechModel(
-        _NoIdTestSpeechModel(output_format='mp3'),
-        options=InstrumentationSettings(tracer_provider=TracerProvider(), include_content=False),
-    )
-    await inst_mp3.generate('Hi.', settings={'voice': 123, 'speed': 1.0, 'output_format': 'mp3'})  # type: ignore[typeddict-item]
-    await inst_mp3.generate('Hi.', settings={'output_format': 'mp3'})
-    # SpeechGenerator.instrument_all(True) and reset.
     SpeechGenerator.instrument_all(True)
     try:
         assert isinstance(SpeechGenerator(model)._resolve_model(), InstrumentedSpeechModel)  # pyright: ignore[reportPrivateUsage]
@@ -744,3 +716,43 @@ def test_sync_stream_properties_and_events():
 
 def gen_override_check(model: TestSpeechModel):
     return SpeechGenerator(model).override()
+
+
+@pytest.mark.skipif(not optional_speech_providers_installed(), reason='openai and google-genai not installed')
+def test_infer_speech_model_optional_providers():
+    """Not a VCR test: verifies `infer_speech_model` string dispatch for optional providers with a fake factory."""
+    from unittest.mock import MagicMock
+
+    assert GoogleProvider is not None and OpenAIProvider is not None
+    mock_prov = MagicMock()
+    mock_prov.name = 'openai'
+    assert infer_speech_model('openai:tts-1', provider_factory=lambda _: mock_prov).system == 'openai'
+    assert infer_speech_model('gateway/openai:tts-1', provider_factory=lambda _: mock_prov).system == 'openai'
+    assert (
+        infer_speech_model('google:gemini-2.5-flash-preview-tts', provider_factory=lambda _: mock_prov).system
+        == 'openai'
+    )
+
+
+@pytest.mark.skipif(not otel_imports_successful(), reason='opentelemetry-sdk not installed')
+async def test_instrumented_speech_model_edge_cases():
+    """Not a VCR test: exercises OTel span attributes for timestamps, missing IDs, and non-string code settings."""
+    inst_ts = InstrumentedSpeechModel(
+        TestSpeechModel(),
+        options=InstrumentationSettings(tracer_provider=TracerProvider(), include_content=False),
+    )
+    async with inst_ts.generate_stream('Hi.', settings={'timestamps': True}) as inst_resp:
+        assert [e async for e in inst_resp.stream_events()]
+
+    class _NoIdTestSpeechModel(TestSpeechModel):
+        async def generate(self, text: str, *, settings: SpeechSettings | None = None) -> SpeechResult:
+            res = await super().generate(text, settings=settings)
+            res.provider_response_id = None
+            return res
+
+    inst_mp3 = InstrumentedSpeechModel(
+        _NoIdTestSpeechModel(output_format='mp3'),
+        options=InstrumentationSettings(tracer_provider=TracerProvider(), include_content=False),
+    )
+    await inst_mp3.generate('Hi.', settings={'voice': 123, 'speed': 1.0, 'output_format': 'mp3'})  # type: ignore[typeddict-item]
+    await inst_mp3.generate('Hi.', settings={'output_format': 'mp3'})
