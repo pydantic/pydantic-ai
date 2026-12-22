@@ -51,7 +51,7 @@ from .mock_openai import (
 from .test_openai_responses import _function_call_item, _text_response, _tracking_sleep  # pyright: ignore[reportPrivateUsage]
 
 with try_import() as imports_successful:
-    from openai import AsyncAzureOpenAI, AsyncOpenAI
+    from openai import AsyncAzureOpenAI
     from openai.types import responses as resp
     from openai.types.responses import ResponseFunctionWebSearch
     from openai.types.responses.response_function_web_search import ActionSearch
@@ -215,32 +215,29 @@ async def test_background_empty_reasoning_replayed_for_function_calls(allow_mode
     The follow-up request inside the same run must send the reasoning item back by ID, before the
     function call it was paired with; OpenAI rejects the call without it.
     """
-    mock_client = cast(
-        AsyncOpenAI,
-        MockOpenAIResponses(
-            response=[
-                _text_response('', status='queued', background=True),
-                _background_completed(
-                    [
-                        ResponseOutputMessage(
-                            id='msg_1',
-                            content=[ResponseOutputText(text='sunny', type='output_text', annotations=[])],
-                            role='assistant',
-                            status='completed',
-                            type='message',
-                        )
-                    ]
-                ),
-            ],
-            retrieve_responses=[
-                _background_completed(
-                    [
-                        _empty_background_reasoning_item(),
-                        _function_call_item('fc_1', '{"city":"Quito"}', name='get_weather'),
-                    ]
-                )
-            ],
-        ),
+    mock_client = MockOpenAIResponses.create_mock(
+        [
+            _text_response('', status='queued', background=True),
+            _background_completed(
+                [
+                    ResponseOutputMessage(
+                        id='msg_1',
+                        content=[ResponseOutputText(text='sunny', type='output_text', annotations=[])],
+                        role='assistant',
+                        status='completed',
+                        type='message',
+                    )
+                ]
+            ),
+        ],
+        retrieve_responses=[
+            _background_completed(
+                [
+                    _empty_background_reasoning_item(),
+                    _function_call_item('fc_1', '{"city":"Quito"}', name='get_weather'),
+                ]
+            )
+        ],
     )
     model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
     agent = Agent(model=model)
@@ -270,28 +267,25 @@ async def test_background_empty_reasoning_replayed_for_function_calls(allow_mode
 
 async def test_background_empty_reasoning_replayed_for_plain_message(allow_model_requests: None):
     """A background turn whose output is a reasoning item followed by a plain message, then another turn."""
-    mock_client = cast(
-        AsyncOpenAI,
-        MockOpenAIResponses(
-            response=[
-                _text_response('', status='queued', background=True),
-                _text_response('second answer', background=True),
-            ],
-            retrieve_responses=[
-                _background_completed(
-                    [
-                        _empty_background_reasoning_item(),
-                        ResponseOutputMessage(
-                            id='msg_1',
-                            content=[ResponseOutputText(text='first answer', type='output_text', annotations=[])],
-                            role='assistant',
-                            status='completed',
-                            type='message',
-                        ),
-                    ]
-                )
-            ],
-        ),
+    mock_client = MockOpenAIResponses.create_mock(
+        [
+            _text_response('', status='queued', background=True),
+            _text_response('second answer', background=True),
+        ],
+        retrieve_responses=[
+            _background_completed(
+                [
+                    _empty_background_reasoning_item(),
+                    ResponseOutputMessage(
+                        id='msg_1',
+                        content=[ResponseOutputText(text='first answer', type='output_text', annotations=[])],
+                        role='assistant',
+                        status='completed',
+                        type='message',
+                    ),
+                ]
+            )
+        ],
     )
     model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
     agent = Agent(model=model)
@@ -318,34 +312,31 @@ async def test_background_empty_reasoning_replayed_for_plain_message(allow_model
 
 async def test_background_empty_reasoning_replayed_for_web_search(allow_model_requests: None):
     """A background response with web search: the follow-up sends the reasoning item back by ID."""
-    mock_client = cast(
-        AsyncOpenAI,
-        MockOpenAIResponses(
-            response=[
-                _text_response('', status='queued', background=True),
-                _text_response('second answer', background=True),
-            ],
-            retrieve_responses=[
-                _background_completed(
-                    [
-                        _empty_background_reasoning_item(),
-                        ResponseFunctionWebSearch(
-                            id='ws_1',
-                            action=ActionSearch(type='search', query='Quito population'),
-                            status='completed',
-                            type='web_search_call',
-                        ),
-                        ResponseOutputMessage(
-                            id='msg_1',
-                            content=[ResponseOutputText(text='first answer', type='output_text', annotations=[])],
-                            role='assistant',
-                            status='completed',
-                            type='message',
-                        ),
-                    ]
-                )
-            ],
-        ),
+    mock_client = MockOpenAIResponses.create_mock(
+        [
+            _text_response('', status='queued', background=True),
+            _text_response('second answer', background=True),
+        ],
+        retrieve_responses=[
+            _background_completed(
+                [
+                    _empty_background_reasoning_item(),
+                    ResponseFunctionWebSearch(
+                        id='ws_1',
+                        action=ActionSearch(type='search', query='Quito population'),
+                        status='completed',
+                        type='web_search_call',
+                    ),
+                    ResponseOutputMessage(
+                        id='msg_1',
+                        content=[ResponseOutputText(text='first answer', type='output_text', annotations=[])],
+                        role='assistant',
+                        status='completed',
+                        type='message',
+                    ),
+                ]
+            )
+        ],
     )
     model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
     agent = Agent(model=model)
@@ -812,7 +803,7 @@ async def test_stream_fallback_retrieve_keeps_empty_background_reasoning(allow_m
     )
     retrieved = _background_completed([_empty_background_reasoning_item(), _function_call_item('fc_1', '{}')])
     retrieved.id = 'resp_bg_123'
-    mock_client = cast(AsyncOpenAI, MockOpenAIResponses(retrieve_responses=[retrieved]))
+    mock_client = MockOpenAIResponses.create_mock([], retrieve_responses=[retrieved])
     model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
 
     async with model.request_stream(
@@ -1185,6 +1176,14 @@ async def test_background_expired_web_search_and_code_interpreter_vcr(
         item for item in input_items if item.get('type') == 'function_call' and item.get('name') == 'code_execution'
     ]
     assert len(code_calls) == 1
+    code_outputs = [
+        item
+        for item in input_items
+        if item.get('type') == 'function_call_output' and item.get('call_id') == code_calls[0].get('call_id')
+    ]
+    assert len(code_outputs) == 1
+    code_output = code_outputs[0].get('output')
+    assert isinstance(code_output, str) and json.loads(code_output) == {'status': 'completed'}
     bare_web_search = [item for item in input_items if item.get('type') == 'web_search_call']
     web_search_results = [
         item for item in input_items if item.get('type') == 'function_call' and item.get('name') == 'web_search'
