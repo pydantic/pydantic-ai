@@ -87,6 +87,9 @@ class _ScopedField(NamedTuple):
     scope: Literal['diarization', 'pro', 'v2_pro']
 
 
+# `diarization` fields follow `profile.get('supports_diarization')`; `pro`/`v2_pro` fields
+# (`fishaudio_tag_audio_events`, `fishaudio_text_format`, `fishaudio_verbatim`) and the Pro media-type
+# table intentionally key off exact model IDs because `TranscriptionModelProfile` has no flag for them.
 _SCOPED_FIELDS: tuple[_ScopedField, ...] = (
     _ScopedField('fishaudio_tag_audio_events', 'tag_audio_events', is_bool=True, scope='pro'),
     _ScopedField('fishaudio_num_speakers', 'num_speakers', is_bool=False, scope='diarization'),
