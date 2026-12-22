@@ -16,7 +16,14 @@ from typing_extensions import deprecated
 from pydantic_ai import CallToolsNode, ModelRequestNode
 from pydantic_ai._agent_graph import AgentNode, SetFinalResult
 from pydantic_ai._enqueue import resumes_suspended_response
-from pydantic_ai.capabilities import AbstractCapability, CapabilityState, WrapRunHandler, durable_operation, on_event
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityState,
+    DurableTraits,
+    WrapRunHandler,
+    durable_operation,
+    on_event,
+)
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import EnqueuedMessagesEvent, ModelMessage, ModelRequest
@@ -473,6 +480,10 @@ class Peers(AbstractCapability[AgentDepsT]):
         if not self._enabled_tools:
             return None
         return _PeerTools(self)
+
+    def durable_traits(self) -> DurableTraits:
+        # A copy loaded mid-run first asks the patch in `on_deactivate`; the run asks it as it starts instead.
+        return DurableTraits(deferred_replay_patches=(_RELEASE_ON_DEACTIVATE_PATCH,))
 
     @durable_operation(name='list_peers')
     async def _list_peers(self, ctx: RunContext[AgentDepsT], address: str) -> list[PeerInfo]:

@@ -1276,6 +1276,37 @@ class TestPeers:
         [seen] = at_check
         assert seen[-1] == 'release' and calls.count('release') == 1
 
+    @pytest.mark.parametrize('deferred', [True, False], ids=['deferred', 'always-on'])
+    async def test_the_release_patch_is_asked_as_the_run_starts_only_for_a_deferred_copy(
+        self, monkeypatch: pytest.MonkeyPatch, deferred: bool
+    ) -> None:
+        """A durable engine answers a patch first asked after a resume with the old path, so it's asked up front."""
+        asked: list[str] = []
+
+        async def _patched(self: RunDurability, patch_id: str) -> bool:
+            asked.append(patch_id)
+            return True
+
+        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        asked_before_the_first_request: list[str] = []
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            asked_before_the_first_request.extend(asked)
+            yield 'done'
+
+        peers = (
+            Peers[None](InMemoryPeerNetwork(), defer_loading=True, description='Message other sessions.')
+            if deferred
+            else Peers[None](InMemoryPeerNetwork())
+        )
+        agent = Agent(
+            FunctionModel(stream_function=stream), name='receiver', deps_type=type(None), capabilities=[peers]
+        )
+        await agent.run('hi')
+
+        expected = ['pydantic_ai_harness:peers_release_on_deactivate'] if deferred else []
+        assert asked == asked_before_the_first_request == expected
+
     @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
     @pytest.mark.parametrize(
         ('run_fails', 'release_fails', 'patched'),
