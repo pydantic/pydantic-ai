@@ -182,8 +182,9 @@ gives `directory` `'operator'` authority:
 - A directory outside the workspace's working directory has `'none'` authority, so name it:
   `LocalWorkspace('./project', authority={'/var/lib/my-app/authored': 'operator'})`.
 
-With `defer_loading=True`, a run starts before the capability loads, so these checks, and the
-writable `LocalWorkspace` one above, refuse each authoring tool call instead, failing the run.
+With `defer_loading=True`, these checks, and the writable `LocalWorkspace` one above, run
+when the capability is loaded, or as the run starts for one loaded in the history it resumes
+from, and a refusal fails the run as it does for a capability that's always on.
 
 `creation.load_active(workspace)` makes the same checks against `workspace` before it loads
 anything, and also refuses an active module file below `'operator'`, such as one the workspace's

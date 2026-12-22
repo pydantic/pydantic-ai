@@ -15,7 +15,7 @@ from pydantic_ai_harness._durable import RetryRequest, raise_retry
 from pydantic_ai_harness.capability_creation._store import AuthoredCapability, CapabilityStore, rejected_module_file
 
 AUTHORING_TOOL_METADATA_KEY = 'capability_creation_tool'
-"""Marks this toolset's tools, under whatever name a wrapper gives them, for `CapabilityCreation` to check."""
+"""Marks this toolset's tools, under whatever name a wrapper gives them, for a capability such as `PlanMode` to find."""
 
 AUTHOR_CAPABILITY_TOOL_NAME = 'author_capability'
 DISABLE_AUTHORED_CAPABILITY_TOOL_NAME = 'disable_authored_capability'

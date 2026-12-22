@@ -18,17 +18,10 @@ from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest
 from pydantic_ai_harness._workspace import confines_commands
 from pydantic_ai_harness.capability_creation._store import AuthoredCapability, CapabilityStore
-from pydantic_ai_harness.capability_creation._toolset import (
-    AUTHORING_TOOL_METADATA_KEY,
-    CapabilityCreationOperations,
-    CapabilityCreationToolset,
-)
+from pydantic_ai_harness.capability_creation._toolset import CapabilityCreationOperations, CapabilityCreationToolset
 
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
-    from pydantic_ai.capabilities.abstract import ValidatedToolArgs
-    from pydantic_ai.messages import ToolCallPart
-    from pydantic_ai.tools import ToolDefinition
 
 _DEFAULT_GUIDANCE = (
     'You can author new pydantic-ai capabilities at runtime with `author_capability(name, code)`. '
@@ -86,9 +79,10 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
     escape the sandbox, and a read-only workspace promises the model changes
     nothing. The run is also refused unless `directory` has `'operator'`
     [authority][pydantic_ai.messages.Authority] in that workspace, because the
-    code there runs as the operator's. With `defer_loading`, which skips
-    `before_run`, the same checks refuse each authoring tool call instead, and
-    `load_active` makes them against the workspace it is given before it loads anything.
+    code there runs as the operator's. The checks run when the capability
+    becomes active (`on_activate`), so with `defer_loading` they run when the
+    capability loads, and a refusal fails the run either way. `load_active`
+    makes them against the workspace it is given before it loads anything.
 
     Each store read and write runs as a durable operation, so under durable
     execution a recovered run reuses the recorded result instead of writing
@@ -135,17 +129,13 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
             await self._check_operator_path(ws, module, label='module file', fix=_MODULE_FIX)
         return await anyio.to_thread.run_sync(self.store.load_active, abandon_on_cancel=True)
 
-    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Refuse the run up front, rather than on the first tool call, when the workspace doesn't allow authoring."""
-        await self._check_workspace(ctx.workspace)
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Refuse to become active, before any authoring tool is offered, when the workspace doesn't allow authoring.
 
-    async def before_tool_execute(
-        self, ctx: RunContext[AgentDepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
-    ) -> ValidatedToolArgs:
-        """Check again before an authoring tool runs: a capability loaded with `defer_loading` skips `before_run`."""
-        if tool_def.metadata and tool_def.metadata.get(AUTHORING_TOOL_METADATA_KEY):
-            await self._check_workspace(ctx.workspace)
-        return args
+        That's as the run starts for a capability that's always on or loaded in the history the run resumes from, and
+        when it loads with `defer_loading`. The `UserError` fails the run either way.
+        """
+        await self._check_workspace(ctx.workspace)
 
     async def _check_workspace(self, workspace: Workspace) -> None:
         """Raise unless the workspace is this machine, unsandboxed, writable, and holds `directory` at `'operator'`."""
