@@ -9,8 +9,6 @@ Code Mode lets the model call your tools from one sandboxed Python program inste
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/code_mode/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart LR
     accTitle: Code Mode: one program instead of a tool call per step
@@ -170,7 +168,7 @@ Tools or whole toolsets marked `defer_loading=True` ([Tool Search](../tools-adva
 
 With the default `dynamic_catalog=True`, the signatures of sandboxed tools live in the instructions, not in `run_code`'s description. Each discovery appends to them ([`on_change='append'`](../agent.md#appending-instruction-changes)) and sends the model a short note naming the new functions, so earlier messages stay as sent and the prompt cache survives. A deferred tool that `run_code` will take over isn't declared to the model until found, and is then callable only from `run_code`.
 
-The catalog text is each sandboxed tool's name, description, and schema as its toolset defines them, and the instructions give it the application's authority. A tool whose definition was written below `'operator'` stays a regular tool call, as listed above, so its text isn't in the catalog. An MCP server at the default `'operator'` authority, or a non-MCP capability lowered with `with_authority()`, still has its tool definitions in the catalog as written, as the model already receives them in its tool definitions; connect only MCP servers you trust, or lower them.
+The catalog text is each sandboxed tool's name, description, and schema as its toolset defines them, and the instructions give it the application's authority. A tool whose definition was written below `'operator'`, such as one from an [`MCP`](../capabilities/mcp.md#lowering-an-untrusted-server) capability or any other capability lowered with [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority], stays a regular tool call, as listed above, so its text isn't in the catalog. An MCP server or another capability at the default `'operator'` authority still has its tool definitions in the catalog as written, as the model already receives them in its tool definitions; connect only MCP servers you trust, or lower them.
 
 Two setups still move the cached prefix on discovery, as with `dynamic_catalog=False`:
 

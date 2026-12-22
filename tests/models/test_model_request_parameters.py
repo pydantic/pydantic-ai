@@ -333,6 +333,11 @@ def test_with_default_output_mode_noop_when_not_auto():
     resolved = params.with_default_output_mode('native')
     assert resolved is params
 
+    params = ModelRequestParameters(output_mode='tool', allow_text_output=True)
+    resolved = params.with_default_output_mode('native')
+    assert resolved is params
+    assert resolved.allow_text_output is True
+
 
 def test_with_default_output_mode_overrides_allow_text():
     params = ModelRequestParameters(output_mode='auto', allow_text_output=False)

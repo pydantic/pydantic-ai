@@ -174,11 +174,12 @@ and is then callable only from `run_code`.
 
 The catalog text is each sandboxed tool's name, description, and schema as its toolset defines them,
 and the instructions give it the application's authority. A tool whose definition was written below
-`'operator'` stays a regular tool call, as listed above, so its text isn't in the catalog. An MCP
-server at the default `'operator'`
-authority, or a non-MCP capability lowered with `with_authority()`, still has its tool definitions in
-the catalog as written, as the model already receives them in its tool definitions; connect only MCP
-servers you trust, or lower them.
+`'operator'`, such as one from an
+[`MCP`](https://pydantic.dev/docs/ai/capabilities/mcp/#lowering-an-untrusted-server) capability or any
+other capability lowered with `with_authority()`, stays a regular tool call, as listed above, so its
+text isn't in the catalog. An MCP server or another capability at the default `'operator'` authority
+still has its tool definitions in the catalog as written, as the model already receives them in its
+tool definitions; connect only MCP servers you trust, or lower them.
 
 Two setups still move the cached prefix on discovery, as with `dynamic_catalog=False`:
 

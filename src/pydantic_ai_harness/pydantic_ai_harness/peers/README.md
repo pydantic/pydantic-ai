@@ -4,24 +4,20 @@ Let an agent discover and message other agent sessions without controlling their
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/peers/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Peers: discover and message another agent session
-    accDescr: The sender model calls list_peers and send_message on its Peers capability. Peers sends through the host transport PeerConnection, which either delivers or queues the message into the recipient PeerInbox or refuses it if the inbox is not accepting, full, or the message is oversized. The recipient Peers capability polls the inbox before and after each model request and passes each message to the recipient model as a PeerMessagePart.
+    accDescr: The sender model calls list_peers and send_message on its Peers capability. Both sender and recipient get a PeerEndpoint for their address from a shared PeerNetwork. The network delivers or queues the message into the recipient mailbox, or refuses it if the mailbox is not accepting, full, unauthorized, or oversized. The recipient Peers capability reads keyed batches around model requests, passes each message as a PeerMessagePart, and acknowledges messages after the model request succeeds.
     sender(["sender model"])
-    sender_peers["Peers()<br/>list_peers, send_message"]:::capability
-    transport["PeerConnection<br/>host transport"]:::external
-    refused["refused<br/>not accepting, full,<br/>or oversized"]:::blocked
-    inbox["recipient PeerInbox"]
-    recv_peers["Peers()<br/>polls inbox around<br/>each model request"]:::capability
+    sender_peers["Peers(network)<br/>list_peers, send_message"]:::capability
+    network["PeerNetwork<br/>endpoint(address) -> PeerEndpoint"]:::external
+    refused["refused<br/>not accepting, full,<br/>unauthorized, or oversized"]:::blocked
+    recv_peers["Peers(network, address=...)<br/>take / acknowledge / release"]:::capability
     recipient(["recipient model"])
     sender <-->|"tool call, status"| sender_peers
-    sender_peers -->|"send()"| transport
-    transport -.-x refused
-    transport -->|"delivered or queued"| inbox
-    inbox -->|"take() / acknowledge()"| recv_peers
+    sender_peers -->|"send()"| network
+    network -.-x refused
+    network -->|"take() / acknowledge()"| recv_peers
     recv_peers -->|"PeerMessagePart"| recipient
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
@@ -30,7 +26,7 @@ flowchart TB
 
 ## In-process example
 
-`InMemoryPeerNetwork` connects sessions in one application. Pass it to each agent's `Peers` capability: the agent joins the network under its `name` when it is built, and receives in a new `LocalPeerInbox`.
+`InMemoryPeerNetwork` connects sessions in one process. Pass it to each agent's `Peers` capability: each agent uses its `address` (or its `name` when `address` is omitted) on the shared network.
 
 ```python
 from pydantic_ai import Agent
@@ -46,80 +42,98 @@ result = bob.run_sync('Review the migration findings sent by alice.')
 print(result.output)
 ```
 
-Handles are unique within a network, and an agent with no `name` raises `UserError` when it is built. Binding `Peers(network)` to the same agent again, as a run capability or from a capability function, keeps its handle and inbox; passing another inbox raises `UserError`. Pass `Peers(network, handle='alice')` to join under another handle, or `Peers(network, inbox=LocalPeerInbox(path=...))` to keep incoming messages in a file.
+Static addresses are unique within an `InMemoryPeerNetwork`, and an agent with neither `address` nor `name` raises `UserError` when it is built. Pass `Peers(network, address='alice')` to pick a static address different from the agent's `name`.
 
-The model gets `list_peers(query='')` and `send_message(to, text, reply_to=None)`. The list shows other reachable sessions, including their handle, ID, status, `waiting_for`, `status_since`, `accepts_messages`, pending-message count, title, workspace, and branch. The optional query filters by handle, title, workspace, or branch; the list is capped at `max_listed` (default `30`). Send to a listed handle or ID. The send result says whether the message was delivered to a running peer, queued for a peer with no active run, or refused, and includes the message ID for accepted messages. `reply_to` can reference an earlier message ID; it does not wait for a reply.
+The model gets `list_peers(query='')` and `send_message(to, text, reply_to=None)` (exported as `PEER_TOOL_NAMES`). The list shows other reachable sessions, including their handle, ID, status, `waiting_for`, `status_since`, `accepts_messages`, pending-message count, title, workspace, and branch. The optional query filters by handle, title, workspace, or branch; the list is capped at `max_listed` (default `30`). Send to a listed handle or ID. The send result says whether the message was delivered to a running peer, queued for a peer with no active run, or refused, and includes the message ID for accepted messages. `reply_to` can reference an earlier message ID; it does not wait for a reply. `send_message` runs sequentially (`sequential=True`) so per-run send limits and duplicate checks remain deterministic if the model emits multiple tool calls in one response.
 
-`Peers` reads new messages before and after each model request:
+`Peers` reads new messages before each model request and after a turn that would otherwise end the run:
 
 - Messages waiting when a run starts enter its first model request.
 - A message arriving mid-run can trigger an additional model request before that run ends.
-- Messages that have not entered conversation history stay in the inbox across runs; an agent may finish its run before a reply arrives.
+- Messages are acknowledged only after the model request completes and all response hooks accept it. If the model request fails, is retried, or the process crashes mid-request, unacknowledged messages stay pending for the next run.
+- When a run pauses for `DeferredToolRequests`, unread messages arriving during that turn stay pending instead of being pulled unseen.
 
 `InMemoryPeerNetwork` never starts a run: a message to an idle peer waits until the application starts that peer's next turn. Whether an incoming message wakes an idle recipient is the host network's policy.
 
-With a sequential `InputGuardrail`, the guard checks the user prompt before queued peer messages are added, so a blocked run sends no request and leaves them in the inbox. With `parallel=True`, the request runs alongside the guard, so peer messages can enter history and leave the inbox even if the guard later blocks.
+With a sequential `InputGuardrail`, the guard checks the user prompt before queued peer messages are added, so a blocked run sends no request and leaves them pending. With `parallel=True`, the request runs alongside the guard, so peer messages can enter history even if the guard later blocks.
 
-## Transport and persistence
+## One agent serving many conversations
 
-To set the `workspace` or `title` that `list_peers` shows, or to join a peer that is not one agent, call `join()` yourself. It returns this peer's `PeerConnection`; pass it to `Peers` together with the same inbox. Joining without an inbox is send-only: incoming messages are refused.
+In a server where one `Agent` serves many users or conversations concurrently, do not bind a single static address at agent construction time. Pass a per-run `address` resolver so each run gets its own scoped `PeerEndpoint` from the shared `PeerNetwork`, and pass `allow_discover` and `allow_send` callbacks to enforce tenant boundaries:
 
 ```python
 from pydantic_ai import Agent
 from pydantic_ai_harness import Peers
-from pydantic_ai_harness.peers import InMemoryPeerNetwork, LocalPeerInbox
+from pydantic_ai_harness.peers import InMemoryPeerNetwork
 
-network = InMemoryPeerNetwork()
-inbox = LocalPeerInbox()
-connection = network.join(handle='alice', inbox=inbox, workspace='/work/api', title='Fix auth')
-alice = Agent('anthropic:claude-opus-5-5', capabilities=[Peers(connection, inbox=inbox)])
+
+def same_tenant(sender: str, target: str) -> bool:
+    return sender.split(':', 1)[0] == target.split(':', 1)[0]
+
+
+network = InMemoryPeerNetwork(allow_discover=same_tenant, allow_send=same_tenant)
+assistant = Agent(
+    'anthropic:claude-opus-5-5',
+    deps_type=str,
+    capabilities=[Peers(network, address=lambda ctx: f'{ctx.deps}:{ctx.conversation_id}')],
+)
 ```
 
-`InMemoryPeerNetwork` is an in-process example, not a cross-process transport. Its members stay joined, and their handles taken, for the network's lifetime; to retire a session, set its inbox's `accepting` to `False`.
+Without `allow_discover` and `allow_send`, every registered address on `InMemoryPeerNetwork` or `SqlitePeerNetwork` can discover and message every other registered address. Always pass both callbacks whenever one network is shared across tenants. Because dynamic addresses are only known per run, `Peers` does not pre-register them when the agent is built. Call `await network.register(addr, ...)` to make a conversation discoverable in `list_peers` and reachable via `send_message`, or call `await network.deliver(...)` to queue host-delivered messages directly to an unregistered address.
 
-### Across processes on one machine
+Both built-in networks keep deduplication history (`max_pending * 4` recent acknowledged IDs per recipient) while an address is registered, holds an active run claim, or has pending messages. Once an unregistered address is unclaimed and has no pending messages, its mailbox and deduplication history are reclaimed (and its rows deleted on disk in `SqlitePeerNetwork`), so dynamic per-conversation addresses do not grow memory or disk without bound. Keep an address registered if you need deduplication to outlive idle gaps.
 
-`LocalSocketPeerNetwork` connects agents that run as separate processes of one user on one machine. Each process calls `join()` and keeps the block open while the peer is reachable; pass the connection and the same inbox to `Peers`. The group is a directory the host chooses, and every process of the group passes the same one.
+For receive-only agents that accept messages delivered by the host (for example from Slack, a webhook, or a CLI) without giving the model peer tools, pass `tools=()`. The host writes incoming messages with `await network.deliver(...)`, and `Peers` delivers them into the run as untrusted `PeerMessagePart` items without adding peer tools or extra instructions. You can also expose a subset of `PEER_TOOL_NAMES`, such as `tools=['list_peers']` or `tools=['send_message']`.
+
+## Multi-process and custom networks
+
+`SqlitePeerNetwork` connects multiple processes on one machine using SQLite WAL mode (Linux, macOS, and Windows). Unlike `InMemoryPeerNetwork` (which auto-registers static `Peers(network)` agents for the lifetime of the process), `SqlitePeerNetwork` persists across process exits, so the host calls `await network.register(address, ...)` when a session starts and `await network.unregister(address)` when it exits so departed sessions do not stay listed as idle peers. Pending messages survive process restarts, the database directory and file are created with `0700` and `0600` permissions (refusing symlinks and writable shared directories), stale claims from crashed processes are reaped automatically after `claim_ttl_seconds` (default `300.0` seconds), and acknowledged message bodies are scrubbed on disk with older acknowledged IDs pruned past the dedup window:
 
 ```python
-import asyncio
+from pydantic_ai import Agent
+from pydantic_ai_harness import Peers
+from pydantic_ai_harness.peers import SqlitePeerNetwork
+
+network = SqlitePeerNetwork('/path/to/private/peers.sqlite')
+alice = Agent('anthropic:claude-opus-5-5', name='alice', capabilities=[Peers(network)])
+bob = Agent('anthropic:claude-opus-5-5', name='bob', capabilities=[Peers(network)])
+# Call `await network.register('alice')` / `await network.register('bob')` on session startup,
+# and `await network.unregister(...)` on session shutdown.
+```
+
+`LocalSocketPeerNetwork` connects same-user processes on Linux and macOS through a private (`0700`) directory of `0600` Unix sockets, verifying each connecting process's effective UID (`SO_PEERCRED` / `getpeereid`). Open it with `async with LocalSocketPeerNetwork(directory) as network:`, register local addresses with `await network.register(address, ...)`, and pass `Peers(network, address=...)` to each agent. Messages stay in the receiving process's memory (lost on crash/exit), crashed peers disappear on the next listing, and an optional `on_message(address, message)` callback wakes idle recipients immediately:
+
+```python
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from pydantic_ai import Agent
 from pydantic_ai_harness import Peers
-from pydantic_ai_harness.peers import LocalPeerInbox, LocalSocketPeerNetwork
+from pydantic_ai_harness.peers import LocalSocketPeerNetwork
 
 
-async def main():
-    with TemporaryDirectory(prefix='peers-', dir='/tmp') as directory:
-        network = LocalSocketPeerNetwork(Path(directory))
-        inbox = LocalPeerInbox()
-        async with network.join(handle='alice', inbox=inbox, workspace='/work/api') as connection:
-            alice = Agent('anthropic:claude-opus-5-5', name='alice', capabilities=[Peers(connection, inbox=inbox)])
-            assert alice.name == 'alice' and await connection.peers() == []  # no other peer has joined
-
-
-asyncio.run(main())
+async def main() -> None:
+    async with LocalSocketPeerNetwork(Path.home() / '.local/state/my-app/peers') as network:
+        await network.register('alice')
+        alice = Agent('anthropic:claude-opus-5-5', name='alice', capabilities=[Peers(network)])
+        await alice.run('Check in with peers.')
 ```
 
-- **Group:** whoever can open the directory. It must be owned by the current user with no group or world access (mode `0700`, ignoring a setgid bit); a missing directory is created that way, and any other mode is refused with `UserError`. `join()` refuses a directory when one above it is not owned by you or root, or is writable by its group or by other users unless it has the sticky bit and is owned by root, as `/tmp` is. `join()` resolves the path one name at a time and checks every directory it passes through, including any that holds a symlink. A symlink in the path must be owned by you or root and have no other hard link. Every directory `join()` accepts is yours or root's, and sits in a directory where only you or root can rename or remove it (one closed to others, or a root-owned sticky one like /tmp), so only you or root can swap one after join. In a shared directory such as `/tmp`, another user who creates the name first makes `join()` refuse it. On macOS, every directory above the group directory must be readable by you. Keep its path short: a socket path over 103 bytes is refused. Linux and macOS only: `join()` raises `UserError` on other platforms.
-- **Endpoints:** a joined peer serves a socket (`0600`) and a registration file in the directory. It owns both until the `async with` block ends, which removes them, also when the block is cancelled. A process that crashes leaves them behind, and the next listing by another peer removes a registration whose socket refuses connections or is gone. A peer that rejoins gets a new ID, so a send to its old ID raises `LookupError`.
-- **Handles:** `join()` raises `UserError` while a live peer holds the handle. A handle left by a crashed peer can be taken again.
-- **Delivery:** a message goes to the recipient's `LocalPeerInbox`, so the delivery statuses, `max_pending`, the size limit and the idempotent `key` are the ones `InMemoryPeerNetwork` gives. An incoming message never starts a run: a recipient with no active run holds it as `queued`. `join()` without an inbox is send-only. A send to a peer that cannot be reached raises `LookupError` after one retry.
-- **Limits:** `LocalSocketPeerNetwork(directory, max_message_bytes=..., timeout=...)` sets the message size limit (default `MAX_MESSAGE_BYTES`) and the per-request deadline in seconds (default `0.5`). Give every peer in the group the same `max_message_bytes` on its network and its inbox: a message above a receiver's frame limit gets no reply, so its sender sees `LookupError`. Give every peer the same `timeout` too: a receiver with a shorter deadline than its sender can refuse a message as `unknown sender` while the sender is still answering. A handle, workspace and title must total at most 512 UTF-8 bytes. `reply_to` counts toward the frame limit, which follows from `max_message_bytes`: a sender refuses a message whose frame exceeds it as `too long`, without sending it.
+`InMemoryPeerNetwork`, `SqlitePeerNetwork`, and `LocalSocketPeerNetwork` share the same async lifecycle methods: `register(...)`, `update(...)` (partial metadata, status, and `accepts_messages` updates), `unregister(...)`, `deliver(...)`, `list_pending(...)`, and `clear_pending(...)`. All three also accept `allow_discover` and `allow_send` callbacks and `claim_ttl_seconds`.
 
-Each socket accepts only connections whose process runs as the same user. It checks that user ID, not which process connected, so any process of that user with access to the directory can join the group, present a live peer's handle, claim a registered peer's sender ID, and drop that peer's message by sending first under its ID and key. A receiving peer rebuilds each message's sender from the sender's registration only after that member's socket answers as the registered instance; a message whose claimed sender does not is refused as unknown. The receiver derives the stored message id from that verified sender and the send's key, so one sender cannot take another's message id. A sender whose serving loop is blocked while it sends from another loop gets `LookupError` when every peer uses the same `timeout`. A sender whose socket is gone gets its message refused as `unknown sender`. After the `join()` block ends, `peers()` and `send()` on its connection raise `LookupError`. Only separate users keep agents that must not trust each other apart: run them under separate users. Separate directories only keep cooperating groups from crossing.
+For multi-worker servers across machines (such as a Postgres-backed service) or other custom transports, implement `PeerNetwork` and `PeerEndpoint` and pass the network to `Peers(network, address=...)`. Custom `PeerNetwork` implementations manage their own peer registration (only `InMemoryPeerNetwork` auto-registers static `Peers(network)` addresses):
 
-For sessions on other machines, or to authenticate peers beyond the user ID, implement `PeerConnection` in the host. The host owns peer identity, routing, authentication, and user-visible notifications; the model supplies only the recipient, text, and optional `reply_to` ID. Implement:
+- `PeerNetwork.endpoint(address)` returns the `PeerEndpoint` bound to `address`. One endpoint handles both sending and receiving for that address, so sender identity and inbox cannot be mismatched.
+- `list_peers()` returns other peers visible to this address as `PeerInfo` objects.
+- `send(recipient, text, *, idempotency_key, reply_to=None)` builds a `PeerMessage` whose `sender` is a `PeerSender` taken from the host's authenticated identity, never from tool arguments. Check authorization before looking up the recipient so unauthorized callers cannot probe existence or queue depth. Deduplicate retries with `idempotency_key`, return a `PeerDelivery` (`delivered`, `queued`, or `refused`), and raise `LookupError` if an authorized recipient no longer exists.
+- `take(run_id, *, read_key, limit=None)` claims the mailbox for `run_id` and returns a `PeerMessageBatch` containing up to `limit` untaken messages and an optional `claim_token` for fencing stale workers. Repeating `take` with the same `(run_id, read_key)` must return the exact same batch of messages so retries replay cleanly.
+- `acknowledge(run_id, message_ids, *, claim_token=None)` marks those messages handled when `run_id` and `claim_token` still own the mailbox.
+- `release(run_id, *, claim_token=None)` releases the claim and returns any unacknowledged messages to pending when `run_id` and `claim_token` still own the mailbox.
 
-- `peers()` returns other peers as `PeerInfo` objects.
-- `send()` builds a `PeerMessage` whose `sender` is a `PeerSender` taken from the host's authenticated identity, never from the model's tool arguments. It delivers the message, returns a `PeerDelivery` (`delivered`, `queued`, or `refused`), and raises `LookupError` for a peer that disappeared.
-- `send()` also receives an idempotency `key` for the sending tool call; a retried send with the same key must not deliver a second message. `InMemoryPeerNetwork` derives the message ID from `key`, so `LocalPeerInbox` drops a repeat that is still pending or among its last `max_pending` acknowledged messages; custom transports pairing with `LocalPeerInbox` should derive the message ID from `key` the same way.
+Pass `max_received_per_request` on `Peers` (default `10`, or `None` for unlimited) to bound how many peer messages enter a single model request.
 
-`LocalPeerInbox(path=...)` saves pending messages to an atomically replaced JSON file at a host-chosen per-recipient path, on the machine running the agent, not in the workspace. Use a private directory for that path. An inbox without `path` keeps messages only in memory. Use `LocalPeerInbox(accepting=False)` to refuse new messages, or change its `accepting` flag later; pending messages are retained. A file-backed inbox does not provide a network or coordinate simultaneous writers across processes. Pass the same inbox to the recipient's transport endpoint and `Peers(connection, inbox=...)`; without an inbox bound to `Peers`, the capability provides sending tools but does not read a recipient inbox.
+### Deprecations
 
-To hold messages in host storage instead, implement `PeerInbox`. `Peers` calls `take(run_id)` before and after each model request: the first call claims the inbox for that run, and each call returns the messages the run has not taken yet. It calls `acknowledge(message_id)` once a message has entered conversation history, and `release(run_id)` when the run ends; messages taken but not acknowledged stay held for the next run. While one run holds the inbox, `take` returns nothing to another. `LocalPeerInbox` is the in-process implementation.
+The older split types `PeerConnection`, `PeerInbox`, and `LocalPeerInbox`, along with `InMemoryPeerNetwork.join()`, `Peers(handle=...)`, and `Peers(network, inbox=...)`, are deprecated and emit `HarnessDeprecationWarning`. They will be removed in a future major release. Use `PeerNetwork`, `PeerEndpoint`, `Peers(network, address=...)`, and `SqlitePeerNetwork` instead.
 
 ### Wire format
 
@@ -136,7 +150,7 @@ To hold messages in host storage instead, implement `PeerInbox`. `Peers` calls `
 }
 ```
 
-`text` is limited to `MAX_MESSAGE_BYTES` UTF-8 bytes. The inbox file of `LocalPeerInbox` is not a cross-process contract: other processes reach a recipient through the host's transport, which admits each message into the recipient's inbox.
+`text` is limited to `MAX_MESSAGE_BYTES` UTF-8 bytes.
 
 Incoming text arrives as a `PeerMessagePart`, a [capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) with no authority. The model sees it on the user channel as `<pyai:data kind="peers.message" sender="alice" id="msg-1">...</pyai:data>`, with the host-supplied sender handle and a note that the peer wrote it rather than the user or the application. Text that imitates a frame gets a note naming the peer instead of being escaped.
 
@@ -146,14 +160,22 @@ A host that delivers peer messages itself must send each one as its own message 
 
 Find peer messages in history by type or with `read_peer_message(part)`, which returns the `PeerMessage` a part carries rather than its displayed text.
 
+## Durable execution
+
+`Peers` supports [durable execution](https://pydantic.dev/docs/ai/durable_execution/overview/). Inbox reads (`take`), acknowledgements (`acknowledge`), releases (`release`), peer discovery (`list_peers`), and sends (`send`) run through `@durable_operation`, so durable engines record and replay them deterministically:
+
+- Each `take` passes a deterministic per-step `read_key`, so a crash after the backend commits a batch replays the exact same batch on retry.
+- Each `send` passes an `idempotency_key` (`run_id:run_step:tool_call_id`), so a retried send does not deliver a duplicate message.
+- When a durable engine suspends or evicts a run while waiting on an external event or timer, `Peers` leaves the inbox claim held until the run resumes and finishes. Terminal errors release the claim so the next run can read pending messages. On engines that suspend or evict by cancelling the run (`keeps_tasks_across_waits=False`, such as Hatchet, AWS Lambda, Absurd, and pgtask), `Peers` cannot distinguish idle eviction from terminal cancellation, so a `CancelledError` also leaves the claim held until `claim_ttl_seconds` reaps it.
+- `claimed_at` is refreshed only on `take()`. On backends with a finite `claim_ttl_seconds` (such as `SqlitePeerNetwork` and `LocalSocketPeerNetwork`, both defaulting to `300.0` seconds), if a run suspends or a single active step (such as a slow tool call) runs longer than `claim_ttl_seconds` while holding unacknowledged messages, another run can reap the claim and receive those messages (at-least-once delivery), and the first run's late `acknowledge`/`release` is fenced off. Set `claim_ttl_seconds=None` (or higher than your maximum wait or step duration) when runs can stay between `take()` calls longer than 5 minutes. `InMemoryPeerNetwork` defaults to `claim_ttl_seconds=None`; if you use it under an engine whose `keeps_tasks_across_waits` is `False`, pass a finite `claim_ttl_seconds` so a cancelled run does not hold the mailbox claim indefinitely.
+- Use a persistent `PeerNetwork` (such as `SqlitePeerNetwork` on one machine or a database-backed network across workers) when runs can recover in a new process.
+
 ## Limits and scope
 
-`MAX_MESSAGE_BYTES` (16384 UTF-8 bytes) and `MAX_PENDING` (50) are public transport contract defaults. A host transport can use them to reject oversized wire messages and bound incoming queues before messages reach `LocalPeerInbox.receive()`. `Peers` also defaults to `max_messages_per_run=10` and `max_listed=30`. Only delivered or queued messages count toward `max_messages_per_run`. Sending the same text to the same peer twice in one run, or exceeding the limit, tells the model without sending the message. All limits must be positive. See the [peer API reference](https://pydantic.dev/docs/ai/harness/peers/#api-reference) for the host-facing transport types and helpers.
+`MAX_MESSAGE_BYTES` (16384 UTF-8 bytes) and `MAX_PENDING` (50) are public transport contract defaults. A host network can use them to reject oversized messages and bound incoming queues. `Peers` also defaults to `max_messages_per_run=10` (outbound sends) and `max_listed=30`. Only delivered or queued messages count toward `max_messages_per_run`. Sending the same text to the same peer twice in one run, or exceeding the limit, tells the model without sending the message. All limits must be positive. See the [peer API reference](https://pydantic.dev/docs/ai/harness/peers/#api-reference) for the host-facing transport types and helpers.
 
-Unlike [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/), `Peers` does not create a child run, forward dependencies or usage, or wait for another agent's result. Delivery is observable through `EnqueuedMessagesEvent`; the host can inspect `LocalPeerInbox.pending()` for outstanding messages.
-
-`Peers` does not support durable execution yet: the engine records neither inbox reads nor sends, so a replay could deliver different messages. Combining it with any [durable execution](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/) capability raises `UserError` when the agent is constructed, and so does wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`.
+Unlike [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/), `Peers` does not create a child run, forward dependencies or usage, or wait for another agent's result. Delivery is observable through `EnqueuedMessagesEvent`; the host can inspect `await network.list_pending(address)` for outstanding messages.
 
 ## Telemetry
 
-`Peers` emits no spans of its own. Its tools are ordinary tool calls in core's tool spans. Delivered peer messages are enqueued into the conversation, which core reports as an `EnqueuedMessagesEvent`, and follow core's content-capture setting. It adds no per-message or persistence spans, and makes no model calls of its own. `LocalSocketPeerNetwork` exchanges frames over local Unix sockets and emits no spans either: transport admission and inbox telemetry are left to the host.
+`Peers` emits no spans of its own. Its tools are ordinary tool calls in core's tool spans. Delivered peer messages are enqueued into the conversation, which core reports as an `EnqueuedMessagesEvent`, and follow core's content-capture setting. It adds no per-message or persistence spans, and makes no model or network calls of its own: transport admission and inbox telemetry are left to the host.

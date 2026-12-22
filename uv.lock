@@ -19,6 +19,9 @@ exclude-newer-span = "P7D"
 [options.exclude-newer-package]
 boxd = "2026-11-23T10:00:00Z"
 cassetter = false
+fastmcp = "2026-12-16T00:00:00Z"
+fastmcp-slim = "2026-12-16T00:00:00Z"
+fastmcp-tasks = "2026-12-16T00:00:00Z"
 genai-prices = false
 google-genai = "2026-12-03T00:00:00Z"
 hatchet-sdk = "2026-12-02T00:00:00Z"
@@ -49,7 +52,6 @@ members = [
     "pydantic-ai-harness",
     "pydantic-ai-pax",
     "pydantic-ai-slim",
-    "pydantic-clai2",
     "pydantic-evals",
     "pydantic-graph",
 ]
@@ -711,19 +713,6 @@ wheels = [
 ]
 
 [[package]]
-name = "authlib"
-version = "1.9.5"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "cryptography" },
-    { name = "joserfc" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/04/96/6e7ed72bb49762a9b65d51c4cb235d793f0485cd8d6f7e9404ce955a4808/authlib-1.9.5.tar.gz", hash = "sha256:3f031d5e9b6486089e91e8f7f1b68f36275f3151c66460d650fc90d420545fd7", size = 183564, upload-time = "2026-11-05T16:13:18.409Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/58/d7/d384e7a639dd1d018767ba0fe39601b61cded066bb7af38db31ec998252d/authlib-1.9.5-py2.py3-none-any.whl", hash = "sha256:e32a63e3d869196b61816b2602231862179a2ffc29358c009d1f022c8b86a8b2", size = 267074, upload-time = "2026-11-05T16:13:16.766Z" },
-]
-
-[[package]]
 name = "av"
 version = "18.1.1"
 source = { registry = "https://pypi.org/simple" }
@@ -996,24 +985,24 @@ wheels = [
 
 [[package]]
 name = "boxlite"
-version = "0.10.7"
+version = "0.10.8"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f1/b1/a445910349760041c290bc1a7227fc68cb5b2f19b845ad660841165fdaa0/boxlite-0.10.7-cp311-cp311-macosx_14_0_arm64.whl", hash = "sha256:9758254058b1ff0de5d5c2a1338e87ecd071d2704ba90ac70c42a5a81a83cb9a", size = 40618823, upload-time = "2026-10-18T01:34:00.027Z" },
-    { url = "https://files.pythonhosted.org/packages/c0/fe/3769052575c7b3bea2164b5f44af774d577fbb72529ff78f8d46d8f74c43/boxlite-0.10.7-cp311-cp311-manylinux_2_28_aarch64.whl", hash = "sha256:8e5b065c7476b4a87ef21d18e1522054461e7a3ba339050334d180923bcb57f1", size = 42888082, upload-time = "2026-10-18T01:34:03.769Z" },
-    { url = "https://files.pythonhosted.org/packages/6b/e9/2d2476edfb04f85168363a39d27746f0864c80d4031dcc3efcd84bcf9bbc/boxlite-0.10.7-cp311-cp311-manylinux_2_28_x86_64.whl", hash = "sha256:40c0c0cf551e29837642e5bd81c9e3e00baec1f4cd93e0dac5c012a8a8223953", size = 38895777, upload-time = "2026-10-18T01:34:08.257Z" },
-    { url = "https://files.pythonhosted.org/packages/48/36/35d0ff82b375969906f7f3b080ef7fbbb8371a2b58ffddc9c0cd3427b071/boxlite-0.10.7-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:97a3c9a7fba9b76182fafe5696288efba4c5e2057530942146192360d8378463", size = 40622820, upload-time = "2026-10-18T01:34:12.737Z" },
-    { url = "https://files.pythonhosted.org/packages/48/13/0691b95b587a8af4ab215ba204bd7ae86caf78dc54baa12e63601925d928/boxlite-0.10.7-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:024c9de004355a595ba54c23648c713c0e6f76f68034d31fa148c181cef51bee", size = 42879965, upload-time = "2026-10-18T01:34:17.267Z" },
-    { url = "https://files.pythonhosted.org/packages/9c/63/389cf73c6dbd0c115601b60528942edbf0485fc002c40f58de4761e269d5/boxlite-0.10.7-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:8d29b231dfca853a3d75165b45ab4b0fd2edbc7fe5ee4067c5caf8b2e5f7d7c5", size = 38893454, upload-time = "2026-10-18T01:34:21.841Z" },
-    { url = "https://files.pythonhosted.org/packages/69/8c/2e78a99992d1b5acb0d3bbcce99fa078a92095e4c53cc3de090be51d831c/boxlite-0.10.7-cp313-cp313-macosx_14_0_arm64.whl", hash = "sha256:dce36e669094d382e09496ec844d5dfef6b3c6fec07a0f44a6f56c3ed7b86fe3", size = 40622921, upload-time = "2026-10-18T01:34:26.35Z" },
-    { url = "https://files.pythonhosted.org/packages/77/0b/e8a16f2d3e029c72f70b73380a0bf624af712ee62fee2afcabb5fc751924/boxlite-0.10.7-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:615e0d43c0792aaaf10c6730666552263f94b3c3c607ce2812938c202bb70b2a", size = 42876826, upload-time = "2026-10-18T01:34:31.104Z" },
-    { url = "https://files.pythonhosted.org/packages/6b/ff/fa26bcb7af001d84d25e9eef17689324bbdfc1944e44c7dd3196831568d5/boxlite-0.10.7-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:81b2579749d29a89481863e37b27c6c919a8279573a8601826eaed1430a6e5e4", size = 38892539, upload-time = "2026-10-18T01:34:35.588Z" },
-    { url = "https://files.pythonhosted.org/packages/e2/13/6d1baf5a822d736e218e7b8d3305839ca1b2a97a31c9a954f26856a6bd4a/boxlite-0.10.7-cp314-cp314-macosx_14_0_arm64.whl", hash = "sha256:fd11510b9e3f2d1dc38e706dfa2eb569671e7079468bb9075f250804306fa133", size = 40621587, upload-time = "2026-10-18T01:34:39.858Z" },
-    { url = "https://files.pythonhosted.org/packages/9a/f0/dfd7ed9c4da7f89feed52ebb782c4a7a0799ca8e97e648358c664489e78b/boxlite-0.10.7-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:29e281a415627a76b0d7c0cd254b649c8db172a1d0356850f2c42c9c8b0c3e79", size = 42885269, upload-time = "2026-10-18T01:34:44.757Z" },
-    { url = "https://files.pythonhosted.org/packages/85/01/63eb2bba2581ff912a575930c40ce2feb090ddcda5404112edf4a2b69b8e/boxlite-0.10.7-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:417a8ed052796179a0680f9a58ab0cc0c302c635c7e4d207d2071ee5c4c25705", size = 38895278, upload-time = "2026-10-18T01:34:48.677Z" },
-    { url = "https://files.pythonhosted.org/packages/d2/0b/6807ba036c3818bbcc62c7ca7c61fd6c4534c958001fcb05f3cfff258d50/boxlite-0.10.7-cp314-cp314t-macosx_14_0_arm64.whl", hash = "sha256:f36f9af56f355d08776f782963fa71a7868d028723df24efd9fc01c27142783f", size = 40620576, upload-time = "2026-10-18T01:34:52.543Z" },
-    { url = "https://files.pythonhosted.org/packages/4a/48/21e952ec2b65f827c7245c3008d48a550bdef9f22e5bb90afbc08889a72a/boxlite-0.10.7-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:04c9b6b7c8fcde53246f5fd6f86ee9a11676142ad55cef59fdde5cb339a0c612", size = 42876965, upload-time = "2026-10-18T01:34:56.785Z" },
-    { url = "https://files.pythonhosted.org/packages/fb/aa/f26445cbc397256edb2b73abb67a7f4345a1bdca3cfa358be211f60ac811/boxlite-0.10.7-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:b9586e737242bed22f9a875846c09d98c2998d778c530647590764fd13b42450", size = 38892912, upload-time = "2026-10-18T01:35:00.586Z" },
+    { url = "https://files.pythonhosted.org/packages/00/0c/f8a3dc0b957c7b72eda9db9481a651ed087537ac5bd8954b275294f32135/boxlite-0.10.8-cp311-cp311-macosx_14_0_arm64.whl", hash = "sha256:f4677dea3e6482310ac605ed24457905a544dbd3a07d24ad44adf1b5d6591658", size = 40808688, upload-time = "2026-10-23T17:06:11.135Z" },
+    { url = "https://files.pythonhosted.org/packages/ba/05/e2f08bdf77e282a986dc8ebd1cf73ba7ad450ae7c2ee53699af2f1cc1c45/boxlite-0.10.8-cp311-cp311-manylinux_2_28_aarch64.whl", hash = "sha256:ed52ffab5280122b8a29dc2f77df66e63cb6c39ce94812227859c2f24ac60a05", size = 43048826, upload-time = "2026-10-23T17:06:14.367Z" },
+    { url = "https://files.pythonhosted.org/packages/32/37/0ea7c3724bf508403e6d673881ebbc609f2daa401ad295354d53a2a44a6f/boxlite-0.10.8-cp311-cp311-manylinux_2_28_x86_64.whl", hash = "sha256:bf8ee64adac854c128c8bc51e673c16748f08400718926b066fc6515b0566c5e", size = 39022221, upload-time = "2026-10-23T17:06:17.729Z" },
+    { url = "https://files.pythonhosted.org/packages/5b/ca/2dfb72f7346f2ae7833f9f0c10749ce421aa75809954caf3a30aa467d470/boxlite-0.10.8-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:61a2a2fa3ee757f6bd6d982cfaad0c9b40eb7d5dd8d0dc0ff2b328e47b34d555", size = 40801869, upload-time = "2026-10-23T17:06:21.457Z" },
+    { url = "https://files.pythonhosted.org/packages/02/35/3c7919bec86adb5de209c55c32cc757b20f80384c05c56d36a3660f42982/boxlite-0.10.8-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:284df47fd38829a7f58b52c261e6285b90e7f9c0d1fb366382053cea369188d9", size = 43044049, upload-time = "2026-10-23T17:06:24.529Z" },
+    { url = "https://files.pythonhosted.org/packages/59/fb/c25d3ad019f359c2e5ed94ac820bb3b1e2a8d08424403b0cb13095eb5681/boxlite-0.10.8-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:2061e6a0e725b73fed044decd4c57c3840457ffb1e919bd3e7d381f66f99b34e", size = 39015401, upload-time = "2026-10-23T17:06:27.639Z" },
+    { url = "https://files.pythonhosted.org/packages/8b/f5/aece4fc7fbf55e4c989cb8fba61b103a2f032d65d12a73451a0a2bfa8a7b/boxlite-0.10.8-cp313-cp313-macosx_14_0_arm64.whl", hash = "sha256:83dc0e81f5184c06f9a8ce702f2c0a5067b9528c2886d743a8c70ee9f996556f", size = 40800467, upload-time = "2026-10-23T17:06:31.088Z" },
+    { url = "https://files.pythonhosted.org/packages/7e/2c/82d5112949b862a935066d43bed012ad087854eb7c0e1cf1b9f4e8d72ba8/boxlite-0.10.8-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:f4184c20effa9770987b72e808200f72dfc32d84014f6b7cf3e0fa1a2810cb29", size = 43043443, upload-time = "2026-10-23T17:06:34.095Z" },
+    { url = "https://files.pythonhosted.org/packages/78/a5/5768eaaad42cb56450a581a95228c4fafb920f93533a251a5c7671deec6c/boxlite-0.10.8-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:6943c4715d3af83017656038a75295f9621b4c5ea9d47ada25e817aa04134555", size = 39015225, upload-time = "2026-10-23T17:06:37.278Z" },
+    { url = "https://files.pythonhosted.org/packages/94/a8/2e8ba023457883956464067ca390457500ff61d1848adaf4f2aa6392b428/boxlite-0.10.8-cp314-cp314-macosx_14_0_arm64.whl", hash = "sha256:e932948ef70d1d68f81560a0f9eb5dd7e86d55dac0bc956150ad4d3746953bf1", size = 40801650, upload-time = "2026-10-23T17:06:40.305Z" },
+    { url = "https://files.pythonhosted.org/packages/d5/97/9c20121fc574663203b4be7b2822ed35b9599b275cc8b123c595ca59a803/boxlite-0.10.8-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:c4497fbafaa96addd22ecee06d8f32d89c74437cc6ea38ab63f11d96f082c7eb", size = 43048023, upload-time = "2026-10-23T17:06:43.528Z" },
+    { url = "https://files.pythonhosted.org/packages/e6/c8/b845c974c3080745636dbed464242088ec0bfe43926ff0b6b6b829741d36/boxlite-0.10.8-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:b4cbbed750a41d9c6e0324f5aaa70951363d6b66a5e8414f8fcaf445554c8de3", size = 39014377, upload-time = "2026-10-23T17:06:47.24Z" },
+    { url = "https://files.pythonhosted.org/packages/10/82/a341fb922869dc43e3dacdb3a74aab342315178ef0f84169f2dfa78fb4af/boxlite-0.10.8-cp314-cp314t-macosx_14_0_arm64.whl", hash = "sha256:fee7769a165271012be1878e904da66ced19a4b82b3a55b3153634d39a48d13a", size = 40800921, upload-time = "2026-10-23T17:06:50.421Z" },
+    { url = "https://files.pythonhosted.org/packages/59/2e/d01df4c9c9d54feb9deba50db77d2b644e05d932c2f983683d1d3714050d/boxlite-0.10.8-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:25a160236ebd19c4bf09884a81d3865eb82555dc0f22406f07acc3d791ec7fc4", size = 43044012, upload-time = "2026-10-23T17:06:54.066Z" },
+    { url = "https://files.pythonhosted.org/packages/5f/2f/da242d11a0be153b9698ac15a4daa9b42b9ac616984e5d77b6dda3c03d0b/boxlite-0.10.8-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:cf605309b6a19b9b75f34bf26d1bf887ab0396783febbf2d2a7c59b8a3016879", size = 39020301, upload-time = "2026-10-23T17:06:57.169Z" },
 ]
 
 [[package]]
@@ -2610,47 +2599,48 @@ wheels = [
 
 [[package]]
 name = "fastmcp"
-version = "4.1.8"
+version = "4.2.10"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "fastmcp-slim", extra = ["client", "server"] },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/de/fa/5b41ba810e250a8a9b9953e548defec7755d8c16733c4721a1fa87837926/fastmcp-4.1.8.tar.gz", hash = "sha256:1c2b4877472f3d3ad38ffe7f835d3316f9ac6eada801dcfa8db70b15da6054fd", size = 42873995, upload-time = "2026-11-10T20:44:58.336Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/92/2d/1e6ea9af02f1dd532dab2afb5ecb9725248081f3f972c814a6fefbcbd359/fastmcp-4.2.10.tar.gz", hash = "sha256:3bf4e2e8efdd6ea96a84bbc091249edb575dd9ac6566eed3bcd748d6247f9943", size = 42278665, upload-time = "2026-12-15T18:00:09.149Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/89/b3/ee4ec632fcf2dae3d252822de552017cb8f5c59306cdaa4225a6b50d2833/fastmcp-4.1.8-py3-none-any.whl", hash = "sha256:7b5e7f3aa1b7c372d7f7284c7ea686f5a6d3d1db96d4c609029b67848c083ba1", size = 8231, upload-time = "2026-11-10T20:44:54.439Z" },
+    { url = "https://files.pythonhosted.org/packages/77/b5/95a84488e6190a1f99f46d3c22e221014aa99206b00ff92017dd5116a134/fastmcp-4.2.10-py3-none-any.whl", hash = "sha256:1a1d4388480eb09ea4597a414cf3400b89bd06d12d9d47d4ac70fc072964deb6", size = 8273, upload-time = "2026-12-15T18:00:06.906Z" },
 ]
 
 [[package]]
 name = "fastmcp-slim"
-version = "4.1.8"
+version = "4.2.10"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "mcp-types" },
     { name = "platformdirs" },
-    { name = "pydantic", extra = ["email"] },
+    { name = "pydantic" },
     { name = "pydantic-settings" },
     { name = "python-dotenv" },
     { name = "rich" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/90/fa/9cb1e558884b18ea367f3065e56cda9259efa0c4e54954f4e53a7fee9f20/fastmcp_slim-4.1.8.tar.gz", hash = "sha256:e0f194baca7f5781a554d07879cb709beed1a2d0796949e3693e0a96e291506a", size = 772710, upload-time = "2026-11-10T20:44:31.57Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1a/04/603dd3060c002fbb5eb4a82aba64932397e40cda6f6dd9877adf35707a9c/fastmcp_slim-4.2.10.tar.gz", hash = "sha256:dc0513078d42a5f4382c827ea137fa72a7e437040d2233881a36be7c3e22d4cd", size = 872263, upload-time = "2026-12-15T17:59:39.025Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/46/c2/af0e49afd5037714999f98c0e064a6ac57ad421c095623d5922228e35a2f/fastmcp_slim-4.1.8-py3-none-any.whl", hash = "sha256:2686ea58fe1112816101be10892ed2028aaf774c6205546c259be6e5f0c83530", size = 956248, upload-time = "2026-11-10T20:44:30.068Z" },
+    { url = "https://files.pythonhosted.org/packages/ef/1b/79540a36ae7a96785e2dab0967fc3462abb9f58cf268b37c56fd16b8c57d/fastmcp_slim-4.2.10-py3-none-any.whl", hash = "sha256:9f766c00705f6922cd005a5d177439dc7957538ef4870457b9ca7b85b918b2d5", size = 1065980, upload-time = "2026-12-15T17:59:37.579Z" },
 ]
 
 [package.optional-dependencies]
 client = [
-    { name = "authlib" },
     { name = "beartype", marker = "python_full_version >= '3.15'" },
+    { name = "email-validator" },
     { name = "exceptiongroup" },
     { name = "httpx2" },
     { name = "mcp" },
     { name = "opentelemetry-api" },
+    { name = "packaging" },
     { name = "py-key-value-aio", extra = ["filetree", "memory"] },
+    { name = "pyyaml" },
     { name = "starlette" },
 ]
 server = [
-    { name = "authlib" },
     { name = "beartype", marker = "python_full_version >= '3.15'" },
     { name = "certifi" },
     { name = "cyclopts" },
@@ -2678,7 +2668,7 @@ server = [
 
 [[package]]
 name = "fastmcp-tasks"
-version = "4.1.8"
+version = "4.2.10"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
@@ -2686,9 +2676,9 @@ dependencies = [
     { name = "pydocket" },
     { name = "redis" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/0d/25/e98171be0ff21070eeb81bc37ef995e7c13b2ac8d41b02970460eff45f31/fastmcp_tasks-4.1.8.tar.gz", hash = "sha256:23578ba4866dabcc9dd81790ec87814e276e2394da83ef3a2109006a38dbe87c", size = 56869, upload-time = "2026-11-10T20:44:52.617Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/43/c8/d049724871e311d4407a31c1be7da1793a088afe9fb78e3b35be3227cf2e/fastmcp_tasks-4.2.10.tar.gz", hash = "sha256:305c4e7788b2d8225a5c5f0bc376fc59e38795ee947917e51402980318ee1461", size = 59696, upload-time = "2026-12-15T18:00:03.006Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/97/3f/3cb0bc1cf8455a5de1c36ef083d066a1e85af955f5a117a8edfb4867f786/fastmcp_tasks-4.1.8-py3-none-any.whl", hash = "sha256:c7bf66c915f605791fad035a56502794c97c1600d07dcdf40374b91dc1eb3f2d", size = 67895, upload-time = "2026-11-10T20:44:51.685Z" },
+    { url = "https://files.pythonhosted.org/packages/91/56/4e247b82d09118c9841881da6b147914268441804d02b672396a34f82346/fastmcp_tasks-4.2.10-py3-none-any.whl", hash = "sha256:f0d21de596cf550ed459811c78203beeee7b3797484783ea6500a580ee903ccc", size = 70716, upload-time = "2026-12-15T18:00:01.813Z" },
 ]
 
 [[package]]
@@ -4396,6 +4386,27 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/af/50/b7041034d6c6af1e1373f1ea3505ddfa500b62dc63f147fed8dfcbb0970b/listentome-0.1.0.tar.gz", hash = "sha256:0dfb5db8da7d1999c019785c0c3b81d3ad4949d925214772c6601f3a167acb7c", size = 67471, upload-time = "2026-08-27T19:40:45.425Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/06/f9/8cf1fd057313335d946e7755dd29b2c22bc98df5c3313652c443b4886149/listentome-0.1.0-py3-none-any.whl", hash = "sha256:b656247c13c408d05db8051e8dcea4ba4caf96cb11f392aab5fda0fe186c0619", size = 10638, upload-time = "2026-08-27T19:40:46.155Z" },
+]
+
+[[package]]
+name = "livekit"
+version = "1.3.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "aiofiles" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
+    { name = "numpy", version = "2.5.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
+    { name = "protobuf" },
+    { name = "types-protobuf" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/4d/b0/51a0f0726117b3010081951d28a7447c46a856c7693e2894e6045daf74a6/livekit-1.3.0.tar.gz", hash = "sha256:a40a72a20c4a38e6e8ac75695568f862b193c1c5a840a413e37bfa481bf336dc", size = 404618, upload-time = "2026-11-16T20:07:23.201Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/93/a4/d4bc73a07d6cce4031ac06cceb314f1e3bf34e5c38a1c4037312fddb85ee/livekit-1.3.0-py3-none-macosx_10_15_x86_64.whl", hash = "sha256:e855de7277cf78fb0dce9da3e18f4627fce7300accd295581823cd3d78065cf7", size = 10355754, upload-time = "2026-11-16T20:07:09.185Z" },
+    { url = "https://files.pythonhosted.org/packages/65/26/b284e6c7163ec09b40cb720ad8143ce2e6fcdf5032a3a152416433cf9896/livekit-1.3.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:2028e2c93537142e1aaf19bdce4ee3bf699fc629227ab88375818695a202c7c2", size = 9067076, upload-time = "2026-11-16T20:07:12.442Z" },
+    { url = "https://files.pythonhosted.org/packages/4a/2d/d01010364e83cc9700fd60496221adbcedbe3533adba7c0c979a970ae0d2/livekit-1.3.0-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:e8e60f88925b812adb06adb73e5e3b1c667c401b019b6213a9bac81e0328b3b3", size = 10151723, upload-time = "2026-11-16T20:07:14.913Z" },
+    { url = "https://files.pythonhosted.org/packages/be/85/0c59fbba7180b4a031f2d74f00daa5df1dc061825532ce59cb6fb5ea2820/livekit-1.3.0-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:dc369f687b8a7c21e233a622a3c3e333c7c7a44d094472d33a2a422f22137484", size = 11412458, upload-time = "2026-11-16T20:07:17.223Z" },
+    { url = "https://files.pythonhosted.org/packages/04/9f/64e1887d197cda7a3828e2d79dc1210b457090eb8bf9f1815c4f92560200/livekit-1.3.0-py3-none-win_amd64.whl", hash = "sha256:46db69d8adcf94058d5b37c6a24878ba327563d2cb6a8287f7dcddc93b1d2194", size = 10869847, upload-time = "2026-11-16T20:07:19.375Z" },
+    { url = "https://files.pythonhosted.org/packages/d6/c3/605165052aea779f91553d213430e431cd316ee6fd6c5f80c2ad6a02bbb8/livekit-1.3.0-py3-none-win_arm64.whl", hash = "sha256:8e0ae148e53d0c9a493260acbf8361654e5e594b32862c731c731205c7090273", size = 9018849, upload-time = "2026-11-16T20:07:21.438Z" },
 ]
 
 [[package]]
@@ -6770,7 +6781,7 @@ name = "protobuf-py"
 version = "0.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "protobuf-py-ext", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32'" },
+    { name = "protobuf-py-ext", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'ARM64' and sys_platform == 'win32')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/72/ed/02fd902d9c51b7ff53dfc9a745eb11490722edfd30073af889e171f07b8e/protobuf_py-0.1.1.tar.gz", hash = "sha256:6bd08ac4d8f1661965bbe2685429d79043704cdd1ee720a7a89617331742240b", size = 133525, upload-time = "2026-06-24T19:02:15.271Z" }
 wheels = [
@@ -7084,11 +7095,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/72/b8/b864503789ef5c58597d2a7b4adbee62c26440ab1e682581fc6838df8947/pydantic-2.14.3-py3-none-any.whl", hash = "sha256:3f7b347782ab7e4cf4c798496ae3a82787d9f21ec12676a9c564355eeef8daa8", size = 494071, upload-time = "2026-11-05T09:17:02.426Z" },
 ]
 
-[package.optional-dependencies]
-email = [
-    { name = "email-validator" },
-]
-
 [[package]]
 name = "pydantic-ai"
 source = { editable = "." }
@@ -7127,6 +7133,9 @@ exa = [
 ]
 examples = [
     { name = "pydantic-ai-examples" },
+]
+fishaudio-agents-realtime = [
+    { name = "pydantic-ai-slim", extra = ["fishaudio-agents-realtime"] },
 ]
 google-realtime = [
     { name = "pydantic-ai-slim", extra = ["google-realtime"] },
@@ -7265,6 +7274,7 @@ requires-dist = [
     { name = "pydantic-ai-slim", extras = ["elevenlabs-agents-realtime"], marker = "extra == 'elevenlabs-agents-realtime'", editable = "pydantic_ai_slim" },
     { name = "pydantic-ai-slim", extras = ["elevenlabs-realtime"], marker = "extra == 'elevenlabs-realtime'", editable = "pydantic_ai_slim" },
     { name = "pydantic-ai-slim", extras = ["exa"], marker = "extra == 'exa'", editable = "pydantic_ai_slim" },
+    { name = "pydantic-ai-slim", extras = ["fishaudio-agents-realtime"], marker = "extra == 'fishaudio-agents-realtime'", editable = "pydantic_ai_slim" },
     { name = "pydantic-ai-slim", extras = ["google-realtime"], marker = "extra == 'google-realtime'", editable = "pydantic_ai_slim" },
     { name = "pydantic-ai-slim", extras = ["groq"], marker = "extra == 'groq'", editable = "pydantic_ai_slim" },
     { name = "pydantic-ai-slim", extras = ["hatchet"], marker = "extra == 'hatchet'", editable = "pydantic_ai_slim" },
@@ -7288,7 +7298,7 @@ requires-dist = [
     { name = "pydantic-ai-slim", extras = ["xai"], marker = "extra == 'xai'", editable = "pydantic_ai_slim" },
     { name = "pydantic-ai-slim", extras = ["xai-realtime"], marker = "extra == 'xai-realtime'", editable = "pydantic_ai_slim" },
 ]
-provides-extras = ["ag-ui", "bedrock", "bedrock-mantle", "cohere", "dbos", "duckduckgo", "elevenlabs-agents-realtime", "elevenlabs-realtime", "exa", "examples", "google-realtime", "groq", "hatchet", "huggingface", "jsonschema", "mcp-tasks", "mistral", "openai-realtime", "openrouter", "prefect", "realtime", "retries", "sentence-transformers", "spec", "tavily", "temporal", "typesafe", "ui", "voyageai", "web-fetch", "xai", "xai-realtime"]
+provides-extras = ["ag-ui", "bedrock", "bedrock-mantle", "cohere", "dbos", "duckduckgo", "elevenlabs-agents-realtime", "elevenlabs-realtime", "exa", "examples", "fishaudio-agents-realtime", "google-realtime", "groq", "hatchet", "huggingface", "jsonschema", "mcp-tasks", "mistral", "openai-realtime", "openrouter", "prefect", "realtime", "retries", "sentence-transformers", "spec", "tavily", "temporal", "typesafe", "ui", "voyageai", "web-fetch", "xai", "xai-realtime"]
 
 [package.metadata.requires-dev]
 coverage = [{ name = "strict-no-cover", git = "https://github.com/pydantic/strict-no-cover.git?rev=6c644106e03138abae01d8d60105d4a7ad4916a1" }]
@@ -7306,7 +7316,7 @@ dev = [
     { name = "dirty-equals", specifier = ">=0.9.0" },
     { name = "duckduckgo-search", specifier = ">=7.0.0" },
     { name = "exa-py", specifier = ">=2.0.0" },
-    { name = "fastmcp", specifier = ">=3.3.0,<4.2.6" },
+    { name = "fastmcp", specifier = ">=3.3.0,!=4.2.6,!=4.2.7,!=4.2.8,!=4.2.9,<5" },
     { name = "genai-prices", specifier = ">=0.1.0" },
     { name = "grpclib", specifier = ">=0.4.7" },
     { name = "httpx", specifier = ">=0.27" },
@@ -7427,7 +7437,7 @@ boxd = [
     { name = "boxd" },
 ]
 boxlite = [
-    { name = "boxlite", marker = "python_full_version < '3.15' and ((platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux'))" },
+    { name = "boxlite", marker = "(python_full_version < '3.15' and platform_machine == 'arm64' and sys_platform == 'darwin') or (python_full_version < '3.15' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version < '3.15' and platform_machine == 'x86_64' and sys_platform == 'linux')" },
 ]
 cdp-browser = [
     { name = "idna" },
@@ -7558,7 +7568,7 @@ slack = [
     { name = "pydantic-ai-slim", extra = ["mcp"] },
 ]
 smol = [
-    { name = "smolmachines", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
+    { name = "smolmachines", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
 ]
 sprites = [
     { name = "sprites-py" },
@@ -7584,7 +7594,7 @@ requires-dist = [
     { name = "beartype", marker = "python_full_version >= '3.15' and extra == 'stackone'", specifier = ">=0.23.0rc2" },
     { name = "boto3", marker = "extra == 'bedrock-agentcore'", specifier = ">=1.42.63,<2" },
     { name = "boxd", marker = "extra == 'boxd'", specifier = ">=0.3.3,<0.4" },
-    { name = "boxlite", marker = "python_full_version < '3.15' and ((platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin' and extra == 'boxlite') or (platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'boxlite') or (platform_machine == 'x86_64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'boxlite'))", specifier = ">=0.10.7,<0.11" },
+    { name = "boxlite", marker = "(python_full_version < '3.15' and platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin' and extra == 'boxlite') or (python_full_version < '3.15' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'boxlite') or (python_full_version < '3.15' and platform_machine == 'x86_64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'boxlite')", specifier = ">=0.10.7,<0.11" },
     { name = "browser-use", marker = "python_full_version >= '3.11' and extra == 'browser-use'", specifier = ">=0.13.6,<0.14" },
     { name = "datamodel-code-generator", marker = "extra == 'dynamic-output'", specifier = ">=0.103.0,<0.104" },
     { name = "daytona", marker = "extra == 'daytona'", specifier = ">=0.226.1,<1" },
@@ -7642,7 +7652,7 @@ requires-dist = [
     { name = "pyyaml", marker = "extra == 'skills'", specifier = ">=6.0.2" },
     { name = "render", marker = "extra == 'render'", specifier = ">=1.6.0" },
     { name = "ripgrep", marker = "sys_platform != 'android' and extra == 'coder'", specifier = "==14.1.0" },
-    { name = "smolmachines", marker = "platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin' and extra == 'smol' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'smol'", specifier = ">=1.22.2,<2" },
+    { name = "smolmachines", marker = "(platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin' and extra == 'smol') or (platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'smol') or (platform_machine == 'x86_64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra == 'smol')", specifier = ">=1.22.2,<2" },
     { name = "sprites-py", marker = "extra == 'sprites'", specifier = ">=0.7.0,<0.8" },
     { name = "stackone-defender", marker = "python_full_version >= '3.11' and extra == 'prompt-injection-defender'", specifier = ">=0.7.3,<0.8" },
     { name = "stackone-defender", marker = "python_full_version >= '3.11' and extra == 'prompt-injection-defender-ml'", specifier = ">=0.7.3,<0.8" },
@@ -7683,7 +7693,7 @@ dependencies = [
 
 [package.optional-dependencies]
 all = [
-    { name = "pydantic-ai-harness", extra = ["boxd", "daytona", "e2b", "ipython", "kubernetes", "modal", "opensandbox", "playwright", "render", "sprites"] },
+    { name = "pydantic-ai-harness", extra = ["boxd", "daytona", "e2b", "ipython", "kubernetes", "modal", "opensandbox", "render", "sprites"] },
     { name = "pydantic-ai-slim", extra = ["anthropic", "bedrock", "bedrock-mantle", "cerebras", "cohere", "crusoe", "google", "groq", "huggingface", "mistral", "openai", "openrouter", "snowflake", "typesafe", "xai", "zai"] },
 ]
 anthropic = [
@@ -7746,9 +7756,6 @@ openrouter = [
 opensandbox = [
     { name = "pydantic-ai-harness", extra = ["opensandbox"] },
 ]
-playwright = [
-    { name = "pydantic-ai-harness", extra = ["playwright"] },
-]
 render = [
     { name = "pydantic-ai-harness", extra = ["render"] },
 ]
@@ -7783,7 +7790,7 @@ requires-dist = [
     { name = "pillow", specifier = ">=12.3.0" },
     { name = "prompt-toolkit", specifier = ">=3.0.52" },
     { name = "pydantic-ai-harness", extras = ["boxd"], marker = "extra == 'boxd'", editable = "src/pydantic_ai_harness" },
-    { name = "pydantic-ai-harness", extras = ["boxd", "daytona", "e2b", "ipython", "kubernetes", "modal", "opensandbox", "playwright", "render", "sprites"], marker = "extra == 'all'", editable = "src/pydantic_ai_harness" },
+    { name = "pydantic-ai-harness", extras = ["boxd", "daytona", "e2b", "ipython", "kubernetes", "modal", "opensandbox", "render", "sprites"], marker = "extra == 'all'", editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-harness", extras = ["boxlite", "smol"], marker = "extra == 'local'", editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-harness", extras = ["coder", "skills"], editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-harness", extras = ["daytona"], marker = "extra == 'daytona'", editable = "src/pydantic_ai_harness" },
@@ -7792,7 +7799,6 @@ requires-dist = [
     { name = "pydantic-ai-harness", extras = ["kubernetes"], marker = "extra == 'kubernetes'", editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-harness", extras = ["modal"], marker = "extra == 'modal'", editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-harness", extras = ["opensandbox"], marker = "extra == 'opensandbox'", editable = "src/pydantic_ai_harness" },
-    { name = "pydantic-ai-harness", extras = ["playwright"], marker = "extra == 'playwright'", editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-harness", extras = ["render"], marker = "extra == 'render'", editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-harness", extras = ["sprites"], marker = "extra == 'sprites'", editable = "src/pydantic_ai_harness" },
     { name = "pydantic-ai-slim", extras = ["anthropic"], marker = "extra == 'anthropic'", editable = "pydantic_ai_slim" },
@@ -7823,7 +7829,7 @@ requires-dist = [
     { name = "wcwidth", specifier = ">=0.3.0" },
     { name = "websockets", specifier = ">=15.0" },
 ]
-provides-extras = ["all", "anthropic", "bedrock", "bedrock-mantle", "boxd", "cerebras", "cohere", "crusoe", "daytona", "e2b", "google", "groq", "huggingface", "ipython", "kubernetes", "local", "mistral", "modal", "openai", "openrouter", "opensandbox", "playwright", "render", "snowflake", "sprites", "typesafe", "xai", "zai"]
+provides-extras = ["all", "anthropic", "bedrock", "bedrock-mantle", "boxd", "cerebras", "cohere", "crusoe", "daytona", "e2b", "google", "groq", "huggingface", "ipython", "kubernetes", "local", "mistral", "modal", "openai", "openrouter", "opensandbox", "render", "snowflake", "sprites", "typesafe", "xai", "zai"]
 
 [[package]]
 name = "pydantic-ai-slim"
@@ -7897,6 +7903,9 @@ evals = [
 exa = [
     { name = "exa-py" },
 ]
+fishaudio-agents-realtime = [
+    { name = "livekit" },
+]
 google = [
     { name = "google-genai" },
 ]
@@ -7911,8 +7920,8 @@ hatchet = [
     { name = "hatchet-sdk" },
 ]
 huggingface = [
-    { name = "hf-xet", version = "1.2.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and (platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64')" },
-    { name = "hf-xet", version = "1.4.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' and (platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64')" },
+    { name = "hf-xet", version = "1.2.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.14' and platform_machine == 'AMD64') or (python_full_version >= '3.14' and platform_machine == 'aarch64') or (python_full_version >= '3.14' and platform_machine == 'amd64') or (python_full_version >= '3.14' and platform_machine == 'arm64') or (python_full_version >= '3.14' and platform_machine == 'x86_64')" },
+    { name = "hf-xet", version = "1.4.3", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.14' and platform_machine == 'AMD64') or (python_full_version < '3.14' and platform_machine == 'aarch64') or (python_full_version < '3.14' and platform_machine == 'amd64') or (python_full_version < '3.14' and platform_machine == 'arm64') or (python_full_version < '3.14' and platform_machine == 'x86_64')" },
     { name = "huggingface-hub", version = "1.3.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
     { name = "huggingface-hub", version = "1.16.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
 ]
@@ -8014,21 +8023,22 @@ requires-dist = [
     { name = "dbos", marker = "extra == 'dbos'", specifier = ">=3.4.0" },
     { name = "ddgs", marker = "extra == 'duckduckgo'", specifier = ">=9.0.0" },
     { name = "exa-py", marker = "extra == 'exa'", specifier = ">=2.0.0" },
-    { name = "fastmcp-slim", extras = ["client"], marker = "extra == 'mcp'", specifier = ">=3.3.0,<4.2.6" },
-    { name = "fastmcp-slim", extras = ["client"], marker = "extra == 'mcp-tasks'", specifier = ">=4.0.0,<4.2.6" },
-    { name = "fastmcp-tasks", marker = "extra == 'mcp-tasks'", specifier = ">=4.0.0,<4.2.6" },
+    { name = "fastmcp-slim", extras = ["client"], marker = "extra == 'mcp'", specifier = ">=3.3.0,!=4.2.6,!=4.2.7,!=4.2.8,!=4.2.9,<5" },
+    { name = "fastmcp-slim", extras = ["client"], marker = "extra == 'mcp-tasks'", specifier = ">=4.0.0,!=4.2.6,!=4.2.7,!=4.2.8,!=4.2.9,<5" },
+    { name = "fastmcp-tasks", marker = "extra == 'mcp-tasks'", specifier = ">=4.0.0,!=4.2.6,!=4.2.7,!=4.2.8,!=4.2.9,<5" },
     { name = "genai-prices", specifier = ">=0.4.0" },
     { name = "google-genai", marker = "extra == 'google'", specifier = ">=2.34.0,<4" },
     { name = "google-genai", marker = "extra == 'google-realtime'", specifier = ">=2.34.0,<4" },
     { name = "griffelib", specifier = ">=2.0" },
     { name = "groq", marker = "extra == 'groq'", specifier = ">=0.25.0,<2" },
     { name = "hatchet-sdk", marker = "extra == 'hatchet'", specifier = ">=2.0.0,<3" },
-    { name = "hf-xet", marker = "(platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64') and extra == 'huggingface'", specifier = "<1.5.0" },
+    { name = "hf-xet", marker = "(platform_machine == 'AMD64' and extra == 'huggingface') or (platform_machine == 'aarch64' and extra == 'huggingface') or (platform_machine == 'amd64' and extra == 'huggingface') or (platform_machine == 'arm64' and extra == 'huggingface') or (platform_machine == 'x86_64' and extra == 'huggingface')", specifier = "<1.5.0" },
     { name = "httpx", marker = "extra == 'retries'", specifier = ">=0.27" },
     { name = "httpx2", specifier = ">=2.7" },
     { name = "huggingface-hub", marker = "extra == 'huggingface'", specifier = ">=1.3.4,<2.0.0" },
     { name = "idna", specifier = ">=3.0" },
     { name = "jsonschema", marker = "extra == 'jsonschema'", specifier = ">=4.18" },
+    { name = "livekit", marker = "extra == 'fishaudio-agents-realtime'", specifier = ">=1.2.0,<2" },
     { name = "logfire", extras = ["httpx"], marker = "extra == 'logfire'", specifier = ">=4.39.0" },
     { name = "markdownify", marker = "extra == 'web-fetch'", specifier = ">=1.2" },
     { name = "mcp", marker = "extra == 'claude-agent'", specifier = ">=2.0.0,<3" },
@@ -8080,134 +8090,7 @@ requires-dist = [
     { name = "xai-sdk", marker = "extra == 'xai'", specifier = ">=1.21.0,<2" },
     { name = "xai-sdk", marker = "extra == 'xai-realtime'", specifier = ">=1.21.0,<2" },
 ]
-provides-extras = ["ag-ui", "anthropic", "bedrock", "bedrock-mantle", "cerebras", "claude-agent", "cli", "cohere", "crusoe", "dbos", "duckduckgo", "elevenlabs-agents-realtime", "elevenlabs-realtime", "evals", "exa", "google", "google-realtime", "groq", "hatchet", "huggingface", "jsonschema", "logfire", "mcp", "mcp-tasks", "mistral", "openai", "openai-realtime", "openrouter", "prefect", "realtime", "retries", "sentence-transformers", "snowflake", "spec", "tavily", "temporal", "typesafe", "ui", "voyageai", "web", "web-fetch", "xai", "xai-realtime", "zai"]
-
-[[package]]
-name = "pydantic-clai2"
-source = { editable = "src/pydantic_clai2" }
-dependencies = [
-    { name = "pydantic-ai-pax" },
-]
-
-[package.optional-dependencies]
-all = [
-    { name = "pydantic-ai-pax", extra = ["all"] },
-]
-anthropic = [
-    { name = "pydantic-ai-pax", extra = ["anthropic"] },
-]
-bedrock = [
-    { name = "pydantic-ai-pax", extra = ["bedrock"] },
-]
-bedrock-mantle = [
-    { name = "pydantic-ai-pax", extra = ["bedrock-mantle"] },
-]
-boxd = [
-    { name = "pydantic-ai-pax", extra = ["boxd"] },
-]
-cerebras = [
-    { name = "pydantic-ai-pax", extra = ["cerebras"] },
-]
-cohere = [
-    { name = "pydantic-ai-pax", extra = ["cohere"] },
-]
-crusoe = [
-    { name = "pydantic-ai-pax", extra = ["crusoe"] },
-]
-daytona = [
-    { name = "pydantic-ai-pax", extra = ["daytona"] },
-]
-e2b = [
-    { name = "pydantic-ai-pax", extra = ["e2b"] },
-]
-google = [
-    { name = "pydantic-ai-pax", extra = ["google"] },
-]
-groq = [
-    { name = "pydantic-ai-pax", extra = ["groq"] },
-]
-huggingface = [
-    { name = "pydantic-ai-pax", extra = ["huggingface"] },
-]
-ipython = [
-    { name = "pydantic-ai-pax", extra = ["ipython"] },
-]
-kubernetes = [
-    { name = "pydantic-ai-pax", extra = ["kubernetes"] },
-]
-local = [
-    { name = "pydantic-ai-pax", extra = ["local"] },
-]
-mistral = [
-    { name = "pydantic-ai-pax", extra = ["mistral"] },
-]
-modal = [
-    { name = "pydantic-ai-pax", extra = ["modal"] },
-]
-openai = [
-    { name = "pydantic-ai-pax", extra = ["openai"] },
-]
-openrouter = [
-    { name = "pydantic-ai-pax", extra = ["openrouter"] },
-]
-opensandbox = [
-    { name = "pydantic-ai-pax", extra = ["opensandbox"] },
-]
-playwright = [
-    { name = "pydantic-ai-pax", extra = ["playwright"] },
-]
-render = [
-    { name = "pydantic-ai-pax", extra = ["render"] },
-]
-snowflake = [
-    { name = "pydantic-ai-pax", extra = ["snowflake"] },
-]
-sprites = [
-    { name = "pydantic-ai-pax", extra = ["sprites"] },
-]
-typesafe = [
-    { name = "pydantic-ai-pax", extra = ["typesafe"] },
-]
-xai = [
-    { name = "pydantic-ai-pax", extra = ["xai"] },
-]
-zai = [
-    { name = "pydantic-ai-pax", extra = ["zai"] },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "pydantic-ai-pax", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["all"], marker = "extra == 'all'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["anthropic"], marker = "extra == 'anthropic'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["bedrock"], marker = "extra == 'bedrock'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["bedrock-mantle"], marker = "extra == 'bedrock-mantle'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["boxd"], marker = "extra == 'boxd'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["cerebras"], marker = "extra == 'cerebras'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["cohere"], marker = "extra == 'cohere'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["crusoe"], marker = "extra == 'crusoe'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["daytona"], marker = "extra == 'daytona'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["e2b"], marker = "extra == 'e2b'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["google"], marker = "extra == 'google'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["groq"], marker = "extra == 'groq'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["huggingface"], marker = "extra == 'huggingface'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["ipython"], marker = "extra == 'ipython'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["kubernetes"], marker = "extra == 'kubernetes'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["local"], marker = "extra == 'local'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["mistral"], marker = "extra == 'mistral'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["modal"], marker = "extra == 'modal'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["openai"], marker = "extra == 'openai'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["openrouter"], marker = "extra == 'openrouter'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["opensandbox"], marker = "extra == 'opensandbox'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["playwright"], marker = "extra == 'playwright'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["render"], marker = "extra == 'render'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["snowflake"], marker = "extra == 'snowflake'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["sprites"], marker = "extra == 'sprites'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["typesafe"], marker = "extra == 'typesafe'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["xai"], marker = "extra == 'xai'", editable = "src/pydantic_ai_pax" },
-    { name = "pydantic-ai-pax", extras = ["zai"], marker = "extra == 'zai'", editable = "src/pydantic_ai_pax" },
-]
-provides-extras = ["all", "anthropic", "bedrock", "bedrock-mantle", "boxd", "cerebras", "cohere", "crusoe", "daytona", "e2b", "google", "groq", "huggingface", "ipython", "kubernetes", "local", "mistral", "modal", "openai", "openrouter", "opensandbox", "playwright", "render", "snowflake", "sprites", "typesafe", "xai", "zai"]
+provides-extras = ["ag-ui", "anthropic", "bedrock", "bedrock-mantle", "cerebras", "claude-agent", "cli", "cohere", "crusoe", "dbos", "duckduckgo", "elevenlabs-agents-realtime", "elevenlabs-realtime", "evals", "exa", "fishaudio-agents-realtime", "google", "google-realtime", "groq", "hatchet", "huggingface", "jsonschema", "logfire", "mcp", "mcp-tasks", "mistral", "openai", "openai-realtime", "openrouter", "prefect", "realtime", "retries", "sentence-transformers", "snowflake", "spec", "tavily", "temporal", "typesafe", "ui", "voyageai", "web", "web-fetch", "xai", "xai-realtime", "zai"]
 
 [[package]]
 name = "pydantic-core"
@@ -8567,7 +8450,7 @@ wheels = [
 
 [[package]]
 name = "pydocket"
-version = "0.28.0"
+version = "0.33.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "burner-redis" },
@@ -8584,10 +8467,11 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "tzdata", marker = "sys_platform == 'win32'" },
     { name = "uncalled-for" },
+    { name = "watchfiles" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/00/9c/a229c6d6297b6b003131a352ca6961d40e245910a4d7717f821271fd1735/pydocket-0.28.0.tar.gz", hash = "sha256:4ef59cf5fb11ddee91af6560776c947fae721a8329c6b90c8fe0a35458528927", size = 338292, upload-time = "2026-11-06T02:13:32.378Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e4/97/27f92c87100cf00dfbabf7a03c2b8bb0eb1f7d96595471f7acd248319f5d/pydocket-0.33.2.tar.gz", hash = "sha256:8b466ce067afa1ecd50af210fcc8b38ec4ff41f52b733c54f41e49b45c74d4a4", size = 389623, upload-time = "2026-12-02T12:27:04.98Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b3/56/6d8138bc17f646ca2ba6274440edb0395c01f41fd8fb192faac55f7c7b3e/pydocket-0.28.0-py3-none-any.whl", hash = "sha256:9663e83a07234dd8b4e8e682e6fd30132f7538eca9ae27c992a9c6fa39d2b67f", size = 156334, upload-time = "2026-11-06T02:13:30.867Z" },
+    { url = "https://files.pythonhosted.org/packages/6f/1c/ae6cf06d2990822b0801963c29c2105013f7c4c8a27d600fc0e8587e9e43/pydocket-0.33.2-py3-none-any.whl", hash = "sha256:70b2703d37afe1b3f9ebd0d68947623b9504f0205f29fa5e8a22df8f09b4a068", size = 178576, upload-time = "2026-12-02T12:27:03.522Z" },
 ]
 
 [[package]]
@@ -10792,11 +10676,11 @@ wheels = [
 
 [[package]]
 name = "uncalled-for"
-version = "0.6.1"
+version = "0.6.4"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/9c/e9/056b74ca4559f93cd38080c110696ae9a8f6d1976b162eb3638895f829e7/uncalled_for-0.6.1.tar.gz", hash = "sha256:49d9a55a806529dbb844f64a2e3adc8f44ad0b0802f5d91381a09c088c44e144", size = 71850, upload-time = "2026-11-10T21:53:02.565Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e8/90/41a25dc6bc228bf718c18dac8a8ca9990ae7632ac54255ce596e7b168a2b/uncalled_for-0.6.4.tar.gz", hash = "sha256:c8ec1b04e44711f8ff3470ef145e99b9284226390310f88be5523c265e0540fd", size = 59214, upload-time = "2026-12-02T11:17:18.2Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0c/d0/2db6b2299a07ddc6c6f49a39351a6faab1eb04f1c1b248a8270f1380276a/uncalled_for-0.6.1-py3-none-any.whl", hash = "sha256:1e8f86f972684db50f2888f07caa87d81a431584fa77856660e0c5e89f1cc778", size = 18957, upload-time = "2026-11-10T21:53:01.489Z" },
+    { url = "https://files.pythonhosted.org/packages/eb/cd/e1ebea64d24b2a487d1d5954299814be0385cea4b8bd8ac8da2fb086a7b5/uncalled_for-0.6.4-py3-none-any.whl", hash = "sha256:41967c9b51d67f50e98331fe137fe4d7d6143498c0da666c4b76e1f1a90fdcd4", size = 22778, upload-time = "2026-12-02T11:17:17.057Z" },
 ]
 
 [[package]]

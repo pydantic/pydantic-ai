@@ -31,6 +31,7 @@ from ._framing import (
     neutralize_lookalike_frames,
     resembles_frame,
 )
+from ._system_voice import system_voice
 from .exceptions import UserError
 from .messages import (
     _FRAME_PLACEHOLDER,  # pyright: ignore[reportPrivateUsage]
@@ -208,9 +209,9 @@ def render_capability_part(
     content = part.model_content()
     authority = effective_authority(part)
     if authority == 'operator':
-        # An instruction part, whose content was checked to be a string when it was created.
+        # An instruction part, whose content was checked to be a string when it was created, at operator authority.
         assert isinstance(content, str)
-        system = SystemPromptPart(content, timestamp=part.timestamp, scope=part.scope)
+        system = system_voice(OperatorText(content), timestamp=part.timestamp, scope=part.scope)
         return RenderedCapabilityPart(parts=[system], body=None, note=None, lookalikes=[], naming=LookalikeNaming())
     # A downgraded instruction part is data like any other: `kind` says what it is.
     tag = CAPABILITY_DATA_TAG
@@ -273,7 +274,10 @@ def _framed(
     lookalikes = _body_lookalikes(part, items, inlines_text_file=inlines_text_file, file_texts=file_texts(body))
     naming = _lookalike_naming(part.source)
     text = note_for(open_tag if isinstance(part, StatePart) else _note_frame(tag, attrs, open_tag))
-    note = None if text is None else SystemPromptPart(text, timestamp=part.timestamp)
+    # The framework's note, naming a frame whose tag and attributes `capability_frame_tags` checked. It can also carry
+    # a statement's `description` and a kind's declared `note`, which are sent in the application's voice by design
+    # (see `StatePart.description`). TODO(#19249): a lowered capability's description, or one revived from history.
+    note = None if text is None else system_voice(OperatorText(text), timestamp=part.timestamp)
     parts: list[SystemPromptPart | UserPromptPart] = [body] if note is None else [note, body]
     return RenderedCapabilityPart(parts=parts, body=body, note=note, lookalikes=lookalikes, naming=naming)
 
@@ -298,8 +302,9 @@ def _render_state_part(part: StatePart, *, inline_system: bool) -> RenderedCapab
     authority = effective_authority(part)
     withdrawn = part.withdrawn
     if authority == 'operator':
-        system = SystemPromptPart(
-            _operator_state_text(part, form, inline_system=inline_system), timestamp=part.timestamp
+        # A statement at operator authority.
+        system = system_voice(
+            OperatorText(_operator_state_text(part, form, inline_system=inline_system)), timestamp=part.timestamp
         )
         return RenderedCapabilityPart(parts=[system], body=None, note=None, lookalikes=[], naming=LookalikeNaming())
     attrs = _data_frame_attributes(part)
@@ -440,7 +445,8 @@ def lowered_instruction_statement(
             attrs = _capability_instructions_attributes(instructions)
             frame, _ = capability_frame_tags(CAPABILITY_DATA_TAG, attrs=attrs)
             note = f'What {author} said earlier is replaced by the accompanying {frame}.'
-        parts.append(SystemPromptPart(note, timestamp=timestamp))
+        # The framework's wording, naming the author `_author_phrase` describes and a checked frame.
+        parts.append(system_voice(OperatorText(note), timestamp=timestamp))
     if instructions is not None:
         parts.append(instructions)
     return parts
@@ -610,15 +616,17 @@ def _lookalike_naming(source: CapabilityPartSource) -> LookalikeNaming:
     return naming
 
 
-def render_capability_parts(messages: list[ModelMessage]) -> list[ModelMessage]:
+def render_capability_parts(messages: list[ModelMessage], *, summary_note_last: bool = False) -> list[ModelMessage]:
     """`messages` with every capability part rendered in place, with no lookalike notes, or `messages` itself when there's none.
 
     For the paths with no lookalike pass: a second model reading a transcript, and a realtime session's seeded history.
+    `summary_note_last` puts a compaction summary's note behind its body, where `prepare_messages` places it for a
+    standard request (`_rendered_capability_part`).
     """
     if not has_capability_parts(messages):
         return messages
     return [
-        replace(message, parts=_render_parts(message.parts))
+        replace(message, parts=_render_parts(message.parts, summary_note_last=summary_note_last))
         if isinstance(message, ModelRequest) and _has_capability_parts(message)
         else message
         for message in messages
@@ -643,7 +651,8 @@ def render_capability_parts_for_live_channel(messages: list[ModelMessage]) -> li
             if isinstance(message, ModelRequest)
             else message
             for message in messages
-        ]
+        ],
+        summary_note_last=True,
     )
 
 
@@ -673,13 +682,18 @@ def _has_capability_parts(message: ModelMessage) -> bool:
     return isinstance(message, ModelRequest) and any(isinstance(part, CapabilityPart) for part in message.parts)
 
 
-def _render_parts(parts: Sequence[ModelRequestPart]) -> list[ModelRequestPart]:
+def _render_parts(parts: Sequence[ModelRequestPart], *, summary_note_last: bool) -> list[ModelRequestPart]:
     rendered: list[ModelRequestPart] = []
     for part in parts:
         if isinstance(part, CapabilityPart):
             # No profile to ask: a second model reads a transcript, and a realtime session sends every mid-conversation
             # system message as a `<system>` block in the user turn, so a withdrawal is worded for one.
-            rendered.extend(render_capability_part(part, inline_system=False).parts)
+            new = render_capability_part(part, inline_system=False)
+            if summary_note_last and isinstance(part, _ConversationSummaryPart):
+                # A summary's note follows it, as in a standard request.
+                rendered.extend(p for p in (new.body, new.note) if p is not None)
+            else:
+                rendered.extend(new.parts)
         else:
             rendered.append(part)
     return rendered

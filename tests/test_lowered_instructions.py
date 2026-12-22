@@ -92,19 +92,24 @@ class Notes:
 
 
 def notes_capability() -> Capability[Notes]:
-    """A capability with static and dynamic instructions, and a tool that changes the dynamic ones."""
+    """A capability with static and dynamic instructions, which the agent's `bump` tool changes.
+
+    The tool is the agent's, not the capability's: lowering a capability also puts its own tools behind a gate tool,
+    with their catalog in its block (see `test_a_lowered_capabilitys_block_carries_its_tools_catalog`), and these tests
+    are about its instructions.
+    """
     capability = Capability[Notes](id='notes', instructions='Static note.')
 
     @capability.instructions
     def count(ctx: RunContext[Notes]) -> str:
         return f'The count is {ctx.deps.count}.'
 
-    @capability.tool
-    def bump(ctx: RunContext[Notes]) -> str:
-        ctx.deps.count += 1
-        return 'Bumped.'
-
     return capability
+
+
+def bump(ctx: RunContext[Notes]) -> str:
+    ctx.deps.count += 1
+    return 'Bumped.'
 
 
 @dataclass
@@ -133,6 +138,7 @@ def scripted_agent(
         FunctionModel(model_fn, profile=profile),
         deps_type=Notes,
         instructions='Be brief.',
+        tools=[bump],
         capabilities=[capability if authority is None else capability.with_authority(authority)],
     )
 
@@ -202,6 +208,47 @@ async def test_lowered_instructions_are_stated_in_history_as_framed_data(authori
     request = received.messages[-1][-1]
     assert isinstance(request, ModelRequest)
     assert [isinstance(part, SystemPromptPart) for part in request.parts] == [False, True, False]
+
+
+async def test_a_lowered_capabilitys_block_carries_its_tools_catalog():
+    """A lowered capability's own tools are offered through a gate tool, and their catalog joins its block as data."""
+    capability = notes_capability()
+
+    @capability.tool_plain
+    def note(text: str) -> str:
+        """Add a note."""
+        return 'Noted.'  # pragma: no cover
+
+    offered: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        offered.append([tool.name for tool in info.function_tools])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=Notes,
+        instructions='Be brief.',
+        capabilities=[capability.with_authority('none')],
+    )
+    result = await agent.run('Hi', deps=Notes())
+
+    assert offered == snapshot([['call_toolset_ab5aa970_tool']])
+    assert statements(result.all_messages()) == snapshot(
+        [
+            InstructionDeltaPart(
+                id=InstructionId(source=CapabilityInstructionSource(id='notes')),
+                content="""\
+Static note.
+
+The count is 1.
+
+{"gate_tool": "call_toolset_ab5aa970_tool", "toolset": "notes", "tools": [{"name": "note", "description": "Add a note.", "input_schema": {"additionalProperties": false, "properties": {"text": {"type": "string"}}, "required": ["text"], "type": "object"}}]}\
+""",
+                source=CapabilitySource(capability_id='notes', authority='none'),
+            )
+        ]
+    )
 
 
 @pytest.mark.moves_cache_prefix(reason=INSTRUCTIONS_CHANGE_MID_RUN)
@@ -775,17 +822,15 @@ async def test_instructions_that_resolve_to_nothing_withdraw_the_block():
     def count(ctx: RunContext[Notes]) -> str:
         return f'The count is {ctx.deps.count}.' if ctx.deps.count < 2 else ''
 
-    @capability.tool
-    def bump(ctx: RunContext[Notes]) -> str:
-        ctx.deps.count += 1
-        return 'Bumped.'
-
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         received.messages.append(messages)
         return BUMP if len(received.messages) == 1 else ModelResponse(parts=[TextPart('Done.')])
 
     agent = Agent(
-        FunctionModel(model_fn, profile=INLINE), deps_type=Notes, capabilities=[capability.with_authority('none')]
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=Notes,
+        tools=[bump],
+        capabilities=[capability.with_authority('none')],
     )
     result = await agent.run('Hi', deps=Notes())
 

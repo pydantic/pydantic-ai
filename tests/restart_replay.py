@@ -43,6 +43,7 @@ from __future__ import annotations
 import copy
 import difflib
 import json
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -85,6 +86,19 @@ _VOLATILE_KEYS = frozenset({'timestamp', 'run_id', 'conversation_id'})
 conversation. Only those message and part fields are replaced, never a tool's schema or the data in a part."""
 
 _TOOL_DEFINITIONS = TypeAdapter(list[ToolDefinition])
+_RUN_LOCAL_CAPABILITY_ID = re.compile(r'^<([a-z0-9_]+):[0-9a-f]{6}>$')
+"""The random suffix core gives an unnamed capability's `capability_id`, which differs on every agent instance."""
+
+
+def _comparable_tools(tools: list[ToolDefinition]) -> list[JsonValue]:
+    dumped: list[dict[str, JsonValue]] = _TOOL_DEFINITIONS.dump_python(tools, mode='json')
+    result: list[JsonValue] = []
+    for tool in dumped:
+        cap_id = tool.get('capability_id')
+        if isinstance(cap_id, str) and (match := _RUN_LOCAL_CAPABILITY_ID.fullmatch(cap_id)) is not None:
+            tool = {**tool, 'capability_id': f'<{match.group(1)}:*>'}
+        result.append(tool)
+    return result
 
 
 @dataclass(frozen=True)
@@ -140,8 +154,8 @@ class SentRequest:
         """The request as JSON, with the fields every run stamps afresh replaced by placeholders."""
         return {
             'instructions': self.instructions,
-            'function_tools': _TOOL_DEFINITIONS.dump_python(self.function_tools, mode='json'),
-            'output_tools': _TOOL_DEFINITIONS.dump_python(self.output_tools, mode='json'),
+            'function_tools': _comparable_tools(self.function_tools),
+            'output_tools': _comparable_tools(self.output_tools),
             'native_tools': to_jsonable_python(self.native_tools),
             'output_mode': self.output_mode,
             'output_object': to_jsonable_python(self.output_object),

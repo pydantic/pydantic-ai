@@ -1715,6 +1715,44 @@ The user wants you to delete X.\
         ]
         assert recorded == ['first', 'second', 'third']
 
+    async def test_results_follow_dispatch_order_when_calls_finish_out_of_order(self) -> None:
+        """A result that finishes before a call the model made earlier in the same step waits for it.
+
+        Finishing order depends on timing, so delivering in it would give two runs of the same workflow
+        different histories, and a durable replay a different one. `fast` finishes at once; `slow` only once
+        the model has answered the request after the step, so `fast` would otherwise be delivered first.
+        """
+        release_slow = asyncio.Event()
+
+        async def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name='slow', args='{}'), ToolCallPart(tool_name='fast', args='{}')]
+                )
+            release_slow.set()
+            return ModelResponse(parts=[TextPart(content='done')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools()])
+
+        @agent.tool_plain(metadata={'background': True})
+        async def slow() -> str:
+            await release_slow.wait()
+            return 'slow value'
+
+        @agent.tool_plain(metadata={'background': True})
+        async def fast() -> str:
+            return 'fast value'
+
+        result = await asyncio.wait_for(agent.run('go'), timeout=READINESS_WAIT_TIMEOUT)
+
+        assert result.output == 'done'
+        delivered = [
+            [part.tool_name for part in _results([message])]
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+        ]
+        assert delivered == [[], [], ['slow'], ['fast']]
+
     async def test_pending_model_response_end_cancels_a_live_background_task(self) -> None:
         """A run that ends with a `PendingModelResponse` ends once its request is submitted, without waiting.
 
@@ -1755,6 +1793,49 @@ The user wants you to delete X.\
         assert isinstance(result.output, PendingModelResponse)
         assert model_calls == 2
         assert cancelled.is_set()
+
+    async def test_pending_model_response_end_queues_a_result_held_behind_a_live_call(self) -> None:
+        """A result held behind a call the model made earlier is queued, not dropped, when a pending response ends the run.
+
+        The earlier call is cancelled, so nothing would deliver the held result later.
+        """
+        model_calls = 0
+
+        class _SuspendingFunctionModel(FunctionModel):
+            def continuation_delay(self, response: ModelResponse) -> float | None:
+                return 1.0 if response.state == 'suspended' else None
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal model_calls
+            model_calls += 1
+            if model_calls == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name='stuck', args='{}'), ToolCallPart(tool_name='fast', args='{}')]
+                )
+            return ModelResponse(parts=[TextPart(content='working')], state='suspended', provider_response_id='job-1')
+
+        agent = Agent(
+            _SuspendingFunctionModel(model_fn),
+            output_type=[str, PendingModelResponse],
+            capabilities=[BackgroundTools()],
+        )
+
+        @agent.tool_plain(metadata={'background': True})
+        async def stuck() -> str:
+            await asyncio.Event().wait()
+            return 'never'  # pragma: no cover
+
+        @agent.tool_plain(metadata={'background': True})
+        async def fast() -> str:
+            return 'fast value'
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with agent.iter('go') as run:
+                async for _ in run:
+                    pass
+
+        assert run.result is not None and isinstance(run.result.output, PendingModelResponse)
+        assert [part.tool_name for pending in run.pending_messages for part in _results(pending.messages)] == ['fast']
 
     async def test_deferred_tool_pause_wins_over_a_completed_background_result(self) -> None:
         fast_done = asyncio.Event()
@@ -1976,6 +2057,43 @@ The user wants you to delete X.\
 
         with pytest.raises(UnexpectedModelBehavior, match="Tool 'guarded' exceeded max retries count of 0"):
             await asyncio.wait_for(agent.run('go'), timeout=5)
+
+    async def test_retry_exhausted_behind_a_live_call_ends_the_run_at_its_end(self) -> None:
+        """A retry past its budget, held behind a call the model made earlier, ends the run without waiting for that call.
+
+        The model ends the run while both calls are live, so the run waits for the next result to deliver.
+        """
+
+        @dataclass
+        class GuardOne(AbstractCapability[object]):
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if call.tool_name == 'guarded':
+                    raise ModelRetry('try again')
+                return args
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name='stuck', args='{}'), ToolCallPart(tool_name='guarded', args='{}')]
+                )
+            return ModelResponse(parts=[TextPart(content='done')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(), GuardOne()])
+
+        @agent.tool_plain(metadata={'background': True}, retries=0)
+        async def guarded() -> str:
+            # The guard rejects every call.
+            return 'unreachable'  # pragma: no cover
+
+        @agent.tool_plain(metadata={'background': True})
+        async def stuck() -> str:
+            await asyncio.Event().wait()
+            return 'never'  # pragma: no cover
+
+        with pytest.raises(UnexpectedModelBehavior, match="Tool 'guarded' exceeded max retries count of 0"):
+            await asyncio.wait_for(agent.run('go'), timeout=READINESS_WAIT_TIMEOUT)
 
     async def test_error_finished_before_a_deferred_pause_still_ends_the_run(self) -> None:
         failed = asyncio.Event()

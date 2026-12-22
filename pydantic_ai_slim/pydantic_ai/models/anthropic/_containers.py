@@ -14,8 +14,8 @@ cacheable prefix.
 So they go on every user message except one whose content is only `tool_result` blocks.
 That message never opens a turn, so the prompt that did already carries the block. The
 skip is also required: `drop_unpaired_native_tool_calls` keeps an unpaired native call
-only while every later message is that shape — the one shape Anthropic accepts when a
-client-tool call is mixed with code execution
+only while every later user turn is that shape, with at most text-less `system` entries
+behind them — the shape Anthropic accepts when a client-tool call is mixed with code execution
 (https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool#how-code-execution-works).
 Adding a block there retroactively invalidates that decision and the next request 400s
 with `bash_code_execution tool use ... was found without ...`.

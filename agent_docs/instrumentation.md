@@ -2,7 +2,7 @@
 
 Read this before changing what a run exports to OpenTelemetry: `_instrumentation.py`, `_telemetry.py`, `capabilities/instrumentation.py`, `models/instrumented.py`, `_otel_messages.py`, `_durable_replay.py`, `_usage_attribution.py`, `_cache_health.py`, the tracing fields of `_run_context.py`, `RequestUsage.opentelemetry_attributes()` in `usage.py`, `telemetry_namespace` in `capabilities/abstract.py`, and the siblings that follow the same rules: `embeddings/instrumented.py`, `images/instrumented.py`, `realtime/_instrumentation.py`, the content-policy parts of `durable_exec/_base.py` and `durable_exec/_run_context.py`, and the workspace spans in `workspaces/workspace.py`. The `PR Review Checks` telemetry check triggers on the core of these files, and on `durable_exec/` and `workspaces/workspace.py` only when the diff touches telemetry tokens (its `paths` and `token_paths` in `.github/scripts/pr_review_checks.py`). User docs: [docs/logfire.md](../docs/logfire.md), [docs/capabilities/instrumentation.md](../docs/capabilities/instrumentation.md), [docs/capabilities/custom.md#tracing](../docs/capabilities/custom.md#tracing), [docs/realtime/observability.md](../docs/realtime/observability.md). For the loop the spans describe see [Agent Loop, Run and Output](agent-loop.md); for harness capability spans see `src/pydantic_ai_harness/AGENTS.md` ("Telemetry").
 
-last checked: 2026-12-11 @ 11efbf606e9767bda88e12c261997327b75e80f5
+last checked: 2026-12-18 @ ef56eb867adec3911e8531b0e97a177f462e1520
 
 ## What the area is for
 
@@ -60,6 +60,12 @@ Each rule names its source. A PR that changes one changes documented behavior an
 - Framework code never mutates a history message in place after it may have been serialized: the per-run `MessageJsonCache` relies on it, and a user's in-place mutation warns `MessageHistoryMutatedWarning` (#6635).
 - `RunContext.instrumentation` is for capabilities: a context that isn't a capability's own raises `UserError`, so application code uses `logfire.span` or its own tracer (#13150). `annotate_tool_call` writes only to the bound `execute_tool` span of the same run and tool call (#13150, #17187).
 - Don't record from `for_run`: tracing settings aren't final there (`RunInstrumentation` docstring, #8706).
+
+### Reading a run trace
+
+- Check what the run actually used. `pydantic_ai.capabilities` and `pydantic_ai.toolsets` on the agent span include dynamically resolved classes. Test a dynamic factory whose result differs from its registration (#11495).
+- With content enabled, compare `gen_ai.system_instructions` to the model's instruction order. Each text part has a corresponding entry in `pydantic_ai.instructions` at the same index. Joining the text before testing can hide incorrect attribution (#16182).
+- Parse `pydantic_ai.all_messages` as an array of OpenTelemetry messages with `role` and `parts`, not as `all_messages_json()` output. Test `tool_call.arguments` as both an object and a JSON string: the provider determines which one the span contains (#14659).
 
 ## Known failure classes
 
