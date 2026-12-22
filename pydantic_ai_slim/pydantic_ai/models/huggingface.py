@@ -762,25 +762,17 @@ def _map_usage(response: ChatCompletionOutput | ChatCompletionStreamOutput) -> u
     if response_usage is None:
         return usage.RequestUsage(unmeasured_requests=1)
 
-    request_usage = usage.RequestUsage(
-        input_tokens=response_usage.prompt_tokens,
-        output_tokens=response_usage.completion_tokens,
-    )
     # `prompt_tokens_details` isn't declared by the `huggingface_hub` types, so a backend that reports it leaves
     # it as an extra attribute: recorded router responses carry it (see
     # `tests/models/cassettes/test_huggingface/test_cache_read_tokens_from_recorded_router_hit.yaml`), in the
     # OpenAI-standard shape documented at
     # https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/retrieve
-    # Set the field only when it's a real count: `UsageBase.__eq__` compares `__dict__` keys, so assigning `None`
-    # would also make usage without cache data unequal to a `RequestUsage` that never set the field.
     details = getattr(response_usage, 'prompt_tokens_details', None)
-    if (
-        isinstance(
-            cached_tokens := details.get('cached_tokens') if _utils.is_str_dict(details) else None,
-            int,
-        )
-        and not isinstance(cached_tokens, bool)
-        and cached_tokens >= 0
-    ):
-        request_usage.cache_read_tokens = cached_tokens
-    return request_usage
+    cached_tokens = details.get('cached_tokens') if _utils.is_str_dict(details) else None
+    if not isinstance(cached_tokens, int) or isinstance(cached_tokens, bool) or cached_tokens < 0:
+        cached_tokens = 0  # tolerate a missing, null or malformed count
+    return usage.RequestUsage(
+        input_tokens=response_usage.prompt_tokens,
+        output_tokens=response_usage.completion_tokens,
+        cache_read_tokens=cached_tokens,
+    )
