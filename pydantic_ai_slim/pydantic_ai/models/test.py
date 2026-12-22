@@ -3,7 +3,7 @@ from __future__ import annotations as _annotations
 import itertools
 import math
 import string
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import InitVar, dataclass, field
 from datetime import date, datetime
@@ -557,15 +557,7 @@ class _JsonSchemaTestData:
 
     def generate(self) -> dict[str, Any]:
         """Generate data for the JSON schema."""
-        generated = self._generate()
-        if generated is _RECURSIVE_REF:
-            raise UserError(
-                'TestModel cannot generate data for this schema: every branch recurses into a schema that is '
-                'already being generated, so it has no finite instance TestModel can produce.'
-            )
-        return generated
 
-    def _generate(self) -> Any:
         def attempt() -> Any:
             self._steps = 0
             try:
@@ -578,21 +570,26 @@ class _JsonSchemaTestData:
 
         seed = self.seed
         try:
-            generated = attempt()
+            generated: Any = attempt()
         except UserError:
             raise
         except Exception:
             generated = _RECURSIVE_REF
-        if generated is not _RECURSIVE_REF:
-            return generated
-        # A `$ref` that resolves only with its `%XX` escapes decoded can lead into a cycle, to a `$ref` that
-        # points at nothing, or to a definition that cannot generate, none of which the schema read as written
-        # reaches. The ways a definition can fail to generate are open-ended, so any failure falls back to that
-        # reading, whose result or error is final. The seed moves while generating, so restore it first. A
-        # recursive sentinel from the decoded reading falls back the same way an exception does.
-        self.seed = seed
-        self._refs_as_written = True
-        return attempt()
+        if generated is _RECURSIVE_REF:
+            # A `$ref` that resolves only with its `%XX` escapes decoded can lead into a cycle, to a `$ref` that
+            # points at nothing, or to a definition that cannot generate, none of which the schema read as written
+            # reaches. The ways a definition can fail to generate are open-ended, so any failure falls back to that
+            # reading, whose result or error is final. The seed moves while generating, so restore it first. A
+            # recursive sentinel from the decoded reading falls back the same way an exception does.
+            self.seed = seed
+            self._refs_as_written = True
+            generated = attempt()
+        if generated is _RECURSIVE_REF:
+            raise UserError(
+                'TestModel cannot generate data for this schema: every branch recurses into a schema that is '
+                'already being generated, so it has no finite instance TestModel can produce.'
+            )
+        return generated
 
     def _spend_step(self) -> None:
         """Count one `anyOf`/`oneOf` retry (a member tried after the seeded first choice) against the budget."""
@@ -654,13 +651,19 @@ class _JsonSchemaTestData:
                 return target
         return self.defs[name]
 
-    def _ref_gen(self, ref: str) -> Any:
-        """Generate a referenced schema, stopping when it re-enters the active generation path."""
+    def _ref_gen(self, ref: str, required: Sequence[Any] = ()) -> Any:
+        """Generate a referenced schema, stopping when it re-enters the active generation path.
+
+        Extra `required` keys (from a surrounding `oneOf`) are merged into the resolved target.
+        """
         if ref in self._active_refs:
             return _RECURSIVE_REF
         self._active_refs.add(ref)
         try:
-            return self._gen_any(self._resolve_ref(ref))
+            resolved = self._resolve_ref(ref)
+            if required:
+                resolved = {**resolved, 'required': [*resolved.get('required', []), *required]}
+            return self._gen_any(resolved)
         finally:
             self._active_refs.remove(ref)
 
@@ -763,20 +766,13 @@ class _JsonSchemaTestData:
     def _one_of_member_gen(self, member: dict[str, Any], required: list[Any]) -> Any:
         """Generate one `oneOf` member, with any extra `required` keys merged in.
 
-        A `$ref` member is generated through the active-ref guard (with the extra keys merged into the resolved
-        target), so a recursive discriminated union stops instead of re-entering the same definition forever.
+        A `$ref` member goes through `_ref_gen` with those keys, so a recursive discriminated union stops
+        instead of re-entering the same definition forever.
         """
         if not required:
             return self._gen_any(member)
         if ref := member.get('$ref'):
-            if ref in self._active_refs:
-                return _RECURSIVE_REF
-            self._active_refs.add(ref)
-            try:
-                resolved = self._resolve_ref(ref)
-                return self._gen_any({**resolved, 'required': [*resolved.get('required', []), *required]})
-            finally:
-                self._active_refs.remove(ref)
+            return self._ref_gen(ref, required)
         return self._gen_any({**member, 'required': [*member.get('required', []), *required]})
 
     def _object_gen(self, schema: dict[str, Any]) -> Any:
