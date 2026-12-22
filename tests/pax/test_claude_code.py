@@ -1,4 +1,7 @@
-"""`/login claude-agent`: Claude Code's own sign-in, through the bundled `claude` executable."""
+"""`/login claude-agent`: Claude Code's own sign-in, through the bundled `claude` executable.
+
+Not VCR tests: these drive a fake `claude` CLI and pure local helpers, and make no model request.
+"""
 
 import asyncio
 import io
@@ -81,13 +84,20 @@ raise SystemExit(2)
 """
 
 
-def fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, calls: list[str] | None = None) -> Path:
     script = tmp_path / 'claude.py'
     script.write_text(FAKE_CLAUDE)
-    monkeypatch.setattr(claude_code, 'claude_command', lambda: [sys.executable, str(script)])
+
+    def command() -> list[str]:
+        if calls is not None:
+            calls.append('claude_command')
+        return [sys.executable, str(script)]
+
+    monkeypatch.setattr(claude_code, 'claude_command', command)
 
     async def ensure_sdk(console: Console) -> None:
-        return None
+        if calls is not None:
+            calls.append('ensure_sdk')
 
     monkeypatch.setattr(claude_code, 'ensure_sdk', ensure_sdk)
     return script
@@ -139,10 +149,12 @@ def pasted(values: list[str | None]) -> Callable[..., Awaitable[str | None]]:
 
 
 async def test_login_shows_the_link_and_takes_a_pasted_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_claude(tmp_path, monkeypatch)
+    calls: list[str] = []
+    fake_claude(tmp_path, monkeypatch, calls=calls)
     monkeypatch.setattr(claude_code.line_input, 'read_line', pasted(['', 'good-code']))
     output = io.StringIO()
     message = await claude_code.login(console=Console(file=output))
+    assert calls[:2] == ['ensure_sdk', 'claude_command'], 'the SDK is installed before Claude Code starts'
     assert message == 'Claude Code connected (user@example.com max). Use claude-agent:MODEL.'
     assert 'https://claude.com/cai/oauth/authorize?code=true&state=x' in output.getvalue()
     assert 'over SSH' in output.getvalue()
@@ -180,19 +192,24 @@ async def test_a_rejected_code_fails_the_login(tmp_path: Path, monkeypatch: pyte
     assert not (await to_thread.run_sync(claude_code.status)).loggedIn
 
 
+@pytest.mark.parametrize(
+    ('name', 'profile', 'prefix'),
+    [('claude-agent', None, 'claude-agent:'), ('claude-agent@work', 'work', 'claude-agent@work:')],
+)
 async def test_login_command_records_and_saves_the_claude_code_models(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    name: str, profile: str | None, prefix: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_claude(tmp_path, monkeypatch)
     monkeypatch.setattr(claude_code.line_input, 'read_line', pasted(['good-code']))
     store = SettingsStore(tmp_path / 'config.db')
     auth = CodexAuth(Console(file=io.StringIO()))
-    message = await login_command(['claude-agent'], codex=auth, store=store)
-    assert message == (
-        'Claude Code connected (user@example.com max). Use claude-agent:MODEL. Added 7 Claude Code models.'
-    )
-    assert 'claude-agent:claude-opus-5-5' in store.models()
-    assert [row.plugin_login for row in store.accounts()] == ['claude-agent']
+    message = await login_command([name], codex=auth, store=store)
+    who = 'Claude Code' if profile is None else f'Claude Code profile {profile}'
+    assert message == f'{who} connected (user@example.com max). Use {prefix}MODEL. Added 7 Claude Code models.'
+    models = store.models()
+    assert len(models) == 7 and all(model.startswith(prefix) for model in models)
+    assert f'{prefix}claude-opus-5-5' in models
+    assert [(row.plugin_login, row.profile) for row in store.accounts()] == [('claude-agent', profile)]
 
 
 def test_the_default_model_is_the_newest_fable_or_opus() -> None:
@@ -252,6 +269,8 @@ def test_a_profile_keeps_other_sign_ins_out_of_claude_codes_environment(monkeypa
     assert 'ANTHROPIC_API_KEY' not in env
     assert 'CLAUDE_CODE_USE_BEDROCK' not in env
     profile_env = claude_code.claude_environment('work')
+    assert 'ANTHROPIC_API_KEY' not in profile_env
+    assert 'CLAUDE_CODE_USE_BEDROCK' not in profile_env
     assert profile_env['CLAUDE_CONFIG_DIR'] == str(claude_code.profile_config_dir('work'))
 
 
