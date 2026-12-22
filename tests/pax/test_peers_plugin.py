@@ -1,4 +1,8 @@
-"""Tests for the built-in `peers` Pax plugin over both `SqlitePeerNetwork` and `LocalSocketPeerNetwork`."""
+"""Tests for the built-in `peers` Pax plugin over both `SqlitePeerNetwork` and `LocalSocketPeerNetwork`.
+
+Not VCR tests: every test exercises local peer-network backends, OS file locks, permissions, and Pax shell/plugin
+wiring using `TestModel` and `FunctionModel` with no external model provider exchange.
+"""
 
 from __future__ import annotations
 
@@ -67,6 +71,7 @@ from pydantic_ai_pax.plugins import (
     load_plugin,
 )
 from pydantic_ai_pax.runtime.permissions import protected_paths, session_permissions
+from pydantic_ai_pax.runtime.session import local_workspace_provider
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -1220,10 +1225,35 @@ async def test_sandboxed_conversation_not_registered_or_woken(tmp_path: Path, ba
         await plugin._watcher_tick()  # pyright: ignore[reportPrivateUsage]
         assert wakes == [] and plugin.address is None
 
-        # Switching to a local conversation registers cleanly, and entering a sandbox unregisters it.
-        transcript.replace_messages(())
+        # Switching to a local conversation (including one carrying a local WorkspaceRef) registers, keeps peer tools,
+        # and wakes on delivered messages; entering a remote sandbox unregisters it.
+        local_ref_msg = ModelResponse(
+            parts=[TextPart('local workspace')],
+            workspace_ref=WorkspaceRef(provider=local_workspace_provider(), id=str(work)),
+        )
+        transcript.replace_messages((local_ref_msg,))
         await plugin.on_conversation_changed(ConversationChanged(conversation_id='conv-local', title='Local'))
         assert plugin.address == 'conv-local'
+        local_tools: list[str] = []
+
+        async def inspect_local_tools(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            local_tools.extend(tool.name for tool in info.function_tools)
+            return ModelResponse(parts=[TextPart('ok')])
+
+        local_agent = Agent(
+            _streaming_model(inspect_local_tools), deps_type=type(None), capabilities=list(plugin.get_capabilities())
+        )
+        await local_agent.run('hi', conversation_id='conv-local', message_history=[local_ref_msg])
+        assert {'list_peers', 'send_message'} <= set(local_tools)
+        await plugin.network.deliver(
+            sender=PeerSender(id='alice', handle='alice'),
+            recipient='conv-local',
+            text='wake local workspace',
+            idempotency_key='k-local-wake',
+        )
+        if backend == 'sqlite':
+            await plugin._watcher_tick()  # pyright: ignore[reportPrivateUsage]
+        assert wakes == [True]
 
         transcript.replace_messages((sandbox_msg,))
         await plugin._watcher_tick()  # pyright: ignore[reportPrivateUsage]
