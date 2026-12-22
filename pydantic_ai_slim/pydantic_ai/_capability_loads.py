@@ -207,8 +207,8 @@ def keep_tool_discoveries(
     A discovery is lost when *original*'s post-compaction window records it and *compacted*'s doesn't, whether
     it was a local `search_tools` exchange, a provider's native search result or a tool's `ToolReturn(tools=...)`.
     The reveal names the lost tools in the order they were discovered. A tool a capability load revealed is left
-    to that load: it is recorded with it, or unloaded with it. A no-op when nothing was lost, including on its
-    own result.
+    to that load: it is recorded with it, or unloaded with it. A lost tool an earlier reveal recorded as `'private'`
+    is recorded so again, so no client is sent its name. A no-op when nothing was lost, including on its own result.
     """
     # Every reveal counts, a plain tool's cache-safe addition included: each records what the model was shown.
     # Tools the run no longer registers aren't filtered out, as adapters drop names a request doesn't declare.
@@ -217,7 +217,16 @@ def keep_tool_discoveries(
     lost = [name for name in discovered_tool_names_in_order(original) if name not in after and name not in by_loads]
     if not lost:
         return compacted
-    return [*compacted[:index], ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=lost)]), *compacted[index:]]
+    private = {
+        name
+        for message in post_compaction_window(original)
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+        for name in part._private_tools  # pyright: ignore[reportPrivateUsage]
+    }
+    reveal = ToolAvailabilityDeltaPart(tools_added=lost, _private_tools=[name for name in lost if name in private])
+    return [*compacted[:index], ModelRequest(parts=[reveal]), *compacted[index:]]
 
 
 def keep_loaded_state(

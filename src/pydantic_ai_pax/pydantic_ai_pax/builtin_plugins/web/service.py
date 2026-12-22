@@ -215,7 +215,9 @@ class WebService:
         return LiveChanged(
             sessions=[
                 LiveEntry(
-                    id=channel.id,
+                    # By the conversation browsers were last shown, as `_wanted` is: a session that switched
+                    # conversation keeps the old ID until `conversation_changed` sends the snapshot replacing it.
+                    id=channel.shown,
                     state=self._state(channel),
                     busy=channel.session.busy,
                     title=channel.session.conversation.title,
@@ -235,7 +237,7 @@ class WebService:
         return (
             channel.session.id == self._focused()
             or channel.id in (self.host.session_id, self._default_id())
-            or any(client.shown == channel.id for client in self.hub.connected())
+            or any(client.shown == channel.shown for client in self.hub.connected())
         )
 
     def _state(self, channel: SessionChannel) -> LiveState:
