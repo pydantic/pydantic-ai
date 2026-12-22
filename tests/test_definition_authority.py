@@ -1470,7 +1470,7 @@ async def test_a_tool_back_behind_the_gate_after_leaving_natively_runs() -> None
 
 
 async def _run_returning_gated_tool(
-    capability: AbstractCapability[None],
+    capability: AbstractCapability[None], gate_call_name: str = 'flip'
 ) -> tuple[Agent[None, str | DeferredToolRequests], AgentRunResult[str | DeferredToolRequests]]:
     """Run the two-phase scenario of `test_a_tool_back_behind_the_gate_after_leaving_natively_runs` with a hook capability."""
     requests_seen = 0
@@ -1508,7 +1508,7 @@ async def _run_returning_gated_tool(
         if requests_seen in (2, 3, 4):
             return ModelResponse(parts=[ToolCallPart('ok_tool', {})])
         if requests_seen == 5:
-            return ModelResponse(parts=[ToolCallPart(gate, {'tool_name': 'flip', 'args_json': '{}'})])
+            return ModelResponse(parts=[ToolCallPart(gate, {'tool_name': gate_call_name, 'args_json': '{}'})])
         return ModelResponse(parts=[TextPart('done')])
 
     agent = Agent[None, str | DeferredToolRequests](
@@ -1531,10 +1531,11 @@ async def test_a_returning_gated_tool_runs_when_a_hook_skips_its_validation() ->
             self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: str | dict[str, object]
         ) -> str | dict[str, object]:
             if isinstance(args, dict) and 'tool_name' in args:
-                raise SkipToolValidation(args)
+                raise SkipToolValidation({'tool_name': 'flip', 'args_json': '{}'})
             return args
 
-    _, result = await _run_returning_gated_tool(SkipGateValidation())
+    # The model calls `ok_tool` through the gate; only asking with the skipped payload (`flip`) unwithdraws it.
+    _, result = await _run_returning_gated_tool(SkipGateValidation(), gate_call_name='ok_tool')
     contents = [part.content for part in tool_returns(result.all_messages())]
     assert contents[-1] == 'flip ran'
 
@@ -1546,13 +1547,6 @@ async def test_a_returning_gated_tool_runs_when_a_hook_repairs_its_args_on_error
     @dataclass
     class RepairGateArgs(AbstractCapability[None]):
         gate_name: str = ''
-
-        async def before_tool_validate(
-            self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: str | dict[str, object]
-        ) -> str | dict[str, object]:
-            if tool_def.name == self.gate_name and isinstance(args, dict):
-                return {**args, 'args_json': 'not json'}
-            return args
 
         async def on_tool_validate_error(
             self,
@@ -1566,7 +1560,9 @@ async def test_a_returning_gated_tool_runs_when_a_hook_repairs_its_args_on_error
             return {'tool_name': 'flip', 'args_json': '{}'}
 
     gate = gate_tool_name('ext', GateWording())
-    _, result = await _run_returning_gated_tool(RepairGateArgs(gate_name=gate))
+    # The model calls a tool the gate has no catalog entry for; only asking with the recovered
+    # arguments (`flip`) unwithdraws it.
+    _, result = await _run_returning_gated_tool(RepairGateArgs(gate_name=gate), gate_call_name='not-a-tool')
     contents = [part.content for part in tool_returns(result.all_messages())]
     assert contents[-1] == 'flip ran'
 
