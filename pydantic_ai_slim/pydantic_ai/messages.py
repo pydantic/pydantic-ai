@@ -5483,6 +5483,7 @@ deserialized). Same population pattern.
 from ._deferred_capabilities import (  # noqa: E402
     LoadCapabilityCallPart as LoadCapabilityCallPart,
     LoadCapabilityReturnPart as LoadCapabilityReturnPart,
+    _holds_client_loads,  # pyright: ignore[reportPrivateUsage]
 )
 
 # Typed subclasses + narrowers + cross-provider history translation live in their own
@@ -8232,7 +8233,7 @@ def _marks_code_loads_as_clients(first: ModelRequest, second: ModelRequest) -> b
     hold a load or a reveal of tools: a run would take it for the client's, and drop it if only application code can
     load the capability.
     """
-    first_marked, second_marked = _holds_unstated_loads(first), _holds_unstated_loads(second)
+    first_marked, second_marked = _holds_client_loads(first), _holds_client_loads(second)
     if first_marked == second_marked:
         return False
     unmarked = second if first_marked else first
@@ -8242,12 +8243,6 @@ def _marks_code_loads_as_clients(first: ModelRequest, second: ModelRequest) -> b
         or (isinstance(part, ToolAvailabilityDeltaPart) and bool(part.tools_added))
         for part in unmarked.parts
     )
-
-
-def _holds_unstated_loads(message: ModelMessage) -> bool:
-    """Whether `message` holds loads from a client's history, as `sanitize_messages` marked it."""
-    namespace = (message.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
-    return _utils.is_str_dict(namespace) and namespace.get(_UNSTATED_LOADS_KEY) is True
 
 
 def _merged_reserved_metadata(first: ModelRequest, second: ModelRequest) -> dict[str, Any] | None:
