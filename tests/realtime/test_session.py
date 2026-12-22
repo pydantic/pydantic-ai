@@ -9480,12 +9480,13 @@ async def test_tool_completion_drains_messages_deferred_until_usage_arrives(monk
         response_continues: bool,
         run_step: int,
         reserved_budget: bool,
-    ) -> tuple[ToolReturnPart, None, list[ModelRequestPart], list[str]]:
+    ) -> tuple[ToolReturnPart, None, list[ModelRequestPart], list[str], list[str]]:
         del validation_done, execution_prerequisites, response_usage_follows, response_continues
         del run_step, reserved_budget
         return (
             ToolReturnPart(tool_name=call_part.tool_name, content='done', tool_call_id=call_part.tool_call_id),
             None,
+            [],
             [],
             [],
         )
@@ -9543,12 +9544,13 @@ async def test_deferred_asap_drain_failure_after_tool_is_forwarded(
         response_continues: bool,
         run_step: int,
         reserved_budget: bool,
-    ) -> tuple[ToolReturnPart, None, list[ModelRequestPart], list[str]]:
+    ) -> tuple[ToolReturnPart, None, list[ModelRequestPart], list[str], list[str]]:
         del validation_done, execution_prerequisites, response_usage_follows, response_continues
         del run_step, reserved_budget
         return (
             ToolReturnPart(tool_name=call_part.tool_name, content='done', tool_call_id=call_part.tool_call_id),
             None,
+            [],
             [],
             [],
         )
