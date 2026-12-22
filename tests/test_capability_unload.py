@@ -3133,10 +3133,9 @@ async def test_unloading_a_deferred_container_withdraws_the_state_inside_it(cont
     assert StatePart.current(result.all_messages(), 'refund_case') is None
 
 
-
 def _unloading_hooks(where: str) -> Hooks[object]:
-    """Hooks that unload `refunds` on the third request, from `where`: the request after its tool's results, or the
-    retry of the second, on the response calling its tool."""
+    """Hooks that unload `refunds` on the third request, from `where`: before it's sent, or after the model's response
+    to it calls a tool, asking for another attempt."""
     hooks = Hooks[object]()
     unloaded: list[bool] = []
 
@@ -3150,7 +3149,7 @@ def _unloading_hooks(where: str) -> Hooks[object]:
     async def unload_and_retry(
         ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
-        if where == 'after_model_request' and ctx.run_step == 2 and not unloaded:
+        if where == 'after_model_request' and ctx.run_step == 3 and not unloaded:
             unloaded.append(ctx.unload_capability('refunds'))
             raise RetryModelRequest()
         return response
@@ -3164,7 +3163,7 @@ async def test_an_unload_from_a_model_request_hook_withdraws_the_state_on_the_re
 ) -> None:
     """The step's state is recorded before its hooks run, while the capability is still loaded, so a hook's unload
     withdraws the keys after them, on the request that records the unload and withdraws the instructions."""
-    script = Script(['load_capability', 'refund_status'])
+    script = Script(['load_capability', 'refund_status', 'refund_status'])
     agent = Agent(FunctionModel(script), capabilities=[_stateful_refunds(), _unloading_hooks(where)])
 
     result = await agent.run('Was I refunded?')
@@ -3174,8 +3173,8 @@ async def test_an_unload_from_a_model_request_hook_withdraws_the_state_on_the_re
     [unload_request] = [message for message in messages if isinstance(message, ModelRequest) and _records([message])]
     assert any(isinstance(part, StatePart) and part.withdrawn for part in unload_request.parts)
     assert StatePart.current(messages, 'refund_case') is None
-    # The request the unload is recorded on is the first one sent without the capability, and the last the model saw.
-    sent = script.seen[2]
+    # The first request sent without the capability: the third, or the attempt after the one it was sent with.
+    sent = script.seen[2 if where == 'before_model_request' else 3]
     texts = [str(part.content) for message in sent for part in message.parts if isinstance(part, UserPromptPart)]
     assert any(f'"{_REFUNDS_BLOCK}"' in text and 'This context has been withdrawn' in text for text in texts)
     [stated, withdrawn] = _state_texts(sent)
