@@ -796,6 +796,43 @@ class TestGoalReanchor:
         await SystemReminders[None](reminders=[Reminder('r', tag=None)]).for_run(ctx)
         ctx.durability._patched.assert_not_awaited()
 
+    async def test_nested_run_direct_calls_keep_the_window_goal(self) -> None:
+        # A nested run started from an outer `SystemReminders` callback is not the run that published the
+        # answer, so its direct reminder calls read the window's goal, exactly as before run scoping.
+        seen: dict[str, str] = {}
+        store: dict[str, str] = {}
+
+        class DirectReads(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                seen['note'] = GoalReanchor[None]()(ctx) or ''
+                await LLMReminder[None](interval=1, model=_capture_model(store))(ctx)
+                return request_context
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('done')])
+
+        nested = Agent(FunctionModel(model_fn), deps_type=type(None), capabilities=[DirectReads()])
+        task = ParentMessagePart(content='Delete records.', source=ModelSource('agent that delegated your task to you'))
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[task], run_id='run-1'),
+            ModelResponse(parts=[TextPart('done')], run_id='run-1'),
+        ]
+
+        async def callback(ctx: RunContext[None]) -> str:
+            await nested.run('Calculate the invoice total for PO-17.', message_history=history)
+            return 'outer'
+
+        outer = Agent(
+            FunctionModel(model_fn),
+            deps_type=type(None),
+            capabilities=[SystemReminders[None](dynamic_reminders=[callback])],
+        )
+        await outer.run('outer prompt')
+        assert seen['note'] == _DELEGATED_GOAL_NOTE
+        assert 'Delete records.' in store['prompt'].split('Recent activity:')[0]
+
     def test_quoted_reminder_data_is_not_the_users_request(self) -> None:
         # Text a reminder quoted is found by its metadata, so it never counts as the user's request.
         quoted = ModelRequest(
