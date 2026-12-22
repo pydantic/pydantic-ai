@@ -21,6 +21,8 @@ _USAGE = 'Usage: /diffs [all|uncommitted|since-review]'
 class DiffsPlugin(Plugin[NoSettings, DepsT]):
     """`/diffs`: browse the checkout's diffs, mark them reviewed, and add line notes to the prompt draft."""
 
+    shapes_context = False
+
     def __init__(self, host: PluginHost[DepsT], settings: NoSettings) -> None:
         super().__init__(host, settings)
         self._checkpoints: dict[str, str] = {}
