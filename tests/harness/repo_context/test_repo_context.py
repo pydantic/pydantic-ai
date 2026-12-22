@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import json
+import shutil
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, replace
@@ -2007,18 +2008,21 @@ NESTED RULE TWO
         repo = tmp_path / 'repo'
         _write(repo / 'bounce' / 'AGENTS.md', 'BOUNCE BODY')
         _write(repo / 'bounce' / 'x.py', 'x')
+        _write(repo / 'bounce' / 'deep' / 'AGENTS.md', 'DEEP BODY')
+        _write(repo / 'bounce' / 'deep' / 'y.py', 'y')
         _write(repo / 'README.md', 'readme')
-        first = await self._read_files(repo, ['bounce/x.py'])
-        (repo / 'bounce' / 'AGENTS.md').unlink()
-        (repo / 'bounce' / 'x.py').unlink()
-        (repo / 'bounce').rmdir()
+        first = await self._read_files(repo, ['bounce/x.py', 'bounce/deep/y.py'])
+        shutil.rmtree(repo / 'bounce')
         (repo / 'bounce').symlink_to(tmp_path)
         # The file resolves inside the repository, but `bounce` itself now leads outside it. The run's first request
         # states it at `'none'`, which a path outside the working directory has, and the read then withdraws it.
         second = await self._read_files(repo, ['bounce/repo/README.md'], message_history=first.all_messages())
-        assert _statements(second.new_messages()) == [
+        # `bounce/deep`, which the read never reaches, goes with it.
+        assert sorted(_statements(second.new_messages())) == [
             ('repo_context/bounce', 'baseline'),
             ('repo_context/bounce', 'withdrawal'),
+            ('repo_context/bounce/deep', 'baseline'),
+            ('repo_context/bounce/deep', 'withdrawal'),
         ]
 
     async def test_a_directory_that_switched_instruction_files_states_the_new_one_under_its_key(

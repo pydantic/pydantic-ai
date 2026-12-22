@@ -846,12 +846,13 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             if real_working_dir is None:
                 real_working_dir = Path(await ctx.workspace.realpath(str(working_dir)))
             verdict = await self._resolved_verdict(ctx.workspace, current, real_working_dir, git_states)
-            if verdict == 'stop':
-                # Excluded now, or a submodule, with everything beneath it: what the conversation states there goes.
+            if verdict in ('stop', 'skip'):
+                # Excluded now, a submodule, or leading outside the working directory: what the conversation states
+                # there and beneath it goes. A deeper directory that still resolves inside is surfaced again below.
                 self._withdraw(current, beneath=True)
+            if verdict == 'stop':
                 break
             if verdict == 'skip':
-                self._withdraw(current)
                 continue
             # Only the target directory can hold the file just written, so the others skip `_same_file`'s `realpath`s.
             is_target = current == directory
