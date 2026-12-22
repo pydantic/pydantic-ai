@@ -1838,7 +1838,7 @@ questions, not unrelated full-screen menus or the browser's shortcuts.
 ```text
 Follow-up: Add tests for the change
 Command: /usage
-─ Working ⠋ 12s · Esc to interrupt ─────────────
+─ Working ⠋ 12s ────────────────────────────────
 /
 /resume Browse or restore a saved session; claude or codex imports theirs
 /set Change settings; no arguments opens menu
@@ -1861,7 +1861,9 @@ paste to reveal it for editing; recalled history shows the full text.
 While a turn or command runs, the rule above the draft shows how long it has run
 and that Esc interrupts it; with a draft or a queued message it also shows the
 queue and steer keys, which keep their place first on a narrow terminal. While you
-edit a queued message, it shows the keys that finish the edit instead. Once you
+edit a queued message, it shows the keys that finish the edit instead. While history
+search or suggestions are open, as above, it leaves out the Esc hint, because Esc
+closes them first. Once you
 press Esc, the rule switches immediately to `─ Interrupting ⠋ 12s ─` without the
 Esc hint, and names the active cleanup stage (`saving turn`, `closing model` or `stopping tasks`)
 if cleanup runs past a second.
@@ -2171,7 +2173,8 @@ you edit a queued message, the first Esc stops editing instead of interrupting.
 Ctrl+C interrupts and ends the edit as Esc does:
 the message goes back to its place unchanged, since only Enter saves an edit, or is
 removed if you cleared it. Up finds your edit in history, and the draft you had
-before pressing Up comes back.
+before pressing Up comes back. Likewise, with history search or suggestions open,
+the first Esc closes them and the second interrupts; Ctrl+C interrupts at once.
 Tool cleanup finishes before the next queued message starts. Pressing Esc switches
 the rule above the draft to `Interrupting` right away (naming the cleanup stage once
 cleanup passes a second) and updates the footer's `activity` field to `interrupting`
