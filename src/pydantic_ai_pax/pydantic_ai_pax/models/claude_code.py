@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import importlib.metadata
 import os
 import queue
 import re
@@ -33,7 +34,7 @@ from rich.text import Text
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.models import SignInCancelled
 from pydantic_ai_pax.models.profiles import account, parse_model, split_profile
-from pydantic_ai_pax.paths import config_dir as pax_config_dir
+from pydantic_ai_pax.paths import config_dir as pax_config_dir, state_dir as pax_state_dir
 from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.runtime.processes import windows_program
 from pydantic_ai_pax.ui.prompt import line_input
@@ -58,12 +59,26 @@ _CSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 """One terminal control sequence, as Claude Code colors its output with."""
 _OTHER_LOGIN = frozenset(
     {
+        # Core's `_ENV` in `pydantic_ai/providers/_claude_agent_sessions.py` blanks these before it starts Claude Code,
+        # so the request is signed by the user's login and not by a key or endpoint set for another provider.
+        # `tests/pax/test_claude_code.py` keeps the two lists identical.
         'ANTHROPIC_API_KEY',
         'ANTHROPIC_AUTH_TOKEN',
         'ANTHROPIC_BASE_URL',
         'ANTHROPIC_CUSTOM_HEADERS',
+        'ANTHROPIC_UNIX_SOCKET',
+        'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR',
         'ANTHROPIC_PROFILE',
         'ANTHROPIC_IDENTITY_TOKEN',
+        'ANTHROPIC_IDENTITY_TOKEN_FILE',
+        'ANTHROPIC_FEDERATION_RULE_ID',
+        'CLAUDE_CODE_USE_BEDROCK',
+        'CLAUDE_CODE_USE_VERTEX',
+        'CLAUDE_CODE_USE_FOUNDRY',
+        'CLAUDE_CODE_USE_GATEWAY',
+        'CLAUDE_CODE_USE_MANTLE',
+        'CLAUDE_CODE_USE_ANTHROPIC_AWS',
+        'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
     }
 )
 """Environment variables that would make Claude Code use an API key or another endpoint instead of its login."""
@@ -71,12 +86,37 @@ _OTHER_LOGIN = frozenset(
 
 _LATEST_FAMILIES = ('claude-fable-', 'claude-opus-')
 """Claude model families twice as new as the rest: the newest of these is the one a sign-in selects."""
-_SDK_REQUIREMENT = 'claude-agent-sdk>=0.2.185,<0.3'
-"""The package carrying Claude Code and the Claude Agent SDK, installed into Pax's Python on demand."""
+
+
+def sdk_requirement() -> str:
+    """What installing the Claude Agent SDK for `claude-agent:` models installs: this Pax's `pydantic-ai-slim` extra.
+
+    Core's `claude-agent` extra declares the Claude Agent SDK at the floor core was built against, and every other
+    package the model imports, so a running Pax installs the requirements it was built with.
+    """
+    return f'pydantic-ai-slim[claude-agent]=={importlib.metadata.version("pydantic-ai-slim")}'
+
+
+def sdk_dir() -> Path:
+    """Where Pax installs the Claude Agent SDK: a folder of its own, outside any `uv tool` environment.
+
+    `/update` rebuilds the `uv tool` environment Pax runs on from the extras it was installed with, which drops
+    packages added by `uv pip install`. A folder under Pax's state folder stays across updates.
+    """
+    return pax_state_dir() / ACCOUNT / 'site-packages'
+
+
+def add_sdk_path() -> None:
+    """Let this Python import what `sdk_dir()` holds, after the modules it already has."""
+    path = str(sdk_dir())
+    if path not in sys.path:
+        sys.path.append(path)
+        importlib.invalidate_caches()
 
 
 def sdk_installed() -> bool:
-    """Whether the Python Pax runs on can build `claude-agent:` models."""
+    """Whether this Pax can build `claude-agent:` models."""
+    add_sdk_path()
     try:
         importlib.import_module('claude_agent_sdk')
         importlib.import_module('pydantic_ai.models.claude_agent')
@@ -86,17 +126,19 @@ def sdk_installed() -> bool:
 
 
 def install_command() -> list[str]:
-    """How to install the Claude Agent SDK into this Python: `uv pip`, else `pip`."""
+    """How to install the Claude Agent SDK into `sdk_dir()`: `uv pip`, else `pip`."""
     from pydantic_ai_pax.cli.self_update import find_uv
 
+    target = str(sdk_dir())
+    requirement = sdk_requirement()
     uv = find_uv()
     if uv is not None:
-        return [uv, 'pip', 'install', '--no-config', '--python', sys.executable, _SDK_REQUIREMENT]
-    return [sys.executable, '-I', '-m', 'pip', 'install', '--isolated', _SDK_REQUIREMENT]
+        return [uv, 'pip', 'install', '--no-config', '--python', sys.executable, '--target', target, requirement]
+    return [sys.executable, '-I', '-m', 'pip', 'install', '--isolated', '--target', target, requirement]
 
 
 def install_sdk() -> None:
-    """Install the Claude Agent SDK into the Python Pax runs on, raising `UserError` when that fails."""
+    """Install the Claude Agent SDK into `sdk_dir()`, raising `UserError` when that fails."""
     command = install_command()
     try:
         # A neutral directory, so a checkout's `uv.toml` config or `pip.py` cannot redirect or shadow the install.
@@ -113,14 +155,14 @@ def install_sdk() -> None:
         raise UserError(_install_failed(str(exc))) from None
     if result.returncode != 0:
         raise UserError(_install_failed(_last_line(result.stderr) or _last_line(result.stdout)))
-    importlib.invalidate_caches()
+    add_sdk_path()
 
 
 def _install_failed(reason: str) -> str:
     detail = f': {reason}' if reason else ''
     return (
         f'Installing the Claude Agent SDK failed{detail}. '
-        f'Install it in the Python Pax runs on with `pip install "{_SDK_REQUIREMENT}"`, '
+        f'Install it yourself with `uv pip install --target "{sdk_dir()}" "{sdk_requirement()}"`, '
         'then run /login claude-agent again.'
     )
 
@@ -186,6 +228,7 @@ def claude_command() -> list[str]:
 
 def _bundled_cli() -> Path | None:
     """The `claude` executable bundled with the installed `claude-agent-sdk`, when there is one."""
+    add_sdk_path()
     try:
         module = importlib.import_module('claude_agent_sdk')
     except ImportError:
@@ -203,11 +246,7 @@ def profile_config_dir(profile: str) -> Path:
 
 def claude_environment(profile: str | None = None) -> dict[str, str]:
     """The environment to run `claude` in: its own login, and the profile's configuration directory."""
-    env = {
-        name: value
-        for name, value in os.environ.items()
-        if name not in _OTHER_LOGIN and not name.startswith('CLAUDE_CODE_USE_')
-    }
+    env = {name: value for name, value in os.environ.items() if name not in _OTHER_LOGIN}
     if profile is not None:
         env['CLAUDE_CONFIG_DIR'] = str(profile_config_dir(profile))
     return env
@@ -527,6 +566,7 @@ def _bare(model: str) -> str:
 def model(name: str) -> ClaudeAgentModel:
     """`claude-agent[:PROFILE]:NAME` as core's `ClaudeAgentModel`, on the profile's Claude Code login."""
     ref = parse_model(name)
+    add_sdk_path()
     try:
         from pydantic_ai.models.claude_agent import ClaudeAgentModel, ClaudeAgentModelSettings
         from pydantic_ai.providers.claude_agent import ClaudeAgentProvider

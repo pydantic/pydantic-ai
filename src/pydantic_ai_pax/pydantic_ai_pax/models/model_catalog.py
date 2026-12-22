@@ -16,7 +16,7 @@ from genai_prices.data_snapshot import get_snapshot
 from pydantic_ai.models import known_model_names
 from pydantic_ai.providers import infer_provider_class
 from pydantic_ai_pax.cli.install import install_hint
-from pydantic_ai_pax.models import github_copilot, hosted
+from pydantic_ai_pax.models import claude_code, github_copilot, hosted
 from pydantic_ai_pax.models.profiles import provider_of
 
 CODEX_MODELS = tuple(
@@ -77,6 +77,7 @@ def check_installed(name: str) -> None:
     """
     provider = provider_of(name)
     if provider == 'claude-agent':
+        claude_code.add_sdk_path()
         try:
             import_module('claude_agent_sdk')
             import_module('pydantic_ai.providers.claude_agent')

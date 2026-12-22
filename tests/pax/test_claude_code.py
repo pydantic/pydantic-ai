@@ -11,6 +11,7 @@ import subprocess
 import sys
 from collections.abc import Awaitable, Callable
 from functools import partial
+from importlib.metadata import version
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import cast
@@ -265,16 +266,42 @@ def test_claude_code_is_not_installed_says_how(tmp_path: Path, monkeypatch: pyte
 def test_a_profile_keeps_other_sign_ins_out_of_claude_codes_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('ANTHROPIC_API_KEY', 'sk-test')
     monkeypatch.setenv('CLAUDE_CODE_USE_BEDROCK', '1')
+    monkeypatch.setenv('ANTHROPIC_UNIX_SOCKET', '/tmp/anthropic.sock')
     env = claude_code.claude_environment()
     assert 'ANTHROPIC_API_KEY' not in env
     assert 'CLAUDE_CODE_USE_BEDROCK' not in env
+    assert 'ANTHROPIC_UNIX_SOCKET' not in env
     profile_env = claude_code.claude_environment('work')
     assert 'ANTHROPIC_API_KEY' not in profile_env
     assert 'CLAUDE_CODE_USE_BEDROCK' not in profile_env
+    assert 'ANTHROPIC_UNIX_SOCKET' not in profile_env
     assert profile_env['CLAUDE_CONFIG_DIR'] == str(claude_code.profile_config_dir('work'))
 
 
+def test_other_login_blanks_what_core_blanks() -> None:
+    """Core's `_ENV` blanks every variable it overrides with an empty string; Pax removes the same ones."""
+    from pydantic_ai.providers._claude_agent_sessions import _ENV  # pyright: ignore[reportPrivateUsage]
+
+    core = {name for name, value in _ENV.items() if value == ''}
+    assert set(claude_code._OTHER_LOGIN) == core  # pyright: ignore[reportPrivateUsage]
+
+
+def test_sdk_requirement_is_this_pax_s_pydantic_ai_slim_extra() -> None:
+    assert claude_code.sdk_requirement() == f'pydantic-ai-slim[claude-agent]=={version("pydantic-ai-slim")}'
+
+
+def test_add_sdk_path_puts_sdk_dir_last_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(claude_code, 'sdk_dir', lambda: tmp_path / 'site-packages')
+    monkeypatch.setattr(sys, 'path', [*sys.path])
+    claude_code.add_sdk_path()
+    claude_code.add_sdk_path()
+    assert sys.path[-1] == str(tmp_path / 'site-packages')
+    assert sys.path.count(str(tmp_path / 'site-packages')) == 1
+
+
 def test_install_command_prefers_uv(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(claude_code, 'sdk_dir', lambda: Path('pax') / 'sdk')
+    monkeypatch.setattr(claude_code, 'sdk_requirement', lambda: 'pydantic-ai-slim[claude-agent]==1.2.3')
     monkeypatch.setattr('pydantic_ai_pax.cli.self_update.find_uv', lambda: '/usr/bin/uv')
     assert claude_code.install_command() == [
         '/usr/bin/uv',
@@ -283,7 +310,9 @@ def test_install_command_prefers_uv(monkeypatch: pytest.MonkeyPatch) -> None:
         '--no-config',
         '--python',
         sys.executable,
-        'claude-agent-sdk>=0.2.185,<0.3',
+        '--target',
+        str(Path('pax') / 'sdk'),
+        'pydantic-ai-slim[claude-agent]==1.2.3',
     ]
     monkeypatch.setattr('pydantic_ai_pax.cli.self_update.find_uv', lambda: None)
     assert claude_code.install_command() == [
@@ -293,7 +322,9 @@ def test_install_command_prefers_uv(monkeypatch: pytest.MonkeyPatch) -> None:
         'pip',
         'install',
         '--isolated',
-        'claude-agent-sdk>=0.2.185,<0.3',
+        '--target',
+        str(Path('pax') / 'sdk'),
+        'pydantic-ai-slim[claude-agent]==1.2.3',
     ]
 
 

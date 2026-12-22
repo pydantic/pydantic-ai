@@ -6,7 +6,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 
 - [Quick reference](#quick-reference): [commands](#commands), [command-line options](#command-line-options), [settings](#settings), [environment variables](#environment-variables-at-a-glance), [files](#files)
 - [Getting started](#getting-started): [Start chatting](#start-chatting), [File access and safety](#file-access-and-safety), [Startup](#startup), [Updating](#updating), [Environment variables](#environment-variables), [Settings and commands](#settings-and-commands), [Project settings](#project-settings)
-- [Models and accounts](#models-and-accounts): [Models and their settings](#models-and-their-settings), [Codex authentication](#codex-authentication), [GitHub Copilot subscriptions](#github-copilot-subscriptions), [OpenAI- and Anthropic-compatible servers](#openai-and-anthropic-compatible-servers), [openrouter connection](#openrouter-connection), [Saved API keys](#saved-api-keys), [Usage and cost](#usage-and-cost)
+- [Models and accounts](#models-and-accounts): [Models and their settings](#models-and-their-settings), [Codex authentication](#codex-authentication), [GitHub Copilot subscriptions](#github-copilot-subscriptions), [Claude Code subscriptions](#claude-code-subscriptions), [OpenAI- and Anthropic-compatible servers](#openai-and-anthropic-compatible-servers), [openrouter connection](#openrouter-connection), [Saved API keys](#saved-api-keys), [Usage and cost](#usage-and-cost)
 - [The prompt](#the-prompt): [Prompt area](#prompt-area), [Pasting images](#pasting-images), [Input history](#input-history), [Word deletion](#word-deletion), [Undo and redo](#undo-and-redo), [Option keys on macOS](#option-keys-on-macos), [Interrupting a turn](#interrupting-a-turn), [Rewinding a conversation](#rewinding-a-conversation), [Shell commands with !](#shell-commands-with-)
 - [Output](#output): [How tool calls look](#how-tool-calls-look), [Streaming](#streaming), [Code highlighting](#code-highlighting), [Grep previews](#grep-previews), [Shell preview limit](#shell-preview-limit), [Tool details](#tool-details), [Status line](#status-line), [Themes](#themes), [Spinners](#spinners)
 - [The agent](#the-agent): [Your instructions: /system-prompt](#your-instructions-system-prompt), [Code mode and speculative execution](#code-mode-and-speculative-execution), [Questions from the model](#questions-from-the-model), [Compacting the conversation](#compacting-the-conversation), [Task delegation](#task-delegation), [Ask Pax about itself](#ask-pax-about-itself)
@@ -1516,20 +1516,20 @@ Core owns inference and its telemetry; Pax adds no login-specific spans.
 ### Claude Code subscriptions
 
 In Pax, run `/login claude-agent`. It runs the Claude Code executable's own
-`claude auth login` — the one bundled with
-the `claude-agent` extra, else the `claude` installed for you — shows the link
-it prints, and takes the code Claude Code asks for when the browser cannot reach
-this machine. Pax never reads, stores, or forwards Claude credentials, and
-neither does core: `claude-agent:` models run through Pydantic AI's Claude Agent
-provider, which starts that same signed-in Claude Code through the Claude Agent
-SDK.
+`claude auth login` (the one bundled with `pydantic-ai-slim[claude-agent]`, else
+the `claude` installed for you) and shows the link it prints, and it takes the
+code Claude Code asks for when the browser cannot reach this machine. Pax never
+reads, stores, or forwards Claude credentials, and neither does core:
+`claude-agent:` models run through Pydantic AI's Claude Agent provider, which
+starts that same signed-in Claude Code through the Claude Agent SDK.
 
 Login adds Claude's models to `/model` (`claude-agent@PROFILE:MODEL` for a
 profile). Each profile signs in to its own Claude Code configuration directory,
 under Pax's `claude-agent/PROFILE` folder, passed to Claude Code as
 `CLAUDE_CONFIG_DIR`. `/login claude-agent` installs the Claude Agent SDK, with its
-bundled Claude Code (about 170 MB), into the Python Pax runs on when it is
-missing: Pax does not ship it. `claude-agent:` models need that SDK too.
+bundled Claude Code (about 170 MB), into a folder of Pax's own under its state
+directory when it is missing, which `/update` keeps: Pax does not ship it.
+`claude-agent:` models need that SDK too.
 
 #### Several accounts and fallback chains
 
