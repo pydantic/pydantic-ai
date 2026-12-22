@@ -639,7 +639,7 @@ def test_overriding_configure_raises() -> None:
     Not a VCR test: the claim is the class-definition guard, which runs before any model request could.
     """
 
-    async def configure(self: Plugin) -> str:
+    async def configure(self: Plugin) -> str:  # pragma: no cover - defining the class raises before it could run
         return 'custom'
 
     with pytest.raises(TypeError, match=r'Custom overrides `Plugin\.configure\(\)`.*`settings_menu\(\)` instead'):
