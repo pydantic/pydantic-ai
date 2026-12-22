@@ -93,6 +93,12 @@ def scope(module: ModuleType, declaration: PluginSettings) -> PluginScope:
     return target.scope if isinstance(target, type) and issubclass(target, Plugin) else 'session'
 
 
+def shapes_context(module: ModuleType, declaration: PluginSettings) -> bool:
+    """The declared `Plugin.shapes_context`, read without building it; a capability class shapes it."""
+    target = _target(module, declaration)
+    return target.shapes_context if isinstance(target, type) and issubclass(target, Plugin) else True
+
+
 def credentials(module: ModuleType, declaration: PluginSettings) -> Sequence['KeySlot | SignInMethod']:
     """The declared `Plugin.credentials`, read without building it; a capability class keeps none."""
     target = _target(module, declaration)
