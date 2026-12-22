@@ -6,7 +6,6 @@ from dataclasses import KW_ONLY, dataclass
 from pydantic_ai.capabilities import WrapperCapability
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness._warn import warn_argument_renamed
 from pydantic_ai_harness.bubblewrap_sandbox._workspace import BubblewrapWorkspace
 
 
@@ -48,17 +47,6 @@ class BubblewrappedWorkspace(WrapperCapability[AgentDepsT]):
 
     bwrap_args: Sequence[str] = ()
     """Extra `bwrap` arguments, placed after the defaults so they can override them."""
-
-    network: bool | None = None
-    """Deprecated: renamed to `allow_internet_access`."""
-
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        if self.network is not None:
-            if self.allow_internet_access:
-                raise TypeError('Pass `allow_internet_access` only: `network` is its deprecated name.')
-            warn_argument_renamed('BubblewrappedWorkspace', 'network', 'allow_internet_access', stacklevel=4)
-            self.allow_internet_access, self.network = self.network, None
 
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         backend = super().get_workspace(ctx, ref=ref)

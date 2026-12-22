@@ -137,8 +137,8 @@ class AccountsMenu:
             lines += ['', *place]
         if usage := self.usage.details(item.login):
             lines += ['', *usage]
-        if item.plugin_login is not None:
-            lines += ['', 'Its plugin keeps the sign-in.']
+        if item.keeper is not None:
+            lines += ['', f'{item.keeper} keeps the sign-in.']
         return lines
 
     def add(self, menu: Redrawable, item: MenuItem) -> MenuResult:
@@ -401,12 +401,13 @@ async def rename_account(store: SettingsStore, item: Account, dialogs: Dialogs) 
 
 async def sign_out_account(store: SettingsStore, item: Account, dialogs: Dialogs) -> str:
     """Sign out of `item` once the user confirms; empty when they keep it."""
-    if not await dialogs.confirm(
-        title=f'Sign out of {item.login}?',
-        yes='Sign out',
-        no='Keep account',
-        description='Deletes the saved login. Models naming this account stop working.',
-    ):
+    if item.keeper is None:
+        title, yes = f'Sign out of {item.login}?', 'Sign out'
+        description = 'Deletes the saved login. Models naming this account stop working.'
+    else:
+        title, yes = f'Remove {item.login} from the list?', 'Remove'
+        description = f'{item.keeper} keeps the sign-in. /login {item.login} adds the account back.'
+    if not await dialogs.confirm(title=title, yes=yes, no='Keep account', description=description):
         return ''
     return await to_thread.run_sync(sign_out, store, item)
 
@@ -426,8 +427,8 @@ def account_key(item: Account) -> str:
 def _summary(item: Account, found: Sequence[Account]) -> str:
     """What the page says about an account: how to use it, and its place among the provider's."""
     lines = [f'Use {item.pinned("MODEL")}.', *_place(item, found)]
-    if item.plugin_login is not None:
-        lines.append('Its plugin keeps the sign-in.')
+    if item.keeper is not None:
+        lines.append(f'{item.keeper} keeps the sign-in.')
     return ' '.join(lines)
 
 
@@ -543,7 +544,7 @@ async def _change(
         Option(value='rename', label='Rename...', description='Change the name shown for it.'),
         *_moves(item, found),
     ]
-    leave = 'Remove from the list' if item.plugin_login is not None else 'Sign out...'
+    leave = 'Remove from the list' if item.keeper is not None else 'Sign out...'
     options.append(Option(value='sign-out', label=leave))
     title = f'{item.provider} · {item.name}'
     match await dialogs.choose(title=title, options=options, description=_summary(item, found)):

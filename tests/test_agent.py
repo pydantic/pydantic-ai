@@ -16176,6 +16176,25 @@ async def test_agent_allows_none_output_empty_response():
     )
 
 
+async def test_agent_allows_none_output_empty_error_response():
+    """A provider's empty `error` finish ends the run with `None` when the output type allows it.
+
+    Only Anthropic's `schema_enforcement_failed` is retried instead: see
+    `test_anthropic_schema_enforcement_failed_retries_when_output_allows_none`.
+    """
+
+    def return_empty_error(_: list[ModelMessage], __: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[], finish_reason='error', provider_details={'finish_reason': 'MALFORMED_FUNCTION_CALL'}
+        )
+
+    agent = Agent(FunctionModel(return_empty_error), output_type=[int, type(None)])
+
+    result = await agent.run('hello')
+
+    assert result.output is None
+
+
 async def test_agent_allows_none_output_blank_text_response():
     """Test that Agent(output_type=str | None) succeeds on a response with only empty text.
 

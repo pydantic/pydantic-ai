@@ -848,7 +848,7 @@ def web_fetch_tool(
         allowed_domains: Only fetch from these domains (exact hostname match, ignoring case and a
             trailing dot). Raises `ModelRetry` on violation.
         blocked_domains: Never fetch from these domains (exact hostname match, ignoring case and a
-            trailing dot). Raises `ModelRetry` on violation.
+            trailing dot; an IP address matches in any spelling of it). Raises `ModelRetry` on violation.
         headers: Additional HTTP headers to include in requests.
             Overrides the default `Accept: text/markdown` header if `Accept` is provided.
             The URL is controlled by the model, so a credential configured here (e.g.

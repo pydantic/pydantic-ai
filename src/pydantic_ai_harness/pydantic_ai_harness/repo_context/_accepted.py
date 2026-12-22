@@ -29,7 +29,7 @@ async def pin_accepted_files(
     that is no longer a file (so a deleted file recreated later is capped too), gets `changed`. A cap never raises a
     file above the level the workspace gives it, so a file outside the working directory stays at `'none'`. Files not
     in `accepted` are untouched. The capped files are wrapped in an
-    [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace] `path_authority`, so
+    [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace] `authority` mapping, so
     [`authority_of`][pydantic_ai.workspaces.Workspace.authority_of] reports the lower level until the user accepts the
     new content and the app records its digest.
 
@@ -45,4 +45,4 @@ async def pin_accepted_files(
             path_authority[path] = lowest_authority((changed, await workspace.authority_of(path)))
     if not path_authority:
         return workspace
-    return AuthorityWorkspace(workspace, authority='operator', path_authority=path_authority)
+    return AuthorityWorkspace(workspace, authority=path_authority)

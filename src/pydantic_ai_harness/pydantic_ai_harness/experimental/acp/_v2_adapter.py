@@ -1049,7 +1049,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         for call in requests.approvals:
             person_only = person_only_request(requests.metadata.get(call.tool_call_id))
             decision, asked_client = await self._resolve_one_approval(
-                turn, state, call, asked_client, person_only=person_only
+                turn, state, call, asked_client, person_only=person_only, requests=requests
             )
             results.approvals[call.tool_call_id] = decision
             if not isinstance(decision, ToolDenied):
@@ -1059,7 +1059,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             running = v2_schema.RunningSessionStateUpdate()
             state.current_state = running
             await turn.conn.session_update(session_id=turn.session_id, update=running)
-        return results
+        return requests.build_results(approvals=results.approvals, metadata=results.metadata)
 
     async def _resolve_one_approval(
         self,
@@ -1069,10 +1069,11 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         asked_client: bool,
         *,
         person_only: bool,
+        requests: DeferredToolRequests,
     ) -> tuple[bool | ToolDenied, bool]:
         if needs_pending_downgrade(turn.announced_status, turn.known_non_approval_names, call):
             await self._update_status(turn, call.tool_call_id, 'pending')
-        scope = approval_scope(self._permission_policy, call)
+        scope = approval_scope(self._permission_policy, call, requests)
         decision = (
             None
             if person_only

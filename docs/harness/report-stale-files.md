@@ -9,8 +9,6 @@ Tell the model when a file it read or wrote has since changed or been deleted in
 
 A coding agent reads `src/config.py`, makes several more tool calls, and meanwhile the user, another agent, or a build step changes or deletes the file. The model can't see that, so it keeps working from what it read. [`FileSystem`](filesystem.md)'s `expected_hash` rejects a stale write, but only once the model writes, and only when it passes the hash. `ReportStaleFiles` tells the model before its next request instead.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ## Usage
 
 ```python
@@ -69,6 +67,8 @@ flowchart TB
 | `max_checked_bytes` | `8 << 20` (8 MiB) | How many bytes of recorded files to read before one request, most recently read or written first. A file that doesn't fit in what is left is not checked on that request. |
 
 Every check reads each recorded file in full, which detects a rewrite that keeps the size. Before every request, each recorded file costs a `realpath`, a `stat` and a read, one file after another, even when nothing changed. On a remote workspace each is a round trip, and on a backend without native `realpath` that one runs a shell command, so with the defaults a remote sandbox can pay up to 300 sequential round trips per request. `max_checked_bytes` bounds the bytes read; lower `max_tracked_files` if requests slow down.
+
+Two `ReportStaleFiles` on one agent share the default `id` `'report_stale_files'` and combine into one, so each notice is sent once; an option both set takes the later value. A `ReportStaleFiles` passed to a run replaces the agent's. To keep two apart, give one its own `id`.
 
 ## Scope
 

@@ -246,7 +246,7 @@ This section is too long to read whole. Read a subsection by its path:
     [
         (
             'refrence',
-            "There is no Pax doc 'refrence'. Did you mean reference? Call read_pax_docs with no path to list the docs.",
+            "There is no Pax doc 'refrence'. Did you mean reference, harness/freehand? Call read_pax_docs with no path to list the docs.",
         ),
         ('nothing', "There is no Pax doc 'nothing'. Call read_pax_docs with no path to list the docs."),
         (

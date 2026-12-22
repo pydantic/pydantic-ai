@@ -794,6 +794,23 @@ def restate_loaded_instructions(original: Sequence[ModelMessage], compacted: lis
     return messages
 
 
+def loaded_instruction_withdrawal(messages: Sequence[ModelMessage], capability_id: str) -> InstructionDeltaPart | None:
+    """The change withdrawing `capability_id`'s loaded block, at the authority it was stated with, if it states anything.
+
+    Recorded ahead of an unload of the capability, which takes the block out of scope: after it, nothing could
+    withdraw it, and the model would keep following what it had been told.
+    """
+    loaded = LoadedInstructionValues.of(messages)
+    if loaded.values.get(capability_id) is None:
+        return None
+    return _instruction_change(
+        loaded_instruction_id(capability_id),
+        loaded.values[capability_id],
+        None,
+        authority=loaded.authority_of(capability_id),
+    )
+
+
 def _holds_unstated_loads(message: ModelMessage) -> bool:
     """Whether `message` holds loads from a client's history, as `sanitize_messages` marked it."""
     namespace = (message.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
@@ -864,11 +881,15 @@ def restated_lowered_instructions(
     Each with the text and authority the model last received in `original`, so the compacted request carries
     them, and `update_lowered_instruction_history` then finds nothing to state. A block a load owns is left to
     `restate_loaded_instructions`. Every statement comes from an instruction change, the framework's own record,
-    which `sanitize_messages` strips from a client's history. A block `compacted` states, a withdrawal included, is
-    left as the compaction left it.
+    which `sanitize_messages` strips from a client's history. A block `compacted` states is left as the compaction
+    left it, and so is one it withdraws, whatever authority the withdrawal carries.
     """
     loaded = {*LoadedInstructionValues.of(original).values, *LoadedInstructionValues.of(compacted).values}
-    kept = {part.id for _, part in loaded_window_parts(compacted) if is_lowered_statement(part)}
+    kept = {
+        part.id
+        for _, part in loaded_window_parts(compacted)
+        if is_lowered_statement(part) or (isinstance(part, InstructionDeltaPart) and part.content is None)
+    }
     return [
         InstructionDeltaPart(
             id=instruction_id,
@@ -885,9 +906,12 @@ def lowered_block_id(capability: AbstractCapability[Any]) -> str:
 
     Its `id`, or for a capability without one, its class's name in snake case after a `:`, which no `id` can contain:
     stable across runs, unlike the key a run registers such a capability under, and never the key of a capability with
-    an `id`, loaded or lowered. Capabilities of one class without an `id` share the block.
+    an `id`, loaded or lowered. Capabilities of one class without an `id` share the block, unless the class names each
+    one itself, as the one `@agent.state` builds names itself after the key it states.
     """
-    return capability.id if capability.id is not None else f':{to_snake(type(capability).__name__)}'
+    if capability.id is not None:
+        return capability.id
+    return capability._unnamed_id or f':{to_snake(type(capability).__name__)}'  # pyright: ignore[reportPrivateUsage]
 
 
 def lowered_instruction_id(block_id: str) -> InstructionId:

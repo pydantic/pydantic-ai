@@ -9,8 +9,6 @@ Coordinate sub-agents in parallel, chain their results, or retry them in one too
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/dynamic_workflow/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart LR
     accTitle: Dynamic Workflow: coordinate sub-agents with one script
@@ -44,7 +42,7 @@ The controls they share cover the same ground at different levels. `DynamicWorkf
 
 | Control | `DynamicWorkflow` | `SubAgents` |
 |---|---|---|
-| Retries of the parent's tool | `max_retries`, like other script tools such as `CodeMode` | `tool_retries` |
+| Retries of the parent's tool | `max_retries`, like other script tools such as `CodeMode` | `max_retries` |
 | Number of sub-agent runs | `max_agent_calls`, across the catalog | `SubAgent.max_calls`, per delegate |
 | Usage limits of one sub-agent run | `sub_agent_usage_limits`, for every run | `SubAgent.usage_limits`, per delegate |
 | Shared usage accounting | `forward_usage` | `forward_usage` |
@@ -186,7 +184,7 @@ These limits guard the orchestration script's own memory, not the sub-agents it 
 DynamicWorkflow(agents=[...], resource_limits={'max_duration_seconds': 30})
 ```
 
-`max_duration_seconds` counts sandbox execution time, excluding waits for sub-agents. There is no default duration cap. A CPU-bound loop that never awaits is not stopped by sub-agent budgets. Set `max_duration_seconds` to stop such loops, except in Temporal workflow code (see below). A partial limits dict overrides only the named caps. Pass `'unlimited'` to remove sandbox resource limits; the separate 10 MiB print cap remains. `max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a warning.
+`max_duration_seconds` counts sandbox execution time, excluding waits for sub-agents. There is no default duration cap. A CPU-bound loop that never awaits is not stopped by sub-agent budgets. Set `max_duration_seconds` to stop such loops, except in Temporal workflow code (see below). A partial limits dict overrides only the named caps. Pass `'unlimited'` to remove sandbox resource limits; the separate 10 MiB print cap remains.
 
 ### Workflows do not nest
 
@@ -212,21 +210,21 @@ DynamicWorkflow(
 
 Now the model calls `check(task=...)`. Passing a bare agent is shorthand for wrapping it in a `WorkflowAgent` with no overrides.
 
-## Adding sub-agents mid-run: `reveal()`
+## Adding sub-agents mid-run: `reveal_permanently()`
 
-The catalog is fixed when a run starts, which keeps it in the prompt-cache prefix across turns. To make a new sub-agent available during a run (say once a fixer agent has been provisioned), keep a reference to the `DynamicWorkflow` instance and call `reveal()`:
+The catalog is fixed when a run starts, which keeps it in the prompt-cache prefix across turns. To make a new sub-agent available during a run (say once a fixer agent has been provisioned), keep a reference to the `DynamicWorkflow` instance and call `reveal_permanently()`:
 
 ```python
 workflow = DynamicWorkflow(agents=[reviewer])
 orchestrator = Agent('{{ openai:medium }}', capabilities=[workflow])
 
 # later, from the host or from another tool:
-workflow.reveal(fixer)
+workflow.reveal_permanently(fixer)
 ```
 
 The new agent becomes callable on the next step, announced by an `AgentRevealPart` (a [capability part](../capabilities/custom.md#capability-parts) whose `agent_name` field names the sub-agent) containing its signature. The tool description stays fixed to preserve the prompt-cache prefix. If compaction or a history processor removes the announcement, it is sent again.
 
-`reveal()` is append-only. Missing names, invalid identifiers, reserved keywords, and collisions raise `UserError` immediately.
+`reveal_permanently()` is append-only. Missing names, invalid identifiers, reserved keywords, and collisions raise `UserError` immediately.
 
 ## Loading it only when needed: `defer_loading`
 
@@ -304,7 +302,7 @@ Attach `TemporalDurability` to the orchestrating agent alongside `DynamicWorkflo
 ## Running under other durable engines
 
 Inside a DBOS workflow, each call to a sub-agent that carries `DBOSDurability` runs in a
-[workflow of its own](../durable_execution/dbos.md#parallel-tool-execution), so concurrent calls' steps
+[workflow of its own](dbos.md#parallel-tool-execution), so concurrent calls' steps
 recover apart. The same goes for `AbsurdDurability` and `PGTaskDurability`, whose steps are named
 after each call. That takes the orchestrator carrying the same durability: when it doesn't, or in a
 DBOS workflow recorded before units existed, calls to those sub-agents run one at a time, and the

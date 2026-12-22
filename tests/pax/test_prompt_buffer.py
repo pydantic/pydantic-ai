@@ -305,6 +305,40 @@ def test_undo_restores_deleted_text_and_redo_deletes_it_again(
     assert (buffer.text, buffer.cursor) == (edited, cursor)
 
 
+def test_shell_prefix_skip_and_floor_preserve_buffer_and_folded_paste() -> None:
+    buffer = PromptBuffer()
+    buffer.insert('!line1\nline2\nline3\nline4\nline5', paste=True)
+    displayed, cursor = buffer.display(skip=1)
+    assert displayed == '[paste 5 lines]'
+    assert cursor == len('[paste 5 lines]')
+    assert buffer.text.startswith('!line1')
+
+    buffer.replace('!git status')
+    buffer.edit('home', floor=1)
+    assert buffer.cursor == 1
+    buffer.edit('left', floor=1)
+    assert buffer.cursor == 1
+    buffer.edit('end', floor=1)
+    buffer.edit('alt-b', floor=1)
+    assert buffer.cursor == 5
+    buffer.edit('alt-b', floor=1)
+    assert buffer.cursor == 1
+    buffer.edit('end', floor=1)
+    buffer.edit('ctrl-w', floor=1)
+    assert buffer.text == '!git '
+    buffer.edit('ctrl-w', floor=1)
+    assert buffer.text == '!'
+    buffer.edit('backspace', floor=1)
+    assert buffer.text == ''
+    # Cursor already before floor stays clamped to 0.
+    buffer.replace('!ls')
+    buffer.cursor = 0
+    buffer.edit('left', floor=1)
+    assert buffer.cursor == 0
+    buffer.edit('ctrl-u', floor=1)
+    assert (buffer.text, buffer.cursor) == ('!ls', 0)
+
+
 def test_undo_steps_group_words_and_runs_of_deletion() -> None:
     buffer = PromptBuffer()
     typed(buffer, 'hello world')

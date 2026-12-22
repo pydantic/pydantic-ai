@@ -27,6 +27,7 @@ from pydantic_ai.durable_exec import (
     JournalOperationNamer,
     OperationConfigRole,
 )
+from pydantic_ai.durable_exec._support import fell_back
 from pydantic_ai.durable_exec.conformance import (
     ANSWER,
     PROMPT,
@@ -248,6 +249,23 @@ async def test_a_broken_cell_must_still_show_its_symptom(tmp_path: Path) -> None
     await _judge(suite, _Engine([run, EngineRun('', ANSWER)]), {}, {}, {}, directory=tmp_path)
     with pytest.raises(AssertionError, match='it now passes'):
         await _judge(suite, _Engine([run, run]), {}, {}, {}, directory=tmp_path)
+    other = EngineRun('', 'other')
+    with pytest.raises(AssertionError, match=r"no longer shows 'lost': update its cell \(the run returned 'other'"):
+        await _judge(suite, _Engine([other, other]), {}, {}, {}, directory=tmp_path)
+
+
+async def test_a_broken_cell_fails_on_a_break_its_symptom_does_not_explain(tmp_path: Path) -> None:
+    """A `broken` cell's other checks still apply: a break its `match` doesn't explain fails it, naming that break.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+    suite = _suite({'case': Support('broken', 'loses an event', match='lost', issue=1)}, cases={'case': _script()})
+    run = EngineRun('', 'other', observed=['event:a'])
+    with pytest.raises(AssertionError) as error:
+        await _judge(suite, _Engine([run, EngineRun('', 'other')]), {}, {}, {}, directory=tmp_path)
+    assert str(error.value).partition('\nassert')[0] == (
+        f"case under stand-in breaks beyond 'lost': the run returned 'other', not {ANSWER!r}"
+    )
 
 
 async def test_an_untested_cell_fails(tmp_path: Path) -> None:
@@ -305,6 +323,29 @@ async def test_the_first_run_must_answer_once_and_record_the_pinned_units(tmp_pa
         "the calls record ('other',), not ('tool',). A recorded name is what a run from an earlier release recovers "
         'by: change it only with a compatibility note',
     ]
+
+
+async def test_a_limited_cell_owns_its_model_request_count(tmp_path: Path) -> None:
+    """A `limited` cell's run may record fewer model request units than the suite counts: its `check` asserts them.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+
+    def expected_units(self: DurableEngineSuite, name: str) -> tuple[str, ...]:
+        return ('fallback', 'tool')
+
+    def model_request_unit(self: DurableEngineSuite, name: str) -> str:
+        return 'model'
+
+    cell = Support('limited', 'the fallback replaces a request', check=fell_back('model', 'fallback'), issue=1)
+    suite = _suite(
+        {'case': cell}, cases={'case': _script()}, model_request_unit=model_request_unit, expected_units=expected_units
+    )
+    fallback = EngineRun('', ANSWER, ['fallback', 'tool', 'model'])
+    await _judge(suite, _Engine([fallback, fallback, fallback]), {}, {}, {}, directory=tmp_path)
+    twice = EngineRun('', ANSWER, ['fallback', 'tool', 'model', 'model'])
+    with pytest.raises(AssertionError, match='the run recorded 2 `model` and 1 `fallback` units'):
+        await _judge(suite, _Engine([twice, twice, twice]), {}, {}, {}, directory=tmp_path)
 
 
 async def test_a_unit_named_after_the_model_request_unit_counts_as_a_model_request(tmp_path: Path) -> None:

@@ -44,6 +44,7 @@ from ._computer import block_computer_calls, map_computer_call
 from ._errors import map_api_errors, response_error, response_error_type
 from ._model_names import OpenAIModelName
 from ._native_tools import (
+    image_generation_media_type,
     map_code_interpreter_tool_call,
     map_file_search_tool_call,
     map_image_generation_tool_call,
@@ -158,6 +159,14 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
         if response.background:
             self.provider_details = {**(self.provider_details or {}), 'background': True}
 
+    def _track_background_completion(self, response: responses.Response) -> None:
+        """Record when a background job completed, as the non-streamed path does, for replay age."""
+        if response.background and response.completed_at:
+            self.provider_details = {
+                **(self.provider_details or {}),
+                'completed_at': number_to_datetime(response.completed_at),
+            }
+
     def _handle_terminal_response(self, response: responses.Response) -> None:
         """Take what the complete response that ends the stream reports as `_process_response` does."""
         self._status = response.status
@@ -169,6 +178,7 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
                 **(self.provider_details or {}),
                 'timestamp': number_to_datetime(response.created_at),
             }
+        self._track_background_completion(response)
         # Only terminal events report the tier that served the request; earlier ones echo the requested tier.
         if service_tier := response.service_tier:
             self.provider_details = {**(self.provider_details or {}), 'service_tier': service_tier}
@@ -542,9 +552,9 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
                     vendor_part_id=item.id,
                     part=map_compaction_item(item, self.provider_name),
                 )
-            case _:  # pragma: no cover
+            case _:
                 warnings.warn(
-                    f'Handling of this item type is not yet implemented. Please report on our GitHub: {chunk}',
+                    f'Handling of this item type is not yet implemented. Please report on our GitHub: {item.type}',
                     UserWarning,
                 )
 
@@ -830,13 +840,11 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
         )
 
     def _map_partial_image(self, chunk: responses.ResponseImageGenCallPartialImageEvent) -> ModelResponseStreamEvent:
-        # Not present on the type, but present on the actual object.
-        # See https://github.com/openai/openai-python/issues/2649
-        output_format = getattr(chunk, 'output_format', 'png')
+        image_data = base64.b64decode(chunk.partial_image_b64)
         file_part = FilePart(
             content=BinaryImage(
-                data=base64.b64decode(chunk.partial_image_b64),
-                media_type=f'image/{output_format}',
+                data=image_data,
+                media_type=image_generation_media_type(chunk.output_format, image_data),
             ),
             id=chunk.item_id,
         )

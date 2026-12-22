@@ -36,7 +36,6 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness._events import event_ctx
-from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored, warn_argument_renamed
 from pydantic_ai_harness._workspace import raise_tool_failure, supports_commands, workspace_path
 from pydantic_ai_harness.file_system._access import AccessPatterns
 from pydantic_ai_harness.file_system._changes import Change, count_lines, skip_lines, split_lines
@@ -622,6 +621,20 @@ _DIFF_SOURCE_BYTES = 4 * MAX_DIFF_SOURCE_CHARS
 """Bytes that can hold `MAX_DIFF_SOURCE_CHARS` of UTF-8; a longer file is past the bound whatever it holds."""
 
 
+def _over_read_cap(entry: FileEntry) -> bool:
+    """Whether `entry` is a file too large to read: `read_file` never reports a hash past this size."""
+    return entry.size is not None and entry.size > _MAX_READ_FILE_BYTES
+
+
+def _refuse_unverifiable_hash(path: str, entry: FileEntry | None, expected_hash: str | None) -> None:
+    """Refuse an `expected_hash` for a file too large to read, so too large to check it against."""
+    if expected_hash is not None and entry is not None and _over_read_cap(entry):
+        raise ValueError(
+            f'Conflict: file {path!r} is over {_MAX_READ_FILE_BYTES} bytes, too large to check '
+            '`expected_hash` against. Omit `expected_hash` for this file.'
+        )
+
+
 def _hidden_found(scope: _Scope, walked: Sequence[FileEntry], resolved: str, parts: Sequence[str]) -> int:
     """The hidden entries of a walk below `resolved` that `parts` matches, or, with `**`, would descend into."""
     return sum(
@@ -692,20 +705,11 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         id: str | None = None,
         content_hashes: bool = True,
         tools: Sequence[str] = DEFAULT_TOOL_NAMES,
-        protected_patterns: Sequence[str] | None = None,
-        cwd: Path | None = None,
         max_retries: int | None = None,
         max_image_side: int | None = None,
         max_media_bytes: int = MAX_MEDIA_BYTES,
     ) -> None:
         super().__init__(id=id, max_retries=max_retries)
-        if cwd is not None:
-            warn_argument_ignored('FileSystemToolset', 'cwd', SET_WORKING_DIR_ON_THE_WORKSPACE, stacklevel=3)
-        if protected_patterns is not None:
-            if read_only_patterns is not None:
-                raise TypeError('Pass `read_only_patterns` only: `protected_patterns` is its deprecated name.')
-            warn_argument_renamed('FileSystemToolset', 'protected_patterns', 'read_only_patterns')
-            read_only_patterns = protected_patterns
         # A workspace path, absolute or relative to the workspace's working directory, resolved
         # against the workspace a call acts on; `None` bounds calls by the working directory itself.
         self._root_spelling = root_spelling(root_dir)
@@ -1228,7 +1232,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         )
 
     async def _announced_state(
-        self, scope: _Scope, resolved: str, path: str, *, exists: bool, expected_hash: str | None
+        self, scope: _Scope, resolved: str, path: str, *, entry: FileEntry | None, expected_hash: str | None
     ) -> tuple[str | None, str | None]:
         """The text a listener is shown a write replacing, and the hash the write is then guarded with.
 
@@ -1240,10 +1244,15 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         text is `None` when it cannot be shown: a file the workspace refuses to
         read is announced as headers alone, marked as cut, and written unguarded,
         while an `expected_hash` it cannot check propagates the error; past
-        `MAX_DIFF_SOURCE_CHARS` it would not be diffed.
+        `MAX_DIFF_SOURCE_CHARS` it would not be diffed. A file `entry` shows is past
+        `_MAX_READ_FILE_BYTES` is not read: it is announced and written the same way
+        as one the workspace refuses to read, and an `expected_hash` for it is refused.
         """
-        if not exists:
+        if entry is None:
             return '', _ABSENT_HASH
+        if _over_read_cap(entry):
+            _refuse_unverifiable_hash(path, entry, expected_hash)
+            return None, None
         try:
             raw = await scope.workspace.read_bytes(resolved)
         except WorkspaceReadOnlyError:
@@ -1301,12 +1310,14 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             if not parent_entry.is_dir:
                 raise ModelRetry(f'Path {path!r} has a parent that is not a directory.')
 
+            # Refused here too, as outside a run `_announced_state` is not called.
+            _refuse_unverifiable_hash(path, entry, expected_hash)
             # Outside a run nothing is announced: the diff is for listeners, and the
             # check of `expected_hash` just before the write is the whole contract.
             guard = expected_hash if entry is not None else None
             if ctx is not None:
                 old, guard = await self._announced_state(
-                    scope, resolved, path, exists=entry is not None, expected_hash=expected_hash
+                    scope, resolved, path, entry=entry, expected_hash=expected_hash
                 )
                 change = Change.propose(
                     **self._event_location(scope, resolved), operation='write', old=old, new=content
@@ -1441,6 +1452,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             entry = await self._stat(scope, resolved)
             if entry is None or entry.is_dir:
                 raise FileNotFoundError(f'File not found: {path}')
+            if _over_read_cap(entry):
+                raise ValueError(f'{path} is over {_MAX_READ_FILE_BYTES} bytes, too large for edit_file to edit.')
             raw = await scope.workspace.read_bytes(resolved)
             if is_binary(raw):
                 raise ValueError(f'{path} is a binary file; edit_file only edits text files.')
@@ -2482,7 +2495,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         if entry.size is not None:
             parts.append(f'size: {entry.size} bytes')
 
-        if not entry.is_dir and entry.size is not None and entry.size > _MAX_READ_FILE_BYTES:
+        if not entry.is_dir and _over_read_cap(entry):
             parts.append(f'contents: not read (over {_MAX_READ_FILE_BYTES} bytes)')
         elif not entry.is_dir:
             try:

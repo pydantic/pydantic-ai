@@ -30,8 +30,15 @@ from pydantic_core import PydanticCustomError, PydanticSerializationError, to_js
 from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai._agent_graph import build_validation_context
 from pydantic_ai._cancel import RunCancellation
+from pydantic_ai._capability_state import CapabilityState, CapabilityStateValues, StateCopies, StateT
 from pydantic_ai._compaction_requests import CompactionRequests, RequestedCompaction
-from pydantic_ai._enqueue import EnqueueGuard, RecordedSideEffects, UnitSideEffects, recording_unit_side_effects
+from pydantic_ai._enqueue import (
+    EnqueueGuard,
+    RecordedSideEffects,
+    UnitSideEffects,
+    recording_unit_side_effects,
+    unit_state_copies,
+)
 from pydantic_ai._run_context import ToolNamePath, guarding_tool_call, with_tool_name_path, without_tool_name_path
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.exceptions import (
@@ -68,6 +75,7 @@ from ._operation import ToolsetCallToolParams
 
 if TYPE_CHECKING:
     from pydantic_ai.agent.abstract import AbstractAgent
+    from pydantic_ai.capabilities.abstract import AbstractCapability
     from pydantic_ai.mcp import MCPToolset
 
     from ._spec import DurabilityEngineSpec
@@ -672,6 +680,8 @@ private. Payloads journaled by earlier versions stay loadable.
 
 
 async def wrap_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
+    # Records exactly the exceptions in `TOOL_CALL_OUTCOMES`, whose capability state changes a tool call outside
+    # durable execution writes back too.
     try:
         result = await coro
         if isinstance(result, ToolReturn):
@@ -749,6 +759,9 @@ async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects
     authority. Parallel tool calls' units complete in an order a replay doesn't reproduce, so a tool call's
     messages are queued in the order of the calls in the model response, not the order the units complete.
 
+    What the unit changed of `tool_access='copy'` capability state is written back first, so a conflicting change
+    raises before anything else is applied.
+
     `run_here` holds the executions of unit bodies that ran in this process during the call (see
     `unit_bodies_run_here`). Such a body delivered its events live, so they aren't emitted again. Otherwise an
     event the unit already checked and attributed is published as it is, and one from a context rebuilt
@@ -756,6 +769,13 @@ async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects
     """
     if effects is None:
         return
+    if effects.capability_state:
+        run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
+        root_capability = ctx.root_capability
+        assert run_state is not None and root_capability is not None, (
+            'a durable unit carries capability state only from a run'
+        )
+        run_state.apply_writes(root_capability, effects.capability_state)
     call_order = ctx._tool_call_order()  # pyright: ignore[reportPrivateUsage]
     for pending in effects.enqueued:
         ctx._queue_pending(pending, call_order=call_order)  # pyright: ignore[reportPrivateUsage]
@@ -898,8 +918,77 @@ def cancel_not_supported_message(unit_noun: str, container_noun: str) -> str:
     )
 
 
+class UnitCapabilityState(CapabilityStateValues):
+    """The run's `CapabilityState` as code inside a durable unit sees it.
+
+    The run's values live in the durable container's memory: an out-of-process unit (a Temporal activity) can't reach
+    them, and a change an in-process unit (a DBOS step, a Prefect task) made to them would be lost when its recorded
+    result is replayed. So `tool_access='refuse'` state is refused, with the same explanation on every engine, worded with
+    its own nouns. `tool_access='copy'` state is read from `snapshot`, the serialized values when the unit was
+    dispatched: each execution of the unit's body works on its own copies, and what it changes is recorded in the
+    unit's result, which the container writes back. A unit whose result doesn't carry side effects refuses it too.
+
+    With `run_values`, the run's own values, `tool_access='refuse'` state is read and changed there instead: that is
+    the state the hooks of a tool call the unit makes through the run's tool manager see, as they did when such state
+    lived on the capability instance. Their change isn't recorded in the unit's result, so a replay that returns it
+    without running the unit doesn't make it again.
+    """
+
+    def __init__(
+        self,
+        snapshot: Mapping[str, Any],
+        unit_noun: str,
+        container_noun: str,
+        *,
+        run_values: CapabilityStateValues | None = None,
+    ):
+        super().__init__()
+        self._unit_snapshot = snapshot
+        self._unit_noun = unit_noun
+        self._container_noun = container_noun
+        self.run_values = run_values
+
+    def _get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
+        if state.tool_access == 'refuse' and self.run_values is not None:
+            return self.run_values.get(capability, state)
+        return self._copies(state).get(capability, state)
+
+    # Written to and snapshotted when the unit makes a tool call through the run's tool manager: the call writes its
+    # changes back here, and a unit it dispatches starts from what this unit holds now.
+    def _set(self, capability: AbstractCapability[Any], state: CapabilityState[StateT], value: StateT) -> None:
+        self._copies(state).set(capability, state, value)
+
+    def _snapshot(self) -> dict[str, Any]:
+        copies = unit_state_copies(lambda: self._unit_snapshot)
+        return dict(self._unit_snapshot) if copies is None else copies.view()
+
+    def _copies(self, state: CapabilityState[Any]) -> StateCopies:
+        label = state._label  # pyright: ignore[reportPrivateUsage]
+        if state.tool_access == 'refuse':
+            raise UserError(
+                f'`{label}` is not available inside a durable {self._unit_noun}: capability state lives in the '
+                f'{self._container_noun}, and a change made here would be lost when the {self._unit_noun} is replayed. '
+                f"Declare it with `CapabilityState(..., tool_access='copy')` to give tools a copy whose changes are "
+                f'recorded with the {self._unit_noun}, or read it in a capability hook, which runs in '
+                f'{self._container_noun}-level code, and pass what the operation needs as an argument.'
+            )
+        if (copies := unit_state_copies(lambda: self._unit_snapshot)) is None:
+            raise UserError(
+                f"`{label}` is declared with `tool_access='copy'`, but it's not available inside this durable "
+                f"{self._unit_noun}, such as a model request's, where an `event_stream_handler` runs: only a tool call's "
+                f"or a capability durable operation's {self._unit_noun} carries changes to capability state back to the "
+                f'{self._container_noun}, in its result. Read it in a capability hook, which runs in '
+                f'{self._container_noun}-level code, instead.'
+            )
+        return copies
+
+
 def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_noun: str) -> RunContext[AgentDepsT]:
     """Return a copy of `ctx` for user code in a durable unit, whose `request_compaction()` and `cancel()` raise.
+
+    Reading [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] raises too, unless it's declared with
+    `tool_access='copy'` and the unit carries its side effects: then the unit works on a copy (see
+    `UnitCapabilityState`).
 
     Its `enqueue()` is recorded in the unit's result when the unit carries its side effects (see
     `record_tool_call_result`), and raises otherwise.
@@ -911,14 +1000,36 @@ def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_
     tool listing): their context gets the enqueue guard in `deserialize_run_context` instead (its
     `cancel` protection is structural: the live controller is never serialized).
     """
-    return replace(
+    # The state of the run or, for a unit dispatched inside another unit, of that unit: the inner unit starts from the
+    # outer unit's values as they are now, and records its own changes, which the outer unit takes into its result.
+    store = ctx._run_state  # pyright: ignore[reportPrivateUsage]
+    snapshot = {} if store is None else store.snapshot()
+    guarded = replace(
         ctx,
         pending_messages=EnqueueGuard(unit_noun, container_noun),
         _compaction_requests=CompactionRequestGuard(
             compaction_request_not_supported_message(unit_noun, container_noun)
         ),
         _cancellation=CancelGuard(cancel_not_supported_message(unit_noun, container_noun)),
+        _run_state=UnitCapabilityState(snapshot, unit_noun, container_noun),
     )
+    if (tool_manager := ctx.tool_manager) is not None and tool_manager.ctx is not None:
+        # A tool call the unit makes through the run's tool manager, as `SubAgents` does, runs on the unit's context,
+        # so what it changes and enqueues is recorded in this unit's result rather than applied to the run directly,
+        # where a replay that returns this unit's recorded result without running it would lose it. Its hooks, such
+        # as `ToolBudgets` counting the call, read and change `tool_access='refuse'` state on the run's values, as
+        # they did before such state existed: the unit is in the run's process, and the state is the hooks' own. A
+        # tool the call dispatches in a unit of its own is still refused that state. Both states work on the same
+        # copies of `tool_access='copy'` state: the unit's recording holds them (see `unit_state_copies`), not the state.
+        run_values = store.run_values if isinstance(store, UnitCapabilityState) else store
+        # Nested hooks still request compaction and cancellation on the run, not on the guarded tool context.
+        unit_ctx = replace(
+            tool_manager.ctx,
+            pending_messages=guarded.pending_messages,
+            _run_state=UnitCapabilityState(snapshot, unit_noun, container_noun, run_values=run_values),
+        )
+        guarded.tool_manager = replace(tool_manager, ctx=unit_ctx)
+    return guarded
 
 
 def is_tool_return(result: CallToolResult) -> bool:
