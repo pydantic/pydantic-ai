@@ -888,28 +888,8 @@ _(This example is complete, it can be run "as is")_
     sent to it as that string from the first run. Return a [`BinaryContent`][pydantic_ai.messages.BinaryContent]
     for binary data and it round-trips exactly, in this adapter and in any model of your own.
 
-    A tool return value with no JSON-native form is not the only case where the text can change:
-    a tool that returns a Pydantic model with serialization aliases, such as one with
-    `alias_generator=to_camel`, is sent to the model under those aliases (`orderId`), as its return schema
-    says. [`ModelMessagesTypeAdapter`][pydantic_ai.messages.ModelMessagesTypeAdapter],
-    [`ConversationTypeAdapter`][pydantic_ai.conversation.ConversationTypeAdapter] and
-    [`all_messages_json()`][pydantic_ai.agent.AgentRunResult.all_messages_json] store the model's
-    field names (`order_id`) unless the model asks for its aliases, so once the history is stored and loaded,
-    the model is sent that result with field names: the text of an earlier message changes, and the prompt
-    cache misses from there on. To keep the aliases, set `serialize_by_alias=True` in the model's
-    `model_config`, which changes every dump of that model, not only Pydantic AI's. Let each field validate
-    by its name and its alias too (`validate_by_name=True`, plus
-    `validation_alias=AliasChoices('order_id', 'orderId')` for a field with only a `serialization_alias`), so
-    the [`typed_content`][pydantic_ai.messages.BaseToolReturnPart.typed_content] of a
-    [typed tool part](tools-advanced.md#typed-tool-parts) reads the stored values. For a
-    model you can't change, store the history with
-    `ModelMessagesTypeAdapter.dump_json(messages, by_alias=True)`: the text stays the same, but a field that
-    doesn't validate by its alias takes its default instead of the stored value. With no default, the part
-    doesn't reload as that model — it stays a base part, and its `typed_content` is the stored mapping.
-    Only `serialize_by_alias=True` keeps the aliases in the [AG-UI adapter](ui/ag-ui.md)'s tool results;
-    `by_alias=True` on a dump doesn't reach it. For a metadata model that validates only by its alias, either
-    setting lets it reload into [`typed_metadata`][pydantic_ai.messages.BaseToolReturnPart.typed_metadata];
-    otherwise the `by_alias=True` caveat above applies to metadata too.
+    A tool return holding a model with serialization aliases is the exception to that same-text rule: see
+    [Tool results with aliased models](#aliased-tool-results).
 
     Citations are saved with the messages, and some are sent back to the provider that produced them. See
     [citations in message history](citations.md#citations-in-message-history).
@@ -917,6 +897,57 @@ _(This example is complete, it can be run "as is")_
     The [UI adapters](ui/overview.md) are different: they convert messages to a foreign wire
     protocol (Vercel AI, AG-UI) whose message shape has no place for application-only fields, so
     those fields are dropped entirely. That loss is by design, not a state-loss bug.
+
+### Tool results with aliased models {#aliased-tool-results}
+
+A tool that returns a Pydantic model with serialization aliases, such as one with
+`alias_generator=to_camel`, is sent to the model under those aliases (`orderId`), as its return schema
+says. [`ModelMessagesTypeAdapter`][pydantic_ai.messages.ModelMessagesTypeAdapter],
+[`ConversationTypeAdapter`][pydantic_ai.conversation.ConversationTypeAdapter] and
+[`all_messages_json()`][pydantic_ai.agent.AgentRunResult.all_messages_json] store the model's
+field names (`order_id`) unless the model asks for its aliases, so once the history is stored and loaded,
+the model is sent that result with field names: the text of an earlier message changes, and the prompt
+cache misses from there on. Set `serialize_by_alias=True` in the model's `model_config` to keep the
+aliases:
+
+```python {title="keep a tool result's aliases in stored history"}
+from pydantic import BaseModel, ConfigDict
+from pydantic.alias_generators import to_camel
+
+from pydantic_ai import ModelMessage, ModelRequest, ToolReturnPart
+from pydantic_ai.messages import ModelMessagesTypeAdapter
+
+
+class Order(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True, serialize_by_alias=True)
+
+    order_id: int
+
+
+part = ToolReturnPart(tool_name='get_order', content=Order(order_id=7), tool_call_id='call-1')
+messages: list[ModelMessage] = [ModelRequest(parts=[part])]
+loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
+assert part.model_response_str() == '{"orderId":7}'
+assert ModelMessagesTypeAdapter.dump_json(loaded) == ModelMessagesTypeAdapter.dump_json(messages)
+```
+
+`serialize_by_alias=True` changes every dump of that model, not only Pydantic AI's. Let each field validate
+by its name and its alias too (`validate_by_name=True`, plus
+`validation_alias=AliasChoices('order_id', 'orderId')` for a field with only a `serialization_alias`), so
+the [`typed_content`][pydantic_ai.messages.BaseToolReturnPart.typed_content] of a
+[typed tool part](tools-advanced.md#typed-tool-parts) reads the stored values.
+
+For a model you can't change, store the history with
+`ModelMessagesTypeAdapter.dump_json(messages, by_alias=True)` — `all_messages_json()` takes no `by_alias`
+argument, so for a run result use
+`ModelMessagesTypeAdapter.dump_json(result.all_messages(), by_alias=True)`: the text stays the same, but a
+field that doesn't validate by its alias takes its default instead of the stored value. With no default,
+the part doesn't reload as that model — it stays a base part, and its `typed_content` is the stored mapping.
+
+Only `serialize_by_alias=True` keeps the aliases in the [AG-UI adapter](ui/ag-ui.md)'s tool results;
+`by_alias=True` on a dump doesn't reach it. For a metadata model that validates only by its alias, either
+setting lets it reload into [`typed_metadata`][pydantic_ai.messages.BaseToolReturnPart.typed_metadata];
+otherwise the `by_alias=True` caveat above applies to metadata too.
 
 ### Storing complete run results
 

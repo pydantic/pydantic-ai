@@ -2232,7 +2232,9 @@ def test_tool_return_file_shaped_mappings_stay_mappings(content: dict[str, Any],
 def test_tool_return_aliased_model_keeps_aliases_through_stored_history():
     """A `serialize_by_alias=True` model keeps its aliases in stored history and reloads typed.
 
-    Pins the recipe documented in [message history](../docs/message-history.md): the model-facing text is
+    Not a VCR test: no provider exchange happens, and the claim is about the stored JSON text and the typed
+    reload, which cassette matching does not assert. Pins the recipe documented in
+    [message history](../docs/message-history.md): the model-facing text is
     the same before and after a round trip through `ModelMessagesTypeAdapter` and `ConversationTypeAdapter`,
     and `typed_content` and `typed_metadata` read the stored values back. The model has no alias generator,
     so each validation step is load-bearing: `order_id` and `line_id` have only a `serialization_alias` and

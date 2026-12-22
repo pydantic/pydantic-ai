@@ -9620,7 +9620,11 @@ def test_detect_ag_ui_version_old(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_dump_messages_keeps_serialization_aliases_of_recipe_model_tool_result() -> None:
-    """A `serialize_by_alias=True` model's aliases reach the AG-UI tool message, not its field names."""
+    """A `serialize_by_alias=True` model's aliases reach the AG-UI tool message, not its field names.
+
+    Not a VCR test: `dump_messages` runs locally with no provider exchange, and the claim is about the
+    AG-UI wire message it produces.
+    """
 
     class AliasedResult(BaseModel):
         model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True, serialize_by_alias=True)
