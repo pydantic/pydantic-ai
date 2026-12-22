@@ -1241,6 +1241,7 @@ def test_google_gemini_3_7_flash_thinking_levels():
             'google_web_search_billed_per_prompt': False,
             'google_supports_penalties': False,
             'google_supports_computer_use': False,
+            'google_ignores_sampling_params': True,
             'supports_tool_return_schema': True,
             'supported_image_media_types': frozenset(
                 {
@@ -2495,6 +2496,7 @@ def test_openrouter_google_gemini_3_8_flash_thinking_levels():
                     'image/webp',
                 }
             ),
+            'google_ignores_sampling_params': True,
             'openrouter_lowest_reasoning_effort': 'minimal',
             'openai_chat_thinking_field': 'reasoning',
             'openrouter_max_cache_points': None,
@@ -3648,6 +3650,7 @@ def test_litellm_openai_gpt():
                     'google_web_search_billed_per_prompt': False,
                     'google_supports_penalties': False,
                     'google_supports_computer_use': False,
+                    'google_ignores_sampling_params': True,
                     'supported_image_media_types': frozenset(
                         {
                             'image/avif',
@@ -3690,6 +3693,7 @@ def test_litellm_openai_gpt():
                     'google_web_search_billed_per_prompt': False,
                     'google_supports_penalties': False,
                     'google_supports_computer_use': False,
+                    'google_ignores_sampling_params': True,
                     'supported_image_media_types': frozenset(
                         {
                             'image/avif',
