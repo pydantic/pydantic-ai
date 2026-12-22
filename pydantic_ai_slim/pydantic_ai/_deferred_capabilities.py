@@ -142,8 +142,39 @@ def is_host_only(capability: AbstractCapability[Any]) -> bool:
 
 
 def host_only_capability_ids(capabilities: Mapping[str, AbstractCapability[Any]]) -> frozenset[str]:
-    """The ids of the capabilities in `capabilities` that only application code can load (see `is_host_only`)."""
-    return frozenset(capability_id for capability_id, capability in capabilities.items() if is_host_only(capability))
+    """The ids of the capabilities in `capabilities` that only application code can load (see `is_host_only`).
+
+    That includes a capability that isn't deferred itself but is part of deferred groups that all are: it loads only
+    with them, so a load of its own id that a client's history holds doesn't load it either.
+    """
+    return frozenset(
+        capability_id
+        for capability_id, capability in capabilities.items()
+        if is_host_only(capability)
+        or (
+            capability.defer_loading is not True
+            and (groups := deferred_groups_holding(capabilities, capability))
+            and all(is_host_only(capabilities[group_id]) for group_id in groups)
+        )
+    )
+
+
+def deferred_groups_holding(
+    capabilities: Mapping[str, AbstractCapability[Any]], capability: AbstractCapability[Any]
+) -> list[str]:
+    """The ids of the deferred capabilities in `capabilities` that `capability` is registered beneath, and loads with."""
+    return [
+        group_id
+        for group_id, group in capabilities.items()
+        if group.defer_loading is True and any(inner is capability for inner in registered_beneath(group))
+    ]
+
+
+def registered_beneath(capability: AbstractCapability[Any]) -> list[AbstractCapability[Any]]:
+    """What `capability` registers beneath itself: `apply` visits the capability first."""
+    visited: list[AbstractCapability[Any]] = []
+    capability.apply(visited.append)
+    return visited[1:]
 
 
 def parse_loaded_capabilities(messages: Sequence[ModelMessage], *, host_only: Collection[str] = ()) -> set[str]:

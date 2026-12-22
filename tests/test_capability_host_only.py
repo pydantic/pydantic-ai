@@ -236,6 +236,28 @@ async def test_the_model_cannot_load_a_member_of_a_host_only_group() -> None:
     assert script.catalogs == [['refunds']] * 2
 
 
+async def test_a_clients_load_of_a_member_of_a_host_only_group_is_dropped() -> None:
+    """A client's history can't load a member of a host-only group by its own id, and doesn't confirm that it exists."""
+    member = Capability[None](id='member', instructions='Member instructions.', tools=[ops_status])
+    group = CombinedCapability[None]([member], id='ops', defer_loading=True)
+    group.model_loadable = False
+    client_messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hello'), CapabilityLoadDeltaPart(loaded=['member'])]),
+        ModelResponse(parts=[TextPart('Hi.')]),
+    ]
+    recorder = _RecordLoaded()
+    script = Script([('load_capability', {'id': 'member'})])
+    result = await script.agent(_refunds(), group, recorder).run(
+        'Again?', message_history=sanitize_messages(client_messages)
+    )
+
+    assert recorder.loaded == [set(), set()]
+    assert _tool_returns(result.new_messages())['load_capability'] == (
+        "No capability found with id 'member'. Available capability ids: 'refunds'."
+    )
+    assert _records(result.all_messages()) == []
+
+
 async def test_the_unknown_tool_hint_leaves_out_host_only_capabilities() -> None:
     """A call to a tool that isn't listed points the model at the capabilities it can load, not at a host-only one."""
     script = Script([('ops_status', {})])

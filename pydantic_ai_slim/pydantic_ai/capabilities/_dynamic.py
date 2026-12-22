@@ -7,13 +7,12 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeAlias
 
-from pydantic_ai._deferred_capabilities import without_client_loads_of_host_only
+from pydantic_ai._deferred_capabilities import registered_beneath, without_client_loads_of_host_only
 from pydantic_ai._run_context import AgentDepsT, RunContext
 from pydantic_ai.durable_exec._capability_operation import collect_capability_operations
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, CombinedToolset
-from pydantic_ai.toolsets._deferred_capability_loader import registered_beneath
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 
 from .abstract import (

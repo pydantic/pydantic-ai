@@ -17,6 +17,7 @@ from pydantic_ai._deferred_capabilities import (
     LoadCapabilityCallPart,
     LoadCapabilityReturn,
     context_code_unloaded_capability_ids,
+    deferred_groups_holding,
     is_host_only,
 )
 from pydantic_ai._enqueue import CapabilityLoadRecord, PendingMessage, PendingMessageQueue
@@ -612,14 +613,8 @@ def _registered_capability_id(capability: str | AbstractCapability[AgentDepsT], 
 
 def _unloaded_groups(ctx: RunContext[Any], capability_id: str) -> list[str]:
     """The unloaded deferred capabilities the inactive, non-deferred `capability_id` loads with."""
-    capability = ctx.capabilities[capability_id]
-    return [
-        group_id
-        for group_id, group in ctx.capabilities.items()
-        if group.defer_loading is True
-        and group_id not in ctx.loaded_capability_ids
-        and any(inner is capability for inner in registered_beneath(group))
-    ]
+    groups = deferred_groups_holding(ctx.capabilities, ctx.capabilities[capability_id])
+    return [group_id for group_id in groups if group_id not in ctx.loaded_capability_ids]
 
 
 def _part_of_unloaded_group_message(capability_id: str, groups: list[str]) -> str:
@@ -632,12 +627,7 @@ def _part_of_unloaded_group_message(capability_id: str, groups: list[str]) -> st
 
 def _not_deferred_message(ctx: RunContext[Any], capability_id: str) -> str:
     """Say why `capability_id` can't be unloaded: it isn't deferred, or it's loaded with the deferred group it's part of."""
-    capability = ctx.capabilities[capability_id]
-    groups = [
-        group_id
-        for group_id, group in ctx.capabilities.items()
-        if group.defer_loading is True and any(inner is capability for inner in registered_beneath(group))
-    ]
+    groups = deferred_groups_holding(ctx.capabilities, ctx.capabilities[capability_id])
     if groups:
         names = ' or '.join(repr(group_id) for group_id in groups)
         return f'Capability {capability_id!r} is part of deferred capability {names} and unloads with it. Unload {names} instead.'
@@ -691,10 +681,3 @@ def revealed_tool_names(
 
     names = capability_tool_names(tool_defs, capability_id)
     return visible_tool_names([tool_defs[name] for name in names], ctx)
-
-
-def registered_beneath(capability: AbstractCapability[Any]) -> list[AbstractCapability[Any]]:
-    """What `capability` registers beneath itself: `apply` visits the capability first."""
-    visited: list[AbstractCapability[Any]] = []
-    capability.apply(visited.append)
-    return visited[1:]
