@@ -108,6 +108,8 @@ class PeerEndpoint(Protocol):
     The host constructs an endpoint through `PeerNetwork.endpoint(address)` (using
     `Peers(network, address=lambda ctx: ...)` when addresses vary per run), binding sender identity
     and recipient mailbox together so a run can only read its own inbox and send as itself.
+    Delivery is at-least-once: if a worker crashes, loses its claim after `claim_ttl_seconds`, or
+    exits before `acknowledge`, unacknowledged messages may be delivered again to a later run.
     """
 
     async def list_peers(self) -> Sequence[PeerInfo]:

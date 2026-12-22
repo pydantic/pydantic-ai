@@ -177,8 +177,8 @@ class Peers(AbstractCapability[AgentDepsT]):
     """Static address string, per-run `ctx -> str` resolver, or `None` to use the agent's `name`."""
     tools: Sequence[str] = PEER_TOOL_NAMES
     """Peer tools to register, from `PEER_TOOL_NAMES`. Defaults to all; pass `()` for receive-only."""
-    max_received_per_request: int | None = None
-    """Optional maximum number of incoming peer messages delivered into a single model request."""
+    max_received_per_request: int | None = 10
+    """Maximum number of incoming peer messages delivered into a single model request (`None` for unlimited)."""
     inbox: PeerInbox | None = None  # pyright: ignore[reportDeprecated]
     """Deprecated: pass a `PeerNetwork` instead. Only accepted with a deprecated `PeerConnection` or `InMemoryPeerNetwork`."""
     handle: str | None = None
@@ -206,7 +206,7 @@ class Peers(AbstractCapability[AgentDepsT]):
             *,
             address: str | Callable[[RunContext[AgentDepsT]], str] | None = None,
             tools: Sequence[str] = PEER_TOOL_NAMES,
-            max_received_per_request: int | None = None,
+            max_received_per_request: int | None = 10,
             max_messages_per_run: int = 10,
             max_message_bytes: int = MAX_MESSAGE_BYTES,
             max_listed: int = 30,
@@ -219,7 +219,7 @@ class Peers(AbstractCapability[AgentDepsT]):
         @deprecated(
             '`Peers(network, handle=...)` and `Peers(network, inbox=...)` are deprecated; '
             'drop `inbox=` and pass `Peers(network, address=...)` (or `Peers(SqlitePeerNetwork(path), address=...)` '
-            'for disk persistence). They will be removed in a future major release.',
+            'with `await network.register(address)` for disk persistence). They will be removed in a future major release.',
             category=HarnessDeprecationWarning,
         )
         def __init__(
@@ -228,7 +228,7 @@ class Peers(AbstractCapability[AgentDepsT]):
             *,
             address: str | Callable[[RunContext[AgentDepsT]], str] | None = None,
             tools: Sequence[str] = PEER_TOOL_NAMES,
-            max_received_per_request: int | None = None,
+            max_received_per_request: int | None = 10,
             inbox: LocalPeerInbox | None = None,  # pyright: ignore[reportDeprecated]
             handle: str | None = None,
             max_messages_per_run: int = 10,
@@ -266,7 +266,7 @@ class Peers(AbstractCapability[AgentDepsT]):
             *,
             address: str | Callable[[RunContext[AgentDepsT]], str] | None = None,
             tools: Sequence[str] = PEER_TOOL_NAMES,
-            max_received_per_request: int | None = None,
+            max_received_per_request: int | None = 10,
             inbox: PeerInbox | None = None,  # pyright: ignore[reportDeprecated]
             handle: str | None = None,
             max_messages_per_run: int = 10,
@@ -318,8 +318,8 @@ class Peers(AbstractCapability[AgentDepsT]):
         if self.inbox is not None:
             warnings.warn(
                 '`Peers(network, inbox=...)` is deprecated; drop `inbox=` and pass `Peers(network, address=...)` '
-                '(or `Peers(SqlitePeerNetwork(path), address=...)` for disk persistence). '
-                'It will be removed in a future major release.',
+                '(or `Peers(SqlitePeerNetwork(path), address=...)` with `await network.register(address)` '
+                'for disk persistence). It will be removed in a future major release.',
                 category=HarnessDeprecationWarning,
                 stacklevel=4,
             )
@@ -333,8 +333,9 @@ class Peers(AbstractCapability[AgentDepsT]):
             raise UserError(
                 '`Peers(address=...)` requires a `PeerNetwork`; a deprecated `PeerConnection` has its own identity.'
             )
-        if self.max_received_per_request is not None:
+        if self.max_received_per_request != 10:
             raise UserError('`max_received_per_request` requires a `PeerNetwork`, not a deprecated `PeerConnection`.')
+        self.max_received_per_request = None
         if not self._enabled_tools and self.inbox is None:
             raise UserError('`Peers(connection, tools=())` requires an `inbox=` to receive messages.')
         warnings.warn(
@@ -358,7 +359,12 @@ class Peers(AbstractCapability[AgentDepsT]):
         return None
 
     def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
-        """Supported on durable engines: discovery, sends, reads, acks, and releases are durable operations."""
+        """Supported on durable engines for `PeerNetwork`; deprecated `PeerConnection`/`PeerInbox` is refused."""
+        if self._legacy_connection:
+            return (
+                'Deprecated `PeerConnection`/`PeerInbox` is not supported under durable execution; '
+                'pass a `PeerNetwork` implementing `endpoint(address) -> PeerEndpoint` instead.'
+            )
         return None
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> Self:

@@ -14,8 +14,15 @@ from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPa
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai.tools import RunDurability
-from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers, PeerSender, SqlitePeerNetwork, read_peer_message
+from pydantic_ai_harness._warn import HarnessDeprecationWarning
+from pydantic_ai_harness.peers import (
+    InMemoryPeerNetwork,
+    LocalPeerInbox,  # pyright: ignore[reportDeprecated]
+    Peers,
+    PeerSender,
+    SqlitePeerNetwork,
+    read_peer_message,
+)
 from tests.harness._recording_durability import RecordingDurability
 
 
@@ -322,15 +329,18 @@ async def test_suspended_claim_exceeding_claim_ttl_fences_resumed_worker(
     assert await net.list_pending('bob') == []
 
 
-def test_run_durability_is_suspension_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    neutral = RunDurability(None)
-    assert not neutral.is_suspension_error(_FakeSuspendError())
-
-    dur = _SuspendingDurability()
-    assert RunDurability(dur).is_suspension_error(_FakeSuspendError())
-    assert not RunDurability(dur).is_suspension_error(RuntimeError('ordinary'))
-    monkeypatch.setattr(type(dur), 'in_durable_context', property(lambda self: False))
-    assert not RunDurability(dur).is_suspension_error(_FakeSuspendError())
+async def test_legacy_connection_refuses_durable_execution() -> None:
+    net = InMemoryPeerNetwork()
+    with pytest.warns(HarnessDeprecationWarning):
+        inbox = LocalPeerInbox()  # pyright: ignore[reportDeprecated]
+        conn = net.join(handle='alice', inbox=inbox)  # pyright: ignore[reportDeprecated]
+        legacy_cap = Peers(conn, inbox=inbox)  # pyright: ignore[reportDeprecated]
+    with pytest.raises(UserError, match='Deprecated `PeerConnection`/`PeerInbox` is not supported under durable'):
+        Agent(
+            FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
+            name='alice',
+            capabilities=[legacy_cap, RecordingDurability()],
+        )
 
 
 async def test_inline_function_durability_marks_tools_sequential() -> None:

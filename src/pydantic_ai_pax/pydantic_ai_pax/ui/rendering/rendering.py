@@ -101,7 +101,7 @@ def prompt_line(text: str) -> Text:
 
 def peer_message_row(part: PeerMessagePart) -> Group:
     """A delivered peer message as one muted row naming its sender; a `Group` keeps `print` from wrapping it."""
-    row = f'message from {one_line(part.sender)}: {one_line(part.content)}'
+    row = f'message from {one_line(part.sender)}: {one_line(part.message.text)}'
     return Group(Text(row, style=theme.color(theme.MUTED), no_wrap=True, overflow='ellipsis'))
 
 

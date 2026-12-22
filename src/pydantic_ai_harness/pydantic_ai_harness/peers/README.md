@@ -114,7 +114,7 @@ For multi-worker servers across machines (such as a Postgres-backed service) or 
 - `acknowledge(run_id, message_ids, *, claim_token=None)` marks those messages handled when `run_id` and `claim_token` still own the mailbox.
 - `release(run_id, *, claim_token=None)` releases the claim and returns any unacknowledged messages to pending when `run_id` and `claim_token` still own the mailbox.
 
-Pass `max_received_per_request` on `Peers` to bound how many peer messages enter a single model request.
+Pass `max_received_per_request` on `Peers` (default `10`, or `None` for unlimited) to bound how many peer messages enter a single model request.
 
 ### Deprecations and compatibility impact
 
@@ -154,7 +154,7 @@ Find peer messages in history by type or with `read_peer_message(part)`, which r
 - Each `take` passes a deterministic per-step `read_key`, so a crash after the backend commits a batch replays the exact same batch on retry.
 - Each `send` passes an `idempotency_key` (`run_id:run_step:tool_call_id`), so a retried send does not deliver a duplicate message.
 - When a durable engine suspends or evicts a run while waiting on an external event or timer, `Peers` leaves the inbox claim held until the run resumes and finishes. Terminal errors release the claim so the next run can read pending messages. On engines that suspend or evict by cancelling the run (`keeps_tasks_across_waits=False`, such as Hatchet, AWS Lambda, Absurd, and pgtask), `Peers` cannot distinguish idle eviction from terminal cancellation, so a `CancelledError` also leaves the claim held until `claim_ttl_seconds` reaps it.
-- `claimed_at` is refreshed only on `take()`. On backends with a finite `claim_ttl_seconds` (such as `SqlitePeerNetwork`'s default `300.0` seconds), if a run suspends longer than `claim_ttl_seconds` while holding unacknowledged messages, another run can reap the claim and receive those messages (at-least-once delivery), and the resumed run's late `acknowledge`/`release` is fenced off. Set `claim_ttl_seconds=None` (or higher than your maximum wait window) when durable waits can outlast 5 minutes. `InMemoryPeerNetwork` defaults to `claim_ttl_seconds=None`; if you use it under an engine whose `keeps_tasks_across_waits` is `False`, pass a finite `claim_ttl_seconds` so a cancelled run does not hold the mailbox claim indefinitely.
+- `claimed_at` is refreshed only on `take()`. On backends with a finite `claim_ttl_seconds` (such as `SqlitePeerNetwork`'s default `300.0` seconds), if a run suspends or a single active step (such as a slow tool call) runs longer than `claim_ttl_seconds` while holding unacknowledged messages, another run can reap the claim and receive those messages (at-least-once delivery), and the first run's late `acknowledge`/`release` is fenced off. Set `claim_ttl_seconds=None` (or higher than your maximum wait or step duration) when runs can stay between `take()` calls longer than 5 minutes. `InMemoryPeerNetwork` defaults to `claim_ttl_seconds=None`; if you use it under an engine whose `keeps_tasks_across_waits` is `False`, pass a finite `claim_ttl_seconds` so a cancelled run does not hold the mailbox claim indefinitely.
 - Use a persistent `PeerNetwork` (such as `SqlitePeerNetwork` on one machine or a database-backed network across workers) when runs can recover in a new process.
 
 ## Limits and scope

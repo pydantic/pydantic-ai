@@ -447,7 +447,7 @@ Implement two small protocols from `pydantic_ai_harness.peers`:
 
 ### Key behaviors and gotchas
 
-- **Tools & limits:** `list_peers(query='')` and `send_message(to, text, reply_to=None)` (`sequential=True` for deterministic per-run limits). Defaults: `max_messages_per_run=10`, `max_message_bytes=16384`, `max_listed=30`, `max_received_per_request=None`, network `max_pending=50`, `SqlitePeerNetwork(claim_ttl_seconds=300.0)`.
+- **Tools & limits:** `list_peers(query='')` and `send_message(to, text, reply_to=None)` (`sequential=True` for deterministic per-run limits). Defaults: `max_messages_per_run=10`, `max_message_bytes=16384`, `max_listed=30`, `max_received_per_request=10` (`None` for unlimited), network `max_pending=50`, `SqlitePeerNetwork(claim_ttl_seconds=300.0)`.
 - **No lost messages:** `Peers` acknowledges only in `after_node_run` after the model request and all response hooks succeed, so 500s, `RetryModelRequest`, crashes, and `DeferredToolRequests` pauses leave unread messages pending. Built-in networks never start an idle peer's run; idle wake-up is host policy.
 - **Durable execution:** All 5 endpoint calls run through `@durable_operation`. Suspensions preserve the mailbox claim until resume; terminal errors release it. On engines that suspend/evict by cancelling (`keeps_tasks_across_waits=False`: Hatchet, AWS Lambda, Absurd, pgtask), `CancelledError` keeps the claim until `claim_ttl_seconds` reaps it, so pass a finite `claim_ttl_seconds` if using `InMemoryPeerNetwork` under those engines.
 - **Bounded storage:** Both built-in networks retain dedup history (`max_pending * 4` IDs per recipient) while an address is registered, claimed, or has pending messages, and reclaim idle unregistered mailboxes automatically.

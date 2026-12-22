@@ -578,6 +578,38 @@ class TestPeerNetworkConformance:
         assert _peer_texts(res.all_messages()) == ['s:M1', 's:M2', 's:M3', 's:M4']
         assert await net.list_pending('bob') == []
 
+        # `max_received_per_request=None` allows unbounded delivery, and `sender_id` + `reply_to` render in the frame.
+        await net.deliver(
+            sender=PeerSender(id='org1:alice-1', handle='alice'),
+            recipient='bob',
+            text='threaded-reply',
+            idempotency_key='k-reply',
+            reply_to='m-root',
+        )
+        seen_frames: list[str] = []
+
+        def capture_frame(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen_frames.append(
+                '\n'.join(
+                    str(p.content)
+                    for m in messages
+                    if isinstance(m, ModelRequest)
+                    for p in m.parts
+                    if isinstance(p, UserPromptPart)
+                )
+            )
+            return ModelResponse(parts=[TextPart('ok')])
+
+        unbounded_agent = Agent(
+            FunctionModel(capture_frame, stream_function=_stream_fn(capture_frame)),
+            name='bob-unbounded',
+            capabilities=[Peers(net, address=lambda ctx: 'bob', tools=(), max_received_per_request=None)],
+        )
+        await unbounded_agent.run('check')
+        assert 'sender="alice"' in seen_frames[0]
+        assert 'sender_id="org1:alice-1"' in seen_frames[0]
+        assert 'reply_to="m-root"' in seen_frames[0]
+
     async def test_retry_model_request_does_not_prematurely_ack(self, kind: str, tmp_path: Path) -> None:
         net = _make_network(kind, tmp_path)
         await net.deliver(
@@ -893,6 +925,18 @@ async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
     assert str(msg_row[0]) == ''
     assert 'TOP_SECRET_BODY' not in str(batch_row[0])
     await ep.release('R1', claim_token=batch.claim_token)
+
+    # Reopening an existing v1 database succeeds, while a newer schema version (> 1) is refused.
+    reopened = SqlitePeerNetwork(db_path)
+    assert await reopened.list_pending('alice') == []
+    future_path = tmp_path / 'priv' / 'future.sqlite'
+    future_net = SqlitePeerNetwork(future_path)
+    await future_net.register('alice')
+    with closing(sqlite3.connect(future_path)) as conn:
+        conn.execute('PRAGMA user_version = 2')
+        conn.commit()
+    with pytest.raises(UserError, match='Unsupported SqlitePeerNetwork schema version 2'):
+        await SqlitePeerNetwork(future_path).list_pending('alice')
 
     # Resuming a real suspended response does not inject peer messages into the continuation request;
     # the message stays pending across an immediate end and is delivered once on the next non-suspended request.

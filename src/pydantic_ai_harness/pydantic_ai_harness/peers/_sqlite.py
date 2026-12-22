@@ -229,11 +229,11 @@ class SqlitePeerNetwork:
     rows are deleted so dynamic per-conversation addresses stay bounded on disk.
 
     `claim_ttl_seconds` defaults to `300.0` seconds (5 minutes) and is refreshed on `take()`. If a
-    durable run can suspend for longer than `claim_ttl_seconds` (for example waiting hours on an
-    approval or timer), another run can reap the claim and deliver the same unacknowledged messages
-    (at-least-once delivery), fencing out the resumed run's late `acknowledge`/`release`. Pass
-    `claim_ttl_seconds=None` or a value larger than the maximum durable wait when runs suspend
-    longer than 5 minutes.
+    durable run suspends or a single active step (such as a slow tool call) runs for longer than
+    `claim_ttl_seconds` while holding unacknowledged messages, another run can reap the claim and
+    deliver those messages (at-least-once delivery), fencing out the first run's late
+    `acknowledge`/`release`. Pass `claim_ttl_seconds=None` or a value larger than the maximum wait
+    or step duration when runs can stay between `take()` calls longer than 5 minutes.
     """
 
     def __init__(
@@ -268,8 +268,14 @@ class SqlitePeerNetwork:
             _ensure_private_file(self._path)
             conn = _connect(self._path, init_wal=True)
             try:
+                version = int(conn.execute('PRAGMA user_version').fetchone()[0])
+                if version > 1:
+                    raise UserError(
+                        f'Unsupported SqlitePeerNetwork schema version {version}; upgrade pydantic-ai-harness.'
+                    )
                 conn.executescript(_SCHEMA)
-                conn.execute('PRAGMA user_version=1')
+                if version == 0:
+                    conn.execute('PRAGMA user_version=1')
                 _chmod_sidecars(self._path)
             finally:
                 conn.close()
