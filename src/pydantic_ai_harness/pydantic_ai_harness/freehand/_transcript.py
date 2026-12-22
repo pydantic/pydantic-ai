@@ -887,9 +887,9 @@ async def _parse_edit(
 ) -> tuple[list[ModelMessage] | None, str | None, str | None]:
     """`_parse_edited_messages` on a worker thread, so a large transcript doesn't hold up the event loop.
 
-    Inline where the durable container's loop can't be woken from another thread, as under Azure Durable Task and
-    Temporal, which drive that loop themselves and refuse threads there. The parse only reads `raw`, so a replay
-    parses it the same.
+    Inline where the engine spec says the durable container's loop can't be woken from another thread, as Azure Durable
+    Task's and Temporal's say: a worker thread's result could never reach it. Parsing inline is still deterministic,
+    as it depends only on `raw` and `trusted_prefix`, so a replay takes the same path.
     """
     if not ctx.durability.thread_wakeable_loop:
         return _parse_edited_messages(raw, trusted_prefix)
