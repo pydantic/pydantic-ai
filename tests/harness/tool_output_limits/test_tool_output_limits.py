@@ -1261,7 +1261,11 @@ class TestSummarize:
             assert await _run(cap, 'x' * 100, ctx=ctx) == _summary('FROM NAMED MODEL')
 
         agent_type.assert_called_once_with(
-            'test:summary', name='tool_output_limits', instructions='You summarize oversized tool output.'
+            'test:summary',
+            name='tool_output_limits',
+            instructions='You summarize oversized tool output.',
+            # The fake context is outside an instrumented run, so the summarizer follows the global instrumentation.
+            capabilities=[],
         )
 
     async def test_realtime_run_without_a_model_raises(self):
