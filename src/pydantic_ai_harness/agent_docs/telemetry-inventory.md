@@ -94,7 +94,7 @@ Keys are `pydantic_ai.<namespace>.*`, plus `gen_ai.tool.*` where a span names a 
 | `ReportToolErrors` | Rewrites a failed result | `execute_tool` span |
 | `StepPersistence` | Checkpoint writes | Run spans, `SnapshotSavedEvent` |
 | `ConversationSearch`, `Peers`, `Timers`, `ToolBridge`, `WarnOnCacheBusts`, `WorkLog` | none | Tool or model request spans |
-| Sandboxes, workspaces | Sandbox start | `workspace {operation}` spans, and `workspace create` or `workspace attach` for the start (`Agent37Sandbox` opens neither); `pydantic_ai.workspace.*` on the run span |
+| Sandboxes, workspaces | Sandbox start | `workspace {operation}` spans, and `workspace create` or `workspace attach` for the start (not `Agent37Sandbox`, nor `SSHWorkspace` and `BubblewrapWorkspace`, which create no environment); `pydantic_ai.workspace.*` on the run span |
 | `LocalStack` | Container start | Tool spans; its docs say the start needs no span |
 | Durable engines | Replay | Core spans, engine history |
 | Service integrations, ACP adapter | Remote calls | Tool spans |
