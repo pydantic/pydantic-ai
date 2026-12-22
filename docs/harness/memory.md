@@ -54,7 +54,7 @@ agent = Agent(
 )
 ```
 
-`FileMemoryStore` keeps the notes as Markdown files in the run's [workspace](../workspace.md), so the model can also open them with its file tools. A run without a workspace fails at its start. With a read-only run workspace, the write and delete tools are hidden; a store with its own workspace follows that workspace's permissions instead. Workspace refusals during mutations become tool failures. To keep them on your machine while the agent works in a sandbox, pass a backend: `FileMemoryStore('.', workspace=LocalWorkspaceBackend('/var/lib/myapp/memory'))`.
+`FileMemoryStore` keeps the notes as Markdown files in the run's [workspace](../workspace.md), so the model can also open them with its file tools. A run without a workspace fails at its start, or, for a `Memory` with `defer_loading=True`, when it's loaded. With a read-only run workspace, the write and delete tools are hidden; a store with its own workspace follows that workspace's permissions instead. Workspace refusals during mutations become tool failures. To keep them on your machine while the agent works in a sandbox, pass a backend: `FileMemoryStore('.', workspace=LocalWorkspaceBackend('/var/lib/myapp/memory'))`.
 
 The namespace is resolved by application code, not supplied to the tools. The model therefore cannot select another user's namespace in a tool call.
 
@@ -447,7 +447,7 @@ Every span has `pydantic_ai.memory.backend` (the store class name), `pydantic_ai
 
 A span whose operation raises is marked as an error with `error.type`, including a tool's `ModelRetry`, such as reading a file that doesn't exist; the error's message is recorded only when the run captures content. A snapshot load that fails without failing the run (`injection_errors='ignore'`) leaves `memory.inject` unmarked, with `pydantic_ai.memory.outcome='error'`.
 
-With an `ArtifactScanner`, each flagged artifact adds a zero-duration `artifact_scan flagged` span with `pydantic_ai.memory.artifact_scan.*` attributes, and `memory.inject` gains `pydantic_ai.memory.main_withheld` (see [Security and provenance](#security-and-provenance)). `Memory` emits no events or callbacks and makes no model or network calls of its own. Store problems such as an invalid operation journal are logged through `logging`, and `FileMemoryStore` warns with a `HarnessDeprecationWarning` when given an absolute path.
+With an `ArtifactScanner`, each flagged artifact adds a zero-duration `artifact_scan flagged` span with `pydantic_ai.memory.artifact_scan.*` attributes, and `memory.inject` gains `pydantic_ai.memory.main_withheld` (see [Security and provenance](#security-and-provenance)). `Memory` emits no events or callbacks and makes no model or network calls of its own. Store problems such as an invalid operation journal are logged through `logging`.
 
 ## API reference
 
