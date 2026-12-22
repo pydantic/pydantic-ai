@@ -278,6 +278,7 @@ class GoogleSpeechModel(SpeechModel):
     ) -> AsyncIterator[SpeechStreamEvent]:
         last_response: GenerateContentResponse | None = None
         emitted_wav_header = False
+        emitted_audio = False
         try:
             async for chunk in stream:
                 last_response = chunk
@@ -285,6 +286,7 @@ class GoogleSpeechModel(SpeechModel):
                     data, emitted_wav_header = _convert_stream_chunk(
                         data, raw_mime, requested_format=requested_format, emitted_wav_header=emitted_wav_header
                     )
+                    emitted_audio = True
                     yield SpeechAudioChunk(data)
         except (
             errors.APIError,
@@ -294,6 +296,9 @@ class GoogleSpeechModel(SpeechModel):
             GoogleAuthRefreshError,
         ) as e:
             raise self._map_error(e) from e
+
+        if not emitted_audio:
+            raise UnexpectedModelBehavior(f'Google Gemini TTS model {self.model_name!r} returned no audio data.')
 
         usage = (
             _metadata_as_usage(last_response, self.system, self.base_url)

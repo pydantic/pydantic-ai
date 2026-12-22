@@ -246,7 +246,7 @@ async def test_validate_speech_settings_and_text():
     with pytest.raises(UserError, match='sample_rate'):
         await model.generate('Hi.', settings={'sample_rate': 0})
     with pytest.raises(UserError, match='sample_rate'):
-        await model.generate('Hi.', settings={'sample_rate': True})  # type: ignore[typeddict-item]
+        await model.generate('Hi.', settings={'sample_rate': True})
     with pytest.raises(UserError, match='speed'):
         await model.generate('Hi.', settings={'speed': -1.0})
     with pytest.raises(UserError, match='timeout'):
@@ -254,9 +254,9 @@ async def test_validate_speech_settings_and_text():
 
 
 def test_profile_and_settings_merge():
-    assert DEFAULT_SPEECH_PROFILE['supports_streaming'] is False
+    assert DEFAULT_SPEECH_PROFILE.get('supports_streaming') is False
     merged = merge_speech_profile(DEFAULT_SPEECH_PROFILE, {'supports_streaming': True})
-    assert merged['supports_streaming'] is True
+    assert merged.get('supports_streaming') is True
     assert merge_speech_settings({'voice': 'a'}, {'speed': 1.2}) == {'voice': 'a', 'speed': 1.2}
     assert merge_speech_settings(None, {'voice': 'a'}) == {'voice': 'a'}
     assert merge_speech_settings({'voice': 'a'}, None) == {'voice': 'a'}
@@ -480,6 +480,7 @@ async def test_instrumented_speech_model_spans_and_metrics():
     assert 'gen_ai.client.operation.time_to_first_chunk' in sattrs
 
     metrics_data = metric_reader.get_metrics_data()
+    assert metrics_data is not None
     metric_names = {
         metric.name
         for resource in metrics_data.resource_metrics

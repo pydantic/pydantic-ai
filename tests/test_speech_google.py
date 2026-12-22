@@ -11,14 +11,13 @@ import httpx2
 import pytest
 
 from pydantic_ai import SpeechGenerator
-from pydantic_ai.exceptions import UnsupportedSettingWarning, UserError
-from pydantic_ai.providers.google import GoogleProvider
-from pydantic_ai.speech.google import GoogleSpeechModel, GoogleSpeechSettings
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UnsupportedSettingWarning, UserError
 
 from .conftest import try_import
 
 with try_import() as google_imports_successful:
-    from google import genai  # noqa: F401
+    from pydantic_ai.providers.google import GoogleProvider
+    from pydantic_ai.speech.google import GoogleSpeechModel, GoogleSpeechSettings
 
 pytestmark = [
     pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed'),
@@ -139,3 +138,23 @@ async def test_google_validation_and_warnings():
     with wave.open(io.BytesIO(result.audio.data), 'rb') as wav:
         assert wav.getframerate() == 24000
         assert wav.getnframes() == 480
+
+
+async def test_google_stream_empty_audio_raises():
+    def empty_stream(request: httpx2.Request) -> httpx2.Response:
+        body: dict[str, object] = {'candidates': [{'content': {'parts': []}}]}
+        return httpx2.Response(
+            200,
+            content=f'data: {json.dumps(body)}\n\n'.encode(),
+            headers={'content-type': 'text/event-stream'},
+        )
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(empty_stream), timeout=30)
+    model = GoogleSpeechModel(
+        'gemini-2.5-flash-preview-tts',
+        provider=GoogleProvider(api_key='test-key', http_client=client),
+    )
+
+    async with model.generate_stream('Say: Hi.', settings={'voice': 'Kore'}) as stream:
+        with pytest.raises(UnexpectedModelBehavior, match='returned no audio data'):
+            _ = [event async for event in stream.stream_events()]

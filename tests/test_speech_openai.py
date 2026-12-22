@@ -10,13 +10,12 @@ import pytest
 
 from pydantic_ai import SpeechGenerator
 from pydantic_ai.exceptions import UnsupportedSettingWarning, UserError
-from pydantic_ai.providers.openai import OpenAIProvider
-from pydantic_ai.speech.openai import OpenAISpeechModel, OpenAISpeechSettings
 
 from .conftest import RequestCapture, try_import
 
 with try_import() as openai_imports_successful:
-    import openai  # noqa: F401
+    from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai.speech.openai import OpenAISpeechModel, OpenAISpeechSettings
 
 pytestmark = [
     pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed'),
@@ -107,6 +106,7 @@ async def test_openai_validation_errors_and_warnings():
         await model.generate('Hi.', settings=settings)
 
     with pytest.warns(UnsupportedSettingWarning, match='openai_instructions'):
-        await model.generate('Hi.', settings={'voice': 'alloy', 'openai_instructions': 'calm'})
+        instructions_settings: OpenAISpeechSettings = {'voice': 'alloy', 'openai_instructions': 'calm'}
+        await model.generate('Hi.', settings=instructions_settings)
     with pytest.warns(UnsupportedSettingWarning, match='timestamps'):
         await model.generate('Hi.', settings={'voice': 'alloy', 'timestamps': True})
