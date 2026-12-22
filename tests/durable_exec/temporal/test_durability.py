@@ -4658,6 +4658,35 @@ async def test_a_streamed_tool_results_history_recorded_on_main_replays(monkeypa
     assert isinstance(replay.replay_failure, NondeterminismError)
 
 
+async def test_a_fresh_streamed_tool_results_history_records_the_patch_marker(client: Client):
+    """A workflow started with this code commits the streamed tool results behind the patch marker, and replays."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[MainRecordedStreamedToolResultsWorkflow],
+        plugins=[AgentPlugin(main_recorded_streamed_tool_results_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            MainRecordedStreamedToolResultsWorkflow.run,
+            args=['go'],
+            id=f'streamed-tool-results-fresh-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == 'from model'
+    history = await handle.fetch_history()
+
+    from pydantic_ai.durable_exec._base import STREAMED_TOOL_RESULTS_PATCH
+
+    assert STREAMED_TOOL_RESULTS_PATCH in _patch_ids(history)
+    replay = await Replayer(
+        workflows=[MainRecordedStreamedToolResultsWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        plugins=[PydanticAIPlugin(), AgentPlugin(main_recorded_streamed_tool_results_agent)],
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
 async def test_a_wrapped_hook_dispatches_to_its_activity_and_replays(client: Client):
     """A workflow started with this code runs the wrapped hook in its activity, behind the patch marker."""
     async with Worker(

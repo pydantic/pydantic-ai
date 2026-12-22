@@ -6922,6 +6922,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             await _settle_pending(pending, response)
         return next_node
 
+    def set_streamed_tool_results(
+        self, tool_calls: list[_messages.ToolCallPart], request: _messages.ModelRequest
+    ) -> None:
+        """Record the streamed calls `run_stream()` ran and their finished request, for `_finish_handling` to commit."""
+        self._streamed_tool_results = (tool_calls, request)
+
     async def _finish_handling(
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
@@ -6960,8 +6966,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
 
         if self._streamed_tool_results is not None:
             tool_calls, request = self._streamed_tool_results
-            # A hook can replace the streamed response with one that makes other calls, which the results don't answer.
-            if response.tool_calls == tool_calls:
+            # A hook can replace the streamed response with one that makes other calls, which the results don't
+            # answer. The results answer calls by id, so a hook re-creating the same calls (args re-typed, say)
+            # still counts as the same calls.
+            if [(call.tool_name, call.tool_call_id) for call in response.tool_calls] == [
+                (call.tool_name, call.tool_call_id) for call in tool_calls
+            ]:
                 ctx.state.appended_messages.append(ctx.state.message_history, request)
 
         # Set the `_result` attribute since we can't use `return` in an async iterator

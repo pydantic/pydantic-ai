@@ -2428,7 +2428,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
 
             # Commit only where recorded with the patch: older histories end on the unanswered calls and re-run them.
             if await replay_patched(_agent_graph.build_run_context(graph_ctx), STREAMED_TOOL_RESULTS_PATCH):
-                node._streamed_tool_results = (stream.response.tool_calls, request)  # pyright: ignore[reportPrivateUsage]
+                node.set_streamed_tool_results(stream.response.tool_calls, request)
 
         # Like `next()`, but events emitted as the run ends also reach `event_stream_handler`.
         # Content queued at a deferred pause is recorded as the run ends, after `messages`

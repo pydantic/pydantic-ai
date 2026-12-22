@@ -88,6 +88,7 @@ from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import AgentRun
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    AgentNode,
     CombinedCapability,
     HandleDeferredToolCalls,
     Hooks,
@@ -1414,11 +1415,11 @@ def test_run_stream_sync_preserves_capability_contextvars():
     class Reader(AbstractCapability[Any]):
         seen: list[str | None] = field(default_factory=lambda: [])
 
-        async def before_node_run(self, ctx: RunContext[Any], *, node: Any) -> Any:
+        async def before_node_run(self, ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
             self.seen.append(run_context.get(None))
             return node
 
-        async def after_node_run(self, ctx: RunContext[Any], *, node: Any, result: Any) -> Any:
+        async def after_node_run(self, ctx: RunContext[Any], *, node: AgentNode[Any], result: Any) -> Any:
             self.seen.append(run_context.get(None))
             return result
 
@@ -6563,7 +6564,7 @@ async def test_run_stream_captured_history_includes_tool_return_when_completion_
     hooks = Hooks()
 
     @hooks.on.before_node_run
-    async def fail_final_result(ctx: RunContext[Any], *, node: Any) -> Any:
+    async def fail_final_result(ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
         if isinstance(node, SetFinalResult):
             raise RuntimeError('set-final boom')
         return node
@@ -6576,7 +6577,41 @@ async def test_run_stream_captured_history_includes_tool_return_when_completion_
                 await result.get_output()
 
     assert captured == result.all_messages()
-    assert isinstance(captured[-1].parts[0], ToolReturnPart)
+    assert captured[-2:] == snapshot(
+        [
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result',
+                        args={'x': 0},
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                    )
+                ],
+                usage=RequestUsage(input_tokens=51, output_tokens=4),
+                model_name='test',
+                model_id='test:test',
+                timestamp=IsDatetime(),
+                provider_name='test',
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='final_result',
+                        content='Final result processed.',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                        timestamp=IsDatetime(),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
 
 
 async def test_run_stream_after_model_request_retry_leaves_no_tool_return_in_captured_history():
@@ -6697,6 +6732,88 @@ async def test_run_stream_hook_replaced_response_leaves_no_tool_return_in_captur
     assert not any(isinstance(part, ToolReturnPart) for message in captured for part in message.parts)
 
 
+async def test_run_stream_hook_retyped_args_still_commit_tool_return_in_captured_history():
+    """An `after_model_request` hook re-creating the streamed calls with re-typed args leaves the captured history paired."""
+
+    class Out(BaseModel):
+        x: int
+
+    hooks = Hooks()
+
+    @hooks.on.after_model_request
+    async def retype_args(
+        ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        return replace(
+            response,
+            parts=[
+                replace(part, args=json.loads(part.args))
+                if isinstance(part, ToolCallPart) and isinstance(part.args, str)
+                else part
+                for part in response.parts
+            ],
+        )
+
+    async def stream_function(_messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        assert info.output_tools is not None and len(info.output_tools) == 1
+        yield {0: DeltaToolCall(info.output_tools[0].name, '{"x": 1}')}
+
+    def function(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert info.output_tools is not None and len(info.output_tools) == 1
+        return ModelResponse(parts=[ToolCallPart(tool_name=info.output_tools[0].name, args={'x': 1})])
+
+    agent = Agent(
+        FunctionModel(function=function, stream_function=stream_function), output_type=Out, capabilities=[hooks]
+    )
+
+    with capture_run_messages() as captured:
+        async with agent.run_stream('hi') as result:
+            assert await result.get_output() == Out(x=1)
+
+    assert captured == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='hi', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result',
+                        args={'x': 1},
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                    )
+                ],
+                usage=RequestUsage(output_tokens=3, input_tokens=50),
+                model_name='function:function:stream_function',
+                model_id='function:function:function:stream_function',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='final_result',
+                        content='Final result processed.',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                        timestamp=IsDatetime(),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
+    continued = await agent.run(message_history=list(captured))
+    assert continued.output == Out(x=1)
+
+
 async def test_run_stream_captured_history_includes_tool_return_when_history_processor_trims():
     """A history processor trimming the history before the streamed response does not lose the tool return."""
 
@@ -6722,27 +6839,52 @@ async def test_run_stream_captured_history_includes_tool_return_when_history_pro
 
     assert captured == result.all_messages()
     # The processor trimmed the prior history to its last two messages before the streamed response.
-    assert [
-        (
-            type(message).__name__,
-            [
-                (type(part).__name__, getattr(part, 'content', getattr(part, 'tool_name', None)))
-                for part in message.parts
-            ],
-        )
-        for message in captured
-    ] == snapshot(
+    assert captured == snapshot(
         [
-            ('ModelResponse', [('TextPart', 'third')]),
-            ('ModelRequest', [('UserPromptPart', 'hi')]),
-            ('ModelResponse', [('ToolCallPart', 'final_result')]),
-            ('ModelRequest', [('ToolReturnPart', 'Final result processed.')]),
+            ModelResponse(parts=[TextPart(content='third')], timestamp=IsDatetime()),
+            ModelRequest(
+                parts=[UserPromptPart(content='hi', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result',
+                        args={'x': 0},
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                    )
+                ],
+                usage=RequestUsage(input_tokens=51, output_tokens=5),
+                model_name='test',
+                model_id='test:test',
+                timestamp=IsDatetime(),
+                provider_name='test',
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='final_result',
+                        content='Final result processed.',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                        timestamp=IsDatetime(),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
         ]
     )
 
 
 async def test_run_stream_captured_history_keeps_queued_request_ahead_of_response_at_deferred_pause():
-    # The queued request stays ahead of the streamed response in the captured view; see #19242.
+    """The queued request stays ahead of the streamed response in the captured view; see https://github.com/pydantic/pydantic-ai/issues/19242."""
     calls = {'note': 0, 'gated': 0}
 
     async def stream_function(messages: list[ModelMessage], _: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
@@ -6771,10 +6913,42 @@ async def test_run_stream_captured_history_keeps_queued_request_ahead_of_respons
         async with agent.run_stream('Hello') as result:
             assert isinstance(await result.get_output(), DeferredToolRequests)
 
-    assert [type(m).__name__ for m in captured] == ['ModelRequest', 'ModelRequest', 'ModelResponse', 'ModelRequest']
-    queued = captured[1].parts[0]
-    assert isinstance(queued, UserPromptPart) and queued.content == 'noted at the pause'
-    assert isinstance(captured[-1].parts[0], ToolReturnPart)
+    assert captured == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='Hello', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[UserPromptPart(content='noted at the pause', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'deferred_pause': True}},
+            ),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(tool_name='note', args='{}', tool_call_id=IsStr()),
+                    ToolCallPart(tool_name='gated', args='{}', tool_call_id=IsStr()),
+                ],
+                usage=RequestUsage(output_tokens=2, input_tokens=50),
+                model_name='function:function:stream_function',
+                model_id='function:function:function:stream_function',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[ToolReturnPart(tool_name='note', content='noted', tool_call_id=IsStr(), timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+                metadata={'__pydantic_ai__': {'deferred_pause': True}},
+            ),
+        ]
+    )
 
     resumed = await agent.run(
         message_history=list(captured),

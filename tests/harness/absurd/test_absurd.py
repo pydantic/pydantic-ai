@@ -33,9 +33,9 @@ from absurd_sdk import (
 )
 from fastmcp import FastMCP
 from inline_snapshot import snapshot
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
-from pydantic_ai import Agent, ImageUrl, ToolReturn
+from pydantic_ai import Agent, ImageUrl, ToolReturn, capture_run_messages
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
@@ -1817,6 +1817,76 @@ async def test_model_fallback_judging_a_streamed_response_is_gated_by_a_patch(
     async with reenter_running_task(absurd, ctx.task_id):
         with unjudged:
             assert await two_runs() == [expected, expected]
+    stored = await checkpoints(absurd, ctx.task_id)
+    assert list(stored)[: len(recorded)] == list(recorded)
+    assert stored[marker] is started_with_patch
+
+
+class _StreamedToolResultsOut(BaseModel):
+    text: str
+
+
+async def _streamed_tool_results_stream(
+    messages: list[ModelMessage], _info: AgentInfo
+) -> AsyncIterator[DeltaToolCalls]:
+    if any(p.tool_name == 'final_result' for m in messages for p in m.parts if isinstance(p, ToolReturnPart)):
+        yield {0: DeltaToolCall(name='final_result', json_args='{"text": "from model"}', tool_call_id='call-answer-2')}
+        return
+    yield {0: DeltaToolCall(name='side_step', json_args='{}', tool_call_id='call-side')}
+    yield {1: DeltaToolCall(name='final_result', json_args='{"text": "done"}', tool_call_id='call-answer')}
+
+
+def side_step() -> str:
+    return 'side done'
+
+
+@pytest.mark.parametrize(
+    'started_with_patch', [True, False], ids=['started with the patch', 'recorded before the patch']
+)
+async def test_streamed_tool_results_commit_is_gated_by_a_patch(
+    absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch, started_with_patch: bool
+) -> None:
+    """Only a task with the patch marker commits a streamed run's tool results into its history.
+
+    A task recorded before the patch captured the streamed history ending on the unanswered calls, so the
+    continuation re-ran them where the patched code's continuation calls the model. The second run checkpoints a
+    step after the first streamed run's response, where a replay of a task recorded before the patch finds it when
+    it asks. Faking `replay_patched` off stands in for the code before the patch, which never asked it.
+    """
+    agent = Agent(
+        FunctionModel(stream_function=_streamed_tool_results_stream),
+        name='streamed_tool_results',
+        deps_type=type(None),
+        output_type=_StreamedToolResultsOut,
+        end_strategy='exhaustive',
+        capabilities=[AbsurdDurability(event_stream_handler=_drain_events)],
+    )
+    agent.tool_plain(side_step)
+    expected = 'from model' if started_with_patch else 'done'
+    marker = 'pydantic_ai:patch:pydantic_ai:streamed_tool_results'
+
+    async def before_the_patch(ctx: RunContext[None], patch_id: str) -> bool:
+        return False
+
+    async def run_and_continue() -> str:
+        with capture_run_messages() as captured:
+            async with agent.run_stream('go') as result:
+                await result.get_output()
+        return (await agent.run(message_history=list(captured))).output.text
+
+    async def two_runs() -> list[str]:
+        return [await run_and_continue(), await run_and_continue()]
+
+    async with running_task_context(absurd, 'patched', max_attempts=3) as ctx:
+        with monkeypatch.context() as first_run:
+            if not started_with_patch:
+                first_run.setattr(patches, 'replay_patched', before_the_patch)
+            assert await two_runs() == [expected, expected]
+    recorded = await checkpoints(absurd, ctx.task_id)
+    assert (marker in recorded) == started_with_patch
+
+    async with reenter_running_task(absurd, ctx.task_id):
+        assert await two_runs() == [expected, expected]
     stored = await checkpoints(absurd, ctx.task_id)
     assert list(stored)[: len(recorded)] == list(recorded)
     assert stored[marker] is started_with_patch

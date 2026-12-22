@@ -6,7 +6,7 @@ without the marker, or every later step would move one position along.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, Callable
+from collections.abc import AsyncIterable, AsyncIterator, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, fields
 
@@ -15,13 +15,14 @@ from aws_durable_execution_sdk_python.config import StepConfig
 from aws_durable_execution_sdk_python.context import DurableContext
 from aws_durable_execution_sdk_python.lambda_service import Operation as SDKOperation
 from aws_durable_execution_sdk_python.state import CheckpointedResult
+from pydantic import BaseModel
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, RunContext, capture_run_messages
 from pydantic_ai.capabilities import AbstractCapability, ModelFallback
 from pydantic_ai.durable_exec import _patches as patches
 from pydantic_ai.durable_exec._patches import replay_patched
-from pydantic_ai.messages import AgentStreamEvent, ModelResponse, TextPart
-from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse, TextPart, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_harness.aws_lambda import AWSLambdaDurability, run_durable
 from tests.rejected_response_utils import ANNOUNCEMENT, ANSWER, always_announce, answer, is_announcement
 
@@ -29,6 +30,7 @@ from .conftest import FakeDurableContext
 
 MARKER = 'pydantic_ai:patch:tests:replay_patch'
 MARKER_FALLBACK = 'pydantic_ai:patch:pydantic_ai:model_fallback_judges_streamed_responses'
+MARKER_STREAMED_TOOL_RESULTS = 'pydantic_ai:patch:pydantic_ai:streamed_tool_results'
 
 
 @dataclass
@@ -252,5 +254,72 @@ def test_model_fallback_judging_a_streamed_response_is_gated_by_a_patch(
     resumed = FakeDurableContext(journal=first.operations)
     with unjudged:
         assert run_durable(two_runs, context=resumed) == [expected, expected]
+    assert resumed.invoked == []
+    assert resumed.step_names == first.step_names
+
+
+class _StreamedToolResultsOut(BaseModel):
+    text: str
+
+
+async def _streamed_tool_results_stream(
+    messages: list[ModelMessage], _info: AgentInfo
+) -> AsyncIterator[DeltaToolCalls]:
+    if any(p.tool_name == 'final_result' for m in messages for p in m.parts if isinstance(p, ToolReturnPart)):
+        yield {0: DeltaToolCall(name='final_result', json_args='{"text": "from model"}', tool_call_id='call-answer-2')}
+        return
+    yield {0: DeltaToolCall(name='side_step', json_args='{}', tool_call_id='call-side')}
+    yield {1: DeltaToolCall(name='final_result', json_args='{"text": "done"}', tool_call_id='call-answer')}
+
+
+def side_step() -> str:
+    return 'side done'
+
+
+@pytest.mark.parametrize(
+    'started_with_patch', [True, False], ids=['started with the patch', 'recorded before the patch']
+)
+def test_streamed_tool_results_commit_is_gated_by_a_patch(
+    monkeypatch: pytest.MonkeyPatch, started_with_patch: bool
+) -> None:
+    """Only an execution with the patch marker commits a streamed run's tool results into its history.
+
+    An execution recorded before the patch captured the streamed history ending on the unanswered calls, so the
+    continuation re-ran them where the patched code's continuation calls the model. The second run records a step
+    after the first streamed run's response, where a replay of an execution recorded before the patch finds it when
+    it asks. Faking `replay_patched` off stands in for the code before the patch, which never asked it.
+    """
+    agent = Agent(
+        FunctionModel(stream_function=_streamed_tool_results_stream),
+        name='streamed_tool_results',
+        deps_type=type(None),
+        output_type=_StreamedToolResultsOut,
+        end_strategy='exhaustive',
+        capabilities=[AWSLambdaDurability(event_stream_handler=_drain_events)],
+    )
+    agent.tool_plain(side_step)
+    expected = 'from model' if started_with_patch else 'done'
+
+    async def before_the_patch(ctx: RunContext[None], patch_id: str) -> bool:
+        return False
+
+    async def run_and_continue() -> str:
+        with capture_run_messages() as captured:
+            async with agent.run_stream('go') as result:
+                await result.get_output()
+        return (await agent.run(message_history=list(captured))).output.text
+
+    async def two_runs() -> list[str]:
+        return [await run_and_continue(), await run_and_continue()]
+
+    first = FakeDurableContext()
+    with monkeypatch.context() as first_run:
+        if not started_with_patch:
+            first_run.setattr(patches, 'replay_patched', before_the_patch)
+        assert run_durable(two_runs, context=first) == [expected, expected]
+    assert (MARKER_STREAMED_TOOL_RESULTS in first.step_names) == started_with_patch
+
+    resumed = FakeDurableContext(journal=first.operations)
+    assert run_durable(two_runs, context=resumed) == [expected, expected]
     assert resumed.invoked == []
     assert resumed.step_names == first.step_names

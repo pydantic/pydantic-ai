@@ -165,6 +165,7 @@ from dbos._error import (
     DBOSWorkflowCancelledError,
 )
 
+from pydantic_ai.durable_exec._base import STREAMED_TOOL_RESULTS_PATCH
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.durable_exec._toolset import unwrap_recorded_tool_call_result, wrap_tool_call_result
 from pydantic_ai.durable_exec.dbos import (
@@ -2101,7 +2102,7 @@ async def test_dbos_run_stream_commits_streamed_tool_results_outside_a_workflow(
     monkeypatch.setattr(DBOS, 'patch_async', patch_async)
 
     assert await _run_stream_and_continue() == 'from model'
-    assert all(call.args[0] != 'pydantic_ai:streamed_tool_results' for call in patch_async.call_args_list)
+    assert all(call.args[0] != STREAMED_TOOL_RESULTS_PATCH for call in patch_async.call_args_list)
 
 
 _streamed_tool_results_crash_armed = threading.Event()

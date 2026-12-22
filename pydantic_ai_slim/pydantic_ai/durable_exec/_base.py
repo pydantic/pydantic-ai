@@ -411,8 +411,9 @@ STREAMED_TOOL_RESULTS_PATCH = 'pydantic_ai:streamed_tool_results'
 
 A history recorded before held the run's own history ending on the unanswered calls, so a continuation from the
 history captured from that run re-runs the calls; a history recorded with the commit already holds their results,
-so the continuation makes a model request. Engines with a patch primitive (Temporal, DBOS) take the new path only
-where it is set. Probed only when a streamed run ran tool calls.
+so the continuation makes a model request. Engines with a patch primitive (Temporal, DBOS, Hatchet, Absurd, AWS
+Lambda, PGTask) take the new path only where it is set; engines without one take it always, as for every patch in
+this family. Probed only when a streamed run ran tool calls.
 """
 
 REFUSE_CALLS_TO_WITHDRAWN_TOOLS_PATCH = 'pydantic_ai:refuse_calls_to_withdrawn_tools'
