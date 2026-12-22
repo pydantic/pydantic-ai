@@ -233,6 +233,9 @@ class Memory(AbstractCapability[AgentDepsT]):
     _run_continues: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether this run continues earlier work instead of answering a prompt, decided once when it starts."""
 
+    _run_noted: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether `_note_run_start` ran for this run, from `before_run` or, for a copy loaded mid-run, `on_activate`."""
+
     _toolset: MemoryToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one `memory` toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
 
@@ -258,6 +261,7 @@ class Memory(AbstractCapability[AgentDepsT]):
         clone._run_source = _MEMORY_SOURCE
         clone._run_started = False
         clone._run_continues = False
+        clone._run_noted = False
         store, scope = clone._resolve_scope(ctx)
         clone._resolved_scope = (store.bind(ctx.workspace) if isinstance(store, FileMemoryStore) else store, scope)
         return clone
@@ -266,8 +270,22 @@ class Memory(AbstractCapability[AgentDepsT]):
         """Note what the run starts from, and fail it when a `FileMemoryStore` has no workspace to keep its files in.
 
         Read here rather than in `for_run`, which a durable engine also calls to rebuild the capability inside an
-        activity, where the run's prompt and history aren't carried.
+        activity, where the run's prompt and history aren't carried, and rather than in `on_activate`, which runs after
+        the first step's node hooks, so a compaction hook there could already have dropped the snapshot.
         """
+        self._note_run_start(ctx)
+
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Do what `before_run` does for a copy loaded mid-run with `defer_loading=True`, which misses it.
+
+        So the load fails when a `FileMemoryStore` has no workspace, and a snapshot that compaction drops later in the
+        run is put back.
+        """
+        if not self._run_noted:
+            self._note_run_start(ctx)
+
+    def _note_run_start(self, ctx: RunContext[AgentDepsT]) -> None:
+        self._run_noted = True
         store, scope = self._resolved_scope if self._resolved_scope is not None else self._resolve_scope(ctx)
         self._run_continues = _continues_earlier_work(ctx)
         # The latest snapshot recorded in the history the run starts with, before any compaction hook runs, so a run
