@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
-from typing import Annotated, Literal
+from typing import Annotated, Literal, TypeVar
 
 import pytest
 from typing_extensions import TypeAliasType
@@ -418,6 +418,8 @@ LiteralABAlias = TypeAliasType('LiteralABAlias', LiteralAB)
 MaybeLiteralA = TypeAliasType('MaybeLiteralA', Literal['a'] | None)
 AnnotatedMaybeLiteralA = TypeAliasType('AnnotatedMaybeLiteralA', Annotated[Literal['a'] | None, 'meta'])
 Missing = TypeAliasType('Missing', None)
+T = TypeVar('T')
+GenericListAlias = TypeAliasType('GenericListAlias', list[T], type_params=(T,))
 
 
 @pytest.mark.parametrize(
@@ -446,6 +448,9 @@ Missing = TypeAliasType('Missing', None)
         pytest.param('a', TypeExpression[MaybeLiteralA | Literal['b']], 'first', id='alias-of-union-member'),
         pytest.param(None, TypeExpression[Literal['a'] | Missing], 'first', id='none-valued-alias-member'),
         pytest.param('b', TypeExpression[Literal['a'] | Missing], 'other', id='none-valued-alias-fall-through'),
+        pytest.param(None, TypeExpression[Missing], 'first', id='none-valued-alias-top-level'),
+        pytest.param('b', TypeExpression[Missing], 'other', id='none-valued-alias-top-level-miss'),
+        pytest.param(None, TypeExpression[None], 'first', id='bare-none'),
     ],
 )
 async def test_union_source_branch_matching(
@@ -479,6 +484,37 @@ async def test_union_source_branch_matching(
     graph = g.build()
     result = await graph.run(state=MyState())
     assert result == expected
+
+
+async def test_decision_branch_invalid_source_raises():
+    """Test that a source `isinstance` rejects, like a subscripted generic alias, raises at run time."""
+    g = GraphBuilder(state_type=MyState, output_type=str)
+
+    @g.step
+    async def choose_option(ctx: StepContext[MyState, None, None]) -> object:
+        return [1]
+
+    @g.step
+    async def handle_first(ctx: StepContext[MyState, None, object]) -> str:
+        return 'first'
+
+    @g.step
+    async def handle_other(ctx: StepContext[MyState, None, object]) -> str:
+        return 'other'
+
+    g.add(
+        g.edge_from(g.start_node).to(choose_option),
+        g.edge_from(choose_option).to(
+            g.decision()
+            .branch(g.match(TypeExpression[GenericListAlias[int]]).to(handle_first))
+            .branch(g.match(object).to(handle_other))
+        ),
+        g.edge_from(handle_first, handle_other).to(g.end_node),
+    )
+
+    graph = g.build()
+    with pytest.raises(RuntimeError, match='is not a valid type'):
+        await graph.run(state=MyState())
 
 
 async def test_path_with_label_marker():

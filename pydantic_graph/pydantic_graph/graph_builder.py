@@ -1204,7 +1204,7 @@ def _matches_type_expression(tp: Any, inputs: Any) -> bool:
         return _matches_literal(tp, inputs)
     try:
         return isinstance(inputs, tp)
-    except TypeError as e:  # pragma: no cover
+    except TypeError as e:
         raise RuntimeError(f'Decision branch source {tp} is not a valid type.') from e
 
 
