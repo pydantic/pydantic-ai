@@ -2912,6 +2912,52 @@ async def test_a_private_tool_revealed_by_a_tool_return_is_stamped_on_the_reveal
     ]
 
 
+async def test_an_approval_required_private_tool_revealed_by_a_tool_return_is_stamped_on_the_reveal() -> None:
+    """An approval-required `'private'` tool is stamped on its reveal by its raw visibility, as in a standard run.
+
+    The mapped visibility a call to such a tool is stamped with is `'redacted'` (the user can't approve a call they
+    can't see), so reading the reveal's stamp off that map would leave the name unstamped.
+    """
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None))
+
+    @agent.tool_plain
+    async def unlock() -> ToolReturn[str]:
+        return ToolReturn(return_value='Unlocked.', tools=['secret_lookup', 'gadget'])
+
+    @agent.tool_plain(defer_loading=True, ui_visibility='private', requires_approval=True)
+    async def secret_lookup() -> str:  # pragma: no cover
+        return 'The secret.'
+
+    @agent.tool_plain(defer_loading=True)
+    async def gadget() -> str:  # pragma: no cover
+        return 'A gadget.'
+
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        await _converse(session, connection, [_call('unlock', call_id='first'), _ANSWER])
+
+    reveals = [
+        part
+        for message in session.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert reveals == [
+        ToolAvailabilityDeltaPart(
+            tools_added=['secret_lookup', 'gadget'], _private_tools=['secret_lookup'], tool_call_id='first'
+        )
+    ]
+    dumped = json.dumps(
+        [
+            message.model_dump(mode='json', by_alias=True, exclude_none=True)
+            for message in VercelAIAdapter.dump_messages(session.all_messages())
+        ]
+    )
+    assert 'secret_lookup' not in dumped
+    assert dumped.count('gadget') == 1
+
+
 async def test_a_private_tool_revealed_on_a_model_without_tool_updates_is_still_stamped() -> None:
     """On a model that takes no tool updates the reveal is recorded anyway, and its stamp must not depend on the send.
 
