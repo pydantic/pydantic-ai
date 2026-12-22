@@ -401,21 +401,31 @@ class TestLocalSocketPeerNetwork:
                 return _fn
 
             net_sock = socket_id_for(group, 'addr-a')
+            old_inode = (group / f'{net_sock}.json').stat().st_ino
+            addr_claim = _claim_file(group, 'addr', 'addr-a')
+            handle_claim = _claim_file(group, 'handle', 'alice-v2')
             (group / f'.{net_sock}.leftover.tmp').write_text('stale')
             with pytest.raises(OSError, match='disk full 1'):
                 with pytest.MonkeyPatch.context() as mp:
                     mp.setattr(os, 'replace', fail_on(1, 'disk full 1'))
                     await net.update('addr-a', title='Never1')
+            assert addr_claim.stat().st_ino == old_inode
+            assert handle_claim.stat().st_ino == old_inode
             # Failure on the 3rd `os.replace` (metadata-only republish) rolls back both claims to `old_inode`.
             with pytest.raises(OSError, match='disk full 3'):
                 with pytest.MonkeyPatch.context() as mp:
                     mp.setattr(os, 'replace', fail_on(3, 'disk full 3'))
                     await net.update('addr-a', title='Never3')
+            assert addr_claim.stat().st_ino == old_inode
+            assert handle_claim.stat().st_ino == old_inode
             # Failure on the 2nd `os.replace` during a handle rename also rolls back `addr_claim`.
             with pytest.raises(OSError, match='disk full 2'):
                 with pytest.MonkeyPatch.context() as mp:
                     mp.setattr(os, 'replace', fail_on(2, 'disk full 2'))
                     await net.update('addr-a', handle='never-handle')
+            assert addr_claim.stat().st_ino == old_inode
+            assert handle_claim.stat().st_ino == old_inode
+            assert not _claim_file(group, 'handle', 'never-handle').exists()
             # Concurrent handle renames serialize cleanly and leave zero orphaned claims on exit.
             await asyncio.gather(net.update('addr-a', handle='alice-v3'), net.update('addr-a', handle='alice-v4'))
             (seen4,) = await bob.list_peers()
@@ -446,6 +456,7 @@ class TestLocalSocketPeerNetwork:
             refused = await alice.send('addr-b', 'nope', idempotency_key='k2')
             assert (refused.status, refused.reason) == ('refused', 'does not accept messages')
             assert woken == [('addr-b', 'ping'), ('addr-b', 'host note')]
+        assert names(group) == []
 
     async def test_deliver_requires_open_network_and_checks_remote_peers(self, group: Path) -> None:
         # `deliver()` refuses calls both before entering `async with` and after exiting it so it
