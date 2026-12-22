@@ -420,7 +420,8 @@ class SubAgent(Generic[AgentDepsT]):
     usage is added to the parent's usage after the delegation, and the parent run's
     usage limits still apply while the child runs: before each of its requests they're
     checked against the parent's usage plus what every delegation still running has
-    spent, and reaching one stops the whole run with `UsageLimitExceeded`. A delegation
+    spent. Reaching one raises `UsageLimitExceeded` up to the delegation whose budget it
+    is, so a top-level limit stops the whole run. A delegation
     that runs in a durable unit of its own, such as a Temporal activity, checks them
     against the usage the unit was handed, so what the rest of the run spends meanwhile
     isn't counted. Hitting this budget is a soft outcome (steering message), not a
@@ -2309,7 +2310,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     messages,
                     serving_model.output_tools,
                 )
-            # A shared/parent usage limit means the whole tree is out of budget.
+            # A shared or ancestor limit: propagate to the delegation whose budget it is.
             raise
         except (ModelRetry, UnexpectedModelBehavior) as exc:
             return self._model_error_outcome(agent_name, sub_agent, exc)
