@@ -11,11 +11,14 @@ have in common lives here, so a fix lands once and the two can never disagree:
   keeps for any capability that raises `RetryModelRequest`;
 - opening a candidate's stream so that an error before its first event can still fall back
   (`request_stream_until_first_event`), and the warning for response handlers on a streamed request;
-- pinning a suspended response to the model that started it.
+- pinning a suspended response to the model that started it;
+- the jittered exponential backoff that `RetryOnModelErrors` waits between attempts and `ModelFallback` between
+  passes (`jittered_backoff`).
 """
 
 from __future__ import annotations as _annotations
 
+import hashlib
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext, suppress
@@ -39,7 +42,11 @@ from .exceptions import (
     FallbackExceptionGroup,
     IncompleteToolCall,
     ModelAPIError,
+    ModelConnectionError,
     ModelEmptyResponseError,
+    ModelRateLimitError,
+    ModelServerError,
+    ModelUnavailableError,
     OutputTokenLimitExceeded,
     UnsupportedSettingWarning,
     UserError,
@@ -62,24 +69,49 @@ if TYPE_CHECKING:
     from .settings import ModelSettings
 
 __all__ = (
+    'TRANSIENT_MODEL_ERRORS',
     'ExceptionHandler',
     'ResponseHandler',
     'FallbackOn',
     'FallbackPredicates',
     'has_no_actionable_output',
     'SpecModelError',
+    'SpecFallbackError',
+    'SPEC_FALLBACK_ERRORS',
     'spec_list',
     'spec_error_types',
     'FallbackChain',
     'AttemptLog',
     'request_stream_until_first_event',
     'warn_response_handlers_not_applied',
+    'jittered_backoff',
     'ResponseRejected',
     'raise_fallback_exception_group',
     'stamp_continuation_pin',
     'continuation_pin',
     'FALLBACK_MODEL_PIN_KEY',
 )
+
+TRANSIENT_MODEL_ERRORS: tuple[type[ModelAPIError], ...] = (
+    ModelRateLimitError,
+    ModelUnavailableError,
+    ModelServerError,
+    ModelConnectionError,
+    ModelEmptyResponseError,
+)
+"""The model errors that waiting may fix, which [`RetryOnModelErrors`][pydantic_ai.capabilities.RetryOnModelErrors]
+retries by default.
+
+[`ModelRateLimitError`][pydantic_ai.exceptions.ModelRateLimitError],
+[`ModelUnavailableError`][pydantic_ai.exceptions.ModelUnavailableError] (including an overloaded model),
+[`ModelServerError`][pydantic_ai.exceptions.ModelServerError],
+[`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError] (including a transport timeout or an HTTP
+408) and [`ModelEmptyResponseError`][pydantic_ai.exceptions.ModelEmptyResponseError], which in `retry_on` also stands
+for an empty response the provider ended with `finish_reason='error'`. Extend it to retry another error too, as in
+`retry_on=(*TRANSIENT_MODEL_ERRORS, MyError)`, or check an error against it with
+`isinstance(error, TRANSIENT_MODEL_ERRORS)`.
+"""
+
 
 FALLBACK_MODEL_PIN_KEY = 'fallback_model_id'
 """Where `FallbackModel` pins a suspended response to the inner model that started it."""
@@ -152,11 +184,20 @@ SpecModelError = Literal[
 Every public `ModelAPIError` class, `ContentFilterError` and `OutputTokenLimitExceeded`.
 """
 
+SpecFallbackError = Literal[SpecModelError, 'UnsupportedSettingWarning']
+"""The exceptions an agent spec can name in a `ModelFallback`'s `fallback_on`: those `RetryOnModelErrors` takes, and
+`UnsupportedSettingWarning`."""
+
 _ExceptionT = TypeVar('_ExceptionT', bound=Exception)
 
 _SPEC_MODEL_ERRORS: dict[str, type[ModelAPIError | ContentFilterError | OutputTokenLimitExceeded]] = {
     name: getattr(_exceptions, name) for name in get_args(SpecModelError)
 }
+
+
+SPEC_FALLBACK_ERRORS: dict[
+    str, type[ModelAPIError | ContentFilterError | OutputTokenLimitExceeded | UnsupportedSettingWarning]
+] = {name: getattr(_exceptions, name) for name in get_args(SpecFallbackError)}
 
 
 def spec_list(value: object, *, owner: str, param: str) -> Sequence[object]:
@@ -242,8 +283,8 @@ class FallbackPredicates:
 
     The agent only raises `ContentFilterError` once a response is accepted, too late to fall back from or retry the
     error, so the exception type stands for any response with `finish_reason='content_filter'`, with or without
-    partial output, which the provider says to discard. Streamed responses skip it without a warning, unlike response
-    handlers: a stream's finish reason is only known once it has been streamed, so a streamed refusal is accepted.
+    partial output, which the provider says to discard. Streamed responses skip it, without a warning: a streamed
+    refusal is accepted, and only response handlers judge a streamed response.
     """
     output_token_limit: bool = False
     """Whether the predicates name `OutputTokenLimitExceeded`, so a response the output token limit cut off matches.
@@ -251,7 +292,7 @@ class FallbackPredicates:
     Like `content_filter`, the exception type stands for any response with `finish_reason='length'`, as the agent only
     raises the error once a response is accepted: one with no usable output, but also text that was cut off, which is
     otherwise the run's output, and the rare response with complete output, such as tool calls that all parse, that
-    still reached the limit. Streamed responses skip it without a warning, like refusals.
+    still reached the limit. Streamed responses skip it, without a warning, like refusals.
     """
     empty_error_response: bool = False
     """Whether the predicates name `ModelEmptyResponseError`, so an empty response the provider ended with an error matches.
@@ -350,12 +391,20 @@ class FallbackPredicates:
         else:
             self.exception_handlers.append(handler)
 
-    async def matches(self, value: Exception | ModelResponse) -> bool:
-        """Check if any handler matches `value`, an error or a response."""
-        if isinstance(value, ModelResponse) and (
-            (self.content_filter and value.finish_reason == 'content_filter')
-            or (self.output_token_limit and value.finish_reason == 'length')
-            or (self.empty_error_response and value.finish_reason == 'error' and has_no_actionable_output(value))
+    async def matches(self, value: Exception | ModelResponse, *, streamed: bool = False) -> bool:
+        """Check if any handler matches `value`, an error or a response.
+
+        A `streamed` response is only judged by the response handlers, as a streamed refusal, cut-off or empty
+        `finish_reason='error'` response is accepted (see `content_filter`).
+        """
+        if (
+            isinstance(value, ModelResponse)
+            and not streamed
+            and (
+                (self.content_filter and value.finish_reason == 'content_filter')
+                or (self.output_token_limit and value.finish_reason == 'length')
+                or (self.empty_error_response and value.finish_reason == 'error' and has_no_actionable_output(value))
+            )
         ):
             return True
         handlers = self.exception_handlers if isinstance(value, Exception) else self.response_handlers
@@ -467,9 +516,12 @@ class FallbackChain:
     rejected_responses: list[ModelResponse] = field(default_factory=list[ModelResponse])
     log: AttemptLog = field(default_factory=AttemptLog)
 
-    async def falls_back(self, failure: Exception | ModelResponse) -> bool:
-        """Whether `fallback_on` moves on from `failure`, an error or a response, noting it for the group if so."""
-        if not await self.predicates.matches(failure):
+    async def falls_back(self, failure: Exception | ModelResponse, *, streamed: bool = False) -> bool:
+        """Whether `fallback_on` moves on from `failure`, an error or a response, noting it for the group if so.
+
+        A `streamed` response is only judged by the response handlers.
+        """
+        if not await self.predicates.matches(failure, streamed=streamed):
             return False
         if isinstance(failure, Exception):
             self.exceptions.append(failure)
@@ -485,6 +537,18 @@ class FallbackChain:
         """Warn that a streamed request accepts its response without consulting the response handlers."""
         if self.predicates.response_handlers:
             warn_response_handlers_not_applied(self.owner)
+
+
+def jittered_backoff(ctx: RunContext[Any], n: int, *, initial_delay: float, max_delay: float, key: str) -> float:
+    """The wait before the `n`th retry, counting from 1: `initial_delay` doubled for each retry before it, up to `max_delay`.
+
+    Up to half of it is taken off at random, so that runs failing at the same moment don't all retry at the same
+    moment too. The random part is derived from the run's ID, step and `key` rather than drawn, so a durable execution
+    engine replaying the run waits the same delay it recorded.
+    """
+    backoff = min(initial_delay * 2 ** (n - 1), max_delay)
+    digest = hashlib.blake2b(f'{ctx.run_id}:{ctx.run_step}:{key}'.encode(), digest_size=8).digest()
+    return backoff * (1 - int.from_bytes(digest, 'big') / 2**64 / 2)
 
 
 def warn_response_handlers_not_applied(owner: str, param: str = 'fallback_on') -> None:

@@ -73,7 +73,7 @@ Examples of providers and models that can be used are:
 | AWS Bedrock | `bedrock`       | `gateway/bedrock:amazon.nova-micro-v1:0` |
 | Doubleword | `doubleword` (OpenAI Chat Completions) | `gateway/doubleword:deepseek-ai/DeepSeek-V4.1-Flash` |
 
-Doubleword has no provider class of its own, so it uses the OpenAI Chat Completions client on the `doubleword` route. Other Gateway routes without a provider class can't be used as model strings yet. Build the model directly instead: `OpenAIChatModel('<model>', provider=gateway_provider('openai-chat', route='<route>'))`.
+Doubleword uses the OpenAI Chat Completions client on the `doubleword` route, with a provider class that only adds Doubleword's model profiles. For models that think, such as DeepSeek V4.1, the [`thinking`][pydantic_ai.settings.ModelSettings.thinking] setting is sent as Doubleword's `reasoning_effort`, with `thinking=False` sending `'none'`, or `'minimal'` on models that always reason. Other Gateway routes without a provider class can't be used as model strings yet. Build the model directly instead: `OpenAIChatModel('<model>', provider=gateway_provider('openai-chat', route='<route>'))`.
 
 [Image generation](image-generation.md) routes through the gateway as `gateway/google:<model>`, which serves the Gemini image models over Google Cloud.
 
@@ -239,7 +239,7 @@ Use the base URL that matches your Logfire region (`gateway-us` or `gateway-eu`)
 
 === "US"
 
-    ```python {title="openai_sdk.py" test="skip"}
+    ```python {title="openai_sdk.py" test="skip - calls the Gateway through the OpenAI SDK, not a Pydantic AI model"}
     import openai
 
     client = openai.Client(
@@ -257,7 +257,7 @@ Use the base URL that matches your Logfire region (`gateway-us` or `gateway-eu`)
 
 === "EU"
 
-    ```python {title="openai_sdk.py" test="skip"}
+    ```python {title="openai_sdk.py" test="skip - calls the Gateway through the OpenAI SDK, not a Pydantic AI model"}
     import openai
 
     client = openai.Client(
@@ -279,7 +279,7 @@ Use the base URL that matches your Logfire region (`gateway-us` or `gateway-eu`)
 
 === "US"
 
-    ```python {title="anthropic_sdk.py" test="skip"}
+    ```python {title="anthropic_sdk.py" test="skip - calls the Gateway through the Anthropic SDK, not a Pydantic AI model"}
     import anthropic
 
     client = anthropic.Anthropic(
@@ -300,7 +300,7 @@ Use the base URL that matches your Logfire region (`gateway-us` or `gateway-eu`)
 
 === "EU"
 
-    ```python {title="anthropic_sdk.py" test="skip"}
+    ```python {title="anthropic_sdk.py" test="skip - calls the Gateway through the Anthropic SDK, not a Pydantic AI model"}
     import anthropic
 
     client = anthropic.Anthropic(

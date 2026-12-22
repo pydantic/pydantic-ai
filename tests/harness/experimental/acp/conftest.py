@@ -12,6 +12,7 @@ import importlib.util
 collect_ignore = (
     [
         'test_acp.py',
+        'test_acp_v2.py',
         'test_conformance.py',
         'test_content.py',
         'test_models.py',

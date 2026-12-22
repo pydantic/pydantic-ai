@@ -153,7 +153,9 @@ async def test_openai_continues_from_codex_compaction(
         'What was the secret word? Reply with just the word.', message_history=first.all_messages()
     )
     assert result.output == snapshot('pelican')
-    assert input_shape(request_capture.body('/v1/responses')) == snapshot([('compaction', True), ('user', False)])
+    assert input_shape(request_capture.body('/v1/responses')) == snapshot(
+        [('compaction', True), ('user', False), ('system', False)]
+    )
 
 
 @dataclass(init=False)

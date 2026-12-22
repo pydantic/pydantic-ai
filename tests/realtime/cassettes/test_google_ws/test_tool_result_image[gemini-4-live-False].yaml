@@ -1,0 +1,361 @@
+version: 1
+interactions:
+- kind: message
+  direction: sent
+  at: 0.0
+  data:
+    setup:
+      model: models/gemini-4-live
+      generationConfig:
+        responseModalities:
+        - AUDIO
+        thinkingConfig:
+          thinking_level: MINIMAL
+      systemInstruction:
+        parts:
+        - text: Use take_photo when asked what is on the table, then answer in one
+            short sentence.
+        role: user
+      tools:
+      - functionDeclarations:
+        - description: Take a photo of the table.
+          name: take_photo
+          parameters:
+            properties: {}
+            type: OBJECT
+          behavior: BLOCKING
+      inputAudioTranscription: {}
+      outputAudioTranscription: {}
+- kind: message
+  direction: received
+  at: 0.139
+  data:
+    setupComplete: {}
+- kind: message
+  direction: sent
+  at: 0.14
+  data:
+    client_content:
+      turns:
+      - parts:
+        - text: What fruit is on the table?
+        role: user
+      turnComplete: true
+- kind: message
+  direction: received
+  at: 0.14
+  data:
+    sessionResumptionUpdate:
+      newHandle: 553e99bf-7718-4d43-a7a5-83f068abbebc
+      resumable: true
+- kind: message
+  direction: received
+  at: 0.518
+  data: {}
+- kind: message
+  direction: received
+  at: 0.518
+  data:
+    serverContent: {}
+- kind: message
+  direction: received
+  at: 0.538
+  data: {}
+- kind: message
+  direction: received
+  at: 0.541
+  data:
+    toolCall:
+      functionCalls:
+      - name: take_photo
+        args: {}
+        id: fc_15402984281033064916
+- kind: message
+  direction: sent
+  at: 0.548
+  data:
+    toolResponse:
+      functionResponses:
+      - parts:
+        - inlineData:
+            mimeType: image/jpeg
+            data: _9j_4AAQSkZJRgABAQAAAQABAAD_2wBDAAMCAgICAgMC
+        id: fc_15402984281033064916
+        name: take_photo
+        response:
+          output: Photo taken.
+- kind: message
+  direction: received
+  at: 1.048
+  data: {}
+- kind: message
+  direction: received
+  at: 1.19
+  data: {}
+- kind: message
+  direction: received
+  at: 1.194
+  data: {}
+- kind: message
+  direction: received
+  at: 1.194
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: AAA=
+        role: model
+      outputTranscription:
+        text: 'There is a '
+- kind: message
+  direction: received
+  at: 1.196
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: 5v/n/+X/5P/i/+j/4//m/+v/3//g/+3/2v/l/9v/3v/q
+        role: model
+- kind: message
+  direction: received
+  at: 1.208
+  data: {}
+- kind: message
+  direction: received
+  at: 1.217
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: axnFF/wVFxI+EMAMSAzWCl0LEAs5Ch8INgVDAVX8P/io
+        role: model
+- kind: message
+  direction: received
+  at: 1.244
+  data: {}
+- kind: message
+  direction: received
+  at: 1.248
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: ePPl8d/xBfMa9P7zOvdq96v20fXi9m301fSU9hj4wPrJ
+        role: model
+- kind: message
+  direction: received
+  at: 1.273
+  data: {}
+- kind: message
+  direction: received
+  at: 1.281
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: UuioCLYJK+5UCcAFL/519s4TCPaX9+AStfIT/ogLXfdO
+        role: model
+- kind: message
+  direction: received
+  at: 1.326
+  data: {}
+- kind: message
+  direction: received
+  at: 1.326
+  data: {}
+- kind: message
+  direction: received
+  at: 1.33
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: ZfzC/Ir7C/x8+8f7rf4CAWQDyAQABr8F4gYlBq0H7AiP
+        role: model
+      outputTranscription:
+        text: sliced kiwi sitting
+- kind: message
+  direction: received
+  at: 1.341
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: NAIs/Jr98ASvAb7/VvuABhoBH/y0/NwFTwKV/Rn7cwWn
+        role: model
+- kind: message
+  direction: received
+  at: 1.341
+  data: {}
+- kind: message
+  direction: received
+  at: 1.344
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: zQdsCJEGvAQRAUT/W/2i/v7/9P8y/SX6pfip9uP2u/bL
+        role: model
+- kind: message
+  direction: received
+  at: 1.42
+  data: {}
+- kind: message
+  direction: received
+  at: 1.426
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: DAHYAKQAbgA5AAAAxP+M/0n/D//c/qb+dP5S/ij+C/7h
+        role: model
+- kind: message
+  direction: received
+  at: 1.582
+  data: {}
+- kind: message
+  direction: received
+  at: 1.585
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: rwQCBc8EWwSkAycDwQLKArkCPANiA/QChALSASUBmQC1
+        role: model
+- kind: message
+  direction: received
+  at: 1.74
+  data: {}
+- kind: message
+  direction: received
+  at: 1.744
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: 5QJx+3oCTgMM/7oAxP6J/HkB8/w5/zUDyQBVAqcAWwFH
+        role: model
+- kind: message
+  direction: received
+  at: 1.861
+  data: {}
+- kind: message
+  direction: received
+  at: 1.871
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: f+zx6zbsu+r86Nnkz+Gf3/fdZ+C55nnqlfJk9MTyu/HL
+        role: model
+      outputTranscription:
+        text: ' on the table.'
+- kind: message
+  direction: received
+  at: 2.181
+  data: {}
+- kind: message
+  direction: received
+  at: 2.184
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: eP1p/0UC5wLJ/338Lf02AUsCZwB7/0sAjQN/BaD/4/qg
+        role: model
+- kind: message
+  direction: received
+  at: 2.3
+  data: {}
+- kind: message
+  direction: received
+  at: 2.313
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: UQzBCx4KzwcfBgsETAJwAAP/+fy1+rf42fbO9KTzV/Kk
+        role: model
+- kind: message
+  direction: received
+  at: 2.541
+  data: {}
+- kind: message
+  direction: received
+  at: 2.549
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: x//I/73/uf+x/8D/wv/L/8r/z//Y/+P/7f/0//r/DQAE
+        role: model
+- kind: message
+  direction: received
+  at: 2.78
+  data: {}
+- kind: message
+  direction: received
+  at: 2.782
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: +f/4//7/9v/6//v/8v/5//n/9v/1/+z/9f/2//H/7v/x
+        role: model
+- kind: message
+  direction: received
+  at: 3.866
+  data:
+    serverContent:
+      generationComplete: true
+- kind: message
+  direction: received
+  at: 3.866
+  data:
+    serverContent:
+      turnComplete: true
+    usageMetadata:
+      promptTokenCount: 359
+      responseTokenCount: 79
+      totalTokenCount: 438
+      promptTokensDetails:
+      - modality: TEXT
+        tokenCount: 195
+      - modality: IMAGE
+        tokenCount: 64
+      responseTokensDetails:
+      - modality: AUDIO
+        tokenCount: 73
+      thoughtsTokenCount: 100

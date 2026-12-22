@@ -8,10 +8,10 @@ from decimal import Decimal
 import pytest
 
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness._usage import reserved_usage_limits
+from pydantic_ai_harness._usage import limits_before_parent_request
 
 
-def test_reserved_usage_limits_reserves_one_request_and_preserves_other_limits() -> None:
+def test_limits_before_parent_request_reserves_one_request_and_preserves_other_limits() -> None:
     limits = UsageLimits(
         cost_limit=Decimal('0.01'),
         request_limit=1,
@@ -23,15 +23,15 @@ def test_reserved_usage_limits_reserves_one_request_and_preserves_other_limits()
         count_tokens_before_request=True,
     )
 
-    assert reserved_usage_limits(limits) == replace(limits, request_limit=0)
+    assert limits_before_parent_request(limits) == replace(limits, request_limit=0)
 
 
-def test_reserved_usage_limits_clamps_zero_request_limit() -> None:
+def test_limits_before_parent_request_clamps_zero_request_limit() -> None:
     limits = UsageLimits(request_limit=0)
 
-    assert reserved_usage_limits(limits) == limits
+    assert limits_before_parent_request(limits) == limits
 
 
 @pytest.mark.parametrize('limits', [None, UsageLimits(request_limit=None)])
-def test_reserved_usage_limits_preserves_absent_or_unbounded_limits(limits: UsageLimits | None) -> None:
-    assert reserved_usage_limits(limits) is limits
+def test_limits_before_parent_request_preserves_absent_or_unbounded_limits(limits: UsageLimits | None) -> None:
+    assert limits_before_parent_request(limits) is limits

@@ -59,6 +59,7 @@ Provider-specific settings take precedence, with a `UserWarning` naming both whe
 |---|---|---|---|---|
 | Anthropic, Bedrock (Claude) | `thinking.display='summarized'` | `display='summarized'` | `display='omitted'` | A model that thinks without a `thinking` setting (Claude Opus 5 and later, Sonnet 5 and later, Haiku 5.5, Fable, and Mythos) gets an explicit `{'type': 'adaptive', 'display': ...}` when only `thinking_summary` is set. `False` still returns the signed thinking blocks, with empty content. `display` is never added to a `disabled` or `between_tools` block. [`anthropic_thinking_display`][pydantic_ai.models.anthropic.AnthropicModelSettings.anthropic_thinking_display] and [`bedrock_thinking_display`][pydantic_ai.models.bedrock.BedrockModelSettings.bedrock_thinking_display] take precedence |
 | Google | `include_thoughts=True` | `include_thoughts=True`, also on models that think by default | `include_thoughts=False`, keeping the level or budget | `google_thinking_config` takes precedence |
+| Google Interactions | `generation_config.thinking_summaries='auto'` | `'auto'` | `'none'` | Sent only when `thinking` is set, so unlike on Google, `thinking_summary=True` alone does nothing on a model that thinks by default. `google_interactions_thinking_summaries` and `google_interactions_generation_config` take precedence |
 | Groq | `reasoning_format='parsed'` | `reasoning_format='parsed'` | `reasoning_format='hidden'` | Reasoning models only, with or without `thinking`. `groq_reasoning_format` takes precedence |
 | OpenAI Responses, Bedrock Mantle | Not sent | `reasoning.summary='auto'` when the request reasons | Not sent | There is no value that turns summaries off; leaving `summary` out does. `openai_reasoning_summary` takes precedence |
 | Bedrock (OpenAI GPT-5.6 and GPT-6) | Not sent | `reasoning.summary='auto'` unless thinking is off | Not sent | The Responses API shape these models take on Converse; the summary comes back as `reasoningText` |
@@ -76,9 +77,9 @@ The `Thinking` capability maps each effort value to the selected provider's nati
 | Provider | `Thinking()` / `Thinking(effort=True)` | `Thinking(effort='high')` | Notes |
 |---|---|---|---|
 | Anthropic (adaptive thinking) | `anthropic_thinking={'type': 'adaptive', 'display': 'summarized'}` | `{type: 'adaptive', display: 'summarized'}` + `effort='high'` | Claude Opus 4.7, 4.8, 5, 5.5, Sonnet 5 and 5.5, and Haiku 5.5 also support `effort='xhigh'`; `'max'` → `effort='max'`. `thinking=False` → `type='disabled'` on models that think by default, `type='between_tools'` on Sonnet 5.5, and `{type: 'adaptive'}` + `effort='low'` on Opus 5.5 and the Fable and Mythos models, which can't turn thinking off (Mythos Preview, which has no effort setting, gets nothing) |
-| Anthropic (older) | `anthropic_thinking={'type': 'enabled', 'budget_tokens': 10000, 'display': 'summarized'}` | `budget_tokens=16384` | Budget-based; `'low'` → 2048 tokens, `'xhigh'` and `'max'` → 32768. Claude Opus 4.5 also takes an effort up to `'high'`, so `'xhigh'` and `'max'` send `effort='high'` |
+| Anthropic (older) | `anthropic_thinking={'type': 'enabled', 'budget_tokens': 10000, 'display': 'summarized'}` | `budget_tokens=16384` | Budget-based; `'low'` → 2048 tokens, `'xhigh'` and `'max'` → 32768. Claude Opus 4.5 also takes an effort up to `'high'`, so `'xhigh'` and `'max'` send `effort='high'`. On the Claude API, an explicit `max_tokens` at or below the budget lowers it to `max_tokens - 4096`, at least 1024; this doesn't happen with `max_tokens` of 1024 or less, with the [interleaved thinking](#interleaved-thinking) beta, or on Bedrock, Vertex AI and Foundry clients |
 | OpenAI | `reasoning_effort='medium'` | `reasoning_effort='high'` | Unified efforts map to the closest effort the model accepts: GPT-5.6 and GPT-6 Astra map `'minimal'` to `'low'`, as do GPT-5.1 through GPT-5.5 on OpenAI's API, the o-series accept `low`–`high`, and the `-pro` models accept only `high` (GPT-5 Pro) or `medium`–`xhigh`. `'max'` → `reasoning_effort='max'` on the Responses API for GPT-5.6 and GPT-6, and `'xhigh'` (or the closest accepted effort) everywhere else, including Codex and ChatGPT plan usage: the Chat Completions API rejects `'max'`. `thinking=False` → `'none'` where accepted; models that can't turn reasoning off (the o-series, GPT-5, the `-pro` models, GPT-6 Astra) get their lowest effort instead (e.g. `'low'` on o3, `'minimal'` on GPT-5). `gpt-5-search-api` has no effort setting on OpenAI's API, so `thinking` sends nothing |
-| Google (Gemini 3+, Gemma 4) | `include_thoughts=True` | `thinking_level='HIGH'` | Unified efforts snap to the nearest documented level — e.g. `gemini-3.1-flash-lite-image` and Gemma 4 (levels: `minimal`, `high`) map `'low'` to `'MINIMAL'` and `'medium'`/`'xhigh'`/`'max'` to `'HIGH'` — and models without `minimal` map unified `'minimal'` to `'LOW'`; `'xhigh'` and `'max'` → `'XHIGH'` on `gemini-4-hydrogen` and `gemini-4-neon`, and `'HIGH'` on models without that level; `gemini-3.1-flash-image` applies its `minimal, high` set only on the Gemini API (see [Google](../models/google.md#configure-thinking)). `thinking=False` → the lowest level the model accepts, without `include_thoughts` (`'LOW'` on Gemini 3.1 Pro, which can't turn thinking off on the Gemini API; on Google Cloud it gets `thinking_budget=0`, which turns thinking off there) |
+| Google (Gemini 3+, Gemma 4) | `include_thoughts=True` | `thinking_level='HIGH'` | Unified efforts snap to the nearest documented level — e.g. `gemini-3.1-flash-lite-image` and Gemma 4 (levels: `minimal`, `high`) map `'low'` to `'MINIMAL'` and `'medium'`/`'xhigh'`/`'max'` to `'HIGH'` — and models without `minimal` map unified `'minimal'` to `'LOW'`; `'xhigh'` and `'max'` → `'XHIGH'` on `gemini-4-hydrogen`, `gemini-4-neon` and `gemini-helium`, and `'HIGH'` on models without that level; `gemini-helium` also takes `'minimal'` and `thinking=False` as `'MINIMAL'`; `gemini-3.1-flash-image` applies its `minimal, high` set only on the Gemini API (see [Google](../models/google.md#configure-thinking)). `thinking=False` → the lowest level the model accepts, without `include_thoughts` (`'LOW'` on Gemini 3.1 Pro, which can't turn thinking off on the Gemini API; on Google Cloud it gets `thinking_budget=0`, which turns thinking off there) |
 | Google (Gemini 2.5) | `include_thoughts=True` | `thinking_budget=24576` | `'minimal'` → `thinking_budget=128`, or 512 on `gemini-2.5-flash-lite` on the Gemini API, its minimum there; `thinking=False` → `thinking_budget=0`; Gemini 2.5 Pro can't turn thinking off, so it gets its minimum, `thinking_budget=128` |
 | Groq | `reasoning_format='parsed'` (gpt-oss also `reasoning_effort='medium'`) | `reasoning_format='parsed'` (gpt-oss also `reasoning_effort='high'`) | gpt-oss: unified effort → `reasoning_effort` (`low`/`medium`/`high`, via `extra_body`); it can't turn reasoning off, so `thinking=False` → `reasoning_effort='low'` with `reasoning_format='hidden'`; qwen3: `thinking=False` → `reasoning_effort='none'` (true disable, via `extra_body`) |
 | Mistral | `reasoning_effort='high'` | `reasoning_effort='high'` | Only on adjustable-reasoning models (e.g. `mistral-small-latest`, `mistral-medium-3-5`, and `magistral-medium-latest` and `magistral-small-latest`, which point at them); dated `magistral` ids reason always-on and get no `reasoning_effort`. Small 4 and Medium 3.5 accept only `'high'`/`'none'`, so every enabled level (incl. `'minimal'`) → `'high'` and only `thinking=False` → `'none'`; Large 4 (`mistral-large-4`, `mistral-large-4-0`, `mistral-large-latest`) accepts `'low'`/`'medium'`/`'high'` and can't turn reasoning off, so `False`/`'minimal'`/`'low'` → `'low'`, `'medium'` → `'medium'`, and `True`/`'high'`/`'xhigh'`/`'max'` → `'high'`; DeepSeek V4.1 Flash (`deepseek-v4-1-flash-1017`) reasons only when asked to, so `False` → `'none'`, `'minimal'`/`'low'` → `'low'`, `True`/`'medium'`/`'high'` → `'high'`, and `'xhigh'`/`'max'` → `'xhigh'`; GLM-5.3 (`zai-glm-5-3`, `zai-glm-5-3-flash`, `zai-glm-5`, `zai-glm-latest`, `glm-5-latest`) can't turn reasoning off, so `False`/`'minimal'`/`'low'` → `'low'` and every other level → `'high'` |
@@ -114,7 +115,7 @@ Pydantic AI sends a [`ThinkingPart`][pydantic_ai.messages.ThinkingPart] from mes
 
 Where the provider's own reasoning channel is available — a signed thinking block, an encrypted reasoning item, a dedicated `reasoning` field — that is what carries it. Each of those channels checks a credential the provider minted, a signature or the id it issued for the item, so the channel is only open for a part that still has one and came from a provider that can verify it: the same provider, or one with the same [canonical system](../message-history.md#sending-history-to-another-provider), such as the OpenAI API for reasoning from the Codex backend, or Bedrock for Claude's thinking from the Anthropic API. A part that lost it on a round trip through storage, was rebuilt by a [history processor](../message-history.md#processing-message-history), or came from a model in a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] chain with another canonical system can't use it; Pydantic AI then writes the reasoning out as text in the model's thinking tags rather than dropping it.
 
-Anthropic is the exception to both *where* that text goes and *how* it is tagged — see [Carried-over thinking](#carried-over-thinking).
+Claude is the exception: it is sent no reasoning from another provider, and the rest goes in a user turn — see [Carried-over thinking](#carried-over-thinking).
 
 ## Changing effort mid-conversation
 
@@ -156,6 +157,9 @@ The framework records each change in message history as a [`ModelSettingsDeltaPa
 
 When using the [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel], text output inside `<think>` tags is converted to [`ThinkingPart`][pydantic_ai.messages.ThinkingPart] objects.
 You can customize the tags using the [`thinking_tags`][pydantic_ai.profiles.ModelProfile.thinking_tags] field on the [model profile](../models/compatible-apis.md#model-profile).
+When the response is streamed, a tag is only recognized at the start of a text part (leading whitespace is allowed), including the text that follows a closed thinking part, and it's found even when its characters arrive in separate chunks. A tag later in the text, such as one inside an example, stays text. A response that isn't streamed is split on tags anywhere in its text.
+
+An empty start tag (`('', '</think>')`) is also supported for models that open their response with reasoning and close it with only an end tag, such as Nemotron: thinking starts immediately from the beginning of the response until the first end tag, and everything after that end tag (including text after a tool call) stays plain text. If the end tag never appears, non-streaming returns the response as plain text while streaming keeps the already-started `ThinkingPart`; with the default `str` output type, the absence of a `TextPart` causes output validation to raise `UnexpectedModelBehavior`.
 
 Some [OpenAI-compatible model providers](../models/overview.md#openai-compatible-providers) might also support native thinking parts that are not delimited by tags. Instead, they are sent and received as separate, custom fields in the API. Typically, if you are calling the model via the `<provider>:<model>` shorthand, Pydantic AI handles it for you. Nonetheless, you can still configure the fields with [`openai_chat_thinking_field`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_chat_thinking_field].
 
@@ -170,6 +174,7 @@ Models that support it can additionally use a `pro` [reasoning mode](../models/o
 By default, the unique IDs of reasoning, text, and function call parts from the message history are sent to the model, which can result in errors like `"Item 'rs_123' of type 'reasoning' was provided without its required following item."`
 if the message history you're sending does not match exactly what was received from the Responses API in a previous response, for example if you're using a [history processor](../message-history.md#processing-message-history).
 To disable this, you can disable the [`OpenAIResponsesModelSettings.openai_send_reasoning_ids`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_send_reasoning_ids] [model setting](../agent.md#model-run-settings).
+Disable it as well when a gateway or proxy can route the requests of one conversation to different OpenAI organizations: the encrypted reasoning content sent back with those IDs only verifies in the organization that produced it, so another organization rejects the request with an `invalid_encrypted_content` error.
 
 ```python {title="openai_thinking_part.py"}
 from pydantic_ai import Agent
@@ -206,35 +211,31 @@ agent = Agent(model, model_settings=settings)
 ...
 ```
 
-The thinking budget counts toward [`max_tokens`][pydantic_ai.settings.ModelSettings.max_tokens], which Anthropic requires to be greater than the budget. When you don't set `max_tokens`, Pydantic AI raises its [default](../models/anthropic.md#model-settings) as needed to leave at least 4096 tokens beyond the budget.
+The thinking budget counts toward [`max_tokens`][pydantic_ai.settings.ModelSettings.max_tokens], which Anthropic requires to be greater than the budget. When you don't set `max_tokens`, Pydantic AI raises its [default](../models/anthropic.md#model-settings) as needed to leave at least 4096 tokens beyond the budget. When an explicit `max_tokens` is at or below the budget that unified `thinking` picked, the budget can be lowered to fit, as the "Anthropic (older)" row under [Provider translation](#provider-translation) describes.
 
 Pydantic AI reports how many thinking tokens Anthropic used as `output_reasoning_tokens`, and also in [`RunUsage.details`][pydantic_ai.usage.RunUsage.details] under the `thinking_tokens` key. They are billed within `output_tokens`, so they are a readable subset of the output total rather than an addition to it, and the key is omitted entirely when a response used no thinking tokens.
 
 ### Carried-over thinking
 
-Reasoning that can't ride Anthropic's native reasoning channel — see [Thinking in message history](#thinking-in-message-history) for when that happens — is sent as text, but not from the turn it was produced in. Claude's *own* reasoning takes this path too whenever its signature didn't survive, which is the common case: a history round-tripped through your storage.
+Reasoning that can't ride Anthropic's native reasoning channel — see [Thinking in message history](#thinking-in-message-history) for when that happens — is left out of the request to Claude when its `provider_name` names a provider with another [canonical system](../message-history.md#sending-history-to-another-provider), such as another model in a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] chain: Anthropic refuses a request carrying another model's reasoning as `reasoning_extraction` (Bedrock as `content_filtered`), and goes on refusing every later turn of that history. The check is by provider, not model, so Claude's own reasoning from OpenRouter, say, is left out of a request to `AnthropicModel` too, while another model's reasoning from Claude's own provider, such as DeepSeek R1 on Bedrock reaching Claude on Bedrock, is still sent. Reasoning from Claude's own provider whose signature didn't survive, and reasoning with no `provider_name`, as a UI adapter may load it, are still sent, as text in a user turn (see below). This covers Claude on [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel], [`BedrockConverseModel`][pydantic_ai.models.bedrock.BedrockConverseModel] and [OpenAI-compatible providers](../models/openai.md#openai-compatible-models), whichever turn the text would have gone in. Only the request changes: your message history keeps every `ThinkingPart`, and the turns' text, tool calls and tool results, and Claude's own signed thinking, are still sent.
+
+To send another model's reasoning anyway, turn off [`drops_carried_thinking`][pydantic_ai.profiles.ModelProfile.drops_carried_thinking]:
+
+```python {title="anthropic_carried_thinking.py"}
+from pydantic_ai import Agent
+from pydantic_ai.models.anthropic import AnthropicModel
+from pydantic_ai.profiles import ModelProfile
+
+model = AnthropicModel(
+    'claude-sonnet-5-5',
+    profile=ModelProfile(drops_carried_thinking=False),
+)
+agent = Agent(model)
+...
+```
 
 !!! warning "Claude imitates formatting it sees in assistant turns"
-    Sending that text in the assistant turn teaches Claude that writing thinking tags is part of its own house style, and it starts emitting them in the answers your users read — which, once persisted to history, reinforces itself every turn.
-
-    Pydantic AI therefore carries such reasoning in a *user message ahead of the assistant turn* for models whose profile sets [`mimics_assistant_message_formatting`][pydantic_ai.profiles.ModelProfile.mimics_assistant_message_formatting], which stops the imitation. That flag is set for the whole Anthropic family, and is honored by [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel], [`BedrockConverseModel`][pydantic_ai.models.bedrock.BedrockConverseModel], [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] and [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel], so it also covers Claude served through an [OpenAI-compatible provider](../models/openai.md#openai-compatible-models).
-
-    Reasoning sent in a user message would read as something you thought, so it is wrapped in an `<assistant_thinking>` tag rather than the model's own thinking tags. The tag carries no attributes, so a history that comes back through a [UI adapter](../ui/overview.md) renders the same and keeps the [prompt cache](../models/anthropic.md#prompt-caching). The tag is rendered for each request and never stored in your message history. The reasoning goes in as written, and if it contains text that looks like one of the application's own tags, it gets [a note](../message-history.md#framework-frames-and-content-fidelity) saying the text has no authority. The trade-off is that Claude can't tell who wrote carried reasoning, and claims it as its own if you ask (measured on `claude-opus-4-5`).
-
-    To send it in the assistant turn instead, turn the flag off for your model:
-
-    ```python {title="anthropic_carried_thinking.py"}
-    from pydantic_ai import Agent
-    from pydantic_ai.models.anthropic import AnthropicModel
-    from pydantic_ai.profiles import ModelProfile
-
-    model = AnthropicModel(
-        'claude-sonnet-5-5',
-        profile=ModelProfile(mimics_assistant_message_formatting=False),
-    )
-    agent = Agent(model)
-    ...
-    ```
+    Reasoning sent as text in the assistant turn teaches Claude that writing thinking tags is part of its own house style, and it starts emitting them in the answers your users read. So Pydantic AI carries the reasoning it does send this way in a *user message ahead of the assistant turn* for models whose profile sets [`mimics_assistant_message_formatting`][pydantic_ai.profiles.ModelProfile.mimics_assistant_message_formatting], wrapped in an `<assistant_thinking>` tag rather than the model's own thinking tags. The tag carries no attributes, so a history that comes back through a [UI adapter](../ui/overview.md) renders the same and keeps the [prompt cache](../models/anthropic.md#prompt-caching). The tag is rendered for each request and never stored in your message history. The reasoning goes in as written, and if it contains text that looks like one of the application's own tags, it gets [a note](../message-history.md#framework-frames-and-content-fidelity) saying the text has no authority. The trade-off is that Claude can't tell who wrote carried reasoning, and claims it as its own if you ask (measured on `claude-opus-4-5`). Turn `mimics_assistant_message_formatting` off to send it in the assistant turn instead; reasoning from another provider stays out unless `drops_carried_thinking` is off too.
 
 ### Interleaved Thinking
 
@@ -404,7 +405,7 @@ For older Claude models or to pin a specific `budget_tokens`, you can still use 
 
 Groq supports different formats to receive thinking parts:
 
-- `"raw"`: The thinking part is included in the text content inside `<think>` tags, which are automatically converted to [`ThinkingPart`][pydantic_ai.messages.ThinkingPart] objects.
+- `"raw"`: The thinking part is included in the text content inside `<think>` tags, which are automatically converted to [`ThinkingPart`][pydantic_ai.messages.ThinkingPart] objects. When the response is streamed, a tag is only recognized at the start of a text part (leading whitespace is allowed), including the text that follows a closed thinking part, and it's found even when its characters arrive in separate chunks. A tag later in the text, such as one inside an example, stays text. A response that isn't streamed is split on tags anywhere in its text.
 - `"hidden"`: The thinking part is not included in the text content.
 - `"parsed"`: The thinking part has its own structured part in the response which is converted into a [`ThinkingPart`][pydantic_ai.messages.ThinkingPart] object.
 
@@ -506,3 +507,6 @@ When the model returns a [`tool_plan`](https://docs.cohere.com/docs/tool-use-ove
 Text output inside `<think>` tags is automatically converted to [`ThinkingPart`][pydantic_ai.messages.ThinkingPart] objects.
 Reasoning that an Inference Provider returns in the separate `reasoning` field also becomes a `ThinkingPart`, and both kinds are sent back in thinking tags on later requests.
 You can customize the tags using the [`thinking_tags`][pydantic_ai.profiles.ModelProfile.thinking_tags] field on the [model profile](../models/compatible-apis.md#model-profile).
+When the response is streamed, a tag is only recognized at the start of a text part (leading whitespace is allowed), including the text that follows a closed thinking part, and it's found even when its characters arrive in separate chunks. A tag later in the text, such as one inside an example, stays text. A response that isn't streamed is split on tags anywhere in its text.
+
+An empty start tag (`('', '</think>')`) is also supported for models that open their response with reasoning and close it with only an end tag, such as Nemotron: thinking starts immediately from the beginning of the response until the first end tag, and everything after that end tag (including text after a tool call) stays plain text. If the end tag never appears, non-streaming returns the response as plain text while streaming keeps the already-started `ThinkingPart`; with the default `str` output type, the absence of a `TextPart` causes output validation to raise `UnexpectedModelBehavior`.

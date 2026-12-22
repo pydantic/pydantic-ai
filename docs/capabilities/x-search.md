@@ -8,7 +8,7 @@ The [`XSearch`][pydantic_ai.capabilities.XSearch] [capability](overview.md) give
 
 Unlike [Web Search](web-search.md) and [Web Fetch](web-fetch.md), there is no default non-xAI fallback: X search is only available natively on xAI models. If your agent is not running on an xAI model, set `fallback_subagent_model` explicitly to an xAI model that supports [`XSearchTool`][pydantic_ai.native_tools.XSearchTool], and search requests are delegated to that model as a subagent tool:
 
-```python {title="x_search.py" test="skip" lint="skip"}
+```python {title="x_search.py" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import XSearch
 
@@ -29,4 +29,4 @@ The subagent's requests and tokens count toward the agent run's usage and its [u
     `None` omits the tool for that request only when no `fallback_subagent_model` is set. With a `fallback_subagent_model`, the subagent tool is offered to the model whenever the factory returns `None` — even on a model that supports [`XSearchTool`][pydantic_ai.native_tools.XSearchTool] natively — and calling it raises [`UserError`][pydantic_ai.exceptions.UserError] rather than searching X with default settings.
 
 !!! note "Durable execution with Temporal"
-    The `fallback_subagent_model` subagent's tool call runs inside a Temporal activity, so a `native=` factory resolved there receives the limited [`TemporalRunContext`][pydantic_ai.durable_exec.temporal.TemporalRunContext]: reading `ctx.messages`, or any other field Temporal does not carry, raises a [`UserError`][pydantic_ai.exceptions.UserError]. `ctx.deps` does cross the boundary, so keep the factory reading `deps` only. See [Agent Run Context and Dependencies](../durable_execution/temporal.md#agent-run-context-and-dependencies) for the fields that are available. The activity's `ctx.usage` is a copy, so the subagent's usage stays in the activity: it is missing from the run's usage, and the run's later limit checks do not count it. [DBOS](../durable_execution/dbos.md) and [Prefect](../durable_execution/prefect.md) pass the live `RunContext` and are unaffected.
+    The `fallback_subagent_model` subagent's tool call runs inside a Temporal activity, so a `native=` factory resolved there receives the limited [`TemporalRunContext`][pydantic_ai.durable_exec.temporal.TemporalRunContext]: reading `ctx.messages`, or any other field Temporal does not carry, raises a [`UserError`][pydantic_ai.exceptions.UserError]. `ctx.deps` does cross the boundary, so keep the factory reading `deps` only. See [Agent Run Context and Dependencies](../harness/temporal.md#agent-run-context-and-dependencies) for the fields that are available. The activity's `ctx.usage` is a copy, so the subagent's usage stays in the activity: it is missing from the run's usage, and the run's later limit checks do not count it. [DBOS](../harness/dbos.md) and [Prefect](../harness/prefect.md) pass the live `RunContext` and are unaffected.

@@ -2,8 +2,6 @@
 
 Convert images in a format the model rejects, such as HEIC, AVIF, BMP, TIFF, or GIF, into JPEG or PNG before each request, so the model reads the image itself instead of the request failing or the image being dropped. Use it on an agent that accepts photos or screenshots from users, or tools that return images, when the model behind it takes only a few image types.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](../../../../docs/harness/index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Convert Files: send each image in a type the model reads
@@ -118,13 +116,15 @@ History sends the original image on every turn, so converted images are kept in 
 
 ## Telemetry
 
-Each conversion emits a `convert_file` span through `ctx.tracer` with these attributes:
+Each conversion emits a `convert_file` span with these attributes:
 
-- `convert_files.source_media_type` and `convert_files.target_media_type`
-- `convert_files.source_bytes` and `convert_files.target_bytes`
-- `convert_files.cache_hit`: `True` when the converted image came from the cache
+- `pydantic_ai.convert_files.source_media_type` and `pydantic_ai.convert_files.target_media_type`
+- `pydantic_ai.convert_files.source_bytes` and `pydantic_ai.convert_files.target_bytes`
+- `pydantic_ai.convert_files.cache_hit`: `True` when the converted image came from the cache
+- `pydantic_ai.convert_files.outcome`: `converted`, or `failed` when the image could not be converted
+- `pydantic_ai.convert_files.error`: why a conversion failed, only when `trace_include_content` is enabled
 
-A failed conversion records the exception on the span and sends the original. The span holds no image content, including when `trace_include_content` is enabled. An image that needs no conversion emits no span.
+A failed conversion sends the original, so its span is not marked as an error. The span holds no image content, including when `trace_include_content` is enabled. An image that needs no conversion emits no span.
 
 ## Durable execution
 

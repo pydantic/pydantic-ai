@@ -21,7 +21,12 @@ from pydantic_ai.profiles.deepseek import deepseek_model_profile
 from pydantic_ai.profiles.grok import grok_model_profile
 from pydantic_ai.profiles.meta import meta_model_profile
 from pydantic_ai.profiles.mistral import mistral_model_profile
-from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer, OpenAIModelProfile, openai_model_profile
+from pydantic_ai.profiles.openai import (
+    _GPT_6_2_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+    OpenAIJsonSchemaTransformer,
+    OpenAIModelProfile,
+    openai_model_profile,
+)
 
 if TYPE_CHECKING:
     from pydantic_ai.realtime import RealtimeModelProfile
@@ -180,6 +185,12 @@ class AzureProvider(_OpenAISDKProvider):
             # single honest boundary to record. Users pass `retention=` to `prompt_cache_outlook`.
             # https://learn.microsoft.com/en-us/azure/ai-services/openai/how-to/prompt-caching
             base = openai_model_profile(model_name)
+            # A `system` message after a tool result is accepted, kept in place (the prompt-cache hit reaches
+            # past it) and followed on Azure OpenAI's Chat Completions and Responses APIs (checked live with
+            # `gpt-6-luna` and `gpt-6.1-sol` through the v1 API, 2026-11-24).
+            # Except a model whose own profile turns the role off for `<system>` blocks, such as GPT-6.1 Sol.
+            if base.get('supports_inline_system_prompts') is not False:
+                base = merge_profile(base, ModelProfile(supports_inline_system_prompts=True))
             # Azure OpenAI serves the Responses API's `/responses/compact` endpoint for OpenAI models, like OpenAI.
             # https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/responses
             base = merge_profile(
@@ -187,6 +198,13 @@ class AzureProvider(_OpenAISDKProvider):
                 ModelProfile(
                     supports_compaction_on_demand=True,
                     compaction_instructions='system_prompt',
+                ),
+                # `gpt-6.2-sol` and `gpt-6.2-astra` read the top-level `instructions` after the conversation and
+                # never cache them on Azure OpenAI either, while leading input messages are cached (measured on
+                # `gpt-6.2-sol`: https://github.com/pydantic/pydantic-ai/issues/13923). Like OpenAI, this matches
+                # the deployment name, so a deployment named differently from its model opts in with `profile=`.
+                OpenAIModelProfile(
+                    openai_responses_stable_instructions_as_input=model_name.startswith(_GPT_6_2_MODEL_PREFIXES)
                 ),
             )
 

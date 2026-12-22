@@ -2,8 +2,8 @@
 
 These are offline tests with `FunctionModel` rather than recorded requests to providers: which errors are retried,
 how long the agent waits between attempts and what each attempt records doesn't depend on the provider, and a
-scripted model can fail on cue with the normalized errors every model raises. The waits are recorded through
-`Agent.using_sleep` rather than slept.
+scripted model can fail on cue with the normalized errors every model raises. Custom waits are recorded through
+`Agent.using_sleep` rather than slept; the tests that exercise the default sleep intercept `anyio.sleep` instead.
 """
 
 from __future__ import annotations
@@ -11,13 +11,13 @@ from __future__ import annotations
 import inspect
 import warnings
 from collections.abc import AsyncIterator, Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import anyio
 import pytest
 
-from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart, _agent_graph
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     TRANSIENT_MODEL_ERRORS,
@@ -99,6 +99,17 @@ def _recorded_sleeps() -> Generator[list[float]]:
         yield delays
 
 
+@pytest.fixture
+def stock_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    delays: list[float] = []
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr(anyio, 'sleep', sleep)
+    return delays
+
+
 def _kinds(attempts: Sequence[ModelRequestAttempt] | None) -> list[tuple[str, str, str | None, float | None]]:
     return [(a.model_name, a.kind, (a.error or '').split(':')[0] or None, a.retry_after) for a in attempts or []]
 
@@ -136,6 +147,24 @@ async def test_gives_up_after_max_attempts():
 
     assert answered == ['primary'] * 4
     assert len(delays) == 3
+
+
+@pytest.mark.parametrize('custom_sleep', [False, True], ids=['default sleep', 'custom sleep'])
+async def test_only_skips_default_sleep_at_the_graph_attempt_limit(
+    monkeypatch: pytest.MonkeyPatch, stock_sleeps: list[float], custom_sleep: bool
+):
+    monkeypatch.setattr(_agent_graph, 'MAX_MODEL_REQUEST_ATTEMPTS', 3)
+    answered: list[str] = []
+    primary = _flaky('primary', [ModelOverloadedError('primary', 'overloaded', retry_after=1)] * 2, answered)
+    fallback = _flaky('fallback', [ModelOverloadedError('fallback', 'overloaded', retry_after=1)], answered)
+    agent = Agent(primary, capabilities=[ModelFallback(fallback), RetryOnModelErrors(max_attempts=2)])
+
+    sleep = _recorded_sleeps() if custom_sleep else nullcontext(stock_sleeps)
+    with sleep as delays, pytest.raises(UserError, match='maximum of 3 times'):
+        await agent.run('x')
+
+    assert answered == ['primary', 'primary', 'fallback']
+    assert delays == ([1, 1] if custom_sleep else [1])
 
 
 async def test_counts_attempts_at_a_wrapped_model():
@@ -625,6 +654,70 @@ async def test_each_fallback_model_gets_its_own_budget(retry_first: bool):
     assert len(delays) == 2
 
 
+async def test_each_pass_gets_a_fresh_budget_on_a_one_model_chain():
+    """A `ModelFallback` pass that starts over on the model the last pass ended on retries it `max_attempts` times."""
+    answered: list[str] = []
+    model = _flaky('primary', [_http_error(ModelUnavailableError, 'primary')] * 10, answered)
+    agent = Agent(
+        model,
+        capabilities=[
+            ModelFallback(model, passes=2, initial_delay=0),
+            RetryOnModelErrors(max_attempts=3, initial_delay=0),
+        ],
+    )
+    with _recorded_sleeps() as delays, pytest.raises(FallbackExceptionGroup) as exc_info:
+        await agent.run('x')
+    assert answered == ['primary'] * 6
+    assert [kind for _, kind, _, _ in _kinds(exc_info.value.attempts)] == ['retry', 'retry', 'fallback'] * 2
+    # Two retries in each pass, and the wait between the passes.
+    assert len(delays) == 5
+
+
+async def test_each_pass_gets_a_fresh_budget_on_a_multi_model_chain():
+    """Every model in a later pass is retried `max_attempts` times again."""
+    answered: list[str] = []
+    primary = _flaky('primary', [_http_error(ModelUnavailableError, 'primary')] * 10, answered)
+    backup = _flaky('backup', [_http_error(ModelUnavailableError, 'backup')] * 10, answered)
+    agent = Agent(
+        primary,
+        capabilities=[
+            ModelFallback(backup, passes=2, initial_delay=0),
+            RetryOnModelErrors(max_attempts=2, initial_delay=0),
+        ],
+    )
+    with _recorded_sleeps(), pytest.raises(FallbackExceptionGroup):
+        await agent.run('x')
+    assert answered == ['primary', 'primary', 'backup', 'backup'] * 2
+
+
+async def test_each_pass_gets_a_fresh_request_deadline(monkeypatch: pytest.MonkeyPatch):
+    """A pass that starts over on the model the last pass ended on is sent the whole `request_timeout` again.
+
+    Each attempt moves the event loop's clock forward by 4s rather than taking that long.
+    """
+    clock = Clock()
+    clock.install(monkeypatch)
+    timeouts: list[float | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        timeouts.append((info.model_settings or {}).get('request_timeout'))
+        clock.advance(4)
+        raise _http_error(ModelUnavailableError, 'primary')
+
+    model = FunctionModel(respond, model_name='primary')
+    agent = Agent(
+        model,
+        model_settings={'request_timeout': 10},
+        capabilities=[
+            ModelFallback(model, passes=2, initial_delay=0),
+            RetryOnModelErrors(max_attempts=3, initial_delay=0),
+        ],
+    )
+    with _recorded_sleeps(), pytest.raises(FallbackExceptionGroup):
+        await agent.run('x')
+    assert [round(timeout or 0) for timeout in timeouts] == [10, 6, 2, 10, 6, 2]
+
+
 async def test_an_error_not_retried_falls_back_at_once():
     """An error `retry_on` doesn't cover, or one the provider says not to retry, moves on to the next model."""
     answered: list[str] = []
@@ -673,6 +766,29 @@ async def test_a_hook_retrying_the_same_model_records_a_retry():
     assert _kinds(result.response.failed_attempts) == snapshot([('primary', 'retry', 'ModelAPIError', None)])
 
 
+async def test_a_hook_moving_to_the_same_model_shares_the_budget():
+    """Only a new `ModelFallback` pass starts a fresh budget at the same model, not any hook that names it."""
+    answered: list[str] = []
+    moved: list[int] = []
+
+    async def move_once(
+        ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
+    ) -> ModelResponse:
+        if moved:
+            raise error
+        moved.append(request_context.attempt)
+        raise RetryModelRequest(request_context.model)
+
+    hooks = Hooks()
+    hooks.on.model_request_error(move_once)
+    model = _flaky('primary', [_http_error(ModelUnavailableError, 'primary')] * 10, answered)
+    agent = Agent(model, capabilities=[hooks, RetryOnModelErrors(max_attempts=3, initial_delay=0)])
+    with _recorded_sleeps(), pytest.raises(ModelUnavailableError):
+        await agent.run('x')
+    # Three attempts, then the hook's one more, which has no attempts left to retry it.
+    assert (answered, moved) == (['primary'] * 4, [3])
+
+
 # --- Response handlers ---
 
 
@@ -706,6 +822,27 @@ async def test_retries_a_rejected_response():
     )
     # The rejected response was billed, so it counts towards the run's usage.
     assert (result.usage.input_tokens, result.usage.output_tokens, result.usage.requests) == (20, 10, 1)
+
+
+async def test_does_not_wait_after_rejecting_the_last_graph_attempt(
+    monkeypatch: pytest.MonkeyPatch, stock_sleeps: list[float]
+):
+    monkeypatch.setattr(_agent_graph, 'MAX_MODEL_REQUEST_ATTEMPTS', 3)
+    answered: list[str] = []
+    agent = Agent(
+        _answers('primary', ['nope', 'nope'], answered),
+        capabilities=[
+            ModelFallback(_answers('fallback', ['nope'], answered), fallback_on=_is_refusal),
+            RetryOnModelErrors(retry_on=_is_refusal, max_attempts=2, max_delay=1),
+        ],
+    )
+
+    with pytest.raises(UserError, match='maximum of 3 times'):
+        await agent.run('x')
+
+    assert answered == ['primary', 'primary', 'fallback']
+    assert len(stock_sleeps) == 1
+    assert 0.5 <= stock_sleeps[0] <= 1
 
 
 async def test_accepts_the_last_rejected_response():

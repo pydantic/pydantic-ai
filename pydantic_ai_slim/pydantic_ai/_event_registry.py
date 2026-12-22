@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import sys
 import warnings
 import weakref
 from collections.abc import Callable, Mapping
-from types import GenericAlias
+from types import GenericAlias, ModuleType
 from typing import Any, Generic, TypeVar, cast, overload
 
 import pydantic
@@ -34,7 +35,13 @@ RESERVED_EVENT_TAGS = frozenset({_UNKNOWN_TAG})
 
 _registry_version = 0
 
-_EventClassT = TypeVar('_EventClassT')
+_host_modules: weakref.WeakValueDictionary[str, ModuleType] = weakref.WeakValueDictionary()
+"""The modules that classes registered on the host, and their bases, were defined in: see `_canonicalizing_schema`.
+
+Held weakly, so a module whose classes are registered and then dropped, as capability creation does, isn't kept alive.
+"""
+
+_EventClassT = TypeVar('_EventClassT', bound=type)
 _DefaultT = TypeVar('_DefaultT')
 
 
@@ -56,6 +63,12 @@ class EventRegistry(dict[str, _EventClassT], Generic[_EventClassT]):
 
     def __setitem__(self, tag: str, event_cls: _EventClassT) -> None:
         super().__setitem__(tag, event_cls)
+        # A class first registered inside a sandbox belongs to that sandbox's module, which mustn't outlive it here.
+        if not keeps_canonical_registration():
+            for base in event_cls.__mro__:
+                # Some packages put a stand-in object in `sys.modules`, which may not take a weak reference.
+                if isinstance(module := sys.modules.get(base.__module__), ModuleType):
+                    _host_modules[base.__module__] = module
         _bump_registry_version()
 
     def __delitem__(self, tag: str) -> None:
@@ -421,14 +434,38 @@ def _canonicalizing_schema(handler: pydantic.GetCoreSchemaHandler, event_cls: ty
     while the registry keeps the host's. The copy is the same class by every meaning that matters
     here — same module, same qualname, same fields — so serializing it as the registered one is
     exact, and it's what lets both sides use the class they imported.
+
+    That side may not have imported the class's module at all. Pydantic resolves postponed annotations against
+    `sys.modules`, so when they don't resolve there, the schema is built again with the host's module put there.
+    A class that builds without it is left alone: its module can bind a name differently, such as a shadowed builtin.
     """
 
     def serialize(value: Any, serializer: pydantic_core.core_schema.SerializerFunctionWrapHandler) -> Any:
         return serializer(_canonicalize(value, event_cls))
 
+    try:
+        schema = handler.generate_schema(event_cls)
+    except pydantic.PydanticUndefinedAnnotation:
+        if not keeps_canonical_registration():
+            raise
+        missing = {
+            base.__module__: host_module
+            for base in event_cls.__mro__
+            if base.__module__ not in sys.modules and (host_module := _host_modules.get(base.__module__))
+        }
+        if not missing:
+            raise
+        sys.modules.update(missing)
+        try:
+            schema = handler.generate_schema(event_cls)
+        finally:
+            for name, module in missing.items():
+                # Defensive: leave an entry something else put there during the build.
+                if sys.modules.get(name) is module:  # pragma: no branch
+                    del sys.modules[name]
     return pydantic_core.core_schema.no_info_before_validator_function(
         lambda value: value,
-        handler.generate_schema(event_cls),
+        schema,
         serialization=pydantic_core.core_schema.wrap_serializer_function_ser_schema(serialize),
     )
 

@@ -719,6 +719,16 @@ class RealtimeConnection(ABC):
         return False
 
     @property
+    def _tools_answered_alone(self) -> frozenset[str]:
+        """The tools whose results each get a reply of their own, where `_answers_tool_calls_per_response` is `True`.
+
+        Gemini Live declares a `long_running` tool `NON_BLOCKING` in a session whose other calls block, and the result
+        of such a call cuts in on its own. A response whose calls are all to these tools is counted one reply per
+        result; a response with any other call in it is still answered once. Defaults to none.
+        """
+        return frozenset()
+
+    @property
     def _speech_spans_tool_calls(self) -> bool:
         """Whether the model's speech goes on through the tool calls it makes, rather than stopping at each one.
 

@@ -16,6 +16,19 @@ from typing import Annotated, Generic, Literal, Protocol, TypeVar, Union, get_ar
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
 
+__all__ = (
+    'Action',
+    'ChoicePreview',
+    'CloseMenu',
+    'Dialogs',
+    'FieldRow',
+    'FieldSource',
+    'ModelFieldSource',
+    'NOT_SET',
+    'Option',
+    'SettingsMenu',
+)
+
 _SettingsT = TypeVar('_SettingsT', bound=BaseModel)
 _ModelT = TypeVar('_ModelT', bound=BaseModel)
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
@@ -92,6 +105,22 @@ class FieldSource(Protocol):
     def reset(self, row: FieldRow) -> str:
         """Forget the override; return the message to show."""
         ...
+
+
+class ActionFieldSource:
+    """The refusals of a `FieldSource` whose rows are all actions: none takes typed text or resets."""
+
+    def problem(self, row: FieldRow, text: str) -> str | None:
+        """Every row is chosen, not typed."""
+        return f'{row.label} has no value to set; choose it instead.'
+
+    def apply(self, row: FieldRow, raw: str) -> str:
+        """Refuse typed text with `problem`."""
+        raise ValueError(self.problem(row, raw))
+
+    def reset(self, row: FieldRow) -> str:
+        """Refuse a reset with `problem`."""
+        raise ValueError(self.problem(row, ''))
 
 
 def first_error(exc: ValueError) -> str:
@@ -306,11 +335,16 @@ class SettingsMenu:
 
     source: FieldSource
     actions: Mapping[str, Action] = field(default_factory=dict[str, Action])
-    """Row key to what choosing that row does, instead of editing its value."""
+    """Row key to what choosing that row does, instead of editing its value.
+
+    Looked up each time a row is chosen, like `menus`.
+    """
     menus: 'Mapping[str, Callable[[], SettingsMenu]]' = field(default_factory=dict[str, 'Callable[[], SettingsMenu]'])
     """Row key to the menu choosing that row opens, built when it opens; leaving it returns to this one.
 
-    Read as this menu opens, so a row an action adds meanwhile opens its menu once this one opens again.
+    Looked up each time a row is chosen. A plain `dict` keeps the rows it was built with, so a row an action
+    adds meanwhile opens its menu once this menu is built again; any other `Mapping` that follows the rows,
+    computing its keys when read, gives that row its menu at once.
     """
     searchable: bool = True
     """Whether the terminal list can be filtered.

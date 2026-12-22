@@ -9,11 +9,13 @@ Mock transports use `localhost` base URLs, which VCR ignores.
 from __future__ import annotations as _annotations
 
 import json
+import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import Any, Literal, cast
+from typing import Any, Literal, NoReturn, cast
 
 import httpx2
 import pytest
@@ -34,11 +36,14 @@ from pydantic_ai import (
     ModelTimeoutError,
     ModelUnavailableError,
 )
+from pydantic_ai._model_errors import aws_credential_retrieval_errors
 from pydantic_ai.capabilities import ModelFallback
 from pydantic_ai.exceptions import UnsupportedSettingWarning
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models.batch import Batch, BatchRequest
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.usage import UsageLimits
 
 from ..conftest import gave_up_on, retrying_client, try_import
 
@@ -52,12 +57,19 @@ with try_import() as imports_successful:
         CredentialRetrievalError,
         EndpointConnectionError,
         EventStreamError,
+        HTTPClientError,
         MetadataRetrievalError,
         ReadTimeoutError,
     )
     from cohere import AsyncClientV2
+    from google.auth.exceptions import (
+        ReauthFailError as GoogleAuthReauthFailError,
+        RefreshError as GoogleAuthRefreshError,
+        TransportError as GoogleAuthTransportError,
+    )
     from google.genai import Client as GoogleClient
     from google.genai.types import HttpOptions, HttpRetryOptions
+    from google.oauth2.credentials import Credentials as GoogleCredentials
     from groq import AsyncGroq
     from huggingface_hub import AsyncInferenceClient
     from huggingface_hub.errors import HfHubHTTPError
@@ -79,6 +91,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.cohere import CohereProvider
     from pydantic_ai.providers.google import GoogleProvider
+    from pydantic_ai.providers.google_cloud import GoogleCloudProvider
     from pydantic_ai.providers.groq import GroqProvider
     from pydantic_ai.providers.huggingface import HuggingFaceProvider
     from pydantic_ai.providers.mistral import MistralProvider
@@ -224,6 +237,38 @@ def _google(handler: Handler) -> Model:
     )
 
 
+def _legacy_google(handler: Handler) -> Model:
+    """`_google` on a deprecated legacy `httpx.AsyncClient`, whose errors `google.genai` lets through unwrapped."""
+    client = GoogleClient(
+        api_key='test',
+        http_options=HttpOptions(
+            base_url='http://localhost',
+            httpx_async_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            # `google.genai` retries a transport error, waiting out its backoff, unless told to try once.
+            retry_options=HttpRetryOptions(attempts=1),
+        ),
+    )
+    return GoogleModel('gemini-2.5-flash', provider=GoogleProvider(client=client))
+
+
+def _legacy_openai_client(handler: Handler) -> AsyncOpenAI:
+    """An `openai` client on a deprecated legacy `httpx.AsyncClient`, which `openai` takes at runtime only."""
+    return AsyncOpenAI(
+        api_key='test',
+        base_url='http://localhost/v1',
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),  # pyright: ignore[reportArgumentType]
+    )
+
+
+def _legacy_openai(handler: Handler) -> Model:
+    return OpenAIChatModel('gpt-5.2', provider=OpenAIProvider(openai_client=_legacy_openai_client(handler)))
+
+
+def _legacy_openai_responses(handler: Handler) -> Model:
+    return OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(openai_client=_legacy_openai_client(handler)))
+
+
 def _google_interactions(handler: Handler | httpx2.AsyncClient) -> Model:
     if isinstance(handler, httpx2.AsyncClient):
         return GoogleInteractionsModel(
@@ -306,6 +351,11 @@ def _raise(kind: Literal['connect', 'timeout', 'pool']) -> Handler:
     return handler
 
 
+def _reject_header(request: httpx2.Request) -> NoReturn:
+    """What the HTTP client raises for a header value it can't send, echoing the value, as for a key with a trailing newline."""
+    raise httpx2.LocalProtocolError("Illegal header value b'Bearer sk-SECRET-KEY-1234\\n'")
+
+
 class _ErrorBodyBreakingOff(httpx2.AsyncByteStream):
     def __init__(self, kind: Literal['protocol', 'timeout']) -> None:
         self.kind = kind
@@ -313,6 +363,20 @@ class _ErrorBodyBreakingOff(httpx2.AsyncByteStream):
     async def __aiter__(self) -> AsyncIterator[bytes]:
         yield b'{"error": {"mess'
         raise (httpx2.RemoteProtocolError if self.kind == 'protocol' else httpx2.ReadTimeout)('failed')
+
+
+def _legacy_body_breaking_off(first_chunk: bytes, error: Exception) -> httpx.AsyncByteStream:
+    """A legacy `httpx` response body that breaks off with `error` after its first chunk.
+
+    The class is defined on call, as legacy `httpx` is only importable with the provider SDKs.
+    """
+
+    class BreakingOff(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield first_chunk
+            raise error
+
+    return BreakingOff()
 
 
 def _error_body_breaking_off(kind: Literal['protocol', 'timeout']) -> Handler:
@@ -323,6 +387,10 @@ def _error_body_breaking_off(kind: Literal['protocol', 'timeout']) -> Handler:
     """
 
     def handler(request: Any) -> Any:
+        if isinstance(request, httpx.Request):
+            error = (httpx.RemoteProtocolError if kind == 'protocol' else httpx.ReadTimeout)('failed')
+            stream = _legacy_body_breaking_off(b'{"error": {"mess', error)
+            return httpx.Response(503, headers={'content-type': 'application/json'}, stream=stream)
         return httpx2.Response(503, headers={'content-type': 'application/json'}, stream=_ErrorBodyBreakingOff(kind))
 
     return handler
@@ -1503,6 +1571,13 @@ CASES = [
         stream=True,
     ),
     Case(
+        id='mistral-echoed-header-value-redacted',
+        model=_mistral,
+        handler=_reject_header,
+        categories={ModelConnectionError},
+        attrs={'message': "Illegal header value '[redacted]'"},
+    ),
+    Case(
         id='mistral-rate-limit',
         model=_mistral,
         handler=_json(429, {'object': 'error', 'message': 'Requests rate limit exceeded', 'type': 'rate_limited'}),
@@ -2667,6 +2742,13 @@ CASES.extend(
             attrs={'phase': 'connect'},
         ),
         Case(
+            id='google-interactions-echoed-header-value-redacted',
+            model=_google_interactions,
+            handler=_reject_header,
+            categories={ModelConnectionError},
+            attrs={'message': "Illegal header value '[redacted]'"},
+        ),
+        Case(
             id='google-interactions-timeout',
             model=_google_interactions,
             handler=_raise('timeout'),
@@ -2697,6 +2779,64 @@ CASES.extend(
 )
 
 
+_LEGACY_GOOGLE_TRANSPORT_ERRORS: list[tuple[Literal['connect', 'timeout'], set[type[ModelAPIError]], str]] = [
+    ('connect', {ModelConnectionError}, 'connect'),
+    ('timeout', {ModelConnectionError, ModelTimeoutError}, 'read'),
+]
+_LEGACY_ERROR_BODY_BREAKING_OFF: list[tuple[Literal['protocol', 'timeout'], set[type[ModelAPIError]]]] = [
+    ('protocol', {ModelConnectionError}),
+    ('timeout', {ModelConnectionError, ModelTimeoutError}),
+]
+
+# A deprecated legacy `httpx.AsyncClient` raises its own errors, which these SDKs let through unwrapped as they do
+# `httpx2`'s: a status a retrying transport gave up on, and, on Google, a connection error or a timeout. On `openai`,
+# a legacy connection error is wrapped in its `APIConnectionError`, except while it reads a streamed error's body.
+CASES.extend(
+    [
+        *(
+            Case(
+                id=f'{name}-legacy-transport-gave-up-rate-limit{"-stream" if stream else ""}',
+                model=model,
+                handler=_gave_up(429, headers={'retry-after': '3'}),
+                categories={ModelHTTPError, ModelRateLimitError},
+                attrs={'status_code': 429, 'retry_after': 3.0},
+                stream=stream,
+            )
+            for name, model in [
+                ('google', _legacy_google),
+                ('openai', _legacy_openai),
+                ('openai-responses', _legacy_openai_responses),
+            ]
+            for stream in (False, True)
+        ),
+        *(
+            Case(
+                id=f'google-legacy-{kind}{"-stream" if stream else ""}',
+                model=_legacy_google,
+                handler=_raise(kind),
+                categories=categories,
+                attrs={'phase': phase},
+                stream=stream,
+            )
+            for kind, categories, phase in _LEGACY_GOOGLE_TRANSPORT_ERRORS
+            for stream in (False, True)
+        ),
+        *(
+            Case(
+                id=f'{name}-legacy-stream-error-body-{kind}',
+                model=model,
+                handler=_error_body_breaking_off(kind),
+                categories=categories,
+                attrs={'phase': 'read', 'message': 'failed'},
+                stream=True,
+            )
+            for name, model in [('openai', _legacy_openai), ('openai-responses', _legacy_openai_responses)]
+            for kind, categories in _LEGACY_ERROR_BODY_BREAKING_OFF
+        ),
+    ]
+)
+
+
 @pytest.mark.parametrize('case', CASES, ids=[case.id for case in CASES])
 async def test_http_provider_error_category(allow_model_requests: None, case: Case):
     agent = Agent(case.model(case.handler))
@@ -2712,6 +2852,65 @@ async def test_http_provider_error_category(allow_model_requests: None, case: Ca
     for attr, expected in case.attrs.items():
         assert getattr(exc, attr) == expected, attr
     assert (exc.__cause__ is not None) == case.has_cause
+
+
+_LEGACY_GOOGLE_ERRORS = [
+    pytest.param(_gave_up(429), ModelRateLimitError, 'HTTPStatusError', id='gave-up-rate-limit'),
+    pytest.param(_raise('connect'), ModelConnectionError, 'ConnectError', id='connect'),
+    pytest.param(_raise('timeout'), ModelTimeoutError, 'ReadTimeout', id='timeout'),
+]
+"""Each with the legacy `httpx` error it causes, by name: legacy `httpx` is only importable with the provider SDKs."""
+
+
+@pytest.mark.parametrize(('handler', 'expected', 'cause'), _LEGACY_GOOGLE_ERRORS)
+async def test_google_legacy_client_count_tokens_error_category(
+    allow_model_requests: None, handler: Handler, expected: type[ModelAPIError], cause: str
+):
+    """`count_tokens` maps a legacy `httpx.AsyncClient`'s errors like a request does."""
+    with pytest.raises(ModelAPIError) as exc_info:
+        await _legacy_google(handler).count_tokens(
+            [ModelRequest.user_text_prompt('hello')], None, ModelRequestParameters()
+        )
+
+    assert isinstance(exc_info.value, expected)
+    assert isinstance(exc_info.value, ModelTimeoutError) == (expected is ModelTimeoutError)
+    assert isinstance(exc_info.value.__cause__, getattr(httpx, cause))
+
+
+async def test_google_legacy_client_error_mid_stream(allow_model_requests: None):
+    """A legacy transport error raised while the streamed body is read is mapped too, not only on opening it."""
+
+    chunk = {'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'Hel'}]}, 'index': 0}]}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        stream = _legacy_body_breaking_off(f'data: {json.dumps(chunk)}\r\n\r\n'.encode(), httpx.ReadError('reset'))
+        return httpx.Response(200, headers={'content-type': 'text/event-stream'}, stream=stream)
+
+    with pytest.raises(ModelConnectionError) as exc_info:
+        async with Agent(_legacy_google(handler)).run_stream('hello') as result:
+            await result.get_output()
+
+    assert isinstance(exc_info.value.__cause__, httpx.ReadError)
+
+
+@pytest.mark.parametrize('model', [_legacy_google, _legacy_openai_responses], ids=['google', 'openai-responses'])
+async def test_legacy_client_batch_status_error_category(allow_model_requests: None, model: Callable[[Handler], Model]):
+    """Checking on a batch maps a status a legacy client's retrying transport gave up on like a request does."""
+    batch_model = model(_gave_up(429))
+    request = BatchRequest(custom_id='item', messages=[ModelRequest.user_text_prompt('hello')])
+    batch = Batch(
+        id='batches/item',
+        model_name=batch_model.model_name,
+        provider_name=batch_model.system,
+        group=(await batch_model.batch_encode(request)).group,
+        status='in_progress',
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        request_count=1,
+    )
+    with pytest.raises(ModelRateLimitError) as exc_info:
+        await batch_model.batch_status(batch)
+
+    assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
 
 
 _TRANSPORT_CLASSIFIED_MODELS: tuple[Callable[[Handler], Model], ...] = (
@@ -2997,6 +3196,15 @@ async def test_compaction_transport_gave_up_status_error_category(
     assert _error_summary(gave_up_error) == _error_summary(sdk_error)
 
 
+async def test_compaction_legacy_client_gave_up_status_error_category(allow_model_requests: None):
+    """Compaction maps a status a legacy client's retrying transport gave up on like a request does."""
+    with pytest.raises(ModelRateLimitError) as exc_info:
+        await _compact(_legacy_openai_responses(_gave_up(429, headers={'retry-after': '3'})))
+
+    assert exc_info.value.retry_after == 3.0
+    assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
+
+
 @pytest.mark.parametrize(
     ('make_model', 'status_code', 'body', 'categories', 'retry_after'),
     [
@@ -3239,6 +3447,12 @@ def _bedrock_error(
             id='connection',
         ),
         pytest.param(
+            lambda: HTTPClientError(error=ValueError("Invalid header value b'Bearer sk-SECRET-KEY-1234\\n'")),
+            {ModelConnectionError},
+            {'message': "An HTTP Client raised an unhandled exception: Invalid header value '[redacted]'"},
+            id='echoed-header-value-redacted',
+        ),
+        pytest.param(
             lambda: CredentialRetrievalError(provider='container-role', error_msg='response body'),
             {ModelConnectionError},
             {'phase': None, 'message': 'Failed to retrieve AWS credentials (`CredentialRetrievalError`)'},
@@ -3268,6 +3482,107 @@ async def test_bedrock_error_category(
     assert {cls for cls in _CATEGORIES if isinstance(exc, cls)} == categories
     for attr, expected in attrs.items():
         assert getattr(exc, attr) == expected, attr
+    assert exc.__cause__ is error
+
+
+def test_aws_credential_retrieval_errors_does_not_import_botocore(monkeypatch: pytest.MonkeyPatch):
+    """Model adapters call this in `except` clauses on the event loop, where a first `botocore` import would block.
+
+    Not a VCR test: no request is involved.
+    """
+    monkeypatch.delitem(sys.modules, 'botocore.exceptions')
+
+    assert aws_credential_retrieval_errors() == ()
+    assert 'botocore.exceptions' not in sys.modules
+
+
+_GOOGLE_PERMANENT_REFRESH: set[type[ModelAPIError]] = {ModelRequestRejectedError, ModelAuthenticationError}
+"""A permanent credential failure is a rejected authentication, with no HTTP status."""
+
+
+def _google_refresh_from_transport() -> GoogleAuthRefreshError:
+    """A `RefreshError` wrapping a transport failure as its cause, as Compute Engine credentials raise it."""
+    try:
+        raise GoogleAuthTransportError('metadata server unreachable')
+    except GoogleAuthTransportError as transport_error:
+        try:
+            raise GoogleAuthRefreshError(transport_error) from transport_error
+        except GoogleAuthRefreshError as refresh_error:
+            return refresh_error
+
+
+@pytest.mark.parametrize(
+    ('make_error', 'categories'),
+    [
+        pytest.param(
+            lambda: GoogleAuthTransportError('token endpoint unreachable'),
+            {ModelConnectionError},
+            id='transport',
+        ),
+        pytest.param(
+            lambda: GoogleAuthRefreshError('token endpoint unreachable', retryable=True),
+            {ModelConnectionError},
+            id='refresh-retryable',
+        ),
+        pytest.param(
+            _google_refresh_from_transport,
+            {ModelConnectionError},
+            id='refresh-from-transport',
+        ),
+        pytest.param(
+            lambda: GoogleAuthRefreshError('missing token file'),
+            _GOOGLE_PERMANENT_REFRESH,
+            id='refresh-permanent',
+        ),
+        pytest.param(
+            lambda: GoogleAuthReauthFailError('run `gcloud auth application-default login`'),
+            _GOOGLE_PERMANENT_REFRESH,
+            id='reauth-permanent',
+        ),
+    ],
+)
+@pytest.mark.parametrize('mode', ['request', 'stream', 'count_tokens'])
+async def test_google_credential_refresh_error_category(
+    allow_model_requests: None,
+    make_error: Callable[[], GoogleAuthTransportError | GoogleAuthRefreshError],
+    categories: set[type[ModelAPIError]],
+    mode: str,
+):
+    """A failed Google credential refresh raises its `ModelAPIError` category, not google-auth's own error (#17379).
+
+    The errors are built in the test, not at collection, so the module can be collected without `google-auth`.
+    `google.genai` refreshes credentials before sending, so no request is made.
+    """
+    error = make_error()
+
+    class FailingCredentials(GoogleCredentials):
+        def refresh(self, request: object) -> None:
+            raise error
+
+    credentials = FailingCredentials(
+        token=None,
+        refresh_token='refresh-token',
+        token_uri='http://127.0.0.1:9/token',
+        client_id='client-id',
+        client_secret='client-secret',
+    )
+    provider = GoogleCloudProvider(credentials=credentials, project='test-project', location='us-central1')
+    model = GoogleModel('gemini-2.5-flash', provider=provider)
+
+    with pytest.raises(ModelAPIError) as exc_info:
+        if mode == 'stream':
+            async with Agent(model).run_stream('hello'):
+                pass  # pragma: no cover
+        elif mode == 'count_tokens':
+            await Agent(model).run(
+                'hello', usage_limits=UsageLimits(input_tokens_limit=100, count_tokens_before_request=True)
+            )
+        else:
+            await Agent(model).run('hello')
+
+    exc = exc_info.value
+    assert {cls for cls in _CATEGORIES if isinstance(exc, cls)} == categories
+    assert exc.message == f'Failed to retrieve Google credentials (`{type(error).__name__}`)'
     assert exc.__cause__ is error
 
 
