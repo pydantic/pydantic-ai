@@ -1413,7 +1413,7 @@ async def test_steering_a_cancelled_run_took_off_its_queue_reaches_the_next_prom
             return node
 
     capability: AbstractCapability[None] = GateRedirect() if gate == 'before_node_run' else ProcessHistory(block_second)
-    agent = Agent(FunctionModel(stream_function=respond), capabilities=[capability])
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None), capabilities=[capability])
     steered: list[bool] = []
 
     async def observe(event: AgentStreamEvent) -> None:
