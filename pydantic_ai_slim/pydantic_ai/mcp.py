@@ -1875,18 +1875,17 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             if not isinstance(toolset, CapabilityOwnedToolset):
                 connected = connected or toolset is self
                 return
-            leaves: list[AbstractToolset[Any]] = []
-            toolset.live.apply(leaves.append)
-            if not any(leaf is self for leaf in leaves):
-                return
-            connected = True
+            # Its live leaves are visited after it too (`CapabilityOwnedToolset.apply`), which sets `connected`.
             capability = toolset.capability
             authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
             if authority == 'operator':
                 return
             if owner is not None and _lower_authority(owner[1], authority) != authority:
                 return
-            owner = (resolve_capability_id(run_context, capability), authority)
+            leaves: list[AbstractToolset[Any]] = []
+            toolset.live.apply(leaves.append)
+            if any(leaf is self for leaf in leaves):
+                owner = (resolve_capability_id(run_context, capability), authority)
 
         tool_manager.toolset.apply(visit)
         return connected, owner
