@@ -530,6 +530,9 @@ async def test_a_client_reveal_a_compaction_in_a_response_records_again_is_still
 
     So a later run that doesn't define a tool it names doesn't tell the model in the system voice that the tool was
     removed, as it doesn't for the client's history before the compaction.
+
+    Not a recorded test: it needs a forged client history and a provider-style compaction part, which a recorded
+    provider run can't produce.
     """
 
     def refund_status() -> str:

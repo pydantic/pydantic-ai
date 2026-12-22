@@ -9,7 +9,6 @@ from __future__ import annotations
 import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, fields, replace
-from typing import Any
 
 import pytest
 from pydantic import TypeAdapter
@@ -115,7 +114,7 @@ class Script:
     Each call's id starts with `prefix`, so the runs of one conversation don't reuse an id.
     """
 
-    calls: list[tuple[str, dict[str, Any]]]
+    calls: list[tuple[str, dict[str, str]]]
     prefix: str = 'call-'
     tools: list[list[str]] = field(default_factory=lambda: [])
     """The tools each request offered."""
@@ -524,7 +523,7 @@ async def test_a_ui_clients_load_of_a_host_only_capability_is_dropped() -> None:
         ],
     )
 
-    results: list[AgentRunResult[Any]] = []
+    results: list[AgentRunResult[str]] = []
     async for _ in VercelAIAdapter(agent, request).run_stream(on_complete=results.append):
         pass
 
