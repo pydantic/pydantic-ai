@@ -61,9 +61,11 @@ from ...native_tools import (
 )
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ...profiles.google import (
+    _IGNORED_SAMPLING_PARAMS,  # pyright: ignore[reportPrivateUsage]
     _OFFICE_DOCUMENT_MEDIA_TYPES,  # pyright: ignore[reportPrivateUsage]
     GoogleModelProfile,
     _google_cloud_rejects_office_documents,  # pyright: ignore[reportPrivateUsage]
+    _with_google_cloud_sampling_params,  # pyright: ignore[reportPrivateUsage]
     google_interactions_model_profile,
 )
 from ...providers import Provider, infer_provider
@@ -155,6 +157,7 @@ class GoogleInteractionsModelSettings(ModelSettings, total=False):
 
     Sampling settings unsupported by this API (`top_k`, penalties, `logit_bias` and
     `parallel_tool_calls`) are ignored, and so is `max_retries`: the SDK has no per-request retry option.
+    On the models `google_ignores_sampling_params` covers, `temperature` and `top_p` are ignored too.
     Explicit caching and token counting are unavailable.
     Models that use thinking budgets retain their default effort: Interactions exposes only thinking levels.
 
@@ -259,6 +262,11 @@ class GoogleInteractionsModel(Model[Client]):
         documents as reading them there.
         `supports_system_prompts_before_user_turn` is turned off there too: a `system_input` step is verified only on
         the Gemini API.
+
+        On Google Cloud, Gemini 3.5 Flash and Flash-Lite keep sending `temperature` and `top_p`, as Google Cloud
+        documents the sampling parameters ignored only from Gemini 3.6 Flash on
+        (<https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/content-generation-parameters>).
+        A user who has checked a model on Google Cloud can turn the omission back on with `profile=`.
         """
         profile = merge_profile(profile, google_interactions_model_profile(self.model_name))
         google_cloud = bool(self.client.vertexai)
@@ -279,7 +287,15 @@ class GoogleInteractionsModel(Model[Client]):
                     supported_document_media_types=document_media_types & readable_documents,
                 ),
             )
+            profile = _with_google_cloud_sampling_params(profile, self.model_name)
         return _google_common.with_deprecation(self.model_name, profile, google_cloud=google_cloud)
+
+    def _unsupported_settings(self) -> frozenset[str]:
+        """Extend the class-level ignores with the sampling params this model ignores (see the profile)."""
+        unsupported = self.unsupported_settings
+        if self.profile.get('google_ignores_sampling_params', False):
+            unsupported = unsupported | _IGNORED_SAMPLING_PARAMS
+        return unsupported
 
     @cached_property
     def profile(self) -> GoogleModelProfile:
@@ -623,8 +639,9 @@ class GoogleInteractionsModel(Model[Client]):
 
     def _generation_config(self, settings: ModelSettings, params: ModelRequestParameters) -> gi.GenerationConfigParam:
         config: gi.GenerationConfigParam = {}
+        ignored = self._unsupported_settings()
         for key in ('temperature', 'top_p', 'max_tokens', 'stop_sequences', 'seed'):
-            if key in settings:
+            if key in settings and key not in ignored:
                 native_key = 'max_output_tokens' if key == 'max_tokens' else key
                 config.update(_GENERATION_CONFIG.validate_python({native_key: settings.get(key)}))
         config.update(self._thinking_config(params.thinking, settings.get('thinking_summary')))

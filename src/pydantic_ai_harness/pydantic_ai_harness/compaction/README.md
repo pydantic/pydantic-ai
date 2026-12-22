@@ -649,8 +649,10 @@ The judge sees the current task (the first and latest user prompts, plus the com
 [`focus`](#compacting-outside-a-run-compact_now), if any), the recent conversation, and the step with its tool results. A step longer than
 `judge_step_tokens` (default 2,000) has each tool result cut, after escaping, to the length at which
 it fits; the task and recent conversation are each clamped to `judge_context_tokens` (default 500),
-the conversation by leaving out its oldest elements (and cutting the newest one from its start if it
-alone doesn't fit); a step that still doesn't fit with its tool results cut loses elements from its
+the conversation by keeping its newest elements that fit whole and leaving out the older ones. What
+is left of the budget goes to the next older element, cut from its start, when it has room for at
+least 100 characters of its text. If even the newest element doesn't fit, it alone is kept, cut from
+its start. A step that still doesn't fit with its tool results cut loses elements from its
 middle. These defaults fit the 8,192-token input
 of small local decision models, since code and JSON take about twice the tokens the
 ~4-characters-per-token estimate suggests. The step and the conversation are rendered by
@@ -1084,7 +1086,8 @@ being compacted, scoped to the originating model so a summary fallback capabilit
 Explicit tools-off `tool_choice` (`'none'`, `[]`, or `ToolOrOutput(function_tools=[])`) is also
 preserved as `'none'`. Output-shaping, timeout, retry, reasoning, enabled tool, `extra_body`, and
 server-side conversation settings are not inherited, and a summarizer with its own `model` inherits
-nothing.
+nothing. Of the `claude_agent_*` settings, only `claude_agent_config_dir` is inherited:
+`claude_agent_inherit_mcp_servers` and `claude_agent_keep_transcripts` are not.
 
 `model_settings` merges over the inherited settings and the summary model's defaults without
 mutating the model or the dictionary. `summarization_capabilities` attaches capabilities to the
@@ -1341,6 +1344,10 @@ retried before its result was recorded calls it again, once per chunk for a chun
 unset, it uses the run's model. Durable execution recovers the operation by the capability's stable
 default `id`. Overriding it orphans recorded operations of in-flight workflows, so keep it fixed
 once a workflow is live.
+
+With `count_tokens_before_request=True`, a summarizer model that can't count tokens, such as an
+`openai-codex:` or `openai-chatgpt:` model, writes the summary without the up-front count, and the
+token and cost limits are checked against its response instead.
 
 ## `DeduplicateFileReads.file_key`
 

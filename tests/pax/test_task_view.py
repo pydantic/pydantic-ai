@@ -870,6 +870,29 @@ async def test_tool_records_preserves_failed_and_error_outcomes_across_inspector
     assert by_id == {'call_retry': ('finished', 'failed'), 'call_boom': ('finished', 'error')}
 
 
+async def test_failed_task_shows_error_summary_in_sidebar_and_details() -> None:
+    """A failed task shows its error summary in the `/tasks` sidebar and full details in the transcript pane."""
+    record = task('f', agent='researcher', outcome='failed')
+    record.output = (
+        'Usage limit reached on openai-codex:gpt-5.4 (resets in 3 days).\n'
+        'Action: Delegate on another available model.\n'
+        'Details: ModelQuotaExceededError: 429'
+    )
+    record.error_summary = 'Usage limit reached on openai-codex:gpt-5.4 (resets in 3 days).'
+    screen = Driver(record).screen()
+    lines = screen.splitlines()
+    sidebar_state = lines[lines.index(marked(screen)) + 1].split('│')[1]
+    assert 'failed: Usage limit reached' in sidebar_state
+    assert 'Action: Delegate on another available model.' in screen
+    assert 'Details: ModelQuotaExceededError: 429' in screen
+
+    unclassified = task('u', agent='researcher', outcome='failed')
+    unclassified.output = 'RuntimeError: private child text'
+    screen = Driver(unclassified).screen()
+    lines = screen.splitlines()
+    assert 'private child text' not in lines[lines.index(marked(screen)) + 1]
+
+
 async def test_task_view_highlights_and_selects_undelivered_background_reports() -> None:
     """Opening `/tasks` selects an undelivered background report and marks it, and an orphan's, in the sidebar."""
     older_delivered = DelegationTask(

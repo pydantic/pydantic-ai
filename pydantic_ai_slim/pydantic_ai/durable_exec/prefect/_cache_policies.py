@@ -36,6 +36,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     ToolsetInstructionSource,
     UploadedFile,
+    _CapabilityInstructionPart,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import RunContext, ToolDefinition
@@ -402,13 +403,30 @@ def _unset_newer_request_part_fields(obj: object) -> set[str]:
     """The fields of `_unset_newer_fields` that only a request part has."""
     if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
         return {'answered_by'}
-    if isinstance(obj, CapabilityPart) and obj.compaction_survival is None:
-        # A set policy stays in the key: it decides which parts later requests carry after a compaction.
-        return {'compaction_survival'}
     if isinstance(obj, SystemPromptPart) and isinstance(obj.source, OperatorSource):
         # A lowered system prompt's stays in the key: it's sent as framed data rather than as a system message.
         return {'source'}
-    return set()
+    if not isinstance(obj, CapabilityPart):
+        return set()
+    # A set policy stays in the key: it decides which parts later requests carry after a compaction.
+    unset: set[str] = {'compaction_survival'} if obj.compaction_survival is None else set()
+    if isinstance(obj, _CapabilityInstructionPart):
+        unset |= _unset_lowered_system_prompt_fields(obj)
+    return unset
+
+
+def _unset_lowered_system_prompt_fields(part: _CapabilityInstructionPart) -> set[str]:
+    """The fields of `_unset_newer_fields` that only a lowered system prompt has.
+
+    Set, each stays in the key: `ReinjectSystemPrompt` replaces a part with a `dynamic_ref` and removes a forwarded one,
+    so either changes what later requests send.
+    """
+    unset: set[str] = set()
+    if part.dynamic_ref is None:
+        unset.add('dynamic_ref')
+    if not part.forwarded:
+        unset.add('forwarded')
+    return unset
 
 
 def _unset_newer_tool_definition_fields(tool: ToolDefinition) -> set[str]:

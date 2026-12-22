@@ -23,7 +23,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import compatible, connections
 from pydantic_ai_pax.models.connections import save_token_connection
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, open_add_model_menu
-from tests.pax.dialog_script import Back, Type, script_command_dialogs
+from tests.pax.dialog_script import Back, Pick, Type, script_command_dialogs
 from tests.pax.menu_script import QUIET, make_context
 
 
@@ -79,7 +79,10 @@ def test_url_and_credentials() -> None:
 async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
     context, _ = make_context(tmp_path)
     dialogs = script_command_dialogs(
-        monkeypatch, [Back()] if outcome == 'back' else [Type(text='http://localhost:8000'), Type(text='secret')]
+        monkeypatch,
+        [Back()]
+        if outcome == 'back'
+        else [Type(text='http://localhost:8000'), Pick(value='enter'), Type(text='secret')],
     )
 
     async def discovery(connection: compatible.Connection, *, provider: str) -> dict[str, int | None]:
@@ -93,7 +96,7 @@ async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome:
     monkeypatch.setattr(connections, 'choose_discovered_model', choose)
     result = await compatible.connect(context, 'openai-compatible')
     assert result == ('Saved model. Applied.' if outcome == 'ok' else 'Connection cancelled.')
-    assert [asked.secret for asked in dialogs.asked] == ([False] if outcome == 'back' else [False, True])
+    assert [asked.secret for asked in dialogs.asked] == ([False] if outcome == 'back' else [False, False, True])
     if outcome != 'ok':
         assert api_keys.load_keys() == {}, 'a typed token is saved only with a chosen model'
     if outcome == 'ok':
