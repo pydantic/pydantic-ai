@@ -6059,6 +6059,22 @@ class CapabilityPart:
                 raise UserError(f'{owner} renders `{name}` as an attribute, so it must be a string or an integer.')
         self._check_compaction_survival(owner)
 
+    def __setstate__(self, state: dict[str, Any] | tuple[dict[str, Any] | None, dict[str, Any]]) -> None:
+        # A part pickled before its kind declared `compaction_survival`, as a durable engine's codec or a custom store
+        # holds it, loads with none, as a stored history does (`_stored_without_compaction_survival`), not its class's.
+        # A kind with `@dataclass(slots=True)` is pickled as its `__dict__` and its slots.
+        if isinstance(state, tuple):
+            attributes, slots = state
+            self.__dict__.update(attributes or {})
+            for name, value in slots.items():
+                object.__setattr__(self, name, value)
+            stored = {*(attributes or {}), *slots}
+        else:
+            _utils.dataclass_setstate(self, state)
+            stored = set(state)
+        if 'compaction_survival' not in stored:
+            object.__setattr__(self, 'compaction_survival', None)
+
     def _check_compaction_survival(self, owner: str) -> None:
         """Raise unless the part can be kept across compaction as its `compaction_survival` says."""
         if self.compaction_survival is None:
