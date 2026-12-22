@@ -1196,6 +1196,8 @@ def _matches_type_expression(tp: Any, inputs: Any) -> bool:
         return _matches_type_expression(get_args(tp)[0], inputs)
     if is_union_origin(origin):
         return any(_matches_type_expression(member, inputs) for member in get_args(tp))
+    if tp is None:
+        return inputs is None
     if tp in {Any, object}:
         return True
     if origin is Literal:

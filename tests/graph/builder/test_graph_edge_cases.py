@@ -417,6 +417,7 @@ LiteralAB = TypeAliasType('LiteralAB', Literal['a', 'b'])
 LiteralABAlias = TypeAliasType('LiteralABAlias', LiteralAB)
 MaybeLiteralA = TypeAliasType('MaybeLiteralA', Literal['a'] | None)
 AnnotatedMaybeLiteralA = TypeAliasType('AnnotatedMaybeLiteralA', Annotated[Literal['a'] | None, 'meta'])
+Missing = TypeAliasType('Missing', None)
 
 
 @pytest.mark.parametrize(
@@ -443,6 +444,8 @@ AnnotatedMaybeLiteralA = TypeAliasType('AnnotatedMaybeLiteralA', Annotated[Liter
         pytest.param(None, TypeExpression[AnnotatedMaybeLiteralA], 'first', id='alias-over-annotated-none'),
         pytest.param('a', TypeExpression[LiteralABAlias], 'first', id='alias-of-alias'),
         pytest.param('a', TypeExpression[MaybeLiteralA | Literal['b']], 'first', id='alias-of-union-member'),
+        pytest.param(None, TypeExpression[Literal['a'] | Missing], 'first', id='none-valued-alias-member'),
+        pytest.param('b', TypeExpression[Literal['a'] | Missing], 'other', id='none-valued-alias-fall-through'),
     ],
 )
 async def test_union_source_branch_matching(
