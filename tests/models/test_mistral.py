@@ -4418,12 +4418,11 @@ async def test_prompt_cache_key_stream(allow_model_requests: None) -> None:
     assert mock_client.chat_completion_kwargs[-1]['prompt_cache_key'] == 'conv-123'
 
 
+# TODO: replace these tests with recorded ones once a working Mistral API key is available: https://github.com/pydantic/pydantic-ai/issues/19517
 def _watermarking_answer(request: httpx2.Request) -> httpx2.Response:
     """Answer a chat completion, streaming when the request body asks for it.
 
-    A mock transport stands in for a cassette so the tests assert on the serialized request body the
-    SDK sends. The live recording is outstanding, so no recorded cassette proves the API accepts the
-    field yet.
+    A mock transport stands in for a cassette so the tests assert on the serialized request body the SDK sends.
     """
     if json.loads(request.content).get('stream'):
         chunks = [

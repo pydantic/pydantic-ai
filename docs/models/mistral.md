@@ -90,15 +90,20 @@ The Mistral provider also accepts a legacy `httpx.AsyncClient` during Pydantic A
 
 ## Watermarking
 
-Mistral can mark generated text with an imperceptible watermark, which its detection API can find later. Marking is off by default and must be requested on every API request; the organization setting in the Mistral console does not apply to API requests. To request it, set `mistral_watermarking` in [`MistralModelSettings`][pydantic_ai.models.mistral.MistralModelSettings.mistral_watermarking]:
+Mistral can mark generated text with an imperceptible watermark, which its detection API can find later. Marking is off by default and must be requested on every API request; the organization setting in the Mistral console does not apply to API requests. To request it, set [`mistral_watermarking`][pydantic_ai.models.mistral.MistralModelSettings.mistral_watermarking] on the agent, so it applies to every run of that agent:
 
 ```python
+from pydantic_ai import Agent
 from pydantic_ai.models.mistral import MistralModelSettings
 
-settings = MistralModelSettings(mistral_watermarking=True)
+agent = Agent(
+    'mistral:mistral-large-latest',
+    model_settings=MistralModelSettings(mistral_watermarking=True),
+)
+...
 ```
 
-Pass the settings as `model_settings` on a run or streaming run. Pydantic AI forwards the flag only; it neither detects nor strips watermarks. Detection is statistical and has limits: text under about 200 tokens may not be reliably detected, constrained output such as JSON mode or code carries less signal, and detection can miss marked output or flag text Mistral did not generate. See [Mistral's watermarking documentation](https://docs.mistral.ai/inference/watermarking) for the detection API and its limits.
+A single run can override the agent-level settings through its own `model_settings`. Pydantic AI forwards the flag only; it neither detects nor strips watermarks. Detection is statistical and has limits: text under about 200 tokens may not be reliably detected, constrained output such as JSON mode carries less signal, source code isn't marked at all, and detection can miss marked output or flag text Mistral did not generate. See [Mistral's watermarking documentation](https://docs.mistral.ai/inference/watermarking) for the detection API and its limits.
 
 ## Tool call IDs
 
