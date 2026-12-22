@@ -81,6 +81,8 @@ from .._adapter import (
     restore_canonical_system,
     retry_feedback_from_payload,
     retry_feedback_payload,
+    system_prompt_from_payload,
+    system_prompt_identity_payload,
     structured_content_from_payload,
     structured_content_payload,
     tool_availability_delta_from_payload,
@@ -811,7 +813,10 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                     # A request-scoped prompt is for the model's current request only; loaded back, it would
                     # come back as a lasting system prompt.
                     if part.scope != 'request':
-                        _add_segment(segments, 'system', TextUIPart(text=part.content, state='done'))
+                        metadata = dump_provider_metadata(system_prompt=system_prompt_identity_payload(part))
+                        _add_segment(
+                            segments, 'system', TextUIPart(text=part.content, state='done', provider_metadata=metadata)
+                        )
                 case UserPromptPart():
                     _add_segment(segments, 'user', *_convert_user_prompt_part(part, starts_new_prompt=seen_user_prompt))
                     seen_user_prompt = True
@@ -1481,8 +1486,10 @@ def _load_system_message(builder: MessagesBuilder, msg: UIMessage) -> None:
             # marker this adapter dumped it with; a client-authored system message has
             # no such payload and stays a plain `SystemPromptPart`, so it can never gain
             # harness provenance. See `retry_feedback_from_payload`.
-            feedback = retry_feedback_from_payload(load_provider_metadata(part.provider_metadata).get('retry_feedback'))
-            builder.add(feedback if feedback is not None else SystemPromptPart(content=part.text))
+            metadata = load_provider_metadata(part.provider_metadata)
+            feedback = retry_feedback_from_payload(metadata.get('retry_feedback'))
+            prompt = system_prompt_from_payload(part.text, metadata.get('system_prompt'))
+            builder.add(feedback if feedback is not None else prompt)
         else:  # pragma: no cover
             raise ValueError(f'Unsupported system message part type: {type(part)}')
 

@@ -328,6 +328,11 @@ def retry_feedback_encrypted_value_kwargs(part: RetryFeedbackPart, *, supported:
     return {'encrypted_value': _namespaced_encrypted_value({'retry_feedback': retry_feedback_payload(part)})}
 
 
+def system_prompt_encrypted_value_kwargs(identity: dict[str, str]) -> _EncryptedValueKwargs:
+    """`SystemMessage` kwargs carrying a system prompt's identity: see `system_prompt_identity_payload`."""
+    return {'encrypted_value': _namespaced_encrypted_value({'system_prompt': identity})}
+
+
 def warn_encrypted_value_not_persisted(ag_ui_version: str) -> None:
     """Warn that the claims riding on `encrypted_value` are lost when dumping below `ENCRYPTED_VALUE_VERSION`.
 
@@ -458,6 +463,12 @@ def parse_encrypted_tool_retry(
     """Read a retried tool return's `retry` claim from the `pydantic_ai` namespace of an `encrypted_value` blob."""
     namespaced = _parse_encrypted_namespace(encrypted_value)
     return None if namespaced is None else parse_tool_retry(namespaced.get('retry'))
+
+
+def parse_encrypted_system_prompt(encrypted_value: str | None) -> object:
+    """Read a system prompt's identity claim, unvalidated, from the `pydantic_ai` namespace of an `encrypted_value`."""
+    namespaced = _parse_encrypted_namespace(encrypted_value)
+    return None if namespaced is None else namespaced.get('system_prompt')
 
 
 def parse_encrypted_retry_feedback(encrypted_value: str | None) -> RetryFeedbackPart | None:

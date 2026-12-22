@@ -90,6 +90,8 @@ from .._adapter import (
     restore_canonical_system,
     structured_content_from_payload,
     structured_content_payload,
+    system_prompt_from_payload,
+    system_prompt_identity_payload,
     tool_availability_delta_from_payload,
     tool_availability_delta_payload,
     warn_dropped_tool_results,
@@ -155,6 +157,7 @@ try:
         parse_encrypted_outcome,
         parse_encrypted_retry_feedback,
         parse_encrypted_structured_content,
+        parse_encrypted_system_prompt,
         parse_encrypted_text_provider_metadata,
         parse_encrypted_tool_call_provider_metadata,
         parse_encrypted_tool_kind,
@@ -163,6 +166,7 @@ try:
         rehydrate_tool_return_content,
         retry_feedback_encrypted_value_kwargs,
         structured_content_encrypted_value_kwargs,
+        system_prompt_encrypted_value_kwargs,
         text_provider_encrypted_value_kwargs,
         thinking_encrypted_metadata,
         tool_kind_encrypted_value_kwargs,
@@ -737,7 +741,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
                 # come back as a lasting system prompt.
                 if part.scope != 'request':
                     _flush_user_content(context)
-                    context.system_content.append(part.content)
+                    _dump_system_prompt_part(part, context)
                 continue
             if not isinstance(part, (InstructionDeltaPart, InstructionBaselinePart, SpeechPart)):
                 # Parts that dump to nothing don't end the run of system prompts.
@@ -1024,8 +1028,13 @@ def _load_system_message(system_msg: SystemMessage | DeveloperMessage, context: 
     # `encrypted_value` marker this adapter dumped it with; one the client wrote has
     # no such claim and stays a plain `SystemPromptPart`, so it can never gain
     # harness provenance. See `retry_feedback_from_payload`.
-    feedback = parse_encrypted_retry_feedback(system_msg.encrypted_value) if context.use_encrypted_value else None
-    context.builder.add(feedback if feedback is not None else SystemPromptPart(content=system_msg.content))
+    encrypted_value = system_msg.encrypted_value if context.use_encrypted_value else None
+    feedback = parse_encrypted_retry_feedback(encrypted_value)
+    context.builder.add(
+        feedback
+        if feedback is not None
+        else system_prompt_from_payload(system_msg.content, parse_encrypted_system_prompt(encrypted_value))
+    )
 
 
 def _load_assistant_message(assistant_msg: AssistantMessage, context: _LoadMessagesContext) -> None:
@@ -1322,6 +1331,19 @@ def _flush_user_content(context: _DumpRequestContext) -> None:
     )
     context.user_content = []
     context.structured_payloads = {}
+
+
+def _dump_system_prompt_part(part: SystemPromptPart, context: _DumpRequestContext) -> None:
+    # Prompts without an identity share one `SystemMessage`. One with an identity gets its own, whose
+    # `encrypted_value` carries it, so it loads back as its own part, still linked to its function.
+    identity = system_prompt_identity_payload(part)
+    if identity is None or not context.use_encrypted_value:
+        context.system_content.append(part.content)
+        return
+    _flush_system_content(context)
+    context.result.append(
+        SystemMessage(id=_new_message_id(), content=part.content, **system_prompt_encrypted_value_kwargs(identity))
+    )
 
 
 def _flush_system_content(context: _DumpRequestContext) -> None:
