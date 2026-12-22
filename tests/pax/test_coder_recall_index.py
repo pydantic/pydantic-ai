@@ -483,7 +483,8 @@ async def test_a_scan_out_of_time_ranks_the_newest_runs_it_loaded(
 async def test_a_scan_leaves_out_a_value_a_later_run_replaced(tmp_path: Path) -> None:
     """Until the index is built, a scan doesn't recall a `rewrite` statement a later run replaced (#19490).
 
-    The agent's requests leave that value off, so it holds even for a search narrowed to the run that stated it.
+    The agent's requests leave that value off, so it holds even for a search narrowed to the run that stated it. A
+    later run that inherits the current value unchanged repeats it, and that copy doesn't replace it.
     """
 
     def secret(value: str) -> StatePart:
@@ -498,22 +499,24 @@ async def test_a_scan_leaves_out_a_value_a_later_run_replaced(tmp_path: Path) ->
         ModelRequest(parts=[secret('NEWSECRET token'), UserPromptPart('go')]),
         ModelResponse(parts=[TextPart('y')]),
     ]
+    histories = {'r1': first, 'r2': later, 'r3': [*later, ModelResponse(parts=[TextPart('z')])]}
     started = datetime.now(UTC)
 
-    class TwoRuns:
+    class ThreeRuns:
         async def list_runs(self) -> list[RunRecord]:
             return [
-                RunRecord(run_id='r1', conversation_id='chat', started_at=started),
-                RunRecord(run_id='r2', conversation_id='chat', started_at=started + timedelta(minutes=1)),
+                RunRecord(run_id=run_id, conversation_id='chat', started_at=started + timedelta(minutes=minute))
+                for minute, run_id in enumerate(histories)
             ]
 
         async def run_history(self, *, run_id: str) -> list[ModelMessage]:
-            return first if run_id == 'r1' else later
+            return histories[run_id]
 
     index = open_search_index(SqliteSessionStore(database=tmp_path / 'sessions.db').database)
     assert index is not None and not index.ready
-    source = IndexedHistorySource(index, TwoRuns())
+    source = IndexedHistorySource(index, ThreeRuns())
     for run_id in (None, 'r1'):
         assert not await source.search('OLDSECRET', conversation_id=None, run_id=run_id, limit=10, context_lines=0)
     [found] = await source.search('NEWSECRET', conversation_id=None, run_id=None, limit=10, context_lines=0)
     assert found.run_id == 'r2'
+    assert await source.search('NEWSECRET', conversation_id=None, run_id='r2', limit=10, context_lines=0)
