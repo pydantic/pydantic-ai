@@ -1413,49 +1413,12 @@ async def test_a_tool_back_behind_the_gate_after_leaving_natively_runs() -> None
     The gate offers it this step, so leaving the native list isn't a withdrawal once it's back behind the
     gate, as a tool moved behind another tool stays callable through it. Natively the same tool runs again.
     """
-    requests_seen = 0
 
-    def flip() -> str:
-        """Flip."""
-        return 'flip ran'
+    @dataclass
+    class NoToolHooks(AbstractCapability[None]):
+        pass
 
-    def ok_tool() -> str:
-        """Ok."""
-        return 'ok'
-
-    toolset = FunctionToolset[None](id='ext')
-    toolset.add_function(flip)
-    toolset.add_function(ok_tool)
-
-    def prepare(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
-        # `requests_seen` counts the model requests already made: `flip` is gone for the third and fourth,
-        # then back below `'operator'` behind the gate.
-        prepared: list[ToolDefinition] = []
-        for tool_def in tool_defs:
-            if tool_def.name == 'flip':
-                if requests_seen in (2, 3):
-                    continue
-                if requests_seen >= 4:
-                    tool_def = replace(tool_def, description_authority='none')
-            prepared.append(tool_def)
-        return prepared
-
-    gate = gate_tool_name('ext', GateWording())
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal requests_seen
-        requests_seen += 1
-        if requests_seen == 1:
-            return ModelResponse(parts=[ToolCallPart('flip', {})])
-        if requests_seen in (2, 3, 4):
-            return ModelResponse(parts=[ToolCallPart('ok_tool', {})])
-        if requests_seen == 5:
-            return ModelResponse(parts=[ToolCallPart(gate, {'tool_name': 'flip', 'args_json': '{}'})])
-        return ModelResponse(parts=[TextPart('done')])
-
-    agent = Agent(FunctionModel(respond), deps_type=type(None), toolsets=[toolset.prepared(prepare)])
-
-    result = await agent.run('Hi')
+    _, result = await _run_returning_gated_tool(NoToolHooks())
 
     assert result.output == 'done'
     assert [part.content for part in tool_returns(result.all_messages())] == snapshot(
@@ -1546,8 +1509,6 @@ async def test_a_returning_gated_tool_runs_when_a_hook_repairs_its_args_on_error
 
     @dataclass
     class RepairGateArgs(AbstractCapability[None]):
-        gate_name: str = ''
-
         async def on_tool_validate_error(
             self,
             ctx: RunContext[None],
@@ -1559,10 +1520,9 @@ async def test_a_returning_gated_tool_runs_when_a_hook_repairs_its_args_on_error
         ) -> dict[str, object]:
             return {'tool_name': 'flip', 'args_json': '{}'}
 
-    gate = gate_tool_name('ext', GateWording())
     # The model calls a tool the gate has no catalog entry for; only asking with the recovered
     # arguments (`flip`) unwithdraws it.
-    _, result = await _run_returning_gated_tool(RepairGateArgs(gate_name=gate), gate_call_name='not-a-tool')
+    _, result = await _run_returning_gated_tool(RepairGateArgs(), gate_call_name='not-a-tool')
     contents = [part.content for part in tool_returns(result.all_messages())]
     assert contents[-1] == 'flip ran'
 

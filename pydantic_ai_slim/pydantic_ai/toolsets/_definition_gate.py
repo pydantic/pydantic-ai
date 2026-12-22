@@ -430,27 +430,26 @@ def _check_server_schema(name: str, tool: ToolsetTool[Any], arguments: dict[str,
 
 
 async def ask_gate_catalog_patch(
-    tool: ToolsetTool[AgentDepsT], ctx: RunContext[AgentDepsT], tool_name: str, withdrawn: Collection[str]
+    tool: ToolsetTool[AgentDepsT], ctx: RunContext[AgentDepsT], tool_name: str, withdrawn: Callable[[], Collection[str]]
 ) -> None:
     """Ask a gate tool's catalog patch once, when a validated call names a tool history records as withdrawn.
 
     Asked during upfront validation, before any call task starts, so the first ask lands at the same point
     of every run and cannot race another durable unit. A run recorded before this behaviour answers `False`
-    and keeps refusing such a call; a run that never withdraws a gated tool never asks.
+    and keeps refusing such a call; a run that never withdraws a gated tool never asks. The withdrawn set is
+    worked out only once the call is known to name a catalog tool, so validating any other tool is untouched.
     """
     # Imported here, as `agent/__init__` imports it, so this module's import graph stays inside the benchmark inputs.
     from ..durable_exec._patches import GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH, replay_patched
 
     gate = tool.toolset
-    if not isinstance(gate, DefinitionGate):
-        return
-    # Only a call the change affects: the named tool is in this step's catalog for this gate tool.
-    group = gate._groups.get(tool.tool_def.name)  # pyright: ignore[reportPrivateUsage]
+    group = gate_group_of(tool)
     if (
         group is not None
         and tool_name in group.tools
+        and isinstance(gate, DefinitionGate)
         and gate._catalog_tools_not_withdrawn is None  # pyright: ignore[reportPrivateUsage]
-        and tool_name in withdrawn
+        and tool_name in withdrawn()
     ):
         gate._catalog_tools_not_withdrawn = await replay_patched(  # pyright: ignore[reportPrivateUsage]
             ctx, GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH

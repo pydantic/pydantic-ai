@@ -1298,7 +1298,7 @@ class ToolManager(Generic[AgentDepsT]):
 
         tool_name = validated_args.get('tool_name')
         if isinstance(tool_name, str):
-            await ask_gate_catalog_patch(tool, ctx, tool_name, self._withdrawn())
+            await ask_gate_catalog_patch(tool, ctx, tool_name, self._withdrawn)
 
     async def validate_tool_call(
         self,

@@ -2,7 +2,9 @@
 
 The model calls the tool again after that, and the engine suites use the agent to pin that a durable run refuses that
 call only in a history recorded with the `pydantic_ai:refuse_calls_to_withdrawn_tools` patch. A history recorded
-before ran the call, so it replays that way.
+before ran the call, so it replays that way. The module also holds `gate_withdrawn_agent`, whose `flip` tool
+leaves while native and returns below `'operator'` behind the gate, pinning the
+`pydantic_ai:gate_catalog_tools_not_withdrawn` patch the same way.
 """
 
 from __future__ import annotations
