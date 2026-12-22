@@ -40,6 +40,7 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     CompactionThreshold,
     FileUnderstanding,
+    Instrumentation,
     ModelFallback,
     ReinjectSystemPrompt,
     ToolSearch,
@@ -4732,6 +4733,28 @@ class TestCompactionSpan:
         assert 'baggage_conflict.gen_ai.conversation.id' not in summary_run['attributes']
         # It shares the parent's conversation, so it has no other top-level conversation to record.
         assert 'pydantic_ai.root_conversation_id' not in summary_run['attributes']
+
+    @pytest.mark.usefixtures('instrument_all_agents')
+    async def test_summary_run_follows_the_parents_content_setting(self, capfire: CaptureLogfire) -> None:
+        """A parent that records no content keeps the transcript out of the summary run's spans too, whatever the
+        process-wide instrumentation records."""
+        history: list[ModelMessage] = [_user('the secret plan'), _assistant('noted'), _user('q1'), _assistant('a1')]
+        summarizer = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart(content='the summary')]))
+        agent = Agent(
+            TestModel(),
+            name='outer',
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                SummarizingCompaction(summarizer, keep_messages=1),
+                Instrumentation(settings=InstrumentationSettings(include_content=False)),
+            ],
+        )
+
+        await agent.run('next', message_history=history)
+
+        spans = capfire.exporter.exported_spans_as_dict()
+        assert 'summarizing_compaction' in agent_run_names(capfire)
+        assert not [span['name'] for span in spans if 'the secret plan' in repr(span['attributes'])]
 
     async def test_span_emitted_when_a_threshold_compacts(self, capfire: CaptureLogfire) -> None:
 

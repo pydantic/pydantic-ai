@@ -1435,8 +1435,10 @@ rest are harness-specific. Token counts use the strategy's `tokenizer`, else the
 described under Triggers. Raw message content is not recorded.
 
 `SummarizingCompaction` runs its summarizer as a nested `Agent` named `summarizing_compaction`, so
-under `Agent.instrument_all()` (or `logfire.instrument_pydantic_ai()`) filter on `agent_name =
-summarizing_compaction` to track summarization usage and cost separately.
+filter on `agent_name = summarizing_compaction` to track summarization usage and cost separately. It's
+traced under the run's own instrumentation and `include_content` setting, whether that comes from
+`Agent.instrument_all()`, `agent.instrument` or an `Instrumentation` capability, and not traced when
+the run isn't: its prompt is the transcript being summarized.
 
 `TieredCompaction` is one handler, so its tiers emit one pair, with handler `tiered`, and cancelling
 the start event skips every tier. `FallbackCompaction` emits one pair too, with the handler of the

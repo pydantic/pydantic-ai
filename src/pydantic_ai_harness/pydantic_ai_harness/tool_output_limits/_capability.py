@@ -17,6 +17,7 @@ from typing import Any, ClassVar, Literal
 from pydantic_ai import FunctionToolset, Tool, ToolKind
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, durable_operation
+from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.messages import (
@@ -814,8 +815,12 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         action = self._resolve_summarize(action_path)
         model = self._summary_model(ctx, action)
         prompt = self.summary_prompt.format(tool_name=tool_name, output=text)
+        # Traced under the run's own instrumentation and content setting: the prompt is the whole tool output.
         agent: Agent[None, str] = Agent(
-            model, name='tool_output_limits', instructions='You summarize oversized tool output.'
+            model,
+            name='tool_output_limits',
+            instructions='You summarize oversized tool output.',
+            capabilities=parent_instrumentation(ctx),
         )
         with second_model_prompt():
             run = await agent.run(

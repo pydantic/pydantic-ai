@@ -22,7 +22,7 @@ from pydantic import TypeAdapter
 from pydantic_core import to_json
 
 from pydantic_ai import Agent, FunctionToolset
-from pydantic_ai.capabilities import Capability, CompactionThreshold
+from pydantic_ai.capabilities import Capability, CompactionThreshold, Instrumentation
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -40,6 +40,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import AbstractModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
@@ -1110,6 +1111,29 @@ class TestSummarize:
         await agent.run('call the tool')
 
         assert 'tool_output_limits' in agent_run_names(capfire)
+
+    @pytest.mark.usefixtures('instrument_all_agents')
+    async def test_summarizer_run_follows_the_parents_content_setting(self, capfire: CaptureLogfire):
+        """A parent that records no content keeps the tool output out of the summary run's spans too, whatever the
+        process-wide instrumentation records."""
+
+        def large_output() -> str:
+            return 'the secret output ' * 10
+
+        agent = Agent(
+            TestModel(call_tools='all'),
+            name='outer',
+            capabilities=[
+                ToolOutputLimits(bands=[Band(over=5, action=Summarize(model=_fixed_model('THE SUMMARY')))]),
+                Instrumentation(settings=InstrumentationSettings(include_content=False)),
+            ],
+            toolsets=[FunctionToolset(tools=[large_output], id='large-output')],
+        )
+        await agent.run('call the tool')
+
+        spans = capfire.exporter.exported_spans_as_dict()
+        assert 'tool_output_limits' in agent_run_names(capfire)
+        assert not [span['name'] for span in spans if 'the secret output' in repr(span['attributes'])]
 
     async def test_summarizer_run_belongs_to_the_tool_caller_conversation(self):
         summary_conversations: set[str | None] = set()
