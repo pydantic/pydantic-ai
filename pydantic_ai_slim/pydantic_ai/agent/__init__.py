@@ -403,6 +403,14 @@ class _WrapRunHandoff:
     conversation_owner: tuple[str, _messages.Authority] | None = None
     """The capability whose code started the run, which holds the run's conversation (see `conversation_owner`)."""
 
+    def capture_step_values(self) -> None:
+        """Record the values `wrap_run` and `before_run` set as the ones each of the run's steps applies."""
+        self.step_values[:] = _step_context_values(self.wrap_context)
+        if all(var is not CONVERSATION_OWNER_VAR for var, _ in self.step_values):
+            # Unchanged from the caller's, so not among what `wrap_run` and `before_run` set, but still the run's own
+            # for a step taken while another run's values are current.
+            self.step_values.append((CONVERSATION_OWNER_VAR, self.conversation_owner))
+
     async def do_run(self) -> AgentRunResult[Any]:
         with set_current_run_context(self.run_ctx):
             # Carried into the caller's task with what `before_run` sets: which run's values that task holds.
@@ -621,11 +629,7 @@ async def _run_lifecycle_hooks(
 
     try:
         try:
-            handoff.step_values[:] = _step_context_values(handoff.wrap_context)
-            if all(var is not CONVERSATION_OWNER_VAR for var, _ in handoff.step_values):
-                # Unchanged from the caller's, so not among what `wrap_run` and `before_run` set, but still the run's
-                # own for a step taken while another run's values are current.
-                handoff.step_values.append((CONVERSATION_OWNER_VAR, handoff.conversation_owner))
+            handoff.capture_step_values()
             yield _RunLifecycle(short_circuited=short_circuited, context_values=handoff.step_values)
         except BaseException as exc:
             handoff.run_error = handoff.extract(exc)

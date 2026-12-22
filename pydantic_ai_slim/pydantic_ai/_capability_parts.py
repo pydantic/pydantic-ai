@@ -932,6 +932,13 @@ def _without(text: str, removed: Sequence[str]) -> str:
     return text
 
 
+def _is_operators_text(part: ModelRequestPart, owner: tuple[str, Authority] | None) -> bool:
+    """Whether `part`'s text may go out as a system message: the application's, or the `owner`'s system prompt."""
+    if isinstance(part, SystemPromptPart) and not is_lowered_system_prompt_part(part, owner):
+        return True
+    return effective_authority(part) == 'operator'
+
+
 def lowered_text_in_system_voice(
     authored: Sequence[ModelMessage], rendered: Sequence[ModelMessage], owner: tuple[str, Authority] | None = None
 ) -> list[str]:
@@ -949,8 +956,7 @@ def lowered_text_in_system_voice(
     lowered: list[str] = []
     for part in _request_parts(authored):
         texts = [text.strip() for text in _authored_texts(part) if text.strip()]
-        owned = isinstance(part, SystemPromptPart) and not is_lowered_system_prompt_part(part, owner)
-        (operator if owned or effective_authority(part) == 'operator' else lowered).extend(texts)
+        (operator if _is_operators_text(part, owner) else lowered).extend(texts)
     lowered.extend(
         part.content.strip()
         for message in authored
