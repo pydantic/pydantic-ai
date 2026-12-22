@@ -3414,6 +3414,41 @@ async def test_a_session_activates_when_it_opens_and_when_the_model_loads_and_de
     assert log == ['audit: activate', 'weather: activate', 'weather: deactivate', 'audit: deactivate']
 
 
+async def test_a_new_instance_a_per_step_factory_returns_for_a_loaded_capability_is_activated() -> None:
+    """As in a standard run, the new instance a per-step `DynamicCapability` returns for a loaded capability is activated.
+
+    The step's refresh deactivates the instance it replaces. The new one is still loaded, with its hooks and tools live,
+    so it's activated too, and `on_deactivate` ends that activation when the session closes.
+
+    Not a VCR test: the activation order follows the per-step factory and the scripted tool calls, not anything a
+    provider sends, so a scripted connection drives it deterministically.
+    """
+    log: list[str] = []
+
+    def fresh_audit(ctx: RunContext[None]) -> AbstractCapability[None]:
+        return _ActivationLog(log=log, id='audit', description='Audit.', defer_loading=True)
+
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(
+        deps_type=type(None), capabilities=[DynamicCapability(fresh_audit, per_run_step=True)]
+    )
+
+    @agent.tool_plain
+    def ping() -> str:
+        """Check the connection."""
+        return 'pong'
+
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        await _converse(
+            session,
+            connection,
+            [_call('load_capability', '{"id": "audit"}', call_id='load'), _call('ping', call_id='ping'), _ANSWER],
+        )
+        assert log == ['audit: activate', 'audit: deactivate', 'audit: activate']
+
+    assert log == ['audit: activate', 'audit: deactivate', 'audit: activate', 'audit: deactivate']
+
+
 async def test_a_session_cancelled_while_activating_deactivates_what_had_activated() -> None:
     """Cancelling a session as it opens, while a later capability's `on_activate` waits, still deactivates the ones before it."""
     log: list[str] = []

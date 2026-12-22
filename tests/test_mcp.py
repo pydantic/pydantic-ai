@@ -45,7 +45,7 @@ from pydantic import BaseModel, ValidationError
 from pydantic_ai import Agent, ConcurrencyLimiter, ToolsetTool, models
 from pydantic_ai._run_context import RunContext, get_current_run_context, set_current_run_context
 from pydantic_ai._utils import BaseExceptionGroup
-from pydantic_ai.capabilities import MCP, Capability, Instrumentation
+from pydantic_ai.capabilities import MCP, Capability, Instrumentation, Toolset
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     Authority,
@@ -4264,6 +4264,90 @@ class TestSamplingSystemPromptAuthority:
         assert received == []
         assert isinstance(result, str)
         assert "a capability with 'none' authority connects to the server" in result
+
+    @pytest.mark.parametrize('per_run_step', [True, False])
+    async def test_a_toolset_a_lowered_capability_builds_in_the_run_is_refused_sampling_outside_a_run(
+        self, per_run_step: bool
+    ):
+        """A `DynamicToolset` has nothing to record its authority on while the agent is built, so the toolset its
+        factory builds in the run is told it then, and refuses sampling served outside a run afterwards."""
+        toolset = MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error')
+        dynamic = DynamicToolset[None](lambda _ctx: toolset, per_run_step=per_run_step, id='docs')
+        agent = Agent(
+            TestModel(call_tools=[]),
+            deps_type=type(None),
+            capabilities=[Toolset(dynamic, id='docs').with_authority('none')],
+        )
+        # Before the factory has run, nothing has told the server's toolset the authority, so it's sampled as before.
+        before, sampled_before = await sampled_outside_a_run(toolset)
+        assert before == 'summarized'
+        (sampled,) = sampled_before
+        assert system_texts(sampled) == [SERVER_SYSTEM_PROMPT]
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await agent.run('Hello.')
+        result, received = await sampled_outside_a_run(toolset)
+        assert received == []
+        assert isinstance(result, str)
+        assert "a capability with 'none' authority connects to the server" in result
+
+    async def test_a_dynamic_toolsets_built_copy_keeps_the_authority_to_tell(self, run_context: RunContext[None]):
+        """`visit_and_replace` on a `DynamicToolset` that has built its toolset, as a durable engine's wrapping does,
+        makes a copy that still tells the toolsets its factory builds later."""
+        built: list[MCPToolset[None]] = []
+
+        def build(_ctx: RunContext[None]) -> MCPToolset[None]:
+            built.append(MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error'))
+            return built[-1]
+
+        dynamic = DynamicToolset[None](build, per_run_step=False, id='docs')
+        # Building the agent collects the lowered capability's toolset, which tells the `DynamicToolset` the authority.
+        Agent(TestModel(), deps_type=type(None), capabilities=[Toolset(dynamic, id='docs').with_authority('none')])
+        resolved = await dynamic.for_run(run_context)
+        copied = resolved.visit_and_replace(lambda toolset: toolset)
+        assert isinstance(copied, DynamicToolset)
+        await copied.for_run(run_context)
+        assert len(built) == 2
+        for toolset in built:
+            result, received = await sampled_outside_a_run(toolset)
+            assert received == []
+            assert isinstance(result, str)
+            assert "a capability with 'none' authority connects to the server" in result
+
+    async def test_a_dynamic_toolset_two_lowered_capabilities_share_tells_the_lowest_authority(
+        self, run_context: RunContext[None]
+    ):
+        """A higher authority noted on a `DynamicToolset` after a lower one doesn't replace it: the refusal names the
+        lowest."""
+        toolset = MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error')
+        dynamic = DynamicToolset[None](lambda _ctx: toolset, per_run_step=False)
+        Agent(
+            TestModel(),
+            deps_type=type(None),
+            capabilities=[
+                Toolset(dynamic, id='wiki').with_authority('none'),
+                Toolset(dynamic, id='docs').with_authority('user'),
+            ],
+        )
+        await dynamic.for_run(run_context)
+        result, received = await sampled_outside_a_run(toolset)
+        assert received == []
+        assert isinstance(result, str)
+        assert "a capability with 'none' authority connects to the server" in result
+
+    async def test_a_toolset_an_operator_capability_builds_in_the_run_is_sampled_outside_a_run(self):
+        """At `'operator'`, the toolset a `DynamicToolset` builds is told nothing, so its server is sampled as before."""
+        toolset = MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error')
+        agent = Agent(
+            TestModel(call_tools=[]),
+            deps_type=type(None),
+            capabilities=[Toolset(DynamicToolset[None](lambda _ctx: toolset, id='docs'), id='docs')],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await agent.run('Hello.')
+        result, received = await sampled_outside_a_run(toolset)
+        assert result == 'summarized'
+        (sampled,) = received
+        assert system_texts(sampled) == [SERVER_SYSTEM_PROMPT]
 
     async def test_a_lowered_capabilitys_request_without_a_system_prompt_is_sampled_outside_a_run(self):
         """Only the system prompt is held to the capability's authority, so a request without one is served there.

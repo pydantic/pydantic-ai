@@ -4,6 +4,7 @@ Output shots/fork.txt
 Hide
 Type 'pax-demo' Enter
 Wait+Screen /\| ready/
+Ctrl+L
 Type 'Add a --units flag for Fahrenheit' Enter
 Wait+Screen /All three tests still\s+pass/
 Wait+Screen /\| ready/
