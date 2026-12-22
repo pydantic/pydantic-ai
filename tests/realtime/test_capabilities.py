@@ -3302,6 +3302,9 @@ async def test_a_new_instance_a_per_step_factory_returns_for_a_loaded_capability
 
     The step's refresh deactivates the instance it replaces. The new one is still loaded, with its hooks and tools live,
     so it's activated too, and `on_deactivate` ends that activation when the session closes.
+
+    Not a VCR test: the activation order follows the per-step factory and the scripted tool calls, not anything a
+    provider sends, so a scripted connection drives it deterministically.
     """
     log: list[str] = []
 
