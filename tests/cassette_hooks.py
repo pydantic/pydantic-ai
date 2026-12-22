@@ -372,9 +372,34 @@ def scrub_body(
     if content_type == 'text/xml':
         return scrub_xml_credentials(body)
     # Codex SSE responses can omit the content-type header.
-    if body.startswith((b'event:', b'data:')):
-        return _SAFETY_IDENTIFIER.sub(r'\1"scrubbed"', body.decode('utf-8')).encode('utf-8')
+    if content_type.startswith('text/event-stream') or body.startswith((b'event:', b'data:')):
+        scrubbed = _SAFETY_IDENTIFIER.sub(r'\1"scrubbed"', body.decode('utf-8')).encode('utf-8')
+        return _scrub_event_stream_fields(scrubbed, json_fields)
     return body
+
+
+def _scrub_event_stream_fields(body: bytes, json_fields: tuple[str, ...]) -> bytes:
+    """Blank the named response fields in each `data:` JSON line of an event stream."""
+    lines: list[bytes] = []
+    for line in body.split(b'\n'):
+        if not line.startswith(b'data:'):
+            lines.append(line)
+            continue
+        try:
+            parsed: Any = json.loads(line[5:])
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            lines.append(line)
+            continue
+        if not is_str_dict(parsed):
+            lines.append(line)
+            continue
+        changed = False
+        for field in json_fields:
+            if parsed.get(field) is not None:
+                parsed[field] = 'scrubbed'
+                changed = True
+        lines.append(b'data: ' + json.dumps(parsed).encode('utf-8') if changed else line)
+    return b'\n'.join(lines)
 
 
 def before_record_request(request: RawRequest) -> RawRequest:

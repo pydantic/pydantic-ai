@@ -201,6 +201,16 @@ def test_account_id_is_scrubbed_from_responses_only():
     fingerprint_request = before_record_request(_request(body=b'{"system_fingerprint":"fp_synthetic"}', **json_headers))
     assert fingerprint_request.body is not None
     assert json.loads(fingerprint_request.body) == {'system_fingerprint': 'fp_synthetic'}
+    fingerprint_stream = before_record_response(
+        _response(
+            body=b'data: {"system_fingerprint":"fp_synthetic","choices":[]}\n\ndata: [DONE]\n\n',
+            **{'content-type': 'text/event-stream'},
+        )
+    )
+    assert fingerprint_stream.body is not None
+    assert b'fp_synthetic' not in fingerprint_stream.body
+    assert b'"system_fingerprint": "scrubbed"' in fingerprint_stream.body
+    assert fingerprint_stream.body.endswith(b'data: [DONE]\n\n')
 
 
 @pytest.mark.parametrize(

@@ -1692,9 +1692,9 @@ async def test_cache_read_tokens_from_recorded_router_hit(allow_model_requests: 
 
     await agent.run(prompt)  # warm-up so the router backend caches the shared prefix
     first_result = await agent.run(prompt)
-    assert first_result.usage.cache_read_tokens == 160
+    assert first_result.usage.cache_read_tokens == 64
     result = await agent.run(prompt)
-    assert result.usage.cache_read_tokens == 0
+    assert result.usage.cache_read_tokens == 64
 
     async with agent.run_stream(prompt) as stream_result:  # fresh warm-up for the stream path
         await stream_result.get_output()
