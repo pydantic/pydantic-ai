@@ -779,37 +779,105 @@ class _JsonSchemaTestData:
 
     def _object_gen(self, schema: dict[str, Any]) -> Any:
         """Generate data for a JSON Schema object, or the recursive sentinel when a required key is unproductive."""
+        property_names = self._usable_property_names(schema.get('propertyNames'))
         required = set(schema.get('required', []))
 
         data: dict[str, Any] = {}
         properties: dict[str, Any] = schema.get('properties') or {}
         for key, value in properties.items():
-            if key in required:
-                generated = self._gen_any(value)
-                if generated is _RECURSIVE_REF:
-                    # Without this key the object cannot validate, so the object itself is unproductive and a
-                    # surrounding `anyOf`/`oneOf` fallback gets to try another branch.
-                    return _RECURSIVE_REF
-                data[key] = generated
+            if key not in required:
+                continue
+            generated = self._gen_any(value)
+            if generated is _RECURSIVE_REF:
+                # Without this key the object cannot validate, so the object itself is unproductive and a
+                # surrounding `anyOf`/`oneOf` fallback gets to try another branch.
+                return _RECURSIVE_REF
+            data[key] = generated
 
+        addition_props = schema.get('additionalProperties')
         max_properties = self._finite_bound(schema, 'maxProperties')
-        if (addition_props := schema.get('additionalProperties')) and (
-            max_properties is None or max_properties > len(data)
+        if addition_props and (max_properties is None or max_properties > len(data)):
+            self._add_initial_additional_property(data, properties, addition_props, property_names)
+
+        if not self._add_min_properties(
+            data,
+            properties,
+            addition_props,
+            self._finite_bound(schema, 'minProperties') or 0,
+            property_names,
         ):
+            # `minProperties` cannot be reached because the only filler left is recursive, so this object is
+            # unproductive like one with an unproductive required key.
+            return _RECURSIVE_REF
+        return data
+
+    def _add_initial_additional_property(
+        self,
+        data: dict[str, Any],
+        properties: dict[str, Any],
+        addition_props: Any,
+        property_names: dict[str, Any] | None,
+    ) -> None:
+        """Add the one additional property an object starts with, under a legacy or `propertyNames` key."""
+        if property_names is None:
             add_prop_key = 'additionalProperty'
             while add_prop_key in data:
                 add_prop_key += '_'
             generated = self._gen_any(addition_props)
             if generated is not _RECURSIVE_REF:
                 data[add_prop_key] = generated
+        else:
+            self._add_generated_property(data, data.keys() | properties.keys(), addition_props, property_names)
 
-        if not self._add_min_properties(
-            data, properties, addition_props, self._finite_bound(schema, 'minProperties') or 0
-        ):
-            # `minProperties` cannot be reached because the only filler left is recursive, so this object is
-            # unproductive like one with an unproductive required key.
+    def _usable_property_names(self, property_names: object) -> dict[str, Any] | None:
+        """`propertyNames` to generate keys from, or `None` to keep the legacy key.
+
+        Only schemas generation can honour generate keys: an `enum`, a `const`, or a `format`, directly or
+        through one `$ref` (as Pydantic renders an enum key type). Anything else keeps the legacy key, exactly
+        as before this support existed, so a run that passed with it does not newly crash on a generated key.
+        """
+        if not _utils.is_str_dict(property_names):
+            return None
+        if (ref := property_names.get('$ref')) and isinstance(ref, str):
+            try:
+                property_names = self._resolve_ref(ref)
+            except (KeyError, TypeError):
+                return None
+        if not _utils.is_str_dict(property_names):
+            return None
+        if 'enum' in property_names or 'const' in property_names or 'format' in property_names:
+            return property_names
+        return None
+
+    def _add_generated_property(
+        self,
+        data: dict[str, Any],
+        used_property_names: set[str],
+        addition_props: dict[str, Any] | bool | None,
+        property_names: dict[str, Any],
+    ) -> bool | object:
+        """Add an additional property under a key satisfying `propertyNames`.
+
+        `False` when no key is left, the recursive sentinel when the value cannot be generated.
+        """
+        seed = self.seed
+        key: str | None = None
+        try:
+            for offset in range(len(used_property_names) + 1):
+                self.seed = seed + offset
+                candidate = str(self._gen_any({'type': 'string', **property_names}))
+                if candidate not in used_property_names:
+                    key = candidate
+                    break
+        finally:
+            self.seed = seed
+        if key is None:
+            return False
+        generated = self._gen_any(addition_props or {})
+        if generated is _RECURSIVE_REF:
             return _RECURSIVE_REF
-        return data
+        data[key] = generated
+        return True
 
     def _add_min_properties(
         self,
@@ -817,6 +885,7 @@ class _JsonSchemaTestData:
         properties: dict[str, Any],
         addition_props: dict[str, Any] | bool | None,
         min_properties: float,
+        property_names: dict[str, Any] | None,
     ) -> bool:
         """Add optional properties, then additional ones where the schema allows them, until `minProperties` holds.
 
@@ -830,13 +899,35 @@ class _JsonSchemaTestData:
         # Numbered names keep the time and the names' length linear in `minProperties`.
         numbers = itertools.count(1)
         while len(data) < min_properties:
-            if (key := next(optional, None)) is not None:
-                data[key] = self._gen_any(properties[key])
-            elif (added := self._add_additional_property(data, properties, addition_props, numbers)) is _RECURSIVE_REF:
+            added = self._add_one_min_property(data, properties, addition_props, optional, numbers, property_names)
+            if added is _RECURSIVE_REF:
                 return False
-            elif not added:
+            if not added:
                 return True
         return True
+
+    def _add_one_min_property(
+        self,
+        data: dict[str, Any],
+        properties: dict[str, Any],
+        addition_props: dict[str, Any] | bool | None,
+        optional: Iterator[str],
+        numbers: Iterator[int],
+        property_names: dict[str, Any] | None,
+    ) -> bool | object:
+        """Add one property toward `minProperties`.
+
+        `True` when one was added, `False` when filling should stop without reaching it (no additional
+        properties allowed, or no `propertyNames` key left), the recursive sentinel when blocked by recursion.
+        """
+        if (key := next(optional, None)) is not None:
+            data[key] = self._gen_any(properties[key])
+            return True
+        if addition_props is False:
+            return False
+        if property_names is None:
+            return self._add_additional_property(data, properties, addition_props, numbers)
+        return self._add_generated_property(data, data.keys() | properties.keys(), addition_props, property_names)
 
     def _add_additional_property(
         self,
