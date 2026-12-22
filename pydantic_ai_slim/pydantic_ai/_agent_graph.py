@@ -7621,6 +7621,12 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             message = _content_filter.content_filter_message(self.model_response.provider_details)
             raise exceptions.ContentFilterError(message, body=body)
 
+        # Anthropic ends a response this way when the output never matched the schema, and `AnthropicModel`
+        # discards its parts: the model tried to answer, so the empty response is retried, not a `None` result.
+        # Keyed on the raw reason because other providers' empty `error` finishes do end such a run with `None`.
+        if (self.model_response.provider_details or {}).get('finish_reason') == 'schema_enforcement_failed':
+            return None
+
         # If the output type allows `None`, a response with no text output is a valid result:
         # it signals that the model has nothing to say. Some models emit only thinking after
         # completing the task via a tool call, and forcing a retry just makes them produce
