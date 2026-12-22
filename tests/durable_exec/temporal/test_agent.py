@@ -39,7 +39,6 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelRequestAttempt,
-    ModelRequestContext,
     ModelResponse,
     ModelResponseEndEvent,
     ModelResponseRejectedEvent,
