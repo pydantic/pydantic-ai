@@ -772,6 +772,7 @@ class GoogleModel(Model[Client]):
         (<https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/content-generation-parameters>),
         unlike the Gemini API, which documents the 3.5 models as ignoring them too. A user who has checked a
         model on Google Cloud can turn the omission back on with `profile=`.
+
         On the Gemini API, `gemini-2.5-flash-lite` also gets `google_minimal_thinking_budget=512`, and `gemini-2.5-flash`
         gets `thinking_always_enabled`, so `thinking=False` sends the minimum `thinking_budget` that its reroute target
         accepts instead of 0.
