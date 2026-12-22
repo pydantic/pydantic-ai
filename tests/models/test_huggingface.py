@@ -1692,6 +1692,7 @@ async def test_cache_read_tokens_from_recorded_router_hit(allow_model_requests: 
 
     async with agent.run_stream(prompt) as stream_result:
         await stream_result.get_output()
+        assert stream_result.usage.cache_read_tokens > 0
     async with agent.run_stream(prompt) as stream_result:
         await stream_result.get_output()
         assert stream_result.usage.cache_read_tokens > 0
