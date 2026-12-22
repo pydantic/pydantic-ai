@@ -681,6 +681,15 @@ class _ToolApprovalMetadata(BaseModel):
     reason: str
 
 
+class _BrowserTarget(BaseModel):
+    """The tabs a held `PlaywrightBrowser` call may act on, from its `browser_target` metadata."""
+
+    tab: int | None
+    """The active tab's index in `tabs`."""
+    tabs: list[str]
+    """Each open tab's origin."""
+
+
 class _ToolCallRequest(PermissionRequest):
     """A Pax plugin tool call held via `require_tool_approval` and answered through `approval_handler`."""
 
@@ -785,12 +794,16 @@ def _tool_call_requests(requests: DeferredToolRequests) -> list[_ToolCallRequest
             parsed = _ToolApprovalMetadata.model_validate(meta[_TOOL_APPROVAL_KEY])
         except ValidationError:  # pragma: no cover -- only `require_tool_approval` writes this key.
             continue
+        reason = parsed.reason
+        if 'browser_target' in meta and (target := _BrowserTarget.model_validate(meta['browser_target'])).tabs:
+            tabs = (f'{i} {origin}' + (' (active)' if i == target.tab else '') for i, origin in enumerate(target.tabs))
+            reason = f'{reason} Open tabs: {", ".join(tabs)}.'
         found.append(
             _ToolCallRequest(
                 call=call,
                 action='command',
                 subject=f'{call.tool_name}({call.args_as_json_str()})',
-                reason=parsed.reason,
+                reason=reason,
             )
         )
     return found

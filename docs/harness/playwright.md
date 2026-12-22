@@ -721,6 +721,17 @@ an egress firewall, or front it with a proxy, and pair it with the harness's
 tool-approval hooks for consequential actions, to cover what the policy
 doesn't.
 
+A browser call other than `navigate` that is held for approval is bound to the
+browser's open tabs: when the approved call runs in the same run, the browser
+compares the open tabs, the active one, and each tab's top-level origin with what
+it recorded when the call was held, and returns an error instead of acting if
+they differ. A call held before the browser started is refused once a page is
+open. Frame origins are not compared, so a frame replaced inside an unchanged
+page does not refuse the call. The comparison happens just before the call acts,
+not atomically with it, and an approval answered in a later run is not bound. A
+call held from `before_tool_execute` carries what was recorded in its metadata
+as `browser_target`: the active `tab` index, and `tabs`, each tab's origin.
+
 ## Further reading
 
 - [Browser automation with Pydantic-AI + Playwright](https://techcommunity.microsoft.com/blog/azuredevcommunityblog/browser-automation-with-pydantic-ai--playwright/4547971) (Microsoft): this
