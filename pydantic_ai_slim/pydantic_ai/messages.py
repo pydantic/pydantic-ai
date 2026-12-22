@@ -8407,10 +8407,12 @@ def sanitize_messages(
       `True` and `'allow-local'` are reset by default. Applies to file URLs in user content and
       those nested in tool return parts.
     - [`TextContent.metadata`][pydantic_ai.messages.TextContent.metadata] on the text items of a
-      [`UserPromptPart`][pydantic_ai.messages.UserPromptPart] and nested in tool return parts,
-      resetting it to `None` and keeping the text. Metadata is never sent to the model, but
-      application code and capabilities read it to recognize content they added themselves, such as a
-      background task's report, so a client that can set it could make its own text pass as theirs.
+      [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], resetting it to `None` and keeping the text.
+      Metadata is never sent to the model, but application code and capabilities read it to recognize content
+      they added themselves, such as a background task's report, so a client that can set it could make its own
+      text pass as theirs. On text items nested in tool return parts, only the framework-reserved
+      `__pydantic_ai__` key is dropped and your own keys are kept, so don't rely on your own keys to recognize
+      your content inside a client's tool returns.
     - [`UploadedFile`][pydantic_ai.messages.UploadedFile] items unless `allow_uploaded_files=True`.
       Like a non-HTTP `FileUrl`, an `UploadedFile` references an object the model provider fetches
       using the server-side IAM role. Applies to uploaded files in user content and those nested in
