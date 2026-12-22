@@ -219,12 +219,13 @@ transcriber = Transcriber('fishaudio:transcribe-2-pro')
 ```
 
 `transcribe-2-pro` supports word timestamps (`segments`, no speaker labels), speaker diarization (turn-level
-`speaker_turns`, mapped into `result.timestamps` when `timestamps='segment'` or when `timestamps=True` with
-`diarize=True`), `keyterms`, `fishaudio_tag_audio_events`, `fishaudio_num_speakers` / `fishaudio_min_speakers` /
-`fishaudio_max_speakers`, `fishaudio_text_format` (`'written'` or `'spoken'`), and `fishaudio_verbatim` via
+`speaker_turns`, mapped into `result.timestamps` when `timestamps='segment'`, when `timestamps=True` with
+`diarize=True`, or when `diarize=True` is set without `timestamps`), `keyterms`, `fishaudio_tag_audio_events`,
+`fishaudio_num_speakers` / `fishaudio_min_speakers` / `fishaudio_max_speakers`, `fishaudio_text_format`
+(`'written'` or `'spoken'`), and `fishaudio_verbatim` via
 [`FishAudioTranscriptionSettings`][pydantic_ai.transcription.fishaudio.FishAudioTranscriptionSettings].
 `transcribe-1-pro` supports diarization, word and turn timestamps, `fishaudio_tag_audio_events`, and speaker counts,
-but ignores `keyterms`, `fishaudio_text_format`, and `fishaudio_verbatim`.
+but warns about and omits `keyterms`, `fishaudio_text_format`, and `fishaudio_verbatim`.
 
 ## Settings
 

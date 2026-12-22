@@ -9,7 +9,7 @@ from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import httpx2
@@ -1687,26 +1687,32 @@ async def test_fishaudio_transcription_wire_contract_and_timestamps():
     assert auto_diarize_res.timestamps[0].granularity == 'segment'
     assert auto_diarize_res.timestamps[0].speaker_id == 'speaker:0'
 
+    # `diarize=True` without `timestamps` still sends `ignore_timestamps='false'` and returns speaker turns.
+    diarize_only_res = await model.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(diarize=True))
+    assert ('ignore_timestamps', 'false') in _multipart_field_values(requests[-1].content)
+    assert ('diarize', 'true') in _multipart_field_values(requests[-1].content)
+    assert diarize_only_res.timestamps == [
+        SpeechTimestamp(
+            text='Hello Marcelo. [laughter]',
+            start_ms=100,
+            duration_ms=900,
+            granularity='segment',
+            speaker_id='speaker:0',
+        )
+    ]
+
     # `timestamps=True` without explicit `diarize=True` returns word `segments`.
     auto_word_res = await model.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(timestamps=True))
     assert auto_word_res.timestamps[0].granularity == 'word'
 
-    # `timestamps=False` sends `ignore_timestamps='true'` explicitly and returns empty timestamps.
-    no_ts_res = await model.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(timestamps=False))
+    # `timestamps=False` sends `ignore_timestamps='true'` explicitly and returns empty timestamps even with `diarize=True`.
+    no_ts_res = await model.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(timestamps=False, diarize=True))
     assert ('ignore_timestamps', 'true') in _multipart_field_values(requests[-1].content)
     assert no_ts_res.timestamps == []
 
-    # `timestamps='segment'` with `diarize=False` warns, omits `ignore_timestamps='false'`, and returns no timestamps.
-    no_diarize_model = _fishaudio_model(
-        'transcribe-2-pro',
-        lambda req: httpx2.Response(
-            200,
-            json={k: v for k, v in payload.items() if k != 'speaker_turns'},
-        ),
-        requests,
-    )
+    # `timestamps='segment'` with `diarize=False` warns, omits `ignore_timestamps='false'`, and ignores `speaker_turns` even if returned.
     with pytest.warns(UnsupportedSettingWarning, match="timestamps='segment'"):
-        no_diarize_seg = await no_diarize_model.transcribe(
+        no_diarize_seg = await model.transcribe(
             AUDIO, settings=FishAudioTranscriptionSettings(timestamps='segment', diarize=False)
         )
     assert ('ignore_timestamps', 'false') not in _multipart_field_values(requests[-1].content)
@@ -1796,12 +1802,40 @@ async def test_fishaudio_transcription_legacy_and_v1_pro_warnings_and_media_type
         )
     legacy_msgs = [str(w.message) for w in legacy_warnings]
     assert any('diarize' in m for m in legacy_msgs)
+    assert any('timestamps=' in m for m in legacy_msgs)
     assert any('fishaudio_tag_audio_events' in m for m in legacy_msgs)
     assert any('fishaudio_num_speakers' in m for m in legacy_msgs)
     assert _multipart_field_values(requests[-1].content) == []
 
+    await legacy.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(timestamps=True))
+    assert ('ignore_timestamps', 'false') in _multipart_field_values(requests[-1].content)
+
     with pytest.raises(UserError, match='Fish Audio `transcribe-1` supports'):
         await legacy.transcribe(BinaryContent(data=b'fake', media_type='video/webm'))
+
+
+async def test_fishaudio_transcription_url_inputs_download_locally():
+    """Not a VCR test: pins that `AudioUrl` inputs are downloaded and validated against the model's media table."""
+    requests: list[httpx2.Request] = []
+    model = _fishaudio_model(
+        'transcribe-2-pro', lambda req: httpx2.Response(200, json={'text': 'ok', 'duration': 1.0}), requests
+    )
+    with patch(
+        'pydantic_ai.transcription._helpers._download_item',
+        new=AsyncMock(return_value={'data': b'fake', 'data_type': 'video/webm'}),
+    ):
+        await model.transcribe(AudioUrl('https://example.com/call.webm'))
+    assert requests[-1].url.path == '/v1/asr'
+
+    legacy = _fishaudio_model(
+        'transcribe-1', lambda req: httpx2.Response(200, json={'text': 'ok', 'duration': 1.0}), requests
+    )
+    with patch(
+        'pydantic_ai.transcription._helpers._download_item',
+        new=AsyncMock(return_value={'data': b'fake', 'data_type': 'video/webm'}),
+    ):
+        with pytest.raises(UserError, match='Fish Audio `transcribe-1` supports'):
+            await legacy.transcribe(AudioUrl('https://example.com/call.webm'))
 
 
 async def test_fishaudio_transcription_validation_and_errors():
@@ -1924,7 +1958,11 @@ async def test_fishaudio_transcription_diarize_respects_profile_overrides():
         },
     )
     await enabled.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(diarize=True, fishaudio_num_speakers=2))
-    assert _multipart_field_values(requests[-1].content) == [('diarize', 'true'), ('num_speakers', '2')]
+    assert _multipart_field_values(requests[-1].content) == [
+        ('ignore_timestamps', 'false'),
+        ('diarize', 'true'),
+        ('num_speakers', '2'),
+    ]
 
     with pytest.raises(UserError, match='integer >= 1'):
         await enabled.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(fishaudio_num_speakers=0))

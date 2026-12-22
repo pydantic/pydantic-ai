@@ -392,6 +392,8 @@ def _resolve_ignore_timestamps(
     if timestamps is False:
         return 'true'
     if not timestamps:
+        if profile.get('supports_diarization') and settings.get('diarize') is True:
+            return 'false'
         return None
     granularities = profile.get('supported_timestamp_granularities', frozenset())
     if timestamps == 'segment' and profile.get('supports_diarization') and settings.get('diarize') is False:
@@ -431,10 +433,12 @@ def _map_timestamps(
     extra: dict[str, Any] = {'speaker_turns': speaker_turns} if speaker_turns else {}
     extra_with_segments = {**extra, 'segments': segments} if segments else extra
 
+    diarize = settings.get('diarize')
     use_turns = bool(speaker_turns) and (
-        timestamps_setting == 'segment' or (timestamps_setting is True and settings.get('diarize') is True)
+        (timestamps_setting == 'segment' and diarize is not False)
+        or (timestamps_setting in (True, None) and diarize is True)
     )
-    if not timestamps_setting or (timestamps_setting == 'segment' and not use_turns):
+    if not use_turns and (not timestamps_setting or timestamps_setting == 'segment'):
         return [], extra_with_segments
     if use_turns:
         return [
