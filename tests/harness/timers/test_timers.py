@@ -875,7 +875,7 @@ def test_constructor_validation_and_durability() -> None:
         Agent('test', capabilities=[Timers(), RecordingDurability()])
 
 
-async def test_timer_toolset_outside_wrap_run_raises_user_error() -> None:
+async def test_timer_toolset_without_timers_active_raises_user_error() -> None:
     toolset = Timers[None]().get_toolset()
     assert toolset is not None
 
@@ -885,6 +885,32 @@ async def test_timer_toolset_outside_wrap_run_raises_user_error() -> None:
     agent = Agent(_streaming_model(respond), deps_type=None, toolsets=[toolset])
     with pytest.raises(UserError, match='active run'):
         await agent.run('list')
+
+
+async def test_a_copy_loaded_mid_run_binds_the_run_and_wakes_it() -> None:
+    """A deferred `Timers` misses `before_run` and `wrap_run`, so it binds the run when it's loaded."""
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        requests = [message for message in messages if isinstance(message, ModelRequest)]
+        if len(requests) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'timers'}, tool_call_id='load')])
+        if len(requests) == 2:
+            args = {'prompt': 'check', 'delay_seconds': 0}
+            return ModelResponse(parts=[ToolCallPart('schedule_timer', args, tool_call_id='schedule')])
+        return ModelResponse(parts=[TextPart(f'request {len(requests)}')])
+
+    timers = Timers[None](min_delay_seconds=0, defer_loading=True, description='Wake-up timers.')
+    result = await Agent(_streaming_model(respond), capabilities=[timers]).run('go')
+
+    fired = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, TimerFiredPart)
+    ]
+    assert [part.content for part in fired] == ['check']
+    assert result.output == 'request 4'
 
 
 async def test_zero_delay_timer_delivers_during_active_run() -> None:
