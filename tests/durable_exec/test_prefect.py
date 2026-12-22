@@ -3257,7 +3257,13 @@ def test_cache_policy_key_of_a_capability_part_without_a_survival_policy_is_pinn
         content='Page text.', source=CapabilitySource('reporter', authority='none'), capability_id='reporter'
     )
     assert key_for(part) == snapshot('193d7a543120168544c75c9d202d7a08')
-    assert key_for(replace(part, compaction_survival=CompactionSurvival(keep_latest_by=()))) != key_for(part)
+    surviving = replace(part, compaction_survival=CompactionSurvival(keep_latest_by=()))
+    assert key_for(surviving) != key_for(part)
+    # A part kept only for its run keys apart from one kept for the conversation, but the run a compaction stamped
+    # on it never reaches the model, so it doesn't fork the key.
+    per_run = replace(part, compaction_survival=CompactionSurvival(keep_latest_by=(), lifetime='run'))
+    assert key_for(per_run) != key_for(surviving)
+    assert key_for(replace(per_run, origin_run_id='first')) == key_for(per_run)
 
 
 def test_cache_policy_normalizes_a_synthetic_capability_id_on_a_source():
