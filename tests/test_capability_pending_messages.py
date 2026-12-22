@@ -117,13 +117,21 @@ def test_pending_message_queue_state_and_copy_round_trip():
         assert queue == [pending]
 
 
-def test_pickling_a_queue_keeps_the_held_parts_no_copy_matched_yet():
-    """A run resumed at a step boundary doesn't match a held copy again that a copy matched before it."""
-    held = UserPromptPart(content='held')
-    queue = PendingMessageQueue(held_at_start=[held])
+@pytest.mark.parametrize(
+    'held_at_start',
+    [None, [UserPromptPart(content='held')], []],
+    ids=['not-read-yet', 'none-matched-yet', 'all-matched'],
+)
+def test_pickling_a_queue_keeps_its_held_parts(held_at_start: list[ModelRequestPart] | None):
+    """A run resumed at a step boundary doesn't match a held copy again that a copy matched before it.
+
+    Not a VCR test: this pins how a queue serializes its held parts, which no provider exchange observes. A queue whose
+    held parts were all matched keeps the empty list rather than `None`, which would read the history again.
+    """
+    queue = PendingMessageQueue(held_at_start=held_at_start)
     for restored in (pickle.loads(pickle.dumps(queue)), copy.deepcopy(queue)):
-        assert restored._held_at_start == [held]  # pyright: ignore[reportPrivateUsage]
-    assert pickle.loads(pickle.dumps(PendingMessageQueue()))._held_at_start is None
+        assert restored._held_at_start == held_at_start  # pyright: ignore[reportPrivateUsage]
+        assert (restored._held_at_start is None) == (held_at_start is None)  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize('at_end', [False, True], ids=['between-nodes', 'run-ending'])
