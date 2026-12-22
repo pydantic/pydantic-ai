@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import warnings
 from collections import Counter
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Generic, TypeGuard
 
 from pydantic.alias_generators import to_snake
 
-from pydantic_ai._deferred_capabilities import LoadCapabilityReturnPart, LoadExchanges
+from pydantic_ai._deferred_capabilities import (
+    DEFERRED_CAPABILITY_CATALOG_ID,
+    LoadCapabilityReturnPart,
+    LoadExchanges,
+    catalog_lists,
+)
 from pydantic_ai._run_context import AgentDepsT, RunContext
 from pydantic_ai._utils import dataclasses_no_defaults_repr, is_str_dict
 from pydantic_ai.exceptions import UserError
@@ -31,6 +36,7 @@ from pydantic_ai.messages import (
     ModelResponsePart,
     ModelSettingsDeltaPart,
     _delta_source_for_authority,  # pyright: ignore[reportPrivateUsage]
+    _lowered_capability_id,  # pyright: ignore[reportPrivateUsage]
     _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.template import TemplateStr
@@ -630,7 +636,6 @@ class LoadedInstructionValues:
         return replaced is not None and replaced.text is not None and replaced.authority == 'operator'
 
 
-
 def loaded_window_parts(
     messages: Sequence[ModelMessage],
 ) -> Iterator[tuple[int, ModelRequestPart | ModelResponsePart]]:
@@ -943,6 +948,87 @@ def is_lowered_statement(part: ModelRequestPart | ModelResponsePart) -> TypeGuar
     return isinstance(part, InstructionDeltaPart) and part.authority != 'operator' and part.id is not None
 
 
+_CATALOG_INSTRUCTION_ID = InstructionId(CapabilityInstructionSource(DEFERRED_CAPABILITY_CATALOG_ID))
+
+
+def named_capability_id(instruction_id: InstructionId | None) -> str | None:
+    """The capability whose text the lowered block `instruction_id` states, if it names one.
+
+    A capability's own block, `capability:<id>`, and its entry in the deferred capability catalog, stated as data while
+    it's lowered, both name it. A catalog entry keyed by a hash of the id, a block of a capability without an `id` and
+    a tool gate's catalog name none.
+    """
+    capability_id = _lowered_capability_id(instruction_id)
+    return capability_id if capability_id and not capability_id.startswith(':') else None
+
+
+def lowered_capability_ids(block_ids: Iterable[str]) -> set[str]:
+    """The capabilities the blocks below `'operator'` authority, by the id `lowered_instruction_id` takes, name."""
+    return {
+        capability_id
+        for block_id in block_ids
+        if (capability_id := named_capability_id(lowered_instruction_id(block_id))) is not None
+    }
+
+
+def _carried_at_operator(values: Mapping[InstructionId, str | None], capability_ids: Collection[str]) -> set[str]:
+    """The capabilities in `capability_ids` whose text one of the prefix's append-mode blocks, `values`, carries.
+
+    One of the capability's own blocks, or its entry in the deferred capability catalog. These blocks are the
+    operator's: a block below it never enters the prefix.
+    """
+    carried: set[str] = set()
+    for instruction_id, text in values.items():
+        if text is None:
+            continue
+        if instruction_id == _CATALOG_INSTRUCTION_ID:
+            carried.update(capability_id for capability_id in capability_ids if catalog_lists(text, capability_id))
+        elif isinstance(source := instruction_id.source, CapabilityInstructionSource) and source.id in capability_ids:
+            carried.add(source.id)
+    return carried
+
+
+def lowered_from_operator(
+    recorded: Mapping[InstructionId, str | None], current: Mapping[InstructionId, str | None], lowered: Collection[str]
+) -> set[str]:
+    """The capabilities in `lowered`, now below `'operator'`, whose text the window's blocks carried and no longer do.
+
+    `recorded` are the append-mode blocks as the window last sent them, and `current` as the request has them. Each of
+    these capabilities had its authority lowered, and its text, which the prefix carried in the operator's voice, is
+    now stated as data: `update_instruction_history` opens a new window for it, so the earlier text isn't sent again.
+    """
+    return _carried_at_operator(recorded, lowered) - _carried_at_operator(current, lowered)
+
+
+def superseded_at(messages: Sequence[ModelMessage], index: int) -> set[str]:
+    """The capabilities whose operator text the instruction window opened at `messages[index]` left out, lowered.
+
+    Each one's statement below `'operator'`, after the request's baseline, replaces text the window before carried in
+    the operator's voice (see `lowered_from_operator`), so it's rendered with a note saying so. History alone decides
+    it, so every later request, and a restart, renders it the same. The window is the request's first baseline's: a
+    request resumed in a window with no blocks records another empty baseline after the statements. A compaction in
+    the request supersedes nothing: it already took the earlier text out.
+    """
+    message = messages[index]
+    boundary = next((position for position, part in enumerate(message.parts) if is_window_boundary(part)), -1)
+    if boundary < 0 or any(isinstance(part, CompactionPart) for part in message.parts):
+        return set()
+    baseline = message.parts[boundary]
+    assert isinstance(baseline, InstructionBaselinePart)
+    stated = {
+        capability_id
+        for part in message.parts[boundary + 1 :]
+        if is_lowered_statement(part)
+        and part.content is not None
+        and (capability_id := named_capability_id(part.id)) is not None
+    }
+    earlier = [*messages[:index], replace(message, parts=message.parts[:boundary])]
+    if not stated or (window := instruction_window(earlier)) is None:
+        return set()
+    recorded = _recorded_instruction_values(earlier, window) or {}
+    return lowered_from_operator(recorded, InstructionValues.at(baseline).values, stated)
+
+
 def update_lowered_instruction_history(
     messages: Sequence[ModelMessage],
     parts: Sequence[InstructionPart],
@@ -1061,6 +1147,7 @@ def update_instruction_history(
     *,
     removed: Collection[InstructionId] = (),
     rewrites_outside_prefix: bool = False,
+    lowered: Collection[str] = (),
 ) -> list[InstructionPart] | None:
     """Preserve the instruction prefix and append changed instruction blocks to the outgoing request.
 
@@ -1078,6 +1165,11 @@ def update_instruction_history(
     `resolve_sourced_instructions_and_removals` returns them: the model reads what a fresh run would send it rather
     than the block's earlier text and a withdrawal. `ModelInstructions` removes its block for a model it has no text
     for. A block that's left out without being removed is withdrawn instead.
+
+    `lowered` are the capabilities below `'operator'` authority, by id. One whose text the window's blocks carry in
+    the operator's voice, its own block or its catalog entry, had its authority lowered: the request opens a new window
+    without that text, so it's never sent again, and its statement as data replaces it (see `superseded_at`). A raised
+    authority needs nothing of the kind: its text is appended as any change is.
     """
     normalized = _normalize_append_parts(instructions or [])
     baseline = instruction_window(messages)
@@ -1100,6 +1192,7 @@ def update_instruction_history(
             removed=removed,
             recorded=recorded,
             rewrites_outside_prefix=rewrites_outside_prefix,
+            lowered=lowered,
         )
     ):
         _record_window_changes(targets, recorded, normalized)
@@ -1126,16 +1219,20 @@ def _stays_in_window(
     removed: Collection[InstructionId],
     recorded: Mapping[InstructionId, str | None],
     rewrites_outside_prefix: bool,
+    lowered: Collection[str],
 ) -> bool:
     """Whether the request can be sent with `baseline`'s prefix, as `continues_window` decides.
 
-    A removed block the model still reads, per `recorded`, opens a window without it rather than being withdrawn.
+    A removed block the model still reads, per `recorded`, opens a window without it rather than being withdrawn, and
+    so does text of a capability whose authority was lowered (see `lowered_from_operator`).
 
     A block a loaded capability holds that the prefix now carries, because the capability is eager, changes owner
     at a new window's baseline, so its changes from then on are the prefix's.
     """
     present = {part.id for part in normalized}
     if any(recorded.get(block_id) is not None for block_id in removed if block_id not in present):
+        return False
+    if lowered and lowered_from_operator(recorded, _append_values(normalized), lowered):
         return False
     takes_over = any(
         part.on_change == 'append' and _loaded_block_capability_id(part.id) in loaded for part in normalized
@@ -1165,7 +1262,7 @@ def _record_window_changes(
     targets: Sequence[ModelRequest], recorded: Mapping[InstructionId, str | None], normalized: list[InstructionPart]
 ) -> None:
     """Record each append-mode block whose value differs from `recorded`, the one its window last sent."""
-    current = {part.id: part.content or None for part in normalized if part.on_change == 'append' and part.id}
+    current = _append_values(normalized)
     changes = [
         _instruction_change(instruction_id, recorded.get(instruction_id), current.get(instruction_id))
         for instruction_id in dict.fromkeys([*recorded, *current])
@@ -1174,6 +1271,11 @@ def _record_window_changes(
     if changes:
         for target in targets:
             target.parts = [*target.parts, *changes]
+
+
+def _append_values(normalized: Sequence[InstructionPart]) -> dict[InstructionId, str | None]:
+    """Each append-mode block's current value, by id."""
+    return {part.id: part.content or None for part in normalized if part.on_change == 'append' and part.id}
 
 
 def recorded_prefix(
