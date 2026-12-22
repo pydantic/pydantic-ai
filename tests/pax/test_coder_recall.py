@@ -14,7 +14,7 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.capabilities import CompactionThreshold, LocalWorkspace
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -54,6 +54,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import JsonValue, PluginHost, SessionCatalog, Transcript, collect
+from pydantic_ai_pax.runtime.search_index import open_search_index
 from pydantic_ai_pax.runtime.session import Session, SessionStepStore, step_store
 from pydantic_ai_pax.runtime.sessions import Sessions
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
@@ -172,7 +173,7 @@ async def _run_search(
     result = await agent.run(
         'recall',
         conversation_id=host.conversation.conversation_id,
-        capabilities=[*loaded.capabilities, LocalWorkspace(host.workspace)],
+        capabilities=[*loaded.capabilities, LocalWorkspace(host.directory)],
     )
     [tool_return] = [
         part
@@ -205,7 +206,7 @@ def _coder_host(
         settings=settings,
         conversation=transcript,
         sessions=sessions,
-        workspace=lambda: workspace,
+        directory=lambda: workspace,
     )
 
 
@@ -213,6 +214,7 @@ async def test_recalls_same_repo_worktree_subdir_and_removed_excludes_archived_a
     """Repo recall includes main, subdir, verified worktrees, submodules, and verified removed checkouts; excludes archived, other, nested, and forged repos."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = step_store(store)
+    steps.search_index = open_search_index(store.database)
     catalog = _StoreCatalog(store)
 
     repo = _init_repo(tmp_path / 'repo')
@@ -512,8 +514,10 @@ async def test_recalls_same_repo_worktree_subdir_and_removed_excludes_archived_a
     assert 'alpha-main-token' not in bare_wt_out
 
     # Requesting an out-of-repo run_id explicitly fails closed.
-    blocked, _ = await _run_search(host=host, query='alpha-other-repo-token', run_id='run-other')
-    assert "No persisted history for run 'run-other'." in blocked
+    # The query matches an in-scope run too, so ignoring `run_id` would show it.
+    blocked, _ = await _run_search(host=host, query='alpha', run_id='run-other')
+    assert "No matches for 'alpha' in persisted history." in blocked
+    assert 'alpha-main-token' not in blocked
 
     # A session opened inside the forged directory cannot reach the victim repo's live or removed sessions.
     forged_host = _coder_host(workspace=forged, conversation_id='conv-forged-live', steps=steps, sessions=catalog)
@@ -819,7 +823,7 @@ async def test_step_cache_stays_bounded_across_uncompacted_turns_and_new_convers
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Cumulative per-run histories don't pile up in the source across searches and `/new`."""
-    monkeypatch.setattr(coder_recall, '_STEP_CACHE_MAX_MESSAGES', 50)
+    monkeypatch.setattr(coder_recall, '_CACHE_MAX_MESSAGES', 50)
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = step_store(store)
     repo = _init_repo(tmp_path / 'repo')
@@ -916,9 +920,11 @@ async def test_recovers_compaction_dropped_messages_in_current_conversation(tmp_
         message_history=second.all_messages(),
         conversation_id=conv_id,
         capabilities=[
-            SlidingWindowCompaction[None](max_messages=2, keep_messages=1),
+            SlidingWindowCompaction[None](keep_messages=1),
             StepPersistence[None](store=steps, capture_frontier=True),
             *loaded.capabilities,
+            # After coder's own threshold, which it replaces.
+            CompactionThreshold(tokens=1),
             LocalWorkspace(repo),
         ],
     )
@@ -1028,9 +1034,9 @@ async def test_real_sessions_catalog_searches_without_triggering_namer_backfill(
         sessions.close()
 
 
-async def test_session_recall_setting_disables_tool_when_false(tmp_path: Path) -> None:
-    """`CoderSettings.session_recall` defaults to `True`; setting it to `False` omits `search_conversation_history`."""
-    assert CoderSettings().session_recall is True
+async def test_conversation_search_setting_disables_tool_when_false(tmp_path: Path) -> None:
+    """`CoderSettings.conversation_search` defaults to `True`; saving `session_recall: false` omits `search_conversation_history`."""
+    assert CoderSettings().conversation_search is True
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = step_store(store)
     catalog = _StoreCatalog(store)
@@ -1070,6 +1076,7 @@ async def test_same_model_default_excludes_other_models_and_imports_until_opted_
     """Unsaved `session_recall` restricts recall to the active model and skips unrun imports; saving `true` recalls all models."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = step_store(store)
+    steps.search_index = open_search_index(store.database)
     catalog = _StoreCatalog(store)
     repo = _init_repo(tmp_path / 'repo')
 
@@ -1108,8 +1115,10 @@ async def test_same_model_default_excludes_other_models_and_imports_until_opted_
     assert 'opal-claude-import' not in hosted_out
 
     # Step-run direct run_id request for an excluded other-model run also fails closed.
-    blocked, _ = await _run_search(host=hosted_host, query='opal-ollama-local', run_id='run-conv-ollama')
-    assert "No persisted history for run 'run-conv-ollama'." in blocked
+    # The query matches an allowed run too, so ignoring `run_id` would show it.
+    blocked, _ = await _run_search(host=hosted_host, query='opal', run_id='run-conv-ollama')
+    assert "No matches for 'opal' in persisted history." in blocked
+    assert 'opal-hosted-same' not in blocked
 
     # Default (unsaved `session_recall`) on agent default (`model=None`): sees default-model sessions, excludes imports and other models.
     default_host = _coder_host(
@@ -1170,3 +1179,21 @@ async def test_step_store_without_sessions_uses_conversation_scope_and_stock_age
     assert 'search_conversation_history' not in {
         tool.name for tool in stock_model.last_model_request_parameters.function_tools
     }
+
+
+async def test_saved_history_cache_stays_within_its_message_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: the cache's message budget is internal memory behavior that no provider exchange shows."""
+    monkeypatch.setattr(coder_recall, '_CACHE_MAX_MESSAGES', 10)
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    repo = _init_repo(tmp_path / 'repo')
+    source = RepoHistorySource(
+        step_store=None, sessions=_StoreCatalog(store), workspace=lambda: repo, conversation_id=lambda: 'current'
+    )
+    for n in range(5):
+        history = [message for turn in range(4) for message in _exchange(f'conv-{n}-{turn}', 'ok')]
+        await store.save(summary=ConversationSummary(id=f'conv-{n}', workspace=str(repo)), messages=history)
+    assert len(await _search(source)) == 5
+    cached = source._saved_cache.values()  # pyright: ignore[reportPrivateUsage]
+    assert 0 < sum(len(messages) for _, messages in cached) <= 10

@@ -10,7 +10,7 @@
 
 ---
 
-**Pydantic AI Harness** is the official [capability](https://ai.pydantic.dev/capabilities/overview/) and harness library for [Pydantic AI](https://ai.pydantic.dev/). Every Pydantic AI agent already has a light harness: the typed agent loop, [any model](https://ai.pydantic.dev/models/), your own tools, structured output. For simple agents that's enough. But set an agent loose on complex, long-running work (fix a codebase, research a question, run for hours unattended) and what it needs around the model grows: a [workspace](pydantic_ai_harness/file_system/) to act in, a [plan](pydantic_ai_harness/planning/) it keeps current, [memory](pydantic_ai_harness/memory/) that carries across sessions, [sub-agents](pydantic_ai_harness/sub_agents/) to hand work to, [context management](pydantic_ai_harness/compaction/) for long runs, and [durable execution](https://ai.pydantic.dev/capabilities/durable_execution/overview/) that survives a restart. **Pydantic AI Harness** ships that harness.
+**Pydantic AI Harness** is the official [capability](https://ai.pydantic.dev/capabilities/overview/) SDK and harness for [Pydantic AI](https://ai.pydantic.dev/). Every Pydantic AI agent already has a light harness: the typed agent loop, [any model](https://ai.pydantic.dev/models/), your own tools, structured output. For simple agents that's enough. But set an agent loose on complex, long-running work (fix a codebase, research a question, run for hours unattended) and what it needs around the model grows: a [workspace](pydantic_ai_harness/file_system/) to act in, a [plan](pydantic_ai_harness/planning/) it keeps current, [memory](pydantic_ai_harness/memory/) that carries across sessions, [sub-agents](pydantic_ai_harness/sub_agents/) to hand work to, [context management](pydantic_ai_harness/compaction/) for long runs, and [durable execution](https://ai.pydantic.dev/capabilities/durable_execution/overview/) that survives a restart. **Pydantic AI Harness** ships that harness.
 
 Everything here is one primitive: a [capability](https://ai.pydantic.dev/capabilities/), a self-contained unit of agent behavior you add to `capabilities=[...]` on any agent. There are [100+ of them](#capabilities), and complete agents like [Coder](pydantic_ai_harness/coder/) and [Researcher](pydantic_ai_harness/researcher/) are themselves combinations of capabilities. Use a single capability, compose your own set, or start from the whole coding agent and swap parts out. [Build your own coding agent in Python](https://pydantic.dev/docs/ai/guides/build-your-own-coding-agent/) walks through all three.
 
@@ -116,7 +116,7 @@ Compose your own when `Coder`'s own settings cannot give you the agent you want.
 
 ```python
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.capabilities import CompactionThreshold, LocalWorkspace
 from pydantic_ai_harness import FileSystem, RepoContext
 from pydantic_ai_harness.compaction import ClearToolResults
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
@@ -127,7 +127,8 @@ agent = Agent(
         LocalWorkspace('.'),
         FileSystem(tools=['read_file', 'list_files', 'grep']),  # no write or edit tool
         RepoContext(),  # your AGENTS.md and CLAUDE.md
-        ClearToolResults(max_fraction=0.8, keep_pairs=3),  # keeps long runs inside the window
+        CompactionThreshold(fraction=0.8),  # compacts long runs to stay inside the window
+        ClearToolResults(keep_pairs=3),
         ToolOutputLimits(),  # one large file cannot flood the context
     ],
     instructions='Answer from the code. Quote the file and line you got each claim from.',
@@ -158,7 +159,7 @@ agent = Agent(
 )
 ```
 
-That keeps a trusted agent from accidentally writing outside its working directory: the file tools and commands can write only there, the rest of the host is mounted read-only, `/tmp` is private, and there is no network unless you pass `network=True`.
+That keeps a trusted agent from accidentally writing outside its working directory: the file tools and commands can write only there, the rest of the host is mounted read-only, `/tmp` is private, and there is no network unless you pass `allow_internet_access=True`.
 
 It is not a security boundary, and not a sandbox for untrusted code or an untrusted agent, which is how [`BubblewrappedWorkspace`](pydantic_ai_harness/bubblewrap_sandbox/) puts it itself. Commands share the host kernel and can read every file the host user can, SSH keys and cloud credentials included, and show them to the model; they can signal the user's other processes, and background jobs outlive the run. An agent you do not trust belongs on a machine that is not yours: [E2B](pydantic_ai_harness/e2b_sandbox/), [Modal](pydantic_ai_harness/modal_sandbox/) and [Smol](pydantic_ai_harness/smol_sandbox/) run commands in an isolated cloud sandbox, and the [workspace list](#workspaces) has the rest.
 
@@ -218,6 +219,7 @@ Complete agent stacks as regular combined capabilities: one import gives you a w
 | Harness | Package | What it provides |
 |---|---|---|
 | [Coder](pydantic_ai_harness/coder/) | Harness | Six coding tools, persistent shell commands, delegation to itself, autonomous guidance, and context controls |
+| [Freehand](pydantic_ai_harness/freehand/) | Harness | Minimal coding harness: one `shell` tool, a short descriptive prompt, self-managed `transcript.json`, and a per-turn status meter |
 | [Researcher](pydantic_ai_harness/researcher/) | Harness | A complete web-research stack: search, page fetching, a delegated sub-researcher, and bounded tool output |
 
 ### Workspaces
@@ -235,7 +237,8 @@ Where the agent runs commands and keeps files: this machine, a container, or a s
 | [Modal Sandbox](pydantic_ai_harness/modal_sandbox/) | Harness | Commands and files in an isolated [Modal](https://modal.com) cloud sandbox |
 | [E2B Sandbox](pydantic_ai_harness/e2b_sandbox/) | Harness | Commands and files in an isolated [E2B](https://e2b.dev) cloud sandbox |
 | [Daytona Sandbox](pydantic_ai_harness/daytona_sandbox/) | Harness | Commands and files in an isolated [Daytona](https://www.daytona.io) cloud sandbox |
-| [Render Sandbox](pydantic_ai_harness/render_sandbox/) | Harness | Commands and files in an isolated [Render](https://render.com/docs/sandboxes) sandbox |
+| [Render Sandboxes](pydantic_ai_harness/render_sandbox/) | Harness | Commands and files in an isolated [Render](https://render.com/docs/sandboxes) sandbox |
+| [Agent37 Sandbox](pydantic_ai_harness/agent37_sandbox/) | Harness | Commands and files in a persistent [Agent37](https://www.agent37.com/docs/) instance |
 | [Sprites Sandbox](pydantic_ai_harness/sprites_sandbox/) | Harness | Commands and files in a persistent [Fly.io Sprite](https://sprites.dev) |
 | [boxd Sandbox](pydantic_ai_harness/boxd_sandbox/) | Harness | Commands and files in an isolated [boxd](https://boxd.sh) cloud machine |
 | [Bedrock AgentCore Sandbox](pydantic_ai_harness/bedrock_agentcore_sandbox/) | Harness | Commands and files in an [Amazon Bedrock AgentCore](https://aws.amazon.com/bedrock/agentcore/) Code Interpreter session in your AWS account |
@@ -314,7 +317,7 @@ How the agent thinks and divides the work.
 | [Adaptive Reasoning](pydantic_ai_harness/adaptive_reasoning/) | Harness | Raise or lower thinking effort per model request, from what the request answers |
 | [Planning](pydantic_ai_harness/planning/) | Harness | Model-owned task plans with a cache-safe live reminder |
 | [Plan Mode](pydantic_ai_harness/plan_mode/) | Harness | Read-only planning mode with bundled `Planning` and in-run plan approval |
-| [Subagents](pydantic_ai_harness/sub_agents/) | Harness | Delegate self-contained tasks to named child agents, in this process or [another](pydantic_ai_harness/sub_agents/#remote-sub-agents), optionally as [tasks the model steers and cancels](pydantic_ai_harness/sub_agents/#task-control) |
+| [Sub-agents](pydantic_ai_harness/sub_agents/) | Harness | Delegate self-contained tasks to named child agents, in this process or [another](pydantic_ai_harness/sub_agents/#remote-sub-agents), optionally as [tasks the model steers and cancels](pydantic_ai_harness/sub_agents/#task-control) |
 | [Peers](pydantic_ai_harness/peers/) | Harness | Discover and message other agent sessions without controlling their runs |
 | [Dynamic Workflow](pydantic_ai_harness/dynamic_workflow/) | Harness | The model orchestrates sub-agents from one Python script: fan-out, chain, vote in a single tool call, with hard `max_agent_calls` budgets |
 | [Advisor](pydantic_ai_harness/advisor/) | Harness | Let an executor consult a stronger model mid-run |
@@ -395,7 +398,7 @@ Outside the loop: how runs persist, survive failures, and get observed and confi
 
 | Capability | Package | What it does |
 |---|---|---|
-| [Durable execution](https://ai.pydantic.dev/capabilities/durable_execution/overview/) | Core | Runs that survive restarts and failures, on ten engines: [Temporal](https://ai.pydantic.dev/capabilities/durable_execution/temporal/), [DBOS](https://ai.pydantic.dev/capabilities/durable_execution/dbos/), [Prefect](https://ai.pydantic.dev/capabilities/durable_execution/prefect/), [Restate](https://ai.pydantic.dev/capabilities/durable_execution/restate/), [Airflow](https://ai.pydantic.dev/capabilities/durable_execution/airflow/), [Hatchet](https://ai.pydantic.dev/capabilities/durable_execution/hatchet/), and the Harness engines AWS Lambda, Absurd, pgtask, and Azure Durable Task below. See the [workspace guide](https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution) for Coder, Shell, and FileSystem |
+| [Durable execution](https://ai.pydantic.dev/capabilities/durable_execution/overview/) | Core | Runs that survive restarts and failures, on ten engines: [Restate](https://ai.pydantic.dev/capabilities/durable_execution/restate/), [Airflow](https://ai.pydantic.dev/capabilities/durable_execution/airflow/), [Hatchet](https://ai.pydantic.dev/capabilities/durable_execution/hatchet/), and the Harness engines Temporal, DBOS, Prefect, AWS Lambda, Absurd, pgtask, and Azure Durable Task below. See the [workspace guide](https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution) for Coder, Shell, and FileSystem |
 | [Temporal durability](pydantic_ai_harness/temporal/) | Harness | Run model requests, tool calls, and MCP communication as Temporal activities; the code lives in `pydantic_ai.durable_exec.temporal` until v3 |
 | [DBOS durability](pydantic_ai_harness/dbos/) | Harness | Run model requests and MCP communication as DBOS steps; the code lives in `pydantic_ai.durable_exec.dbos` until v3 |
 | [Prefect durability](pydantic_ai_harness/prefect/) | Harness | Run model requests, tool calls, and MCP communication as Prefect tasks; the code lives in `pydantic_ai.durable_exec.prefect` until v3 |
@@ -498,13 +501,11 @@ make testcov   # pytest with 100% branch coverage
 
 ## Version policy
 
-Pydantic AI Harness uses **0.x versioning** to signal API stability, not maturity: the capabilities are tested end-to-end and meant for production use, but their APIs may change between minor releases (0.1 -> 0.2) through renamed parameters, changed defaults, or restructured APIs, with deprecation warnings where practical. Patch releases will not intentionally break existing behavior, and every breaking change is documented in release notes with migration guidance your agent can follow. Keeping the Harness a separate package from [Pydantic AI](https://github.com/pydantic/pydantic-ai), which has a [stricter version policy](https://ai.pydantic.dev/version-policy/), lets capabilities change faster than core.
+Harness 1.0.0 shipped with Pydantic AI 2.84.0. From then on, Harness 1.N ships with Pydantic AI 2.(84+N), with the same patch number, and pins that exact `pydantic-ai-slim` version, so upgrading the Harness upgrades Pydantic AI with it and every installable pair has been tested together. The pin is listed in the package metadata on PyPI, and the release notes name the Pydantic AI release each Harness release ships with.
 
-On 0.x, each Harness release ships alongside the Pydantic AI release with the same minor and patch number (Harness 0.51.0 ships with Pydantic AI 2.51.0) and pins that exact `pydantic-ai-slim` version, so upgrading the Harness upgrades Pydantic AI with it and every installable pair has been tested together.
+### Stability within 1.x
 
-### After 1.0
-
-From 1.0, the Harness follows the rules of Pydantic AI's [version policy](https://ai.pydantic.dev/version-policy/): no intentional breaking changes in minor releases, and deprecated functionality is not removed until the next major version. The changes that policy does not consider breaking, such as bug fixes for code that relied on undocumented behavior, OpenTelemetry span attributes, and `__repr__` output, are not breaking for the Harness either. Neither is a change that follows a third-party service or SDK a capability integrates with, when that service removes or changes what the capability relied on. Capabilities marked experimental on their page (currently [ACP](pydantic_ai_harness/experimental/acp/)) are excluded until they graduate.
+The Harness follows semantic versioning and the rules of Pydantic AI's [version policy](https://ai.pydantic.dev/version-policy/): no intentional breaking changes in minor releases, no public class, function, or parameter is removed or renamed without a deprecation warning first, and deprecated functionality is only removed in a Harness major release. The changes that policy does not consider breaking, such as bug fixes for code that relied on undocumented behavior, OpenTelemetry span attributes, and `__repr__` output, are not breaking for the Harness either. Neither is a change that follows a third-party service or SDK a capability integrates with, when that service removes or changes what the capability relied on. Capabilities marked experimental on their page (currently [ACP](pydantic_ai_harness/experimental/acp/)) are excluded until they graduate.
 
 A capability's behavior includes what it sends to the model, so stability covers more than signatures:
 
@@ -512,7 +513,7 @@ A capability's behavior includes what it sends to the model, so stability covers
 - **Stored history**: tool names, argument schemas, and the other records a capability writes into message history and reads back on later runs, such as metadata keys and framing tags, persist in histories that you may store and resume. A minor release can add optional tool arguments but does not rename or remove a tool, an argument, or a record a capability relies on.
 - **Prompt text**: the wording of instructions, tool descriptions, and other text a capability sends to the model can change in a minor release, since improving how models use a capability is part of maintaining it. Release notes list these changes. Where a capability accepts its own instructions or descriptions as parameters, passing them keeps your wording fixed.
 
-From 1.0, Harness version numbers no longer mirror Pydantic AI's, and a Harness major release does not require a Pydantic AI major release. Every Harness release still pins the exact `pydantic-ai-slim` release it was tested with, and moving that pin to a new Pydantic AI major version is itself a Harness major release, so upgrading the Harness within a major version does not cross a Pydantic AI major. The pin is listed in the package metadata on PyPI, and the release notes name the Pydantic AI release each Harness release ships with.
+A Harness major release does not require a Pydantic AI major release: the Harness major version moves on its own, while within a major its minor keeps moving with Pydantic AI's. Moving the pin to a new Pydantic AI major version is itself a Harness major release, so upgrading the Harness within a major version does not cross a Pydantic AI major.
 
 ## Part of the Pydantic Stack
 

@@ -5,6 +5,8 @@ from collections.abc import Mapping
 from fnmatch import fnmatchcase
 
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
+from pydantic_ai_pax.dotenv_loading import DOTENV_VARS_ENV, dotenv_var_names
+from pydantic_ai_pax.models import hosted
 
 
 class GitError(RuntimeError):
@@ -12,11 +14,18 @@ class GitError(RuntimeError):
 
 
 def without_api_keys(environment: Mapping[str, str]) -> dict[str, str]:
-    """`environment` minus LLM API keys: hooks and helpers Git runs need none."""
+    """`environment` minus LLM API keys and the variables a `.env` set: what commands Pax starts inherit.
+
+    The agent's commands, and hooks and helpers Git runs, get no provider keys and no variable Pax loaded
+    from a `.env`, as `environment`'s `PAX_DOTENV_VARS` names them, nor that variable itself; the `.env` is Pax's
+    own configuration. Variables exported before Pax started pass through.
+    """
+    patterns = (*LLM_API_KEY_ENV_PATTERNS, *map(hosted.key_variable, hosted.ENDPOINTS))
+    withheld = dotenv_var_names(environment) | {DOTENV_VARS_ENV}
     return {
         name: value
         for name, value in environment.items()
-        if not any(fnmatchcase(name, pattern) for pattern in LLM_API_KEY_ENV_PATTERNS)
+        if name not in withheld and not any(fnmatchcase(name, pattern) for pattern in patterns)
     }
 
 

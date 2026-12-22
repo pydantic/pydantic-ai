@@ -20,7 +20,7 @@ The `_normalize` helper strips canonical default values (everything in `DEFAULT_
 plus the subclass defaults), so each snapshot shows only the deltas the provider/gateway
 is opinionating about. Snapshots stay scannable — a real diff stands out.
 
-To regenerate after an intentional change: `pytest tests/profiles/test_resolution_lockin.py --inline-snapshot=fix`.
+To regenerate after an intentional change: `pytest tests/profiles/test_resolution_matrix.py --inline-snapshot=fix`.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ import pytest
 
 from pydantic_ai import ModelDeprecation
 from pydantic_ai._json_schema import InlineDefsJsonSchemaTransformer
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import (
     SUPPORTED_NATIVE_TOOLS,
     AdvisorTool,
@@ -119,6 +120,7 @@ with try_import() as openai_imports:
     from pydantic_ai.providers.crusoe import CrusoeProvider
     from pydantic_ai.providers.deepseek import DeepSeekProvider
     from pydantic_ai.providers.fireworks import FireworksProvider
+    from pydantic_ai.providers.gateway import gateway_provider
     from pydantic_ai.providers.github import GitHubProvider  # pyright: ignore[reportDeprecated]
     from pydantic_ai.providers.github_copilot import GitHubCopilotProvider
     from pydantic_ai.providers.heroku import HerokuProvider
@@ -492,6 +494,7 @@ def test_openai_gpt_5_4():
             'tool_deferral_mode': 'with_tool_search',
             'supports_cache': False,
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
             'openai_supports_batch_api': True,
@@ -576,6 +579,7 @@ def test_openai_gpt_5_6():
             'default_cache_retention': timedelta(seconds=1800),
             'supports_cache': True,
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'supported_cache_retentions': ('30m', '12h'),
             'openai_responses_supports_prompt_cache_diagnostics': True,
             'openai_chat_supports_allowed_tools': True,
@@ -641,6 +645,7 @@ def test_openai_gpt_6_astra():
             'default_cache_retention': timedelta(seconds=1800),
             'supports_cache': True,
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'supported_cache_retentions': ('30m', '12h'),
             'openai_responses_supports_prompt_cache_diagnostics': True,
             'openai_chat_supports_allowed_tools': True,
@@ -757,6 +762,20 @@ def test_gpt_6_1_sol_sealed_system_blocks_on_every_route():
     assert openrouter_sol_profile is not None and openrouter_sol_profile.get('supports_inline_system_prompts') is True
 
 
+@pytest.mark.skipif(not openai_imports() or not bedrock_imports(), reason='openai or bedrock not installed')
+def test_routes_that_opt_into_the_native_role_keep_gpt_oss_off_it():
+    """OpenAI, Azure and Bedrock Mantle opt OpenAI models into the native role only where the model's profile allows it."""
+    routes = {
+        'openai': OpenAIProvider.model_profile('gpt-oss-120b'),
+        'azure': AzureProvider.model_profile('gpt-oss-120b'),
+        'bedrock-mantle': BedrockMantleProvider.model_profile('openai.gpt-oss-120b'),
+    }
+    assert {
+        route: profile.get('supports_inline_system_prompts', False) if profile else None
+        for route, profile in routes.items()
+    } == snapshot({'openai': False, 'azure': False, 'bedrock-mantle': False})
+
+
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_openai_gpt_6_1_terra():
     """Terra retains GPT-6 Luna's capabilities, including disabling reasoning and Responses-only max effort."""
@@ -789,6 +808,23 @@ def test_openai_gpt_6_2(model_name: str):
     assert profile.get('openai_responses_stable_instructions_as_input') is True
     assert _normalize(profile) == _normalize(
         {**(OpenAIProvider.model_profile('gpt-6-astra') or {}), 'openai_responses_stable_instructions_as_input': True}
+    )
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_openai_gpt_6_3_astra():
+    """GPT-6.3 Astra resolves GPT-6.2 Astra's profile except `reasoning.mode`, which it rejects, and audio input on Responses."""
+
+    profile = OpenAIProvider.model_profile('gpt-6.3-astra')
+    assert profile is not None
+    assert profile.get('openai_responses_stable_instructions_as_input') is True
+    assert profile.get('openai_responses_supports_reasoning_mode') is False
+    assert _normalize(profile) == _normalize(
+        {
+            **(OpenAIProvider.model_profile('gpt-6.2-astra') or {}),
+            'openai_responses_supports_reasoning_mode': False,
+            'openai_responses_supports_audio_input': True,
+        }
     )
 
 
@@ -941,6 +977,7 @@ def test_openai_gpt_4o():
             'tool_deferral_mode': 'with_tool_search',
             'supports_cache': False,
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
             'openai_responses_rejects_cut_off_reasoning': True,
@@ -979,6 +1016,7 @@ def test_openai_o3_mini():
             'tool_deferral_mode': 'with_tool_search',
             'supports_cache': False,
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
             'openai_responses_rejects_cut_off_reasoning': True,
@@ -1031,6 +1069,7 @@ def test_openai_codex_gpt_5_6():
             'openai_unsupported_model_settings': ('max_tokens', 'temperature', 'top_p'),
             'default_cache_retention': timedelta(seconds=1800),
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'supports_cache': False,
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
@@ -1084,6 +1123,7 @@ def test_google_gemini_3_pro():
                     'image/heif',
                     'image/jpeg',
                     'image/png',
+                    'image/tiff',
                     'image/webp',
                 }
             ),
@@ -1202,6 +1242,7 @@ def test_google_gemini_3_7_flash_thinking_levels():
             'google_web_search_billed_per_prompt': False,
             'google_supports_penalties': False,
             'google_supports_computer_use': False,
+            'google_ignores_sampling_params': True,
             'supports_tool_return_schema': True,
             'supported_image_media_types': frozenset(
                 {
@@ -1212,6 +1253,7 @@ def test_google_gemini_3_7_flash_thinking_levels():
                     'image/heif',
                     'image/jpeg',
                     'image/png',
+                    'image/tiff',
                     'image/webp',
                 }
             ),
@@ -1346,6 +1388,7 @@ def test_gateway_gpt_oss_inline_defs():
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
             'default_framing_announcement': 'always',
+            'openai_chat_supports_multiple_system_messages': False,
             'supports_forced_tool_choice': False,
             'ignore_streamed_leading_whitespace': True,
             'may_tokenize_special_tokens_in_content': True,
@@ -1370,6 +1413,38 @@ def test_gateway_gpt_oss_inline_defs():
         }
     )
 
+    # The `gateway/doubleword` route layers the shared family profile over `OpenAIProvider`'s.
+    doubleword = gateway_provider('doubleword', api_key='paig_test', base_url='https://gateway.example')
+    assert _normalize(doubleword.model_profile('openai/gpt-oss-120b')) == snapshot(
+        {
+            'json_schema_transformer': _GptOssJsonSchemaTransformer,
+            'supports_json_schema_output': True,
+            'supports_json_object_output': True,
+            'supported_native_tools': frozenset(
+                {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
+            ),
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
+            'tool_addition_mode': 'with_definitions',
+            'tool_deferral_mode': 'with_tool_search',
+            'supports_cache': False,
+            'supported_cache_retentions': (),
+            'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
+            'openai_responses_supports_max_reasoning_effort': False,
+            'openai_chat_supports_allowed_tools': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
+            'openai_supports_batch_api': True,
+            'supports_compaction_on_demand': True,
+            'compaction_instructions': 'system_prompt',
+            'rejects_unpaired_tool_calls': True,
+            'may_tokenize_special_tokens_in_content': True,
+            'default_framing_announcement': 'always',
+            'openai_chat_supports_multiple_system_messages': False,
+            'supports_forced_tool_choice': False,
+            'ignore_streamed_leading_whitespace': True,
+        }
+    )
+
     # Other OpenAI ids keep each gateway's defaults.
     assert _normalize(TogetherProvider.model_profile('openai/whisper-large-v3')) == snapshot(
         {
@@ -1387,7 +1462,8 @@ def test_gpt_oss_inline_defs_without_openai_rewrite():
     """Bedrock Converse and Hugging Face only inline gpt-oss `$defs`, and keep a schema whose `$ref` they can't reach.
 
     The inliner doesn't walk under a `type` list, so inlining such a schema would leave its `$ref` pointing at a
-    dropped definition.
+    dropped definition. A recursive schema's root goes under `$defs` by its `title`, and the root `$ref` names it as
+    written, a `%` included, so the schema stays reachable and is inlined.
     """
     nested: dict[str, Any] = {
         'type': 'object',
@@ -1398,6 +1474,40 @@ def test_gpt_oss_inline_defs_without_openai_rewrite():
         'type': 'object',
         'properties': {'x': {'type': ['object', 'null'], 'properties': {'v': {'$ref': '#/$defs/Value'}}}},
         '$defs': {'Value': {'type': 'object', 'properties': {'a': {'type': 'string'}}}},
+    }
+    percent_title: dict[str, Any] = {
+        'title': '10%Cash',
+        'type': 'object',
+        'properties': {'home': {'$ref': '#/$defs/Address'}, 'node': {'$ref': '#/$defs/Node'}},
+        '$defs': {
+            'Address': {'type': 'object', 'properties': {'city': {'type': 'string'}}},
+            'Node': {
+                'type': 'object',
+                'properties': {'children': {'type': 'array', 'items': {'$ref': '#/$defs/Node'}}},
+            },
+        },
+    }
+    literal_percent_beside_recursive: dict[str, Any] = {
+        'type': 'object',
+        'properties': {
+            'x': {'$ref': '#/$defs/aAb'},
+            'y': {'not': {'$ref': '#/$defs/a%41b'}},
+        },
+        '$defs': {
+            'a%41b': {'type': 'string'},
+            'aAb': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/aAb'}}},
+        },
+    }
+    unreachable_literal_percent: dict[str, Any] = {
+        'type': 'object',
+        'properties': {
+            'x': {'$ref': '#/$defs/aAb'},
+            'y': {'type': ['object', 'null'], 'properties': {'f': {'$ref': '#/$defs/a%41b'}}},
+        },
+        '$defs': {
+            'a%41b': {'type': 'string'},
+            'aAb': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/aAb'}}},
+        },
     }
     for profile in (
         BedrockProvider.model_profile('openai.gpt-oss-120b-1:0'),
@@ -1410,6 +1520,67 @@ def test_gpt_oss_inline_defs_without_openai_rewrite():
             {'type': 'object', 'properties': {'home': {'type': 'object', 'properties': {'city': {'type': 'string'}}}}}
         )
         assert transformer(unreachable).walk() == unreachable
+        assert transformer(percent_title).walk() == snapshot(
+            {
+                '$defs': {
+                    'Node': {
+                        'type': 'object',
+                        'properties': {'children': {'type': 'array', 'items': {'$ref': '#/$defs/Node'}}},
+                    },
+                    '10%Cash': {
+                        'title': '10%Cash',
+                        'type': 'object',
+                        'properties': {
+                            'home': {'type': 'object', 'properties': {'city': {'type': 'string'}}},
+                            'node': {
+                                'type': 'object',
+                                'properties': {'children': {'type': 'array', 'items': {'$ref': '#/$defs/Node'}}},
+                            },
+                        },
+                    },
+                },
+                '$ref': '#/$defs/10%Cash',
+            }
+        )
+        # The unwalked `$ref` to the literal `a%41b` definition keeps its target, as before percent-decoding: the
+        # recursive `aAb` it also decodes to is a different definition.
+        assert transformer(literal_percent_beside_recursive).walk() == snapshot(
+            {
+                '$defs': {
+                    'aAb': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/aAb'}}},
+                    'root': {
+                        'type': 'object',
+                        'properties': {
+                            'x': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/aAb'}}},
+                            'y': {'not': {'type': 'string'}},
+                        },
+                    },
+                },
+                '$ref': '#/$defs/root',
+            }
+        )
+        # A `$ref` under a `type` list that names a literal `%XX` definition also keeps the schema as written.
+        assert transformer(unreachable_literal_percent).walk() == unreachable_literal_percent
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_gpt_oss_strict_untyped_array_behind_percent_encoded_ref():
+    """A percent-encoded `$ref` to an untyped array gets the same strict rejection as the name as written.
+
+    Before percent-decoding the encoded spelling raised `Could not find $ref definition`; now that it resolves,
+    strict mode rejects the array it points at, exactly as it rejects the raw spelling.
+
+    Unit test: strict mode rejects the schema while the transformer walks it, before any request is built, so no
+    recorded exchange is involved.
+    """
+    for ref in ('#/$defs/a%20b', '#/$defs/a b'):
+        schema: dict[str, Any] = {
+            'type': 'object',
+            'properties': {'y': {'$ref': ref}},
+            '$defs': {'a b': {'type': 'array'}},
+        }
+        with pytest.raises(UserError, match='OpenAI strict mode requires array items to have a type'):
+            _GptOssJsonSchemaTransformer(schema, strict=True).walk()
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
@@ -2422,6 +2593,7 @@ def test_openrouter_google_gemini_3_8_flash_thinking_levels():
                     'image/webp',
                 }
             ),
+            'google_ignores_sampling_params': True,
             'openrouter_lowest_reasoning_effort': 'minimal',
             'openai_chat_thinking_field': 'reasoning',
             'openrouter_max_cache_points': None,
@@ -2625,7 +2797,6 @@ def test_github_copilot_openai_gpt_5_4():
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
             'supports_image_output': True,
-            'supports_inline_system_prompts': True,
             'supports_thinking': True,
             'openai_supports_encrypted_reasoning_content': True,
             'openai_supports_reasoning': True,
@@ -2913,7 +3084,6 @@ def test_azure_openai_gpt_5():
             'supports_json_object_output': True,
             'supports_image_output': True,
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
-            'supports_inline_system_prompts': True,
             'supports_thinking': True,
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, ToolSearchTool, WebSearchTool}
@@ -2923,6 +3093,7 @@ def test_azure_openai_gpt_5():
             'openai_responses_supports_reasoning_context': True,
             'openai_supports_reasoning_effort_none': True,
             'openai_supports_phase': True,
+            'supports_inline_system_prompts': True,
             'supports_compaction_on_demand': True,
             'compaction_instructions': 'system_prompt',
             'delegates_unprompted': True,
@@ -2932,6 +3103,31 @@ def test_azure_openai_gpt_5():
             'openai_chat_supports_document_input': False,
             'openai_responses_supports_websocket': False,
             'may_tokenize_special_tokens_in_content': False,
+        }
+    )
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_azure_openai_gpt_oss():
+    """Azure OpenAI — gpt-oss keeps the `<system>` rendering its own profile asks for, as on every host."""
+    profile = AzureProvider.model_profile('gpt-oss-120b')
+    assert profile is not None
+    assert profile.get('supports_inline_system_prompts') is False
+    assert _normalize(profile) == snapshot(
+        {
+            'json_schema_transformer': _GptOssJsonSchemaTransformer,
+            'supports_json_schema_output': True,
+            'supports_json_object_output': True,
+            'supported_native_tools': frozenset(
+                {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
+            ),
+            'default_framing_announcement': 'always',
+            'openai_chat_supports_multiple_system_messages': False,
+            'supports_forced_tool_choice': False,
+            'ignore_streamed_leading_whitespace': True,
+            'openai_chat_supports_document_input': False,
+            'openai_responses_supports_websocket': False,
+            'may_tokenize_special_tokens_in_content': True,
         }
     )
 
@@ -3052,6 +3248,7 @@ def test_groq_moonshotai_kimi():
             'supports_json_object_output': True,
             'ignore_streamed_leading_whitespace': True,
             'supports_inline_system_prompts': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3072,6 +3269,7 @@ def test_groq_meta_llama4_maverick():
             'json_schema_transformer': InlineDefsJsonSchemaTransformer,
             'supports_inline_system_prompts': True,
             'may_tokenize_special_tokens_in_content': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'supports_json_object_output': True,
         }
     )
@@ -3090,6 +3288,7 @@ def test_groq_meta_llama3_no_overlay():
             'json_schema_transformer': InlineDefsJsonSchemaTransformer,
             'supports_inline_system_prompts': True,
             'may_tokenize_special_tokens_in_content': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'supports_json_object_output': True,
         }
     )
@@ -3107,6 +3306,7 @@ def test_groq_deepseek():
             'ignore_streamed_leading_whitespace': True,
             'supports_inline_system_prompts': True,
             'may_tokenize_special_tokens_in_content': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'supports_json_object_output': True,
         }
     )
@@ -3127,9 +3327,11 @@ def test_groq_gpt_oss():
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
+            'openai_chat_supports_multiple_system_messages': False,
             'default_framing_announcement': 'always',
             'supports_json_object_output': True,
             'supports_json_schema_output': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3150,6 +3352,7 @@ def test_groq_qwen3_8():
             'supports_json_object_output': True,
             'supports_json_schema_output': True,
             'supports_inline_system_prompts': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3169,6 +3372,7 @@ def test_groq_qwen3_6():
             'supports_json_object_output': True,
             'supports_json_schema_output': True,
             'supports_inline_system_prompts': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3187,6 +3391,7 @@ def test_groq_muse_spark_open():
             'supports_json_object_output': True,
             'supports_json_schema_output': True,
             'supports_inline_system_prompts': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3204,6 +3409,7 @@ def test_groq_minimax_m2_7():
             'groq_supports_graded_reasoning_effort': False,
             'supports_json_object_output': True,
             'supports_inline_system_prompts': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3264,6 +3470,7 @@ def test_ollama_gpt_oss():
             'json_schema_transformer': _GptOssJsonSchemaTransformer,
             'ignore_streamed_leading_whitespace': True,
             'default_framing_announcement': 'always',
+            'openai_chat_supports_multiple_system_messages': False,
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
@@ -3493,7 +3700,6 @@ def test_litellm_openai_gpt():
             'supports_json_object_output': True,
             'supports_image_output': True,
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
-            'supports_inline_system_prompts': True,
             'supports_thinking': True,
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, ToolSearchTool, WebSearchTool}
@@ -3509,6 +3715,168 @@ def test_litellm_openai_gpt():
             'ignores_stated_runtime_constraints': True,
             'may_tokenize_special_tokens_in_content': False,
         }
+    )
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+@pytest.mark.parametrize(
+    ('litellm_name', 'vendor_name', 'expected'),
+    [
+        pytest.param(
+            'gemini/gemini-3.6-flash',
+            'google/gemini-3.6-flash',
+            snapshot(
+                {
+                    'json_schema_transformer': GoogleJsonSchemaTransformer,
+                    'supports_json_schema_output': True,
+                    'supports_json_object_output': True,
+                    'supports_tool_return_schema': True,
+                    'supports_video_input': True,
+                    'supports_thinking': True,
+                    'thinking_enabled_by_default': True,
+                    'google_supports_tool_combination': True,
+                    'google_supports_server_side_tool_invocations': True,
+                    'google_supported_mime_types_in_tool_returns': (
+                        'image/png',
+                        'image/jpeg',
+                        'image/webp',
+                        'application/pdf',
+                        'text/plain',
+                    ),
+                    'google_supports_strict_tool_definition': True,
+                    'google_web_search_billed_per_prompt': False,
+                    'google_supports_penalties': False,
+                    'google_supports_computer_use': False,
+                    'google_ignores_sampling_params': True,
+                    'supported_image_media_types': frozenset(
+                        {
+                            'image/avif',
+                            'image/bmp',
+                            'image/gif',
+                            'image/heic',
+                            'image/heif',
+                            'image/jpeg',
+                            'image/png',
+                            'image/webp',
+                        }
+                    ),
+                    'may_tokenize_special_tokens_in_content': False,
+                }
+            ),
+            id='gemini',
+        ),
+        pytest.param(
+            'vertex_ai/gemini-3.6-flash',
+            'google/gemini-3.6-flash',
+            snapshot(
+                {
+                    'json_schema_transformer': GoogleJsonSchemaTransformer,
+                    'supports_json_schema_output': True,
+                    'supports_json_object_output': True,
+                    'supports_tool_return_schema': True,
+                    'supports_video_input': True,
+                    'supports_thinking': True,
+                    'thinking_enabled_by_default': True,
+                    'google_supports_tool_combination': True,
+                    'google_supports_server_side_tool_invocations': True,
+                    'google_supported_mime_types_in_tool_returns': (
+                        'image/png',
+                        'image/jpeg',
+                        'image/webp',
+                        'application/pdf',
+                        'text/plain',
+                    ),
+                    'google_supports_strict_tool_definition': True,
+                    'google_web_search_billed_per_prompt': False,
+                    'google_supports_penalties': False,
+                    'google_supports_computer_use': False,
+                    'google_ignores_sampling_params': True,
+                    'supported_image_media_types': frozenset(
+                        {
+                            'image/avif',
+                            'image/bmp',
+                            'image/gif',
+                            'image/heic',
+                            'image/heif',
+                            'image/jpeg',
+                            'image/png',
+                            'image/webp',
+                        }
+                    ),
+                    'may_tokenize_special_tokens_in_content': False,
+                }
+            ),
+            id='vertex_ai-gemini',
+        ),
+        pytest.param(
+            'vertex_ai/claude-sonnet-5',
+            'anthropic/claude-sonnet-5',
+            snapshot(
+                {
+                    'json_schema_transformer': OpenAIJsonSchemaTransformer,
+                    'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
+                    'thinking_tags': ('<thinking>', '</thinking>'),
+                    'mimics_assistant_message_formatting': True,
+                    'supports_json_schema_output': True,
+                    'supports_thinking': True,
+                    'thinking_enabled_by_default': True,
+                    'forced_tool_choice_disables_thinking': True,
+                    'anthropic_supports_adaptive_thinking': True,
+                    'anthropic_supports_effort': True,
+                    'anthropic_supports_dynamic_filtering': True,
+                    'anthropic_supports_xhigh_effort': True,
+                    'anthropic_supports_max_effort': True,
+                    'anthropic_disallows_budget_thinking': True,
+                    'anthropic_disallows_sampling_settings': True,
+                    'anthropic_disallows_temperature_with_top_p': False,
+                    'anthropic_restricts_sampling_with_thinking': True,
+                    'anthropic_disallows_top_effort_when_thinking_disabled': False,
+                    'anthropic_disables_thinking_with_between_tools': False,
+                    'anthropic_distrusts_system_after_tool_result': False,
+                    'needs_sealed_system_blocks': False,
+                    'anthropic_default_code_execution_tool_version': '20260120',
+                    'anthropic_supported_code_execution_tool_versions': ('20250825', '20260120'),
+                    'anthropic_supports_task_budgets': True,
+                    'anthropic_binds_thinking_blocks': False,
+                    'anthropic_max_output_tokens': 128000,
+                    'anthropic_rejects_max_tokens_beyond_context_window': False,
+                    'supported_native_tools': frozenset(
+                        {
+                            AdvisorTool,
+                            CodeExecutionTool,
+                            MCPServerTool,
+                            MemoryTool,
+                            ToolSearchTool,
+                            WebFetchTool,
+                            WebSearchTool,
+                        }
+                    ),
+                    'tool_deferral_mode': 'standalone',
+                    'may_tokenize_special_tokens_in_content': False,
+                }
+            ),
+            id='vertex_ai-claude',
+        ),
+    ],
+)
+def test_litellm_own_prefixes_resolve_like_the_vendor(litellm_name: str, vendor_name: str, expected: dict[str, object]):
+    """LiteLLM's own `gemini/` and `vertex_ai/` prefixes get the family profile the vendor's `google/` and
+    `anthropic/` names get, thinking included. https://github.com/pydantic/pydantic-ai/issues/12075"""
+    profile = LiteLLMProvider.model_profile(litellm_name)
+    assert profile is not None
+    assert profile == LiteLLMProvider.model_profile(vendor_name)
+    assert _normalize(profile) == expected
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_litellm_vertex_ai_other_models_keep_the_shared_profile():
+    """A `vertex_ai/` model that's neither Gemini nor Claude, and LiteLLM's prefixes on other OpenAI-compatible
+    providers, keep the profile OpenAI-compatible endpoints share."""
+    assert LiteLLMProvider.model_profile('vertex_ai/llama-4-maverick') == LiteLLMProvider.model_profile(
+        'llama-4-maverick'
+    )
+    assert OpenAICompatibleProvider.model_profile('gemini/gemini-3.6-flash') == (
+        OpenAICompatibleProvider.model_profile('gemini-3.6-flash')
     )
 
 
@@ -3540,7 +3908,6 @@ def test_litellm_mistral_small_latest():
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
-            'supports_inline_system_prompts': True,
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
@@ -3626,8 +3993,7 @@ def test_fireworks_gemma():
 def test_gemma_4_thinking_across_routes():
     """Gemma 4's thinking flags on the Gemini API, the hosts issue #12067 names, Together and Fireworks.
 
-    The routes that map the Google family take its flags; Cerebras, Vercel and SambaNova don't map it and stay
-    unchanged.
+    The routes that map the Google family take its flags; Cerebras and SambaNova don't map it and stay unchanged.
     """
     profiles = {
         'google': GoogleProvider.model_profile('gemma-4-31b-it'),
@@ -3719,7 +4085,13 @@ def test_gemma_4_thinking_across_routes():
                 'google_supports_strict_tool_definition': False,
             },
             'cerebras': {'supports_thinking': False, 'thinking_always_enabled': False},
-            'vercel': {},
+            'vercel': {
+                'supports_thinking': True,
+                'thinking_always_enabled': False,
+                'google_supports_thinking_level': True,
+                'google_thinking_levels': frozenset({'HIGH', 'MINIMAL'}),
+                'google_supports_strict_tool_definition': False,
+            },
             'sambanova': {},
         }
     )
@@ -3800,6 +4172,7 @@ def test_together_qwen():
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
                     'default_framing_announcement': 'always',
+                    'openai_chat_supports_multiple_system_messages': False,
                     'supports_forced_tool_choice': False,
                     'ignore_streamed_leading_whitespace': True,
                     'may_tokenize_special_tokens_in_content': True,
@@ -3817,6 +4190,7 @@ def test_together_qwen():
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
                     'default_framing_announcement': 'always',
+                    'openai_chat_supports_multiple_system_messages': False,
                     'supports_forced_tool_choice': False,
                     'ignore_streamed_leading_whitespace': True,
                     'may_tokenize_special_tokens_in_content': True,
@@ -3831,7 +4205,6 @@ def test_together_qwen():
                     'supports_json_schema_output': True,
                     'supports_json_object_output': True,
                     'supports_image_output': True,
-                    'supports_inline_system_prompts': True,
                     'supports_thinking': True,
                     'openai_supports_encrypted_reasoning_content': True,
                     'openai_supports_reasoning': True,
@@ -3938,7 +4311,6 @@ def test_together_qwen():
                     'json_schema_transformer': OpenAIJsonSchemaTransformer,
                     'supports_json_schema_output': True,
                     'supports_json_object_output': True,
-                    'supports_inline_system_prompts': True,
                     'supported_native_tools': frozenset(
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
@@ -3955,7 +4327,6 @@ def test_together_qwen():
                     'json_schema_transformer': OpenAIJsonSchemaTransformer,
                     'supports_json_schema_output': True,
                     'supports_json_object_output': True,
-                    'supports_inline_system_prompts': True,
                     'supported_native_tools': frozenset(
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
@@ -3970,7 +4341,6 @@ def test_together_qwen():
                     'json_schema_transformer': OpenAIJsonSchemaTransformer,
                     'supports_json_schema_output': True,
                     'supports_json_object_output': True,
-                    'supports_inline_system_prompts': True,
                     'supported_native_tools': frozenset(
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
@@ -4020,6 +4390,7 @@ def test_openai_compatible_groq_route_keeps_json_mode_unset():
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
                     'default_framing_announcement': 'always',
+                    'openai_chat_supports_multiple_system_messages': False,
                     'supports_forced_tool_choice': False,
                     'ignore_streamed_leading_whitespace': True,
                     'may_tokenize_special_tokens_in_content': True,
@@ -4371,6 +4742,7 @@ def test_groq_qwen3_next():
             'groq_supports_graded_reasoning_effort': False,
             'supports_inline_system_prompts': True,
             'supports_json_object_output': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -4478,6 +4850,38 @@ def test_meta_muse():
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_openai_provider_muse_route():
+    """A Muse id on an OpenAI-compatible route turns forced tool choice off."""
+    assert _normalize(OpenAIProvider.model_profile('meta/muse-spark-open')) == snapshot(
+        {
+            'json_schema_transformer': _OpenAIJsonSchemaTransformer,
+            'supports_json_schema_output': True,
+            'supports_json_object_output': True,
+            'supports_inline_system_prompts': True,
+            'supported_native_tools': frozenset(
+                {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
+            ),
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
+            'tool_addition_mode': 'with_definitions',
+            'tool_deferral_mode': 'with_tool_search',
+            'supports_cache': False,
+            'supported_cache_retentions': (),
+            'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
+            'openai_responses_supports_max_reasoning_effort': False,
+            'openai_chat_supports_allowed_tools': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
+            'openai_supports_batch_api': True,
+            'supports_compaction_on_demand': True,
+            'compaction_instructions': 'system_prompt',
+            'rejects_unpaired_tool_calls': True,
+            'may_tokenize_special_tokens_in_content': False,
+            'supports_forced_tool_choice': False,
+        }
+    )
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_meta_non_text_model():
     """Image and transcription models only get the endpoint-wide facts, not the Muse text-model profile."""
     assert _normalize(MetaProvider.model_profile('muse-image-1.0')) == snapshot(
@@ -4517,7 +4921,6 @@ def test_github_openai_bare_name():
             'supports_json_object_output': True,
             'supports_image_output': True,
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
-            'supports_inline_system_prompts': True,
             'supports_thinking': True,
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, ToolSearchTool, WebSearchTool}
@@ -4648,7 +5051,6 @@ def test_vercel_openai_gpt():
             'supports_json_object_output': True,
             'supports_image_output': True,
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
-            'supports_inline_system_prompts': True,
             'supports_thinking': True,
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, ToolSearchTool, WebSearchTool}
@@ -4669,7 +5071,10 @@ def test_vercel_openai_gpt():
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_vercel_vertex_gemini():
-    """Vercel routes `vertex/...` through `google_cloud_model_profile`, which adds the TIFF images Vertex AI reads."""
+    """Vercel routes `vertex/...` through `google_cloud_model_profile`, which adds the TIFF images Vertex AI reads.
+
+    The Word and Excel narrowing is `GoogleModel`'s, where Vertex AI's 400 was recorded, so it stays out of here.
+    """
 
     profile = VercelProvider.model_profile('vertex/gemini-3.0-pro')
     assert _normalize(profile) == snapshot(
@@ -4973,6 +5378,7 @@ def test_otari_gpt_oss_on_groq():
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
             'default_framing_announcement': 'always',
+            'openai_chat_supports_multiple_system_messages': False,
             'supports_forced_tool_choice': False,
             'ignore_streamed_leading_whitespace': True,
             'may_tokenize_special_tokens_in_content': True,
@@ -5041,6 +5447,7 @@ def test_stav_gpt_oss():
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
             'default_framing_announcement': 'always',
+            'openai_chat_supports_multiple_system_messages': False,
             'supports_forced_tool_choice': False,
             'ignore_streamed_leading_whitespace': True,
             'may_tokenize_special_tokens_in_content': True,
@@ -5057,7 +5464,6 @@ def test_stav_openai():
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
             'supports_image_output': True,
-            'supports_inline_system_prompts': True,
             'supports_thinking': True,
             'thinking_always_enabled': True,
             'openai_supports_encrypted_reasoning_content': True,
@@ -5192,7 +5598,7 @@ def test_crusoe_zai():
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_crusoe_harmony():
-    """Crusoe accepts a native mid-conversation `system` message, but gpt-oss's own profile opts out of it."""
+    """gpt-oss on Crusoe keeps the `<system>` rendering its own profile asks for, as on every host."""
     profile = CrusoeProvider.model_profile('openai/gpt-oss-120b')
     assert profile is not None
     assert profile.get('supports_inline_system_prompts') is False
@@ -5205,6 +5611,7 @@ def test_crusoe_harmony():
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
             'default_framing_announcement': 'always',
+            'openai_chat_supports_multiple_system_messages': False,
             'supports_forced_tool_choice': False,
             'ignore_streamed_leading_whitespace': True,
             'may_tokenize_special_tokens_in_content': True,

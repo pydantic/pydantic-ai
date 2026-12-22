@@ -10,8 +10,6 @@ Lambda keeps a log of durable operations. When an execution resumes, the handler
 the top and completed steps return their stored results rather than executing. Without
 checkpointing, a resumed run would repeat every model request and tool call.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: AWS Lambda Durability: resume an agent run from its last completed step
@@ -269,6 +267,11 @@ Questions from Pydantic AI Harness's [`AskUser`](https://pydantic.dev/docs/ai/ha
 step, and an answerer that takes a resume token can hand the question on and let the answer arrive
 through the callback.
 
+Treat the callback ID as a bearer credential: anyone allowed to call `SendDurableExecutionCallbackSuccess` with it
+can resolve the wait and decide the pending calls without going through your approval endpoint. Keep it out of client
+responses and logs, restrict IAM permission for `lambda:SendDurableExecutionCallbackSuccess`, and authorize the
+approver in your endpoint.
+
 Outside a durable handler, as in local development, the same agent waits in process instead, and
 `resolve_external_event` from `pydantic_ai.external_events` resolves its token: see
 [A round trip in one process](https://pydantic.dev/docs/ai/capabilities/handle-deferred-tool-calls/#a-round-trip-in-one-process). A handler without a token
@@ -307,11 +310,6 @@ A model operation that does not use the agent's default model records its model 
 (for example, `{name}__model.request.{model_id}`), so the execution history shows which model each
 checkpoint came from. The default model keeps the plain, suffix-less name.
 
-A step served from its checkpoint emits no telemetry: [instrumentation](https://pydantic.dev/docs/ai/integrations/logfire/)
-records a model request's or tool call's span, and a model request's token and cost metrics, in the
-invocation that ran it, and an agent run's span in each invocation that did work for it. A resumed
-execution's traces show only the work that invocation did, and costs are counted once.
-
 Upgrading Pydantic AI to a version in which stateless
 [`OpenAICompaction`](https://pydantic.dev/docs/ai/models/openai/#message-compaction) emits
 [compaction events](https://pydantic.dev/docs/ai/capabilities/compaction/#compaction-events) adds
@@ -335,6 +333,14 @@ already in flight that used stateless `OpenAICompaction` and hits either case ca
 with extra steps; deploy under a new published version and let in-flight executions drain on the
 previous one. Without `ModelFallback`, a hook that raises `RetryModelRequest`, or an overflow, a
 step makes one attempt and compacts once, as before.
+
+With [`ModelFallback`](https://pydantic.dev/docs/ai/capabilities/model-fallback/) and a response
+handler in `fallback_on`, a streamed response the handlers reject makes another attempt instead of
+being accepted, which adds steps to the run. An execution already in flight across the upgrade keeps
+accepting such a response, with the warning it gave then, once it has recorded a step after the
+response, so it resumes with the steps it recorded; an execution that starts after the upgrade, or
+that stopped right after the response, makes the other attempt. Let an execution that streams with
+such a `ModelFallback` reach its next step on the previous version before upgrading.
 
 Upgrading Pydantic AI to a version in which `run_stream()` hands a streamed call to a tool that
 requires approval or is external to a capability that resolves deferred tool calls, such as
@@ -473,6 +479,10 @@ overrides it key by key, so a tool that sets only `step_semantics` keeps the bas
 
 `AWSLambdaDurability` orders itself innermost, so any other capability's contribution to a model
 request is already applied inside the durable step. Attach it alongside other capabilities as usual.
+
+## Telemetry
+
+`AWSLambdaDurability` emits no spans of its own. A step served from its checkpoint emits no telemetry: [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records a model request's or tool call's span, and a model request's token and cost metrics, in the invocation that ran it, and an agent run's span in each invocation that did work for it. A resumed execution's traces show only the work that invocation did, and costs are counted once.
 
 ## Further reading
 

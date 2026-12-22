@@ -7,10 +7,27 @@ from typing import Any
 
 import pytest
 
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.realtime import RealtimeError, RealtimeEvent, RealtimeSession, RealtimeSessionErrorEvent
 from pydantic_ai.realtime.codec import RealtimeCodecEvent, RealtimeConnection
+from pydantic_ai.tools import ToolDefinition
 
 from .ws_cassettes import CassetteMessage, RealtimeCassette
+
+
+def parameters_with_hidden_tools(*visible: ToolDefinition) -> ModelRequestParameters:
+    """Request parameters with `visible` and three tools the model isn't given: deferred, withheld and via history.
+
+    `deferred` has no resolved visibility, so it's withheld as a deferred tool is by default.
+    """
+
+    def hidden(name: str, *, defer_loading: bool = False) -> ToolDefinition:
+        return ToolDefinition(name=name, parameters_json_schema={'type': 'object'}, defer_loading=defer_loading)
+
+    return ModelRequestParameters(
+        function_tools=[*visible, hidden('deferred', defer_loading=True), hidden('withheld'), hidden('via_history')],
+        tool_visibility={'withheld': 'withheld', 'via_history': 'via_history'},
+    )
 
 
 async def collect_codec_events(connection: RealtimeConnection, *, sideband: bool = False) -> list[RealtimeCodecEvent]:

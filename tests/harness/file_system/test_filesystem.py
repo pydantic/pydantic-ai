@@ -1259,6 +1259,14 @@ class TestReadFile:
                     await read('sock', workspace=ws)
                 _assert_no_host_root(str(error.value), tmp_path)
 
+    async def test_kernel_einval_is_a_retry(self, fs_root: Path) -> None:
+        # A kernel file such as `/proc/self/clear_refs` refuses reads with `EINVAL`.
+        workspace = FailingWorkspace(fs_root, {'read_bytes': OSError(errno.EINVAL, 'Invalid argument')})
+        toolset = _unhashed_toolset()
+        for read in (toolset.read_file, toolset.file_info):
+            with pytest.raises(ModelRetry, match=r'^The path is not a regular file'):
+                await read('hello.txt', workspace=workspace)
+
     async def test_read_traversal_blocked(self, toolset: FileSystemToolset[None], ws: LocalWorkspaceBackend) -> None:
         with pytest.raises(ModelRetry):
             await toolset.read_file('../../../etc/passwd', workspace=ws)

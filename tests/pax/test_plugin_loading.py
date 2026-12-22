@@ -7,8 +7,10 @@ change appended to the conversation, not spliced into the prompt.
 import asyncio
 import io
 import json
+import re
 import sys
 from collections.abc import AsyncIterator, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,12 +23,22 @@ from rich.console import Console
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability, HandleDeferredToolCalls, on_event
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    Capability,
+    CombinedCapability,
+    HandleDeferredToolCalls,
+    on_event,
+)
 from pydantic_ai.exceptions import ApprovalRequired
 from pydantic_ai.messages import (
+    InstructionPart,
     ModelMessage,
     ModelRequest,
+    ModelResponse,
     PartStartEvent,
+    TextPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
@@ -41,12 +53,14 @@ from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.permissions import PermissionRule, Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_pax import Session
+from pydantic_ai_pax.builtin_plugins.plugin_loading import PluginLoadingPlugin
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PermissionMode, PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import LoadedPlugin, SessionStart
+from pydantic_ai_pax.pax_docs import PaxDocs
+from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.appended_instructions import AppendedInstructions
 from pydantic_ai_pax.plugins.loader import PluginLoader, PluginSettingsError
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
@@ -59,7 +73,7 @@ from pydantic_ai_pax.runtime.plugin_loading import (
     _Served,  # pyright: ignore[reportPrivateUsage]
     is_plain,
 )
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from tests.conftest import no_leaked_tasks
 
@@ -181,6 +195,8 @@ class Greeter""",
     )
 )
 
+_GATE_TOOL = re.compile(r'call_toolset_[0-9a-f]{8}_tool')
+
 TOOLSET_INSTRUCTIONS = GREETER.replace(
     "Capability(instructions='Greet people with the greet tool.', tools=[greet])",
     "Capability(toolsets=[FunctionToolset([greet], instructions='Greet people with the greet tool.')])",
@@ -281,6 +297,7 @@ async def converse(
     rules: tuple[PermissionRule[None], ...] = (),
     crash_beside_load: bool = False,
     follow_up: bool = True,
+    live: bool = False,
 ) -> tuple[Script, Session[None, str], PluginLoader[None]]:
     store = SettingsStore(tmp_path / 'config.db')
     store.plugins_dir.mkdir(exist_ok=True)
@@ -299,8 +316,16 @@ async def converse(
         script.plugin_file.symlink_to(link)
         script.source = link.read_text(encoding='utf-8')
     tools = [write_file, *([crash] if crash_beside_load else [])]
-    agent = Agent(FunctionModel(stream_function=script), instructions='You are Pax.', tools=tools)
+    agent = Agent(
+        FunctionModel(stream_function=script),
+        deps_type=type(None),
+        instructions='You are Pax.',
+        tools=tools,
+        capabilities=[PaxDocs()] if live else [],
+    )
+    session = Session(agent, deps=None, workspace=tmp_path)
     loader = loader_type(
+        conversation=session if live else None,
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
@@ -328,8 +353,9 @@ async def converse(
         HandleDeferredToolCalls[None](approve),
         *(() if planning is None else (PlanModeGuard[None](),)),
     )
-    session = Session(agent, deps=None, plugins=[*drop_ins(loader), loading, *extra], workspace=tmp_path)
-    await session.prompt('Build me a greeting tool and use it.')
+    session.plugins = [*drop_ins(loader), loading, *extra]
+    async with loader.turn() if live else nullcontext():
+        await session.prompt('Build me a greeting tool and use it.')
     if not follow_up:
         return script, session, loader
     # Between turns the shell binds the session's plugins again, as `SessionRuntime.run_plugins` does.
@@ -514,11 +540,17 @@ async def test_loading_asks_unless_full_permissions_and_no_plan_mode(
 async def test_a_hooked_lowered_or_deferred_plugin_waits_for_the_next_prompt(tmp_path: Path, source: str) -> None:
     script, _, loader = await converse(tmp_path, source=source)
     assert 'greet' not in script.tools[2]
+    assert not any(_GATE_TOOL.fullmatch(name) for name in script.tools[2])
     assert returns(script.requests[2]) == [
         'Loaded greeter. Its tools, instructions and hooks apply from the next prompt.'
     ]
-    # From the next prompt it binds like any plugin: a deferred one through `load_capability`.
-    assert ('load_capability' if source is DEFERRED else 'greet') in script.tools[3]
+    # From the next prompt it binds like any plugin: a deferred one through `load_capability`, and a lowered one
+    # through the gate tool a capability below `'operator'` offers its tools through, rather than by name.
+    if source in (LOWERED, INSTANCE_LOWERED, NESTED):
+        assert 'greet' not in script.tools[3]
+        assert len([name for name in script.tools[3] if _GATE_TOOL.fullmatch(name)]) == 1
+    else:
+        assert ('load_capability' if source is DEFERRED else 'greet') in script.tools[3]
     # Bound unguarded, as any plugin's own capability is, so a failing setup still fails closed.
     assert not any(isinstance(capability, PluginGuard) for capability in drop_ins(loader))
     # One that hooks the run keeps its identity, unwrapped, for the checks that look for it.
@@ -845,6 +877,22 @@ async def test_a_served_toolset_is_prepared_once_however_the_others_change() -> 
     with pytest.raises(RuntimeError, match='c failed to stop'):
         await served.__aexit__(None, None, None)
     assert events == snapshot(['run a', 'run b', 'run c', 'exit a', 'exit c', 'exit b'])
+
+
+async def test_a_served_toolset_stamps_no_toolset_id_on_its_tools() -> None:
+    """`_Served.id` is `None`, so core stamps no id-derived `toolset_id` when it merges the served tools."""
+
+    # Only the definition is inspected; the tool is never called.
+    def greet() -> str:
+        return 'hi'  # pragma: no cover
+
+    served = _Served[None](lambda: [])
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    await served.enter(FunctionToolset([greet]), ctx)
+    tools = await served.get_tools(ctx)
+    assert [tool.tool_def.toolset_id for tool in tools.values()] == [None]
+    assert served.label == '_Served'
+    await served.__aexit__(None, None, None)
 
 
 @pytest.mark.moves_cache_prefix(reason='a plugin whose tools failed to start mid-run binds them from the next prompt')
@@ -1234,7 +1282,7 @@ async def test_the_builtin_loads_in_a_session_and_headless_denies_it_outside_ful
         project=ProjectSettings(),
         headless=True,
         workspace=tmp_path,
-        process=ClaiProcess.open(store, builtin_plugins=[p for p in STOCK_PLUGINS if p.id == 'plugin_loading']),
+        process=PaxProcess.open(store, builtin_plugins=[p for p in STOCK_PLUGINS if p.id == 'plugin_loading']),
         signals=False,
     )
     await shell.loader.load_all()
@@ -1248,3 +1296,56 @@ async def test_the_builtin_loads_in_a_session_and_headless_denies_it_outside_ful
     else:
         assert returns(script.requests[2]) == [TOOL_UNANSWERED]
         assert all('greet' not in tools for tools in script.tools)
+
+
+def test_loading_plugins_offers_nothing_outside_a_session() -> None:
+    host = PluginHost[None](name='plugin_loading', console=Console(file=io.StringIO()), settings={})
+    assert load_plugin(PluginLoadingPlugin, host).capabilities == ()
+
+
+async def test_appended_instructions_mark_parts_and_functions_to_append() -> None:
+    def later(ctx: RunContext[None]) -> str:
+        return 'later'
+
+    sent: list[InstructionPart] = []
+
+    def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.extend(info.model_request_parameters.instruction_parts or ())
+        return ModelResponse(parts=[TextPart('done')])
+
+    wrapped = Capability[None](instructions=[InstructionPart('part'), later])
+    agent = Agent(
+        FunctionModel(reply), deps_type=type(None), capabilities=[AppendedInstructions(wrapped, key='plugin:x')]
+    )
+    await agent.run('hi')
+    assert [(part.content.splitlines()[1], part.dynamic, part.on_change) for part in sent] == [
+        ('part', True, 'append'),
+        ('later', True, 'append'),
+    ]
+
+
+def test_a_capability_function_is_not_plain() -> None:
+    def per_run(ctx: RunContext[None]) -> None:
+        raise NotImplementedError
+
+    assert not is_plain(per_run)
+
+
+def test_forgetting_a_failed_start_keeps_the_plugin_another_load_shared(tmp_path: Path) -> None:
+    process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
+    host = PluginHost[None](name='plugin_loading', console=Console(file=io.StringIO()), settings={})
+    shared, failed = load_plugin(PluginLoadingPlugin, host), load_plugin(PluginLoadingPlugin, host)
+    process.register_shared('shared', loaded=shared)
+    process.forget_shared('shared', loaded=failed)
+    assert process.shared_plugins() == [('shared', shared)]
+
+
+async def test_model_loaded_instructions_use_only_the_deferred_group(tmp_path: Path) -> None:
+    script, _, loader = await converse(tmp_path, live=True, source=GREETER.replace(', tools=[greet]', ''))
+    assert len(set(script.instructions)) == 1
+    assert 'capability:plugin_greeter"' in str(script.requests[-1].parts)
+    group, _ = drop_ins(loader)
+    assert not callable(group)
+    assert isinstance(group, CombinedCapability)
+    assert not any(isinstance(member, AppendedInstructions) for member in group.capabilities)
+    await loader.close('exit')

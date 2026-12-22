@@ -30,6 +30,7 @@ from pydantic_ai_harness.conversation_search import (
     ConversationSearch,
     ConversationSearchToolset,
     HistoryMatch,
+    HistoryMatches,
     SearchScope,
 )
 from pydantic_ai_harness.step_persistence import RunRecord
@@ -173,9 +174,11 @@ User: first\
             (
                 'search_conversation_history',
                 """\
-Search persisted conversation history: earlier turns of this conversation (including messages that context compaction dropped from the live context) and past runs reachable under the configured scope.
+Search persisted conversation history: earlier turns of this conversation (including messages that context compaction dropped from the live context) and past runs and saved conversations reachable under the configured scope.
 
 When the conversation is compacted, older messages are replaced by a summary in the active context, but the persisted step history keeps the originals. Use this tool to find specific details the live context no longer carries.
+
+Past runs can hold what was asked of the agent, its tool calls and their results, its final answers, and any feedback it received.
 
 Results are ordered by relevance. A result may name the run it came from; pass `run_id` to search only one run, e.g. a run a compaction receipt references as its full transcript.
 
@@ -290,3 +293,23 @@ User: unlabeled\
         assert str(exc_info.value) == (
             f'{options} cannot be set with a `SearchableHistorySource`, which ranks its own matches.'
         )
+
+
+async def test_a_search_stopped_before_it_counted_every_message_says_older_ones_were_not_searched() -> None:
+    """`total_messages=None`, from a source that stopped early such as one with a time limit, still reports the cut."""
+    found = HistoryMatch(messages=[ModelRequest(parts=[UserPromptPart('the zebra')])], conversation_id='chat-1')
+    capability = ConversationSearch[None](
+        _IndexedSource(HistoryMatches([found], searched_messages=3, total_messages=None)), scope='conversation'
+    )
+    assert await _search(capability, {'query': 'zebra'}) == snapshot("""\
+Found 1 match(es) for 'zebra' in the newest 3 persisted messages the search reached; older messages were not searched:
+
+[conversation: chat-1]
+User: the zebra\
+""")
+    nothing = ConversationSearch[None](
+        _IndexedSource(HistoryMatches([], searched_messages=0, total_messages=None)), scope='conversation'
+    )
+    assert await _search(nothing, {'query': 'zebra'}) == snapshot(
+        "No matches for 'zebra' in the newest 0 persisted messages the search reached; older messages were not searched."
+    )

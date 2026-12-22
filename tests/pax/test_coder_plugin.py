@@ -3,6 +3,7 @@
 import io
 import json
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
@@ -12,8 +13,8 @@ from pydantic import JsonValue, ValidationError
 from rich.console import Console
 from termflow.tui.menu import MenuResult
 
-from pydantic_ai import Agent
-from pydantic_ai.capabilities import AgentCapability, LocalWorkspace
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -23,25 +24,30 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness.coder import Coder
+from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.usage import RequestUsage, UsageLimits
+from pydantic_ai_harness.coder import MAX_IMAGE_SIDE, Coder
+from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.report_stale_files import ReportStaleFiles, StaleFilesPart
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits, WrapUpPart, wrapped_up_by
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.app import create_stock_agent
-from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource
+from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource, DelegateModel
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
+from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, collect
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.ui.menus import dialogs
-from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, run_flow
+from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, run_flow_async
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
+from tests.pax.dialog_script import Back, ScriptedDialogs, Type
 from tests.pax.menu_script import Script, pick, typed
 
 
@@ -84,17 +90,19 @@ def test_settings_source_validates_saves_and_resets() -> None:
     (
         unrestricted,
         sub_agents,
+        _task_control,
         folders,
         _skill_folders,
         skills,
-        _delegate_models,
+        _sub_agent_models,
         _review_agent,
         _verify,
-        session_recall,
+        conversation_search,
         _cache,
         stale,
+        _instructions,
     ) = source.rows()
-    assert source.current(session_recall) == 'true'
+    assert source.current(conversation_search) == 'true'
     assert (source.current(skills), skills.display(source.current(skills))) == ('[]', 'All on')
     assert source.current(unrestricted) == 'false'
     assert source.apply(unrestricted, 'true') == 'Saved Unrestricted filesystem.'
@@ -133,7 +141,7 @@ def test_menu_edits_save_only_chosen_settings() -> None:
     assert saved[-1] == {'unrestricted_filesystem': True}
 
 
-def test_enter_on_skill_folders_turned_off_keeps_them_off() -> None:
+async def test_enter_on_skill_folders_turned_off_keeps_them_off() -> None:
     """The editor opens holding `[]`, so Enter keeps skills off."""
     saved: list[dict[str, JsonValue]] = []
     host = PluginHost[object](
@@ -152,7 +160,7 @@ def test_enter_on_skill_folders_turned_off_keeps_them_off() -> None:
         choices=[],
         texts=[typed('[]'), typed('')],
     )
-    assert run_flow(menu, script.runners) == ['Reset Skill folders.']
+    assert await run_flow_async(menu, script.runners) == ['Reset Skill folders.']
     assert saved == [{}]
     assert menu.initial(skill_folders) == '', 'a setting at its default opens empty'
 
@@ -252,9 +260,12 @@ async def test_old_coder_declarations_load_without_rewriting_preferences(
     await loader.unload('coder')
 
 
-async def test_coder_and_compaction_plugins_wrap_up_after_summary_spends_penultimate_request(tmp_path: Path) -> None:
-    # `DEFAULT_PLUGINS` loads `coder` before `compaction`; `WrapUpAtLimits` must still run after compaction
-    # so a summary request charged to `ctx.usage` is counted before deciding whether the next request is last.
+async def test_coder_and_compaction_plugins_wrap_up_instead_of_summarizing_with_the_penultimate_request(
+    tmp_path: Path,
+) -> None:
+    # Compaction runs after `WrapUpAtLimits` decided the request isn't the last. A summary there would spend the
+    # request the run needs to wrap up, so the summary is declined (the chain truncates instead), and the run wraps
+    # up at its third and last request.
     coder_plugin = CoderPlugin[None].from_host(
         PluginHost[None](
             name='coder',
@@ -277,13 +288,8 @@ async def test_coder_and_compaction_plugins_wrap_up_after_summary_spends_penulti
         LocalWorkspace(tmp_path),
     ]
 
-    summarized = False
-
     def summarize(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal summarized
-        assert not info.function_tools
-        summarized = True
-        return ModelResponse(parts=[TextPart('summary of earlier work')])
+        raise AssertionError('summarized with the penultimate request')  # pragma: no cover
 
     async def respond_streamed(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         if (info.model_settings or {}).get('tool_choice') == 'none':
@@ -297,8 +303,8 @@ async def test_coder_and_compaction_plugins_wrap_up_after_summary_spends_penulti
     )
     result = await agent.run('go', usage_limits=UsageLimits(request_limit=3))
 
-    assert summarized
     assert result.output == 'wrapped up after compaction'
+    assert result.usage.requests == 3
     assert wrapped_up_by(result.new_messages()) == 'request_limit'
 
 
@@ -457,3 +463,160 @@ async def test_stale_file_reads_inside_run_code_are_recorded(tmp_path: Path) -> 
     notes.write_text('edited by the user\n')
     await session.prompt('and now?')
     assert notices(session.messages) == [[], [], [CHANGED], []]
+
+
+def test_a_delegate_model_saves_only_the_fields_chosen() -> None:
+    assert DelegateModel(model='openai:gpt-5', description='Fast').model_dump() == {
+        'model': 'openai:gpt-5',
+        'description': 'Fast',
+    }
+
+
+@dataclass
+class _ReportedInput(AbstractCapability[None]):
+    """Has the responses report these input tokens in turn, as a provider would."""
+
+    tokens: list[int]
+
+    async def after_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        response.usage = RequestUsage(input_tokens=self.tokens.pop(0) if self.tokens else 0)
+        return response
+
+
+async def test_coder_plugin_threshold_leaves_the_compaction_plugins_summary_to_its_own_threshold(
+    tmp_path: Path,
+) -> None:
+    """Coder's 70% threshold is for its own `ClearToolResults`; the compaction plugin's summary waits for its 85%."""
+    coder_plugin = CoderPlugin[None].from_host(
+        PluginHost[None](
+            name='coder',
+            console=Console(file=io.StringIO()),
+            settings={'repo_context': False, 'sub_agents': False, 'skill_folders': []},
+        )
+    )
+    await coder_plugin.prepare()
+    compaction_plugin = CompactionPlugin.from_host(
+        PluginHost[None](
+            name='compaction',
+            console=Console(file=io.StringIO()),
+            settings={'strategy': 'summarization', 'protected_tokens': 0},
+        )
+    )
+    await compaction_plugin.prepare()
+    responses = 0
+    summarized_after: list[int] = []
+
+    def summarize(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        summarized_after.append(responses)
+        return ModelResponse(parts=[TextPart('Summary.')])
+
+    async def respond_streamed(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        nonlocal responses
+        responses += 1
+        if responses == 3:
+            yield 'done'
+            return
+        yield {0: DeltaToolCall('write_file', json.dumps({'path': f'{responses}.txt', 'content': 'x'}))}
+
+    agent = Agent(
+        FunctionModel(summarize, stream_function=respond_streamed, profile=ModelProfile(context_window=100_000)),
+        deps_type=type(None),
+        capabilities=[
+            *collect(coder_plugin).capabilities,
+            *collect(compaction_plugin).capabilities,
+            LocalWorkspace(tmp_path),
+            # Past Coder's 70% after the first response, and past the compaction plugin's 85% after the second.
+            _ReportedInput([75_000, 90_000]),
+        ],
+    )
+    result = await agent.run('go')
+
+    assert result.output == 'done'
+    assert summarized_after == [2]
+
+
+def test_menu_rows_cover_every_setting() -> None:
+    keys = {row.key for row in CoderSource(coder_host()).rows()}
+    assert keys == CoderSettings.model_fields.keys() - {'workspace', 'repo_context'}
+
+
+async def test_reset_restores_the_shipped_defaults(tmp_path: Path) -> None:
+    (shipped,) = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder']
+    loader: PluginLoader[None] = PluginLoader(
+        store=SettingsStore(tmp_path / 'config.db'),
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        builtin=(shipped,),
+        project=(shipped.model_copy(update={'settings': {**shipped.settings, 'agent_folders': ['repo']}}),),
+    )
+    await loader.load_all()
+    menu = loader.settings_menu('coder')
+    assert menu is not None
+    source = menu.source
+    assert source.current(next(row for row in source.rows() if row.key == 'agent_folders')) == '["repo"]', (
+        "the repository's declaration is the one loaded"
+    )
+    rows = {row.key: row for row in source.rows()}
+    for key, edited in (('unrestricted_filesystem', 'false'), ('agent_folders', '[]'), ('sub_agents', 'true')):
+        row = rows[key]
+        shipped_value = json.dumps(shipped.settings[key])
+        assert row.default == shipped_value
+        source.apply(row, edited)
+        source.reset(row)
+        assert source.current(row) == shipped_value
+    await loader.unload('coder')
+
+
+def test_review_downsizes_images_like_the_other_specialists() -> None:
+    plugin = CoderPlugin[object].from_host(coder_host(review_agent=True, skill_folders=[]))
+    coder, *_ = plugin.get_capabilities()
+    assert isinstance(coder, Coder)
+    capabilities = cast(Coder[object], coder).capabilities
+    (delegation,) = [capability for capability in capabilities if isinstance(capability, SubAgents)]
+    (review,) = delegation.agents
+    (file_system,) = [c for c in review.agent.root_capability.capabilities if isinstance(c, FileSystem)]
+    assert file_system.max_image_side == MAX_IMAGE_SIDE
+
+
+async def test_instructions_are_edited_over_several_lines() -> None:
+    host = coder_host(instructions='Keep it short.')
+    menu = CoderPlugin[object].from_host(host).settings_menu()
+    assert menu is not None
+    edit = menu.actions['instructions']
+    guidance = 'Run the tests.\nThen run the linter.'
+    asked = ScriptedDialogs([Type(text=guidance)])
+    assert await edit(asked) == ['Saved Instructions.']
+    (shown,) = asked.asked
+    assert (shown.kind, shown.initial, shown.multiline) == ('text', 'Keep it short.', True)
+    assert host.settings(CoderSettings).instructions == guidance, 'several lines round-trip unchanged'
+    [row] = [row for row in menu.source.rows() if row.key == 'instructions']
+    assert menu.source.current(row) == 'Run the tests. …'
+    unchanged = ScriptedDialogs([Type(text=guidance)])
+    assert await edit(unchanged) == [] and unchanged.asked[0].initial == guidance
+    assert await edit(ScriptedDialogs([Back()])) == []
+    assert await edit(ScriptedDialogs([Type(text='')])) == ['Reset Instructions.']
+    assert host.settings(CoderSettings).instructions is None
+    fresh = ScriptedDialogs([Type(text='Be brief.')])
+    assert await edit(fresh) == ['Saved Instructions.']
+    assert fresh.asked[0].initial == '', 'unset instructions open an empty editor'
+
+
+async def test_another_factory_under_the_coder_id_gets_no_built_in_defaults(tmp_path: Path) -> None:
+    (shipped,) = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder']
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_plugin(PluginSettings(id='coder', factory='pydantic_ai_pax.builtin_plugins.repo_context'))
+    loader: PluginLoader[None] = PluginLoader(
+        store=store,
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        builtin=(shipped,),
+    )
+    await loader.load_all()
+    (entry,) = loader.entries()
+    assert entry.loaded is not None and entry.declaration.factory != shipped.factory
+    assert entry.loaded.host.default_settings == {}
+    await loader.unload('coder')

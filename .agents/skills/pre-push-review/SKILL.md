@@ -68,8 +68,10 @@ review rubric independently of any named hosted reviewer:
 - Is the work ready, correctly scoped, non-duplicative, and aligned with the task and settled
   repository decisions?
 - Does a fix sit in a shared code path that reaches providers, models, or callers the PR did not
-  reproduce the defect on? Does the PR treat a recording or probe in which a surface accepts the
-  change as evidence that the surface needs it?
+  reproduce the defect on, rather than restoring wire parity that an earlier or locked SDK version
+  is confirmed to have sent to every client on that path (see the root `AGENTS.md`)? Does the PR
+  treat a recording or probe in which a surface accepts the change as evidence that the surface
+  needs it?
 - Does it meet root and directory instructions, including public API and compatibility requirements?
 - When instructions change, does each policy have one owner in the section governing that action?
   Flag conflicting, duplicated, or redundant clauses with the existing owner and the behavior to preserve.

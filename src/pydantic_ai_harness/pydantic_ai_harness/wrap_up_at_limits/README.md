@@ -4,8 +4,6 @@ End a run with a final answer when a [usage limit](https://pydantic.dev/docs/ai/
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/wrap_up_at_limits/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Wrap Up At Limits: turn the last allowed request into a final answer
@@ -109,7 +107,7 @@ def report(result: AgentRunResult[str]) -> str:
 
 | Span | Attribute | Meaning |
 |---|---|---|
-| `run wrapped up` | `wrap_up_at_limits.limit` | The `LimitName` that made the request the last |
+| `run wrapped up` | `pydantic_ai.wrap_up_at_limits.limit` | The `LimitName` that made the request the last |
 
 The span carries no prompt text. The final request itself shows as an ordinary model request.
 
@@ -119,6 +117,6 @@ The span carries no prompt text. The final request itself shows as an ordinary m
 - [`WarnNearLimits`](../compaction/) warns the model as limits approach. `WrapUpAtLimits` acts on the last request. Use both to have the model wind down first.
 - It decides on the usage when its hook runs. It already runs inside the harness compactions that make model requests; list it after any other capability that spends from the run's usage in `before_model_request`, so it sees what that spent.
 - [Compaction](../compaction/) still runs on the final request. A strategy that makes a model request of its own, such as `SummarizingCompaction`, has no request left there and raises `UsageLimitExceeded`; wrap it in `FallbackCompaction(fallback_on=(UnexpectedModelBehavior, UsageLimitExceeded))` with a strategy that makes no model requests. Skipping compaction on the final request needs a core ordering hook ([#11454](https://github.com/pydantic/pydantic-ai/pull/11454)).
-- In [Subagents](../sub_agents/), give a sub-agent its own `SubAgent.usage_limits` and add `WrapUpAtLimits` to its capabilities: it returns a wrapped-up answer to the parent instead of reaching its budget. A sub-agent that shares the parent's budget (no `usage_limits` of its own) would spend the parent's last request on its answer, so the parent then raises.
+- In [Sub-agents](../sub_agents/), give a sub-agent its own `SubAgent.usage_limits` and add `WrapUpAtLimits` to its capabilities: it returns a wrapped-up answer to the parent instead of reaching its budget. A sub-agent that shares the parent's budget (no `usage_limits` of its own) would spend the parent's last request on its answer, so the parent then raises.
 
 See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/wrap_up_at_limits/).

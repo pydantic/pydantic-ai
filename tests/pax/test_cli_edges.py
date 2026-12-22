@@ -1,6 +1,8 @@
 """Exercise the command line: one installed entry point smoke test, the rest in-process."""
 
+import argparse
 import asyncio
+import gc
 import os
 import sqlite3
 import subprocess
@@ -8,17 +10,21 @@ import sys
 import threading
 from collections.abc import Coroutine
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
 import pydantic_ai_pax.ui.rendering.splash
 from pydantic_ai.models import infer_model_profile
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai_harness.step_persistence import RunRecord, SqliteStepStore, StepEvent
 from pydantic_ai_pax.__main__ import main
 from pydantic_ai_pax.cli import cli, self_update
 from pydantic_ai_pax.cli.self_update import Installed
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.paths import config_dir
 from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.ui.rendering.splash import Splash
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -146,12 +152,99 @@ def test_cli_recovers_unsupported_theme_without_losing_unknown_settings(
         ['--web', 'sessions'],
         ['--request-limit', '3', 'sessions'],
         ['--database', 'unused.db', 'sessions'],
+        ['sessions', '--', 'foo'],
+        ['sessions', '--json', 'foo'],
     ],
 )
 def test_sessions_rejects_ignored_arguments(run_cli: CliRunner, args: list[str]) -> None:
     result = run_cli(*args)
     assert result.returncode == 2
-    assert '`sessions` does not accept arguments or chat/settings options' in result.stderr
+    assert (
+        '`sessions` takes only `--json`, `send`, or `prune` or `compact` with `--database`, and no chat or settings options'
+        in result.stderr
+    )
+
+
+@pytest.mark.parametrize('database_at', [None, 'before', 'after'])
+def test_sessions_prune_deletes_runs_finished_before_the_cutoff(
+    run_cli: CliRunner, tmp_path: Path, database_at: Literal['before', 'after'] | None
+) -> None:
+    """It prunes the sessions beside the default or a `--database` settings database.
+
+    Not a VCR test: local SQLite state, with no model request.
+    """
+    database = ['--database', str(tmp_path / 'custom' / 'config.db')] if database_at else []
+    folder = tmp_path / 'custom' if database_at else config_dir()
+    steps = SqliteStepStore(database=folder / 'sessions.db')
+
+    async def finish(run_id: str, age: int) -> None:
+        await steps.register_run(RunRecord(run_id=run_id))
+        at = datetime.now(UTC) - timedelta(days=age)
+        await steps.append_event(StepEvent(run_id=run_id, kind='run_completed', step_index=0, timestamp=at))
+
+    for run_id, age in (('oldest', 40), ('older', 40), ('old', 31), ('new', 29)):
+        asyncio.run(finish(run_id, age))
+    for days, deleted in (('35', '2 finished runs'), ('30', '1 finished run'), ('30', '0 finished runs')):
+        prune = ['sessions', 'prune', '--older-than', days]
+        result = run_cli(*(prune + database if database_at == 'after' else database + prune))
+        assert result.returncode == 0
+        assert f'Deleted the step data of {deleted}.' in result.stdout
+    assert [run.run_id for run in asyncio.run(steps.list_runs())] == ['new']
+    for days in ('-1', '36501'):
+        result = run_cli('sessions', 'prune', '--older-than', days)
+        assert result.returncode == 2
+        assert 'DAYS is a whole number of days, from 0 to 36500' in result.stderr
+
+
+@pytest.mark.parametrize('database_at', [None, 'before', 'after'])
+def test_sessions_compact_stores_old_checkpoints_once(
+    run_cli: CliRunner, tmp_path: Path, database_at: Literal['before', 'after'] | None
+) -> None:
+    """Not a VCR test: local CLI and SQLite state, with no provider request to record."""
+    option = ['--database', str(tmp_path / 'custom' / 'config.db')] if database_at else []
+    command = ['sessions', 'compact', *option] if database_at == 'after' else [*option, 'sessions', 'compact']
+    database = (tmp_path / 'custom' if database_at else config_dir()) / 'sessions.db'
+    assert run_cli(*command).stdout == 'Nothing to compact.\n'
+    asyncio.run(SqliteStepStore(database=database).latest_snapshot(run_id='r1'))
+    with closing(sqlite3.connect(database)) as conn, conn:
+        # A checkpoint as Pax saved it before 0.58, with its history inline.
+        conn.execute(
+            'INSERT INTO snapshots (run_id, step_index, timestamp, messages) VALUES (?, ?, ?, ?)',
+            ('r1', 0, '2026-01-01T00:00:00+00:00', '[]'),
+        )
+
+    result = run_cli(*command)
+    assert result.returncode == 0
+    assert result.stdout == (
+        'Stored checkpoints and messages compacted: 1. To return the freed space to the disk, close every Pax '
+        f"and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}.\n"
+    )
+    with closing(sqlite3.connect(database)) as conn:
+        assert conn.execute('SELECT messages FROM snapshots').fetchall() == [('{"stored_messages": 0}',)]
+
+
+@pytest.mark.parametrize(
+    ('code', 'raised', 'match'),
+    [
+        (sqlite3.SQLITE_BUSY, SystemExit, 'stayed locked by another Pax; run it again'),
+        (sqlite3.SQLITE_IOERR, sqlite3.OperationalError, 'disk I/O error'),
+    ],
+)
+def test_sessions_compact_explains_only_a_locked_database(
+    monkeypatch: pytest.MonkeyPatch, code: int, raised: type[BaseException], match: str
+) -> None:
+    """Not a VCR test: local CLI and SQLite state, with no provider request to record."""
+    asyncio.run(SqliteStepStore(database=config_dir() / 'sessions.db').latest_snapshot(run_id='r1'))
+    error = sqlite3.OperationalError('database is locked' if code == sqlite3.SQLITE_BUSY else 'disk I/O error')
+    error.sqlite_errorcode = code
+
+    async def compact(self: SqliteStepStore) -> int:
+        raise error
+
+    monkeypatch.setattr(SqliteStepStore, 'compact_inline_snapshots', compact)
+    monkeypatch.setattr(sys, 'argv', ['pax', 'sessions', 'compact'])
+    with pytest.raises(raised, match=match):
+        cli.run()
 
 
 def test_cli_startup_interrupt(tmp_path: Path, run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -236,3 +329,29 @@ def test_no_splash_env_prefers_pax_and_accepts_clai(
     monkeypatch.setattr(cli, 'run', run)
     main()
     assert requested == [expected_enabled]
+
+
+def test_a_launch_imports_with_the_collector_off_and_stops_its_splash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Stopped(Exception):
+        pass
+
+    calls: list[str] = []
+
+    class StoppedSplash(Splash):
+        def stop(self) -> None:
+            calls.append('stop')
+
+    def resolve_paths(args: argparse.Namespace) -> None:
+        calls.append('resolve')
+        raise Stopped
+
+    for name in ('disable', 'freeze', 'enable'):
+        monkeypatch.setattr(gc, name, lambda name=name: calls.append(name))
+    monkeypatch.setattr(cli, '_resolve_paths', resolve_paths)
+    monkeypatch.setattr(sys, 'argv', ['pax'])
+    with pytest.raises(Stopped):
+        cli.run(splash=StoppedSplash(enabled=False))
+    # The imports ran between `disable` and `freeze`; the paths resolve with the collector back on.
+    assert calls == ['disable', 'freeze', 'enable', 'stop', 'resolve']
