@@ -4418,6 +4418,62 @@ async def test_prompt_cache_key_stream(allow_model_requests: None) -> None:
     assert mock_client.chat_completion_kwargs[-1]['prompt_cache_key'] == 'conv-123'
 
 
+async def test_watermarking_sent(allow_model_requests: None) -> None:
+    """`mistral_watermarking` reaches the SDK call when set.
+
+    Asserts on `MockMistralAI.chat_completion_kwargs` (pre-serialization SDK kwargs) rather than
+    a VCR cassette, since the cassette only captures the serialized HTTP body and can't
+    distinguish an omitted kwarg from one explicitly set to its default.
+    """
+    c = completion_message(MistralAssistantMessage(content='hello', role='assistant'))
+    mock_client = MockMistralAI(completions=c)
+    m = MistralModel('mistral-small-latest', provider=MistralProvider(mistral_client=cast(Mistral, mock_client)))
+    agent = Agent(m)
+
+    result = await agent.run('hello', model_settings=MistralModelSettings(mistral_watermarking=True))
+    assert result.output == 'hello'
+    assert mock_client.chat_completion_kwargs[-1]['watermarking'] is True
+
+
+async def test_watermarking_unset_without_config(allow_model_requests: None) -> None:
+    """Without `mistral_watermarking`, `watermarking` stays `UNSET`.
+
+    Asserts on `MockMistralAI.chat_completion_kwargs` (pre-serialization SDK kwargs) rather than
+    a VCR cassette, since the cassette only captures the serialized HTTP body and can't
+    distinguish an omitted kwarg from one explicitly set to its default.
+    """
+    c = completion_message(MistralAssistantMessage(content='hello', role='assistant'))
+    mock_client = MockMistralAI(completions=c)
+    m = MistralModel('mistral-small-latest', provider=MistralProvider(mistral_client=cast(Mistral, mock_client)))
+    agent = Agent(m)
+
+    result = await agent.run('hello')
+    assert result.output == 'hello'
+    assert isinstance(mock_client.chat_completion_kwargs[-1]['watermarking'], MistralUnset)
+
+
+async def test_watermarking_stream(allow_model_requests: None) -> None:
+    """`mistral_watermarking` reaches the SDK call in streaming mode too, and is `UNSET` by default.
+
+    Asserts on `MockMistralAI.chat_completion_kwargs` (pre-serialization SDK kwargs) rather than
+    a VCR cassette, since the cassette only captures the serialized HTTP body and can't
+    distinguish an omitted kwarg from one explicitly set to its default.
+    """
+    stream = [text_chunk('hello', finish_reason='stop')]
+    mock_client = MockMistralAI(stream=stream)
+    m = MistralModel('mistral-small-latest', provider=MistralProvider(mistral_client=cast(Mistral, mock_client)))
+    agent = Agent(m)
+
+    async with agent.run_stream('hello') as result:
+        await result.get_output()
+    assert isinstance(mock_client.chat_completion_kwargs[-1]['watermarking'], MistralUnset)
+
+    async with agent.run_stream('hello', model_settings=MistralModelSettings(mistral_watermarking=True)) as result:
+        text = await result.get_output()
+    assert text == 'hello'
+    assert mock_client.chat_completion_kwargs[-1]['watermarking'] is True
+
+
 async def test_parallel_tool_calls_sent(allow_model_requests: None) -> None:
     """`parallel_tool_calls` reaches the SDK call when set, and is `None` (omitted by the SDK) by default.
 

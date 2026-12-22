@@ -306,6 +306,12 @@ class MistralModelSettings(ModelSettings, total=False):
     for more information.
     """
 
+    mistral_watermarking: bool
+    """Ask Mistral to watermark the model output, forwarded as the SDK's `watermarking` argument.
+
+    Pydantic AI forwards the flag only: it neither detects nor strips watermarks.
+    """
+
 
 @dataclass(init=False)
 class MistralModel(Model[Mistral]):
@@ -499,6 +505,7 @@ class MistralModel(Model[Mistral]):
                 reasoning_effort=self._translate_thinking(model_request_parameters),
                 parallel_tool_calls=model_settings.get('parallel_tool_calls'),
                 prompt_cache_key=model_settings.get('mistral_prompt_cache_key', UNSET),
+                watermarking=model_settings.get('mistral_watermarking', UNSET),
                 http_headers=self._http_headers(model_settings),
             )
 
@@ -539,6 +546,7 @@ class MistralModel(Model[Mistral]):
             reasoning_effort=reasoning_effort,
             parallel_tool_calls=model_settings.get('parallel_tool_calls'),
             prompt_cache_key=model_settings.get('mistral_prompt_cache_key', UNSET),
+            watermarking=model_settings.get('mistral_watermarking', UNSET),
             http_headers=self._http_headers(model_settings),
         )
         assert response, 'An unexpected empty response from Mistral.'

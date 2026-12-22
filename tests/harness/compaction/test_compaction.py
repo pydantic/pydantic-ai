@@ -1340,6 +1340,7 @@ _NOT_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
         'max_tokens',
         'mcp_model_preferences',
         'mistral_prompt_cache_key',
+        'mistral_watermarking',
         'openai_background',
         'openai_cache_instructions',
         'openai_context_management',
