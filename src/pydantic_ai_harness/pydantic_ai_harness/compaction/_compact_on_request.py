@@ -164,6 +164,10 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         if self.max_per_run is not None and self.max_per_run < 1:
             raise ValueError('max_per_run must be positive.')
 
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> CompactOnRequest[AgentDepsT]:
+        """Return this instance: the requests a run accepted are per-run capability state, so a run needs no copy."""
+        return self
+
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         """Register the `compact_context` tool, in the one toolset this instance builds."""
         return self._compact_toolset
