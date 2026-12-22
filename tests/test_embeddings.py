@@ -3104,7 +3104,7 @@ def test_embedding_models_that_differ_only_in_settings_are_not_equal():
 
 
 def test_embedding_settings_type_adapter_rejects_non_mapping_extra_body():
-    """`EmbeddingSettings.extra_body` is typed `Mapping[str, object] | None`, so pydantic validation rejects a non-mapping value."""
+    """`EmbeddingSettings.extra_body` is typed `Mapping[str, object] | None`, so pydantic validation rejects a non-mapping value. Not a VCR test: settings validation makes no request."""
     from pydantic import TypeAdapter, ValidationError
 
     adapter = TypeAdapter(EmbeddingSettings)
