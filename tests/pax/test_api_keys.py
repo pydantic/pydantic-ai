@@ -15,6 +15,7 @@ from pydantic_ai_pax.models import compatible, openrouter
 from pydantic_ai_pax.models.connections import save_token_connection
 from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.ui.menus import set_menu
+from pydantic_ai_pax.ui.menus.dialogs import preview_width, wrap
 from pydantic_ai_pax.ui.menus.key_picker import TypedKey
 from tests.pax.dialog_script import Answer, Asked, Back, Pick, Type, script_command_dialogs
 from tests.pax.menu_script import QUIET, make_context
@@ -230,7 +231,9 @@ async def test_compatible_connection_offers_the_key_menu_without_saved_keys(
         kind='choose',
         title='Token (optional)',
         options=(Option(value='enter', label='Enter an API key'), Option(value='none', label='No API key')),
-        description=f'/keys is empty.\nA key entered here is saved there\nfor reuse, as {name}.',
+        description='\n'.join(
+            wrap(f'/keys is empty. A key entered here is saved there for reuse, as {name}.', preview_width())
+        ),
     )
 
 

@@ -13,6 +13,7 @@ from pydantic_ai_pax.config.api_keys import KeyExistsError, KeyReference, load_k
 from pydantic_ai_pax.pkce import finish_write
 from pydantic_ai_pax.plugins.menus import Dialogs, Option
 from pydantic_ai_pax.ui import telemetry
+from pydantic_ai_pax.ui.menus.dialogs import preview_width, wrap
 
 _ENTER = 'enter'
 _NONE = 'none'
@@ -122,7 +123,8 @@ async def ask_key(
         else:
             description = '/keys is empty.'
             if saved_as:
-                description += f'\nA key entered here is saved there\nfor reuse, as {saved_as}.'
+                description += f' A key entered here is saved there for reuse, as {saved_as}.'
+            description = '\n'.join(wrap(description, preview_width()))
         picked = await dialogs.choose(
             title=label,
             options=[
