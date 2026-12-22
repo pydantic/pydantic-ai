@@ -120,7 +120,8 @@ async def test_google_legacy_client_errors_are_mapped(
         with pytest.raises(ModelAPIError) as exc_info:
             await _run(agent, stream)
 
-    assert type(exc_info.value) is expected
+    assert isinstance(exc_info.value, expected)
+    assert isinstance(exc_info.value, ModelTimeoutError) == (expected is ModelTimeoutError)
     assert isinstance(exc_info.value.__cause__, cause)
 
 
@@ -135,7 +136,8 @@ async def test_google_legacy_client_count_tokens_errors_are_mapped(
         with pytest.raises(ModelAPIError) as exc_info:
             await model.count_tokens([ModelRequest.user_text_prompt('hello')], None, ModelRequestParameters())
 
-    assert type(exc_info.value) is expected
+    assert isinstance(exc_info.value, expected)
+    assert isinstance(exc_info.value, ModelTimeoutError) == (expected is ModelTimeoutError)
     assert isinstance(exc_info.value.__cause__, cause)
 
 
