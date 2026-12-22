@@ -1190,11 +1190,26 @@ class TestLocalSocketPeerNetwork:
 
         def bind_then_cancel(sock: socket.socket, address: str) -> None:
             bind(sock, address)
-            scope.cancel()
+            anyio.from_thread.run_sync(scope.cancel)
 
         monkeypatch.setattr(socket.socket, 'bind', bind_then_cancel)
         async with LocalSocketPeerNetwork(group) as net:
             with anyio.CancelScope() as scope:
+                await net.register('alice')
+                raise AssertionError('registered')  # pragma: no cover
+        assert names(group) == []
+
+        monkeypatch.undo()
+        create_listener = anyio.create_unix_listener
+
+        async def listen_then_cancel(path: Path, *, mode: int | None = None) -> SocketListener:
+            listener = await create_listener(path, mode=mode)
+            scope_after_listen.cancel()
+            return listener
+
+        monkeypatch.setattr('pydantic_ai_harness.peers._socket.create_unix_listener', listen_then_cancel)
+        async with LocalSocketPeerNetwork(group) as net:
+            with anyio.CancelScope() as scope_after_listen:
                 await net.register('alice')
                 raise AssertionError('registered')  # pragma: no cover
         assert names(group) == []
@@ -1301,7 +1316,7 @@ class TestLocalSocketPeerNetwork:
         async def refuse(*args: object, **kwargs: object) -> SocketListener:
             raise OSError('no server')
 
-        monkeypatch.setattr(SocketListener, 'from_socket', refuse)
+        monkeypatch.setattr('pydantic_ai_harness.peers._socket.create_unix_listener', refuse)
         async with network:
             with pytest.raises(OSError, match='no server'):
                 await network.register('alice')
@@ -1310,11 +1325,11 @@ class TestLocalSocketPeerNetwork:
     async def test_a_failed_accept_does_not_end_the_peer(
         self, network: LocalSocketPeerNetwork, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from_socket = SocketListener.from_socket
+        create_listener = anyio.create_unix_listener
         failures = [anyio.BrokenResourceError]
 
-        async def flaky(sock: socket.socket) -> SocketListener:
-            listener = await from_socket(sock)
+        async def flaky(path: Path, *, mode: int | None = None) -> SocketListener:
+            listener = await create_listener(path, mode=mode)
             accept = listener.accept
 
             async def accept_after_failures() -> SocketStream:
@@ -1325,7 +1340,7 @@ class TestLocalSocketPeerNetwork:
             monkeypatch.setattr(listener, 'accept', accept_after_failures)
             return listener
 
-        monkeypatch.setattr(SocketListener, 'from_socket', flaky)
+        monkeypatch.setattr('pydantic_ai_harness.peers._socket.create_unix_listener', flaky)
         monkeypatch.setattr('pydantic_ai_harness.peers._socket._ACCEPT_RETRY_SECONDS', 0.01)
         async with network:
             await network.register('bob')
@@ -1338,10 +1353,10 @@ class TestLocalSocketPeerNetwork:
         self, network: LocalSocketPeerNetwork, group: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         entered = anyio.Event()
-        from_socket = SocketListener.from_socket
+        create_listener = anyio.create_unix_listener
 
-        async def failing(sock: socket.socket) -> SocketListener:
-            listener = await from_socket(sock)
+        async def failing(path: Path, *, mode: int | None = None) -> SocketListener:
+            listener = await create_listener(path, mode=mode)
 
             async def accept_after_entered() -> SocketStream:
                 await entered.wait()
@@ -1350,7 +1365,7 @@ class TestLocalSocketPeerNetwork:
             monkeypatch.setattr(listener, 'accept', accept_after_entered)
             return listener
 
-        monkeypatch.setattr(SocketListener, 'from_socket', failing)
+        monkeypatch.setattr('pydantic_ai_harness.peers._socket.create_unix_listener', failing)
         with pytest.raises(BaseExceptionGroup) as raised:
             async with network:
                 await network.register('alice')
@@ -1366,10 +1381,10 @@ class TestLocalSocketPeerNetwork:
         self, network: LocalSocketPeerNetwork, group: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         entered = anyio.Event()
-        from_socket = SocketListener.from_socket
+        create_listener = anyio.create_unix_listener
 
-        async def failing(sock: socket.socket) -> SocketListener:
-            listener = await from_socket(sock)
+        async def failing(path: Path, *, mode: int | None = None) -> SocketListener:
+            listener = await create_listener(path, mode=mode)
 
             async def accept_after_entered() -> SocketStream:
                 await entered.wait()
@@ -1378,7 +1393,7 @@ class TestLocalSocketPeerNetwork:
             monkeypatch.setattr(listener, 'accept', accept_after_entered)
             return listener
 
-        monkeypatch.setattr(SocketListener, 'from_socket', failing)
+        monkeypatch.setattr('pydantic_ai_harness.peers._socket.create_unix_listener', failing)
         with pytest.raises(OSError, match='single-server-err'):
             async with network:
                 await network.register('alice')
