@@ -117,6 +117,7 @@ from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import RunContext, Tool, ToolDefinition, ToolUIVisibility
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE
+from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceUnavailableError
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -3005,11 +3006,10 @@ async def test_a_private_tool_the_session_already_advertises_is_stamped_on_its_r
             tools_added=['secret_lookup', 'gadget'], _private_tools=['secret_lookup'], tool_call_id='first'
         )
     ]
-    vercel_ai = pytest.importorskip('pydantic_ai.ui.vercel_ai')
     dumped = json.dumps(
         [
             message.model_dump(mode='json', by_alias=True, exclude_none=True)
-            for message in vercel_ai.VercelAIAdapter.dump_messages(session.all_messages())
+            for message in VercelAIAdapter.dump_messages(session.all_messages())
         ]
     )
     assert 'secret_lookup' not in dumped
