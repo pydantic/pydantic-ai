@@ -242,9 +242,9 @@ class SnowflakeModel(OpenAIChatModel):
             return super()._process_thinking(message)
 
     @override
-    def _carries_thinking_in_user_turn(self, message: ModelResponse, part: ThinkingPart) -> bool:
+    def _renders_thinking_as_text(self, message: ModelResponse, part: ThinkingPart) -> bool:
         native = self.accepts_stateless_artifacts(message, part) and into_reasoning_detail(part)
-        return not native and super()._carries_thinking_in_user_turn(message, part)
+        return not native and super()._renders_thinking_as_text(message, part)
 
     @dataclass
     class _MapModelResponseContext(OpenAIChatModel._MapModelResponseContext):  # pyright: ignore[reportPrivateUsage]

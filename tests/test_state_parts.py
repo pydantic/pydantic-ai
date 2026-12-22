@@ -1570,6 +1570,39 @@ async def test_a_statement_loaded_before_its_kind_was_imported_is_followed_by_th
     assert not any('change="custom"' in text for text in await sent_texts(history))
 
 
+class TasksPart(StatePart, namespace='planning'):
+    """Describes a change to the tasks' statuses in its own format, and any other change as the default diff."""
+
+    def render_change(self, previous: Self) -> str | None:
+        before, after = (previous.text or '').splitlines(), (self.text or '').splitlines()
+        if len(before) != len(after):
+            return super().render_change(previous)
+        return '\n'.join(line for old, line in zip(before, after) if line != old)
+
+
+async def test_a_render_change_override_falling_back_to_the_default_keeps_its_label():
+    @dataclass
+    class Planning(AbstractCapability[Deps]):
+        authority = 'user'
+
+        def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any]:
+            return {'tasks': TasksPart(content='\n'.join(ctx.deps.state))}
+
+    received = Received()
+    agent = Agent(recording_model(received), deps_type=Deps, capabilities=[Planning()])
+    tasks = [f'task {n}, with a description long enough for a change to be shorter: pending' for n in range(8)]
+    done = [*tasks[:-1], tasks[-1].replace('pending', 'done')]
+    first = await agent.run('Plan', deps=Deps(tasks))
+    second = await agent.run('Finish', deps=Deps(done), message_history=first.all_messages())
+    assert 'change="custom">task 7' in received.texts()[-2]
+    added = [*done, 'task 8: pending']
+    third = await agent.run('Add', deps=Deps(added), message_history=second.all_messages())
+    previous, latest = records(third.all_messages())[-2:]
+    assert latest.change == default_change(previous, '\n'.join(added))
+    assert 'change="diff">\n--- before\n+++ after' in received.texts()[-2]
+    assert not any('change="custom">\n--- before' in text for text in await sent_texts(third.all_messages()))
+
+
 async def test_a_state_part_a_capability_states_may_leave_out_its_source():
     class Step(StatePart, namespace='shop', name='step'):
         """The step of the checkout."""

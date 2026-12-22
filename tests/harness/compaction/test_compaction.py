@@ -125,6 +125,7 @@ from pydantic_ai_harness.compaction import (
     FallbackCompaction,
     LimitWarningPart,
     PinnedPart,
+    RelevanceCompaction,
     ResetCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
@@ -6361,6 +6362,89 @@ def _recording_summarizer(prompts: list[str], output: str = 'THE SUMMARY') -> Fu
         return ModelResponse(parts=[TextPart(content=output)])
 
     return FunctionModel(model_fn)
+
+
+async def test_the_summarizer_isnt_shown_a_rewrite_value_a_kept_statement_replaced() -> None:
+    """A replaced `on_change='rewrite'` value was never sent to the model, so the summarizer isn't shown it either.
+
+    The statement that replaced it is in the message the compaction keeps, outside what it summarizes.
+    """
+    prompts: list[str] = []
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('start'),
+                StatePart(key='secret', content='OLD-SECRET', on_change='rewrite', source=UserSource()),
+            ]
+        ),
+        _assistant('x'),
+        _user('more'),
+        _assistant('y'),
+        ModelRequest(
+            parts=[
+                StatePart(key='secret', content='NEW-SECRET', on_change='rewrite', source=UserSource()),
+                UserPromptPart('go'),
+            ]
+        ),
+    ]
+
+    await compacted(SummarizingCompaction(model=_recording_summarizer(prompts), keep_messages=1), history)
+
+    [prompt] = prompts
+    assert 'start' in prompt
+    assert 'OLD-SECRET' not in prompt
+
+
+async def test_the_relevance_judge_and_summarizer_arent_shown_a_rewrite_value_a_later_statement_replaced() -> None:
+    """Neither the judge, which reads one step at a time, nor the summarizer of the steps it reduces is shown it."""
+    judge_prompts: list[str] = []
+    summary_prompts: list[str] = []
+
+    def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        judge_prompts.append(
+            '\n'.join(
+                _part_text(part)
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, UserPromptPart)
+            )
+        )
+        arguments = {'needed_verbatim': 0.05, 'still_matters': 0.9}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, arguments)])
+
+    history: list[ModelMessage] = [
+        _user('start'),
+        _assistant('x'),
+        ModelRequest(
+            parts=[
+                StatePart(key='secret', content='OLD-SECRET', on_change='rewrite', source=UserSource()),
+                UserPromptPart('more'),
+            ]
+        ),
+        _assistant('y'),
+        _user('go'),
+        _assistant('z'),
+        ModelRequest(
+            parts=[
+                StatePart(key='secret', content='NEW-SECRET', on_change='rewrite', source=UserSource()),
+                UserPromptPart('last'),
+            ]
+        ),
+    ]
+    compaction = RelevanceCompaction(
+        FunctionModel(judge),
+        target_tokens=1,
+        keep_tokens=1,
+        summarizer=SummarizingCompaction(model=_recording_summarizer(summary_prompts)),
+    )
+
+    await compacted(compaction, history)
+
+    assert judge_prompts and all('OLD-SECRET' not in prompt for prompt in judge_prompts)
+    [summary_prompt] = summary_prompts
+    assert 'more' in summary_prompt
+    assert 'OLD-SECRET' not in summary_prompt
 
 
 def _recording_streaming_summarizer(prompts: list[str]) -> FunctionModel:
