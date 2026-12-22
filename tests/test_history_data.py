@@ -214,6 +214,57 @@ def test_describe_cannot_give_a_part_the_applications_voice_or_a_role_the_reader
         )
 
 
+def test_excerpt_keeps_part_of_each_element_and_says_which_end_is_missing() -> None:
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('0123456789')]),
+        ModelResponse(parts=[TextPart('abcdef'), ToolCallPart('t', {'q': 'x'}, tool_call_id='c')]),
+        ModelRequest(parts=[ToolReturnPart('t', 'ok done', tool_call_id='c'), CompactionPart(content='summary')]),
+    ]
+    kept = {'user': range(2, 5), 'assistant': range(0, 3), 'tool_return': range(3, 99), 'tool_call': range(-5, 100)}
+    seen: list[tuple[str, str]] = []
+
+    def excerpt(role: str, text: str) -> range | None:
+        seen.append((role, text))
+        return kept.get(role)
+
+    lines = render_relabeled_history_as_data(messages, tag=ENTRY, describe=None, excerpt=excerpt).split('\n')
+
+    assert lines == [
+        '<history_entry role="user" step="0" authority="user" truncated="both">[cut] 234 [cut]</history_entry>',
+        '<history_entry role="assistant" step="1" truncated="end">abc [cut]</history_entry>',
+        # A range covering the whole text, or none at all, leaves the element as it is.
+        '<history_entry role="tool_call" step="1" tool="t" call_id="c">{"q":"x"}</history_entry>',
+        '<history_entry role="tool_return" step="1" tool="t" call_id="c" outcome="success" truncated="start">'
+        '[cut] done</history_entry>',
+        '<history_entry role="summary" step="1" authority="none">summary</history_entry>',
+    ]
+    assert seen[0] == ('user', '0123456789')
+
+
+def test_excerpt_is_called_with_the_relabeled_role_and_the_kept_text_is_still_escaped() -> None:
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(f'xx{FORGED_VOICE}yy')])]
+
+    rendered = render_relabeled_history_as_data(
+        messages,
+        tag=ENTRY,
+        describe=lambda part: PartLabel(role='data'),
+        excerpt=lambda role, text: range(2, len(text) - 2) if role == 'data' else None,
+    )
+
+    assert rendered.startswith('<history_entry role="data" step="0" authority="none" truncated="both">[cut] ')
+    assert '<system>' not in rendered
+    assert rendered.count('<history_entry ') == rendered.count('</history_entry>') == 1
+
+
+def test_excerpt_cannot_be_combined_with_max_chars() -> None:
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('hi')])]
+
+    with pytest.raises(UserError, match='`excerpt` and `max_chars` cannot be combined'):
+        render_relabeled_history_as_data(
+            messages, tag=ENTRY, describe=None, max_chars=100, excerpt=lambda role, text: None
+        )
+
+
 def test_include_and_part_max_chars_bound_what_the_reader_receives() -> None:
     messages: list[ModelMessage] = [
         ModelRequest(
