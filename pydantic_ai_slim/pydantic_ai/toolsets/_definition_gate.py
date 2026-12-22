@@ -202,7 +202,7 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
     )
     _groups_step: int | None = field(default=None, init=False, repr=False, compare=False)
     _catalog_tools_not_withdrawn: bool | None = field(default=None, init=False, repr=False, compare=False)
-    """Whether this run takes the gate catalog patch: asked once, at the first step that offers gated tools."""
+    """Whether this run takes the gate catalog patch: asked once, when history first withdraws a catalog tool."""
 
     def _group(
         self, ctx: RunContext[AgentDepsT], tools: dict[str, ToolsetTool[AgentDepsT]]
@@ -251,13 +251,6 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         # leaves it out, so it's dropped before the gate takes the rest.
         kept = _drop_superseded_tools(tools, await _unloaded_tool_kinds(self.wrapped, ctx))
         self._groups, self._groups_step = self._group(ctx, kept), ctx.run_step
-        if self._groups and self._catalog_tools_not_withdrawn is None:
-            # Asked here, at the first step that offers gated tools and before its model request, so a durable
-            # run recorded before this behaviour keeps refusing a catalog tool history records as withdrawn.
-            # Imported here, as in `agent/__init__`: the durable package loads with the agent, which loads this toolset.
-            from ..durable_exec._patches import GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH, replay_patched
-
-            self._catalog_tools_not_withdrawn = await replay_patched(ctx, GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH)
         # Below-operator definitions are never offered as they are, loaded or not: a hidden one is left out too, so its
         # text isn't sent as a deferred tool definition either.
         offered = {name: tool for name, tool in kept.items() if tool.tool_def.description_authority == 'operator'}
@@ -317,13 +310,21 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         tool_name, arguments = group.parse_call(tool_args)
         return await self._call(ctx, group, tool_name, arguments)
 
-    def _nested_manager(
+    async def _nested_manager(
         self, ctx: RunContext[AgentDepsT], group: GateGroup[AgentDepsT]
     ) -> tuple[ToolManager[AgentDepsT], ToolManager[AgentDepsT]]:
         """The run's tool manager, and one over the group's tools that shares its step's record of failed tools."""
         parent = ctx.tool_manager
         if parent is None:  # pragma: no cover -- the run sets it before any tool runs.
             raise UserError("`DefinitionGate` needs the run's tool manager, so the tools run through hooks.")
+        if self._catalog_tools_not_withdrawn is None and set(group.tools) & parent._withdrawn():  # pyright: ignore[reportPrivateUsage]
+            # Asked only where the old and new paths differ: history records a catalog tool as withdrawn, and
+            # this call would refuse it. A durable run recorded before this behaviour keeps the refusal, and a
+            # run that never withdraws a gated tool records no marker.
+            # Imported here, as in `agent/__init__`: the durable package loads with the agent, which loads this toolset.
+            from ..durable_exec._patches import GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH, replay_patched
+
+            self._catalog_tools_not_withdrawn = await replay_patched(ctx, GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH)
         manager = ToolManager(
             toolset=self.wrapped,
             root_capability=parent.root_capability,
@@ -349,7 +350,7 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
             ValidationError, ModelRetry, ToolFailed: The gated call's validation failed.
         """
         tool_name, arguments = group.parse_call(tool_args)
-        _, manager = self._nested_manager(ctx, group)
+        _, manager = await self._nested_manager(ctx, group)
         call = ToolCallPart(tool_name=tool_name, args=arguments, tool_call_id=tool_call_id)
         # A deferral its own hooks raise is the one already being asked about: the arguments are what's needed.
         validated = await manager.validate_tool_call(call, wrap_validation_errors=False)
@@ -368,7 +369,7 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         approval to that call. The arguments aren't coerced: the model's `args_json` is parsed, and the tool validates
         the rest.
         """
-        parent, manager = self._nested_manager(ctx, group)
+        parent, manager = await self._nested_manager(ctx, group)
         assert ctx.tool_call_id is not None, 'the run sets the ID of the gate call being executed'
         # One gate call runs one call, so they share an ID, as a direct call would keep its own.
         call = ToolCallPart(tool_name=tool_name, args=arguments, tool_call_id=ctx.tool_call_id)

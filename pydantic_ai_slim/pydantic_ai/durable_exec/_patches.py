@@ -35,7 +35,8 @@ GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH = 'pydantic_ai:gate_catalog_tools_not_wit
 
 A history recorded before ran no tool unit for such a call: the definition gate's nested manager refused it as
 withdrawn, so its next recorded unit is the following model request's. A run recorded before replays with the
-refusal: see `replay_patched`. Asked at the first step that offers gated tools, before that step's model request.
+refusal: see `replay_patched`. Asked only at the first gated call where history records a catalog tool as
+withdrawn, so runs that never withdraw a gated tool record no marker.
 """
 
 

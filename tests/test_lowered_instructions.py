@@ -37,10 +37,7 @@ from pydantic_ai.capabilities import (
     Toolset,
     WrapperCapability,
 )
-from pydantic_ai.durable_exec._patches import (
-    GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH,
-    WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH,
-)
+from pydantic_ai.durable_exec._patches import WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
@@ -1353,10 +1350,7 @@ async def test_a_run_recorded_before_the_relay_still_states_a_lowered_deferred_w
     )
     result = await agent.run('Hi')
 
-    assert set(recorded_before.asked) == {
-        WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH,
-        GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH,
-    }
+    assert set(recorded_before.asked) == {WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH}
     assert offered == [['load_capability'], ['load_capability', gate], ['load_capability', gate]]
     # The wrapper's catalog entry, stated as data from the start, then its loaded block with the gate's catalog.
     entry, catalog = statements(result.all_messages())
