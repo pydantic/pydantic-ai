@@ -17,6 +17,7 @@ from . import _run_user, _usage_attribution, _usage_reservations, messages as _m
 from ._deferred import filter_deferred_results, jsonable_validated_args
 from ._deferred_capabilities import context_code_unloaded_capability_ids
 from ._instrumentation import record_denied_tool_call
+from ._json_schema import definition_key
 from ._output import (
     ObjectOutputProcessor,
     OutputSchema,
@@ -299,7 +300,8 @@ def _resolve_top_level_ref(schema: dict[str, Any]) -> dict[str, Any]:
     """The `$defs` entry a schema's top-level `$ref` points at, or the schema itself."""
     ref = schema.get('$ref')
     if isinstance(ref, str) and ref.startswith('#/$defs/'):
-        return schema.get('$defs', {}).get(ref.removeprefix('#/$defs/'), schema)
+        defs = schema.get('$defs', {})
+        return defs.get(definition_key(ref, defs), schema)
     return schema
 
 

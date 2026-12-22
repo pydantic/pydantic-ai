@@ -1004,6 +1004,75 @@ async def test_a_run_refuses_a_tool_whose_return_type_does_not_fit_its_kind(func
     assert problem in message
 
 
+_ESCAPED_RETURN_REFS = {
+    'tilde': (
+        '#/$defs/Bad~1Tree',
+        'Bad/Tree',
+        '#/$defs/Lookup~1Result',
+        'Lookup/Result',
+    ),
+    'percent': (
+        '#/$defs/Bad%20Tree',
+        'Bad Tree',
+        '#/$defs/Lookup%20Result',
+        'Lookup Result',
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    'mismatch_ref,mismatch_name,fit_ref,fit_name', _ESCAPED_RETURN_REFS.values(), ids=_ESCAPED_RETURN_REFS
+)
+async def test_a_kind_checks_a_return_schema_whose_defs_ref_is_escaped(
+    mismatch_ref: str, mismatch_name: str, fit_ref: str, fit_name: str
+) -> None:
+    """A `$ref` is a JSON Pointer, so `~1` and `%XX` still name the `$defs` entry the kind check reads.
+
+    The check runs when a run collects tools, before any provider request, so a recording cannot reach it.
+    """
+    mismatch = {
+        '$defs': {
+            mismatch_name: {
+                'type': 'object',
+                'properties': {'other': {'type': 'string'}},
+                'required': ['other'],
+            }
+        },
+        '$ref': mismatch_ref,
+    }
+    fit = {
+        '$defs': {
+            fit_name: {
+                'type': 'object',
+                'properties': {'in_stock': {'type': 'boolean'}},
+                'required': ['in_stock'],
+            }
+        },
+        '$ref': fit_ref,
+    }
+
+    def prepare_mismatch(ctx: RunContext[Any], tool_def: ToolDefinition) -> ToolDefinition:
+        return replace(tool_def, return_schema=mismatch)
+
+    def prepare_fit(ctx: RunContext[Any], tool_def: ToolDefinition) -> ToolDefinition:
+        return replace(tool_def, return_schema=fit)
+
+    refused = Agent(
+        TestModel(),
+        tools=[Tool(_lookup, name='lookup', tool_kind=lookup_kind, prepare=prepare_mismatch)],
+    )
+    with pytest.raises(UserError) as exc_info:
+        await refused.run('go')
+    assert "its return value has no 'in_stock' field" in str(exc_info.value)
+
+    accepted = Agent(
+        TestModel(),
+        tools=[Tool(_lookup, name='lookup', tool_kind=lookup_kind, prepare=prepare_fit)],
+    )
+    result = await accepted.run('go')
+    assert isinstance(result.all_messages()[2].parts[0], LookupReturnPart)
+
+
 class _StockTree(TypedDict):
     in_stock: bool
     parts: list[_StockTree]
