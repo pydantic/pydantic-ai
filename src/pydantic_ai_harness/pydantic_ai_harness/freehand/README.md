@@ -63,13 +63,14 @@ Automatic compaction is off by default so the model controls its own context. Be
 
 ## Using Freehand in Pax
 
-Pax ships an opt-in `freehand` built-in plugin (off by default). Enable it with `/plugins enable freehand` (or `pax -x freehand` for a single launch) to run `Freehand` alone: every other plugin that changes what the model is sent stays off while it is on, and turning it off brings them back as they were. Configure `instructions`, `meter`, and `default_timeout` via `/plugins configure freehand`.
+Pax ships an opt-in `freehand` built-in plugin (off by default). Enable it with `/plugins enable freehand` (or `pax -x freehand` for a single launch) to run `Freehand` in place of `coder`: `coder`, `compaction`, and code mode stay off while it is on, and turning it off brings them back as they were. Configure `instructions`, `meter`, `default_timeout`, and `purist` via `/plugins configure freehand`.
 
 Opting in trades several default Pax capabilities for the minimal single-tool loop:
 
-- Because `coder` is off, a Freehand session has no file tools, no Agent Skills or `/skill` commands, no sub-agents, no Review, and no conversation search.
+- Because `coder` is off, a Freehand session has no file tools, no Agent Skills or `/skill` commands, no sub-agents, no Review, and no conversation search. A plugin you enable that `coder` would otherwise include runs on its own.
 - Because `compaction` is off, context stays bounded only by the model editing `transcript.json`.
-- `repo_context`, `memory`, `planning`, `current_time`, MCP servers, integrations, and any other plugin that adds instructions, tools, history, or prompts are off too. Plugins that only show, report, or record stay on, as do the guards: the `workspace` sandbox, `hooks`, and `spend_limits`. `ask_user` is off too, so no approval prompts appear: a command that needs approval is denied unless `/permissions full` is set.
+- Every other plugin keeps its own on/off setting: instruction files, `ask_user` approval prompts, MCP servers, and integrations stay as they were.
+- Purist mode (`purist`, off by default) runs `Freehand` alone: `repo_context`, `memory`, `planning`, `current_time`, MCP servers, integrations, and any other plugin that adds instructions, tools, history, or prompts are off too. Plugins that only show, report, or record stay on, as do the guards: the `workspace` sandbox, `hooks`, and `spend_limits`. `ask_user` is off too, so no approval prompts appear: a command that needs approval is denied unless `/permissions full` is set. It applies from the next turn, and turning it off brings them back as they were.
 - The transcript file holds full prompts and tool output in the workspace's git-ignored `.pydantic-ai-harness/` folder.
 
 ## Telemetry
