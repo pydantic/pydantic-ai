@@ -18,7 +18,6 @@ fails it declares its support on upgrade, or sets `unlisted = 'pending'`.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import re
@@ -28,7 +27,6 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapp
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Protocol
-from weakref import WeakKeyDictionary
 
 import anyio.lowlevel
 import anyio.to_thread
@@ -192,12 +190,28 @@ CONCURRENT_UNITS = 'DurableEngineSuite.concurrent_units'
 _CONCURRENT_CALLS = ('first', 'second')
 _second_unit_started = threading.Event()
 """Set when the second call's unit runs, which the first call's first unit waits for when it runs."""
-_first_unit_returned: WeakKeyDictionary[asyncio.AbstractEventLoop, anyio.Event] = WeakKeyDictionary()
+_first_unit_returned: anyio.lowlevel.RunVar[tuple[object, anyio.Event]] = anyio.lowlevel.RunVar('_first_unit_returned')
 """Set once the first call's first unit returned, which the second call waits for, for at most half a second.
 
-One per event loop: an engine may run the agent on a new loop each time it replays the run, as Durable Task does on each
-orchestration turn, and an event can't be awaited on a loop other than the one it was first awaited on.
+One per event loop, on any backend: an engine may run the agent on a new loop each time it replays the run, as Durable
+Task does on each orchestration turn, and an event can't be awaited on a loop other than the one it was first awaited
+on. Each is held with the `_first_unit_reset` it was made after, so a loop that outlives a reset, such as an engine's
+worker loop, makes a new one rather than reuse an event a run before the reset already set.
 """
+_first_unit_reset: list[object] = [object()]
+"""A new object at each of the cell's resets, before its run and before its recovery."""
+
+
+def _first_unit_event() -> anyio.Event:
+    """The current loop's `_first_unit_returned` event since the latest reset."""
+    reset = _first_unit_reset[0]
+    held = _first_unit_returned.get(None)
+    if held is None or held[0] is not reset:
+        held = (reset, anyio.Event())
+        _first_unit_returned.set(held)
+    return held[1]
+
+
 _swapped: list[str] = []
 """Each unit that returned another unit's recorded result."""
 
@@ -231,7 +245,7 @@ class _EchoAfterToolCall(AbstractCapability[None]):
         args: ValidatedToolArgs,
         result: Any,
     ) -> Any:
-        first_unit_returned = _first_unit_returned.setdefault(asyncio.get_running_loop(), anyio.Event())
+        first_unit_returned = _first_unit_event()
         if call.tool_name == _CONCURRENT_CALLS[0]:
             await self._check_echo(f'{call.tool_name}:1')
             first_unit_returned.set()
@@ -426,10 +440,10 @@ class DurableEngineSuite:
             pytest.skip(f'{engine.name} sets `steps_identified_by_start_order`')
         _swapped.clear()
         _second_unit_started.clear()
-        _first_unit_returned.clear()
+        _first_unit_reset[0] = object()
         run = await engine.run(_concurrent_calls_agent(durability), PROMPT)
         breaks = [] if run.output == ANSWER else [f'the run returned {_describe(run.output)}, not {ANSWER!r}']
-        _first_unit_returned.clear()
+        _first_unit_reset[0] = object()
         recovered = await engine.recover(run)
         if recovered.output != run.output:
             breaks.append(f'recovery returned {_describe(recovered.output)}, not {_describe(run.output)}')
