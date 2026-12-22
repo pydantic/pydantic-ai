@@ -53,16 +53,17 @@ class _Load:
     """The tools the load revealed, if any."""
 
 
-def _loads(messages: Sequence[ModelMessage]) -> dict[str, _Load]:
+def _loads(messages: Sequence[ModelMessage], host_only: Collection[str] = ()) -> dict[str, _Load]:
     """The capabilities loaded in the post-compaction window of *messages*, in load order, with the tools each revealed.
 
     A load is the model's `load_capability` exchange or a `CapabilityLoadDeltaPart`, and one that a later
-    `CapabilityLoadDeltaPart` unloads is left out. A model's load reveals its
+    `CapabilityLoadDeltaPart` unloads is left out. An exchange for a capability in *host_only*, one only application
+    code can load, isn't a load (see `LoadExchanges`). A model's load reveals its
     tools in a `ToolAvailabilityDeltaPart` with its call's `tool_call_id`, and a load from code in the one right
     after its delta with the same `tool_call_id`: that of the tool call it was made in, or `None`. A load
     without tools leaves no reveal, so adjacency alone would credit it with someone else's.
     """
-    exchanges = LoadExchanges()
+    exchanges = LoadExchanges(host_only=host_only)
     loads: dict[str, _Load] = {}
     calls: dict[str, str] = {}
     """The capability each completed `load_capability` call loaded, by its `tool_call_id`."""
@@ -166,12 +167,15 @@ def keep_capability_loads(
     *,
     kept_from: int,
     deferred_ids: Collection[str] | None,
+    host_only: Collection[str] = (),
 ) -> list[ModelMessage]:
     """Record again each deferred capability load *compacted* lost from *original*.
 
     A load is lost when its record, the model's `load_capability` exchange or a `CapabilityLoadDeltaPart`, is
     in *original*'s post-compaction window but not in *compacted*'s, and its capability is in *deferred_ids*,
     the capabilities the run still registers as deferred (`None` when that's unknown, which keeps every load).
+    An exchange for a capability in *host_only*, one only application code can load, isn't a load, so it isn't
+    recorded again as a `CapabilityLoadDeltaPart`, which would load it.
     Each is recorded again after the compaction that replaced it, in load order, as a `CapabilityLoadDeltaPart`
     followed by the `ToolAvailabilityDeltaPart` revealing its tools, if the load revealed any, so core keeps the
     capability loaded and delivers its current instructions again.
@@ -182,10 +186,10 @@ def keep_capability_loads(
     be a summary a strategy wrote into a request or a provider's in a response. A no-op when nothing was
     lost, including on its own result, so calling it again on what it returned changes nothing.
     """
-    after = _loads(compacted)
+    after = _loads(compacted, host_only)
     lost = [
         load
-        for capability_id, load in _loads(original).items()
+        for capability_id, load in _loads(original, host_only).items()
         if capability_id not in after and (deferred_ids is None or capability_id in deferred_ids)
     ]
     if not lost:
@@ -235,15 +239,19 @@ def keep_loaded_state(
     *,
     kept_from: int,
     deferred_ids: Collection[str] | None,
+    host_only: Collection[str] = (),
 ) -> list[ModelMessage]:
     """Keep the capability loads, revocations and tool discoveries *compacted* lost from *original*.
 
     See `keep_capability_loads`, `keep_capability_revocations` and `keep_tool_discoveries`; *kept_from* is the index in *compacted* where the
-    kept messages start. The reveal goes ahead of the load records wherever they go: consecutive requests merge
-    when a run starts, and right after a `CapabilityLoadDeltaPart` it would pass for what that load revealed.
+    kept messages start, and *host_only* the capabilities only application code can load. The reveal goes ahead of
+    the load records wherever they go: consecutive requests merge when a run starts, and right after a
+    `CapabilityLoadDeltaPart` it would pass for what that load revealed.
     """
     index = _insert_index(compacted, kept_from)
-    result = keep_capability_loads(original, compacted, kept_from=kept_from, deferred_ids=deferred_ids)
+    result = keep_capability_loads(
+        original, compacted, kept_from=kept_from, deferred_ids=deferred_ids, host_only=host_only
+    )
     # After the load records, so a load recorded again can't read as ending a revocation.
     result = keep_capability_revocations(
         original, result, index=index + len(result) - len(compacted), deferred_ids=deferred_ids

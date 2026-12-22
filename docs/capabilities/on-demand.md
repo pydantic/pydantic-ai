@@ -60,7 +60,7 @@ Searching cannot reveal a capability-owned tool: it stays hidden until its capab
 Loading activates the whole bundle, not just instructions: the capability's function tools, model settings, and lifecycle hooks come live together (see [What you can defer](#what-you-can-defer)). It's a one-line change to a capability you already register, it works on [every provider](#cross-provider-behavior), and it [survives history replay](#resumable-across-runs).
 
 !!! note
-    The `load_capability` tool name is reserved whenever any on-demand capability is present. Capability `id` values must be stable — set one explicitly unless the capability derives a stable `id` itself, as [`MCP`][pydantic_ai.capabilities.MCP] does from its server URL. See [Resumable across runs](#resumable-across-runs).
+    The `load_capability` tool name is reserved whenever an on-demand capability the model can load is present. Capability `id` values must be stable — set one explicitly unless the capability derives a stable `id` itself, as [`MCP`][pydantic_ai.capabilities.MCP] does from its server URL. See [Resumable across runs](#resumable-across-runs).
 
 !!! note "Loaded instructions are system voice"
     A loaded capability's instructions are stated in a mid-conversation system message, where the model supports one (Anthropic's `system` role on models that accept it, OpenAI's `system` message), and as `<system>`-tagged text in the same turn as the tool result everywhere else. Models treat that voice as yours, and hold to it against a user asking for an exception or a tool result claiming to replace it, where instructions in a tool result can lose. Like other [instruction changes](../agent.md#appending-instruction-changes), they stay in server-side history: a [UI adapter](../ui/overview.md) doesn't send them to the client, and when a client sends its history back (which we recommend against: [keep the history on the server](../ui/overview.md#keeping-the-history-on-the-server)), the next request states the capability's current instructions again on the request holding the load (the `load_capability` result, or the record [`RunContext.load_capability`][pydantic_ai.tools.RunContext.load_capability] leaves), where server-held history states them, and appends later changes after its latest message. Every request built from the same client history then carries them in the same place, so the cached prefix holds as long as the instructions don't change. Their text always comes from the capability: the client's history decides only which loads it holds. Only history that went through [`sanitize_messages`][pydantic_ai.messages.sanitize_messages], as a UI adapter's does, gets a statement restored: server-held history, including history saved by an earlier version, is never rewritten, and text a load's instructions gain later is appended after the latest message. A client's history can't tell a load whose instructions were empty from one whose statement it dropped, so there the statement of a capability whose instructions were empty at the load moves onto the load's request once, when they first gain text.
@@ -677,6 +677,71 @@ How an unload from code behaves:
 - **It never causes a model request,** and it returns `True` if it queued the unload. It returns `False`, queuing nothing, if the capability isn't loaded, if its unload is already queued, or if the model's own `load_capability` call in the response being handled is loading it (a call for a capability that's already loaded doesn't count). Unloading a capability whose load from code is still queued, because no request has recorded it yet, cancels the load, and so does loading one whose unload is still queued: nothing reaches history.
 
 Only on-demand capabilities can be unloaded. `ctx.unload_capability()` raises a [`UserError`][pydantic_ai.exceptions.UserError] if the capability isn't registered in the run, if it isn't deferred (an always-on capability stays active), if it's a member of a [deferred group](#deferring-several-capabilities-as-one) (unload the group instead), or if it's called where `ctx.load_capability()` can't be: where no model request follows, from an output tool, in a realtime session, or inside a durable execution activity, step, or task (see [durable execution](#loading-from-code-durable); unload from a tool hook such as `after_tool_execute` there). It also raises from `before_run` and `before_model_request` while the request only continues a suspended response, and from `after_model_request` on a suspended response, which the run ends on without running its calls, as a [`PendingModelResponse`][pydantic_ai.output.PendingModelResponse] when the output type allows one and otherwise with an error, so an unload can't take effect on it: unload it from the next step. `ctx.load_capability()` there doesn't raise, but its load is discarded for the same reason, so load it from the next step too.
+
+## Capabilities only your code loads {#host-only}
+
+Some workflows aren't the model's to choose: an admin toolset for a signed-in administrator, a workflow your server unlocks once it has verified the customer. Set [`model_loadable=False`][pydantic_ai.capabilities.AbstractCapability.model_loadable] next to `defer_loading=True`, and only your code can load the capability, with [`ctx.load_capability()`](#loading-from-code), or unload it, with [`ctx.unload_capability()`](#unloading-from-code). The model is never told it exists:
+
+```python {title="host_only_capability.py"}
+from dataclasses import dataclass
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import Capability, Hooks
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+
+@dataclass
+class Session:
+    is_admin: bool
+
+
+admin = Capability[Session](
+    id='admin',
+    instructions='You can change settings on any account. Confirm the account ID first.',
+    defer_loading=True,
+    model_loadable=False,
+)
+
+
+@admin.tool_plain
+def suspend_account(account_id: str) -> str:
+    """Suspend an account."""
+    return f'Account {account_id} suspended.'
+
+
+hooks = Hooks[Session]()
+
+
+@hooks.on.before_run
+async def grant_admin(ctx: RunContext[Session]) -> None:
+    if ctx.deps.is_admin:  # state your server holds, not something the model or a client can claim
+        ctx.load_capability(admin)
+
+
+def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    # Stands in for an LLM: say which tools it was given.
+    return ModelResponse(parts=[TextPart(', '.join(tool.name for tool in info.function_tools) or 'No tools.')])
+
+
+agent = Agent(FunctionModel(model_fn), deps_type=Session, capabilities=[admin, hooks])
+
+print(agent.run_sync('What can you do?', deps=Session(is_admin=True)).output)
+#> suspend_account
+print(agent.run_sync('What can you do?', deps=Session(is_admin=False)).output)
+#> No tools.
+```
+
+An administrator's run has the capability's instructions and `suspend_account` from its first request. Anyone else's has neither, and no `load_capability` tool or catalog either, since nothing in the run is the model's to load.
+
+How a capability only your code loads behaves:
+
+- **The model can't load it.** It's left out of the catalog, including the entries [decision models](../models/decision.md#on-demand-capabilities) get and those stated as data below `'operator'` authority, and a `load_capability` call for its `id` is answered like one for an `id` that doesn't exist, with the ids the model can load. A call to one of its tools before it's loaded is refused as an unknown tool, without pointing the model at it. An agent whose on-demand capabilities are all like this gets no `load_capability` tool.
+- **Your code loads and unloads it as usual.** A load from code is recorded in message history as a [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart], so it [survives resuming the conversation](#resumable-across-runs) and compaction like any other load.
+- **Only a load from code loads it.** A `load_capability` exchange for it in message history doesn't, whether the history is yours, from before the capability was made this way, or a client's, and a compaction doesn't record one again. The [UI adapters](../ui/overview.md), and any run given history that went through [`sanitize_messages`][pydantic_ai.messages.sanitize_messages], drop a client's loads of it, a `CapabilityLoadDeltaPart` included.
+- **An unload is for good, as far as the model is concerned.** `ctx.unload_capability()` records it with `reloadable=False` whatever you pass, so the model is told "Capability 'admin' was unloaded and is no longer available.", and a call to one of its tools gets a tool error saying the same. Your code can load it again.
+
+`model_loadable` isn't a constructor argument of [`AbstractCapability`][pydantic_ai.capabilities.AbstractCapability], so it isn't part of [agent specs](../agent-spec.md) either: a capability only your code loads needs that code. Pass it to [`Capability`][pydantic_ai.capabilities.Capability], declare it as a field with a default of `False` on your subclass, or set it on the instance. Like `defer_loading`, it carries over when you wrap or repeat the capability: a [wrapper](#wrapping-and-repeating) that takes the wrapped capability's `id` takes `model_loadable` too, one with an `id` of its own over such a capability gets `False`, and capabilities merged under one `id` get `False` if any of them has it.
 
 ## Loading skills from Markdown files
 

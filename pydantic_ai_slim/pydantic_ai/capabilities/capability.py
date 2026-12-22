@@ -110,6 +110,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         id: str | None = None,
         description: CapabilityDescription[AgentDepsT] | None = None,
         defer_loading: bool = False,
+        model_loadable: bool = True,
     ) -> None:
         """Build a capability from instructions, tools, toolsets, and an optional description.
 
@@ -127,6 +128,9 @@ class Capability(AbstractCapability[AgentDepsT]):
                 For a deferred capability it is shown to the model so it can decide whether to load it.
             defer_loading: When `True`, the capability's tools and instructions stay hidden until the
                 model loads it on demand via the `load_capability` tool; requires `id`.
+            model_loadable: With `defer_loading=True`, whether the model can load the capability itself. With
+                `False`, only application code can, with `ctx.load_capability()`. See
+                [`AbstractCapability.model_loadable`][pydantic_ai.capabilities.AbstractCapability.model_loadable].
         """
         resolved_toolsets: tuple[AgentToolset[AgentDepsT], ...]
         if toolsets is not None:
@@ -139,6 +143,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         self.description = description if isinstance(description, str) else None
         self._description = description
         self.defer_loading = defer_loading
+        self.model_loadable = model_loadable
         self.toolsets = resolved_toolsets
         self.tools = tools
         # Stamp the capability's `id` onto its contributed function toolset so it can be used with

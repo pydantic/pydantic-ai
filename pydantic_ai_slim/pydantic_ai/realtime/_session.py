@@ -3171,7 +3171,7 @@ class RealtimeSession:
         # capability this step drops still has its hooks run on the call it started.
         step_ctx = replace(
             step_ctx,
-            loaded_capability_ids=registered_loaded_capability_ids(ctx.messages, ctx.capabilities.keys())
+            loaded_capability_ids=registered_loaded_capability_ids(ctx.messages, ctx.capabilities)
             - self._unrecorded_unloads,
             discovered_tool_names=parse_discovered_tools(ctx.messages),
         )

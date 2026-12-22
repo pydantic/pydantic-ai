@@ -123,7 +123,7 @@ Initial request:
   `load_capability` (or code called `ctx.load_capability()`), `active` means the contributions are in force. `ctx.active_capability_ids` is
   non-deferred ∪ loaded, so an always-on capability is in it while never appearing in
   `ctx.loaded_capability_ids`
-- the framework adds `load_capability` if any deferred capability exists, or a `DynamicCapability(per_run_step=True)` that may return one later
+- the framework adds `load_capability` if any deferred capability the model can load exists (not one with `model_loadable=False`), or a `DynamicCapability(per_run_step=True)` that may return one later
 
 When `load_capability` succeeds:
 
@@ -131,7 +131,7 @@ When `load_capability` succeeds:
 - the return confirms the load; the capability's resolved instructions and its owned toolsets' instructions follow it as an `InstructionDeltaPart` in system voice
 - the capability id appears in `ctx.active_capability_ids` from the *next* step onwards, not within the step that loaded it — both sets are derived from message history before each model request
 - only the first `load_capability` call for an id in a response loads it; later calls for that id in the same response get a retry prompt, while a load of an already-active capability succeeds as a no-op whose return confirms it is already active
-- a call with an unknown id gets a retry prompt listing the ids of every on-demand capability, sorted
+- a call with an unknown id gets a retry prompt listing the ids of every on-demand capability the model can load, sorted
 - tools owned by the loaded capability become visible, and callable, on later steps
 - `load_capability` remains visible so the tool set stays stable
 
@@ -154,6 +154,13 @@ Application code can unload a deferred capability with `ctx.unload_capability(ca
 - **Reloading:** with `reloadable=True` the capability stays in the catalog and the model's `load_capability` loads it again; with `reloadable=False` the catalog leaves it out and `load_capability` refuses it. Code reloads either with `ctx.load_capability()`, which makes it reloadable again. A reload records its tools as added again. Unloads live in history: your code regenerating from an earlier turn (passing a shorter `message_history`) drops later unloads, `reloadable=False` included; a UI adapter holding the history (`manage_message_history='server'` or `conversation_store`) re-records a `reloadable=False` unload that a client's edit or regenerate of an earlier message cuts off, but drops a cut-off reloadable one.
 - **Return value:** `True` if queued; `False` if the capability isn't loaded, its unload is already queued, or the model's own `load_capability` call in the response being handled is loading it. Unloading a load that's still queued cancels it (and loading an unload that's still queued cancels that); nothing is recorded.
 - **Errors:** `UserError` for an unregistered capability, one that isn't deferred, a member of a deferred group (unload the group), and the same places `load_capability` can't be called; also from `before_run`/`before_model_request` when the request only continues a suspended response, and from `after_model_request` on a suspended response (unload from the next step; `ctx.load_capability()` there doesn't raise, but its load is discarded, so load from the next step too).
+
+Set `model_loadable=False` on a deferred capability that only application code may load or unload, such as an admin toolset your server grants from session state ([docs](https://pydantic.dev/docs/ai/capabilities/on-demand/#host-only)):
+
+- **The model can't load it:** it's never in the catalog (nor in decision models' `deferred_capabilities`, nor stated as data below `'operator'`), `load_capability` answers its `id` as unknown, and the unknown-tool hint doesn't name it. An agent whose deferred capabilities are all like this gets no `load_capability` tool and no catalog.
+- **Only a `CapabilityLoadDeltaPart` loads it**, the record `ctx.load_capability()` leaves: a `load_capability` exchange for it in history loads nothing (a forged one, or one from before it was host-only), compaction doesn't record such an exchange again, and runs drop a client's loads of it (sanitized history, UI adapters).
+- **Unloads are revocations:** `ctx.unload_capability()` records `reloadable=False` whatever is passed, so the note and tool refusals say it's no longer available.
+- **Setting it:** it's not a constructor argument of `AbstractCapability` (so not part of agent specs); pass `Capability(..., model_loadable=False)`, declare `model_loadable: bool = False` on a subclass, or set the attribute. Wrappers adopt it with `defer_loading`, merges keep `False` if any part has it, and a fresh instance from `for_run`/`for_agent` keeps it.
 
 Use `ctx.is_tool_available(tool_def)` when a wrapping toolset needs to decide whether a definition it holds is currently visible. The definition form remains reliable inside `get_tools`; the name form looks in the current resolved `ctx.tools` snapshot and is intended for model-request hooks and tool execution.
 

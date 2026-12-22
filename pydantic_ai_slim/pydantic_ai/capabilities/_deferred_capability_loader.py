@@ -4,7 +4,11 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 
-from pydantic_ai._deferred_capabilities import DEFERRED_CAPABILITY_CATALOG_ID, code_unloaded_capability_ids
+from pydantic_ai._deferred_capabilities import (
+    DEFERRED_CAPABILITY_CATALOG_ID,
+    code_unloaded_capability_ids,
+    is_host_only,
+)
 from pydantic_ai._instructions import AgentInstructions, SourcedInstruction, append_on_change_by_default
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._system_prompt import SystemPromptRunner
@@ -142,6 +146,8 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
     async def catalog(self, ctx: RunContext[AgentDepsT]) -> list[DeferredCapabilityEntry]:
         """Every deferred capability, with its description and whether it's active, for the current run step.
 
+        Except one only application code can load (`model_loadable=False`), which is never listed, at any authority.
+
         The one source for the catalog: the instructions are rendered from it, and the step's
         [`ModelRequestParameters.deferred_capabilities`][pydantic_ai.models.ModelRequestParameters.deferred_capabilities]
         is it. Resolved once per step, the first time it's asked for. That's when the instructions are rendered,
@@ -161,7 +167,7 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
         catalog: list[DeferredCapabilityEntry] = []
         lowered: dict[str, tuple[str | None, Authority]] = {}
         for capability_id, capability in ctx.capabilities.items():
-            if capability.defer_loading is not True or capability_id in unloaded:
+            if capability.defer_loading is not True or is_host_only(capability) or capability_id in unloaded:
                 continue
             description = capability.get_description()
             if description is not None and not isinstance(description, str):

@@ -15,6 +15,7 @@ from collections.abc import (
     Callable,
     Collection,
     Generator,
+    Mapping,
     Sequence,
 )
 from contextlib import (
@@ -89,7 +90,12 @@ from .._capability_activation import activate_capabilities, deactivate_capabilit
 from .._capability_loads import deferred_capability_ids, keep_revocations_after_processing
 from .._capability_state import CapabilityStateValues
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
-from .._deferred_capabilities import registered_loaded_capability_ids, without_client_loads_of_revoked
+from .._deferred_capabilities import (
+    is_host_only,
+    registered_loaded_capability_ids,
+    without_client_loads_of_host_only,
+    without_client_loads_of_revoked,
+)
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
@@ -2496,6 +2502,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         instrumentation_settings = _run_instrumentation_settings([run_capability])
         _set_run_context_instrumentation(initial_ctx, instrumentation_settings)
         capabilities_dict = resolved_caps.capabilities
+        message_history = _drop_client_loads_of_host_only(state.message_history, message_history, capabilities_dict)
         cap_instructions = resolved_caps.instructions
         cap_native_tools = resolved_caps.native_tools
         cap_model_settings = resolved_caps.model_settings
@@ -2569,7 +2576,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # for pre-first-step access. Non-deferred capabilities are folded in by the
         # `RunContext.active_capability_ids` property.
         loaded_capability_ids = (
-            registered_loaded_capability_ids(message_history, capabilities_dict.keys())
+            registered_loaded_capability_ids(message_history, capabilities_dict)
             if message_history
             else set[str]()
         )
@@ -5110,8 +5117,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # The session starts from where its history leaves off, as `iter` does: what the model loaded and had
         # revealed there is loaded and revealed here, so those tools go out when the session opens.
         # KEEP IN SYNC with `iter`.
+        message_history = _drop_client_loads_of_host_only(
+            run_context.messages, message_history, run_context.capabilities
+        )
         run_context.loaded_capability_ids.update(
-            registered_loaded_capability_ids(message_history or (), run_context.capabilities.keys())
+            registered_loaded_capability_ids(message_history or (), run_context.capabilities)
         )
         run_context.discovered_tool_names.update(parse_discovered_tools(message_history or ()))
         model_profile = model.profile
@@ -5265,7 +5275,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             # `_refresh_discovered_tool_names`.
             run_context.loaded_capability_ids.clear()
             run_context.loaded_capability_ids.update(
-                registered_loaded_capability_ids(seeded_history, run_context.capabilities.keys())
+                registered_loaded_capability_ids(seeded_history, run_context.capabilities)
             )
             run_context.discovered_tool_names.clear()
             run_context.discovered_tool_names.update(parse_discovered_tools(seeded_history))
@@ -6966,15 +6976,36 @@ def _needs_deferred_loader(
 ) -> bool:
     """Whether the run needs the `DeferredCapabilityLoader` injected.
 
-    Only if a deferred capability is present AND `for_run` didn't already return a loader, or a second loader toolset
-    then errors on the reserved `load_capability` name (cf. https://github.com/pydantic/pydantic-ai/issues/5047). A
-    per-step `DynamicCapability` may return one at any later step, so it gets the loader from the start: adding the
-    `load_capability` tool then would change the cached tool definitions.
+    Only if a deferred capability the model can load is present AND `for_run` didn't already return a loader, or a
+    second loader toolset then errors on the reserved `load_capability` name
+    (cf. https://github.com/pydantic/pydantic-ai/issues/5047). One only application code can load needs neither the
+    catalog nor the tool. A per-step `DynamicCapability` may return one at any later step, so it gets the loader from
+    the start: adding the `load_capability` tool then would change the cached tool definitions.
     """
-    may_defer = any(capability.defer_loading is True for capability in capabilities.values())
+    may_defer = any(
+        capability.defer_loading is True and not is_host_only(capability) for capability in capabilities.values()
+    )
     return (may_defer or has_per_step_capabilities(capabilities.values())) and not has_capability_type(
         [run_capability], DeferredCapabilityLoader
     )
+
+
+def _drop_client_loads_of_host_only(
+    history: list[_messages.ModelMessage],
+    message_history: Sequence[_messages.ModelMessage] | None,
+    capabilities: Mapping[str, AbstractCapability[Any]],
+) -> Sequence[_messages.ModelMessage] | None:
+    """Drop from `history`, in place, the loads a client's history holds of capabilities only application code can load.
+
+    `history` is the run's or session's history, which its context shares, and `message_history` the history it was
+    seeded from, which is returned filtered the same way when anything was dropped, or else as it is. Only possible
+    once the capabilities are resolved, which is after the history is seeded, and before what's loaded is read from it.
+    """
+    filtered = without_client_loads_of_host_only(history, capabilities)
+    if filtered is history:
+        return message_history
+    history[:] = filtered
+    return filtered
 
 
 def _session_loaded_capability_ids(

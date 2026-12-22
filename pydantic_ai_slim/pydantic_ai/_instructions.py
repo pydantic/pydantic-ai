@@ -539,9 +539,13 @@ class LoadedInstructionValues:
         return [capability_id for capability_id in self._fold.statements if capability_id in self._changed]
 
     @classmethod
-    def of(cls, messages: Sequence[ModelMessage]) -> LoadedInstructionValues:
-        """The values at the end of `messages`."""
-        loaded = cls()
+    def of(cls, messages: Sequence[ModelMessage], *, host_only: Collection[str] = ()) -> LoadedInstructionValues:
+        """The values at the end of `messages`.
+
+        A `load_capability` exchange for a capability in `host_only`, one only application code can load, doesn't
+        bring its block into scope (see `LoadExchanges`).
+        """
+        loaded = cls(_loads=LoadExchanges(host_only=host_only))
         for index, part in loaded_window_parts(messages):
             if loaded.tracks(part):
                 loaded.apply(part)
