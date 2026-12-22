@@ -10,6 +10,7 @@ import sys
 from collections.abc import AsyncGenerator, Callable, Generator, Iterator
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, suppress
 from pathlib import Path
+from unittest.mock import Mock
 
 import anyio
 import pytest
@@ -367,13 +368,7 @@ async def test_a_password_prompt_that_ends_before_the_keys_free_never_takes_them
         await drain(self)
         ended.set()
 
-    relayed: list[bool] = []
-    keys_relayed = PtyRun.keys_relayed
-
-    def recorded(self: PtyRun) -> AbstractContextManager[None]:
-        relayed.append(True)
-        return keys_relayed(self)
-
+    relay = Mock()
     entered = anyio.Event()
 
     @asynccontextmanager
@@ -384,7 +379,7 @@ async def test_a_password_prompt_that_ends_before_the_keys_free_never_takes_them
         yield True
 
     monkeypatch.setattr(PtyRun, 'drain', drained)
-    monkeypatch.setattr(PtyRun, 'keys_relayed', recorded)
+    monkeypatch.setattr(PtyRun, 'keys_relayed', relay)
     command = 'stty -echo; sleep 0.3; stty echo'
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         parts = await run_shell_command(
@@ -396,7 +391,7 @@ async def test_a_password_prompt_that_ends_before_the_keys_free_never_takes_them
             released=released,
         )
     assert entered.is_set()
-    assert relayed == []
+    relay.assert_not_called()
     assert _output_text(parts).startswith('Exit code 0\n')
 
 
