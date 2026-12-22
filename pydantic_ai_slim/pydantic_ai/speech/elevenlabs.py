@@ -466,7 +466,7 @@ class _CharWordAccumulator:
     """Groups character-level timing across alignment chunks without splitting words at chunk boundaries."""
 
     def __init__(self) -> None:
-        self._word = ''
+        self._pieces: list[str] = []
         self._word_start_ms = 0
         self._word_end_ms = 0
 
@@ -484,21 +484,21 @@ class _CharWordAccumulator:
             if char.isspace():
                 words.extend(self.flush())
                 continue
-            if not self._word:
+            if not self._pieces:
                 self._word_start_ms = start_ms
-            self._word += char
+            self._pieces.append(char)
             self._word_end_ms = end_ms
         return words
 
     def flush(self) -> list[SpeechTimestamp]:
-        if not self._word:
+        if not self._pieces:
             return []
         timestamp = SpeechTimestamp(
-            text=self._word,
+            text=''.join(self._pieces),
             start_ms=self._word_start_ms,
             duration_ms=max(0, self._word_end_ms - self._word_start_ms),
         )
-        self._word = ''
+        self._pieces.clear()
         return [timestamp]
 
 

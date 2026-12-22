@@ -377,16 +377,16 @@ def _extract_new_sse_words(payload: dict[str, object], seen_counts: dict[int, in
     raw_segments = cast(dict[str, object], alignment).get('segments')
     if not isinstance(raw_segments, list):
         return []
+    segments = cast(list[object], raw_segments)
     raw_seq = payload.get('chunk_seq')
     chunk_seq = raw_seq if isinstance(raw_seq, int) else 0
+    prev_count = seen_counts.get(chunk_seq, 0)
+    if len(segments) <= prev_count:
+        return []
+    seen_counts[chunk_seq] = len(segments)
     raw_offset = payload.get('chunk_audio_offset_sec')
     offset = float(raw_offset) if isinstance(raw_offset, (int, float)) else 0.0
-    words = _map_word_segments(cast(object, raw_segments), offset_seconds=offset)
-    prev_count = seen_counts.get(chunk_seq, 0)
-    if len(words) <= prev_count:
-        return []
-    seen_counts[chunk_seq] = len(words)
-    return words[prev_count:]
+    return _map_word_segments(segments[prev_count:], offset_seconds=offset)
 
 
 async def _iter_fish_events(

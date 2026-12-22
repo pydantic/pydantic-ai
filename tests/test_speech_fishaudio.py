@@ -130,3 +130,194 @@ async def test_fishaudio_extra_body_sample_rate_updates_metadata():
 
     bad_rate = await model.generate('Hi.', settings={'output_format': 'pcm', 'extra_body': {'sample_rate': -1}})
     assert bad_rate.sample_rate == 44100
+
+
+async def test_fishaudio_edge_cases_and_errors():
+    """Not a VCR test: exercises Fish Audio options, error mapping, and incremental SSE segment slicing locally."""
+    from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior
+    from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
+    from pydantic_ai.speech.fishaudio import (
+        FishAudioSpeechSettings,
+        _decode_fish_response,  # pyright: ignore[reportPrivateUsage]
+        _extract_new_sse_words,  # pyright: ignore[reportPrivateUsage]
+        _map_word_segments,  # pyright: ignore[reportPrivateUsage]
+        _parse_json_object,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    with pytest.raises(UserError, match='FishAudioProvider'):
+        FishAudioSpeechModel('s3-pro', provider=ElevenLabsProvider(api_key='k'))  # type: ignore[arg-type]
+
+    def ok_mp3(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=b'ID3', headers={'content-type': 'audio/mpeg'})
+
+    model = FishAudioSpeechModel(
+        's3-pro',
+        provider=FishAudioProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(ok_mp3))
+        ),
+    )
+    assert model.base_url.startswith('https://')
+    assert model.profile.get('supports_streaming') is True
+    settings: FishAudioSpeechSettings = {
+        'voice': 'ref-1',
+        'language': 'en',
+        'speed': 1.1,
+        'timeout': 5.0,
+        'fishaudio_volume': 0,
+        'fishaudio_temperature': 0.7,
+        'fishaudio_top_p': 0.9,
+        'fishaudio_latency': 'low',
+        'fishaudio_chunk_length': 200,
+        'fishaudio_normalize': True,
+        'fishaudio_mp3_bitrate': 128,
+        'fishaudio_opus_bitrate': 64,
+        'fishaudio_pronunciation_dictionary': {'API': 'A P I'},
+        'extra_headers': {'X-Test': '1'},
+    }
+    assert (await model.generate('Hi.', settings=settings)).output_format == 'mp3'
+    async with model.generate_stream('Hi.', settings={'output_format': 'mp3'}) as stream:
+        assert [e async for e in stream.stream_events()]
+
+    with pytest.raises(ModelAPIError, match='Invalid JSON'):
+        _parse_json_object('s3-pro', '{bad')
+    with pytest.raises(ModelAPIError, match='Expected a JSON object'):
+        _parse_json_object('s3-pro', '[]')
+    with pytest.raises(UnexpectedModelBehavior, match='missing `audio_base64`'):
+        _decode_fish_response('s3-pro', b'', '{}', wants_timestamps=True)
+
+    assert _map_word_segments('bad') == []
+    assert _map_word_segments(['skip', {'text': 1}, {'text': 'ok', 'start': 0.0, 'end': 0.2}])
+    seen: dict[int, int] = {}
+    assert _extract_new_sse_words({}, seen) == []
+    assert _extract_new_sse_words({'alignment': {'segments': 'bad'}}, seen) == []
+    first = _extract_new_sse_words(
+        {'chunk_seq': 1, 'alignment': {'segments': [{'text': 'a', 'start': 0.0, 'end': 0.1}]}}, seen
+    )
+    assert [w.text for w in first] == ['a']
+    # Same cumulative length yields nothing; new tail only maps the added segment.
+    assert (
+        _extract_new_sse_words(
+            {'chunk_seq': 1, 'alignment': {'segments': [{'text': 'a', 'start': 0.0, 'end': 0.1}]}}, seen
+        )
+        == []
+    )
+    second = _extract_new_sse_words(
+        {
+            'chunk_seq': 1,
+            'chunk_audio_offset_sec': 1.0,
+            'alignment': {
+                'segments': [
+                    {'bad': True},  # skipped without crashing; only tail segment is mapped
+                    {'text': 'b', 'start': 0.1, 'end': 0.2},
+                ]
+            },
+        },
+        seen,
+    )
+    assert [w.text for w in second] == ['b']
+    assert second[0].start_ms == 1100
+
+    # Status & transport error paths.
+    def status_500(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(500, text='boom')
+
+    err_model = FishAudioSpeechModel(
+        's3-pro',
+        provider=FishAudioProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(status_500))
+        ),
+    )
+    with pytest.raises(ModelHTTPError):
+        await err_model.generate('Hi.')
+    with pytest.raises(ModelHTTPError):
+        async with err_model.generate_stream('Hi.'):
+            pass  # pragma: no cover
+
+    def raise_conn(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError('down', request=request)
+
+    conn_model = FishAudioSpeechModel(
+        's3-pro',
+        provider=FishAudioProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(raise_conn))
+        ),
+    )
+    with pytest.raises(ModelAPIError):
+        await conn_model.generate('Hi.')
+    with pytest.raises(ModelAPIError):
+        async with conn_model.generate_stream('Hi.'):
+            pass  # pragma: no cover
+
+    # String provider resolution, direct HTTPStatusError, alignment=None, empty SSE audio_base64, empty byte chunk & mid-stream error.
+    from collections.abc import AsyncIterator
+    from unittest.mock import patch
+
+    with patch('pydantic_ai.speech.fishaudio.infer_provider', return_value=model._provider):  # pyright: ignore[reportPrivateUsage]
+        assert FishAudioSpeechModel('s3-pro', provider='fishaudio').system == 'fishaudio'
+    assert _decode_fish_response('s3-pro', b'', '{"audio_base64":"AA=="}', wants_timestamps=True)[1] == []
+
+    def raise_http_status(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.HTTPStatusError('500', request=request, response=httpx2.Response(500, text='err', request=request))
+
+    hs_model = FishAudioSpeechModel(
+        's3-pro',
+        provider=FishAudioProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(raise_http_status))
+        ),
+    )
+    with pytest.raises(ModelHTTPError):
+        await hs_model.generate('Hi.')
+    with pytest.raises(ModelHTTPError):
+        async with hs_model.generate_stream('Hi.'):
+            pass  # pragma: no cover
+
+    def sse_empty_audio(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200, content=b'data: {"audio_base64":""}\n\n', headers={'content-type': 'text/event-stream'}
+        )
+
+    se_model = FishAudioSpeechModel(
+        's3-pro',
+        provider=FishAudioProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(sse_empty_audio))
+        ),
+    )
+    async with se_model.generate_stream('Hi.', settings={'timestamps': True}) as stream:
+        assert [e async for e in stream.stream_events()]
+
+    class _EmptyThenFail(httpx2.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b''
+            raise httpx2.ReadError('cut')
+
+    def empty_then_fail(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, stream=_EmptyThenFail(), headers={'content-type': 'audio/mpeg'})
+
+    fail_model = FishAudioSpeechModel(
+        's3-pro',
+        provider=FishAudioProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(empty_then_fail))
+        ),
+    )
+    from pydantic_ai.speech.fishaudio import _iter_fish_events  # pyright: ignore[reportPrivateUsage]
+    from pydantic_ai.usage import RequestUsage
+
+    class _FakeFishResp:
+        def aiter_lines(self) -> AsyncIterator[str]:  # pragma: no cover
+            async def _gen() -> AsyncIterator[str]:
+                yield ''
+
+            return _gen()
+
+        def aiter_bytes(self) -> AsyncIterator[bytes]:
+            async def _gen() -> AsyncIterator[bytes]:
+                yield b''
+                yield b'ID3'
+
+            return _gen()
+
+    assert [e async for e in _iter_fish_events('s3-pro', _FakeFishResp(), wants_timestamps=False, usage=RequestUsage())]
+
+    with pytest.raises(ModelAPIError):
+        async with fail_model.generate_stream('Hi.') as stream:
+            _ = [e async for e in stream.stream_events()]

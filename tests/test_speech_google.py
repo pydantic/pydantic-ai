@@ -165,3 +165,107 @@ async def test_google_stream_empty_audio_raises():
     async with model.generate_stream('Say: Hi.', settings={'voice': 'Kore'}) as stream:
         with pytest.raises(UnexpectedModelBehavior, match='returned no audio data'):
             _ = [event async for event in stream.stream_events()]
+
+
+async def test_google_edge_cases_and_errors():
+    """Not a VCR test: exercises Google adapter error mapping, http_options, and WAV/PCM unwrapping synthetically."""
+    from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
+    from pydantic_ai.speech.google import (
+        _convert_stream_chunk,  # pyright: ignore[reportPrivateUsage]
+        _extract_audio_bytes,  # pyright: ignore[reportPrivateUsage]
+        _normalize_google_audio,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    def status_500(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(500, json={'error': {'code': 500, 'message': 'boom', 'status': 'INTERNAL'}})
+
+    err_model = GoogleSpeechModel(
+        'gemini-2.5-flash-preview-tts',
+        provider=GoogleProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(status_500))
+        ),
+    )
+    assert err_model.base_url.startswith('https://')
+    assert err_model.system == 'google'
+    assert err_model.profile.get('supports_streaming') is True
+    with pytest.raises(ModelHTTPError):
+        opts_settings: GoogleSpeechSettings = {
+            'voice': 'Kore',
+            'google_instructions': 'calm',
+            'extra_headers': {'X-Test': '1'},
+            'extra_body': {'custom': 1},
+            'timeout': 5.0,
+        }
+        await err_model.generate('Say: Hi.', settings=opts_settings)
+    with pytest.warns(UnsupportedSettingWarning, match='extra_body'):
+        with pytest.raises(ModelHTTPError):
+            await err_model.generate('Say: Hi.', settings={'voice': 'Kore', 'extra_body': ['bad']})
+    with pytest.raises(ModelHTTPError):
+        async with err_model.generate_stream('Say: Hi.', settings={'voice': 'Kore'}) as stream:
+            _ = [event async for event in stream.stream_events()]
+
+    def raise_conn(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError('down', request=request)
+
+    conn_model = GoogleSpeechModel(
+        'gemini-2.5-flash-preview-tts',
+        provider=GoogleProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(raise_conn))
+        ),
+    )
+    with pytest.raises(ModelAPIError):
+        await conn_model.generate('Say: Hi.', settings={'voice': 'Kore'})
+
+    # _normalize_google_audio & _convert_stream_chunk WAV->PCM unwrapping and empty response guard.
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(24000)
+        wav.writeframes(b'\x00\x00' * 100)
+    wav_bytes = buf.getvalue()
+    pcm_out, fmt, rate, _ = _normalize_google_audio(wav_bytes, 'audio/wav', 'pcm')
+    assert fmt == 'pcm' and rate == 24000 and len(pcm_out) == 200
+    chunk_pcm, _ = _convert_stream_chunk(wav_bytes, 'audio/wav', requested_format='pcm', emitted_wav_header=False)
+    assert len(chunk_pcm) == 200
+
+    from google.genai.types import GenerateContentResponse
+
+    with pytest.raises(UnexpectedModelBehavior, match='returned no audio data'):
+        _extract_audio_bytes('gemini-2.5-flash-preview-tts', GenerateContentResponse(candidates=[]))
+
+    # Provider string resolution, _map_error branches, api_version, multi_speaker without voice, candidate.content=None.
+    from unittest.mock import AsyncMock, patch
+
+    from google.auth.exceptions import RefreshError
+    from google.genai import Client as GenAIClient, errors as genai_errors
+    from google.genai.types import Candidate, HttpOptions
+
+    with patch('pydantic_ai.speech.google.infer_provider', return_value=err_model._provider):  # pyright: ignore[reportPrivateUsage]
+        assert GoogleSpeechModel('gemini-2.5-flash-preview-tts', provider='google').system == 'google'
+
+    assert isinstance(err_model._map_error(genai_errors.APIError(200, {})), ModelAPIError)  # pyright: ignore[reportPrivateUsage]
+    req = httpx2.Request('POST', 'https://example.com')
+    assert isinstance(
+        err_model._map_error(httpx2.HTTPStatusError('500', request=req, response=httpx2.Response(500, request=req))),  # pyright: ignore[reportPrivateUsage]
+        ModelHTTPError,
+    )
+    assert isinstance(err_model._map_error(httpx2.ConnectError('down', request=req)), ModelAPIError)  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(err_model._map_error(RefreshError('bad creds')), ModelAPIError)  # pyright: ignore[reportPrivateUsage]
+
+    with patch.object(
+        err_model._client.aio.models,  # pyright: ignore[reportPrivateUsage]
+        'generate_content_stream',
+        new=AsyncMock(side_effect=httpx2.ConnectError('down', request=req)),
+    ):
+        with pytest.raises(ModelAPIError):
+            async with err_model.generate_stream('Say: Hi.', settings={'voice': 'Kore'}):
+                pass  # pragma: no cover
+
+    ver_client = GenAIClient(api_key='test-key', http_options=HttpOptions(api_version='v1beta'))
+    ver_model = GoogleSpeechModel('gemini-2.5-flash-preview-tts', provider=GoogleProvider(client=ver_client))
+    ver_settings: GoogleSpeechSettings = {'google_multi_speaker_voices': {'Alice': 'Kore'}}
+    with patch('pydantic_ai.speech.google.caller_api_version', return_value='v1beta'):
+        assert ver_model._prepare_request('Hi.', ver_settings)[1].get('http_options') == {'api_version': 'v1beta'}  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(UnexpectedModelBehavior, match='returned no audio data'):
+        _extract_audio_bytes('gemini-2.5-flash-preview-tts', GenerateContentResponse(candidates=[Candidate()]))

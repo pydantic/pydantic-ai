@@ -156,11 +156,10 @@ async def test_stream_double_consume_and_incomplete_get_result():
     async with test_model.generate_stream('Hello') as resp:
         stream = StreamedSpeechResult(resp, retain_audio=True)
         async with aclosing(stream.stream_events()) as events:
-            async for _ in events:
-                break
+            await anext(events)
         with pytest.raises(UserError, match='already been consumed'):
             async for _ in stream.stream_events():
-                pass
+                pass  # pragma: no cover
         with pytest.raises(UserError, match='incomplete'):
             await stream.get_result()
 
@@ -215,8 +214,8 @@ def test_infer_speech_model_validates_before_factory():
     calls: list[str] = []
 
     def factory(name: str) -> NoReturn:
-        calls.append(name)
-        raise AssertionError('provider_factory should not be called for unsupported providers')
+        calls.append(name)  # pragma: no cover
+        raise AssertionError('provider_factory should not be called for unsupported providers')  # pragma: no cover
 
     with pytest.raises(UserError, match='does not support speech generation'):
         infer_speech_model('anthropic:claude-3', provider_factory=factory)
@@ -246,10 +245,11 @@ async def test_speech_model_default_stream_unsupported():
             raise NotImplementedError
 
     model = _BatchOnlySpeechModel()
+    assert model.system == 'custom'
     assert not model.supports_streaming
     with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
         async with model.generate_stream('Hi.'):
-            pass
+            pass  # pragma: no cover
     assert exc_info.value.feature == 'speech_streaming'
 
 
@@ -535,3 +535,212 @@ async def test_instrumented_speech_model_redacts_error_when_include_content_fals
     assert 'secret provider detail' not in str(spans[0].status.description or '')
     for event in spans[0].events:
         assert 'secret provider detail' not in str(event.attributes or {})
+
+
+async def test_speech_core_edge_cases():
+    """Not a VCR test: exercises local wrapper/result/audio/profile/infer edge paths with no provider wire call."""
+    # Profile callable override, SpeechModel.__init_subclass__ sync generate, WrapperSpeechModel properties.
+    model = TestSpeechModel(
+        'm1',
+        provider_name='p1',
+        output_format='mp3',
+        profile=lambda p: {**p, 'supports_timestamps': False},
+    )
+    assert model.profile.get('supports_timestamps') is False
+    assert model.supports_streaming is True
+    assert model.base_url is None
+    assert model.settings is None
+
+    wrapped = WrapperSpeechModel(model)
+    assert wrapped.system == 'p1'
+    assert wrapped.profile.get('supports_timestamps') is False
+    assert wrapped.base_url is None
+    assert wrapped.supports_streaming is True
+    assert wrapped.settings is None
+    with pytest.raises(AttributeError):
+        _ = wrapped.missing_attr
+
+    # TestSpeechModel mp3/aac/empty-audio branches.
+    mp3_res = await model.generate('Hi.')
+    assert mp3_res.output_format == 'mp3'
+    assert mp3_res.sample_rate is None
+    empty_model = TestSpeechModel(audio=b'', output_format='pcm')
+    async with empty_model.generate_stream('Hi.') as resp:
+        stream = StreamedSpeechResult(resp, retain_audio=True)
+        assert stream.media_type == 'audio/pcm'
+        assert stream.output_format == 'pcm'
+        assert stream.sample_rate == 24000
+        assert stream.timestamps == []
+        assert stream.usage.input_characters == 0
+        assert stream.provider_response_id is not None
+        assert stream.audio_bytes == 0
+        assert stream.time_to_first_chunk(0.0) is None
+        res = await stream.get_result()
+        assert res.audio.data == b''
+        assert stream.time_to_first_chunk(0.0) is None
+
+    # StreamedSpeechResponse with non-generator event stream & repeated finalize.
+    class _SingleEventIter:
+        def __init__(self) -> None:
+            self._done = False
+
+        def __aiter__(self) -> _SingleEventIter:
+            return self
+
+        async def __anext__(self) -> SpeechAudioChunk | SpeechFinishEvent:
+            if self._done:
+                raise StopAsyncIteration
+            self._done = True
+            return SpeechFinishEvent(usage=RequestUsage())
+
+    raw_resp = StreamedSpeechResponse(
+        text='Hi.',
+        media_type='audio/wav',
+        output_format='wav',
+        model_name='m',
+        provider_name='p',
+        event_stream=_SingleEventIter(),
+    )
+    assert [e async for e in raw_resp.stream_events()]
+    assert StreamedSpeechResult(raw_resp).audio_bytes == 0
+
+    # merge_speech_profile with None/empty overrides.
+    assert merge_speech_profile(None, None) == {}
+    assert merge_speech_profile(None, {'supports_streaming': True}) == {'supports_streaming': True}
+
+    # _audio edge branches: zero rate, short/non-RIFF, missing data chunk, odd chunk size, partial header patch.
+    assert pcm_duration_seconds(100, 0) == 0.0
+    assert repair_wav_header(b'RIFF\x00\x00\x00\x00WAVE') == b'RIFF\x00\x00\x00\x00WAVE'
+    truncated_chunk = b'RIFF\x20\x00\x00\x00WAVEJUNK\x99\x00\x00\x00'
+    assert repair_wav_header(truncated_chunk) == truncated_chunk
+    valid_wav = bytearray(pcm_to_wav(b'\x00\x00' * 10, 24000))
+    riff_only_bad = bytearray(valid_wav)
+    struct.pack_into('<I', riff_only_bad, 4, 0xFFFFFFFF)
+    assert repair_wav_header(bytes(riff_only_bad)) == bytes(valid_wav)
+    data_only_bad = bytearray(valid_wav)
+    struct.pack_into('<I', data_only_bad, 40, 0xFFFFFFFF)
+    assert repair_wav_header(bytes(data_only_bad)) == bytes(valid_wav)
+    assert wav_metadata(b'not-a-wav') == (None, None)
+    assert wav_metadata(b'RIFF\x20\x00\x00\x00WAVEfmt \x10\x00\x00\x00' + b'\x00' * 16) == (0, None)
+    assert wav_metadata(truncated_chunk) == (None, None)
+
+    # Non-Audio SpeechModel.generate_stream fallback & infer_speech_model provider branches.
+    class _SyncGenSpeechModel(SpeechModel):
+        @property
+        def model_name(self) -> str:
+            return 'sync'
+
+        @property
+        def system(self) -> str:
+            return 'sync'
+
+        def generate(self, text: str, *, settings: SpeechSettings | None = None) -> SpeechResult:  # type: ignore[override]
+            raise NotImplementedError
+
+    sync_model = _SyncGenSpeechModel()
+    assert sync_model.model_name == 'sync'
+    assert sync_model.system == 'sync'
+
+    # infer_speech_model: existing SpeechModel, gateway valid/invalid, elevenlabs/fishaudio wrong provider, google.
+    assert infer_speech_model(model) is model
+    from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
+    from pydantic_ai.providers.fishaudio import FishAudioProvider
+
+    with pytest.raises(UserError, match='ElevenLabsProvider'):
+        infer_speech_model('elevenlabs:eleven_v3', provider_factory=lambda _: FishAudioProvider(api_key='k'))
+    with pytest.raises(UserError, match='FishAudioProvider'):
+        infer_speech_model('fishaudio:s3-pro', provider_factory=lambda _: ElevenLabsProvider(api_key='k'))
+    el_model = infer_speech_model('elevenlabs:eleven_v3', provider_factory=lambda _: ElevenLabsProvider(api_key='k'))
+    assert el_model.system == 'elevenlabs'
+    fa_model = infer_speech_model('fishaudio:s3-pro', provider_factory=lambda _: FishAudioProvider(api_key='k'))
+    assert fa_model.system == 'fishaudio'
+    from unittest.mock import MagicMock
+
+    mock_prov = MagicMock()
+    mock_prov.name = 'openai'
+    assert infer_speech_model('openai:tts-1', provider_factory=lambda _: mock_prov).system == 'openai'
+    assert infer_speech_model('gateway/openai:tts-1', provider_factory=lambda _: mock_prov).system == 'openai'
+    assert (
+        infer_speech_model('google:gemini-2.5-flash-preview-tts', provider_factory=lambda _: mock_prov).system
+        == 'openai'
+    )
+    with gen_override_check(model):
+        pass
+
+    # TestSpeechModel pcm without custom audio, SpeechResult without provider_response_id, StreamedSpeechResponse branches.
+    assert (await TestSpeechModel(output_format='pcm').generate('Hi.')).output_format == 'pcm'
+    part_no_id = SpeechResult(
+        audio=BinaryAudio(data=b'x', media_type='audio/mpeg'),
+        text='Hi',
+        output_format='mp3',
+        model_name='m',
+        provider_name='p',
+        provider_details={'k': 'v'},
+    ).to_speech_part()
+    assert part_no_id.provider_details == {'k': 'v'}
+    async with TestSpeechModel().generate_stream('Hi.') as two_chunk_resp:
+        evs = [e async for e in two_chunk_resp.stream_events()]
+        assert len([e for e in evs if isinstance(e, SpeechAudioChunk)]) == 2
+    async with TestSpeechModel().generate_stream('Hi.') as ts_only_resp:
+        inst_ts = InstrumentedSpeechModel(
+            TestSpeechModel(),
+            options=InstrumentationSettings(tracer_provider=TracerProvider(), include_content=False),
+        )
+        async with inst_ts.generate_stream('Hi.', settings={'timestamps': True}) as inst_resp:
+            assert [e async for e in inst_resp.stream_events()]
+        assert ts_only_resp.text == 'Hi.'
+
+    # instrument_speech_model with InstrumentationSettings, cost=None/sample_rate=None/provider_response_id=None.
+    from pydantic_ai.speech import instrument_speech_model
+
+    inst_default = instrument_speech_model(model, True)
+    assert isinstance(inst_default, InstrumentedSpeechModel)
+    assert instrument_speech_model(inst_default, True) is inst_default
+    assert isinstance(instrument_speech_model(model, InstrumentationSettings()), InstrumentedSpeechModel)
+
+    class _NoIdTestSpeechModel(TestSpeechModel):
+        async def generate(self, text: str, *, settings: SpeechSettings | None = None) -> SpeechResult:
+            res = await super().generate(text, settings=settings)
+            res.provider_response_id = None
+            return res
+
+    inst_mp3 = InstrumentedSpeechModel(
+        _NoIdTestSpeechModel(output_format='mp3'),
+        options=InstrumentationSettings(tracer_provider=TracerProvider(), include_content=False),
+    )
+    await inst_mp3.generate('Hi.', settings={'voice': 123, 'speed': 1.0, 'output_format': 'mp3'})  # type: ignore[typeddict-item]
+    await inst_mp3.generate('Hi.', settings={'output_format': 'mp3'})
+    # SpeechGenerator.instrument_all(True) and reset.
+    SpeechGenerator.instrument_all(True)
+    try:
+        assert isinstance(SpeechGenerator(model)._resolve_model(), InstrumentedSpeechModel)  # pyright: ignore[reportPrivateUsage]
+    finally:
+        SpeechGenerator.instrument_all(False)
+
+    # _helpers lazy delegates coverage (merge_headers, validate_extra_body, warn_unsupported_setting).
+    from pydantic_ai.speech._helpers import merge_headers, validate_extra_body
+
+    assert merge_headers({'A': '1'}, {'a': '2'}) == {'a': '2'}
+    assert validate_extra_body({'x': 1}) == {'x': 1}
+    assert validate_extra_body(None) is None
+
+
+def test_sync_stream_properties_and_events():
+    """Not a VCR test: verifies `SyncStreamedSpeechResult` property forwarding outside a running event loop."""
+    gen = SpeechGenerator(TestSpeechModel())
+    with gen.generate_stream_sync('Hi.', retain_audio=True) as sstream:
+        assert sstream.media_type == 'audio/wav'
+        assert sstream.output_format == 'wav'
+        assert sstream.sample_rate == 24000
+        assert sstream.timestamps == []
+        assert sstream.usage.input_characters == 0
+        assert sstream.provider_response_id is not None
+        assert list(sstream.stream_events())
+        assert sstream.get_result().output_format == 'wav'
+    with pytest.raises(RuntimeError, match='abort'):
+        with gen.generate_stream_sync('Hi.'):
+            raise RuntimeError('abort')
+
+
+def gen_override_check(model: TestSpeechModel):
+    return SpeechGenerator(model).override()

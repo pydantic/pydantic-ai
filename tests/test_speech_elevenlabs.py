@@ -159,3 +159,221 @@ async def test_elevenlabs_validation_and_format_warnings():
     ) as stream:
         result = await stream.get_result()
     assert [ts.text for ts in result.timestamps] == ['Hello', 'world']
+
+
+async def test_elevenlabs_edge_cases_and_errors():
+    """Not a VCR test: exercises ElevenLabs settings, error mapping, and alignment edge paths with synthetic responses."""
+    from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior
+    from pydantic_ai.providers.fishaudio import FishAudioProvider
+    from pydantic_ai.speech.elevenlabs import (
+        _CharWordAccumulator,  # pyright: ignore[reportPrivateUsage]
+        _decode_elevenlabs_response,  # pyright: ignore[reportPrivateUsage]
+        _media_type_for_spec,  # pyright: ignore[reportPrivateUsage]
+        _parse_json_object,  # pyright: ignore[reportPrivateUsage]
+        _usage_from_headers,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    with pytest.raises(UserError, match='ElevenLabsProvider'):
+        ElevenLabsSpeechModel('eleven_flash_v2_5', provider=FishAudioProvider(api_key='k'))  # type: ignore[arg-type]
+
+    def ok_mp3(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            content=b'ID3',
+            headers={'content-type': 'audio/mpeg', 'character-cost': 'not-an-int', 'history-item-id': 'h1'},
+        )
+
+    model = ElevenLabsSpeechModel(
+        'eleven_flash_v2_5',
+        provider=ElevenLabsProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(ok_mp3))
+        ),
+    )
+    assert model.base_url.startswith('https://')
+    assert model.system == 'elevenlabs'
+    assert model.profile.get('supports_streaming') is True
+    settings: ElevenLabsSpeechSettings = {
+        'voice': _VOICE_ID,
+        'language': 'en',
+        'speed': 1.1,
+        'output_format': 'pcm',
+        'sample_rate': 24000,
+        'timeout': 5.0,
+        'elevenlabs_stability': 0.5,
+        'elevenlabs_similarity_boost': 0.7,
+        'elevenlabs_style': 0.2,
+        'elevenlabs_use_speaker_boost': True,
+        'elevenlabs_previous_text': 'prev',
+        'elevenlabs_next_text': 'next',
+        'elevenlabs_seed': 42,
+        'elevenlabs_apply_text_normalization': 'on',
+        'elevenlabs_previous_request_ids': ['r1'],
+        'elevenlabs_next_request_ids': ['r2'],
+        'extra_body': {'optimize_streaming_latency': 1},
+    }
+    res = await model.generate('Hi.', settings=settings)
+    assert res.usage.input_characters == len('Hi.')
+    assert res.provider_details == {'history_item_id': 'h1'}
+
+    async with model.generate_stream('Hi.', settings={'voice': _VOICE_ID, 'timeout': 5.0}) as stream:
+        assert [e async for e in stream.stream_events()]
+
+    with pytest.warns(UnsupportedSettingWarning, match='`sample_rate` is ignored'):
+        override_settings: ElevenLabsSpeechSettings = {
+            'voice': _VOICE_ID,
+            'sample_rate': 24000,
+            'elevenlabs_output_format': 'ulaw_8000',
+        }
+        await model.generate('Hi.', settings=override_settings)
+
+    assert _media_type_for_spec('ulaw', 'ulaw_8000') == 'audio/basic'
+    assert _media_type_for_spec('opus', 'opus_48000_64') == 'audio/opus'
+    assert _media_type_for_spec('custom', 'custom_123') == 'audio/custom'
+    assert _usage_from_headers({}, 'abc').input_characters == 3
+
+    with pytest.raises(ModelAPIError, match='Invalid JSON'):
+        _parse_json_object('eleven_flash_v2_5', '{bad')
+    with pytest.raises(ModelAPIError, match='Expected a JSON object'):
+        _parse_json_object('eleven_flash_v2_5', '[]')
+    with pytest.raises(UnexpectedModelBehavior, match='missing `audio_base64`'):
+        _decode_elevenlabs_response('eleven_flash_v2_5', b'', '{}', {}, wants_timestamps=True)
+
+    acc = _CharWordAccumulator()
+    assert acc.feed({'characters': 'bad'}) == []
+    assert (
+        acc.feed(
+            {
+                'characters': ['a', 'b'],
+                'character_start_times_seconds': [0.0, 0.1],
+                'character_end_times_seconds': [0.1, 0.2],
+            }
+        )
+        == []
+    )
+    assert [w.text for w in acc.flush()] == ['ab']
+
+    # Transport & HTTP status error mapping for both generate() and generate_stream().
+    def status_500(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(500, text='server error')
+
+    err_model = ElevenLabsSpeechModel(
+        'eleven_flash_v2_5',
+        provider=ElevenLabsProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(status_500))
+        ),
+    )
+    with pytest.raises(ModelHTTPError):
+        await err_model.generate('Hi.', settings={'voice': _VOICE_ID})
+    with pytest.raises(ModelHTTPError):
+        async with err_model.generate_stream('Hi.', settings={'voice': _VOICE_ID}):
+            pass  # pragma: no cover
+
+    def raise_conn(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError('down', request=request)
+
+    conn_model = ElevenLabsSpeechModel(
+        'eleven_flash_v2_5',
+        provider=ElevenLabsProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(raise_conn))
+        ),
+    )
+    with pytest.raises(ModelAPIError):
+        await conn_model.generate('Hi.', settings={'voice': _VOICE_ID})
+    with pytest.raises(ModelAPIError):
+        async with conn_model.generate_stream('Hi.', settings={'voice': _VOICE_ID}):
+            pass  # pragma: no cover
+
+    # String provider resolution, HTTPStatusError direct raise, alignment=None, empty flush, blank NDJSON line, mid-stream error.
+    from collections.abc import AsyncIterator
+    from unittest.mock import patch
+
+    with patch('pydantic_ai.speech.elevenlabs.infer_provider', return_value=model._provider):  # pyright: ignore[reportPrivateUsage]
+        assert ElevenLabsSpeechModel('eleven_flash_v2_5', provider='elevenlabs').system == 'elevenlabs'
+    assert (
+        _decode_elevenlabs_response('eleven_flash_v2_5', b'', '{"audio_base64":"AA=="}', {}, wants_timestamps=True)[1]
+        == []
+    )
+    assert acc.flush() == []
+
+    def raise_http_status(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.HTTPStatusError('500', request=request, response=httpx2.Response(500, text='err', request=request))
+
+    hs_model = ElevenLabsSpeechModel(
+        'eleven_flash_v2_5',
+        provider=ElevenLabsProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(raise_http_status))
+        ),
+    )
+    with pytest.raises(ModelHTTPError):
+        await hs_model.generate('Hi.', settings={'voice': _VOICE_ID})
+    with pytest.raises(ModelHTTPError):
+        async with hs_model.generate_stream('Hi.', settings={'voice': _VOICE_ID}):
+            pass  # pragma: no cover
+
+    def ndjson_no_tail(request: httpx2.Request) -> httpx2.Response:
+        body = (
+            '\n'
+            + json.dumps(
+                {
+                    'audio_base64': '',
+                    'alignment': {
+                        'characters': ['a', ' '],
+                        'character_start_times_seconds': [0.0, 0.1],
+                        'character_end_times_seconds': [0.1, 0.2],
+                    },
+                }
+            )
+            + '\n'
+        )
+        return httpx2.Response(200, content=body.encode(), headers={'content-type': 'application/json'})
+
+    nt_model = ElevenLabsSpeechModel(
+        'eleven_flash_v2_5',
+        provider=ElevenLabsProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(ndjson_no_tail))
+        ),
+    )
+    async with nt_model.generate_stream('a ', settings={'voice': _VOICE_ID, 'timestamps': True}) as stream:
+        assert [e async for e in stream.stream_events()]
+
+    class _EmptyThenFail(httpx2.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b''
+            raise httpx2.ReadError('cut')
+
+    def empty_then_fail(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, stream=_EmptyThenFail(), headers={'content-type': 'audio/mpeg'})
+
+    fail_model = ElevenLabsSpeechModel(
+        'eleven_flash_v2_5',
+        provider=ElevenLabsProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(empty_then_fail))
+        ),
+    )
+    from pydantic_ai.speech.elevenlabs import _iter_elevenlabs_events  # pyright: ignore[reportPrivateUsage]
+    from pydantic_ai.usage import RequestUsage
+
+    class _FakeELResp:
+        def aiter_lines(self) -> AsyncIterator[str]:  # pragma: no cover
+            async def _gen() -> AsyncIterator[str]:
+                yield ''
+
+            return _gen()
+
+        def aiter_bytes(self) -> AsyncIterator[bytes]:
+            async def _gen() -> AsyncIterator[bytes]:
+                yield b''
+                yield b'ID3'
+
+            return _gen()
+
+    assert [
+        e
+        async for e in _iter_elevenlabs_events(
+            'eleven_flash_v2_5', _FakeELResp(), wants_timestamps=False, usage=RequestUsage()
+        )
+    ]
+
+    with pytest.raises(ModelAPIError):
+        async with fail_model.generate_stream('Hi.', settings={'voice': _VOICE_ID}) as stream:
+            _ = [e async for e in stream.stream_events()]

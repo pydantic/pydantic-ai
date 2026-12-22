@@ -5,7 +5,7 @@ from contextlib import aclosing
 from dataclasses import KW_ONLY, dataclass, field
 from datetime import datetime
 from time import perf_counter
-from typing import Any, Literal, TypeAlias, cast
+from typing import Any, Literal, TypeAlias, assert_never, cast
 
 from genai_prices import types as genai_types
 
@@ -223,6 +223,8 @@ class StreamedSpeechResponse:
                     self.timestamps.extend(event.timestamps)
                 elif isinstance(event, SpeechFinishEvent):
                     self.usage = event.usage
+                else:
+                    assert_never(event)
                 yield event
         finally:
             stream: object = self._event_stream
@@ -291,7 +293,7 @@ class StreamedSpeechResult:
                         self._chunks.append(event.data)
                 yield event
         finally:
-            if isinstance(events, AsyncGenerator):
+            if isinstance(events, AsyncGenerator):  # pragma: no branch
                 await cast(AsyncGenerator[SpeechStreamEvent, None], events).aclose()
         self._finished = True
 

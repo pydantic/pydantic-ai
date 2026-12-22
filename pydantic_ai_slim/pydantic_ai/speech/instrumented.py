@@ -229,7 +229,7 @@ class InstrumentedSpeechModel(WrapperSpeechModel):
 
                 yield finish
         finally:
-            if record_metrics:
+            if record_metrics:  # pragma: no branch
                 record_metrics()
 
     def _metric_recorder(
