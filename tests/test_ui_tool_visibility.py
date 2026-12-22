@@ -2041,7 +2041,7 @@ async def test_a_private_tool_revealed_by_a_tool_return_stays_out_of_a_dump(prot
 
     @agent.tool_plain
     def finder() -> ToolReturn[str]:
-        return ToolReturn(return_value='found', tools=['secret_lookup', 'gadget'])
+        return ToolReturn(return_value='found', tools=['secret_lookup', 'gadget', 'no_such_tool'])
 
     @agent.tool_plain(defer_loading=True, ui_visibility='private')
     def secret_lookup() -> str:
@@ -2061,7 +2061,9 @@ async def test_a_private_tool_revealed_by_a_tool_return_stays_out_of_a_dump(prot
     ]
     assert reveals == [
         ToolAvailabilityDeltaPart(
-            tools_added=['secret_lookup', 'gadget'], _private_tools=['secret_lookup'], tool_call_id='call_0'
+            tools_added=['secret_lookup', 'gadget', 'no_such_tool'],
+            _private_tools=['secret_lookup'],
+            tool_call_id='call_0',
         )
     ]
     dumped = dump(protocol, result.all_messages())
@@ -2164,10 +2166,12 @@ async def test_a_repeated_private_reveal_is_pruned_to_the_new_tools(protocol: Pr
     assert dumped.count('gadget') == 1
 
 
-@pytest.mark.moves_cache_prefix(reason='the run loads a capability and then unloads it')
 @pytest.mark.parametrize('protocol', PROTOCOLS)
 async def test_a_private_tool_revealed_by_load_capability_stays_out_of_a_dump(protocol: ProtocolName):
-    """A capability the model loads stamps its `'private'` tool on the reveal, though its definition isn't prepared yet."""
+    """A capability the model loads stamps its `'private'` tool on the reveal.
+
+    Its definition isn't prepared yet when the reveal is built, so the loader's own naming carries the stamp.
+    """
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
@@ -2207,6 +2211,41 @@ async def test_a_private_tool_revealed_by_load_capability_stays_out_of_a_dump(pr
     assert dumped.count('gadget') == 1
 
 
+async def test_a_load_capability_runs_prepare_tools_no_more_times_than_before():
+    """A load runs `prepare_tools` for the loader's listing and the next request, with no extra pass to stamp its reveal.
+
+    Three passes in all: the first request's, the loader's listing of the loaded capability, and the next
+    request's. Stamping the reveal from the loader's own listing adds none.
+    """
+    calls: list[int] = []
+
+    async def counting(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        calls.append(len(tool_defs))
+        return tool_defs
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if not any(part.tool_name == 'load_capability' for part in returns):
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'example'}, tool_call_id='load-1')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain(ui_visibility='private')
+    def secret_tool() -> str:
+        return SECRET  # pragma: no cover
+
+    example = Capability[None](id='example', description='Example capability.', defer_loading=True, toolsets=[toolset])
+    agent = Agent(
+        FunctionModel(respond), deps_type=type(None), capabilities=[example, ToolSearch(), PrepareTools(counting)]
+    )
+
+    await agent.run('Use the example tools.')
+
+    assert len(calls) == 3
+
+
+@pytest.mark.moves_cache_prefix(reason='the run loads a capability and then unloads it')
 @pytest.mark.parametrize('protocol', PROTOCOLS)
 async def test_private_tool_of_an_unloaded_capability_stays_out_of_the_client_payloads(protocol: ProtocolName):
     """An unloaded capability's record keeps its tools' definitions, so a dump knows a `'private'` one never called."""

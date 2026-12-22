@@ -190,7 +190,13 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             if (text := InstructionPart.join([part for part in parts if part.content])) is not None:
                 result['instructions'] = text
         tools = revealed_tool_names(prepared, capability_id, ctx)
-        return ToolReturn(return_value=result, tools=tools or None)
+        revealed = ToolReturn(return_value=result, tools=tools or None)
+        revealed._private_tools = [  # pyright: ignore[reportPrivateUsage]
+            name
+            for name in tools
+            if (tool_def := prepared.get(name)) is not None and tool_def.ui_visibility == 'private'
+        ]
+        return revealed
 
     async def _enter_toolsets(
         self, capability: AbstractCapability[AgentDepsT], capability_id: str, ctx: RunContext[AgentDepsT]

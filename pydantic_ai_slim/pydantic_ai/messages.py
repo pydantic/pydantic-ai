@@ -1621,6 +1621,12 @@ class ToolReturn(_RecordsContentFiles, Generic[_ToolReturnValueT]):
     tool, such as a typo or an always-visible tool, is a silent no-op by design.
     """
 
+    _private_tools: list[str] = field(default_factory=lambda: [], init=False, repr=False)
+    """Which of `tools` are `'private'`, set by the deferred loader that names them from definitions not yet prepared.
+
+    Not a constructor argument: the executor merges it into the reveal part it builds from `tools`.
+    """
+
     kind: Literal['tool-return'] = 'tool-return'
 
     __repr__ = _utils.dataclasses_no_defaults_repr
