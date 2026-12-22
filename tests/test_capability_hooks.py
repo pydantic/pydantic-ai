@@ -182,7 +182,7 @@ class TestRunHooks:
             await agent.run('hello')
 
         assert str(exc_info.value) == (
-            'An `after_run` hook returned None instead of an `AgentRunResult`. Return an `AgentRunResult`.'
+            'An `after_run` hook returned `None` instead of an `AgentRunResult`. Return an `AgentRunResult`.'
         )
 
     async def test_none_return_replaced_by_later_hook_does_not_raise(self):
@@ -203,6 +203,23 @@ class TestRunHooks:
         result = await agent.run('hello')
 
         assert result is original_results[0]
+
+    async def test_process_history_hook_returns_none_raises_user_error_naming_hook(self):
+        hooks = Hooks()
+
+        @hooks.on.process_history
+        async def return_none(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+            return None  # pyright: ignore[reportReturnType]
+
+        agent = Agent(TestModel(), capabilities=[hooks])
+
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('hello')
+
+        assert str(exc_info.value) == (
+            'A `process_history` hook returned `None` instead of a list of messages. '
+            'Return the messages, unchanged or rewritten.'
+        )
 
     async def test_wrap_run(self):
         cap = LoggingCapability()
@@ -2840,7 +2857,7 @@ class TestNodeRunHooks:
         if streaming:
 
             @agent.tool_plain
-            def my_tool() -> str:
+            def my_tool() -> str:  # pragma: no cover
                 return 'tool result'
 
         with pytest.raises(UserError) as exc_info:
@@ -2851,7 +2868,7 @@ class TestNodeRunHooks:
                 await agent.run('hello')
 
         assert str(exc_info.value) == (
-            'An `after_node_run` hook returned None instead of a node or `End`. Return the next node or `End`.'
+            'An `after_node_run` hook returned `None` instead of a node or `End`. Return the next node or `End`.'
         )
 
     async def test_node_hook_order(self):
@@ -2915,7 +2932,7 @@ class TestRunErrorHooks:
         if streaming:
 
             @agent.tool_plain
-            def my_tool() -> str:
+            def my_tool() -> str:  # pragma: no cover
                 return 'tool result'
 
         with pytest.raises(UserError) as exc_info:
@@ -2926,7 +2943,7 @@ class TestRunErrorHooks:
                 await agent.run('hello')
 
         assert str(exc_info.value) == (
-            'An `on_node_run_error` hook returned None instead of a node or `End`. '
+            'An `on_node_run_error` hook returned `None` instead of a node or `End`. '
             'Return the next node or `End` to recover from the error, or raise to let it propagate.'
         )
 
@@ -3450,14 +3467,14 @@ class TestToolValidateErrorHooks:
         agent = Agent(FunctionModel(bad_args_model), capabilities=[hooks])
 
         @agent.tool_plain
-        def add(a: int, b: int) -> int:
+        def add(a: int, b: int) -> int:  # pragma: no cover
             return a + b
 
         with pytest.raises(UserError) as exc_info:
             await agent.run('add two numbers')
 
         assert str(exc_info.value) == (
-            'An `on_tool_validate_error` hook returned None instead of validated tool arguments. '
+            'An `on_tool_validate_error` hook returned `None` instead of validated tool arguments. '
             'Return a `dict` of validated tool arguments to recover from the validation error, or raise to let it propagate.'
         )
 
@@ -3476,12 +3493,12 @@ class TestToolValidateErrorHooks:
         agent = Agent(FunctionModel(bad_args_model, stream_function=tool_calling_stream_function), capabilities=[hooks])
 
         @agent.tool_plain
-        def add(a: int, b: int) -> int:
+        def add(a: int, b: int) -> int:  # pragma: no cover
             return a + b
 
         events: list[AgentStreamEvent] = []
 
-        async def record_events(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async def record_events(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
             async for event in stream:
                 events.append(event)
 
@@ -3489,6 +3506,71 @@ class TestToolValidateErrorHooks:
             await agent.run('add two numbers', event_stream_handler=record_events)
 
         assert not any(isinstance(event, FunctionToolCallEvent) and event.args_valid for event in events)
+
+    async def test_on_tool_validate_error_none_then_deferral_raises_user_error(self):
+        hooks = Hooks()
+
+        @hooks.on.tool_validate_error
+        async def return_none(
+            ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any, error: Any
+        ) -> dict[str, Any]:
+            return None  # pyright: ignore[reportReturnType]
+
+        @hooks.on.after_tool_validate
+        async def defer(ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any) -> Any:
+            raise CallDeferred()
+
+        def bad_args_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('add', {'a': 'not a number', 'b': 2})])
+
+        agent = Agent(FunctionModel(bad_args_model), capabilities=[hooks])
+
+        @agent.tool_plain
+        def add(a: int, b: int) -> int:  # pragma: no cover
+            return a + b
+
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('add two numbers')
+
+        assert str(exc_info.value) == (
+            'An `on_tool_validate_error` hook returned `None` instead of validated tool arguments. '
+            'Return a `dict` of validated tool arguments to recover from the validation error, or raise to let it propagate.'
+        )
+
+    async def test_on_tool_validate_error_none_replaced_by_after_tool_validate_completes(self):
+        hooks = Hooks()
+
+        @hooks.on.tool_validate_error
+        async def return_none(
+            ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any, error: Any
+        ) -> dict[str, Any]:
+            return None  # pyright: ignore[reportReturnType]
+
+        @hooks.on.after_tool_validate
+        async def replace_none(
+            ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any
+        ) -> dict[str, Any]:
+            assert args is None
+            return {'a': 1, 'b': 2}
+
+        calls = 0
+
+        def bad_then_text_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ModelResponse(parts=[ToolCallPart('add', {'a': 'not a number', 'b': 2})])
+            return make_text_response('done')
+
+        agent = Agent(FunctionModel(bad_then_text_model), capabilities=[hooks])
+
+        @agent.tool_plain
+        def add(a: int, b: int) -> int:
+            return a + b
+
+        result = await agent.run('add two numbers')
+
+        assert result.output == 'done'
 
     async def test_default_on_tool_validate_error_reraises(self):
         """The default on_tool_validate_error re-raises, exercised with a minimal capability."""

@@ -13,7 +13,7 @@ import pydantic
 import pydantic_core
 from pydantic import ValidationError
 
-from . import _run_user, _usage_attribution, _usage_reservations, messages as _messages
+from . import _run_user, _usage_attribution, _usage_reservations, _utils, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
 from ._deferred_capabilities import context_code_unloaded_capability_ids
 from ._instrumentation import record_denied_tool_call
@@ -971,10 +971,12 @@ class ToolManager(Generic[AgentDepsT]):
         try:
             validated_args = await cap.after_tool_validate(ctx, call=call, tool_def=tool_def, args=validated_args)
         except (CallDeferred, ApprovalRequired) as e:
-            raise _ValidationDeferral(e, validated_args) from e
+            raise _ValidationDeferral(e, _utils.validate_validated_tool_args(validated_args)) from e
 
         if deferral is not None:
-            raise _ValidationDeferral(deferral.deferral, validated_args) from deferral
+            raise _ValidationDeferral(
+                deferral.deferral, _utils.validate_validated_tool_args(validated_args)
+            ) from deferral
         return validated_args
 
     async def _run_execute_hooks(
@@ -1326,12 +1328,9 @@ class ToolManager(Generic[AgentDepsT]):
             # The tool call's own context, so the validate hooks, the tool's `args_validator` and code they call
             # without a `RunContext` find the call they belong to, as in the execute phase.
             with set_current_run_context(ctx):
-                validated_args = await self._run_validate_hooks(call, tool, ctx, allow_partial=False)
-                if validated_args is None:
-                    raise UserError(
-                        'An `on_tool_validate_error` hook returned None instead of validated tool arguments. '
-                        'Return a `dict` of validated tool arguments to recover from the validation error, or raise to let it propagate.'
-                    )
+                validated_args = _utils.validate_validated_tool_args(
+                    await self._run_validate_hooks(call, tool, ctx, allow_partial=False)
+                )
             return self._make_validation_success(call, tool, ctx, validated_args)
         except SkipToolValidation as e:
             assert tool is not None

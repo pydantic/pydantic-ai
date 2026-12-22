@@ -595,12 +595,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         except Exception as e:
             if not cap._has_on_node_run_error:  # pyright: ignore[reportPrivateUsage]
                 raise
-            result = await cap.on_node_run_error(run_context, node=node, error=e)
-            if result is None:
-                raise exceptions.UserError(
-                    'An `on_node_run_error` hook returned None instead of a node or `End`. '
-                    'Return the next node or `End` to recover from the error, or raise to let it propagate.'
-                )
+            result = _utils.validate_on_node_run_error_result(
+                await cap.on_node_run_error(run_context, node=node, error=e)
+            )
             # on_node_run_error recovered by returning a result.
             # The graph runner is in ErrorMarker state; update it to match.
             self._sync_graph_state(result)
@@ -615,11 +612,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         # before `after_node_run` fires; the step's messages are already recorded.
         _utils.raise_if_cancelling()
         pre_hook_result = result
-        result = await cap.after_node_run(run_context, node=node, result=result)
-        if result is None:
-            raise exceptions.UserError(
-                'An `after_node_run` hook returned None instead of a node or `End`. Return the next node or `End`.'
-            )
+        result = _utils.validate_after_node_run_result(await cap.after_node_run(run_context, node=node, result=result))
         result = await self.ctx.deps.in_flight._after_step(run_context, result)  # pyright: ignore[reportPrivateUsage]
         if isinstance(result, End):
             # An ending run records the unloads still queued at the end of its history.
@@ -702,24 +695,18 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
                 except Exception as e:
                     if not cap._has_on_node_run_error:  # pyright: ignore[reportPrivateUsage]
                         raise
-                    result = await cap.on_node_run_error(run_context, node=lifecycle_node, error=e)
-                    if result is None:
-                        raise exceptions.UserError(
-                            'An `on_node_run_error` hook returned None instead of a node or `End`. '
-                            'Return the next node or `End` to recover from the error, or raise to let it propagate.'
-                        )
+                    result = _utils.validate_on_node_run_error_result(
+                        await cap.on_node_run_error(run_context, node=lifecycle_node, error=e)
+                    )
                     # The graph runner is in `ErrorMarker` state; update it to match the recovery.
                     self._sync_graph_state(result)
                 # If the step or recovery absorbed an external cancellation, re-assert it before
                 # `after_node_run` fires; the step's messages are already recorded.
                 _utils.raise_if_cancelling()
                 pre_hook_result = result
-                result = await cap.after_node_run(run_context, node=lifecycle_node, result=result)
-                if result is None:
-                    raise exceptions.UserError(
-                        'An `after_node_run` hook returned None instead of a node or `End`. '
-                        'Return the next node or `End`.'
-                    )
+                result = _utils.validate_after_node_run_result(
+                    await cap.after_node_run(run_context, node=lifecycle_node, result=result)
+                )
                 if result is not pre_hook_result:
                     self._sync_graph_state(result)
                 _utils.raise_if_cancelling()

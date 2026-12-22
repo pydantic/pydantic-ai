@@ -75,10 +75,63 @@ AbstractSpan = AbstractSpan
 
 if TYPE_CHECKING:
     from pydantic_ai.agent import AgentRun, AgentRunResult
-    from pydantic_graph import GraphRun
+    from pydantic_graph import End, GraphRun
 
     from . import messages as _messages
+    from ._agent_graph import AgentNode
+    from .result import FinalResult
     from .tools import ObjectJsonSchema
+
+    _NodeResult: TypeAlias = AgentNode[Any, Any] | End[FinalResult[Any]]
+
+
+def validate_agent_run_result(result: AgentRunResult[Any] | None) -> AgentRunResult[Any]:
+    """Return `result`, raising `UserError` when an `after_run` hook returned `None` instead of one."""
+    if result is None:
+        raise UserError(
+            'An `after_run` hook returned `None` instead of an `AgentRunResult`. Return an `AgentRunResult`.'
+        )
+    return result
+
+
+def validate_after_node_run_result(result: _NodeResult | None) -> _NodeResult:
+    """Return `result`, raising `UserError` when an `after_node_run` hook returned `None` instead of one."""
+    if result is None:
+        raise UserError(
+            'An `after_node_run` hook returned `None` instead of a node or `End`. Return the next node or `End`.'
+        )
+    return result
+
+
+def validate_on_node_run_error_result(result: _NodeResult | None) -> _NodeResult:
+    """Return `result`, raising `UserError` when an `on_node_run_error` hook returned `None` instead of one."""
+    if result is None:
+        raise UserError(
+            'An `on_node_run_error` hook returned `None` instead of a node or `End`. '
+            'Return the next node or `End` to recover from the error, or raise to let it propagate.'
+        )
+    return result
+
+
+def validate_validated_tool_args(args: dict[str, Any] | None) -> dict[str, Any]:
+    """Return `args`, raising `UserError` when a tool-validation hook returned `None` instead of them."""
+    if args is None:
+        raise UserError(
+            'An `on_tool_validate_error` hook returned `None` instead of validated tool arguments. '
+            'Return a `dict` of validated tool arguments to recover from the validation error, or raise to let it propagate.'
+        )
+    return args
+
+
+def validate_message_history(messages: list[_messages.ModelMessage] | None) -> list[_messages.ModelMessage]:
+    """Return `messages`, raising `UserError` when a `process_history` hook returned `None` instead of them."""
+    if messages is None:
+        raise UserError(
+            'A `process_history` hook returned `None` instead of a list of messages. '
+            'Return the messages, unchanged or rewritten.'
+        )
+    return messages
+
 
 _P = ParamSpec('_P')
 _R = TypeVar('_R')

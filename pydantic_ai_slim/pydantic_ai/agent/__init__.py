@@ -6048,10 +6048,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 await stack.enter_async_context(self.model._run_scope())  # pyright: ignore[reportPrivateUsage]
 
             async def _finalize_result(result: AgentRunResult[Any]) -> None:
-                if result is None:
-                    raise exceptions.UserError(
-                        'An `after_run` hook returned None instead of an `AgentRunResult`. Return an `AgentRunResult`.'
-                    )
+                result = _utils.validate_agent_run_result(result)
                 self.usage_limits.check_cost(result.usage)
                 # A first-party cancellation request remains terminal even if a hook consumed the
                 # task's cancellation counter (past the helper's `raise_if_cancelling` backstop).

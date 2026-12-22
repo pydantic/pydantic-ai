@@ -398,9 +398,9 @@ async def _process_history_held(
     """
     held = _held_to_ceiling(ctx, 'process_history')
     if held is None:
-        return await capability.process_history(ctx, messages)
+        return _utils.validate_message_history(await capability.process_history(ctx, messages))
     snapshot = snapshot_messages(messages)
-    processed = await capability.process_history(ctx, messages)
+    processed = _utils.validate_message_history(await capability.process_history(ctx, messages))
     hold_added_messages(processed, snapshot, *held)
     return processed
 
