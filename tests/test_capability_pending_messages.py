@@ -3866,11 +3866,11 @@ async def test_content_held_at_a_deferred_tool_pause_is_not_recorded_again():
 
 async def test_text_shaped_like_a_capability_id_is_compared_as_written():
     """Only capability ids lose their per-instance suffix: content that looks like one must match exactly."""
-    history = await _failed_run_history(content='<job:abc>')
-    owner = _WakeUpOwner(content='<job:def>')
+    history = await _failed_run_history(content='<job:abc123>')
+    owner = _WakeUpOwner(content='<job:def456>')
     result = await Agent(TestModel(), capabilities=[owner]).run(message_history=history)
 
-    assert [part.content for part in _wake_ups(result.all_messages())] == ['<job:abc>', '<job:def>']
+    assert [part.content for part in _wake_ups(result.all_messages())] == ['<job:abc123>', '<job:def456>']
     assert [event.already_in_history for event in owner.events] == [False]
 
 
