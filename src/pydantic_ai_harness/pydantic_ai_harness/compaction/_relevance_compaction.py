@@ -423,7 +423,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         """The judgements of *steps*, with what judging cost checked against the run's limits."""
         # A dynamic system prompt that a later step replaced or withdrew no longer applies, so the judge isn't shown
         # it as one that does. One message for each of *messages*, so the steps index it too.
-        shown = drop_replaced_context_prompts(list(messages), history=messages)
+        shown = drop_replaced_context_prompts(messages, history=messages)
         judged = await self._judge_steps(
             ctx,
             _clamp_middle(self._task(messages, focus), self.judge_context_tokens),

@@ -125,6 +125,7 @@ from pydantic_ai_harness.compaction import (
     FallbackCompaction,
     LimitWarningPart,
     PinnedPart,
+    RelevanceCompaction,
     ResetCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
@@ -6347,6 +6348,52 @@ async def test_the_summarizer_isnt_shown_a_dynamic_system_prompt_a_kept_one_repl
     [prompt] = prompts
     assert 'more' in prompt
     assert 'French' not in prompt
+
+
+async def test_the_relevance_judge_and_summarizer_arent_shown_a_dynamic_system_prompt_a_kept_one_replaced() -> None:
+    """Neither the judge, which reads one step at a time, nor the summarizer of the steps it reduces is shown it."""
+    judge_prompts: list[str] = []
+    summary_prompts: list[str] = []
+
+    def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        judge_prompts.append(
+            '\n'.join(
+                _part_text(part)
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, UserPromptPart)
+            )
+        )
+        arguments = {'needed_verbatim': 0.05, 'still_matters': 0.9}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, arguments)])
+
+    history: list[ModelMessage] = [
+        _user('start'),
+        _assistant('x'),
+        ModelRequest(
+            parts=[SystemPromptPart('Answer in French.', context_id='system_prompt:lang'), UserPromptPart('more')]
+        ),
+        _assistant('y'),
+        _user('go'),
+        _assistant('z'),
+        ModelRequest(
+            parts=[SystemPromptPart('Answer in Dutch.', context_id='system_prompt:lang'), UserPromptPart('last')]
+        ),
+    ]
+    compaction = RelevanceCompaction(
+        FunctionModel(judge),
+        target_tokens=1,
+        keep_tokens=1,
+        summarizer=SummarizingCompaction(model=_recording_summarizer(summary_prompts)),
+    )
+
+    await compacted(compaction, history)
+
+    assert judge_prompts and all('French' not in prompt for prompt in judge_prompts)
+    [summary_prompt] = summary_prompts
+    assert 'more' in summary_prompt
+    assert 'French' not in summary_prompt
 
 
 def _recording_streaming_summarizer(prompts: list[str]) -> FunctionModel:

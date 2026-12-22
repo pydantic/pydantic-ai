@@ -283,7 +283,7 @@ def _replaced_context_prompts(messages: Sequence[ModelMessage]) -> set[int]:
 
 
 def drop_replaced_context_prompts(
-    messages: list[ModelMessage], *, history: Sequence[ModelMessage]
+    messages: Sequence[ModelMessage], *, history: Sequence[ModelMessage]
 ) -> list[ModelMessage]:
     """*messages*, a part of *history*, without the `context_id` system prompts no longer in effect in *history*.
 
