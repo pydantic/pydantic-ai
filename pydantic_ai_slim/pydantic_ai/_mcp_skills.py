@@ -34,7 +34,7 @@ from .toolsets import FunctionToolset
 
 if TYPE_CHECKING:
     import yaml
-    from fastmcp.skills import Skill, SkillResource, SkillsClientExtension
+    from fastmcp.skills import MCPSkill, SkillResource, SkillsClientExtension
 
     from .messages import Authority
 
@@ -139,7 +139,7 @@ class _Server:
     id: str
     """The `MCP` capability's id, which tells the model which server a skill came from, as SEP-2640 requires."""
     toolset: MCPToolset[Any]
-    skills: dict[str, Skill]
+    skills: dict[str, MCPSkill]
 
     async def read(self, capability_id: str, path: str) -> str | messages.BinaryContent:
         """A file of a listed skill, checked against the skill's listing.
@@ -230,7 +230,7 @@ class _MCPSkill(AbstractCapability[Any]):
         return lambda: self.instructions
 
 
-def _listed_file(skill: Skill, path: str) -> SkillResource:
+def _listed_file(skill: MCPSkill, path: str) -> SkillResource:
     """The skill's listing of `path`, with the size and digest the file must have."""
     assert isinstance(skill.resources, list)  # `_Server.read` asks only for a skill that lists its files.
     root = skill.uri.removesuffix('SKILL.md')

@@ -5,6 +5,7 @@ These tests start a local Temporal dev server via `WorkflowEnvironment.start_loc
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from datetime import timedelta
@@ -29,13 +30,22 @@ except ImportError:  # pragma: lax no cover
 
 from pydantic_ai import Agent, Tool
 from pydantic_ai.capabilities import DynamicCapability, SetToolMetadata
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.permissions import PermissionRule, Permissions
 from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, TaskControl
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.sub_agents._background import (
     WORKER_CALLS,
     EventKinds,
@@ -1085,6 +1095,101 @@ async def test_background_task_survives_replay(
     history = await client.get_workflow_handle(workflow_id).fetch_history()
     replay = await Replayer(
         workflows=[workflow_type],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+        debug_mode=True,
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+_fast_finished = asyncio.Event()
+
+
+async def _slow_child(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    # Settles only after `fast`, which the model delegates to after it.
+    await asyncio.wait_for(_fast_finished.wait(), READINESS_WAIT_TIMEOUT)
+    return ModelResponse(parts=[TextPart('slow result')])
+
+
+async def _fast_child(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _fast_finished.set()
+    return ModelResponse(parts=[TextPart('fast result')])
+
+
+def _two_background_delegations(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Delegate to `slow`, then `fast`, in one response; once both report, answer with the order they arrived in."""
+    reports = [
+        name
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+        for name in ('slow', 'fast')
+        if f'{name} result' in str(part.content)
+    ]
+    if len(reports) == 2:
+        return ModelResponse(parts=[TextPart(','.join(reports))])
+    if len(messages) > 1:
+        return ModelResponse(parts=[TextPart('Waiting for the reports.')])
+    return ModelResponse(
+        parts=[
+            ToolCallPart('delegate_task', {'agent_name': name, 'task': 'Work on it', 'background': True})
+            for name in ('slow', 'fast')
+        ]
+    )
+
+
+ordered_reports_agent = Agent(
+    FunctionModel(_two_background_delegations),
+    name='ordered_reports_agent',
+    deps_type=type(None),
+    capabilities=[
+        SubAgents[None](
+            agents=[
+                SubAgent(Agent(FunctionModel(_slow_child), name='slow')),
+                SubAgent(Agent(FunctionModel(_fast_child), name='fast')),
+            ],
+            task_control=TaskControl(),
+        ),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class OrderedReportsWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await ordered_reports_agent.run(prompt)).output
+
+
+async def test_background_reports_keep_call_order_and_replay(client: Client) -> None:
+    """Two background tasks from one response report in the order the model called them, though the second settles
+    first, and the workflow replays from its history."""
+    global _fast_finished
+    _fast_finished = asyncio.Event()
+    workflow_id = 'test_subagents_temporal_ordered_reports'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[OrderedReportsWorkflow],
+        plugins=[AgentPlugin(ordered_reports_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+        max_cached_workflows=0,
+        debug_mode=True,
+    ):
+        output = await client.execute_workflow(
+            OrderedReportsWorkflow.run,
+            'Delegate both',
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+    assert output == 'slow,fast'
+
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    replay = await Replayer(
+        workflows=[OrderedReportsWorkflow],
         plugins=[PydanticAIPlugin()],
         workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
         debug_mode=True,

@@ -21,7 +21,10 @@ Choose by the session's model family, not by the harness.
 |---|---|---|
 | Claude | latest Opus | latest Haiku |
 | GPT | latest Sol | latest Luna |
+| Gemini | latest Neon | latest Helium |
 | Other | session's model | session's model |
+
+For Gemini, reserve Carbon for ad-hoc deep review (design, security, or repo optimization) and conceiving new features or areas, not the routine PR loop.
 
 Start sessions that drive a PR on the strong tier.
 Use the light tier for the metadata check and, when your environment provides it, local `/review-branch` runs.

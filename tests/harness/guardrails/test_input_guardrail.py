@@ -50,6 +50,7 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UnknownCapabilityPart,
     UserPromptPart,
     sanitize_messages,
 )
@@ -822,6 +823,79 @@ class TestInputGuardrailRedaction:
 
         assert seen_prompts == ['the secret task']
         assert task.content == '[redacted]'
+
+    async def test_delegated_messages_loaded_before_sub_agents_is_imported_are_screened(self):
+        """A history loaded before `sub_agents` is imported holds the delegating agent's messages as unknown parts.
+
+        The model is still sent their text, so the guard screens them as the messages they were stored as, and its
+        redaction reaches the run's history.
+        """
+        seen_prompts: list[str] = []
+        sent: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            seen_prompts.append(prompt)
+            return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(str(messages))
+            return ModelResponse(parts=[TextPart(content='ok')])
+
+        agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[InputGuardrail(guard=guard)])
+        source = ModelSource('agent that delegated your task to you')
+
+        def loaded(part: ParentMessagePart) -> UnknownCapabilityPart:
+            return UnknownCapabilityPart(
+                content=part.content,
+                source=part.source,
+                kind=part.kind,
+                rendering=part.rendering,
+                timestamp=part.timestamp,
+                record_id=part.record_id,
+            )
+
+        task = loaded(ParentMessagePart(content='the task', source=source))
+        steering = loaded(ParentMessagePart(content='also the secret', source=source))
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[task]),
+            ModelResponse(parts=[TextPart('working')]),
+            ModelRequest(parts=[steering]),
+        ]
+
+        result = await agent.run(None, message_history=history)
+
+        assert seen_prompts == ['the task', 'also the secret']
+        assert 'also the secret' not in sent[0]
+        stored = [
+            part
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ParentMessagePart | UnknownCapabilityPart)
+        ]
+        assert [(type(part), part.record_id) for part in stored] == [
+            (ParentMessagePart, task.record_id),
+            (ParentMessagePart, steering.record_id),
+        ]
+        assert [part.content for part in stored if isinstance(part, ParentMessagePart)] == ['the task', '[redacted]']
+
+    @pytest.mark.parametrize(
+        ('content', 'data'),
+        [pytest.param(['the task'], None, id='not-text'), pytest.param('the task', {'x': 1}, id='typed-fields')],
+    )
+    async def test_an_unknown_part_of_the_delegated_message_kind_that_wasnt_stored_from_one_is_refused(
+        self, content: str | list[str], data: dict[str, int] | None
+    ):
+        """A part stored under the delegating agent's kind with content that isn't text, or typed fields, isn't one."""
+        _, model = _recording_model()
+        agent = Agent(model, capabilities=[InputGuardrail(guard=lambda _: GuardrailResult.allow())])
+        task = ParentMessagePart(content='the task', source=ModelSource('agent that delegated your task to you'))
+        part = UnknownCapabilityPart(
+            content=content, data=data, source=task.source, kind=task.kind, rendering=task.rendering
+        )
+
+        with pytest.raises(UserError, match=r"can't screen the 'subagents\.parent_message' part"):
+            await agent.run(None, message_history=[ModelRequest(parts=[part])])
 
     async def test_a_sub_agent_resumed_from_history_screens_its_task_and_each_message_sent_to_it_once(self):
         """A steering message after the task is the delegating agent's too, so the guard screens both, once each."""

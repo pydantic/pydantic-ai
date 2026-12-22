@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Iterator
@@ -562,9 +563,15 @@ async def test_git_is_asked_only_for_what_a_session_scope_can_show(repo: Path, m
     asked: list[str] = []
     git, run_git = changes_module.git, changes_module.run_git
 
-    async def spy_git(workspace: Path, *args: str, input: bytes | None = None, timeout: float | None = None) -> str:
+    async def spy_git(
+        workspace: Path,
+        *args: str,
+        input: bytes | None = None,
+        index: Path | None = None,
+        timeout: float | None = None,
+    ) -> str:
         asked.append(args[0])
-        return await git(workspace, *args, input=input, timeout=timeout)
+        return await git(workspace, *args, input=input, index=index, timeout=timeout)
 
     async def spy_run_git(
         workspace: Path, *args: str, input: bytes | None = None, timeout: float | None = None
@@ -597,3 +604,42 @@ def test_windows_paths_are_shown_relative_to_their_workspace() -> None:
     assert shown('c:/users/ME/repo/c.py', workspace) == 'c.py'
     assert shown(r'D:\elsewhere\d.py', workspace) == 'D:/elsewhere/d.py'
     assert shown('src/../../out.py', PurePosixPath('/repo')) == '/out.py'
+
+
+@pytest.mark.parametrize(
+    'flags',
+    [('--assume-unchanged',), ('--skip-worktree',), ('--assume-unchanged', '--skip-worktree')],
+    ids=['assume-unchanged', 'skip-worktree', 'both'],
+)
+async def test_git_update_index_flags_do_not_hide_edits_from_any_scope(repo: Path, flags: tuple[str, ...]) -> None:
+    """Absent sparse paths keep `skip-worktree`, even under a file or a symlink loop; the real index is untouched."""
+    for folder in ('sub', 'gone', 'loop'):
+        (repo / folder).mkdir()
+        (repo / folder / 'nested.py').write_text('x = 1\n')
+    git(repo, 'add', 'sub/nested.py', 'gone/nested.py', 'loop/nested.py')
+    git(repo, 'commit', '-q', '-m', 'add nested')
+    git(repo, 'switch', '-q', '-c', 'feature')
+    git(repo, 'update-index', '--skip-worktree', 'b.py', 'gone/nested.py', 'loop/nested.py')
+    (repo / 'b.py').unlink()
+    shutil.rmtree(repo / 'gone')
+    (repo / 'gone').write_text('not a folder\n')
+    shutil.rmtree(repo / 'loop')
+    (repo / 'loop').symlink_to('loop')
+    (repo / '.git' / 'info' / 'exclude').write_text('gone\nloop\n')
+
+    history = History()
+    history.turn('edit via shell', at=datetime.now(UTC) - timedelta(seconds=5))
+    for flag in flags:
+        git(repo, 'update-index', flag, 'a.py')
+    (repo / 'a.py').write_text('def a():\n    return 999\n')
+    index_before = (repo / '.git' / 'index').read_bytes()
+
+    for scope in ('turn', 'session', 'uncommitted', 'branch'):
+        found = await session_changes(history.messages, repo, scope=scope)
+        assert found.note is None
+        assert [change.path for change in found.files] == ['a.py'], f'{scope} missed flagged edit'
+
+    sub_uncommitted = await session_changes(history.messages, repo / 'sub', scope='uncommitted')
+    assert sub_uncommitted.note is None
+    assert [change.path for change in sub_uncommitted.files] == ['a.py']
+    assert (repo / '.git' / 'index').read_bytes() == index_before

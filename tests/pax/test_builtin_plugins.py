@@ -49,6 +49,7 @@ from tests.pax.test_coder_plugin import _ReportedInput  # pyright: ignore[report
 
 CURATED = {
     'coder',
+    'freehand',
     'ask_user',
     'repo_context',
     'compaction',
@@ -96,6 +97,7 @@ OPT_IN = {
     'aoe',
     'browser',
     'day_ai',
+    'freehand',
     'github',
     'google_workspace',
     'grain',

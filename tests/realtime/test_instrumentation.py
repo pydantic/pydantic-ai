@@ -56,6 +56,7 @@ from pydantic_ai.messages import (
     PartStartEvent,
     SpeechPart,
     StatePart,
+    SystemPromptPart,
     TextPart,
     ToolCallPart,
     ToolResultSource,
@@ -106,6 +107,13 @@ with try_import() as elevenlabs_agents_installed:
     from pydantic_ai.realtime.elevenlabs_agents import (
         ElevenLabsAgentsRealtimeModel,
         ElevenLabsAgentsRealtimeModelSettings,
+    )
+
+with try_import() as fishaudio_agents_installed:
+    from pydantic_ai.providers.fishaudio import FishAudioProvider
+    from pydantic_ai.realtime.fishaudio_agents import (
+        FishAudioAgentsRealtimeModel,
+        FishAudioAgentsRealtimeModelSettings,
     )
 
 with try_import() as mcp_installed:
@@ -1097,6 +1105,72 @@ async def test_request_config_keeps_empty_elevenlabs_agents_dynamic_variables() 
     )
 
 
+@pytest.mark.skipif(not fishaudio_agents_installed(), reason='livekit not installed')
+async def test_request_config_filters_fishaudio_agents_settings() -> None:
+    # `fishaudio_agents_llm_extra_body`, `fishaudio_agents_dynamic_variables`, `fishaudio_agents_llm_fallback`,
+    # and `fishaudio_agents_overrides['llm']['fallback']` are excluded from recorded span `model_settings`.
+    settings, exporter = _settings()
+    conn = _Connection([ToolCall(tool_call_id='c1', tool_name='get_weather', args='{"city": "Paris"}'), ResponseDone()])
+    session = RealtimeSession(
+        conn,
+        _ok_runner,
+        instrumentation=settings,
+        model=FishAudioAgentsRealtimeModel('agent_fish', provider=FishAudioProvider(api_key='k')),
+        model_settings=FishAudioAgentsRealtimeModelSettings(
+            fishaudio_agents_language='ja',
+            fishaudio_agents_llm_extra_body={'secret': 'sentinel_body'},
+            fishaudio_agents_dynamic_variables={'token': 'sentinel_var'},
+            fishaudio_agents_llm_fallback={'mode': 'manual', 'models': [{'custom': {'api_key': 'sentinel_key'}}]},
+            fishaudio_agents_overrides={
+                'voice_id': 'v1',
+                'llm': {'temperature': 0.5, 'fallback': {'mode': 'manual', 'models': [{'api_key': 'sentinel_raw'}]}},
+            },
+        ),
+    )
+    async with session:
+        _ = [e async for e in session]
+
+    spans = exporter.get_finished_spans()
+    for span in spans:
+        dumped = json.dumps(dict(span.attributes or {}))
+        assert 'sentinel' not in dumped
+        for event in span.events:
+            assert 'sentinel' not in json.dumps(dict(event.attributes or {}))
+    session_attributes = {s.name: s for s in spans}['invoke_agent agent'].attributes
+    assert session_attributes is not None
+    assert json.loads(str(session_attributes['model_settings'])) == snapshot(
+        {
+            'fishaudio_agents_language': 'ja',
+            'fishaudio_agents_overrides': {'voice_id': 'v1', 'llm': {'temperature': 0.5}},
+        }
+    )
+
+
+@pytest.mark.skipif(not fishaudio_agents_installed(), reason='livekit not installed')
+async def test_request_config_omits_filtered_out_fishaudio_agents_settings() -> None:
+    settings, exporter = _settings()
+    session = RealtimeSession(
+        _Connection([ResponseDone()]),
+        _ok_runner,
+        instrumentation=settings,
+        model=FishAudioAgentsRealtimeModel('agent_fish', provider=FishAudioProvider(api_key='k')),
+        model_settings=FishAudioAgentsRealtimeModelSettings(
+            fishaudio_agents_llm_extra_body={'x': 'sentinel'},
+            fishaudio_agents_dynamic_variables={'y': 'sentinel'},
+            fishaudio_agents_overrides={'llm': {'fallback': {'api_key': 'sentinel'}}},
+        ),
+    )
+    async with session:
+        _ = [e async for e in session]
+
+    spans = exporter.get_finished_spans()
+    assert spans
+    for span in spans:
+        attributes = dict(span.attributes or {})
+        assert 'model_settings' not in attributes
+        assert 'sentinel' not in json.dumps(attributes)
+
+
 async def test_session_span_records_lifecycle_spans() -> None:
     # Barge-ins and turn boundaries have no span of their own, so they surface as zero-duration child
     # spans under the session span, making the stream's progression visible. Names are lowercase;
@@ -1704,7 +1778,7 @@ async def test_session_span_includes_resolved_run_attributes() -> None:
     ]
 
 
-async def test_session_span_marks_seeded_history_boundary() -> None:
+async def test_session_span_index_unchanged_for_single_part_seed() -> None:
     # A session seeded with `message_history=` includes the seeded messages in
     # `pydantic_ai.all_messages` and marks where this session's own messages begin with
     # `pydantic_ai.new_message_index`, exactly like a classic run given `message_history=`.
@@ -1725,6 +1799,28 @@ async def test_session_span_marks_seeded_history_boundary() -> None:
     all_messages = json.loads(str(sess.attributes['pydantic_ai.all_messages']))
     assert [m['role'] for m in all_messages] == ['user', 'assistant', 'user']
     assert all_messages[2]['parts'] == [{'type': 'text', 'content': 'and now?'}]
+
+
+async def test_session_span_index_counts_converted_entries_with_multi_part_seed() -> None:
+    # A seeded `ModelRequest` holding several role groups converts to several OTEL entries, so the
+    # span's `pydantic_ai.new_message_index` counts converted seed entries, not seeded messages.
+    settings, exporter = _settings()
+    conn = _Connection([InputTranscript(text='and now?', is_final=True), ResponseDone()])
+    seeded: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart(content='be helpful'), UserPromptPart(content='earlier question')]),
+        ModelResponse(parts=[TextPart(content='earlier answer')]),
+    ]
+    session = RealtimeSession(
+        conn, _ok_runner, instrumentation=settings, model_name='gpt-realtime', message_history=seeded
+    )
+    _ = await collect_events(session)
+
+    sess = next(s for s in exporter.get_finished_spans() if s.name == 'invoke_agent agent')
+    assert sess.attributes is not None
+    assert sess.attributes['pydantic_ai.new_message_index'] == 3
+    all_messages = json.loads(str(sess.attributes['pydantic_ai.all_messages']))
+    assert [m['role'] for m in all_messages] == ['system', 'user', 'assistant', 'user']
+    assert all_messages[3]['parts'] == [{'type': 'text', 'content': 'and now?'}]
 
 
 async def test_include_content_false_redacts_transcript_messages() -> None:

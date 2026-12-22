@@ -1562,12 +1562,12 @@ async def test_a_servers_file_shaped_result_reaches_the_model_as_data():
 
 
 async def test_tool_calls_limit_counts_the_bridge_call_and_the_servers_call():
-    """As with `run_code` and the calls its code makes, both count, and the limit is checked before the server's tool runs."""
+    """As with `run_code` and the calls its code makes, both count, and the limit is checked before either runs."""
     observer = Observer()
     agent, _ = bridged_run(observer)
     with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 1'):
         await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=1))
-    assert [name for name, _ in observer.seen] == ['call_mcp_46b42b42_tool']
+    assert observer.seen == []
 
     agent, _ = bridged_run()
     result = await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=2))
@@ -1608,7 +1608,7 @@ async def test_a_returned_server_call_counts_once_while_its_after_hooks_run():
 
 
 async def test_bridge_calls_made_together_count_toward_tool_calls_limit_before_their_server_calls_run():
-    """Each pending bridge call holds its own and its server call's place, so a limit of 3 admits one server call of two."""
+    """Each bridge call counts with its server call before either runs, so a limit of 3 runs neither of two."""
     observer = Observer()
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1625,7 +1625,7 @@ async def test_bridge_calls_made_together_count_toward_tool_calls_limit_before_t
     agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=capabilities)
     with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 3'):
         await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=3))
-    assert [name for name, _ in observer.seen].count('add') == 1
+    assert observer.seen == []
 
 
 async def test_a_prebuilt_toolset_without_an_id_is_gated_under_the_capabilitys_id():
@@ -1744,6 +1744,60 @@ async def test_a_gate_call_beside_another_call_counts_it_toward_tool_calls_limit
     with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 2'):
         await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=2))
     assert 'add' not in [name for name, _ in observer.seen]
+
+
+def gated_lookup_beside_note(ran: list[str], *, with_note: bool) -> Agent[None, str]:
+    """An agent whose model calls `note`, if `with_note`, then a `'user'` toolset's `lookup` through its gate tool.
+
+    Not a VCR test: what's checked is how the run counts a response's calls against `tool_calls_limit`, not a
+    provider's behavior, so a `FunctionModel` sends the exact batch.
+    """
+
+    def lookup() -> str:
+        ran.append('lookup')
+        return 'found'
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('Done.')])
+        gate = f'call_toolset_{hashlib.sha256(b"x").hexdigest()[:8]}_tool'
+        parts = [ToolCallPart(gate, {'tool_name': 'lookup', 'args_json': '{}'}, tool_call_id='gate')]
+        if with_note:
+            parts.insert(0, ToolCallPart('note', {}, tool_call_id='note'))
+        return ModelResponse(parts=parts)
+
+    toolset = DefinitionAuthorityToolset(FunctionToolset([lookup], id='x'), authority='user')
+    agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), toolsets=[toolset])
+
+    @agent.tool_plain
+    def note() -> str:
+        ran.append('note')
+        return 'noted'
+
+    return agent
+
+
+async def test_a_batch_whose_gate_call_would_exceed_tool_calls_limit_runs_none_of_its_calls():
+    """A gate call counts as two in its batch's check, so the batch is refused before its other call runs.
+
+    The calls run one at a time, `note` first, so a check that counted the gate call once would let `note` run.
+    """
+    ran: list[str] = []
+    agent = gated_lookup_beside_note(ran, with_note=True)
+    with Agent.parallel_tool_call_execution_mode('sequential'):
+        with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 2'):
+            await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=2))
+    assert ran == []
+
+
+@pytest.mark.parametrize(('with_note', 'limit'), [(True, 3), (False, 2)])
+async def test_a_batch_with_a_gate_call_that_fits_tool_calls_limit_runs(with_note: bool, limit: int):
+    """A batch whose gate call, gated call and other calls exactly fit the limit runs them all."""
+    ran: list[str] = []
+    agent = gated_lookup_beside_note(ran, with_note=with_note)
+    result = await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=limit))
+    assert sorted(ran) == (['lookup', 'note'] if with_note else ['lookup'])
+    assert result.usage.tool_calls == limit
 
 
 def gate_beside(look: Callable[[RunContext[None]], Awaitable[object]]) -> Agent[None, str]:

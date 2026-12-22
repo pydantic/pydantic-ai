@@ -12,7 +12,7 @@ import sys
 from collections.abc import Callable
 from contextlib import AsyncExitStack
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -36,11 +36,12 @@ from ._inline_snapshot import snapshot
 from .conftest import Instrumented, IsStr, try_import
 from .restart_replay import assert_restart_reproduces_every_request
 
+if TYPE_CHECKING:
+    from fastmcp.skills import MCPSkill
+
 with try_import() as imports_successful:
     from fastmcp import FastMCP
-    from fastmcp.server.providers.skills import SkillsDirectoryProvider
-    from fastmcp.skills import Skill, SkillFrontmatter
-    from fastmcp.skills.extension import SkillsExtension
+    from fastmcp.skills import SkillFrontmatter
     from mcp.types import BlobResourceContents, TextResourceContents
 
     from pydantic_ai import _mcp_compat
@@ -84,16 +85,26 @@ def skills_dir(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def skills_server(provider: SkillsDirectoryProvider) -> FastMCP:
+def skills_server(root: Path, *, reload: bool = False) -> FastMCP:
     server = FastMCP('docs')
-    server.add_provider(provider)
-    server.add_extension(SkillsExtension(providers=[provider]))
+    try:
+        from fastmcp.skills.provider import SkillsDirectoryProvider
+    except ImportError:  # pragma: lax no cover
+        # FastMCP 4.1.x (such as the lowest-versions CI job) has the older provider and explicit extension.
+        from fastmcp.server.providers.skills import SkillsDirectoryProvider as LegacySkillsDirectoryProvider
+        from fastmcp.skills.extension import SkillsExtension
+
+        provider = LegacySkillsDirectoryProvider(roots=root, experimental_skills=True)
+        server.add_provider(provider)
+        server.add_extension(SkillsExtension(providers=[provider]))
+    else:
+        server.add_provider(SkillsDirectoryProvider(root, reload=reload))
     return server
 
 
 @pytest.fixture
 def server(skills_dir: Path) -> FastMCP:
-    return skills_server(SkillsDirectoryProvider(roots=skills_dir, experimental_skills=True))
+    return skills_server(skills_dir, reload=True)
 
 
 def load(skill: str = PDF) -> ToolCallPart:
@@ -388,8 +399,8 @@ async def test_skill_md_against_its_listing(
     assert isinstance(toolset, MCPToolset)
     list_skills, read_resource = toolset.client.list_skills, toolset.client.read_resource
 
-    async def list_other_skills() -> list[Skill]:
-        entries: list[Skill] = []
+    async def list_other_skills() -> list[MCPSkill]:
+        entries: list[MCPSkill] = []
         for entry in await list_skills():
             if entry.uri.endswith('pdf-processing/SKILL.md'):
                 assert isinstance(entry.resources, list)
@@ -419,13 +430,15 @@ async def test_frontmatter_is_read_as_a_fastmcp_server_lists_it(tmp_path: Path):
     skill_md = SKILL_MD.replace('description:', 'internal: yes\nbuild: 0755\ndescription:')
     (tmp_path / 'pdf-processing').mkdir()
     (tmp_path / 'pdf-processing' / 'SKILL.md').write_text(skill_md)
-    server = skills_server(SkillsDirectoryProvider(roots=tmp_path, experimental_skills=True))
+    server = skills_server(tmp_path)
     capability = MCP(local=server, id='docs', include_skills=True)
     result = await Agent(FunctionModel(calls_then_text(load())), capabilities=[capability]).run('Go.')
     assert skill_instructions(result.all_messages()) == [ORIGIN + skill_md.removesuffix('\n')]
 
 
-def with_listing(capability: MCP, extra: Callable[[list[Skill]], list[Skill]], monkeypatch: pytest.MonkeyPatch) -> None:
+def with_listing(
+    capability: MCP, extra: Callable[[list[MCPSkill]], list[MCPSkill]], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Make the server's listing the one `extra` returns from what it lists.
 
     A unit-level patch: a FastMCP server lists its skills' files with digests, and builds their URIs from folder
@@ -435,7 +448,7 @@ def with_listing(capability: MCP, extra: Callable[[list[Skill]], list[Skill]], m
     assert isinstance(toolset, MCPToolset)
     list_skills = toolset.client.list_skills
 
-    async def listing() -> list[Skill]:
+    async def listing() -> list[MCPSkill]:
         return extra(await list_skills())
 
     monkeypatch.setattr(toolset.client, 'list_skills', listing)
@@ -461,7 +474,7 @@ async def test_skill_ids_follow_the_uri_and_dynamic_skills_wait_for_opt_in(
     A "dynamic" skill isn't offered unless `include_skills` asks for it.
     """
 
-    def extra(entries: list[Skill]) -> list[Skill]:
+    def extra(entries: list[MCPSkill]) -> list[MCPSkill]:
         csv = next(entry for entry in entries if entry.frontmatter.name == 'csv-tools')
         uris = ['skill://example.com:8443/csv-tools/SKILL.md', 'skill://Acme_Corp/v1:beta/csv-tools/SKILL.md']
         return [
@@ -489,7 +502,7 @@ async def test_dynamic_skill_files_are_read_from_its_folder(server: FastMCP, mon
     a file the server doesn't have is the server's error.
     """
 
-    def dynamic(entries: list[Skill]) -> list[Skill]:
+    def dynamic(entries: list[MCPSkill]) -> list[MCPSkill]:
         return [entry.model_copy(update={'resources': 'dynamic'}) for entry in entries]
 
     capability = MCP(local=server, id='docs', include_skills={'allow_dynamic': True})
@@ -625,9 +638,7 @@ async def test_reads_share_one_session_per_run(
 
     from pydantic_ai import mcp as mcp_module
 
-    app = skills_server(SkillsDirectoryProvider(roots=skills_dir, experimental_skills=True)).http_app(
-        stateless_http=True, json_response=True
-    )
+    app = skills_server(skills_dir).http_app(stateless_http=True, json_response=True)
     client = httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app))
     build_transport = mcp_module._build_transport  # pyright: ignore[reportPrivateUsage]
 

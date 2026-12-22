@@ -90,6 +90,7 @@ google-realtime = ["pydantic-ai-slim[google-realtime]=={{ version }}"]
 xai-realtime = ["pydantic-ai-slim[xai-realtime]=={{ version }}"]
 elevenlabs-agents-realtime = ["pydantic-ai-slim[elevenlabs-agents-realtime]=={{ version }}"]
 elevenlabs-realtime = ["pydantic-ai-slim[elevenlabs-realtime]=={{ version }}"]
+fishaudio-agents-realtime = ["pydantic-ai-slim[fishaudio-agents-realtime]=={{ version }}"]
 
 [project.urls]
 Homepage = "https://pydantic.dev/docs/ai/"
@@ -108,7 +109,6 @@ pydantic-graph = { workspace = true }
 pydantic-ai-examples = { workspace = true }
 pydantic-ai-harness = { workspace = true }
 pydantic-ai-pax = { workspace = true }
-pydantic-clai2 = { workspace = true }
 
 [tool.uv.workspace]
 members = [
@@ -119,7 +119,6 @@ members = [
     "examples",
     "src/pydantic_ai_harness",
     "src/pydantic_ai_pax",
-    "src/pydantic_clai2",
 ]
 
 [tool.uv]
@@ -246,6 +245,15 @@ pytest-xdist = "2026-12-12T00:00:00Z"
 # TODO(dsfaccini): Remove after 2026-12-23 02:00 UTC, then run `uv lock` and
 # `uv lock --script .github/scripts/pydantic-ai-runner`.
 openai = "2026-12-16T04:00:00Z"
+# fastmcp/fastmcp-slim/fastmcp-tasks 4.2.10 carry the upstream fix for the kept-alive stdio leak
+# behind #15175 (PrefectHQ/fastmcp#6943), and were released on 2026-12-15, inside the 7-day window
+# above. These cutoffs admit 4.2.10 now and leave out later releases. `fastmcp-tasks` is included
+# because it pins `fastmcp-slim` to the same version, so the three move together.
+# TODO(dsfaccini): Remove after 2026-12-22 18:00 UTC, then run `uv lock` and
+# `uv lock --script .github/scripts/pydantic-ai-runner`.
+fastmcp = "2026-12-16T00:00:00Z"
+fastmcp-slim = "2026-12-16T00:00:00Z"
+fastmcp-tasks = "2026-12-16T00:00:00Z"
 
 [dependency-groups]
 dev = [
@@ -285,7 +293,7 @@ dev = [
     # Tests use `FastMCP(...)` in-process servers via fastmcp's server module — the user-facing
     # `[mcp]` extra ships `fastmcp-slim[client]` which lacks server support, so devs need the full
     # `fastmcp` package alongside, tracking the same range as the `[mcp]` extra (#6661).
-    "fastmcp>=3.3.0,<4.2.6",
+    "fastmcp>=3.3.0,!=4.2.6,!=4.2.7,!=4.2.8,!=4.2.9,<5",
     # FastMCP 3 pulls in `beartype` 0.22 (via `py-key-value-aio`), which imports `typing.no_type_check_decorator`
     # (removed in 3.15).
     # Removable once beartype 0.23.0 final is released (tracked in #9455):
@@ -364,7 +372,6 @@ include = [
     "clai/**/*.py",
     "src/pydantic_ai_harness/**/*.py",
     "src/pydantic_ai_pax/**/*.py",
-    "src/pydantic_clai2/**/*.py",
     "tests/**/*.py",
     "docs/**/*.py",
     "scripts/typecheck_changed.py",
@@ -422,6 +429,8 @@ include = [
     ".github/scripts/douwebot_opencode_result.py",
     ".github/scripts/test_douwebot_opencode_run.py",
     ".github/scripts/test_douwebot_opencode_result.py",
+    ".github/scripts/douwebot_secret_guard.py",
+    ".github/scripts/test_douwebot_secret_guard.py",
     ".github/scripts/category_classify_opencode.py",
 ]
 
@@ -456,7 +465,7 @@ ignore = [
 
 [tool.ruff.lint.isort]
 combine-as-imports = true
-known-first-party = ["pydantic_ai", "pydantic_evals", "pydantic_graph", "pydantic_ai_harness", "pydantic_ai_pax", "pydantic_clai2"]
+known-first-party = ["pydantic_ai", "pydantic_evals", "pydantic_graph", "pydantic_ai_harness", "pydantic_ai_pax"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
@@ -539,6 +548,7 @@ quote-style = "single"
 ".github/scripts/test_douwebot_usage_limit.py" = ["D"]
 ".github/scripts/test_douwebot_opencode_run.py" = ["D"]
 ".github/scripts/test_douwebot_opencode_result.py" = ["D"]
+".github/scripts/test_douwebot_secret_guard.py" = ["D"]
 ".github/scripts/test_triage_chain.py" = ["D"]
 "scripts/test_typecheck_changed.py" = ["D"]
 "scripts/test_check_complexity.py" = ["D"]
@@ -584,7 +594,6 @@ include = [
     "clai",
     "src/pydantic_ai_harness",
     "src/pydantic_ai_pax",
-    "src/pydantic_clai2",
     "scripts/typecheck_changed.py",
     "scripts/test_typecheck_changed.py",
     "scripts/_ratchet.py",
@@ -717,6 +726,26 @@ filterwarnings = [
     # TODO: Drop once starlette moves to `anyio.from_thread.BlockingPortal`.
     # https://github.com/Kludex/starlette/issues/3497
     "ignore:The anyio.abc.BlockingPortal alias is deprecated:DeprecationWarning:starlette.testclient",
+    # dbos 3.9.0 still imports the three modules OpenTelemetry 1.46 deprecated (`opentelemetry._logs`, the
+    # OTLP HTTP `_log_exporter` and `opentelemetry.sdk._logs`) when it sets up OTLP logging, so the warnings
+    # fail every test that runs that setup. There is nothing to bump to yet.
+    # TODO: Drop once dbos imports the public `opentelemetry.logs` modules.
+    # https://github.com/pydantic/pydantic-ai/issues/19123
+    "ignore:The opentelemetry(\\._logs|\\.exporter\\.otlp\\.proto\\.http\\._log_exporter|\\.sdk\\._logs) module is deprecated:DeprecationWarning:dbos._logger",
+    # temporalio 1.38.0 still imports the `opentelemetry._logs` module that `opentelemetry-api` 1.46 deprecated,
+    # so the warning fires at import time and fails every test module that imports it. There is nothing to
+    # bump to yet.
+    # TODO: Drop once temporalio imports `opentelemetry.logs`.
+    # https://github.com/pydantic/pydantic-ai/issues/19123
+    # https://github.com/temporalio/sdk-python/issues/2305
+    "ignore:The opentelemetry\\._logs module is deprecated:DeprecationWarning:temporalio.contrib.opentelemetry._logger_provider",
+    # pydantic-monty 1.7.0 still imports the `opentelemetry._logs` module that `opentelemetry-api` 1.46 deprecated,
+    # so the warning fires when `instrument_telemetry` runs and fails every test that enables telemetry. There
+    # is nothing to bump to yet.
+    # TODO: Drop once pydantic-monty imports `opentelemetry.logs`.
+    # https://github.com/pydantic/pydantic-ai/issues/19123
+    # https://github.com/pydantic/monty/issues/1714
+    "ignore:The opentelemetry\\._logs module is deprecated:DeprecationWarning:pydantic_monty",
 ]
 
 # https://coverage.readthedocs.io/en/latest/config.html#run
