@@ -2051,6 +2051,7 @@ POLICY: dict[type, Fields | Dropped] = {
             'cache_audio_read_tokens': _CONVERSATION,
             'output_audio_tokens': _CONVERSATION,
             'audio_seconds': _CONVERSATION,
+            'input_characters': _CONVERSATION,
             'details': _CONVERSATION,
             'cost': _CONVERSATION,
         }

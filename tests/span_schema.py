@@ -75,6 +75,12 @@ SPAN_SCHEMA_EXEMPTIONS: dict[tuple[str, str], Exempt | SetOnSuccess] = {
     ('transcription', 'transcript'): SetOnSuccess(
         'Set from the result with `include_content`, which a failed transcription does not have.'
     ),
+    ('speech_generation', 'speech.audio_bytes'): SetOnSuccess(
+        'Set from the result, which a failed speech generation does not have.'
+    ),
+    ('speech_generation', 'speech.timestamp_count'): SetOnSuccess(
+        'Set from the result, which a failed speech generation does not have.'
+    ),
     ('image_generation', 'image_count'): Exempt(
         'Set from the result when generation finishes, so a failed generation leaves it out, as does the span '
         '`test_instrumentation_records_complete_response_metrics` opens and never finishes.'
