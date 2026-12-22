@@ -68,7 +68,7 @@ def _context_responses(sim: Simulation, violation: InvariantViolation) -> list[T
     return [response for response in found if response is not None]
 
 
-ALL = frozenset({'openai', 'azure', 'xai', 'elevenlabs', 'gemini', 'gpt-live', 'elevenlabs-agents'})
+ALL = frozenset({'openai', 'azure', 'xai', 'elevenlabs', 'gemini', 'gpt-live', 'elevenlabs-agents', 'fishaudio-agents'})
 OPENAI_PROTOCOL = frozenset({'openai', 'azure', 'xai', 'elevenlabs'})
 GEMINI = frozenset({'gemini'})
 
@@ -160,10 +160,10 @@ def _sent_before_reply_content(sim: Simulation, violation: InvariantViolation) -
 UNACKNOWLEDGED_INPUT_PLACED_AFTER_THE_REPLY = Finding(
     id='SIM-39',
     title=(
-        'Gemini Live, GPT-Live, and ElevenLabs Agents neither acknowledge an input nor say when a response starts, so '
-        "an input that asks for no reply (context, an image), sent before any of a reply's content arrived, is placed "
-        'by what the client knew when it sent it: after the reply it owed, before one it had no word of yet, where '
-        'the server may have had it the other way around'
+        'Gemini Live, GPT-Live, ElevenLabs Agents, and Fish Audio Agents neither acknowledge an input nor say when a '
+        "response starts, so an input that asks for no reply (context, an image), sent before any of a reply's "
+        'content arrived, is placed by what the client knew when it sent it: after the reply it owed, before one '
+        'it had no word of yet, where the server may have had it the other way around'
     ),
     tracked_by=(
         "the inferred lifecycle's documented inference (`_inferred_lifecycle.py`): an input sent while the model "
@@ -171,7 +171,7 @@ UNACKNOWLEDGED_INPUT_PLACED_AFTER_THE_REPLY = Finding(
     ),
     evidence='simulated',
     codes=frozenset({'history.order'}),
-    providers=GEMINI | {'gpt-live', 'elevenlabs-agents'},
+    providers=GEMINI | {'gpt-live', 'elevenlabs-agents', 'fishaudio-agents'},
     matches=_sent_before_reply_content,
     accepted=True,
 )
@@ -218,8 +218,8 @@ RESERVATION_TAKEN_BY_OTHER_RESPONSE = Finding(
         'where the provider gives no signal, a response it started before an input arrived, but that the client '
         "hadn't read yet, is taken for that input's reply, so `wait_for_reply()` returns when it ends: on a Gemini "
         'native-audio model (which finishes its reply rather than cutting it off for the input), on Vertex '
-        "`gemini-live-2.5-flash` (which cuts it off, but doesn't report speech that could have), and on ElevenLabs "
-        'Agents (fixed where the provider says: the OpenAI protocol asks again for a request server VAD overtook, '
+        "`gemini-live-2.5-flash` (which cuts it off, but doesn't report speech that could have), ElevenLabs Agents, "
+        'and Fish Audio Agents (fixed where the provider says: the OpenAI protocol asks again for a request server VAD overtook, '
         'Gemini 3.x hands an input that cut a reply off to the next, GPT-Live answers text in the reply under way, '
         'and ElevenLabs Agents names the typed turns a reply answers; and, otherwise, on GPT-Live for a delegation the '
         'model starts on its own while a delegated tool round is owed its answer, which the reply that called the '
@@ -228,7 +228,7 @@ RESERVATION_TAKEN_BY_OTHER_RESPONSE = Finding(
     tracked_by='a provider signal that tells which reply answers an input sent as another started',
     evidence='simulated',
     codes=frozenset({'wait.early', 'turn_complete.while_owed'}),
-    providers=frozenset({'gemini', 'elevenlabs-agents'}),
+    providers=frozenset({'gemini', 'elevenlabs-agents', 'fishaudio-agents'}),
     matches=lambda sim, violation: (
         _cut_off_where_speech_is_unreported(sim, violation) or _reply_taken_by_earlier_response(sim, violation)
     ),

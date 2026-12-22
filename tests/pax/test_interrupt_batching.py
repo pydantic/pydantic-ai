@@ -91,7 +91,8 @@ def _queue(live: LivePrompt, *texts: str) -> None:
 
 @asynccontextmanager
 async def _bound_editor(shell: SessionRuntime[None, str]) -> AsyncGenerator[LivePrompt]:
-    async with editor() as (live, _, _):
+    """The editor bound to `shell`, whose turns save to SQLite, so a stalled runner is no hang (#19369)."""
+    async with editor(key_wait_limit=READINESS_WAIT_TIMEOUT) as (live, _, _):
         live.interrupts = shell.interrupts
         live.images = shell.images
         live.commands = shell.commands

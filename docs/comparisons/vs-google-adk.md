@@ -29,7 +29,7 @@ Pydantic AI is one part of a stack: the [Harness SDK](https://pydantic.dev/docs/
 |---|---|---|
 | Multi-agent | Yes | [Sub-agents](https://pydantic.dev/docs/ai/harness/subagents/), [delegation](../multi-agent-applications.md), or [`pydantic-graph`](../graph.md) |
 | Planning | Prompt-level only | [Planning](https://pydantic.dev/docs/ai/harness/planning/) |
-| Skills | Yes (experimental) | [Skills](https://pydantic.dev/docs/ai/harness/skills/) |
+| Skills | [Yes](https://adk.dev/skills/); experimental in TypeScript and Kotlin | [Skills](https://pydantic.dev/docs/ai/harness/skills/) |
 | Memory | Yes | [Memory](https://pydantic.dev/docs/ai/harness/memory/) |
 | Compaction | Yes | [Compaction](../capabilities/compaction.md) |
 | Guardrails | Yes | [Guardrails](https://pydantic.dev/docs/ai/harness/guardrails/) |
@@ -58,3 +58,4 @@ nothing requires an Action.
 
 - [Agent Development Kit overview](https://google.github.io/adk-docs/)
 - [ADK deployment documentation](https://google.github.io/adk-docs/deploy/)
+- [Skills for ADK agents](https://adk.dev/skills/)

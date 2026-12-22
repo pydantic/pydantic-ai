@@ -78,7 +78,7 @@ class RealtimeModelSettings(TypedDict, total=False):
     """The maximum number of tokens to generate per response before stopping.
 
     Supported by: OpenAI, Azure OpenAI, Gemini, and Eleven Realtime. xAI accepts it but ignores it, and
-    OpenAI GPT-Live and ElevenLabs Agents ignore it too.
+    OpenAI GPT-Live, ElevenLabs Agents, and Fish Audio Agents ignore it too.
     """
 
     parallel_tool_calls: bool
@@ -87,9 +87,9 @@ class RealtimeModelSettings(TypedDict, total=False):
     Supported by: OpenAI, Azure OpenAI, Azure AI Voice Live (where `True` leaves the model's default,
     since some models can't call tools in parallel), and OpenAI GPT-Live, where it applies to the
     delegated backend unless `openai_live_delegation` sets its own `parallel_tool_calls`. xAI accepts it
-    but ignores it, and Gemini, Eleven Realtime, and ElevenLabs Agents ignore it too: on those, `False` with
-    function tools emits an [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning], as
-    on a standard model.
+    but ignores it, and Gemini, Eleven Realtime, ElevenLabs Agents, and Fish Audio Agents ignore it too: on
+    those, `False` with function tools emits an
+    [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning], as on a standard model.
     """
 
     async_tool_calls: bool | None
@@ -121,12 +121,15 @@ class RealtimeModelSettings(TypedDict, total=False):
     model free to just speak.
 
     It is applied once, when the session is created, and holds for every response. `'none'` and
-    function-tool allow-lists are enforced on every provider by restricting the tools advertised to the
-    model. Every provider raises [`UserError`][pydantic_ai.exceptions.UserError] before connecting for a
-    choice that forces a tool call (`'required'` or a list of tool names): applied to every response,
-    including the one after a tool result, it would never let the model answer, and Gemini can't express
-    it at all. Use `ToolOrOutput` to restrict the tools instead. ElevenLabs Agents restricts a hosted
-    agent's attached tools through its toggle-gated `tool_ids` conversation override.
+    function-tool allow-lists are enforced on every provider except Fish Audio Agents by restricting the
+    tools advertised to the model. Every provider raises [`UserError`][pydantic_ai.exceptions.UserError]
+    before connecting for a choice that forces a tool call (`'required'` or a list of tool names): applied
+    to every response, including the one after a tool result, it would never let the model answer, and
+    Gemini can't express it at all. Use `ToolOrOutput` to restrict the tools instead. ElevenLabs Agents
+    restricts a hosted agent's attached tools through its toggle-gated `tool_ids` conversation override.
+    Fish Audio Agents has no per-session tool-restriction override, so it raises
+    [`UserError`][pydantic_ai.exceptions.UserError] for `'none'` and for `ToolOrOutput` allow-lists that
+    exclude any registered tool.
 
     Supported by: OpenAI, Azure OpenAI, Gemini, xAI, Eleven Realtime, ElevenLabs Agents, and OpenAI GPT-Live,
     for `'auto'`, `'none'`, and `ToolOrOutput` restrictions.
@@ -140,11 +143,12 @@ class RealtimeModelSettings(TypedDict, total=False):
     `audio_retention` to retain the raw audio instead).
 
     `None` turns transcription off on every provider that can disable it. OpenAI GPT-Live, Eleven Realtime,
-    and ElevenLabs Agents always transcribe, so on them `None` leaves transcription on.
+    ElevenLabs Agents, and Fish Audio Agents always transcribe, so on them `None` leaves transcription on.
     A *pinned* id applies only to the providers that
     transcribe with a separate model, and the others ignore it, as a standard model ignores a tuning knob it
     doesn't support: Gemini transcribes natively (`google_input_transcription` configures its own
-    transcription), and OpenAI GPT-Live, Eleven Realtime, and ElevenLabs Agents transcribe with their own model.
+    transcription), and OpenAI GPT-Live, Eleven Realtime, ElevenLabs Agents, and Fish Audio Agents transcribe
+    with their own model.
 
     Supported by: OpenAI, Azure OpenAI, Gemini (`None` only), and xAI.
     """
@@ -160,10 +164,11 @@ class RealtimeModelSettings(TypedDict, total=False):
     didn't start.
 
     Text is supported by: OpenAI, Azure OpenAI, Vertex AI's half-cascade `gemini-live-2.5-flash`, Gemini's
-    text-only `gemini-robotics-er-*` streaming models, and ElevenLabs Agents (via the hosted agent's
-    toggle-gated `conversation.text_only` override). The other Gemini Live models and xAI always generate
-    audio: read the spoken answer from the transcript on the [`SpeechPart`][pydantic_ai.messages.SpeechPart]
-    instead.
+    text-only `gemini-robotics-er-*` streaming models, ElevenLabs Agents (via the hosted agent's
+    toggle-gated `conversation.text_only` override), and Fish Audio Agents (by skipping microphone
+    publishing and sending `"audio": false` on every `user.message` frame). The other Gemini Live models and
+    xAI always generate audio: read the spoken answer from the transcript on the
+    [`SpeechPart`][pydantic_ai.messages.SpeechPart] instead.
     """
 
     output_speech_timestamps: bool
@@ -217,8 +222,8 @@ class RealtimeModelSettings(TypedDict, total=False):
     settings type (`openai_turn_detection`, `xai_turn_detection`, `google_vad`); when present it fully
     overrides this field.
 
-    OpenAI GPT-Live and ElevenLabs Agents own turn-taking server-side: they ignore the `TurnDetection`
-    knobs, and raise [`UserError`][pydantic_ai.exceptions.UserError] for `False`, as Gemini does.
+    OpenAI GPT-Live, ElevenLabs Agents, and Fish Audio Agents own turn-taking server-side: they ignore the
+    `TurnDetection` knobs, and raise [`UserError`][pydantic_ai.exceptions.UserError] for `False`, as Gemini does.
     """
 
     handshake_timeout: float
@@ -226,9 +231,10 @@ class RealtimeModelSettings(TypedDict, total=False):
 
     On OpenAI, Azure OpenAI, xAI, and Eleven Realtime this bounds the wait for each handshake event; on Gemini it
     bounds opening the socket and waiting for the session setup to complete; on ElevenLabs Agents it bounds the wait
-    for the conversation initiation metadata.
+    for the conversation initiation metadata; on Fish Audio Agents it bounds the LiveKit room join and the wait for
+    the agent participant to join and become ready (capped at 15 s for joining and 8 s for `fish.agent.ready`).
 
-    Supported by: OpenAI, Azure OpenAI, Gemini, xAI, Eleven Realtime, and ElevenLabs Agents.
+    Supported by: OpenAI, Azure OpenAI, Gemini, xAI, Eleven Realtime, ElevenLabs Agents, and Fish Audio Agents.
     """
 
     reconnect: ReconnectPolicy
@@ -245,8 +251,8 @@ class RealtimeModelSettings(TypedDict, total=False):
     resumption would lose the conversation.
 
     Supported by: OpenAI, Azure OpenAI, Gemini, xAI, Eleven Realtime, and OpenAI GPT-Live, which forks a session stored
-    with `openai_live_store=True` and otherwise replays the local history into a new one. ElevenLabs Agents
-    can't resume a conversation, so it ignores a policy with an
+    with `openai_live_store=True` and otherwise replays the local history into a new one. ElevenLabs Agents and
+    Fish Audio Agents can't resume a conversation, so they ignore a policy with an
     [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning], and a drop ends the session.
     """
 
