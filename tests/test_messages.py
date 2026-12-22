@@ -20,6 +20,7 @@ from typing import Annotated, Any, Literal, cast, get_args, get_origin, overload
 
 import pytest
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic.alias_generators import to_camel
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
 
 from pydantic_ai import (
@@ -2324,6 +2325,66 @@ def test_tool_return_aliased_model_keeps_aliases_through_stored_history():
     assert required_reloaded.model_response_str() == required.model_response_str() == '{"orderId":7}'
     assert not isinstance(required_reloaded, RequiredFallbackReturnPart)
     assert required_reloaded.typed_content == {'orderId': 7}
+
+
+@pytest.mark.parametrize('shape', ['camel-metadata', 'bytes-content'])
+def test_tool_return_alias_generator_metadata_and_bytes_keep_aliases(shape: Literal['camel-metadata', 'bytes-content']):
+    """An `alias_generator=to_camel` metadata model and a `bytes`-holding aliased model keep their aliases.
+
+    Not a VCR test: no provider exchange happens, and the claims are about the stored JSON, the typed
+    reload, and the model-facing text, which cassette matching does not assert. Pins the two shapes the
+    recipe in [message history](../docs/message-history.md) closes over besides
+    `test_tool_return_aliased_model_keeps_aliases_through_stored_history`: a metadata model that validates
+    only by its alias ([issue #19052](https://github.com/pydantic/pydantic-ai/issues/19052)), and aliased
+    content holding `bytes` ([issue #19054](https://github.com/pydantic/pydantic-ai/issues/19054)).
+    """
+    if shape == 'camel-metadata':
+
+        class CamelMetadata(BaseModel):
+            model_config = ConfigDict(alias_generator=to_camel, serialize_by_alias=True)
+
+            order_id: int
+            customer_name: str
+
+        metadata = CamelMetadata.model_validate({'orderId': 7, 'customerName': 'Ann'})
+        kind = ToolKind('probe', 'camel-metadata', content=str, metadata=CamelMetadata)
+
+        class CamelMetadataPart(ToolReturnPart[str, CamelMetadata], kind=kind):
+            pass
+
+        part = CamelMetadataPart(tool_name='t', content='hi', tool_call_id='c', metadata=metadata)
+        messages: list[ModelMessage] = [ModelRequest(parts=[part])]
+
+        dumped = ModelMessagesTypeAdapter.dump_json(messages)
+        assert json.loads(dumped)[0]['parts'][0]['metadata'] == {'orderId': 7, 'customerName': 'Ann'}
+
+        loaded = ModelMessagesTypeAdapter.validate_json(dumped)
+        assert message_part(loaded, ToolReturnPart).typed_metadata == metadata
+    else:
+
+        class BytesContent(BaseModel):
+            model_config = ConfigDict(alias_generator=to_camel, serialize_by_alias=True, validate_by_name=True)
+
+            payload_data: bytes
+            order_id: int = 0
+
+        kind = ToolKind('probe', 'bytes-content', content=BytesContent)
+
+        class BytesContentPart(ToolReturnPart[BytesContent], kind=kind):
+            pass
+
+        part = BytesContentPart(
+            tool_name='t', content=BytesContent(payload_data=b'hello\x00world', order_id=7), tool_call_id='c'
+        )
+        messages = [ModelRequest(parts=[part])]
+
+        loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
+        reloaded = message_part(loaded, ToolReturnPart)
+        assert (
+            reloaded.model_response_str()
+            == part.model_response_str()
+            == '{"payloadData":"hello\\u0000world","orderId":7}'
+        )
 
 
 def _dumped_file(item: FileUrl | UploadedFile) -> dict[str, Any]:
