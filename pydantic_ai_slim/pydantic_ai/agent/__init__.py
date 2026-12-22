@@ -482,21 +482,32 @@ class _WrapRunHandoff:
         await self.finalize(_utils.validate_agent_run_result(result))
         self.run_error = None
 
+    def _handle_wrap_exc(self, wrap_exc: BaseException, run_error: BaseException) -> None:
+        if self.handler_errors and wrap_exc is self.handler_errors[-1]:
+            self.run_error = wrap_exc
+        # Set any other error wrap_run raised as the run error's context, and raise the run error.
+        # Skip CancelledError: it's expected cancellation propagation.
+        elif not isinstance(wrap_exc, asyncio.CancelledError) and wrap_exc is not run_error:
+            # Reached when `wrap_run` raises its own error, e.g. one that translates the handler's.
+            run_error.__context__ = wrap_exc  # pragma: lax no cover
+
     async def recover(self, wrap: _utils.ScopedTask[AgentRunResult[Any]], run_error: BaseException) -> None:
         """Await `wrap_run` to see if it recovers from the run error.
 
         `do_run()` re-raises `run_error`; if `wrap_run` catches it and returns a result, recovery succeeds.
         """
         try:
-            await self.finalize_result(await wrap.result())
+            result = await wrap.result()
         except BaseException as wrap_exc:
-            if self.handler_errors and wrap_exc is self.handler_errors[-1]:
-                self.run_error = wrap_exc
-            # Set any other error wrap_run raised as the run error's context, and raise the run error.
-            # Skip CancelledError: it's expected cancellation propagation.
-            elif not isinstance(wrap_exc, asyncio.CancelledError) and wrap_exc is not run_error:
-                # Reached when `wrap_run` raises its own error, e.g. one that translates the handler's.
-                run_error.__context__ = wrap_exc  # pragma: lax no cover
+            self._handle_wrap_exc(wrap_exc, run_error)
+            return
+        # Only a `None` result escapes `recover`: validating here, before `finalize_result`'s own
+        # try, keeps every other finalize failure on the handling above, as before this check.
+        result = _utils.validate_agent_run_result(result)
+        try:
+            await self.finalize_result(result)
+        except BaseException as wrap_exc:
+            self._handle_wrap_exc(wrap_exc, run_error)
 
 
 def _ends_in_suspended_response(messages: Sequence[_messages.ModelMessage]) -> bool:

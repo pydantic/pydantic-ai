@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
+from decimal import Decimal
 from types import NoneType
 from typing import Any, Literal, cast
 
@@ -3220,6 +3221,91 @@ class TestNodeRunHooks:
 
 
 class TestRunErrorHooks:
+    async def test_on_run_error_hook_returns_none_raises_user_error_naming_hook(self):
+        hooks = Hooks()
+
+        @hooks.on.run_error
+        async def return_none(ctx: RunContext[Any], *, error: BaseException) -> AgentRunResult[Any]:
+            return None  # pyright: ignore[reportReturnType]
+
+        def failing_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise RuntimeError('model exploded')
+
+        agent = Agent(FunctionModel(failing_model), capabilities=[hooks])
+
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('hello')
+
+        assert str(exc_info.value) == (
+            'An `after_run`, `wrap_run` or `on_run_error` hook returned `None` instead of an `AgentRunResult`. '
+            'Return an `AgentRunResult`.'
+        )
+
+    async def test_wrap_run_recovers_error_with_none_raises_user_error_naming_hook(self):
+        hooks = Hooks()
+
+        @hooks.on.run
+        async def recover_with_none(ctx: RunContext[Any], *, handler: Any) -> AgentRunResult[Any]:
+            try:
+                return await handler()
+            except RuntimeError:
+                return None  # pyright: ignore[reportReturnType]
+
+        def failing_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise RuntimeError('model exploded')
+
+        agent = Agent(FunctionModel(failing_model), capabilities=[hooks])
+
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('hello')
+
+        assert str(exc_info.value) == (
+            'An `after_run`, `wrap_run` or `on_run_error` hook returned `None` instead of an `AgentRunResult`. '
+            'Return an `AgentRunResult`.'
+        )
+
+    async def test_after_run_none_after_on_run_error_recovery_raises_user_error_naming_hook(self):
+        @dataclass
+        class RecoverThenNoneCap(AbstractCapability[Any]):
+            async def on_run_error(self, ctx: RunContext[Any], *, error: BaseException) -> AgentRunResult[Any]:
+                return AgentRunResult(output='recovered')
+
+            async def after_run(self, ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+                return None  # pyright: ignore[reportReturnType]
+
+        def failing_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise RuntimeError('model exploded')
+
+        agent = Agent(FunctionModel(failing_model), capabilities=[RecoverThenNoneCap()])
+
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('hello')
+
+        assert str(exc_info.value) == (
+            'An `after_run`, `wrap_run` or `on_run_error` hook returned `None` instead of an `AgentRunResult`. '
+            'Return an `AgentRunResult`.'
+        )
+
+    async def test_finalize_failure_on_recovery_keeps_original_error(self):
+        """A finalize failure other than the `None` check keeps the pre-check handling on recovery."""
+
+        @dataclass
+        class RecoverCostlyCap(AbstractCapability[Any]):
+            async def on_run_error(self, ctx: RunContext[Any], *, error: BaseException) -> AgentRunResult[Any]:
+                result = AgentRunResult(output='recovered')
+                result._state.usage = RunUsage(requests=1, cost=1.0)  # pyright: ignore[reportPrivateUsage]
+                return result
+
+        def failing_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise RuntimeError('model exploded')
+
+        agent = Agent(FunctionModel(failing_model), capabilities=[RecoverCostlyCap()])
+
+        with pytest.raises(RuntimeError, match='model exploded') as exc_info:
+            await agent.run('hello', usage_limits=UsageLimits(cost_limit=Decimal('0.1')))
+
+        assert isinstance(exc_info.value.__context__, UsageLimitExceeded)
+
     async def test_on_run_error_fires_on_failure(self):
         cap = LoggingCapability()
 

@@ -1559,6 +1559,25 @@ async def test_after_run_returning_none_raises_user_error() -> None:
     )
 
 
+async def test_on_run_error_returning_none_raises_user_error() -> None:
+    """An `on_run_error` hook returning `None` in a realtime session raises `UserError` naming the hooks."""
+
+    class ReturnNoneCapability(AbstractCapability[None]):
+        async def on_run_error(self, ctx: RunContext[None], *, error: BaseException) -> AgentRunResult[str]:
+            return None  # pyright: ignore[reportReturnType]
+
+    agent = Agent(capabilities=[ReturnNoneCapability()], deps_type=type(None))
+
+    with pytest.raises(UserError) as exc_info:
+        async with agent.realtime(_RecordingModel()).session():
+            raise RuntimeError('session failed')
+
+    assert str(exc_info.value) == (
+        'An `after_run`, `wrap_run` or `on_run_error` hook returned `None` instead of an `AgentRunResult`. '
+        'Return an `AgentRunResult`.'
+    )
+
+
 async def test_wrap_run_short_circuits_before_session_connects() -> None:
     """A `wrap_run` short-circuit returns a closed result-only session without connecting."""
 
