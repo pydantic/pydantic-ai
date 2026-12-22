@@ -65,7 +65,6 @@ from pydantic_ai.messages import (
     ModelResponse,
     PartDeltaEvent,
     PartStartEvent,
-    RetryPromptPart,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -5526,8 +5525,8 @@ class TestLoadedMidRun:
         parent = Agent(
             scripted(
                 call('load_capability', id='sub_agents'),
-                call('delegate_task', agent_name='researcher', task='Find x.'),
                 call('list_tasks'),
+                call('delegate_task', agent_name='researcher', task='Find x.'),
                 echo_last_return,
             ),
             name='durable',
@@ -5547,6 +5546,6 @@ class TestLoadedMidRun:
             for message in result.all_messages()
             if isinstance(message, ModelRequest)
             for part in message.parts
-            if isinstance(part, RetryPromptPart)
+            if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
         ]
         assert retry.tool_name == 'list_tasks'
