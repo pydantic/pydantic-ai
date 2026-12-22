@@ -4,8 +4,6 @@ Run your agent's commands and file edits on another machine over SSH, using your
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/ssh_workspace/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: SSH Workspace: your agent's commands run on another machine over SSH
@@ -89,8 +87,8 @@ Passwords aren't supported. `ssh` runs with `BatchMode=yes`, so a host that asks
 ## Security
 
 - Commands can do anything the remote user can. Give the agent a login with only the access it needs. Choose the variables commands need with `env=`, and don't pass your local environment through.
-- `env=` values show up in process listings. They travel inside the script `ssh` sends, which this machine passes to a local `sh` as arguments. While a command runs, other users on this machine can see them with `ps`. So can users on the host when `ssh` doesn't forward its input: `-n` or `-f` in `ssh_args`, or `StdinNull` in your SSH configuration. On a shared machine, keep secrets out of `env=`. Put them in a file only the remote user can read, or in the remote user's login environment.
-- Files the agent reads into the prompt are trusted as yours by default. For a checkout you didn't write, pass `authority='none'`, or `'user'` for the user's own files. Capabilities that put a file into the prompt then give it no more [authority](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority) than that. `path_authority` sets a level for single paths on the host, and `~` isn't expanded in them. Default: `'operator'`.
+- `env=` values travel inside the script `ssh` sends on its input. This machine hands them to the local `sh` that feeds `ssh` in its environment, which only your own user and root can read, not on its command line, which other users can see with `ps`. When `ssh` doesn't forward its input (`-n` or `-f` in `ssh_args`, or `StdinNull` in your SSH configuration), the script goes on the `ssh` command line instead, so other users on this machine and on the host can see the values while a command runs. In that setup, keep secrets out of `env=`: put them in a file only the remote user can read, or in the remote user's login environment.
+- Files the agent reads into the prompt are trusted as yours by default. For a checkout you didn't write, pass `authority='none'`, or `'user'` for the user's own files. Capabilities that put a file into the prompt then give it no more [authority](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority) than that. A mapping, such as `{'.': 'none', 'AGENTS.md': 'operator'}`, sets a level for single paths on the host, and `~` isn't expanded in them. Default: `'operator'`.
 
 ## Limits
 

@@ -11,8 +11,6 @@ of each hit, and full-page retrieval for digging into a specific URL.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/keenable/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Keenable Search: survey with excerpts, then read chosen pages
@@ -92,6 +90,8 @@ agent = Agent(
 | `max_page_chars` | `10_000` | Page budget for `get_page`; longer pages are truncated and marked, with the marker counted against the budget. A budget too small to hold the marker ends the page with `…` instead. |
 | `guidance` | `None` | Replaces the default research instructions, including their untrusted-content rule; `''` contributes none. |
 | `client` | `None` | A `KeenableClient` to use instead of the default HTTP client. |
+
+`num_results` is the deprecated name of `max_results` and still works, with a warning.
 
 `max_snippet_chars` exists because Keenable's snippets run to thousands of
 characters, far more than the excerpt a typical search API returns. Left

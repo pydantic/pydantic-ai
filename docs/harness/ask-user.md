@@ -9,8 +9,6 @@ Let the model ask the user multiple-choice questions mid-run and wait for the an
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/ask_user/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Ask User: the model asks multiple-choice questions mid-run
@@ -406,7 +404,7 @@ share it are one answerer stated twice: they become one when they agree, and the
 in [PrefixTools](../capabilities/prefix-tools.md), since both register `ask_user_question`.
 To serve several UIs, pass one answerer that dispatches to them.
 
-## Tracing
+## Telemetry
 
 `AskUser` emits no spans. Core's tool-call span records the questions as the tool's arguments,
 and the two events above carry what was asked and answered. The answers, custom text, notes and

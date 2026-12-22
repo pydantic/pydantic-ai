@@ -4,8 +4,6 @@ Give the model a `search_conversation_history` tool that BM25-ranks the conversa
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/conversation_search/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Conversation Search: search saved conversations
@@ -144,8 +142,9 @@ agent = Agent(
 
 - **Setup.** Construction raises a `UserError` unless the store is a `SqliteStepStore` itself (not a subclass) created with `database=` and the default `media_store` or `None`, and Python's SQLite has FTS5.
 - **Ranking.** BM25 with `k1=1.5` and `b=0.75` over every in-scope message, using the statistics of those messages alone, so other conversations cannot change the order. FTS5 query operators are not interpreted. The scope, `run_id` and inherited-history rules are the scan's.
-- **Index.** The first search indexes the in-scope runs; later searches re-index runs whose registration, `complete` snapshot state, or index format version (which includes the Pydantic AI and Harness versions) changed. Processes on different package versions that share a database re-index each other's runs on every search. The index is the tables and triggers named `conversation_search_*`, one trigger being on `runs`; the tables hold the words of each message but no binary content. A search reloads the runs that have a match, and drops a match whose run changed in the meantime. Deleting a run's row removes its messages. To remove the index, drop the `conversation_search_runs_delete` trigger, then the `conversation_search_*` tables.
-- **Cost.** A search reads every in-scope row that holds one of its terms, so a common term in a large history reads many rows, and the first search indexes every stale run.
+- **Index.** Each stored message is read once: its keys, hashes without its text, are derived and kept in `conversation_search_stored`, as long as the store keeps the message. A run's record is rebuilt from its snapshots' references to stored messages, so a message is decoded again only where a compaction edited it. The first search indexes the in-scope runs (a search of every conversation with many stale runs first reads the store front to back, in short write transactions); later searches re-index runs whose registration or `complete` snapshot state changed. The index format version covers the index's own rows, rendering and keys, including how the installed Pydantic AI serializes messages, which the keys hash; it does not include package versions. Processes on releases that serialize messages the same way share one index. A release that serializes them differently, for example by adding a field to a message part, rebuilds the index; two processes on such releases sharing a database rebuild it each time one finds the other's format, so run them on the same release. Indexing commits run by run, so indexing cut short, by a deadline or a crash, resumes where it stopped. The index is the tables and triggers named `conversation_search_*`, triggers being on `runs` and `snapshot_messages`; the tables hold the words of each message but no binary content. A search loads the messages around each match, and drops a match whose run changed in the meantime. Deleting a run's row removes its messages. To remove the index, drop the `conversation_search_runs_delete` and `conversation_search_stored_delete` triggers, then the `conversation_search_*` tables.
+- **Cost.** A search reads every in-scope row that holds one of its terms, so a common term in a large history reads many rows. The first search indexes every stale run, which reads every stored message once, so on a large existing database it can take many minutes: build it in the background first with `await source.search('index', conversation_id=None, run_id=None, limit=0, context_lines=0)`. Searches of one conversation on the same source keep working meanwhile: each indexes only that conversation's changed runs first. The query needs at least one word. Indexing adds the index tables to the database file.
+- **Several conversations.** `search(..., conversation_ids=[...])` limits a search to the runs of those conversations before history they share is told apart. A fork then keeps the matches it shares with a conversation left out, which filtering the matches afterwards would lose. It replaces `conversation_id`: passing both raises a `UserError`. It is not part of `SearchableHistorySource`, so `ConversationSearch` does not pass it: call it on the source directly.
 - **Errors.** A SQLite error, such as `database is locked` after the 30-second busy timeout, propagates like any other tool error. So does a `ValueError` for an in-scope run id holding a NUL character.
 - **Deleting runs.** Once the index exists, deleting a run needs FTS5, so a process whose SQLite lacks it cannot delete runs from that database. FTS5 can keep words of a deleted message in its own tables until it merges them away.
 
@@ -192,7 +191,7 @@ What the source is responsible for:
 - **Failures.** An exception from `search` propagates like any other tool error.
 - **Event loop.** `search` is awaited on the event loop, so run blocking index queries in a thread, for example with `asyncio.to_thread`.
 
-The search still rejects over-long queries, refuses a conversation-scoped search from a run with no `conversation_id`, and renders and clips the excerpts. The tool description given to the model does not mention BM25, and results carry no score. `max_scanned_messages`, `bm25_k1` and `bm25_b` configure the scan, so setting one to a non-default value with a searchable source raises a `UserError`. A source that bounds its own search can return `HistoryMatches(matches, searched_messages=..., total_messages=...)`, and the tool result then says that older messages were not searched.
+The search still rejects over-long queries, refuses a conversation-scoped search from a run with no `conversation_id`, and renders and clips the excerpts. The tool description given to the model does not mention BM25, and results carry no score. `max_scanned_messages`, `bm25_k1` and `bm25_b` configure the scan, so setting one to a non-default value with a searchable source raises a `UserError`. A source that bounds its own search can return `HistoryMatches(matches, searched_messages=..., total_messages=...)`, and the tool result then says that older messages were not searched. A source that stops before it reaches every message, such as one with a time limit, passes `total_messages=None`.
 
 A source counts as searchable when it has a `search` method, even if it also implements `HistorySource`.
 
@@ -258,14 +257,22 @@ Over a `HistorySource`, scoping applies to the `RunRecord`s it returns, so a cus
 
 ### Migrating from the `scope='all'` default
 
-`scope` used to default to `'all'` and now defaults to `'conversation'`. Pass `scope='all'` to keep store-wide search.
+`scope` used to default to `'all'` and now defaults to `'conversation'`. Leaving it unset emits one `HarnessDeprecationWarning` per instance; the warning will be removed in the next breaking release. Pass `scope='all'` to keep store-wide search or `scope='conversation'` to accept the new default. To silence every harness deprecation at once:
+
+```python
+import warnings
+
+from pydantic_ai_harness import HarnessDeprecationWarning
+
+warnings.filterwarnings('ignore', category=HarnessDeprecationWarning)
+```
 
 ## Key options
 
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `source` | (required) | Where results come from. Use `SnapshotHistorySource(store)` over the store `StepPersistence` writes to, a [`ConversationStoreHistorySource`](#conversation-store), or another [searchable source](#indexed-search). |
-| `scope` | `'conversation'` | Restricts search to the calling run's `conversation_id`. Use `'all'` only when the source is limited to one principal: a step store holding one principal's history, or a `ConversationStoreHistorySource` built with that principal's `conversation_scope`. Any other value raises `ValueError`. |
+| `scope` | `'conversation'` (unset warns) | Restricts search to the calling run's `conversation_id`. Use `'all'` only when the source is limited to one principal: a step store holding one principal's history, or a `ConversationStoreHistorySource` built with that principal's `conversation_scope`. Any other value raises `ValueError`. |
 | `max_matches` | `10` | Maximum matching excerpts the search tool returns. |
 | `context_lines` | `5` | Messages shown around each match (over a `HistorySource`, within the match's run). |
 | `bm25_k1` | `1.5` | `HistorySource` only. BM25 term-frequency saturation. Lucene's `BM25Similarity` uses `1.2`. |
@@ -297,7 +304,7 @@ use two, give each its own `id` and wrap them in [PrefixTools](https://pydantic.
 - With `SnapshotHistorySource`, when compaction edits a message in place, what it wrote is indexed next to the original. `ClearToolResults` does this when it clears a tool result, and when it adds its note to a summary an application wrote: that summary is indexed again after each pass.
 - Over a `HistorySource`, the first inherited message that a run changes is indexed again with the change, along with the inherited messages after it. A run changes a message by adding an instruction change to it, by editing it in place in a compaction, or, for an agent with a dynamic system prompt, by generating that prompt again with different text.
 - Over a `HistorySource`, the tokenizer splits on word characters, so scripts written without spaces (Chinese, Japanese, Thai) match only a whole unbroken run, not a word inside it.
-- Over a `HistorySource`, the corpus is rebuilt on each call from every in-scope run's snapshots, and every run record in the store is listed to apply the scope. A large store or history makes each search proportionally slower, even though only the newest `max_scanned_messages` are scored. A [searchable source](#indexed-search) avoids both.
+- Over a `HistorySource`, the corpus is rebuilt on each call from every in-scope run's snapshots, and every run record in the store is listed to apply the scope. A large store or history makes each search proportionally slower, even though only the newest `max_scanned_messages` are scored. A [searchable source](#indexed-search) avoids both. A search that runs longer than 60 seconds stops, and its tool result says it didn't finish rather than reporting no matches, so the model can narrow the search with `run_id`. The same limit applies to a searchable source's `search`.
 - With `SnapshotHistorySource`, reading snapshots restores externalized media even though the index only names files; stores with remote media backends pay that fetch per search.
 
 ## Further reading

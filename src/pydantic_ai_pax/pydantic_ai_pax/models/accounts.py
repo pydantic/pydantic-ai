@@ -13,9 +13,10 @@ from functools import cache
 
 from pydantic import JsonValue
 
+from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config import AccountSettings
-from pydantic_ai_pax.config.api_keys import forget_connection
-from pydantic_ai_pax.config.credential_store import has_credentials, profile_accounts
+from pydantic_ai_pax.config.api_keys import forget_connection, referenced_key_name
+from pydantic_ai_pax.config.credential_store import has_credentials, load_credentials, profile_accounts
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
 from pydantic_ai_pax.models import CONNECTIONS, DEPRECATED_CONNECTIONS, LOGINS, hosted
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, account, parse_model, provider_of, with_profile
@@ -85,6 +86,17 @@ def accounts(store: SettingsStore, listed: Sequence[AccountSettings] = ()) -> li
             )
         )
     return found
+
+
+def signed_in_profiles(store: SettingsStore) -> list[Account]:
+    """Saved named-profile accounts that are signed in, without the lookup for new logins that `accounts` saves."""
+    return [
+        Account(
+            provider=row.provider, profile=row.profile, label=row.label, plugin_login=row.plugin_login, signed_in=True
+        )
+        for row in store.accounts()
+        if row.profile and _signed_in(row)
+    ]
 
 
 def _signed_in(row: StoredAccount) -> bool:
@@ -172,14 +184,30 @@ def remember(store: SettingsStore, *, login: str, profile: str | None, plugin: P
 
 
 def sign_out(store: SettingsStore, item: Account) -> str:
-    """Delete Pax's copy of the credentials and forget the account; a plugin keeps its own tokens."""
+    """Delete Pax's copy of the credentials and forget the account; a plugin keeps its own tokens.
+
+    A `/keys` entry the connection referenced stays there, as other connections may use it; the message says so.
+    """
     if not any((row.provider, row.profile) == (item.provider, item.profile) for row in store.accounts()):
         return f'{item.login} is only listed in accounts.list; there is nothing to sign out of.'
     store.remove_account(provider=item.provider, profile=item.profile)
     if item.plugin_login is not None:
         return f'Removed {item.login} from the list. Its plugin keeps the sign-in; use its own logout to end it.'
-    forget_connection(account=account(item.provider, item.profile))
-    return f'Signed out of {item.login}.'
+    name = account(item.provider, item.profile)
+    key = _referenced_key(name)
+    forget_connection(account=name)
+    if key is None:
+        return f'Signed out of {item.login}.'
+    return f'Signed out of {item.login}. Its key {key} stays in /keys; delete it there if nothing else needs it.'
+
+
+def _referenced_key(account: str) -> str | None:
+    """The `/keys` entry a saved connection references, if any."""
+    try:
+        raw = load_credentials(account=account)
+        return referenced_key_name(raw) if raw else None
+    except (UserError, ValueError):
+        return None  # An inline key, or an unreadable connection: nothing in `/keys` to mention.
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -1,39 +1,16 @@
 --- expected
 +++ actual
-@@ -30,4 +29,0 @@
--  },
--  {
--   "role": "system",
--   "content": "The following tool(s) are now available: `secret`"
-@@ -113,4 +108,0 @@
+@@ -32,4 +31,0 @@
 -   "role": "system",
 -   "content": "The following tool(s) are now available: `secret`"
 -  },
 -  {
-@@ -229,4 +220,0 @@
--   "role": "system",
--   "content": "The following tool(s) are now available: `secret`"
--  },
--  {
-@@ -339 +327 @@
--   "content": "<pyai:context id=\"capability:progress:state\">\nThe user has asked 2 question(s) so far.\n</pyai:context>\nA later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again."
-+   "content": "<pyai:context id=\"capability:progress:state\">\nThe user has asked 3 question(s) so far.\n</pyai:context>\nA later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again."
-@@ -365,4 +352,0 @@
--   "role": "system",
--   "content": "The following tool(s) are now available: `secret`"
--  },
--  {
-@@ -394,4 +377,0 @@
+@@ -42,4 +37,0 @@
 -  },
 -  {
 -   "role": "system",
 -   "content": "The following tool(s) are now available: `secret`"
-@@ -425,4 +404,0 @@
--  },
--  {
--   "role": "system",
--   "content": "<pyai:context id=\"capability:progress:state\">\nThe user has asked 3 question(s) so far.\n</pyai:context>"
-@@ -436,12 +411,0 @@
+@@ -53,12 +44,0 @@
 -    "description": "",
 -    "parameters": {
 -     "additionalProperties": false,
@@ -46,48 +23,199 @@
 -   "type": "function",
 -   "function": {
 -    "name": "secret",
-@@ -486 +450 @@
+@@ -128,0 +109,27 @@
++   "role": "assistant",
++   "content": "Continuing from the summary."
++  },
++  {
++   "role": "user",
++   "content": "Question 1"
++  },
++  {
++   "role": "assistant",
++   "content": null,
++   "tool_calls": [
++    {
++     "id": "unlock-5",
++     "type": "function",
++     "function": {
++      "name": "unlock",
++      "arguments": "{}"
++     }
++    }
++   ]
++  },
++  {
++   "role": "tool",
++   "tool_call_id": "unlock-5",
++   "content": "unlocked"
++  },
++  {
+@@ -131,31 +137,0 @@
+-  },
+-  {
+-   "role": "assistant",
+-   "content": "Continuing from the summary."
+-  },
+-  {
+-   "role": "user",
+-   "content": "Question 1"
+-  },
+-  {
+-   "role": "system",
+-   "content": "The following tool(s) are now available: `secret`"
+-  },
+-  {
+-   "role": "assistant",
+-   "content": null,
+-   "tool_calls": [
+-    {
+-     "id": "unlock-5",
+-     "type": "function",
+-     "function": {
+-      "name": "unlock",
+-      "arguments": "{}"
+-     }
+-    }
+-   ]
+-  },
+-  {
+-   "role": "tool",
+-   "tool_call_id": "unlock-5",
+-   "content": "unlocked"
+@@ -244,0 +221,27 @@
++   "role": "assistant",
++   "content": "Continuing from the summary."
++  },
++  {
++   "role": "user",
++   "content": "Question 1"
++  },
++  {
++   "role": "assistant",
++   "content": null,
++   "tool_calls": [
++    {
++     "id": "unlock-5",
++     "type": "function",
++     "function": {
++      "name": "unlock",
++      "arguments": "{}"
++     }
++    }
++   ]
++  },
++  {
++   "role": "tool",
++   "tool_call_id": "unlock-5",
++   "content": "unlocked"
++  },
++  {
+@@ -247,31 +249,0 @@
+-  },
+-  {
+-   "role": "assistant",
+-   "content": "Continuing from the summary."
+-  },
+-  {
+-   "role": "user",
+-   "content": "Question 1"
+-  },
+-  {
+-   "role": "system",
+-   "content": "The following tool(s) are now available: `secret`"
+-  },
+-  {
+-   "role": "assistant",
+-   "content": null,
+-   "tool_calls": [
+-    {
+-     "id": "unlock-5",
+-     "type": "function",
+-     "function": {
+-      "name": "unlock",
+-      "arguments": "{}"
+-     }
+-    }
+-   ]
+-  },
+-  {
+-   "role": "tool",
+-   "tool_call_id": "unlock-5",
+-   "content": "unlocked"
+@@ -355 +327 @@
 -   "content": "<pyai:context id=\"capability:progress:state\">\nThe user has asked 2 question(s) so far.\n</pyai:context>\nA later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again."
 +   "content": "<pyai:context id=\"capability:progress:state\">\nThe user has asked 3 question(s) so far.\n</pyai:context>\nA later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again."
-@@ -512,4 +475,0 @@
+@@ -381,4 +352,0 @@
 -   "role": "system",
 -   "content": "The following tool(s) are now available: `secret`"
 -  },
 -  {
-@@ -541,4 +500,0 @@
+@@ -391,4 +358,0 @@
 -  },
 -  {
 -   "role": "system",
 -   "content": "The following tool(s) are now available: `secret`"
-@@ -574,4 +529,0 @@
+@@ -441,4 +404,0 @@
+-  },
+-  {
+-   "role": "system",
+-   "content": "<pyai:context id=\"capability:progress:state\">\nThe user has asked 3 question(s) so far.\n</pyai:context>"
+@@ -452,12 +411,0 @@
+-    "description": "",
+-    "parameters": {
+-     "additionalProperties": false,
+-     "properties": {},
+-     "type": "object"
+-    }
+-   }
+-  },
+-  {
+-   "type": "function",
+-   "function": {
+-    "name": "secret",
+@@ -502 +450 @@
+-   "content": "<pyai:context id=\"capability:progress:state\">\nThe user has asked 2 question(s) so far.\n</pyai:context>\nA later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again."
++   "content": "<pyai:context id=\"capability:progress:state\">\nThe user has asked 3 question(s) so far.\n</pyai:context>\nA later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again."
+@@ -528,4 +475,0 @@
+-   "role": "system",
+-   "content": "The following tool(s) are now available: `secret`"
+-  },
+-  {
+@@ -538,4 +481,0 @@
+-  },
+-  {
+-   "role": "system",
+-   "content": "The following tool(s) are now available: `secret`"
+@@ -590,4 +529,0 @@
 -   "role": "system",
 -   "content": "<pyai:context id=\"capability:progress:state\">\nThe user has asked 3 question(s) so far.\n</pyai:context>"
 -  },
 -  {
-@@ -594,0 +547,4 @@
+@@ -610,0 +547,4 @@
 +  },
 +  {
 +   "role": "system",
 +   "content": "The following tool(s) are now available: `secret`"
-@@ -652 +608 @@
+@@ -668 +608 @@
 -   "content": "<pyai:context id=\"capability:progress:state\">\nThe user has asked 2 question(s) so far.\n</pyai:context>\nA later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again."
 +   "content": "<pyai:context id=\"capability:progress:state\">\nThe user has asked 3 question(s) so far.\n</pyai:context>\nA later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again."
-@@ -678,4 +633,0 @@
+@@ -694,4 +633,0 @@
 -   "role": "system",
 -   "content": "The following tool(s) are now available: `secret`"
 -  },
 -  {
-@@ -707,4 +658,0 @@
+@@ -704,4 +639,0 @@
 -  },
 -  {
 -   "role": "system",
 -   "content": "The following tool(s) are now available: `secret`"
-@@ -740,4 +687,0 @@
+@@ -756,4 +687,0 @@
 -   "role": "system",
 -   "content": "<pyai:context id=\"capability:progress:state\">\nThe user has asked 3 question(s) so far.\n</pyai:context>"
 -  },
 -  {
-@@ -760,0 +705,4 @@
+@@ -776,0 +705,4 @@
 +  },
 +  {
 +   "role": "system",

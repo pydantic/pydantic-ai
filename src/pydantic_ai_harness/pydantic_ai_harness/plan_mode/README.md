@@ -2,16 +2,13 @@
 
 Explore and plan with read-only tools and bundled `Planning` until a person approves the plan, then continue implementing in the same run under normal permissions.
 
-> [!NOTE]
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/plan_mode/)
 
 ## Overview
 
 `PlanMode` is a combined capability pairing a planning tool filter (`PlanModeGuard`) with [`Planning`](https://pydantic.dev/docs/ai/harness/planning/). While active:
 
-- **Denies while active**: checks and denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory` by tool kind) and the ACP editor's `write_file`, shell commands (tools with `code_arg_language='shell'` and `code_arg_name`), `IPythonCodeMode` cells, and `SubAgents` delegations (plus `message_task` and `answer_task` calls) targeting delegates not marked `read_only=True`. Custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers are not classified automatically (see below).
+- **Denies while active**: checks and denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory` by tool kind) and the ACP editor's `write_file`, shell commands (tools with `code_arg_language='shell'` and `code_arg_name`), `IPythonCodeMode` cells, `DynamicWorkflow` workflows, `CapabilityCreation`'s `author_capability` and `disable_authored_capability`, `LocalStack`'s `aws_cli` commands, and `SubAgents` delegations (plus `message_task` and `answer_task` calls) targeting delegates not marked `read_only=True`. Custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers are not classified automatically (see below).
 - **Code Mode mounts**: downgrades `CodeMode` `'read-write'` mounts to `'read-only'` on every feed while active (`'overlay'` mounts stay writable for ephemeral scratch), and keeps `exit_plan_mode` native outside `run_code`.
 - **Planning**: bundles `Planning()` by default (or accepts a configured `Planning(...)`, or `planning=False`).
 - **Cache-safe instructions**: states `DEFAULT_PLAN_MODE_INSTRUCTIONS` via an append-only dynamic `InstructionPart` (`on_change='append'`) and withdraws them cleanly when plan mode exits, leaving the earlier prompt-cache prefix intact.
@@ -81,16 +78,16 @@ How approval persists depends on `active` and `on_approve`:
 
 When combining static `PlanMode()` with compaction that drops or replaces the `ModelRequest` carrying `plan_mode_approved` across separate runs without `conversation_id` (or in durable workflows), use the dynamic `active=` + `on_approve` form above so dropping or replacing that request does not re-arm plan mode.
 
-`PlanMode` guards `FileSystem` writes, the ACP editor's `write_file`, shell-declared commands, `CodeMode` `'read-write'` mounts, `IPythonCodeMode`, and non-read-only `SubAgents` delegations. Custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers with their own side effects are not classified automatically; gate them with `requires_approval=True`, `Permissions` rules, a `ToolGuardrail`, or a read-only workspace when hard isolation is required.
+`PlanMode` guards `FileSystem` writes, the ACP editor's `write_file`, shell-declared commands, `CodeMode` `'read-write'` mounts, `IPythonCodeMode`, `DynamicWorkflow`, `CapabilityCreation` authoring, `LocalStack`'s `aws_cli`, and non-read-only `SubAgents` delegations. Custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers with their own side effects are not classified automatically; gate them with `requires_approval=True`, `Permissions` rules, a `ToolGuardrail`, or a read-only workspace when hard isolation is required.
 
 ## Telemetry
 
-On the open `execute_tool` span, `PlanMode` records:
+`PlanMode` opens no spans of its own. When it denies a call or approves leaving plan mode, it records attributes on core's `execute_tool` span for that call. A run that is not instrumented records nothing:
 
 | Attribute | Values |
 |---|---|
-| `plan_mode.decision` | `'deny'` or `'approve'` |
-| `plan_mode.action` | `'write'`, `'command'`, `'delegate'`, or `'exit'` |
+| `pydantic_ai.plan_mode.decision` | `'deny'` or `'approve'` |
+| `pydantic_ai.plan_mode.action` | `'write'`, `'command'`, `'delegate'`, or `'exit'` |
 
 ## Agent spec (YAML/JSON)
 

@@ -1,0 +1,5 @@
+{
+  "against": "v2.82.0",
+  "reason": "Harness `Permissions` adds a `'tool'` `PermissionAction` for calls to tools annotated `read_only=False`, which `'auto'` and `'read-only'` now hold (#16597). Code that matches every `PermissionAction` exhaustively gains a case to handle.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/18533"
+}

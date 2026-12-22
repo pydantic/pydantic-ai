@@ -13,8 +13,6 @@ single lookup cannot settle.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/youdotcom/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: You.com: search and page reads, plus cited research
@@ -100,6 +98,7 @@ page exceeds the cap the output ends with a
 `[... page text truncated at N characters]` marker. The number of results is
 limited the same way: `max_results` is sent to You.com, and applied again to
 the response that comes back.
+`num_results` is the deprecated name of `max_results` and still works, with a warning.
 
 A `web_search` query that matches nothing is a valid answer, not an error: the
 tool returns `No results found for {query!r}.`. Other failures reach the model

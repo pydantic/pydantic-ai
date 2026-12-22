@@ -21,6 +21,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     TextPart,
+    ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
     ToolSearchReturnPart,
@@ -256,7 +257,8 @@ class TestPruneToolResults:
         assert _returns(result.all_messages())['p1'] == (
             "Not pruned: the result of 'ts1' is structured data that cannot be replaced."
         )
-        assert result.all_messages()[2].parts == [search]
+        # The result is kept as it was; this agent has no deferred tools, so the run records `search_tools` as withdrawn.
+        assert result.all_messages()[2].parts == [search, ToolAvailabilityDeltaPart(tools_removed=['search_tools'])]
 
     async def test_refuses_a_summary_not_shorter_than_the_result(self) -> None:
         script = Script([GREP, _prune('g1', JUNK), DONE])

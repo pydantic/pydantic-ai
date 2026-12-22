@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import copy
 import inspect
+import warnings
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
-from contextlib import AbstractContextManager, nullcontext
 from dataclasses import KW_ONLY, dataclass, field, fields, replace
 from functools import partial, update_wrapper, wraps
 from itertools import accumulate
@@ -20,13 +20,8 @@ from pydantic_ai._function_schema import (
     validate_schema_signature,
 )
 from pydantic_ai._run_context import get_current_run_context
-from pydantic_ai.capabilities.abstract import (
-    AbstractCapability,
-    _history_processed,  # pyright: ignore[reportPrivateUsage]
-    _history_processing,  # pyright: ignore[reportPrivateUsage]
-    leaf_capabilities,
-)
-from pydantic_ai.capabilities.combined import CombinedCapability
+from pydantic_ai._warnings import PydanticAIDeprecationWarning
+from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
 from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequestPart, ModelResponsePart
@@ -81,59 +76,37 @@ class CapabilityOperationParams:
     _: KW_ONLY
     arguments: dict[str, Any]
     model_id: str | None = None
-    history_processed: bool = False
-    """Whether the operation is a `before_model_request` dispatched after a container already processed the history.
+    history_processed: bool = False  # TODO(v3): remove history_processed
+    """Deprecated, to be removed in v3: it has no effect.
 
-    The unit sets the flag its body would see in-process, so a container under it dispatches only its children's
-    `before_model_request` rather than processing the history a second time.
+    Every capability's `process_history` runs before the whole `before_model_request` chain, so no operation needs
+    to know whether the history was already processed.
     """
+
+    def __post_init__(self) -> None:
+        if self.history_processed:
+            # `stacklevel=3` points the warning at the `CapabilityOperationParams(...)` call:
+            # caller → generated `__init__` → `__post_init__` → `warn`.
+            warnings.warn(
+                '`CapabilityOperationParams.history_processed` is deprecated and has no effect: every '
+                "capability's `process_history` runs before the whole `before_model_request` chain.",
+                PydanticAIDeprecationWarning,
+                stacklevel=3,
+            )
 
 
 _HISTORY_PROCESSED_KEY = '_history_processed'
 
 
-def serialized_with_history_processed(
-    serialized_run_context: dict[str, Any], params: CapabilityOperationParams
-) -> dict[str, Any]:
-    """The serialized run context of an engine that serializes it, carrying `params.history_processed`.
+def without_history_processed(serialized_run_context: dict[str, Any]) -> dict[str, Any]:
+    """The serialized run context without the `history_processed` flag a 2.82.0 container carried in it.
 
-    Carried only when set, so the payload of any other operation is unchanged.
-    """
-    if not params.history_processed:
-        return serialized_run_context
-    return {**serialized_run_context, _HISTORY_PROCESSED_KEY: True}
-
-
-def dispatches_history_processed(declaration: CapabilityMethodDeclaration, capability: AbstractCapability[Any]) -> bool:
-    """Whether a dispatch of `declaration` on `capability` carries the history processed flag into its unit.
-
-    Only the default `before_model_request` of a container reads the flag, so it's carried only for an operation
-    on a container that takes and returns the request context, and the payload of any other operation is unchanged.
-    """
-    return (
-        declaration.returns_model_request_context
-        and isinstance(operation_capability(capability), WrapperCapability | CombinedCapability)
-        and _history_processed.get()
-    )
-
-
-def history_processed_scope(params: CapabilityOperationParams) -> AbstractContextManager[None]:
-    """Set the flag in the unit as the body would see it in-process, which a unit run apart from the run's context doesn't.
-
-    A payload without the flag leaves the unit's own as it is.
-    """
-    return _history_processing(done=True) if params.history_processed else nullcontext()
-
-
-def split_history_processed(serialized_run_context: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-    """The serialized run context without the carried `history_processed` flag, and the flag.
-
-    A payload dispatched before the flag was carried doesn't have it, and its unit runs as it did then.
+    The flag has no effect anymore, so an operation dispatched by a 2.82.0 container runs as any other, and as in
+    2.82.0 the flag never reaches the run context's `deserialize_run_context`, which a subclass may override.
     """
     if _HISTORY_PROCESSED_KEY not in serialized_run_context:
-        return serialized_run_context, False
-    serialized = dict(serialized_run_context)
-    return serialized, serialized.pop(_HISTORY_PROCESSED_KEY) is True
+        return serialized_run_context
+    return {key: value for key, value in serialized_run_context.items() if key != _HISTORY_PROCESSED_KEY}
 
 
 @dataclass(frozen=True)

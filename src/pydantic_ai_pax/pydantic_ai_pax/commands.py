@@ -3,6 +3,7 @@
 import json
 import re
 import shlex
+import sys
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -414,11 +415,8 @@ def with_managed_listing(managed: LoadedManaged | None, shown: str) -> str:
     """`shown` settings, after what the managed settings file sets and whether it is locked down."""
     if managed is None:
         return shown
-    notes = (
-        []
-        if managed.locked_down is not False
-        else [f'{managed.path} can be changed by this user, so it is not locked down.']
-    )
+    who = 'an account other than Administrators, SYSTEM or TrustedInstaller' if sys.platform == 'win32' else 'this user'
+    notes = [] if managed.locked_down else [f'{managed.path} can be changed by {who}, so it is not locked down.']
     return '\n'.join([*managed.listing(), *notes, '', shown])
 
 
