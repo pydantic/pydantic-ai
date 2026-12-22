@@ -386,7 +386,8 @@ async def test_a_hidden_session_lists_its_held_steering_in_the_terminal(tmp_path
         conversation = b.conversation.conversation_id
     shown = desk.shown()
     assert f'Input that never ran in session {conversation} is dropped:\n  also the parser (steering)\n' in shown
-    assert 'also the parser' not in desk.outputs['b'].getvalue()
+    # The hidden session's own output only echoes the steering as sent.
+    assert 'never ran' not in desk.outputs['b'].getvalue()
     await desk.home.close('exit')
 
 
