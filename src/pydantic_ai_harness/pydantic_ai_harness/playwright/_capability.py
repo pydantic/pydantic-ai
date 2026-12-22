@@ -389,6 +389,9 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
             return
         self._session.tracer = ctx.tracer
         self._run_ctx = ctx
+        # Loaded again after an unload, the console and network log of the closed browser would read as this one's.
+        self._session.events.clear()
+        self._session.events_recorded = self._session.operation_events_mark = 0
         await self._session.__aenter__()
         self._held_by_activation = True
 

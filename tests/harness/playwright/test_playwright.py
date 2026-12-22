@@ -4202,7 +4202,8 @@ class TestPlaywrightBrowserLifecycle:
     @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
     async def test_unloading_a_copy_loaded_mid_run_closes_its_browser(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Unloaded mid-run, the browser is closed then, and loading it again starts a fresh session."""
-        cm = _install_fake_driver(monkeypatch, _FakePage())
+        page = _FakePage()
+        cm = _install_fake_driver(monkeypatch, page)
         exited_at_unload: list[bool] = []
         calls = [
             ToolCallPart('load_capability', {'id': 'playwright_browser'}, tool_call_id='load'),
@@ -4211,6 +4212,7 @@ class TestPlaywrightBrowserLifecycle:
             ToolCallPart('check_closed', {}, tool_call_id='check'),
             ToolCallPart('load_capability', {'id': 'playwright_browser'}, tool_call_id='reload'),
             ToolCallPart('screenshot', {}, tool_call_id='screenshot_again'),
+            ToolCallPart('console_messages', {}, tool_call_id='console'),
         ]
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -4225,6 +4227,7 @@ class TestPlaywrightBrowserLifecycle:
 
         @agent.tool
         def close_browser(ctx: RunContext[None]) -> str:
+            page.emit('console', _FakeConsoleMessage('error', 'from the closed browser'))
             ctx.unload_capability('playwright_browser')
             return 'unloaded'
 
@@ -4238,6 +4241,14 @@ class TestPlaywrightBrowserLifecycle:
         assert result.output == 'done'
         assert exited_at_unload == [True]
         assert cm.entries == 2 and len(cm.driver.chromium.launched) == 2
+        # The new session's log doesn't carry the closed browser's console output.
+        [console] = [
+            part
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_call_id == 'console'
+        ]
+        assert console.content == 'No console messages recorded.'
 
     @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
     async def test_a_copy_loaded_mid_run_raises_its_close_error_at_run_end(
