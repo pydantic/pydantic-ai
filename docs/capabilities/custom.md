@@ -472,7 +472,7 @@ Model-written text is `'none'` even when you configured the model: it read the c
 | Source | Authority |
 |---|---|
 | [`OperatorSource()`][pydantic_ai.messages.OperatorSource]: your code or your configuration wrote it | `'operator'` |
-| [`await WorkspaceSource.from_workspace(workspace, path)`][pydantic_ai.messages.WorkspaceSource.from_workspace]: read from a file in a workspace, which it asks for the authority of its files; there's no other way to build one | The workspace's [`authority`][pydantic_ai.workspaces.Workspace.authority]: `'operator'` unless an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace] lowers it, such as to `'user'` for the user's uploads or `'none'` for a cloned third-party repository |
+| [`await WorkspaceSource.from_workspace(workspace, path)`][pydantic_ai.messages.WorkspaceSource.from_workspace]: read from a file in a workspace, which it asks for the authority of its files; there's no other way to build one, though [`source.lowered(authority)`][pydantic_ai.messages.WorkspaceSource.lowered] copies one with less authority, never more | The workspace's [`authority`][pydantic_ai.workspaces.Workspace.authority]: `'operator'` unless an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace] lowers it, such as to `'user'` for the user's uploads or `'none'` for a cloned third-party repository |
 | [`UserSource()`][pydantic_ai.messages.UserSource]: the user wrote it, such as a prompt they saved earlier | `'user'` |
 | [`ToolResultSource(tool_name=...)`][pydantic_ai.messages.ToolResultSource]: a tool's output | `'none'` |
 | [`ModelSource(author)`][pydantic_ai.messages.ModelSource]: a model wrote it, such as a judge or a sub-agent, which `author` names | `'none'` |
@@ -856,7 +856,7 @@ A key enqueued this way stays live until something withdraws it, by enqueueing a
 
 ### A kind of state of your own
 
-Only for a custom change format, or a kind of state you read back by class: subclass [`StatePart`][pydantic_ai.messages.StatePart] with a `namespace`, and optionally a `description` of what it is. Return an instance as a key's value, and it takes the key it's returned under and the authority of whatever states it. Overriding [`render_change()`][pydantic_ai.messages.StatePart.render_change] says how a change reads, in place of a JSON Patch or a diff: it gets the earlier statement, so annotate it `previous: Self`, and returns the change as text, or `None` to send the full value. The change is sent only when it's shorter than the full value:
+Only for a custom change format, or a kind of state you read back by class: subclass [`StatePart`][pydantic_ai.messages.StatePart] with a `namespace`, and optionally a `description` of what it is. Return an instance as a key's value, and it takes the key it's returned under and the authority of whatever states it. Overriding [`render_change()`][pydantic_ai.messages.StatePart.render_change] says how a change reads, in place of a JSON Patch or a diff: it gets the earlier statement, so annotate it `previous: Self`, and returns the change as text, or `None` to send the full value. For a change your format doesn't describe, returning `super().render_change(previous)` sends the default JSON Patch or diff, labelled as one. The change is sent only when it's shorter than the full value:
 
 ```python {title="state_render_change.py"}
 from collections.abc import Mapping
