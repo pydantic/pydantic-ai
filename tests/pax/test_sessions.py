@@ -472,12 +472,13 @@ async def test_esc_while_a_turn_save_commits_keeps_the_conversation_saveable(
             pressed.wait()
         return saved
 
-    def fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    async def fail(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         raise RuntimeError('the model failed')
+        yield 'never'  # pragma: no cover
 
     monkeypatch.setattr(SqliteSessionStore, '_save', esc_once_committed)
     session = Session(
-        Agent(FunctionModel(fail) if outcome == 'failed' else TestModel()),
+        Agent(FunctionModel(stream_function=fail) if outcome == 'failed' else TestModel()),
         deps=None,
         conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'),
         workspace=tmp_path,
