@@ -1194,6 +1194,12 @@ the plugin loads again with the new settings.
 | Server instructions | `include_instructions` | forwarded | whether the server's instructions, query guidance, and current UTC time reach the agent |
 | Browser sign-in | `oauth` | when there is no key | use a browser sign-in, made with `/logfire login`, when no key is chosen, set, or saved; the row shows whether you are signed in |
 
+Once the agent has loaded the Logfire tools, each later prompt connects to the
+server again. If the server fails then, for example with an HTTP error, that prompt
+goes on without the Logfire tools and Pax prints one warning; it doesn't warn again
+until a prompt has connected. A load that fails is reported to the agent instead,
+which goes on without the tools.
+
 ### Which Logfire
 
 The Logfire plugin and `observability` setup ask which Logfire with the same

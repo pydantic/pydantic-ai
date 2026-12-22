@@ -10,12 +10,17 @@ web UI's plugins panel. Which Logfire to connect to is picked as in `observabili
 starting from the one last set up in either.
 
 The browser sign-in runs only from `/logfire login`; see `pydantic_ai_pax.plugins.sign_in`.
+
+Once the model has loaded the Logfire tools, every later run of the conversation connects to the server as it
+starts. A server that fails then (an HTTP error, say) leaves that run without the Logfire tools, with one warning
+until a run connects again, rather than failing it; see `_ServerFailures`.
 """
 
 import os
-from collections.abc import Sequence
-from dataclasses import replace
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field, replace
 from functools import partial
+from typing import Self
 from urllib.parse import urlsplit
 
 import anyio
@@ -25,7 +30,9 @@ from keyring.errors import KeyringError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from pydantic_ai import RunContext
-from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapperCapability
+from pydantic_ai.models._transport_errors import redact_echoed_header_value
+from pydantic_ai.toolsets import AbstractToolset, AgentToolset, ToolsetTool, WrapperToolset
 from pydantic_ai_harness.logfire_mcp import LOGFIRE_US_MCP_URL, LogfireMCP
 from pydantic_ai_pax.builtin_plugins.logfire_destination import (
     REGIONS,
@@ -89,9 +96,27 @@ class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
         super().__init__(host, settings)
         self.capability: LogfireMCP[None] | None = None
         """Built by `on_session_start`; runs that start earlier get no Logfire tools."""
+        self._failing = False
+        """Whether the last run that connected to the server failed to, so a failure warns once until one connects."""
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
-        return (self._for_run,)
+        return (self._run_capability,)
+
+    async def _run_capability(self, ctx: RunContext[None]) -> AbstractCapability[None] | None:
+        capability = await self._for_run(ctx)
+        return None if capability is None else _ServerFailures(capability, report=self._report)
+
+    def _report(self, error: Exception | None) -> None:
+        """Warn that the server failed, once until a run connects to it again (`error` is `None`)."""
+        if error is None:
+            self._failing = False
+        elif not self._failing:
+            self._failing = True
+            self.host.warn(
+                f"Logfire tools are off for this prompt: Logfire's MCP server failed "
+                f'({type(error).__name__}: {redact_echoed_header_value(str(error))}). '
+                'Pax connects again on your next prompt.'
+            )
 
     def get_commands(self) -> Sequence[Command]:
         handlers = {**sign_in_subcommands(_sign_in(self.settings)), 'logout': _logout}
@@ -149,6 +174,77 @@ class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
         # Resolved here, not by `LogfireMCP`: a run would not set up its per-run toolset nested in this factory's.
         token = await anyio.to_thread.run_sync(capability.auth, ctx, abandon_on_cancel=True)
         return replace(capability, auth=token)
+
+
+@dataclass
+class _ServerFailures(WrapperCapability[None]):
+    """`LogfireMCP`, whose server failing costs a run the Logfire tools rather than the run.
+
+    Core enters a deferred capability's toolset as a run starts when an earlier turn loaded it, and fails the run if
+    that fails, so a server answering with an HTTP error would fail every later prompt of the conversation.
+    """
+
+    report: Callable[[Exception | None], None] = field(repr=False)
+    """Told each time a run's connection fails, with the error, or lists the tools, with `None`."""
+
+    def get_toolset(self) -> AgentToolset[None] | None:
+        logfire = self.wrapped
+        assert isinstance(logfire, LogfireMCP)
+        return _ToleratedToolset(logfire.get_toolset(), report=self.report)
+
+
+@dataclass(kw_only=True)
+class _Connection:
+    """One run's connection to the server: whether it was entered, and why it failed, if it did."""
+
+    entered: bool = False
+    error: Exception | None = None
+
+
+@dataclass
+class _ToleratedToolset(WrapperToolset[None]):
+    """The server's tools, or none for a run whose connection fails once an earlier turn loaded them.
+
+    A load in this turn still fails as it did, so the model reads why in the `load_capability` result.
+    """
+
+    report: Callable[[Exception | None], None] = field(repr=False)
+    connection: _Connection = field(default_factory=_Connection)
+    """Shared by the copies a run's steps make, and new for each run, so each run connects again."""
+
+    async def for_run(self, ctx: RunContext[None]) -> AbstractToolset[None]:
+        return replace(self, wrapped=await self.wrapped.for_run(ctx), connection=_Connection())
+
+    async def __aenter__(self) -> Self:
+        try:
+            await self.wrapped.__aenter__()
+        except Exception as exc:  # noqa: BLE001 -- `get_tools` raises or reports it, knowing whether this is a load.
+            self.connection.error = exc
+        else:
+            self.connection.entered = True
+        return self
+
+    async def __aexit__(self, *args: object) -> bool | None:
+        if not self.connection.entered:
+            return None
+        self.connection.entered = False
+        return await self.wrapped.__aexit__(*args)
+
+    async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+        error = self.connection.error
+        if error is None:
+            try:
+                tools = await self.wrapped.get_tools(ctx)
+            except Exception as exc:  # noqa: BLE001 -- raised or reported below, as a failure to connect is.
+                error = self.connection.error = exc
+            else:
+                self.report(None)
+                return tools
+        if ctx.attributed_capability_id not in ctx.active_capability_ids:
+            # The model is loading the tools in this turn: the load fails, and the model reads why.
+            raise error
+        self.report(error)
+        return {}
 
 
 def _sign_in(settings: LogfireMCPSettings) -> LogfireSignIn:
