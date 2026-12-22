@@ -859,8 +859,12 @@ class TestStreamGuardrail:
             (None, 'rejected'),
         ]
 
-    async def test_a_later_response_end_loses_its_digest_once_the_guard_redacted_a_part(self):
-        """A later response's digest covers the earlier parts as sent, so it goes once the guard changed any."""
+    async def test_every_response_end_loses_its_digest(self):
+        """A digest covers the history as sent, earlier runs' included, so every end the guard releases loses it.
+
+        That holds for a response the guard left alone too: its digest covers an earlier redacted part, of this run or
+        of one the run continues from, which the guard can't know about.
+        """
         first = ModelResponseOrigin(run_id='run', run_step=1)
         second = ModelResponseOrigin(run_id='run', run_step=2)
         secret = TextPart(content='SSN 123')
@@ -886,6 +890,22 @@ class TestStreamGuardrail:
             if isinstance(event, ModelResponseEndEvent) and event.response is not None
         ]
         assert digests == [None, None]
+
+        # A run that continues from a history the guard redacted starts with nothing redacted of its own.
+        async def unredacted() -> AsyncIterator[AgentStreamEvent]:
+            yield ModelResponseStartEvent(origin=first, model_name='a', provider_name=None)
+            yield PartStartEvent(index=0, part=kept)
+            yield PartEndEvent(index=0, part=kept)
+            yield ModelResponseEndEvent(
+                origin=first, status='complete', response=ModelResponse(parts=[kept], history_digest='first')
+            )
+
+        [end] = [
+            event
+            async for event in guardrail.wrap_run_event_stream(ctx.attributed_to(guardrail), stream=unredacted())
+            if isinstance(event, ModelResponseEndEvent)
+        ]
+        assert end.response is not None and end.response.history_digest is None
 
     async def test_the_redaction_outlasts_the_tool_round_trip_that_follows_it(self):
         """Each model request streams as its own node, but the history still holds what the guard redacted.
