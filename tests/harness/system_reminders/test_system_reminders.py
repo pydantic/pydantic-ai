@@ -771,10 +771,10 @@ class TestGoalReanchor:
         ctx.run_id = 'run-2'
         return ctx
 
-    def test_points_at_the_current_run_delegated_task_after_an_earlier_user_prompt(self) -> None:
-        # The slice starts at the current run's delegated task; without run scoping the earlier user
-        # prompt would win and the note would point at the wrong run's request.
-        assert GoalReanchor()(self._delegated_run_after_a_user_run()) == _DELEGATED_GOAL_NOTE
+    def test_direct_use_outside_system_reminders_keeps_the_window_goal(self) -> None:
+        # Called outside `SystemReminders`, no run published an answer, so the note points at the window's
+        # first prompt exactly as it did before run scoping existed.
+        assert GoalReanchor()(self._delegated_run_after_a_user_run()) == _GOAL_NOTE
 
     @pytest.mark.parametrize('recorded_before', [False, True], ids=['patched', 'recorded before the patch'])
     async def test_a_run_recorded_before_the_run_scoped_goal_keeps_the_window_goal(self, recorded_before: bool) -> None:
@@ -787,8 +787,8 @@ class TestGoalReanchor:
         expected = _GOAL_NOTE if recorded_before else _DELEGATED_GOAL_NOTE
         assert seen[-1] == ModelRequest(parts=[_reminder(expected, scope='request')])
         ctx.durability._patched.assert_awaited_once_with('pydantic_ai_harness.system_reminders.run_scoped_goal')
-        # Outside that `SystemReminders`, the reminder is back to the current run's goal.
-        assert GoalReanchor()(ctx) == _DELEGATED_GOAL_NOTE
+        # Outside that `SystemReminders`, no run published an answer, so the reminder is back to the window's goal.
+        assert GoalReanchor()(ctx) == _GOAL_NOTE
 
     async def test_a_run_with_only_static_reminders_does_not_ask_the_run_scoped_goal_patch(self) -> None:
         ctx = _ctx()

@@ -89,13 +89,13 @@ recorded: the first one in the window, whichever run sent it.
 """
 
 _goal_is_run_scoped: ContextVar[bool] = ContextVar(
-    'pydantic_ai_harness_system_reminders_goal_is_run_scoped', default=True
+    'pydantic_ai_harness_system_reminders_goal_is_run_scoped', default=False
 )
 """Whether a dynamic reminder called now takes its goal from the current run's part of the window.
 
 `SystemReminders` sets it to its run's answer for `_RUN_SCOPED_GOAL_PATCH` while it collects its dynamic reminders,
 which is how a reminder that only gets the `RunContext`, and may be sync, reads an answer that can only be asked
-asynchronously.
+asynchronously. Unset outside `SystemReminders`, a reminder takes its goal from the whole window, as it always did.
 """
 
 _REMINDER_ORIGIN = 'pydantic-ai-harness.system_reminders.reminder.v1'
@@ -1002,7 +1002,11 @@ class _Goal:
 
 
 def _goal_run_id(ctx: RunContext[AgentDepsT]) -> str | None:
-    """The `run_id` to take the goal by, or `None` in a run recorded before `_RUN_SCOPED_GOAL_PATCH`."""
+    """The `run_id` to take the goal by, or `None` for the window's first goal.
+
+    `None` in a run `SystemReminders` recorded before `_RUN_SCOPED_GOAL_PATCH`, and outside `SystemReminders`,
+    where no run published an answer: both keep the goal the window starts with.
+    """
     return ctx.run_id if _goal_is_run_scoped.get() else None
 
 
