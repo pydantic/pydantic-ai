@@ -3635,7 +3635,7 @@ async def test_get_state_may_be_async_and_an_override_relays_an_async_state_func
     assert sync.get_state(ctx) == {'page': 'checkout'}
 
 
-async def test_the_keys_of_a_capability_that_is_not_loaded_stay_live_and_those_of_one_the_agent_lacks_are_withdrawn():
+async def test_the_keys_of_a_capability_that_is_not_loaded_and_of_one_the_agent_lacks_are_withdrawn():
     history: list[ModelMessage] = [
         ModelRequest(
             parts=[
@@ -3657,14 +3657,15 @@ async def test_the_keys_of_a_capability_that_is_not_loaded_stay_live_and_those_o
     def document() -> str:  # pragma: no cover
         return 'The document.'
 
-    # The agent has the capability, but it isn't loaded: the key stays live, so it's stated again after the compaction.
+    # The agent has the capability, but the compaction left no load of it: the key is withdrawn, as its tools and
+    # instructions are gone, and not stated again.
     received = Received()
-    loaded_later = await Agent(recording_model(received), capabilities=[capability]).run('Two', message_history=history)
-    assert [(part.key, part.withdrawn) for part in records(loaded_later.all_messages())] == [
+    unloaded = await Agent(recording_model(received), capabilities=[capability]).run('Two', message_history=history)
+    assert [(part.key, part.withdrawn) for part in records(unloaded.all_messages())] == [
         ('document', False),
-        ('document', False),
+        ('document', True),
     ]
-    assert '<pyai:data kind="pydantic_ai.state" key="document">The document.</pyai:data>' in received.texts(0)
+    assert not any('document' in text for text in received.texts(0))
 
     # The agent doesn't have it at all: the key is withdrawn, and not stated again.
     received = Received()
@@ -3676,12 +3677,12 @@ async def test_the_keys_of_a_capability_that_is_not_loaded_stay_live_and_those_o
     assert not any('document' in text for text in received.texts(0))
 
 
-async def test_an_unloaded_capabilitys_keys_and_an_id_less_capabilitys_enqueued_keys_stay_live():
+async def test_an_unloaded_capabilitys_keys_are_withdrawn_and_an_id_less_capabilitys_enqueued_keys_stay_live():
     """The contract for keys whose producer is still on the agent but not loaded, or can't be matched to a later run.
 
-    A capability the history unloads keeps its keys live, as one that was never loaded does: it's still the agent's,
-    and states or withdraws them once it's loaded again. A capability without an `id` is stamped with a run-local key a
-    later run can't match, so what it enqueued stays live when a later run's agent doesn't have it.
+    A capability the history unloads has its keys withdrawn, as its instructions are, and states them again once it's
+    loaded again. A capability without an `id` is stamped with a run-local key a later run can't match, so what it
+    enqueued stays live when a later run's agent doesn't have it.
     """
     capability = Capability[Any](id='doc', description='The open document.', defer_loading=True)
 
@@ -3707,7 +3708,10 @@ async def test_an_unloaded_capabilitys_keys_and_an_id_less_capabilitys_enqueued_
         ModelResponse(parts=[TextPart('Ok.')]),
     ]
     unloaded = await Agent(recording_model(Received()), capabilities=[capability]).run('Three', message_history=history)
-    assert [(part.key, part.withdrawn) for part in records(unloaded.all_messages())] == [('document', False)]
+    assert [(part.key, part.withdrawn) for part in records(unloaded.all_messages())] == [
+        ('document', False),
+        ('document', True),
+    ]
 
     @dataclass
     class Noting(AbstractCapability[Any]):
