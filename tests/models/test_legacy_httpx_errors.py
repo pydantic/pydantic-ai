@@ -1,17 +1,29 @@
 """Errors a deprecated legacy `httpx.AsyncClient` raises are mapped like their `httpx2` counterparts.
 
-Not VCR tests: a retrying transport that gave up on a status, or a refused connection, raises before the provider SDK
-sees a response, so there is nothing to record. A mock transport on a legacy client raises the error instead.
+Not VCR tests: a retrying transport that gave up on a status, a refused connection or a timeout raises before the
+provider SDK sees a response, so there is nothing to record. A mock transport on a legacy client raises the error
+instead.
 """
 
 from __future__ import annotations as _annotations
 
 from collections.abc import Callable
+from datetime import UTC, datetime
 
 import httpx
 import pytest
 
-from pydantic_ai import Agent, ModelAPIError, ModelConnectionError, ModelHTTPError, ModelRateLimitError
+from pydantic_ai import (
+    Agent,
+    ModelAPIError,
+    ModelConnectionError,
+    ModelHTTPError,
+    ModelRateLimitError,
+    ModelTimeoutError,
+)
+from pydantic_ai.messages import ModelRequest
+from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.models.batch import Batch, BatchRequest
 
 from ..conftest import try_import
 
@@ -30,6 +42,9 @@ pytestmark = [
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
+_GOOGLE_RATE_LIMIT = {'error': {'code': 429, 'message': 'slow down', 'status': 'RESOURCE_EXHAUSTED'}}
+_OPENAI_RATE_LIMIT = {'error': {'message': 'Rate limit reached', 'type': 'requests', 'code': 'rate_limit_exceeded'}}
+
 
 def _gave_up(body: dict[str, object]) -> Handler:
     """What a retrying transport on a legacy client raises once it gave up on a 429."""
@@ -45,6 +60,19 @@ def _refused(request: httpx.Request) -> httpx.Response:
     raise httpx.ConnectError('connection refused', request=request)
 
 
+def _timed_out(request: httpx.Request) -> httpx.Response:
+    raise httpx.ReadTimeout('timed out', request=request)
+
+
+def _google_model(http_client: httpx.AsyncClient) -> GoogleModel:
+    provider = GoogleProvider(api_key='test-key', http_client=http_client, base_url='http://localhost')
+    return GoogleModel('gemini-2.5-flash', provider=provider)
+
+
+def _openai_provider(http_client: httpx.AsyncClient) -> OpenAIProvider:
+    return OpenAIProvider(api_key='test-key', http_client=http_client, base_url='http://localhost/v1')
+
+
 async def _run(agent: Agent[None, str], stream: bool) -> None:
     if stream:
         async with agent.run_stream('hello') as result:
@@ -54,20 +82,31 @@ async def _run(agent: Agent[None, str], stream: bool) -> None:
         await agent.run('hello')
 
 
+async def _check_batch(model: Model) -> None:
+    """Check on a batch the model encoded a request for, which makes its first HTTP request."""
+    request = BatchRequest(custom_id='item', messages=[ModelRequest.user_text_prompt('hello')])
+    batch = Batch(
+        id='batches/item',
+        model_name=model.model_name,
+        provider_name=model.system,
+        group=(await model.batch_encode(request)).group,
+        status='running',
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        request_count=1,
+    )
+    await model.batch_status(batch)
+
+
+_GOOGLE_ERRORS = [
+    pytest.param(_gave_up(_GOOGLE_RATE_LIMIT), ModelRateLimitError, httpx.HTTPStatusError, id='gave-up-status'),
+    pytest.param(_refused, ModelConnectionError, httpx.ConnectError, id='connect'),
+    pytest.param(_timed_out, ModelTimeoutError, httpx.ReadTimeout, id='timeout'),
+]
+
+
 @pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
 @pytest.mark.parametrize('stream', [False, True], ids=['request', 'stream'])
-@pytest.mark.parametrize(
-    ('handler', 'expected', 'cause'),
-    [
-        pytest.param(
-            _gave_up({'error': {'code': 429, 'message': 'slow down', 'status': 'RESOURCE_EXHAUSTED'}}),
-            ModelRateLimitError,
-            httpx.HTTPStatusError,
-            id='gave-up-status',
-        ),
-        pytest.param(_refused, ModelConnectionError, httpx.ConnectError, id='connect'),
-    ],
-)
+@pytest.mark.parametrize(('handler', 'expected', 'cause'), _GOOGLE_ERRORS)
 async def test_google_legacy_client_errors_are_mapped(
     allow_model_requests: None,
     handler: Handler,
@@ -77,10 +116,24 @@ async def test_google_legacy_client_errors_are_mapped(
 ) -> None:
     """`google.genai` lets a legacy client's status and transport errors through unwrapped, as it does `httpx2`'s."""
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-        provider = GoogleProvider(api_key='test-key', http_client=http_client, base_url='http://localhost')
-        agent = Agent(GoogleModel('gemini-2.5-flash', provider=provider))
+        agent = Agent(_google_model(http_client))
         with pytest.raises(ModelAPIError) as exc_info:
             await _run(agent, stream)
+
+    assert type(exc_info.value) is expected
+    assert isinstance(exc_info.value.__cause__, cause)
+
+
+@pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
+@pytest.mark.parametrize(('handler', 'expected', 'cause'), _GOOGLE_ERRORS)
+async def test_google_legacy_client_count_tokens_errors_are_mapped(
+    allow_model_requests: None, handler: Handler, expected: type[ModelAPIError], cause: type[Exception]
+) -> None:
+    """`count_tokens` maps a legacy client's errors like the request does."""
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        model = _google_model(http_client)
+        with pytest.raises(ModelAPIError) as exc_info:
+            await model.count_tokens([ModelRequest.user_text_prompt('hello')], None, ModelRequestParameters())
 
     assert type(exc_info.value) is expected
     assert isinstance(exc_info.value.__cause__, cause)
@@ -96,9 +149,8 @@ async def test_openai_legacy_client_gave_up_status_is_mapped(
 
     A legacy client's transport errors need nothing here: `openai` wraps them in its own `APIConnectionError`.
     """
-    handler = _gave_up({'error': {'message': 'Rate limit reached', 'type': 'requests', 'code': 'rate_limit_exceeded'}})
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-        provider = OpenAIProvider(api_key='test-key', http_client=http_client, base_url='http://localhost/v1')
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_gave_up(_OPENAI_RATE_LIMIT))) as http_client:
+        provider = _openai_provider(http_client)
         model = (
             OpenAIChatModel('gpt-5.2', provider=provider)
             if model_class == 'chat'
@@ -110,4 +162,24 @@ async def test_openai_legacy_client_gave_up_status_is_mapped(
 
     assert isinstance(exc_info.value, ModelHTTPError)
     assert exc_info.value.status_code == 429
+    assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
+
+
+@pytest.mark.parametrize('provider', ['google', 'openai'])
+async def test_legacy_client_batch_status_error_is_mapped(allow_model_requests: None, provider: str) -> None:
+    """A batch call maps a legacy client's status error like a request does."""
+    if provider == 'google' and not google_imports_successful():  # pragma: no cover
+        pytest.skip('google-genai not installed')
+    if provider == 'openai' and not openai_imports_successful():  # pragma: no cover
+        pytest.skip('openai not installed')
+    body = _GOOGLE_RATE_LIMIT if provider == 'google' else _OPENAI_RATE_LIMIT
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_gave_up(body))) as http_client:
+        model = (
+            _google_model(http_client)
+            if provider == 'google'
+            else OpenAIResponsesModel('gpt-5.2', provider=_openai_provider(http_client))
+        )
+        with pytest.raises(ModelRateLimitError) as exc_info:
+            await _check_batch(model)
+
     assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
