@@ -5,6 +5,7 @@ from pydantic_ai_harness.repo_context._capability import (
     ContextFileInstructionPart,
     ContextFilePart,
     ContextFilePathPart,
+    ContextFileState,
     RepoContext,
 )
 from pydantic_ai_harness.repo_context._inventory import AgentContextInventory, AssetRoot
@@ -18,6 +19,7 @@ __all__ = [
     'ContextFileInstructionPart',
     'ContextFilePart',
     'ContextFilePathPart',
+    'ContextFileState',
     'ContextSource',
     'RepoContext',
     'RepoContextToolset',

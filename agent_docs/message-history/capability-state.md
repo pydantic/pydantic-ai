@@ -25,7 +25,7 @@ There is no general primitive yet. These are the special cases it will unify, al
 - **Instructions** (`_instructions.py`): `InstructionDeltaPart` changes in an instruction window, folded by `InstructionValues`. Instructions are state with a fixed key space, operator authority and a prefix baseline.
 - **Loaded deferred capabilities**: `LoadedInstructionValues`, keyed `capability:<id>`, outliving instruction windows until a compaction.
 - **Instructions below `'operator'`** (`LoweredInstructions`, #14457): stated in history as framed data at the capability's authority, never in the prefix.
-- **Harness snapshots**: `Memory` (#10903, recorded once per changed run), the `Planning` plan in tool results (#11521), `RepoContext` re-sending a changed nested file as a new `ContextFilePart` at the tail (#15190), `ResetCompaction`'s `CurrentStatePart`.
+- **Harness snapshots**: `Memory` (#10903, recorded once per changed run), the `Planning` plan in tool results (#11521), `RepoContext` re-sending a changed nested file as a new `ContextFilePart` at the tail (#15190, since moved to a `ContextFileState` statement of keyed state), `ResetCompaction`'s `CurrentStatePart`.
 
 ## What's coming: `StatePart` (pending #15553, #15797)
 

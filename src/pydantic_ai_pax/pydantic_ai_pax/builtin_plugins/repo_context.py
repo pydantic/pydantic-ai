@@ -16,14 +16,7 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.messages import CapabilityInstructionSource, InstructionDeltaPart, InstructionId, InstructionPart
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.coder._instructions import repo_context_sentences
-from pydantic_ai_harness.repo_context import (
-    ContextFile,
-    ContextFileInstructionPart,
-    ContextFilePart,
-    ContextSource,
-    RepoContext,
-)
-from pydantic_ai_harness.repo_context._loader import render_context_file
+from pydantic_ai_harness.repo_context import ContextFilePart, ContextFileState, ContextSource, RepoContext
 from pydantic_ai_pax.config import CLAUDE_GLOBAL_FILE, DEFAULT_GLOBAL_INSTRUCTION_FILES, INSTRUCTION_FILENAMES
 from pydantic_ai_pax.plugins import ConversationChanged, DepsT, Plugin, PluginHost, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.session import supports_local_workspace
@@ -32,16 +25,22 @@ from pydantic_ai_pax.ui.rendering.status import StatusSegment
 _PATHS = TypeAdapter(list[str])
 
 
-def _file_text(part: ContextFilePart | ContextFileInstructionPart) -> str:
-    """The file's text as a `ContextFileInstructionPart` holds it, whichever kind sent it.
+def _file_key(part: ContextFilePart | ContextFileState) -> tuple[str, ...]:
+    """What identifies the file `part` sends: an ancestor's by directory and path, a nested file's by key."""
+    return (part.key,) if isinstance(part, ContextFileState) else (part.directory, part.path)
 
-    A data part holds the file as written, an instruction part the walk-up's `<context-file>` block of it, so the same
-    file sent as the other kind, as after its authority changed, compares equal.
-    """
-    if isinstance(part, ContextFileInstructionPart):
-        return part.content
-    file = ContextFile(directory=Path(part.directory), path=Path(part.path), content=part.content)
-    return render_context_file(file, label=part.path)
+
+def _file_text(part: ContextFilePart | ContextFileState) -> str | None:
+    """The text of the file `part` sends, or `None` for a nested file it withdraws."""
+    return part.text if isinstance(part, ContextFileState) else part.content
+
+
+def _changes_a_file(part: ContextFilePart | ContextFileState, sent: dict[tuple[str, ...], str | None]) -> bool:
+    """Whether `part` sends a file with other text than `sent` last held for it, which it records in `sent`."""
+    key, text = _file_key(part), _file_text(part)
+    earlier = sent.get(key)
+    sent[key] = text
+    return text is not None and earlier not in (None, text)
 
 
 _CODEX_GLOBAL_FILE = '~/.codex/AGENTS.md'
@@ -132,9 +131,9 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
         """Note whether the turn sent the model an instruction file whose text differs from what it had sent.
 
         A walk-up change is appended to the `RepoContext` block. A file sent as a `ContextFilePart`, as an ancestor's
-        below `'operator'` authority is, or as a `ContextFileInstructionPart`, as a nested file at `'operator'` is,
-        counts when its text differs from the directory's earlier one; a directory's first file, and one sent
-        again unchanged, as after a compaction or when its authority changed its kind, change nothing.
+        below `'operator'` authority is, or stated as a `ContextFileState`, as a nested file is, counts when its text
+        differs from the file's earlier one; a file's first statement, one stated again unchanged, as after a
+        compaction or when its authority changed its voice, and a withdrawal change nothing.
         """
         if event.result is None:
             return
@@ -142,21 +141,18 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
         new = event.result.new_messages()
         block = InstructionId(CapabilityInstructionSource('repo_context'))
         sent = {
-            (part.directory, part.path): _file_text(part)
+            _file_key(part): _file_text(part)
             for message in messages[: len(messages) - len(new)]
             for part in message.parts
-            if isinstance(part, ContextFilePart | ContextFileInstructionPart)
+            if isinstance(part, ContextFilePart | ContextFileState)
         }
         for part in (part for message in new for part in message.parts):
             if isinstance(part, InstructionDeltaPart) and part.id == block and part.authority == 'operator':
                 self._reloaded_in = self.host.conversation.conversation_id
                 return
-            if isinstance(part, ContextFilePart | ContextFileInstructionPart):
-                key, text = (part.directory, part.path), _file_text(part)
-                if sent.get(key, text) != text:
-                    self._reloaded_in = self.host.conversation.conversation_id
-                    return
-                sent[key] = text
+            if isinstance(part, ContextFilePart | ContextFileState) and _changes_a_file(part, sent):
+                self._reloaded_in = self.host.conversation.conversation_id
+                return
 
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
         # A retitle keeps the conversation, and its notice with it.

@@ -827,21 +827,22 @@ it (`position='after'`, not repeated by nested traversal); `AgentContextInventor
 display labels.
 
 `nested_traversal=True` (the default) surfaces the instruction files between the working directory and
-whatever `FileSystem` reads, lists, writes or edits in, shallowest first, each directory once while its note is in the
-conversation, and again on a run's first traversal after the file a note inlined changed
-(`nested_inject='contents'` by default, or `'pointer'`), in the message tail so the cached
-prefix stays stable. Notes are workspace-sourced capability parts from `pydantic_ai_harness.repo_context`:
-`ContextFilePathPart` (`<pyai:data kind="repo_context.context_file_path">`) for a pointer, and for contents a
-kind that follows the file's own authority (`Workspace.authority_of`), as the walk-up's does:
-`ContextFileInstructionPart` (a mid-conversation system message holding the walk-up's `<context-file path="...">`
-block) for a file at `'operator'`, else `ContextFilePart` (`<pyai:data kind="repo_context.context_file" path="...">`),
-which a file whose text looks like a framework frame also falls back to; find them by type, and their `directory`
-field. With it on, the
+whatever `FileSystem` reads, lists, writes or edits in, shallowest first, in message history so the cached prefix
+stays stable. With `nested_inject='contents'` (the default) each file is keyed state from `get_state()`: a
+`ContextFileState` (from `pydantic_ai_harness.repo_context`) keyed `repo_context/<path>`, such as
+`repo_context/src/AGENTS.md`, with the file as written and its `WorkspaceSource`, so its voice follows the file's own
+authority (`Workspace.authority_of`): a `<pyai:context>` element in the application's voice at `'operator'`, else
+`<pyai:data kind="repo_context.context_file_state">` data naming its author (a file whose text looks like a framework
+frame is data too, and a file in a nested clone is stated at `'none'`). A run's first traversal of a stated file's
+directory reads it again, so a change is sent as a change and a deleted file is withdrawn; Pydantic AI states every
+file again after a compaction. Read the latest with `ContextFileState.current(messages, key)`. `'pointer'`, and a file
+whose path no key can hold, enqueue a `ContextFilePathPart` (`<pyai:data kind="repo_context.context_file_path">`)
+event instead, once while it is in the conversation. With it on, the
 instructions also gain one static sentence: each instruction file applies to its subtree, the deeper file
 wins, and the user's direct instructions win over all of them.
-`nested_max_chars` (32,000 by default) caps the `'contents'` inlined per conversation, counting the
-inlined notes still in history, so a compaction frees room: a file that would go past it becomes a pointer;
-`None` removes the cap. It doesn't apply with
+`nested_max_chars` (32,000 by default) caps the characters of the nested files a conversation states, whatever their
+authority; a compaction frees no room, as they're stated again after it. A file that would go past it becomes a
+pointer, and a stated file that grew past it is withdrawn for one; `None` removes the cap. It doesn't apply with
 `nested_inject='pointer'`.
 `nested_exclude` (`('node_modules', '.venv', 'venv', 'site-packages', 'vendor', 'third_party')` by default) lists
 `fnmatch` patterns for directory names below the working directory whose instruction files nested traversal never

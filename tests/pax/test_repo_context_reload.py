@@ -14,7 +14,7 @@ from pydantic_ai.messages import Authority, ModelMessage, ModelRequest, ToolRetu
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.file_system import FileSystem
-from pydantic_ai_harness.repo_context import ContextFileInstructionPart, ContextFilePart, RepoContext
+from pydantic_ai_harness.repo_context import ContextFileState, RepoContext
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -150,15 +150,15 @@ async def _read_nested(
     )
 
 
-async def test_a_nested_file_sent_as_the_other_kind_is_a_reload_only_when_its_text_changed(tmp_path: Path) -> None:
-    """A file lowered after it was sent in the application's voice is sent again as data, which reloads nothing."""
+async def test_a_nested_file_stated_in_another_voice_is_a_reload_only_when_its_text_changed(tmp_path: Path) -> None:
+    """A file lowered after it was stated in the application's voice is stated again as data, which reloads nothing."""
     shell, _ = await _shell(tmp_path)
     root = tmp_path / 'nested'
     (root / 'sub').mkdir(parents=True)
     (root / 'sub' / 'AGENTS.md').write_text('Nested rule one.\n')
     (root / 'sub' / 'x.py').write_text('x')
     (root / 'other').mkdir()
-    # `other` is lowered throughout, so lowering `sub` too changes no `RepoContext` instructions: only `sub`'s kind.
+    # `other` is lowered throughout, so lowering `sub` too changes no `RepoContext` instructions: only `sub`'s voice.
     before: dict[str, Authority] = {str(root / 'other'): 'none'}
     lowered: dict[str, Authority] = {**before, str(root / 'sub'): 'none'}
 
@@ -170,22 +170,31 @@ async def test_a_nested_file_sent_as_the_other_kind_is_a_reload_only_when_its_te
     first = await _read_nested(root, [], path_authority=before)
     assert NOTICE not in await turn(first)
     second = await _read_nested(root, first.all_messages(), path_authority=lowered)
-    assert [type(part).__name__ for part in _nested_notes(first)] == ['ContextFileInstructionPart']
-    assert [type(part).__name__ for part in _nested_notes(second)] == ['ContextFilePart']
+    assert _nested_authorities(first) == ['operator']
+    assert _nested_authorities(second) == ['none']
     assert NOTICE not in await turn(second)
     (root / 'sub' / 'AGENTS.md').write_text('Nested rule two.\n')
     third = await _read_nested(root, second.all_messages(), path_authority=lowered)
     assert NOTICE in await turn(third)
+    # Deleting it withdraws it, which reloads nothing either.
+    (root / 'sub' / 'AGENTS.md').unlink()
+    fourth = await _read_nested(root, third.all_messages(), path_authority=lowered)
+    assert [part.statement_type for part in _nested_statements(fourth)] == ['withdrawal']
+    assert NOTICE not in await turn(fourth)
 
 
-def _nested_notes(result: AgentRunResult[str]) -> list[ContextFilePart | ContextFileInstructionPart]:
+def _nested_statements(result: AgentRunResult[str]) -> list[ContextFileState]:
     return [
         part
         for message in result.new_messages()
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, ContextFilePart | ContextFileInstructionPart)
+        if isinstance(part, ContextFileState)
     ]
+
+
+def _nested_authorities(result: AgentRunResult[str]) -> list[str]:
+    return [part.source.authority for part in _nested_statements(result)]
 
 
 async def test_the_full_system_prompt_shows_an_appended_instruction_change(tmp_path: Path) -> None:
