@@ -10,7 +10,7 @@ from pydantic_core import SchemaValidator
 from .._instructions import normalize_toolset_instruction_parts
 from .._run_context import AgentDepsT, RunContext
 from .._utils import gather
-from ..messages import InstructionPart
+from ..messages import Authority, InstructionPart
 from ..tools import ToolDefinition, ToolsPrepareFunc
 from ._instruction_collection import RELAYS, InstructionContribution, RelayedPart, Relays, make_contribution
 
@@ -320,6 +320,14 @@ class AbstractToolset(ABC, Generic[AgentDepsT]):
     ) -> AbstractToolset[AgentDepsT]:
         """Run a visitor function on all "leaf" toolsets (i.e. those that implement their own tool listing and calling) and replace them in the hierarchy with the result of the function."""
         return visitor(self)
+
+    def _note_lowered_owner(self, authority: Authority) -> None:
+        """Record that a capability below `'operator'`, at `authority`, contributes this leaf toolset.
+
+        Called by `lower_definitions` on each leaf of such a capability's toolset. Most toolsets have no use for it;
+        `MCPToolset` keeps the lowest so it can refuse what it can't hold to that authority outside a run
+        or in a durable execution activity.
+        """
 
     def filtered(
         self, filter_func: Callable[[RunContext[AgentDepsT], ToolDefinition], bool | Awaitable[bool]]

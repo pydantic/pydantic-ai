@@ -67,13 +67,16 @@ they agree in the same PR.
 - **A built-in that moves some conversations elsewhere, as `workspace` does,
   subclasses `ConversationWorkspace`** and answers `supplies` from the run's own
   history, the same history `get_workspace` resolves from. It answers
-  `shell_line_workspace` from that history too, so `!` lines run where the runs do.
+  `shell_line_workspace` from that history too, so `!` lines run where the runs do
+  (and overrides `shell_line_workspace_name` with the same name so the composer
+  names the workspace without opening it).
   `get_workspace` does no I/O: what it needs that reads keys, files or the network
   goes in the async `attach` (blocking reads in a worker thread), which Pax awaits
   before each run and each `!` line, so `shell_line_workspace` does none either.
   To change how commands run in the session's own folder while keeping each
   conversation there, as `/workspace bubblewrap` does, return a wrapper from
-  `local_wrapper` instead of supplying the workspace, and wrap `!` lines alike in
+  `local_wrapper` instead of supplying the workspace (and name it in
+  `local_wrapper_name`), and wrap `!` lines alike in
   `local_shell_line_workspace`. It wraps the agent's own
   `LocalWorkspace` in the folder Pax picked too, with that workspace's `id`,
   `env` and root (the agent's folder under `--agent`); the footer's
@@ -514,9 +517,9 @@ packages; new package initializers should not eagerly import the app or heavy UI
 Do not add broad backwards-compatibility shim modules for internal file moves.
 Keep documented plugin-author paths (`pydantic_ai_pax.plugins` and
 `pydantic_ai_pax.commands`) intact; update example imports when moving UI helpers.
-The package was `pydantic-clai2` until it became `pydantic-ai-pax`. The `pydantic-clai2` shim in
-`src/pydantic_clai2/` depends on it and alone owns `pydantic_clai2/`, which aliases
-`pydantic_clai2.X` to `pydantic_ai_pax.X` and holds the deprecated `clai2` command. `PluginSettings` renames a `pydantic_clai2`
+The package was `pydantic-clai2` until it became `pydantic-ai-pax`. The `pydantic-clai2` shim, which
+aliased `pydantic_clai2.X` to `pydantic_ai_pax.X` and held the deprecated `clai2` command, stopped
+being released at 1.0; its last 0.x stays on PyPI. `PluginSettings` renames a `pydantic_clai2`
 factory as it validates, and `SettingsStore.save_plugin` stores factories under `pydantic_clai2`,
 which older builds sharing the database still import. The `clai2-bleeding` release keeps the old
 name so existing installs keep updating. The keyring service is `pydantic-ai-pax`: `credential_store` copies an

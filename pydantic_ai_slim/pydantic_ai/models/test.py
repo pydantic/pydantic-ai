@@ -225,7 +225,9 @@ class TestModel(InMemoryBatchModel):
 
     def _get_output(self, model_request_parameters: ModelRequestParameters) -> _WrappedTextOutput | _WrappedToolOutput:
         if self.custom_output_text is not None:
-            assert model_request_parameters.output_mode != 'tool', (
+            # A text-accepting union (e.g. `[str, Out]`) reaches the model as `output_mode='tool'` with
+            # `allow_text_output=True`, so the mode alone doesn't tell whether a plain response is allowed.
+            assert model_request_parameters.output_mode != 'tool' or model_request_parameters.allow_text_output, (
                 'Plain response not allowed, but `custom_output_text` is set.'
             )
             assert self.custom_output_args is None, 'Cannot set both `custom_output_text` and `custom_output_args`.'
@@ -544,9 +546,20 @@ class _JsonSchemaTestData:
         self.schema = schema
         self.defs = schema.get('$defs', {})
         self.seed = seed
+        self._refs_as_written = False
 
     def generate(self) -> dict[str, Any]:
         """Generate data for the JSON schema."""
+        seed = self.seed
+        try:
+            return self._gen_any(self.schema)
+        except Exception:
+            # A `$ref` that resolves only with its `%XX` escapes decoded can lead into a cycle, to a `$ref` that
+            # points at nothing, or to a definition that cannot generate, none of which the schema read as written
+            # reaches. The ways a definition can fail to generate are open-ended, so any failure falls back to that
+            # reading, whose result or error is final. The seed moves while generating, so restore it first.
+            self.seed = seed
+            self._refs_as_written = True
         return self._gen_any(self.schema)
 
     def _gen_any(self, schema: dict[str, Any] | bool) -> Any:  # noqa: C901
@@ -597,8 +610,10 @@ class _JsonSchemaTestData:
     def _resolve_ref(self, ref: str) -> dict[str, Any]:
         """Look up a JSON Schema `$ref` in the schema's `$defs`, or as a local JSON pointer like `#/properties/from`."""
         name = ref.removeprefix('#/$defs/')
-        if name not in self.defs and (target := resolve_json_pointer(self.schema, ref)) is not None:
-            return target
+        if name not in self.defs:
+            target = resolve_json_pointer(self.schema, ref, as_written=self._refs_as_written)
+            if target is not None:
+                return target
         return self.defs[name]
 
     def _merge_all_of(self, schema: dict[str, Any], all_of: list[object]) -> dict[str, Any]:
@@ -685,6 +700,8 @@ class _JsonSchemaTestData:
 
     def _object_gen(self, schema: dict[str, Any]) -> dict[str, Any]:
         """Generate data for a JSON Schema object."""
+        property_names = self._usable_property_names(schema.get('propertyNames'))
+
         required = set(schema.get('required', []))
 
         data: dict[str, Any] = {}
@@ -697,13 +714,66 @@ class _JsonSchemaTestData:
         if (addition_props := schema.get('additionalProperties')) and (
             max_properties is None or max_properties > len(data)
         ):
-            add_prop_key = 'additionalProperty'
-            while add_prop_key in data:
-                add_prop_key += '_'
-            data[add_prop_key] = self._gen_any(addition_props)
+            if property_names is None:
+                add_prop_key = 'additionalProperty'
+                while add_prop_key in data:
+                    add_prop_key += '_'
+                data[add_prop_key] = self._gen_any(addition_props)
+            else:
+                self._add_generated_property(data, data.keys() | properties.keys(), addition_props, property_names)
 
-        self._add_min_properties(data, properties, addition_props, self._finite_bound(schema, 'minProperties') or 0)
+        self._add_min_properties(
+            data,
+            properties,
+            addition_props,
+            self._finite_bound(schema, 'minProperties') or 0,
+            property_names,
+        )
         return data
+
+    def _usable_property_names(self, property_names: object) -> dict[str, Any] | None:
+        """`propertyNames` to generate keys from, or `None` to keep the legacy key.
+
+        Only schemas generation can honour generate keys: an `enum`, a `const`, or a `format`, directly or
+        through one `$ref` (as Pydantic renders an enum key type). Anything else keeps the legacy key, exactly
+        as before this support existed, so a run that passed with it does not newly crash on a generated key.
+        """
+        if not _utils.is_str_dict(property_names):
+            return None
+        if (ref := property_names.get('$ref')) and isinstance(ref, str):
+            try:
+                property_names = self._resolve_ref(ref)
+            except (KeyError, TypeError):
+                return None
+        if not _utils.is_str_dict(property_names):
+            return None
+        if 'enum' in property_names or 'const' in property_names or 'format' in property_names:
+            return property_names
+        return None
+
+    def _add_generated_property(
+        self,
+        data: dict[str, Any],
+        used_property_names: set[str],
+        addition_props: dict[str, Any] | bool | None,
+        property_names: dict[str, Any],
+    ) -> bool:
+        """Add an additional property under a key satisfying `propertyNames`; `False` when no key is left."""
+        seed = self.seed
+        key: str | None = None
+        try:
+            for offset in range(len(used_property_names) + 1):
+                self.seed = seed + offset
+                candidate = str(self._gen_any({'type': 'string', **property_names}))
+                if candidate not in used_property_names:
+                    key = candidate
+                    break
+        finally:
+            self.seed = seed
+        if key is None:
+            return False
+        data[key] = self._gen_any(addition_props or {})
+        return True
 
     def _add_min_properties(
         self,
@@ -711,6 +781,7 @@ class _JsonSchemaTestData:
         properties: dict[str, Any],
         addition_props: dict[str, Any] | bool | None,
         min_properties: float,
+        property_names: dict[str, Any] | None,
     ) -> None:
         """Add optional properties, then additional ones where the schema allows them, until `minProperties` holds.
 
@@ -726,10 +797,14 @@ class _JsonSchemaTestData:
                 data[key] = self._gen_any(properties[key])
             elif addition_props is False:
                 return
-            else:
+            elif property_names is None:
                 while (key := f'additionalProperty_{next(numbers)}') in data or key in properties:
                     pass
                 data[key] = self._gen_any(addition_props or {})
+            elif not self._add_generated_property(
+                data, data.keys() | properties.keys(), addition_props, property_names
+            ):
+                return
 
     def _str_gen(self, schema: dict[str, Any]) -> str:
         """Generate a string from a JSON Schema string."""

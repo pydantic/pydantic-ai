@@ -32,7 +32,7 @@ from pydantic_ai._instructions import (
     validate_instruction_id_segment,
 )
 from pydantic_ai._request_settings import merge_request_settings
-from pydantic_ai._utils import aclose_all, await_maybe, gather, replace_no_init
+from pydantic_ai._utils import aclose_all, await_maybe, gather, replace_no_init, validate_before_model_request_context
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, SkipModelRequest, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -71,8 +71,10 @@ from .abstract import (
     WrapOutputValidateHandler,
     _combination_roots,  # pyright: ignore[reportPrivateUsage]
     _held_to_ceiling,  # pyright: ignore[reportPrivateUsage]
+    _HeldHook,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _process_history_held,  # pyright: ignore[reportPrivateUsage]
+    _RunHook,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
     _serves_compaction_for,  # pyright: ignore[reportPrivateUsage]
     _state_context,  # pyright: ignore[reportPrivateUsage]
@@ -823,7 +825,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> None:
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                await capability.before_run(cap_ctx)
+                with _run_hook_held('before_run', capability, cap_ctx):
+                    await capability.before_run(cap_ctx)
 
     # --- Activation lifecycle hooks ---
 
@@ -936,7 +939,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> _agent_graph.AgentNode[AgentDepsT, Any]:
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                node = await capability.before_node_run(cap_ctx, node=node)
+                with _run_hook_held('before_node_run', capability, cap_ctx):
+                    node = await capability.before_node_run(cap_ctx, node=node)
         return node
 
     async def after_node_run(
@@ -948,7 +952,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
         for capability in reversed(self._dispatch):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                result = await capability.after_node_run(cap_ctx, node=node, result=result)
+                with _run_hook_held('after_node_run', capability, cap_ctx):
+                    result = await capability.after_node_run(cap_ctx, node=node, result=result)
         return result
 
     async def wrap_node_run(
@@ -981,10 +986,17 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 cap_ctx = _ctx_for_active_cap(capability, ctx)
                 if cap_ctx is None:
                     continue
+                held = _held_to_ceiling(cap_ctx, 'on_node_run_error')
+                # What it appends to the run's history stays there, whether it recovers or raises.
+                history = _RunHistory.held_by(cap_ctx, held)
                 try:
-                    return await capability.on_node_run_error(cap_ctx, node=node, error=error)
+                    recovered = await capability.on_node_run_error(cap_ctx, node=node, error=error)
                 except Exception as new_error:
+                    _hold_added_to(history)
                     error = new_error
+                    continue
+                _hold_added_to(history)
+                return recovered
             raise error
         finally:
             # The raised error's traceback holds this frame; retaining error would keep ctx.deps in a cycle.
@@ -1105,6 +1117,9 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                     continue
                 held = _held_to_ceiling(cap_ctx, 'on_model_request_error')
                 said = _what_it_says(error, copy=True) if held is not None else None
+                # What it appends to the run's history stays there when it raises: a retry starts from it, and a run
+                # driven by `iter` keeps it.
+                history = _RunHistory.held_by(cap_ctx, held)
                 try:
                     recovered = await capability.on_model_request_error(
                         cap_ctx, request_context=request_context, error=error
@@ -1113,11 +1128,14 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                     # Control flow, not a replacement error: a capability asking for another attempt has
                     # answered for the whole chain. Handing it to the next capability as `error` would let
                     # an outer one recover from — or re-wrap — the request for another attempt.
+                    _hold_added_to(history)
                     raise
                 except Exception as new_error:
+                    _hold_added_to(history)
                     _hold_raised_from_error_hook(held, new_error, handed=error, said=said)
                     error = new_error
                     continue
+                _hold_added_to(history)
                 if held is not None:
                     raise _writes_model_turn(held, 'return a response from `on_model_request_error`')
                 return recovered
@@ -1483,7 +1501,16 @@ def _make_run_wrap(
     inner: Callable[[], Awaitable[AgentRunResult[Any]]],
 ) -> Callable[[], Awaitable[AgentRunResult[Any]]]:
     async def wrapped() -> AgentRunResult[Any]:
-        return await cap.wrap_run(_ctx_for_cap(cap, ctx), handler=inner)
+        cap_ctx = _ctx_for_cap(cap, ctx)
+        with _run_hook_held('wrap_run', cap, cap_ctx) as history:
+            if history is None:
+                return await cap.wrap_run(cap_ctx, handler=inner)
+
+            async def handler() -> AgentRunResult[Any]:
+                with history.handing_on_the_run():
+                    return await inner()
+
+            return await cap.wrap_run(cap_ctx, handler=handler)
 
     return wrapped
 
@@ -1643,7 +1670,18 @@ def _make_node_run_wrap(
     async def wrapped(
         node: _agent_graph.AgentNode[AgentDepsT, Any],
     ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
-        return await cap.wrap_node_run(_ctx_for_cap(cap, ctx), node=node, handler=inner)
+        cap_ctx = _ctx_for_cap(cap, ctx)
+        with _run_hook_held('wrap_node_run', cap, cap_ctx) as history:
+            if history is None:
+                return await cap.wrap_node_run(cap_ctx, node=node, handler=inner)
+
+            async def handler(
+                node: _agent_graph.AgentNode[AgentDepsT, Any],
+            ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
+                with history.handing_on():
+                    return await inner(node)
+
+            return await cap.wrap_node_run(cap_ctx, node=node, handler=handler)
 
     return wrapped
 
@@ -2039,6 +2077,9 @@ class _RunHistory:
     snapshot: MessagesSnapshot
     # The capability that runs the hook, and its ceiling.
     held: tuple[str, Authority]
+    # Set once `wrap_run`'s handler returns: its `ctx.messages` is then the history the run started from, which the run
+    # has replaced, so nothing appended there is stored or held.
+    closed: bool = False
 
     @classmethod
     def of(
@@ -2049,11 +2090,18 @@ class _RunHistory:
         history = cap_ctx.messages if history is None else history
         return cls(history, snapshot_messages(history), held)
 
+    @classmethod
+    def held_by(cls, cap_ctx: RunContext[Any], held: tuple[str, Authority] | None) -> _RunHistory | None:
+        """`cap_ctx`'s history, for a hook of a capability `held` below `'operator'`, or `None` at `'operator'`."""
+        return None if held is None else cls.of(cap_ctx, held)
+
     def hold_added(self, checked: Sequence[ModelMessage] = ()) -> None:
         """Hold what the hook added to the history or changed in it in place, but in `checked`, the request's messages.
 
         Those are held already, as the request's.
         """
+        if self.closed:
+            return
         in_checked = {id(message) for message in checked}
         hold_added_messages(
             [message for message in self.history if id(message) not in in_checked], self.snapshot, *self.held
@@ -2062,6 +2110,72 @@ class _RunHistory:
     def snapshot_again(self) -> None:
         """Take the history as it stands now, so what a handler added to it isn't taken for the hook's."""
         self.snapshot = snapshot_messages(self.history)
+
+    @contextmanager
+    def handing_on(self) -> Generator[None]:
+        """Around a wrap hook's handler: hold what the hook added before calling it, and not what the handler added."""
+        self.hold_added()
+        try:
+            yield
+        finally:
+            self.snapshot_again()
+
+    @contextmanager
+    def handing_on_the_run(self) -> Generator[None]:
+        """Around `wrap_run`'s handler: hold what the hook added before calling it, and nothing after it returns.
+
+        By then the hook's `ctx.messages` is the history the run started from, which the run has replaced, as at
+        `after_run`: a message added to it isn't stored or sent.
+        """
+        self.hold_added()
+        try:
+            yield
+        finally:
+            self.closed = True
+
+
+@contextmanager
+def _run_hook_held(
+    hook: _RunHook, capability: AbstractCapability[AgentDepsT], cap_ctx: RunContext[AgentDepsT]
+) -> Generator[_RunHistory | None]:
+    """Around `capability`'s run or node `hook`: hold what it adds to the run's history when it's below `'operator'`.
+
+    `ctx.messages` is the history list itself, so what the hook appends there is stored with the run and sent from then
+    on. The whole history is compared, as for the model request hooks: these hooks run between the run's steps, where
+    the framework adds nothing to it but in a wrap hook's handler, which `_RunHistory.handing_on` leaves out. A tool
+    call `BackgroundTools` keeps running meanwhile hands its result to `ctx.enqueue`, which the run adds to the history
+    itself; only a tool hook in that call that appends to `ctx.messages` would have its message taken for this hook's.
+    Yields the history, for the handler, or `None` when nothing is held.
+    """
+    held = _held_to_ceiling(cap_ctx, hook)
+    if held is None or not _overrides_hook(capability, hook):
+        yield None
+        return
+    history = _RunHistory.of(cap_ctx, held)
+    try:
+        yield history
+    except Exception:
+        # The run can recover from the error, and one driven by `iter` keeps the history the hook appended to.
+        history.hold_added()
+        raise
+    history.hold_added()
+
+
+def _overrides_hook(capability: AbstractCapability[Any], hook: _HeldHook) -> bool:
+    """Whether `capability` has code of its own in `hook`, so there's anything to hold.
+
+    A wrapper hands every hook on, so it only does when it overrides the hook itself or what it wraps does.
+    """
+    if isinstance(capability, WrapperCapability):
+        own = getattr(type(capability), hook) is not getattr(WrapperCapability, hook)
+        return own or _overrides_hook(capability.wrapped, hook)
+    return getattr(type(capability), hook) is not getattr(AbstractCapability, hook)
+
+
+def _hold_added_to(history: _RunHistory | None) -> None:
+    """Hold what an error hook added to the run's history, when it's held: `history` is `None` at `'operator'`."""
+    if history is not None:
+        history.hold_added()
 
 
 async def _request_hook_held(
@@ -2077,8 +2191,9 @@ async def _request_hook_held(
     """
     held = _held_to_ceiling(cap_ctx, hook)
     run_hook = capability.prepare_model_request if hook == 'prepare_model_request' else capability.before_model_request
-    if held is None or getattr(type(capability), hook) is getattr(AbstractCapability, hook):
-        return await run_hook(cap_ctx, request_context)
+    if held is None or not _overrides_hook(capability, hook):
+        result = await run_hook(cap_ctx, request_context)
+        return validate_before_model_request_context(result) if hook == 'before_model_request' else result
     snapshot = snapshot_messages(request_context.messages)
     history = _RunHistory.of(cap_ctx, held, request_context.messages)
     instructions = _InstructionsSaid.of(request_context)
@@ -2107,6 +2222,8 @@ async def _request_hook_held(
         # An outer `wrap_model_request` can recover from the error, and the run then keeps what the hook added.
         hold_added()
         raise
+    if hook == 'before_model_request':
+        request_context = validate_before_model_request_context(request_context)
     hold_added()
     _check_instructions_unchanged(held, instructions, request_context)
     return request_context

@@ -23,7 +23,7 @@ from pydantic_ai.messages import CAPABILITY_PART_TYPES, CapabilityPart, Capabili
 # Walking the packages imports many modules, which would cost against the collection budget if done at import time (see
 # `tests/AGENTS.md`, "Test cost"), so everything below walks inside the tests, and `capability_cases` is imported there.
 
-_OPTIONAL_PACKAGES = ('pydantic_ai_pax', 'pydantic_clai2')
+_OPTIONAL_PACKAGES = ('pydantic_ai_pax',)
 """Packages that also declare kinds, installed next to the harness or not."""
 
 _FOLLOWS = re.compile(
