@@ -543,7 +543,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             if await dir_context_file_path(workspace, working_dir, self.filenames, state.excluded_files) is not None:
                 state.loaded_dirs.add(str(working_dir))
 
-
     async def _discover_autoload(
         self, workspace: Workspace, working_dir: Path
     ) -> tuple[list[LoadedContextFile], set[str], Workspace]:
