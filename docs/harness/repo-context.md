@@ -234,12 +234,6 @@ the workspace, so there is no nested context to surface. Each directory in the
 chain must itself resolve inside the working directory, so a symlinked directory
 in the path can't surface an instruction file from outside it.
 
-`traversal_tool_names` and `traversal_path_arg` are deprecated. Setting either
-to a non-default value emits `HarnessDeprecationWarning` and keeps the old
-tool-name and argument sniffing path active for hosts that do not emit events.
-With the defaults, sniffing is disabled, so a `FileSystem` event cannot deliver
-the same note twice.
-
 ## Trust
 
 Walk-up files become part of the agent's instructions, so the model gives them the same weight as the instructions you write yourself. That is what the strategy is for, and it means the working directory and every directory the walk-up reaches (`home_dir`, the repository root for `walk_up='repo_root'`, or every ancestor for `'all'`) should hold only instruction files you would put in your own instructions.
@@ -294,6 +288,10 @@ Injecting file contents into the system prompt costs prompt-cache stability: a c
 - Strategy 1 reads its files once at run start and injects them as system instructions, so the cached prefix stays byte-identical across the turns of a run. If a file changes between runs of the same conversation, the change is [appended](../agent.md#appending-instruction-changes), as a diff when that's shorter, instead of rewriting the prefix.
 - Strategy 3 is volatile (it depends on which directory was just touched), so its note is enqueued in the message tail, never in the system prompt, and cannot invalidate the cached prefix.
 
+## Two of them
+
+`RepoContext` declares the default `id` `'repo_context'`, since two would read the same files from the run's workspace. Two on one agent, such as one of your own beside the one `Coder` bundles, combine into one: list options such as `filenames` are unioned, and any other option both set takes the later value. A `RepoContext` passed to a run replaces the agent's instead of combining with it. To keep two apart, give one its own `id`.
+
 ## Configuration
 
 ```python {test="skip - signature listing with defaults, not a complete call"}
@@ -312,13 +310,9 @@ RepoContext(
     nested_inject='contents',       # 'contents' | 'pointer'
     nested_exclude=('node_modules', '.venv', 'venv', 'site-packages', 'vendor', 'third_party'),  # fnmatch patterns Strategy 3 skips
     nested_max_chars=32_000,        # int | None: cap on inlined nested contents per conversation
-    traversal_tool_names=frozenset({'list_directory', 'read_file'}),  # deprecated fallback
-    traversal_path_arg='path',                                       # deprecated fallback
     asset_roots=('.claude', '.agents', '.codex', '.grok'),
 )
 ```
-
-`workspace_dir=` is deprecated and ignored: the working directory comes from the workspace.
 
 ## Scope
 
@@ -340,7 +334,7 @@ Nested traversal now also skips a directory the working directory's `.gitmodules
 
 ## Telemetry
 
-`RepoContext` emits no spans, events, or callbacks of its own. Before the run it walks up from the working directory and reads instruction files through the run's workspace, which can be a remote sandbox, and the files it loads appear in the model's instructions and as context file parts in the message history. Nested instruction files are loaded as it follows `FileSystem` events for the directories the agent reads. Each read is a [`workspace {operation}` span](../logfire.md#workspace-spans). Setting the deprecated `traversal_tool_names` or `traversal_path_arg` emits a `HarnessDeprecationWarning`.
+`RepoContext` emits no spans, events, or callbacks of its own. Before the run it walks up from the working directory and reads instruction files through the run's workspace, which can be a remote sandbox, and the files it loads appear in the model's instructions and as context file parts in the message history. Nested instruction files are loaded as it follows `FileSystem` events for the directories the agent reads. Each read is a [`workspace {operation}` span](../logfire.md#workspace-spans).
 
 ## Further reading
 

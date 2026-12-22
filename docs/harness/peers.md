@@ -120,10 +120,6 @@ For multi-worker servers across machines (such as a Postgres-backed service) or 
 
 Pass `max_received_per_request` on `Peers` (default `10`, or `None` for unlimited) to bound how many peer messages enter a single model request.
 
-### Deprecations
-
-The older split types [PeerConnection][pydantic_ai_harness.peers.PeerConnection], [PeerInbox][pydantic_ai_harness.peers.PeerInbox], and [LocalPeerInbox][pydantic_ai_harness.peers.LocalPeerInbox], along with `InMemoryPeerNetwork.join()`, `Peers(handle=...)`, and `Peers(network, inbox=...)`, are deprecated and emit `HarnessDeprecationWarning`. They will be removed in a future major release. Use `PeerNetwork`, `PeerEndpoint`, `Peers(network, address=...)`, and `SqlitePeerNetwork` instead.
-
 ### Wire format
 
 `TypeAdapter(PeerMessage)` is the harness-neutral message format, so an adapter for an agent outside Pydantic AI can exchange messages with a host network:
@@ -186,15 +182,9 @@ Unlike [Sub-agents](subagents.md), [Peers][pydantic_ai_harness.peers.Peers] does
 
 ::: pydantic_ai_harness.peers.SqlitePeerNetwork
 
-::: pydantic_ai_harness.peers.PeerConnection
-
 ::: pydantic_ai_harness.peers.PeerInfo
 
 ::: pydantic_ai_harness.peers.PeerDelivery
-
-::: pydantic_ai_harness.peers.PeerInbox
-
-::: pydantic_ai_harness.peers.LocalPeerInbox
 
 ::: pydantic_ai_harness.peers.PeerSender
 

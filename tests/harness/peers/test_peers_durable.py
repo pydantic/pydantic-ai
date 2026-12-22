@@ -15,19 +15,10 @@ from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness import HarnessDeprecationWarning
-from pydantic_ai_harness.peers import (
-    InMemoryPeerNetwork,
-    LocalPeerInbox,  # pyright: ignore[reportDeprecated]
-    Peers,
-    PeerSender,
-    SqlitePeerNetwork,
-    read_peer_message,
-)
+from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers, PeerSender, SqlitePeerNetwork, read_peer_message
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._legacy_durable_wrappers import (
     LEGACY_DURABLE_WRAPPERS,
-    LEGACY_WRAPPER_NOUNS,
     LegacyDurableWrapper,
     wrap_in_legacy_durable_agent,
 )
@@ -389,38 +380,8 @@ async def test_suspended_claim_exceeding_claim_ttl_fences_resumed_worker(
     assert await net.list_pending('bob') == []
 
 
-async def test_legacy_connection_refuses_durable_execution() -> None:
-    net = InMemoryPeerNetwork()
-    with pytest.warns(HarnessDeprecationWarning):
-        inbox = LocalPeerInbox()  # pyright: ignore[reportDeprecated]
-        conn = net.join(handle='alice', inbox=inbox)  # pyright: ignore[reportDeprecated]
-        legacy_cap = Peers(conn, inbox=inbox)  # pyright: ignore[reportDeprecated]
-    with pytest.raises(UserError, match='Deprecated `PeerConnection`/`PeerInbox` is not supported under durable'):
-        Agent(
-            FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
-            name='alice',
-            capabilities=[legacy_cap, RecordingDurability()],
-        )
-
-
 @pytest.mark.parametrize('wrapper', LEGACY_DURABLE_WRAPPERS)
-def test_legacy_durable_wrappers_refuse_legacy_connection_and_accept_network(wrapper: LegacyDurableWrapper) -> None:
-    net = InMemoryPeerNetwork()
-    with pytest.warns(HarnessDeprecationWarning):
-        inbox = LocalPeerInbox()  # pyright: ignore[reportDeprecated]
-        conn = net.join(handle='alice', inbox=inbox)  # pyright: ignore[reportDeprecated]
-        legacy_cap = Peers(conn, inbox=inbox)  # pyright: ignore[reportDeprecated]
-    legacy_agent = Agent(TestModel(), name=f'peers_legacy_{wrapper}', capabilities=[legacy_cap])
-    engine, _, _ = LEGACY_WRAPPER_NOUNS[wrapper]
-    with pytest.raises(
-        UserError,
-        match=(
-            f'`Peers` does not support durable execution with {engine}, so the deprecated `{wrapper}` cannot '
-            'wrap an agent that uses it: Deprecated `PeerConnection`/`PeerInbox` is not supported under durable'
-        ),
-    ):
-        wrap_in_legacy_durable_agent(wrapper, legacy_agent)
-
+def test_legacy_durable_wrappers_accept_a_peer_network(wrapper: LegacyDurableWrapper) -> None:
     network_agent = Agent(
         TestModel(), name=f'peers_network_{wrapper}_{uuid.uuid4().hex}', capabilities=[Peers(InMemoryPeerNetwork())]
     )

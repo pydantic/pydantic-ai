@@ -311,11 +311,15 @@ def default_change(previous: StatePart, content: str | StructuredContent) -> str
     return '\n'.join(difflib.unified_diff(before_lines, after_lines, 'before', 'after', lineterm='', n=2))
 
 
-def change_format(part: StatePart) -> ChangeFormat | None:
-    """The format of `part`'s stored change: a unified diff starts with its `--- before` header, a JSON Patch with `[`."""
-    if part.change is None:
-        return None
-    if type(part).render_change is not StatePart.render_change:
+def change_format(previous: StatePart, part: StatePart) -> ChangeFormat:
+    """The format of `part`'s change from `previous`: a unified diff starts with `--- before`, a JSON Patch with `[`.
+
+    A `render_change` override's change is `'custom'`, unless it's the default change, as `super().render_change()`
+    returns: then it's labelled as the diff or JSON Patch it is.
+    """
+    assert part.change is not None
+    overridden = type(part).render_change is not StatePart.render_change
+    if overridden and part.change != default_change(previous, part.content):
         return 'custom'
     return 'diff' if part.change.startswith('--- before') else 'json-patch'
 
@@ -415,7 +419,7 @@ def _statement(previous: _state.Statement | None, fold: StateFold, wanted: State
     if change is None:
         return replace(wanted, base_hash=None, change=None)
     candidate = replace(wanted, base_hash=previous.hash, change=change)
-    shown = _RenderedStatePart.of(candidate, form=change_format(candidate) or 'diff')
+    shown = _RenderedStatePart.of(candidate, form=change_format(prior, candidate))
     if _rendered_length(shown) < _rendered_length(wanted):
         if (key := _change_key(prior, candidate, change)) is not None:
             _remember_change(key, True)
@@ -1078,16 +1082,15 @@ def _projected(part: StatePart, last: dict[StateKey, StatePart], ended: set[int]
     previous = fold.apply(part)
     if part.withdrawn:
         return _RenderedStatePart.of(part, form='full') if previous is not None and previous.text is not None else None
-    form = change_format(part)
     # The stored change is bound to both ends: the earlier statement it was computed against (`base_hash`) and the
     # value it leads to. A hook that replaced `content`, such as a redaction, leaves a change that no longer describes it.
     if (
-        form is not None
+        part.change is not None
         and previous is not None
         and previous.hash == part.base_hash
         and previous.authority == effective_authority(part)
     ):
         assert prior is not None  # the fold holds a statement's part with its text
         if _stored_change_holds(prior, part):
-            return _RenderedStatePart.of(part, form=form)
+            return _RenderedStatePart.of(part, form=change_format(prior, part))
     return _RenderedStatePart.of(part, form='full')

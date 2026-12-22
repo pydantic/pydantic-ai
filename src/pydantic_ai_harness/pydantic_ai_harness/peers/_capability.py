@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Any, ClassVar, Self, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 from weakref import ReferenceType, WeakKeyDictionary, ref
 
 from anyio import CancelScope
-from typing_extensions import deprecated
 
 from pydantic_ai import CallToolsNode, ModelRequestNode
 from pydantic_ai._agent_graph import AgentNode, SetFinalResult
@@ -31,19 +29,12 @@ from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset, ToolsetTool
 from pydantic_ai_harness._combine import one_per_id
-from pydantic_ai_harness._warn import HarnessDeprecationWarning
-from pydantic_ai_harness.peers._inbox import (
-    LocalPeerInbox,  # pyright: ignore[reportDeprecated]
-    _LocalPeerInbox,  # pyright: ignore[reportPrivateUsage]
-)
 from pydantic_ai_harness.peers._message import make_peer_message, read_peer_message
 from pydantic_ai_harness.peers._network import InMemoryPeerNetwork
 from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
-    PeerConnection,  # pyright: ignore[reportDeprecated]
     PeerDelivery,
     PeerEndpoint,
-    PeerInbox,  # pyright: ignore[reportDeprecated]
     PeerInfo,
     PeerMessageBatch,
     PeerNetwork,
@@ -54,7 +45,6 @@ if TYPE_CHECKING:
     from pydantic_ai import AgentRunResult
     from pydantic_ai._instructions import AgentInstructions
     from pydantic_ai.agent import AbstractAgent
-    from pydantic_ai.durable_exec import DurabilityEngineSpec
     from pydantic_ai.models import ModelRequestContext
 
 PEER_TOOL_NAMES: tuple[str, ...] = ('list_peers', 'send_message')
@@ -81,9 +71,7 @@ _INSTRUCTIONS_SEND_ONLY = (
     'A peer reads your message at its next model request, which may be much later. Do not wait for a reply.'
 )
 
-_memberships: WeakKeyDictionary[
-    InMemoryPeerNetwork, dict[str, tuple[ReferenceType[object], PeerEndpoint, _LocalPeerInbox]]
-] = WeakKeyDictionary()
+_memberships: WeakKeyDictionary[InMemoryPeerNetwork, dict[str, ReferenceType[object]]] = WeakKeyDictionary()
 """Static members `Peers` registered on each `InMemoryPeerNetwork`, by address.
 
 A new `Peers(network)` bound to the same agent, as a run capability or from a capability function, reuses the
@@ -109,43 +97,6 @@ class _ReadState:
     """Message IDs delivered into a model request and awaiting acknowledgement once the node completes."""
     held_by_run: bool = False
     """Whether `wrap_run` holds this run, and releases the mailbox at its end, as for a copy active from the start."""
-
-
-class _LegacyAdapterEndpoint:
-    """Compatibility wrapper adapting a deprecated `(PeerConnection, PeerInbox | None)` pair to `PeerEndpoint`."""
-
-    def __init__(self, connection: PeerConnection, inbox: PeerInbox | None) -> None:  # pyright: ignore[reportDeprecated]
-        self._connection = connection
-        self._inbox = inbox
-
-    async def list_peers(self) -> Sequence[PeerInfo]:
-        return await self._connection.peers()
-
-    async def send(
-        self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
-    ) -> PeerDelivery:
-        return await self._connection.send(recipient, text, key=idempotency_key, reply_to=reply_to)
-
-    async def take(self, run_id: str, *, read_key: str, limit: int | None = None) -> PeerMessageBatch:
-        assert self._inbox is not None
-        return PeerMessageBatch(messages=tuple(await self._inbox.take(run_id)))
-
-    async def acknowledge(self, run_id: str, message_ids: Sequence[str], *, claim_token: str | None = None) -> None:
-        assert self._inbox is not None
-        for message_id in message_ids:
-            await self._inbox.acknowledge(message_id)
-
-    async def release(self, run_id: str, *, claim_token: str | None = None) -> None:
-        assert self._inbox is not None
-        await self._inbox.release(run_id)
-
-
-class _LegacyAdapterNetwork:
-    def __init__(self, connection: PeerConnection, inbox: PeerInbox | None) -> None:  # pyright: ignore[reportDeprecated]
-        self._endpoint = _LegacyAdapterEndpoint(connection, inbox)
-
-    def endpoint(self, address: str) -> PeerEndpoint:
-        return self._endpoint
 
 
 def _history_peer_message_ids(messages: Sequence[ModelMessage]) -> set[str]:
@@ -184,8 +135,8 @@ class Peers(AbstractCapability[AgentDepsT]):
     starts an idle recipient's run is the host's policy, not this capability's.
     """
 
-    network: PeerNetwork | PeerConnection  # pyright: ignore[reportDeprecated]
-    """Shared `PeerNetwork` (or deprecated `PeerConnection`)."""
+    network: PeerNetwork
+    """Shared `PeerNetwork`."""
     _: KW_ONLY
     address: str | Callable[[RunContext[AgentDepsT]], str] | None = None
     """Static address string, per-run `ctx -> str` resolver, or `None` to use the agent's `name`."""
@@ -193,103 +144,17 @@ class Peers(AbstractCapability[AgentDepsT]):
     """Peer tools to register, from `PEER_TOOL_NAMES`. Defaults to all; pass `()` for receive-only."""
     max_received_per_request: int | None = 10
     """Maximum number of incoming peer messages delivered into a single model request (`None` for unlimited)."""
-    inbox: PeerInbox | None = None  # pyright: ignore[reportDeprecated]
-    """Deprecated: pass a `PeerNetwork` instead. Only accepted with a deprecated `PeerConnection` or `InMemoryPeerNetwork`."""
-    handle: str | None = None
-    """Deprecated alias for `address`."""
     max_messages_per_run: int = 10
     """Maximum outbound `send_message` deliveries per run."""
     max_message_bytes: int = MAX_MESSAGE_BYTES
     max_listed: int = 30
     id: str | None = 'peers'
     _agent_name: str | None = field(default=None, init=False, repr=False, compare=False)
-    _resolved_network: PeerNetwork | None = field(default=None, init=False, repr=False, compare=False)
-    _legacy_connection: bool = field(default=False, init=False, repr=False, compare=False)
     _bound_static_address: str | None = field(default=None, init=False, repr=False, compare=False)
     _enabled_tools: frozenset[str] = field(default=_ALL_TOOLS, init=False, repr=False, compare=False)
 
     _send_state: ClassVar[CapabilityState[_SendState]] = CapabilityState(_SendState, tool_access='copy')
     _read_state: ClassVar[CapabilityState[_ReadState]] = CapabilityState(_ReadState)
-
-    if TYPE_CHECKING:
-
-        @overload
-        def __init__(
-            self,
-            network: PeerNetwork,
-            *,
-            address: str | Callable[[RunContext[AgentDepsT]], str] | None = None,
-            tools: Sequence[str] = PEER_TOOL_NAMES,
-            max_received_per_request: int | None = 10,
-            max_messages_per_run: int = 10,
-            max_message_bytes: int = MAX_MESSAGE_BYTES,
-            max_listed: int = 30,
-            id: str | None = 'peers',
-            description: str | None = None,
-            defer_loading: bool = False,
-        ) -> None: ...
-
-        @overload
-        @deprecated(
-            '`Peers(network, handle=...)` and `Peers(network, inbox=...)` are deprecated; '
-            'drop `inbox=` and pass `Peers(network, address=...)` (or `Peers(SqlitePeerNetwork(path), address=...)` '
-            'with `await network.register(address)` for disk persistence). They will be removed in a future major release.',
-            category=HarnessDeprecationWarning,
-        )
-        def __init__(
-            self,
-            network: InMemoryPeerNetwork,
-            *,
-            address: str | Callable[[RunContext[AgentDepsT]], str] | None = None,
-            tools: Sequence[str] = PEER_TOOL_NAMES,
-            max_received_per_request: int | None = 10,
-            inbox: LocalPeerInbox | None = None,  # pyright: ignore[reportDeprecated]
-            handle: str | None = None,
-            max_messages_per_run: int = 10,
-            max_message_bytes: int = MAX_MESSAGE_BYTES,
-            max_listed: int = 30,
-            id: str | None = 'peers',
-            description: str | None = None,
-            defer_loading: bool = False,
-        ) -> None: ...
-
-        @overload
-        @deprecated(
-            'Passing a `PeerConnection` and `inbox=` to `Peers` is deprecated; '
-            'implement `PeerNetwork` (`endpoint(address) -> PeerEndpoint`) and pass `Peers(network, address=...)` '
-            'instead. It will be removed in a future major release.',
-            category=HarnessDeprecationWarning,
-        )
-        def __init__(
-            self,
-            network: PeerConnection,  # pyright: ignore[reportDeprecated]
-            *,
-            inbox: PeerInbox | None = None,  # pyright: ignore[reportDeprecated]
-            tools: Sequence[str] = PEER_TOOL_NAMES,
-            max_messages_per_run: int = 10,
-            max_message_bytes: int = MAX_MESSAGE_BYTES,
-            max_listed: int = 30,
-            id: str | None = 'peers',
-            description: str | None = None,
-            defer_loading: bool = False,
-        ) -> None: ...
-
-        def __init__(
-            self,
-            network: PeerNetwork | PeerConnection,  # pyright: ignore[reportDeprecated]
-            *,
-            address: str | Callable[[RunContext[AgentDepsT]], str] | None = None,
-            tools: Sequence[str] = PEER_TOOL_NAMES,
-            max_received_per_request: int | None = 10,
-            inbox: PeerInbox | None = None,  # pyright: ignore[reportDeprecated]
-            handle: str | None = None,
-            max_messages_per_run: int = 10,
-            max_message_bytes: int = MAX_MESSAGE_BYTES,
-            max_listed: int = 30,
-            id: str | None = 'peers',
-            description: str | None = None,
-            defer_loading: bool = False,
-        ) -> None: ...
 
     def _resolve_tools(self) -> frozenset[str]:
         if isinstance(self.tools, str) or not isinstance(self.tools, Sequence):
@@ -306,61 +171,9 @@ class Peers(AbstractCapability[AgentDepsT]):
             raise UserError('Peers limits must be positive.')
         if self.max_received_per_request is not None and self.max_received_per_request < 1:
             raise UserError('`max_received_per_request` must be positive.')
-        if self.handle is not None and self.address is not None:
-            raise UserError('Pass `address=...`, not both `address=` and deprecated `handle=`.')
         self._enabled_tools = self._resolve_tools()
-
-        if isinstance(self.network, PeerNetwork):
-            self._init_network()
-        elif callable(getattr(self.network, 'send', None)):
-            self._init_legacy()
-        else:
-            raise UserError('`Peers` requires a `PeerNetwork` (or deprecated `PeerConnection`).')
-
-    def _init_network(self) -> None:
-        if self.handle is not None:
-            warnings.warn(
-                '`Peers(handle=...)` is deprecated; use `Peers(network, address=...)` instead. '
-                'It will be removed in a future major release.',
-                category=HarnessDeprecationWarning,
-                stacklevel=4,
-            )
-            self.address = self.handle
-            self.handle = None
-        if self.inbox is not None and not isinstance(self.network, InMemoryPeerNetwork):
-            raise UserError('`inbox=` cannot be passed with a `PeerNetwork`; the network owns each address inbox.')
-        if self.inbox is not None:
-            warnings.warn(
-                '`Peers(network, inbox=...)` is deprecated; drop `inbox=` and pass `Peers(network, address=...)` '
-                '(or `Peers(SqlitePeerNetwork(path), address=...)` with `await network.register(address)` '
-                'for disk persistence). It will be removed in a future major release.',
-                category=HarnessDeprecationWarning,
-                stacklevel=4,
-            )
-        self._resolved_network = self.network  # type: ignore[assignment]
-        self._legacy_connection = False
-
-    def _init_legacy(self) -> None:
-        if self.handle is not None:
-            raise UserError('`Peers(handle=...)` names a network member; a host `PeerConnection` has its own.')
-        if self.address is not None:
-            raise UserError(
-                '`Peers(address=...)` requires a `PeerNetwork`; a deprecated `PeerConnection` has its own identity.'
-            )
-        if self.max_received_per_request != 10:
-            raise UserError('`max_received_per_request` requires a `PeerNetwork`, not a deprecated `PeerConnection`.')
-        self.max_received_per_request = None
-        if not self._enabled_tools and self.inbox is None:
-            raise UserError('`Peers(connection, tools=())` requires an `inbox=` to receive messages.')
-        warnings.warn(
-            'Passing a `PeerConnection` and `inbox=` to `Peers` is deprecated; implement `PeerNetwork` '
-            '(`endpoint(address) -> PeerEndpoint`) and pass `Peers(network, address=...)` instead. '
-            'It will be removed in a future major release.',
-            category=HarnessDeprecationWarning,
-            stacklevel=4,
-        )
-        self._resolved_network = _LegacyAdapterNetwork(self.network, self.inbox)  # type: ignore[arg-type]
-        self._legacy_connection = True
+        if not isinstance(self.network, PeerNetwork):
+            raise UserError('`Peers` requires a `PeerNetwork`, which implements `endpoint(address) -> PeerEndpoint`.')
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -372,41 +185,28 @@ class Peers(AbstractCapability[AgentDepsT]):
         """Not spec-serializable: the capability holds a live network."""
         return None
 
-    def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
-        """Supported on durable engines for `PeerNetwork`; deprecated `PeerConnection`/`PeerInbox` is refused."""
-        if self._legacy_connection:
-            return (
-                'Deprecated `PeerConnection`/`PeerInbox` is not supported under durable execution; '
-                'pass a `PeerNetwork` implementing `endpoint(address) -> PeerEndpoint` instead.'
-            )
-        return None
-
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> Self:
         """Per-run state lives in `CapabilityState`, so one capability instance serves concurrent runs."""
         return self
 
     def for_agent(self, agent: AbstractAgent[AgentDepsT, object]) -> AbstractCapability[AgentDepsT]:
         """Bind static agent identity on `InMemoryPeerNetwork` or capture `agent.name` as the default address."""
-        if self._legacy_connection:
-            return self
         copied = copy.copy(self)
         copied._agent_name = agent.name
         if callable(self.address):
-            if self.inbox is not None:
-                raise UserError('`inbox=` cannot be combined with a dynamic `address=` resolver.')
             return copied
         static_addr = self.address or agent.name
         if not static_addr:
             raise UserError('`Peers` needs a static `address`, a per-run `address=` resolver, or an agent `name`.')
         copied._bound_static_address = static_addr
-        if isinstance(self._resolved_network, InMemoryPeerNetwork):
-            copied._register_in_memory(self._resolved_network, static_addr, agent)
+        if isinstance(self.network, InMemoryPeerNetwork):
+            copied._register_in_memory(self.network, static_addr, agent)
         return copied
 
     def _check_existing_membership(
         self,
         network: InMemoryPeerNetwork,
-        memberships: dict[str, tuple[ReferenceType[object], PeerEndpoint, _LocalPeerInbox]],
+        memberships: dict[str, ReferenceType[object]],
         address: str,
         agent: AbstractAgent[AgentDepsT, object],
     ) -> bool:
@@ -417,10 +217,8 @@ class Peers(AbstractCapability[AgentDepsT]):
             member = None
         if member is None:
             return False
-        if member[0]() is not agent:
+        if member() is not agent:
             raise UserError(f'Peer handle {address!r} is already in use.')
-        if self.inbox is not None and self.inbox is not member[2]:
-            raise UserError(f'The agent already joined as {address!r} with another inbox; pass that inbox.')
         return True
 
     def _register_in_memory(
@@ -430,25 +228,14 @@ class Peers(AbstractCapability[AgentDepsT]):
         if self._check_existing_membership(network, memberships, address, agent):
             return
         existing = network._members.get(address)  # pyright: ignore[reportPrivateUsage]
-        if existing is not None:
-            if self.inbox is not None and self.inbox is not existing.inbox:
-                raise UserError(f'Peer handle {address!r} is already in use.')
-            if not existing.registered:
-                network._register_sync(address, handle=address, inbox=existing.inbox)  # pyright: ignore[reportPrivateUsage]
-            memberships[address] = (ref[object](agent), network.endpoint(address), existing.inbox)
-            return
-        inbox = self.inbox or _LocalPeerInbox(
-            max_pending=network._max_pending,  # pyright: ignore[reportPrivateUsage]
-            max_message_bytes=network._max_message_bytes,  # pyright: ignore[reportPrivateUsage]
-        )
-        if not isinstance(inbox, _LocalPeerInbox):
-            raise UserError('`InMemoryPeerNetwork` delivers to a `LocalPeerInbox`; pass one as `inbox`.')
-        endpoint = network._register_sync(address, handle=address, inbox=inbox)  # pyright: ignore[reportPrivateUsage]
-        memberships[address] = (ref[object](agent), endpoint, inbox)
+        if existing is None:
+            network._register_sync(address, handle=address)  # pyright: ignore[reportPrivateUsage]
+        elif not existing.registered:
+            # An unregistered mailbox, such as one the host delivered to first, keeps its messages and `accepting` flag.
+            network._register_sync(address, handle=address, accepting=existing.inbox.accepting)  # pyright: ignore[reportPrivateUsage]
+        memberships[address] = ref[object](agent)
 
     def _resolve_address(self, ctx: RunContext[AgentDepsT]) -> str:
-        if self._legacy_connection:
-            return '<legacy>'
         state = self._send_state(ctx)
         if state.address is not None:
             return state.address
@@ -464,8 +251,7 @@ class Peers(AbstractCapability[AgentDepsT]):
         return addr
 
     def _get_endpoint(self, address: str) -> PeerEndpoint:
-        assert self._resolved_network is not None
-        return self._resolved_network.endpoint(address)
+        return self.network.endpoint(address)
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         if not self._enabled_tools:
@@ -625,8 +411,6 @@ class Peers(AbstractCapability[AgentDepsT]):
         return result
 
     async def _take(self, ctx: RunContext[AgentDepsT], *, phase: str, attempt: int) -> None:
-        if self._legacy_connection and self.inbox is None:
-            return
         assert ctx.run_id is not None
         state = self._read_state(ctx)
         limit = self.max_received_per_request

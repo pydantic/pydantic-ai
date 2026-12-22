@@ -9,7 +9,6 @@ import dataclasses
 import json
 import re
 import time
-import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -29,7 +28,7 @@ import pydantic_ai
 import pydantic_ai_harness
 import pydantic_ai_harness.compaction as compaction
 from pydantic_ai import Agent, Tool, ToolReturn
-from pydantic_ai._context_size import mark_context_input_tokens
+from pydantic_ai._context_size import mark_context_input_tokens, mark_context_window
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -40,6 +39,7 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     CompactionThreshold,
     FileUnderstanding,
+    Instrumentation,
     ModelFallback,
     ReinjectSystemPrompt,
     ToolSearch,
@@ -114,7 +114,7 @@ from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settin
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
-from pydantic_ai_harness import BackgroundTools, HarnessDeprecationWarning, Memory
+from pydantic_ai_harness import BackgroundTools, Memory
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.code_mode import RunCodeCallPart
 from pydantic_ai_harness.compaction import (
@@ -245,6 +245,9 @@ def _make_ctx(
         conversation_id: str | None = None
         tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
         trace_include_content: bool = False
+        # No resolved capabilities, like a context outside an instrumented run: the summarizer follows the global
+        # instrumentation.
+        root_capability: None = None
         # Like a context outside an agent run's event stream, so no compaction events are emitted.
         _event_stream_buffer: None = None
         # A declared field, like the real `RunContext`: a strategy reached from
@@ -1442,27 +1445,8 @@ class TestCompaction:
         ],
     )
     def test_validation_summary_prompt_fields(self, summary_prompt: str | None):
-        with pytest.warns(
-            HarnessDeprecationWarning, match=r'`summary_prompt` must contain a `\{messages\}` placeholder'
-        ) as warned:
+        with pytest.raises(ValueError, match=r'`summary_prompt` must contain a `\{messages\}` placeholder'):
             SummarizingCompaction(model='test', summary_prompt=summary_prompt)  # pyright: ignore[reportArgumentType]
-        assert warned[0].filename == __file__
-
-    async def test_focusing_an_invalid_summary_prompt_does_not_warn_again(self):
-        prompts: list[str] = []
-
-        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            prompts.append(_request_texts(messages)[-1])
-            return ModelResponse(parts=[TextPart('summary')])
-
-        with pytest.warns(HarnessDeprecationWarning):
-            comp = SummarizingCompaction(
-                model=FunctionModel(summarize), summary_prompt='Summarize the conversation.', keep_messages=1
-            )
-        with warnings.catch_warnings():
-            warnings.simplefilter('error')
-            await compacted(comp, [_user('first'), _assistant(_LONG_REPLY), _user('next')], focus='the deploy plan')
-        assert prompts[0].endswith('\n\nGive particular weight to: the deploy plan')
 
     async def test_summary_prompt_with_escaped_braces_is_accepted(self):
         prompts: list[str] = []
@@ -3367,6 +3351,91 @@ class TestClearToolResults:
         result = await _handle(cap, _make_ctx(rc.messages), rc)
         assert _return_contents(result.messages) == ['[tool result cleared]']
 
+    @pytest.mark.parametrize('fraction', [0, 1, -0.5])
+    def test_validation_min_clear_fraction(self, fraction: float):
+        with pytest.raises(ValueError, match='`min_clear_fraction` must be greater than 0 and less than 1'):
+            ClearToolResults(min_clear_fraction=fraction)
+
+    async def test_threshold_clears_a_small_gain_without_min_clear_fraction(self):
+        """Without `min_clear_fraction`, a threshold's request clears whatever is outside the kept pairs."""
+        messages: list[ModelMessage] = [_user('x' * 4_000), *_pair('fn', 'tc1', 'tiny')]
+        result = await compacted(ClearToolResults(keep_pairs=0), messages, reason='threshold')
+        assert _return_contents(result) == ['[tool result cleared]']
+
+    @pytest.mark.parametrize(
+        ('reason', 'clears'),
+        [
+            pytest.param('threshold', False, id='threshold'),
+            pytest.param('manual', True, id='manual'),
+            pytest.param('context_overflow', True, id='context-overflow'),
+        ],
+    )
+    async def test_min_clear_fraction_leaves_a_small_threshold_clear_to_the_next_capability(
+        self, reason: str, clears: bool
+    ):
+        """Past a threshold, a clear that reclaims less than `min_clear_fraction` of the history declines.
+
+        Requests with another reason clear as before.
+        """
+        cap = ClearToolResults(keep_pairs=0, min_clear_fraction=0.25)
+        messages: list[ModelMessage] = [_user('x' * 4_000), *_pair('fn', 'tc1', 'tiny')]
+        result = await compacted(cap, messages, reason=reason)
+        assert _return_contents(result) == (['[tool result cleared]'] if clears else ['tiny'])
+
+    @pytest.mark.parametrize(
+        ('context_window', 'recorded_window', 'prompt_chars', 'clears'),
+        [
+            pytest.param(None, None, 4_000, False, id='unknown-window-under-fallback-ceiling-declines'),
+            pytest.param(None, None, 2_000_000, True, id='unknown-window-past-fallback-ceiling-clears'),
+            pytest.param(100_000, None, 4_000, False, id='under-ceiling-declines'),
+            pytest.param(1_100, None, 4_000, True, id='past-ceiling-clears'),
+            pytest.param(100_000, 1_100, 4_000, True, id='past-recorded-ceiling-clears'),
+        ],
+    )
+    async def test_min_clear_fraction_stops_applying_near_the_window(
+        self, context_window: int | None, recorded_window: int | None, prompt_chars: int, clears: bool
+    ):
+        """Past 90% of the serving model's window a small clear still clears: no later handler may be left in time.
+
+        A window a durable request recorded is read first, as `CompactionThreshold` reads it, and an unknown window
+        falls back to the 200,000 tokens `Coder`'s threshold measures against, so the ceiling always holds.
+        """
+        cap = ClearToolResults(keep_pairs=0, min_clear_fraction=0.25)
+        model = TestModel(profile=ModelProfile(context_window=context_window))
+        call, tool_return = _pair('fn', 'tc1', 'tiny')
+        assert isinstance(call, ModelResponse)
+        mark_context_window(call, model.model_name, recorded_window)
+        request = CompactionRequest(
+            reason='threshold',
+            messages=[_user('x' * prompt_chars), call, tool_return],
+            conversation_request=CompactionModelRequest(
+                model=model, settings=None, parameters=ModelRequestParameters()
+            ),
+        )
+        result = await cap.compact_history(RunContext[None](deps=None, model=model, usage=RunUsage()), request)
+        assert (result is not None) == clears
+
+    async def test_min_clear_fraction_clears_a_large_threshold_clear(self):
+        cap = ClearToolResults(keep_pairs=0, min_clear_fraction=0.25)
+        messages: list[ModelMessage] = [_user('x' * 1_000), *_pair('fn', 'tc1', 'y ' * 2_000)]
+        result = await compacted(cap, messages, reason='threshold')
+        assert _return_contents(result) == ['[tool result cleared]']
+
+    async def test_min_clear_fraction_measures_only_what_follows_the_latest_compaction(self):
+        """The history before an earlier compaction isn't sent, so it doesn't count towards `min_clear_fraction`.
+
+        Counted, the long prompt before the compaction would make this clear look too small to make.
+        """
+        cap = ClearToolResults(keep_pairs=0, min_clear_fraction=0.25)
+        messages: list[ModelMessage] = [
+            _user('x' * 40_000),
+            _assistant('ok'),
+            ModelRequest(parts=[CompactionPart(content='Earlier summary.')]),
+            *_pair('fn', 'tc1', 'y ' * 2_000),
+        ]
+        result = await compacted(cap, messages, reason='threshold')
+        assert _return_contents(result) == ['[tool result cleared]']
+
     async def test_no_tool_pairs_is_noop(self):
         cap = ClearToolResults(keep_pairs=0)
         messages: list[ModelMessage] = [_user('a'), _assistant('b')]
@@ -4647,6 +4716,28 @@ class TestCompactionSpan:
         assert 'baggage_conflict.gen_ai.conversation.id' not in summary_run['attributes']
         # It shares the parent's conversation, so it has no other top-level conversation to record.
         assert 'pydantic_ai.root_conversation_id' not in summary_run['attributes']
+
+    @pytest.mark.usefixtures('instrument_all_agents')
+    async def test_summary_run_follows_the_parents_content_setting(self, capfire: CaptureLogfire) -> None:
+        """A parent that records no content keeps the transcript out of the summary run's spans too, whatever the
+        process-wide instrumentation records."""
+        history: list[ModelMessage] = [_user('the secret plan'), _assistant('noted'), _user('q1'), _assistant('a1')]
+        summarizer = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart(content='the summary')]))
+        agent = Agent(
+            TestModel(),
+            name='outer',
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                SummarizingCompaction(summarizer, keep_messages=1),
+                Instrumentation(settings=InstrumentationSettings(include_content=False)),
+            ],
+        )
+
+        await agent.run('next', message_history=history)
+
+        spans = capfire.exporter.exported_spans_as_dict()
+        assert 'summarizing_compaction' in agent_run_names(capfire)
+        assert not [span['name'] for span in spans if 'the secret plan' in repr(span['attributes'])]
 
     async def test_span_emitted_when_a_threshold_compacts(self, capfire: CaptureLogfire) -> None:
 
@@ -6288,6 +6379,37 @@ class TestSurvivingPartsArePinned:
             part.content for message in result for part in message.parts if isinstance(part, _ModePart | UserPromptPart)
         ] == ['MODE=NEW', 'start', 'go']
 
+    async def test_a_reset_leaves_an_older_part_out_of_the_first_user_message_it_keeps(self) -> None:
+        """The first user message a reset keeps loses an older part of a key, as a sliding window's does."""
+        older = _ModePart(slot='s', content='MODE=OLD', source=OperatorSource())
+        newer = _ModePart(slot='s', content='MODE=NEW', source=OperatorSource())
+        newer = dataclasses.replace(newer, timestamp=older.timestamp + timedelta(seconds=5))
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('start'), older]),
+            _assistant('x'),
+            ModelRequest(parts=[UserPromptPart('more'), newer]),
+            _assistant('y'),
+            _user('go'),
+        ]
+        work_log = WorkLog[None](InMemoryWorkLogStore())
+        agent = Agent(
+            TestModel(), deps_type=type(None), capabilities=[work_log, ResetCompaction(work_log, keep_messages=1)]
+        )
+
+        result = (await agent.compact_history(history)).all_messages()
+
+        # The notice, the latest part in a request of its own, then the kept user messages.
+        assert [[type(part).__name__ for part in message.parts] for message in result] == [
+            ['CompactionPart', 'ResetNoticePart'],
+            ['_ModePart'],
+            ['UserPromptPart'],
+            ['UserPromptPart'],
+            ['UserPromptPart'],
+        ]
+        assert [
+            part.content for message in result for part in message.parts if isinstance(part, _ModePart | UserPromptPart)
+        ] == ['MODE=NEW', 'start', 'more', 'go']
+
     async def test_a_memory_snapshot_stored_without_a_policy_is_still_kept(self) -> None:
         """A snapshot an earlier release stored has no `compaction_survival`, so core doesn't keep it, but the strategies do.
 
@@ -6362,6 +6484,77 @@ def _recording_summarizer(prompts: list[str], output: str = 'THE SUMMARY') -> Fu
         return ModelResponse(parts=[TextPart(content=output)])
 
     return FunctionModel(model_fn)
+
+
+async def test_the_summarizer_isnt_shown_a_dynamic_system_prompt_a_kept_one_replaced() -> None:
+    """A `context_id` prompt replaced by a later one in the message the compaction keeps no longer applies.
+
+    So the summarizer, which reads only the older messages, isn't shown it as one that does.
+    """
+    prompts: list[str] = []
+    history: list[ModelMessage] = [
+        _user('start'),
+        _assistant('x'),
+        ModelRequest(
+            parts=[SystemPromptPart('Answer in French.', context_id='system_prompt:lang'), UserPromptPart('more')]
+        ),
+        _assistant('y'),
+        ModelRequest(
+            parts=[SystemPromptPart('Answer in Dutch.', context_id='system_prompt:lang'), UserPromptPart('go')]
+        ),
+    ]
+
+    await compacted(SummarizingCompaction(model=_recording_summarizer(prompts), keep_messages=1), history)
+
+    [prompt] = prompts
+    assert 'more' in prompt
+    assert 'French' not in prompt
+
+
+async def test_the_relevance_judge_and_summarizer_arent_shown_a_dynamic_system_prompt_a_kept_one_replaced() -> None:
+    """Neither the judge, which reads one step at a time, nor the summarizer of the steps it reduces is shown it."""
+    judge_prompts: list[str] = []
+    summary_prompts: list[str] = []
+
+    def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        judge_prompts.append(
+            '\n'.join(
+                _part_text(part)
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, UserPromptPart)
+            )
+        )
+        arguments = {'needed_verbatim': 0.05, 'still_matters': 0.9}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, arguments)])
+
+    history: list[ModelMessage] = [
+        _user('start'),
+        _assistant('x'),
+        ModelRequest(
+            parts=[SystemPromptPart('Answer in French.', context_id='system_prompt:lang'), UserPromptPart('more')]
+        ),
+        _assistant('y'),
+        _user('go'),
+        _assistant('z'),
+        ModelRequest(
+            parts=[SystemPromptPart('Answer in Dutch.', context_id='system_prompt:lang'), UserPromptPart('last')]
+        ),
+    ]
+    compaction = RelevanceCompaction(
+        FunctionModel(judge),
+        target_tokens=1,
+        keep_tokens=1,
+        summarizer=SummarizingCompaction(model=_recording_summarizer(summary_prompts)),
+    )
+
+    await compacted(compaction, history)
+
+    assert judge_prompts and all('French' not in prompt for prompt in judge_prompts)
+    [summary_prompt] = summary_prompts
+    assert 'more' in summary_prompt
+    assert 'French' not in summary_prompt
 
 
 async def test_the_summarizer_isnt_shown_a_rewrite_value_a_kept_statement_replaced() -> None:

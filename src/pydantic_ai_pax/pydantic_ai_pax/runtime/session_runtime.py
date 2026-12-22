@@ -33,7 +33,7 @@ from prompt_toolkit import PromptSession
 from pydantic import ValidationError
 from rich.console import Console, RenderableType
 
-from pydantic_ai import AgentRunResult, AgentStreamEvent
+from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent
 from pydantic_ai._context_size import context_tokens
 from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.agent import AbstractAgent
@@ -605,6 +605,7 @@ def create_shell(
         can_wake=None if headless else (lambda: shell.can_wake),
         idle=lambda: shell.idle,
         interrupt=lambda: shell.interrupts.cancel(exit_on_repeat=False),
+        interrupt_without_hold=lambda: shell.interrupts.cancel(exit_on_repeat=False, hold=False),
         sessions=sessions,
         setting=context.setting,
         tasks=lambda: shell.tasks if shell.session.delegations is not None else None,
@@ -641,6 +642,7 @@ def create_shell(
     # Your home's own files stay at `'operator'` authority in a folder you do not trust.
     session.operator_paths = partial(_operator_paths, loader)
     context.plugin_models = loader.model_names
+    context.sole_context = loader.sole_context
     context.settings_model = lambda model: loader.settings_model(chain_settings_model(context.chains(), model))
     session.untrusted_paths = lambda: context.settings.workspace_untrusted_paths
     session.global_instruction_files = lambda: active_global_file_paths(loader.loaded_plugins())
@@ -804,7 +806,8 @@ def _register_builtin_commands(
         Command(
             name='login',
             description=(
-                'Sign in: openai-codex, github-copilot, or one a plugin adds; NAME@PROFILE adds another account'
+                'Sign in: openai-codex, github-copilot, claude-agent, or one a plugin adds; '
+                'NAME@PROFILE adds another account'
             ),
             handler=models.login,
             complete=lambda args: login_names(models.logins()) if len(args) <= 1 else (),
@@ -1260,6 +1263,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _footer_activity: FooterActivity[DepsT] = field(init=False, repr=False)
     _measured_model: str | None = field(default=None, init=False, repr=False)
     """The model whose completed turn measured the status row's figures; `None` once the model changes."""
+    _persistent_reasoning_noticed: bool = field(default=False, init=False, repr=False)
+    """Whether this session already recorded the one-time persistent reasoning notice, so later turns skip the write."""
     _inbox: PromptInbox = field(default_factory=PromptInbox, init=False, repr=False)
     """Input `send_input` entered while no editor reads keys, as in a shell driven only by a plugin."""
     _wake_requested: bool = field(default=False, init=False, repr=False)
@@ -1849,7 +1854,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         code = args[0].strip() if args else ''
         if not code:
             raise ValueError("Usage: /monty CODE runs your own cell in Monty, this session's run_code sandbox.")
-        if not (self.speculation.enabled or self.context.settings.code_mode):
+        if not (self.speculation.enabled or self.speculation.code_mode):
             raise ValueError('Code mode is off, so there is no Monty sandbox. Turn it on with /set run.code_mode true.')
         if self.context.settings.code_mode_backend == 'ipython':
             raise ValueError(
@@ -2945,6 +2950,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
         started = time.monotonic()
         completed = await self._run_interruptible_turn(run_turn, batch=batch)
+        hold = not completed and self.interrupts.last_hold
         if not completed and not cleaned:  # pragma: lax no cover -- a cancel before the run took its first step
             await self._cleanup_interrupted_turn(previous_tasks)
         self._unsaved_prompts.clear()
@@ -2967,7 +2973,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             visible=False,
         )
         self._run_ended = False
-        self._finish_interrupted(completed=completed)
+        self._finish_interrupted(completed=completed, hold=hold)
         return self.interrupts.exit_requested
 
     def _clear_delivered_wakes(self) -> None:
@@ -2980,10 +2986,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._wake_requested = False
         self._peer_wake_requested = False
 
-    def _finish_interrupted(self, *, completed: bool) -> None:
+    def _finish_interrupted(self, *, completed: bool, hold: bool) -> None:
+        """Batch the queued follow-ups of an interrupted turn, or else, with `hold`, hold wake-ups for the user."""
         interrupted = not completed and not self.interrupts.exit_requested
         self._batch_after_interrupt = interrupted and bool(self._runnable_queued())
-        if interrupted and not self._batch_after_interrupt:
+        if interrupted and hold and not self._batch_after_interrupt:
             self._hold_wakes_after_interrupt()
 
     def _count_failure(self, ended: TurnEnd | None) -> None:
@@ -3171,6 +3178,19 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         extra = override.extra_settings
         return (model_settings_from_json(extra).to_model_settings() if extra is not None else None), override
 
+    def _announce_persistent_reasoning(self, model: str, override: PromptOverrides) -> None:
+        """Say once per user, on their first turn with it on, that persistent reasoning is on and where to turn it off."""
+        from pydantic_ai_pax.models.model_settings import PERSISTENT_REASONING_NOTICE, persistent_reasoning_on
+
+        if self._persistent_reasoning_noticed or override.effort is not None or _agent_sets_reasoning(self.agent):
+            return
+        saved = {**self.context.account_settings(model), **self.context.store.model_settings(model)}
+        if not persistent_reasoning_on(model=self.context.settings_model(model), saved=saved):
+            return
+        self._persistent_reasoning_noticed = True
+        if self.context.store.first_notice('persistent-reasoning'):
+            _report_muted(PERSISTENT_REASONING_NOTICE, self.console)
+
     def _report_effort_error(self, exc: InlineEffortError, session_model: str) -> None:
         """Report a refused inline effort: invalid saved settings get the friendly settings failure."""
         invalid = exc.__cause__ if isinstance(exc.__cause__, ValidationError) else None
@@ -3223,6 +3243,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     ) -> TurnEnd:
         if override.active:
             _report_muted(override.notice(session_model=session_model), self.console)
+        self._announce_persistent_reasoning(override.model or session_model, override)
         if override.model is not None:
             self.status.model = override.model
             self.status.context_window = None
@@ -3301,6 +3322,16 @@ def _report_unknown_outcomes(session: Session[DepsT, OutputT], console: Console)
         )
 
 
+def _agent_sets_reasoning(agent: AbstractAgent[DepsT, OutputT]) -> bool:
+    """Whether a supplied agent's own settings may set the reasoning, which Pax's persistent reasoning default yields to."""
+    if isinstance(agent, StockAgent) or not isinstance(agent, Agent):
+        return False
+    own = agent.model_settings
+    return callable(own) or bool(
+        own and own.keys() & {'thinking', 'openai_reasoning_effort', 'openai_reasoning_deadline'}
+    )
+
+
 def _report_muted(text: str, console: Console) -> None:
     console.print(text, style=theme.color(theme.MUTED), markup=False, highlight=False)
     console.print()
@@ -3348,7 +3379,7 @@ def _stream_renderer(
     settings: Settings,
     renderers: Sequence[Renderer],
     smooth: bool = True,
-    is_background_handoff: Callable[[str], bool] | None = None,
+    consume_background_handoff: Callable[[str], bool] | None = None,
     background_completion: BackgroundCompletionLookup | None = None,
 ) -> StreamRenderer:
     """The renderer for a turn's events, configured by the display settings."""
@@ -3365,7 +3396,7 @@ def _stream_renderer(
         tool_calls=settings.tool_calls,
         renderers=renderers,
         smooth=smooth,
-        is_background_handoff=is_background_handoff,
+        is_background_handoff=consume_background_handoff,
         background_completion=background_completion,
     )
 
@@ -3494,7 +3525,7 @@ async def _run_prompt(
         console,
         settings=settings,
         renderers=[*renderers, tasks.row if tasks is not None else question_row],
-        is_background_handoff=background_tools.consume_background_handoff,
+        consume_background_handoff=background_tools.consume_background_handoff,
         background_completion=background_tools.consume_completion_info,
     )
     status.streamed_chars = 0
