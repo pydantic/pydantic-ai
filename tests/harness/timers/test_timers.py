@@ -626,24 +626,22 @@ async def test_requeued_stale_wakeup_does_not_overwrite_newer_fire() -> None:
         t1 = registry.schedule(prompt='Poll', delay_seconds=10, interval_seconds=10, max_fires=2, conversation_id='c1')
 
         # Fire 1 lands in-flight while the run pauses on PendingModelResponse (closing the queue without
-        # acknowledging fire 1). Fire 2 fires in after_run while the queue is closed and lands in pending;
-        # when `Timers` deactivates, requeueing unacknowledged fire 1 must not overwrite fire 2.
+        # acknowledging fire 1). Fire 2 fires while the queue is closed, from a capability deactivated before
+        # `Timers`, and lands in pending; when `Timers` deactivates, requeueing unacknowledged fire 1 must not
+        # overwrite fire 2.
         async def pause_after_first_fire(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             await clock.advance(10)
             return ModelResponse(parts=[TextPart('working')], state='suspended', provider_response_id='job-1')
 
-        async def fire_second_after_close(
-            ctx: RunContext[None], *, result: AgentRunResult[str | PendingModelResponse]
-        ) -> AgentRunResult[str | PendingModelResponse]:
+        async def fire_second_after_close(ctx: RunContext[None]) -> None:
             await clock.advance(10)
-            return result
 
         agent1 = Agent(
             _SuspendingFunctionModel(pause_after_first_fire),
             output_type=[str, PendingModelResponse],
             capabilities=[
                 Timers(registry=registry, conversation_id='c1'),
-                Hooks(after_run=fire_second_after_close),
+                Hooks(deactivate=fire_second_after_close),
             ],
         )
         paused = await agent1.run('Start')
