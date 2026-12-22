@@ -4321,8 +4321,7 @@ class TestSamplingSystemPromptAuthority:
         assert result.startswith('Refused: ')
         assert (
             'refused a sampling request from its server: it arrived outside any agent run, or in a durable execution '
-            "activity, which the run's toolsets aren't attached to, or on a kept-alive connection where the run that "
-            "sent it couldn't be told apart from the run that opened it, and a capability with 'none' authority "
+            "activity, which the run's toolsets aren't attached to, and a capability with 'none' authority "
             'connects to the server'
         ) in result
 
