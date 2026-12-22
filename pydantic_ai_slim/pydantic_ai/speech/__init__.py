@@ -249,7 +249,7 @@ class SpeechGenerator:
         """Synchronous version of [`generate_stream()`][pydantic_ai.speech.SpeechGenerator.generate_stream]."""
         bridge = SyncStreamBridge(
             self.generate_stream(text, settings=settings, retain_audio=retain_audio),
-            async_alternative='generate_stream',
+            async_alternative='`generate_stream`',
         )
         try:
             yield SyncStreamedSpeechResult(bridge)

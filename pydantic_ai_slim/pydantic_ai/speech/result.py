@@ -15,7 +15,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import BinaryAudio, SpeechPart, SpeechTimestamp
 from pydantic_ai.usage import RequestUsage
 
-from ._audio import pcm_duration_seconds, pcm_to_wav, repair_wav_header, wav_metadata
+from ._audio import finalize_audio_metadata, pcm_to_wav
 from .settings import SpeechOutputFormat
 
 
@@ -148,9 +148,10 @@ class SpeechResult:
         speaker: Literal['user', 'assistant'] = 'assistant',
     ) -> SpeechPart:
         """Convert this speech result into a [`SpeechPart`][pydantic_ai.messages.SpeechPart] for message history."""
-        provider_details = dict(self.provider_details) if self.provider_details is not None else None
-        if self.provider_response_id is not None:
-            provider_details = {'response_id': self.provider_response_id, **(provider_details or {})}
+        provider_details = _to_speech_part_details(
+            self.provider_response_id,
+            dict(self.provider_details) if self.provider_details is not None else None,
+        )
         return SpeechPart(
             speaker=speaker,
             transcript=self.text,
@@ -161,19 +162,13 @@ class SpeechResult:
         )
 
 
-def _finalize_audio_metadata(
-    data: bytes,
-    output_format: SpeechOutputFormat | str,
-    sample_rate: int | None,
-) -> tuple[bytes, int | None, float | None]:
-    """Repair placeholder WAV headers when needed and compute `(data, sample_rate, duration_seconds)`."""
-    if output_format == 'wav':
-        repaired = repair_wav_header(data)
-        wav_rate, wav_duration = wav_metadata(repaired)
-        return repaired, sample_rate or wav_rate, wav_duration
-    if output_format == 'pcm' and sample_rate is not None:
-        return data, sample_rate, pcm_duration_seconds(len(data), sample_rate)
-    return data, sample_rate, None
+def _to_speech_part_details(
+    provider_response_id: str | None,
+    provider_details: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if provider_response_id is None:
+        return provider_details
+    return {'response_id': provider_response_id, **(provider_details or {})}
 
 
 class StreamedSpeechResponse:
@@ -301,9 +296,14 @@ class StreamedSpeechResult:
 
     async def stream_audio(self) -> AsyncIterator[bytes]:
         """Yield raw audio byte chunks from the stream."""
-        async for event in self.stream_events():
-            if isinstance(event, SpeechAudioChunk):
-                yield event.data
+        events = self.stream_events()
+        try:
+            async for event in events:
+                if isinstance(event, SpeechAudioChunk):
+                    yield event.data
+        finally:
+            if isinstance(events, AsyncGenerator):
+                await cast(AsyncGenerator[SpeechStreamEvent, None], events).aclose()
 
     async def get_result(self) -> SpeechResult:
         """Return the complete `SpeechResult`, draining the stream first if uniterated.
@@ -320,7 +320,7 @@ class StreamedSpeechResult:
         elif not self._retain_audio:
             raise UserError('Cannot call `get_result()` after consuming a stream without `retain_audio=True`.')
 
-        data, sample_rate, duration_seconds = _finalize_audio_metadata(
+        data, sample_rate, duration_seconds = finalize_audio_metadata(
             b''.join(self._chunks),
             self._response.output_format,
             self._response.sample_rate,

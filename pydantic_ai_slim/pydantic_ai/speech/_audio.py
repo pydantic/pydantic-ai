@@ -10,11 +10,13 @@ from pydantic_ai.realtime._utils import pcm_from_wav, pcm_to_wav
 from .settings import SpeechOutputFormat
 
 __all__ = (
+    'finalize_audio_metadata',
     'output_format_media_type',
     'parse_pcm_sample_rate',
     'pcm_duration_seconds',
     'pcm_from_wav',
     'pcm_to_wav',
+    'placeholder_wav_header',
     'repair_wav_header',
     'wav_metadata',
 )
@@ -76,9 +78,9 @@ def _find_wav_chunks(data: bytes) -> tuple[int | None, int | None, int | None, i
             data_size_offset = offset + 4
             data_payload_offset = payload_start
             break
-        # RIFF chunks are word-aligned (padded to an even length).
+        # RIFF chunks are word-aligned (padded to an even length); unsigned chunk_size may be 0 (e.g. empty JUNK).
         step = chunk_size + (chunk_size & 1)
-        if step <= 0 or payload_start + step > length:
+        if payload_start + step > length:
             break
         offset = payload_start + step
 
@@ -114,6 +116,29 @@ def repair_wav_header(data: bytes) -> bytes:
     if declared_data_size > actual_data_size:
         struct.pack_into('<I', patched, data_size_offset, actual_data_size)
     return bytes(patched)
+
+
+def placeholder_wav_header(sample_rate: int) -> bytes:
+    """Return a 44-byte mono 16-bit PCM WAV header with `0xFFFFFFFF` placeholder RIFF and `data` lengths."""
+    header = bytearray(pcm_to_wav(b'', sample_rate))
+    struct.pack_into('<I', header, 4, 0xFFFFFFFF)
+    struct.pack_into('<I', header, 40, 0xFFFFFFFF)
+    return bytes(header)
+
+
+def finalize_audio_metadata(
+    data: bytes,
+    output_format: SpeechOutputFormat | str,
+    sample_rate: int | None,
+) -> tuple[bytes, int | None, float | None]:
+    """Repair placeholder WAV headers when needed and return `(data, sample_rate, duration_seconds)`."""
+    if output_format == 'wav':
+        repaired = repair_wav_header(data)
+        wav_rate, wav_duration = wav_metadata(repaired)
+        return repaired, wav_rate or sample_rate, wav_duration
+    if output_format == 'pcm' and sample_rate is not None:
+        return data, sample_rate, pcm_duration_seconds(len(data), sample_rate)
+    return data, sample_rate, None
 
 
 def wav_metadata(data: bytes) -> tuple[int | None, float | None]:

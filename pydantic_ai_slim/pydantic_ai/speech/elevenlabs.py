@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import warnings
 from base64 import b64decode
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -11,15 +12,15 @@ from typing import Any, Literal, Protocol, cast
 import httpx2
 
 from pydantic_ai import _model_errors
-from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UserError
+from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UnsupportedSettingWarning, UserError
 from pydantic_ai.messages import BinaryAudio, SpeechTimestamp
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.providers import infer_provider
 from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
 from pydantic_ai.usage import RequestUsage
 
-from ._audio import output_format_media_type, pcm_duration_seconds, repair_wav_header, wav_metadata
-from ._helpers import merge_headers, validate_extra_body, warn_unsupported_setting
+from ._audio import finalize_audio_metadata, output_format_media_type
+from ._helpers import merge_headers, validate_extra_body
 from .base import SpeechModel
 from .profiles import SpeechModelProfile, SpeechModelProfileSpec
 from .result import (
@@ -185,7 +186,11 @@ class ElevenLabsSpeechModel(SpeechModel):
         if (next_ids := settings.get('elevenlabs_next_request_ids')) is not None:
             body['next_request_ids'] = list(next_ids)
 
-        extra_dict = validate_extra_body(settings.get('extra_body'), forbidden={'text', 'model_id'})
+        extra_dict = validate_extra_body(
+            settings.get('extra_body'),
+            forbidden={'text', 'model_id'},
+            forbidden_error='Cannot set `text` or `model_id` via `extra_body`; pass them through `generate()` and model construction.',
+        )
         if extra_dict is not None:
             body.update(extra_dict)
 
@@ -196,6 +201,7 @@ class ElevenLabsSpeechModel(SpeechModel):
     async def generate(self, text: str, *, settings: SpeechSettings | None = None) -> SpeechResult:
         """Synthesize `text` using ElevenLabs `/v1/text-to-speech/{voice_id}` (or `/with-timestamps`)."""
         check_allow_model_requests()
+        self._provider._refresh_http_client()  # pyright: ignore[reportPrivateUsage]
         text, merged = self.prepare_generate(text, settings)
         voice, format_spec, output_format, sample_rate, headers, body, wants_timestamps = self._prepare_request(
             text, cast(ElevenLabsSpeechSettings, merged)
@@ -228,13 +234,7 @@ class ElevenLabsSpeechModel(SpeechModel):
             self.model_name, response.content, response.text, response.headers, wants_timestamps=wants_timestamps
         )
 
-        duration_seconds: float | None = None
-        if output_format == 'wav':
-            audio_bytes = repair_wav_header(audio_bytes)
-            wav_rate, duration_seconds = wav_metadata(audio_bytes)
-            sample_rate = wav_rate or sample_rate
-        elif output_format == 'pcm' and sample_rate is not None:
-            duration_seconds = pcm_duration_seconds(len(audio_bytes), sample_rate)
+        audio_bytes, sample_rate, duration_seconds = finalize_audio_metadata(audio_bytes, output_format, sample_rate)
 
         media_type = _media_type_for_spec(output_format, format_spec)
         return SpeechResult(
@@ -258,6 +258,7 @@ class ElevenLabsSpeechModel(SpeechModel):
     ) -> AsyncGenerator[StreamedSpeechResponse]:
         """Stream synthesized audio from ElevenLabs `/stream` (or `/stream/with-timestamps`)."""
         check_allow_model_requests()
+        self._provider._refresh_http_client()  # pyright: ignore[reportPrivateUsage]
         text, merged = self.prepare_generate(text, settings)
         voice, format_spec, output_format, sample_rate, headers, body, wants_timestamps = self._prepare_request(
             text, cast(ElevenLabsSpeechSettings, merged)
@@ -319,9 +320,17 @@ def _resolve_output_format(model_name: str, settings: ElevenLabsSpeechSettings) 
     sample_rate = settings.get('sample_rate')
     if explicit is not None:
         if shared_format is not None:
-            warn_unsupported_setting(model_name, 'output_format', stacklevel=4)
+            warnings.warn(
+                f'Model {model_name!r}: `output_format` is ignored because `elevenlabs_output_format` takes precedence.',
+                UnsupportedSettingWarning,
+                stacklevel=4,
+            )
         if sample_rate is not None:
-            warn_unsupported_setting(model_name, 'sample_rate', stacklevel=4)
+            warnings.warn(
+                f'Model {model_name!r}: `sample_rate` is ignored because `elevenlabs_output_format` takes precedence.',
+                UnsupportedSettingWarning,
+                stacklevel=4,
+            )
         prefix = explicit.split('_', 1)[0]
         match = _SPEC_RATE_RE.match(explicit)
         parsed_rate = int(match.group(1)) if match else None
@@ -415,6 +424,7 @@ async def _iter_elevenlabs_timestamp_events(
     model_name: str,
     response: _StreamResponse,
 ) -> AsyncIterator[SpeechStreamEvent]:
+    accumulator = _CharWordAccumulator()
     async for line in response.aiter_lines():
         if not line.strip():
             continue
@@ -424,8 +434,10 @@ async def _iter_elevenlabs_timestamp_events(
             yield SpeechAudioChunk(b64decode(audio_b64))
         alignment = payload.get('alignment')
         if isinstance(alignment, dict):
-            if words := _alignment_to_words(cast(dict[str, object], alignment)):
+            if words := accumulator.feed(cast(dict[str, object], alignment)):
                 yield SpeechTimestampEvent(words)
+    if tail := accumulator.flush():
+        yield SpeechTimestampEvent(tail)
 
 
 async def _iter_elevenlabs_events(
@@ -450,36 +462,49 @@ async def _iter_elevenlabs_events(
         ) from e
 
 
-def _alignment_to_words(alignment: Mapping[str, object]) -> list[SpeechTimestamp]:
-    chars = alignment.get('characters')
-    starts = alignment.get('character_start_times_seconds')
-    ends = alignment.get('character_end_times_seconds')
-    if not isinstance(chars, list) or not isinstance(starts, list) or not isinstance(ends, list):
-        return []
+class _CharWordAccumulator:
+    """Groups character-level timing across alignment chunks without splitting words at chunk boundaries."""
 
-    words: list[SpeechTimestamp] = []
-    word = ''
-    word_start_ms = 0
-    word_end_ms = 0
-    for char, start_ms, end_ms in _iter_alignment_chars(
-        cast(list[object], chars), cast(list[object], starts), cast(list[object], ends)
-    ):
-        if char.isspace():
-            if word:
-                words.append(
-                    SpeechTimestamp(text=word, start_ms=word_start_ms, duration_ms=max(0, word_end_ms - word_start_ms))
-                )
-                word = ''
-            continue
-        if not word:
-            word_start_ms = start_ms
-        word += char
-        word_end_ms = end_ms
-    if word:
-        words.append(
-            SpeechTimestamp(text=word, start_ms=word_start_ms, duration_ms=max(0, word_end_ms - word_start_ms))
+    def __init__(self) -> None:
+        self._word = ''
+        self._word_start_ms = 0
+        self._word_end_ms = 0
+
+    def feed(self, alignment: Mapping[str, object]) -> list[SpeechTimestamp]:
+        chars = alignment.get('characters')
+        starts = alignment.get('character_start_times_seconds')
+        ends = alignment.get('character_end_times_seconds')
+        if not isinstance(chars, list) or not isinstance(starts, list) or not isinstance(ends, list):
+            return []
+
+        words: list[SpeechTimestamp] = []
+        for char, start_ms, end_ms in _iter_alignment_chars(
+            cast(list[object], chars), cast(list[object], starts), cast(list[object], ends)
+        ):
+            if char.isspace():
+                words.extend(self.flush())
+                continue
+            if not self._word:
+                self._word_start_ms = start_ms
+            self._word += char
+            self._word_end_ms = end_ms
+        return words
+
+    def flush(self) -> list[SpeechTimestamp]:
+        if not self._word:
+            return []
+        timestamp = SpeechTimestamp(
+            text=self._word,
+            start_ms=self._word_start_ms,
+            duration_ms=max(0, self._word_end_ms - self._word_start_ms),
         )
-    return words
+        self._word = ''
+        return [timestamp]
+
+
+def _alignment_to_words(alignment: Mapping[str, object]) -> list[SpeechTimestamp]:
+    accumulator = _CharWordAccumulator()
+    return [*accumulator.feed(alignment), *accumulator.flush()]
 
 
 def _iter_alignment_chars(chars: list[object], starts: list[object], ends: list[object]) -> list[tuple[str, int, int]]:

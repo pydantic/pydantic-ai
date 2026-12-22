@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pydantic_ai.messages import BinaryAudio, SpeechTimestamp
 from pydantic_ai.usage import RequestUsage
 
-from ._audio import output_format_media_type, pcm_duration_seconds, pcm_to_wav
+from ._audio import finalize_audio_metadata, output_format_media_type, pcm_to_wav
 from .base import SpeechModel
 from .profiles import SpeechModelProfile, SpeechModelProfileSpec
 from .result import (
@@ -100,14 +100,12 @@ class TestSpeechModel(SpeechModel):
             if settings.get('timestamps')
             else []
         )
-        duration = (
-            pcm_duration_seconds(len(_SILENT_PCM_BYTES), sample_rate) if output_format in {'wav', 'pcm'} else None
-        )
+        audio_data, sample_rate_out, duration = finalize_audio_metadata(audio_data, output_format, sample_rate)
         return SpeechResult(
             audio=BinaryAudio(data=audio_data, media_type=media_type),
             text=text,
             output_format=output_format,
-            sample_rate=sample_rate if output_format in {'wav', 'pcm'} else None,
+            sample_rate=sample_rate_out if output_format in {'wav', 'pcm'} else None,
             duration_seconds=duration,
             timestamps=timestamps,
             model_name=self.model_name,

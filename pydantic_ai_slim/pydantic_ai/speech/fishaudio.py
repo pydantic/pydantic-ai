@@ -17,7 +17,7 @@ from pydantic_ai.providers import infer_provider
 from pydantic_ai.providers.fishaudio import FishAudioProvider
 from pydantic_ai.usage import RequestUsage
 
-from ._audio import output_format_media_type, pcm_duration_seconds, repair_wav_header, wav_metadata
+from ._audio import finalize_audio_metadata, output_format_media_type
 from ._helpers import merge_headers, validate_extra_body
 from .base import SpeechModel
 from .profiles import SpeechModelProfile, SpeechModelProfileSpec
@@ -170,7 +170,7 @@ class FishAudioSpeechModel(SpeechModel):
         audio_bytes, timestamps, provider_details = _decode_fish_response(
             self.model_name, response.content, response.text, wants_timestamps=wants_timestamps
         )
-        audio_bytes, sample_rate, duration_seconds = _finalize_fish_audio(audio_bytes, output_format, sample_rate)
+        audio_bytes, sample_rate, duration_seconds = finalize_audio_metadata(audio_bytes, output_format, sample_rate)
         return SpeechResult(
             audio=BinaryAudio(data=audio_bytes, media_type=output_format_media_type(output_format)),
             text=text,
@@ -276,7 +276,11 @@ def _build_fish_body(
     if (pron_dict := settings.get('fishaudio_pronunciation_dictionary')) is not None:
         body['pronunciation_dictionary'] = dict(pron_dict)
 
-    extra_dict = validate_extra_body(settings.get('extra_body'), forbidden={'text', 'format'})
+    extra_dict = validate_extra_body(
+        settings.get('extra_body'),
+        forbidden={'text', 'format'},
+        forbidden_error='Cannot set `text` or `format` via `extra_body`; pass them through `generate()` and `settings`.',
+    )
     if extra_dict is not None:
         body.update(extra_dict)
     return body
@@ -292,21 +296,6 @@ def _request_kwargs(headers: dict[str, str], body: dict[str, object], timeout: f
 def _fish_usage(text: str) -> RequestUsage:
     # Fish Audio bills TTS by UTF-8 input bytes; `genai-prices` v2 has no `input_bytes` unit yet.
     return RequestUsage(details={'input_utf8_bytes': len(text.encode('utf-8'))})
-
-
-def _finalize_fish_audio(
-    audio_bytes: bytes,
-    output_format: SpeechOutputFormat,
-    sample_rate: int | None,
-) -> tuple[bytes, int | None, float | None]:
-    if output_format == 'wav':
-        # Verified live: Fish Audio emits placeholder `riff=0xffffff24 data=0xffffff00` WAV headers.
-        repaired = repair_wav_header(audio_bytes)
-        wav_rate, duration = wav_metadata(repaired)
-        return repaired, wav_rate or sample_rate, duration
-    if output_format == 'pcm' and sample_rate is not None:
-        return audio_bytes, sample_rate, pcm_duration_seconds(len(audio_bytes), sample_rate)
-    return audio_bytes, sample_rate, None
 
 
 def _parse_json_object(model_name: str, text: str) -> dict[str, object]:

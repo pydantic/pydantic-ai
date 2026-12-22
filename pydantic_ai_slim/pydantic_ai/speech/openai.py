@@ -17,7 +17,7 @@ from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.usage import RequestUsage
 
-from ._audio import output_format_media_type, pcm_duration_seconds, repair_wav_header, wav_metadata
+from ._audio import finalize_audio_metadata, output_format_media_type
 from ._helpers import warn_unsupported_setting
 from .base import SpeechModel
 from .profiles import SpeechModelProfile, SpeechModelProfileSpec
@@ -239,14 +239,8 @@ class OpenAISpeechModel(SpeechModel):
             usage = self._default_usage(text)
 
         sample_rate: int | None = _OPENAI_SAMPLE_RATE if output_format in {'wav', 'pcm'} else None
-        duration_seconds: float | None = None
-        if output_format == 'wav':
-            # Verified live: OpenAI emits placeholder `RIFF\xff\xff\xff\xffWAVE` headers on WAV responses.
-            audio_bytes = repair_wav_header(audio_bytes)
-            wav_rate, duration_seconds = wav_metadata(audio_bytes)
-            sample_rate = wav_rate or sample_rate
-        elif output_format == 'pcm':
-            duration_seconds = pcm_duration_seconds(len(audio_bytes), _OPENAI_SAMPLE_RATE)
+        # Verified live: OpenAI emits placeholder `RIFF\xff\xff\xff\xffWAVE` headers on WAV responses.
+        audio_bytes, sample_rate, duration_seconds = finalize_audio_metadata(audio_bytes, output_format, sample_rate)
 
         return SpeechResult(
             audio=BinaryAudio(data=audio_bytes, media_type=output_format_media_type(output_format)),

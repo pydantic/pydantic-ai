@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import wave
 
+import httpx2
 import pytest
 
 from pydantic_ai import SpeechGenerator
@@ -20,7 +21,6 @@ with try_import() as openai_imports_successful:
 pytestmark = [
     pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed'),
     pytest.mark.usefixtures('allow_model_requests'),
-    pytest.mark.anyio,
 ]
 
 
@@ -88,7 +88,15 @@ async def test_openai_gpt4o_mini_tts_stream_sse(openai_api_key: str):
 
 
 async def test_openai_validation_errors_and_warnings():
-    model = OpenAISpeechModel('tts-1', provider=OpenAIProvider(api_key='test-key'))
+    def ok_mp3(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=b'ID3', headers={'content-type': 'audio/mpeg'})
+
+    model = OpenAISpeechModel(
+        'tts-1',
+        provider=OpenAIProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(ok_mp3))
+        ),
+    )
 
     with pytest.raises(UserError, match='voice'):
         await model.generate('Hi.')
@@ -99,6 +107,6 @@ async def test_openai_validation_errors_and_warnings():
         await model.generate('Hi.', settings=settings)
 
     with pytest.warns(UnsupportedSettingWarning, match='openai_instructions'):
-        model._build_params('Hi.', {'voice': 'alloy', 'openai_instructions': 'calm'})
+        await model.generate('Hi.', settings={'voice': 'alloy', 'openai_instructions': 'calm'})
     with pytest.warns(UnsupportedSettingWarning, match='timestamps'):
-        model._build_params('Hi.', {'voice': 'alloy', 'timestamps': True})
+        await model.generate('Hi.', settings={'voice': 'alloy', 'timestamps': True})

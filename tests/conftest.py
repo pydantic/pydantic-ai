@@ -45,6 +45,7 @@ from pydantic_ai import (
     DeprecatedModelWarning,
     Embedder,
     ImageGenerator,
+    SpeechGenerator,
     Transcriber,
 )
 from pydantic_ai._cache_health import ConversationCacheMarkStore
@@ -1191,6 +1192,7 @@ def no_instrumentation_by_default():
     Embedder.instrument_all(False)
     ImageGenerator.instrument_all(False)
     Transcriber.instrument_all(False)
+    SpeechGenerator.instrument_all(False)
 
 
 @pytest.fixture(autouse=True)

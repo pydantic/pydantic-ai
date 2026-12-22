@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import io
+import json
 import wave
 
+import httpx2
 import pytest
 
 from pydantic_ai import SpeechGenerator
@@ -20,7 +23,6 @@ with try_import() as google_imports_successful:
 pytestmark = [
     pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed'),
     pytest.mark.usefixtures('allow_model_requests'),
-    pytest.mark.anyio,
 ]
 
 
@@ -85,7 +87,28 @@ async def test_google_gemini_38_flash_tts_stream(gemini_api_key: str):
 
 
 async def test_google_validation_and_warnings():
-    model = GoogleSpeechModel('gemini-3.8-flash-tts', provider=GoogleProvider(api_key='test-key'))
+    pcm_b64 = base64.b64encode(b'\x00\x00' * 240).decode()
+    body = {
+        'candidates': [
+            {'content': {'parts': [{'inlineData': {'mimeType': 'audio/L16;codec=pcm;rate=24000', 'data': pcm_b64}}]}}
+        ],
+        'usageMetadata': {'promptTokenCount': 2, 'candidatesTokenCount': 5, 'totalTokenCount': 7},
+    }
+
+    def ok_google(request: httpx2.Request) -> httpx2.Response:
+        if 'streamGenerateContent' in str(request.url):
+            return httpx2.Response(
+                200,
+                content=f'data: {json.dumps(body)}\n\n'.encode(),
+                headers={'content-type': 'text/event-stream'},
+            )
+        return httpx2.Response(200, json=body)
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(ok_google), timeout=30)
+    model = GoogleSpeechModel(
+        'gemini-2.5-flash-preview-tts',
+        provider=GoogleProvider(api_key='test-key', http_client=client),
+    )
 
     with pytest.raises(UserError, match='pcm'):
         await model.generate('Say: Hi.', settings={'output_format': 'mp3'})
@@ -93,12 +116,25 @@ async def test_google_validation_and_warnings():
         await model.generate('Say: Hi.', settings={'sample_rate': 16000})
 
     with pytest.warns(UnsupportedSettingWarning, match='speed'):
-        model._prepare_request('Say: Hi.', {'speed': 1.2})
+        await model.generate('Say: Hi.', settings={'speed': 1.2})
     with pytest.warns(UnsupportedSettingWarning, match='timestamps'):
-        model._prepare_request('Say: Hi.', {'timestamps': True})
-    with pytest.warns(UnsupportedSettingWarning, match='voice'):
+        await model.generate('Say: Hi.', settings={'timestamps': True})
+    with pytest.warns(UnsupportedSettingWarning, match='`google_multi_speaker_voices` takes precedence'):
         settings: GoogleSpeechSettings = {
             'voice': 'Kore',
             'google_multi_speaker_voices': {'Alice': 'Kore', 'Bob': 'Puck'},
         }
-        model._prepare_request('Say: Hi.', settings)
+        await model.generate('Say: Hi.', settings=settings)
+
+    # Streaming raw PCM with output_format='wav' produces valid WAV bytes.
+    generator = SpeechGenerator(model)
+    async with generator.generate_stream(
+        'Say: Hi.', settings={'voice': 'Kore', 'output_format': 'wav'}, retain_audio=True
+    ) as stream:
+        chunks = [chunk async for chunk in stream.stream_audio()]
+        result = await stream.get_result()
+    assert b''.join(chunks)[:4] == b'RIFF'
+    assert result.output_format == 'wav'
+    with wave.open(io.BytesIO(result.audio.data), 'rb') as wav:
+        assert wav.getframerate() == 24000
+        assert wav.getnframes() == 240

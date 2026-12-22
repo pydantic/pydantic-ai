@@ -17,7 +17,6 @@ from .conftest import RequestCapture
 
 pytestmark = [
     pytest.mark.usefixtures('allow_model_requests'),
-    pytest.mark.anyio,
 ]
 
 

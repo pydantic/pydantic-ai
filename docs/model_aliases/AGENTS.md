@@ -29,9 +29,9 @@ covers choosing those models. How pages write aliases is in the "Model names" se
   switch providers without checking which tiers exist.
 - Mirror the `anthropic:` tiers in the `bedrock:` tiers, with the same Claude models.
 
-## Realtime, image, embedding, and transcription models
+## Realtime, image, embedding, transcription, and speech models
 
-- Point `<provider>:realtime`, `<provider>:image`, `<provider>:embedding`, and `<provider>:transcription` at the model the
+- Point `<provider>:realtime`, `<provider>:image`, `<provider>:embedding`, `<provider>:transcription`, and `<provider>:speech` at the model the
   provider recommends for general use, not at its largest one. Readers copy examples as written.
 
 ## Known models

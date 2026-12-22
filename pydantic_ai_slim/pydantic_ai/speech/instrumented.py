@@ -107,13 +107,13 @@ class InstrumentedSpeechModel(WrapperSpeechModel):
         with self._instrument(text, settings) as finish_result:
             async with super().generate_stream(text, settings=settings) as response:
                 audio_bytes = 0
+                finalized = False
 
-                async def traced_events() -> AsyncIterator[SpeechStreamEvent]:
-                    nonlocal audio_bytes
-                    async for event in response.stream_events():
-                        if isinstance(event, SpeechAudioChunk):
-                            audio_bytes += len(event.data)
-                        yield event
+                def finalize_stream() -> None:
+                    nonlocal finalized
+                    if finalized:
+                        return
+                    finalized = True
                     finish_result(
                         _StreamSummary(
                             model_name=response.model_name,
@@ -133,20 +133,33 @@ class InstrumentedSpeechModel(WrapperSpeechModel):
                         )
                     )
 
-                yield StreamedSpeechResponse(
-                    text=response.text,
-                    media_type=response.media_type,
-                    output_format=response.output_format,
-                    model_name=response.model_name,
-                    provider_name=response.provider_name,
-                    event_stream=traced_events(),
-                    sample_rate=response.sample_rate,
-                    provider_url=response.provider_url,
-                    provider_response_id=response.provider_response_id,
-                    provider_details=response.provider_details,
-                    timestamp=response.timestamp,
-                    usage=response.usage,
-                )
+                async def traced_events() -> AsyncIterator[SpeechStreamEvent]:
+                    nonlocal audio_bytes
+                    try:
+                        async for event in response.stream_events():
+                            if isinstance(event, SpeechAudioChunk):
+                                audio_bytes += len(event.data)
+                            yield event
+                    finally:
+                        finalize_stream()
+
+                try:
+                    yield StreamedSpeechResponse(
+                        text=response.text,
+                        media_type=response.media_type,
+                        output_format=response.output_format,
+                        model_name=response.model_name,
+                        provider_name=response.provider_name,
+                        event_stream=traced_events(),
+                        sample_rate=response.sample_rate,
+                        provider_url=response.provider_url,
+                        provider_response_id=response.provider_response_id,
+                        provider_details=response.provider_details,
+                        timestamp=response.timestamp,
+                        usage=response.usage,
+                    )
+                finally:
+                    finalize_stream()
 
     @contextmanager
     def _instrument(
@@ -157,6 +170,7 @@ class InstrumentedSpeechModel(WrapperSpeechModel):
 
         attributes: dict[str, AttributeValue] = {
             'gen_ai.operation.name': operation,
+            # Matches `realtime/_instrumentation.py` (OTel GenAI semconv output type value).
             'gen_ai.output.type': 'speech',
             **self.model_attributes(self.wrapped),
             **_operational_setting_attributes(settings),
@@ -164,7 +178,7 @@ class InstrumentedSpeechModel(WrapperSpeechModel):
 
         include_content = self.instrumentation_settings.include_content
         if include_content:
-            attributes['input_text'] = text
+            attributes['pydantic_ai.speech.input_text'] = text
 
         settings_to_record = (
             _recorded_settings(settings, self.instrumentation_settings)
@@ -172,16 +186,16 @@ class InstrumentedSpeechModel(WrapperSpeechModel):
             else {}
         )
         if settings_to_record:
-            attributes['speech_settings'] = json.dumps(serialize_any(settings_to_record))
+            attributes['pydantic_ai.speech.settings'] = json.dumps(serialize_any(settings_to_record))
 
         attributes['logfire.json_schema'] = json.dumps(
             {
                 'type': 'object',
                 'properties': {
-                    **({'input_text': {'type': 'string'}} if include_content else {}),
-                    **({'speech_settings': {'type': 'object'}} if settings_to_record else {}),
-                    'speech.audio_bytes': {'type': 'integer'},
-                    'speech.timestamp_count': {'type': 'integer'},
+                    **({'pydantic_ai.speech.input_text': {'type': 'string'}} if include_content else {}),
+                    **({'pydantic_ai.speech.settings': {'type': 'object'}} if settings_to_record else {}),
+                    'pydantic_ai.speech.audio_bytes': {'type': 'integer'},
+                    'pydantic_ai.speech.timestamp_count': {'type': 'integer'},
                 },
             }
         )
@@ -322,17 +336,17 @@ def _response_attributes(
     attributes: dict[str, AttributeValue] = {
         **summary.usage.opentelemetry_attributes(),
         'gen_ai.response.model': response_model,
-        'speech.output_format': summary.output_format,
-        'speech.media_type': summary.media_type,
-        'speech.audio_bytes': summary.audio_bytes,
-        'speech.timestamp_count': summary.timestamp_count,
+        'pydantic_ai.speech.output_format': summary.output_format,
+        'pydantic_ai.speech.media_type': summary.media_type,
+        'pydantic_ai.speech.audio_bytes': summary.audio_bytes,
+        'pydantic_ai.speech.timestamp_count': summary.timestamp_count,
     }
     if summary.usage.input_characters:
         attributes['gen_ai.usage.details.input_characters'] = summary.usage.input_characters
     if summary.sample_rate is not None:
-        attributes['speech.sample_rate'] = summary.sample_rate
+        attributes['pydantic_ai.speech.sample_rate'] = summary.sample_rate
     if summary.duration_seconds is not None:
-        attributes['speech.duration_seconds'] = summary.duration_seconds
+        attributes['pydantic_ai.speech.duration_seconds'] = summary.duration_seconds
     if summary.time_to_first_chunk is not None:
         attributes['gen_ai.response.time_to_first_chunk'] = summary.time_to_first_chunk
         attributes['gen_ai.client.operation.time_to_first_chunk'] = summary.time_to_first_chunk

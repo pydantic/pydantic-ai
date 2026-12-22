@@ -68,7 +68,6 @@ def _placeholder_wav(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.anyio
 async def test_speech_generator_generate_and_override():
     test_model = TestSpeechModel('custom-model', provider_name='custom')
     generator = SpeechGenerator('openai:gpt-4o-mini-tts', settings={'voice': 'alloy'})
@@ -103,7 +102,6 @@ def test_speech_generator_generate_sync():
     assert test_model.last_text == 'Hi there.'
 
 
-@pytest.mark.anyio
 async def test_speech_generator_stream_and_retain_audio():
     test_model = TestSpeechModel()
     generator = SpeechGenerator(test_model)
@@ -144,7 +142,6 @@ def test_speech_generator_stream_sync():
     assert result.output_format == 'wav'
 
 
-@pytest.mark.anyio
 async def test_stream_double_consume_and_incomplete_get_result():
     test_model = TestSpeechModel()
     async with test_model.generate_stream('Hello') as resp:
@@ -159,7 +156,6 @@ async def test_stream_double_consume_and_incomplete_get_result():
             await stream.get_result()
 
 
-@pytest.mark.anyio
 async def test_stream_repairs_placeholder_wav_header():
     pcm = b'\x01\x00' * 2400  # 0.1s at 24 kHz
     bad_wav = _placeholder_wav(pcm, 24000)
@@ -222,7 +218,6 @@ def test_infer_speech_model_validates_before_factory():
         infer_speech_model('gpt-4o-mini-tts')
 
 
-@pytest.mark.anyio
 async def test_speech_model_default_stream_unsupported():
     class _BatchOnlySpeechModel(SpeechModel):
         @property
@@ -244,7 +239,6 @@ async def test_speech_model_default_stream_unsupported():
     assert exc_info.value.feature == 'speech_streaming'
 
 
-@pytest.mark.anyio
 async def test_validate_speech_settings_and_text():
     model = TestSpeechModel()
     with pytest.raises(UserError, match='non-empty string'):
@@ -352,9 +346,13 @@ def test_repair_wav_header_and_helpers():
     with wave.open(io.BytesIO(repaired), 'rb') as wav:
         assert wav.getnframes() == 1200
 
-    # Valid WAV and non-WAV are returned unchanged.
+    # Valid WAV, WAV with empty 0-byte JUNK chunk before data, and non-WAV.
     assert repair_wav_header(repaired) == repaired
     assert repair_wav_header(b'not a wav') == b'not a wav'
+    junk_wav = bytearray(bad[:12] + b'JUNK\x00\x00\x00\x00' + bad[12:])
+    repaired_junk = repair_wav_header(bytes(junk_wav))
+    with wave.open(io.BytesIO(repaired_junk), 'rb') as wav:
+        assert wav.getnframes() == 1200
     assert parse_pcm_sample_rate('audio/L16;codec=pcm;rate=24000') == 24000
     assert parse_pcm_sample_rate('audio/l16; rate=16000; channels=1') == 16000
     assert parse_pcm_sample_rate('audio/wav') is None
@@ -406,7 +404,13 @@ def test_usage_input_characters_serialization_and_arithmetic():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.anyio
+async def test_test_speech_model_custom_audio_duration():
+    custom_pcm = b'\x00\x00' * 4800  # 0.2s at 24 kHz
+    model = TestSpeechModel(audio=custom_pcm, output_format='pcm', sample_rate=24000)
+    result = await model.generate('Hi.')
+    assert result.duration_seconds == pytest.approx(0.2)
+
+
 async def test_instrumented_speech_model_spans_and_metrics():
     exporter = InMemorySpanExporter()
     tracer_provider = TracerProvider()
@@ -447,13 +451,13 @@ async def test_instrumented_speech_model_spans_and_metrics():
     assert attrs['gen_ai.output.type'] == 'speech'
     assert attrs['pydantic_ai.request.voice'] == 'alloy'
     assert attrs['pydantic_ai.request.output_format'] == 'wav'
-    assert attrs['input_text'] == 'Secret hello'
+    assert attrs['pydantic_ai.speech.input_text'] == 'Secret hello'
     assert attrs['operation.cost'] == pytest.approx(0.0123)
-    recorded_settings = json.loads(str(attrs['speech_settings']))
+    recorded_settings = json.loads(str(attrs['pydantic_ai.speech.settings']))
     assert 'extra_headers' not in recorded_settings
     assert 'extra_body' not in recorded_settings
 
-    # include_content=False omits input_text and speech_settings.
+    # include_content=False omits input_text and settings, and early break still finalizes span/metrics.
     exporter.clear()
     options_no_content = InstrumentationSettings(
         tracer_provider=tracer_provider,
@@ -464,14 +468,15 @@ async def test_instrumented_speech_model_spans_and_metrics():
     async with model_no_content.generate_stream('Private', settings={'voice': 'alloy'}) as resp:
         stream = StreamedSpeechResult(resp)
         async for _ in stream.stream_audio():
-            pass
+            break
 
     stream_spans = exporter.get_finished_spans()
     assert len(stream_spans) == 1
     sattrs = dict(stream_spans[0].attributes or {})
-    assert 'input_text' not in sattrs
-    assert 'speech_settings' not in sattrs
+    assert 'pydantic_ai.speech.input_text' not in sattrs
+    assert 'pydantic_ai.speech.settings' not in sattrs
     assert sattrs['pydantic_ai.request.voice'] == 'alloy'
+    assert 'pydantic_ai.speech.audio_bytes' in sattrs
     assert 'gen_ai.client.operation.time_to_first_chunk' in sattrs
 
     metrics_data = metric_reader.get_metrics_data()
@@ -482,3 +487,24 @@ async def test_instrumented_speech_model_spans_and_metrics():
         for metric in scope.metrics
     }
     assert 'gen_ai.client.operation.time_to_first_chunk' in metric_names
+
+
+async def test_instrumented_speech_model_redacts_error_when_include_content_false():
+    exporter = InMemorySpanExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    options = InstrumentationSettings(tracer_provider=tracer_provider, include_content=False)
+
+    class _FailingSpeechModel(TestSpeechModel):
+        async def generate(self, text: str, *, settings: SpeechSettings | None = None) -> SpeechResult:
+            raise RuntimeError('secret provider detail')
+
+    model = InstrumentedSpeechModel(_FailingSpeechModel(), options=options)
+    with pytest.raises(RuntimeError, match='secret provider detail'):
+        await model.generate('Private')
+
+    spans = exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert 'secret provider detail' not in str(spans[0].status.description or '')
+    for event in spans[0].events:
+        assert 'secret provider detail' not in str(event.attributes or {})

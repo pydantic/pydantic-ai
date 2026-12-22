@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -9,7 +10,7 @@ import httpx2
 
 from pydantic_ai._model_errors import connection_error, google_status_error, google_transport_status_error
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UserError
+from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UnsupportedSettingWarning, UserError
 from pydantic_ai.messages import BinaryAudio
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.models._decode_errors import map_decode_errors
@@ -24,6 +25,7 @@ from ._audio import (
     pcm_duration_seconds,
     pcm_from_wav,
     pcm_to_wav,
+    placeholder_wav_header,
     repair_wav_header,
     wav_metadata,
 )
@@ -156,22 +158,7 @@ class GoogleSpeechModel(SpeechModel):
             warn_unsupported_setting(self.model_name, 'timestamps', stacklevel=4)
 
         speech_config = _build_speech_config(self.model_name, settings)
-        http_options: HttpOptionsDict = {}
-        if (api_version := caller_api_version(self._client)) is not None:
-            http_options['api_version'] = api_version
-        if extra_headers := settings.get('extra_headers'):
-            headers = dict(extra_headers)
-            client_headers = self._client._api_client._http_options.headers or {}  # pyright: ignore[reportPrivateUsage]
-            _move_caller_user_agent(headers, client_headers)
-            http_options['headers'] = headers
-        if extra_body := settings.get('extra_body'):
-            if is_str_dict(extra_body):
-                http_options['extra_body'] = extra_body
-            else:
-                warn_unsupported_setting(self.model_name, 'extra_body', stacklevel=4)
-        if (timeout := settings.get('timeout')) is not None:
-            http_options['timeout'] = int(timeout * 1000)
-
+        http_options = _build_google_http_options(self.model_name, self._client, settings)
         config = GenerateContentConfigDict(
             response_modalities=['AUDIO'],
             speech_config=speech_config,
@@ -253,7 +240,8 @@ class GoogleSpeechModel(SpeechModel):
         check_allow_model_requests()
         text, merged = self.prepare_generate(text, settings)
         contents, config, requested_format = self._prepare_request(text, cast(GoogleSpeechSettings, merged))
-        # Gemini 2.5/3.1 emit raw 24 kHz PCM (`audio/L16`); Gemini 3.8 emits `audio/wav`.
+        # Verified live on Gemini API `v1beta` (2026-12-22): `gemini-2.5-*` and `gemini-3.1-*` emit raw
+        # 24 kHz PCM (`audio/L16`), while `gemini-3.8-*` emits native `audio/wav`.
         default_format: SpeechOutputFormat = 'wav' if self.model_name.startswith('gemini-3.8') else 'pcm'
         stream_format: SpeechOutputFormat = requested_format or default_format
         try:
@@ -289,16 +277,14 @@ class GoogleSpeechModel(SpeechModel):
         requested_format: SpeechOutputFormat | None,
     ) -> AsyncIterator[SpeechStreamEvent]:
         last_response: GenerateContentResponse | None = None
+        emitted_wav_header = False
         try:
             async for chunk in stream:
                 last_response = chunk
                 for data, raw_mime in _iter_response_audio(chunk):
-                    if requested_format == 'pcm' and raw_mime.lower().startswith('audio/wav'):
-                        data = pcm_from_wav(
-                            repair_wav_header(data),
-                            sample_rate=_GOOGLE_SAMPLE_RATE,
-                            error_prefix='Cannot unwrap Google Gemini WAV audio to PCM',
-                        )
+                    data, emitted_wav_header = _convert_stream_chunk(
+                        data, raw_mime, requested_format=requested_format, emitted_wav_header=emitted_wav_header
+                    )
                     yield SpeechAudioChunk(data)
         except (
             errors.APIError,
@@ -317,12 +303,40 @@ class GoogleSpeechModel(SpeechModel):
         yield SpeechFinishEvent(usage=usage)
 
 
+def _build_google_http_options(
+    model_name: str,
+    client: Client,
+    settings: GoogleSpeechSettings,
+) -> HttpOptionsDict:
+    http_options: HttpOptionsDict = {}
+    if (api_version := caller_api_version(client)) is not None:
+        http_options['api_version'] = api_version
+    if extra_headers := settings.get('extra_headers'):
+        headers = dict(extra_headers)
+        client_headers = client._api_client._http_options.headers or {}  # pyright: ignore[reportPrivateUsage]
+        _move_caller_user_agent(headers, client_headers)
+        http_options['headers'] = headers
+    if extra_body := settings.get('extra_body'):
+        if is_str_dict(extra_body):
+            http_options['extra_body'] = extra_body
+        else:
+            warn_unsupported_setting(model_name, 'extra_body', stacklevel=5)
+    if (timeout := settings.get('timeout')) is not None:
+        # `google-genai` treats `timeout=0` as no timeout; match `models/google.py`.
+        http_options['timeout'] = int(timeout * 1000) or 1
+    return http_options
+
+
 def _build_speech_config(model_name: str, settings: GoogleSpeechSettings) -> SpeechConfigDict | None:
     multi = settings.get('google_multi_speaker_voices')
     voice = settings.get('voice')
     if multi:
         if voice is not None:
-            warn_unsupported_setting(model_name, 'voice', stacklevel=5)
+            warnings.warn(
+                f'Model {model_name!r}: `voice` is ignored because `google_multi_speaker_voices` takes precedence.',
+                UnsupportedSettingWarning,
+                stacklevel=5,
+            )
         speaker_configs: list[SpeakerVoiceConfigDict] = [
             SpeakerVoiceConfigDict(
                 speaker=speaker,
@@ -357,6 +371,28 @@ def _extract_audio_bytes(model_name: str, response: GenerateContentResponse) -> 
         raise UnexpectedModelBehavior(f'Google Gemini TTS model {model_name!r} returned no audio data.')
     mime_type = next((mime for _, mime in items if mime), '')
     return b''.join(data for data, _ in items), mime_type
+
+
+def _convert_stream_chunk(
+    data: bytes,
+    raw_mime: str,
+    *,
+    requested_format: SpeechOutputFormat | None,
+    emitted_wav_header: bool,
+) -> tuple[bytes, bool]:
+    is_wav = raw_mime.lower().startswith('audio/wav') or data[:4] == b'RIFF'
+    if requested_format == 'pcm' and is_wav:
+        pcm = pcm_from_wav(
+            repair_wav_header(data),
+            sample_rate=_GOOGLE_SAMPLE_RATE,
+            error_prefix='Cannot unwrap Google Gemini WAV audio to PCM',
+        )
+        return pcm, emitted_wav_header
+    if requested_format == 'wav' and not is_wav and not emitted_wav_header:
+        # Prefix raw PCM stream with a placeholder WAV header; `StreamedSpeechResult.get_result()` patches final length.
+        sample_rate = parse_pcm_sample_rate(raw_mime) or _GOOGLE_SAMPLE_RATE
+        return placeholder_wav_header(sample_rate) + data, True
+    return data, emitted_wav_header or is_wav
 
 
 def _normalize_google_audio(
