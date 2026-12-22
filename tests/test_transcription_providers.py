@@ -1543,24 +1543,6 @@ def _fishaudio_model(
     return FishAudioTranscriptionModel(model_name, provider=provider)
 
 
-def _multipart_fields(request: httpx2.Request) -> list[tuple[str, str]]:
-    """Extract non-file multipart `(name, value)` pairs from an `httpx2` request body."""
-    content_type = request.headers['content-type']
-    boundary = content_type.split('boundary=', 1)[1].split(';', 1)[0].strip().strip('"')
-    parts = request.content.split(f'--{boundary}'.encode())
-    pairs: list[tuple[str, str]] = []
-    for part in parts:
-        if not part or part.startswith(b'--'):
-            continue
-        header_bytes, _, value_bytes = part.lstrip(b'\r\n').partition(b'\r\n\r\n')
-        headers_text = header_bytes.decode('latin-1')
-        if 'filename=' in headers_text or 'name="' not in headers_text:
-            continue
-        name = headers_text.split('name="', 1)[1].split('"', 1)[0]
-        pairs.append((name, value_bytes.rstrip(b'\r\n').decode('utf-8')))
-    return pairs
-
-
 def test_fishaudio_transcription_profiles_and_provider_check(env: TestEnv):
     """Not a VCR test: pins Fish Audio profile flags per model ID and `FishAudioProvider` validation."""
     env.set('FISH_API_KEY', 'fish-env')
@@ -1649,7 +1631,7 @@ async def test_fishaudio_transcription_wire_contract_and_timestamps():
     assert req.url.params.get('trace') == '1'
     assert req.headers['authorization'] == 'Bearer fish-test'
     assert req.headers['model'] == 'transcribe-2-pro'
-    assert _multipart_fields(req) == [
+    assert _multipart_field_values(req.content) == [
         ('language', 'en'),
         ('ignore_timestamps', 'false'),
         ('diarize', 'true'),
@@ -1707,7 +1689,7 @@ async def test_fishaudio_transcription_wire_contract_and_timestamps():
 
     # `timestamps=False` sends `ignore_timestamps='true'` explicitly and returns empty timestamps.
     no_ts_res = await model.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(timestamps=False))
-    assert ('ignore_timestamps', 'true') in _multipart_fields(requests[-1])
+    assert ('ignore_timestamps', 'true') in _multipart_field_values(requests[-1].content)
     assert no_ts_res.timestamps == []
 
     # `timestamps='segment'` with `diarize=False` warns, omits `ignore_timestamps='false'`, and returns no timestamps.
@@ -1723,7 +1705,7 @@ async def test_fishaudio_transcription_wire_contract_and_timestamps():
         no_diarize_seg = await no_diarize_model.transcribe(
             AUDIO, settings=FishAudioTranscriptionSettings(timestamps='segment', diarize=False)
         )
-    assert ('ignore_timestamps', 'false') not in _multipart_fields(requests[-1])
+    assert ('ignore_timestamps', 'false') not in _multipart_field_values(requests[-1].content)
     assert no_diarize_seg.timestamps == []
 
 
@@ -1752,7 +1734,7 @@ async def test_fishaudio_transcription_headers_speaker_range_usage_and_language_
     )
     assert requests[0].headers.get_list('authorization') == ['Bearer scoped']
     assert requests[0].headers.get_list('model') == ['transcribe-1-pro']
-    assert _multipart_fields(requests[0]) == [('min_speakers', '1'), ('max_speakers', '3')]
+    assert _multipart_field_values(requests[0].content) == [('min_speakers', '1'), ('max_speakers', '3')]
     assert res1.usage == RequestUsage()
     assert res1.language == 'es'
     assert res1.provider_response_id == 'hdr_only_id'
@@ -1784,7 +1766,7 @@ async def test_fishaudio_transcription_legacy_and_v1_pro_warnings_and_media_type
     assert any('keyterms' in m for m in warn_msgs)
     assert any('fishaudio_text_format' in m for m in warn_msgs)
     assert any('fishaudio_verbatim' in m for m in warn_msgs)
-    assert _multipart_fields(requests[-1]) == []
+    assert _multipart_field_values(requests[-1].content) == []
 
     # Pro models accept AAC, Opus, Matroska, WebM, MOV; reject AIFF.
     for media_type in ('audio/aac', 'audio/opus', 'video/webm', 'video/x-matroska', 'video/quicktime'):
@@ -1812,7 +1794,7 @@ async def test_fishaudio_transcription_legacy_and_v1_pro_warnings_and_media_type
     assert any('diarize' in m for m in legacy_msgs)
     assert any('fishaudio_tag_audio_events' in m for m in legacy_msgs)
     assert any('fishaudio_num_speakers' in m for m in legacy_msgs)
-    assert _multipart_fields(requests[-1]) == []
+    assert _multipart_field_values(requests[-1].content) == []
 
     with pytest.raises(UserError, match='Fish Audio `transcribe-1` supports'):
         await legacy.transcribe(BinaryContent(data=b'fake', media_type='video/webm'))
@@ -1903,3 +1885,134 @@ async def test_fishaudio_transcription_instrumentation_redacts_content(capfire: 
     assert 'SecretPatient' not in json.dumps(dict(span.attributes))
     assert 'X-Secret' not in json.dumps(dict(span.attributes))
     assert 'secret_field' not in json.dumps(dict(span.attributes))
+
+
+@pytest.mark.vcr
+async def test_fishaudio_transcribe_2_pro_vcr(
+    fishaudio_api_key: str,
+    audio_content: BinaryContent,
+    request_capture: RequestCapture,
+):
+    model = FishAudioTranscriptionModel(
+        'transcribe-2-pro',
+        provider=FishAudioProvider(api_key=fishaudio_api_key, http_client=request_capture.client),
+    )
+
+    result = await Transcriber(model).transcribe(
+        audio_content,
+        settings=FishAudioTranscriptionSettings(
+            languages=['en'],
+            timestamps='word',
+            diarize=True,
+            keyterms=['Marcelo'],
+            fishaudio_tag_audio_events=True,
+            fishaudio_text_format='written',
+            fishaudio_verbatim=False,
+        ),
+    )
+
+    assert request_capture.headers[0]['model'] == 'transcribe-2-pro'
+    assert _multipart_field_values(request_capture.raw_bodies[0]) == snapshot(
+        [
+            ('language', 'en'),
+            ('ignore_timestamps', 'false'),
+            ('diarize', 'true'),
+            ('tag_audio_events', 'true'),
+            ('text_format', 'written'),
+            ('verbatim', 'false'),
+            ('keyterms', 'Marcelo'),
+        ]
+    )
+    assert result.text == snapshot('Hello, my name is Marcelo.')
+    assert result.language == snapshot('en')
+    assert result.model_name == 'transcribe-2-pro'
+    assert result.provider_name == 'fishaudio'
+    assert result.timestamps == snapshot(
+        [
+            SpeechTimestamp(text='Hello', start_ms=1680, duration_ms=480),
+            SpeechTimestamp(text='my', start_ms=2320, duration_ms=240),
+            SpeechTimestamp(text='name', start_ms=2560, duration_ms=560),
+            SpeechTimestamp(text='is', start_ms=3200, duration_ms=240),
+            SpeechTimestamp(text='Marcelo', start_ms=3440, duration_ms=560),
+        ]
+    )
+    assert result.usage == snapshot(RequestUsage(audio_seconds=4.488))
+    assert result.provider_response_id is not None
+    assert result.provider_details == snapshot(
+        {
+            'duration': 4.488,
+            'language_code': 'en',
+            'speaker_turns': [
+                {'speaker': 'speaker:0', 'text': 'Hello, my name is Marcelo.', 'start': 1.68, 'end': 4.0}
+            ],
+        }
+    )
+
+
+@pytest.mark.vcr
+async def test_fishaudio_transcribe_2_pro_segment_diarize_vcr(
+    fishaudio_api_key: str,
+    audio_content: BinaryContent,
+    request_capture: RequestCapture,
+):
+    model = FishAudioTranscriptionModel(
+        'transcribe-2-pro',
+        provider=FishAudioProvider(api_key=fishaudio_api_key, http_client=request_capture.client),
+    )
+
+    result = await Transcriber(model).transcribe(
+        audio_content,
+        settings=FishAudioTranscriptionSettings(timestamps='segment', diarize=True),
+    )
+
+    assert request_capture.headers[0]['model'] == 'transcribe-2-pro'
+    assert _multipart_field_values(request_capture.raw_bodies[0]) == snapshot(
+        [('ignore_timestamps', 'false'), ('diarize', 'true')]
+    )
+    assert result.text == snapshot('Hello, my name is Marcelo.')
+    assert result.timestamps == snapshot(
+        [
+            SpeechTimestamp(
+                text='Hello, my name is Marcelo.',
+                start_ms=1680,
+                duration_ms=2320,
+                granularity='segment',
+                speaker_id='speaker:0',
+            )
+        ]
+    )
+    assert result.usage == snapshot(RequestUsage(audio_seconds=4.488))
+    assert result.provider_details is not None
+    assert 'segments' in result.provider_details
+
+
+@pytest.mark.vcr
+async def test_fishaudio_transcribe_1_pro_vcr(
+    fishaudio_api_key: str,
+    audio_content: BinaryContent,
+    request_capture: RequestCapture,
+):
+    model = FishAudioTranscriptionModel(
+        'transcribe-1-pro',
+        provider=FishAudioProvider(api_key=fishaudio_api_key, http_client=request_capture.client),
+    )
+
+    result = await Transcriber(model).transcribe(
+        audio_content,
+        settings=FishAudioTranscriptionSettings(timestamps='word'),
+    )
+
+    assert request_capture.headers[0]['model'] == 'transcribe-1-pro'
+    assert _multipart_field_values(request_capture.raw_bodies[0]) == snapshot([('ignore_timestamps', 'false')])
+    assert result.text == snapshot('Hello, my name is Marcelo.')
+    assert result.language == snapshot(None)
+    assert result.timestamps == snapshot(
+        [
+            SpeechTimestamp(text='Hello', start_ms=1680, duration_ms=480),
+            SpeechTimestamp(text='my', start_ms=2320, duration_ms=240),
+            SpeechTimestamp(text='name', start_ms=2560, duration_ms=560),
+            SpeechTimestamp(text='is', start_ms=3200, duration_ms=240),
+            SpeechTimestamp(text='Marcelo', start_ms=3440, duration_ms=560),
+        ]
+    )
+    assert result.usage == snapshot(RequestUsage(audio_seconds=4.488))
