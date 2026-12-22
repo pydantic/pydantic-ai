@@ -21,7 +21,6 @@ from logfire.testing import CaptureLogfire
 from opentelemetry.sdk.trace import ReadableSpan
 from pydantic_core import to_json
 
-import pydantic_ai_harness.freehand._transcript as freehand_transcript
 from pydantic_ai import (
     Agent,
     CallDeferred,
@@ -628,15 +627,15 @@ class TestFreehandEditableTranscript:
         """Under an engine whose container loop a thread can't wake, as Azure Durable Task's, the edit is parsed inline."""
         transcript_rel = 'transcript.json'
         parsed_on: list[threading.Thread] = []
-        parse = freehand_transcript._parse_edited_messages  # pyright: ignore[reportPrivateUsage]
+        validate_json = ModelMessagesTypeAdapter.validate_json
 
-        def recording_parse(
-            raw: bytes, trusted_prefix: Sequence[ModelMessage]
-        ) -> tuple[list[ModelMessage] | None, str | None, str | None]:
-            parsed_on.append(threading.current_thread())
-            return parse(raw, trusted_prefix)
+        def recording_validate_json(data: str | bytes | bytearray, /) -> list[ModelMessage]:
+            # Only the edited transcript's decode, not the other histories the run validates.
+            if b'SHORTENED' in (data.encode() if isinstance(data, str) else bytes(data)):
+                parsed_on.append(threading.current_thread())
+            return validate_json(data)
 
-        monkeypatch.setattr(freehand_transcript, '_parse_edited_messages', recording_parse)
+        monkeypatch.setattr(ModelMessagesTypeAdapter, 'validate_json', recording_validate_json)
         step = 0
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
