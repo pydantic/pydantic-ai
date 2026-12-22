@@ -383,7 +383,11 @@ async def test_attention_request_limit_is_enforced_and_reported(
     monkeypatch.setenv('GITHUB_WORKFLOW', cli.ATTENTION_WORKFLOW)
     monkeypatch.setenv('GH_AW_SAFE_OUTPUTS', str(tmp_path / 'safeoutputs.jsonl'))
     # This run has no safe-output tools, so the last tenth's reserve would leave it none; the reserve has its own test.
-    monkeypatch.setattr(cli, 'request_budget_notice', lambda ctx: None)  # pyright: ignore[reportUnknownLambdaType]
+    def no_request_budget_notice(ctx: RunContext[object]) -> str | None:
+        del ctx
+        return None
+
+    monkeypatch.setattr(cli, 'request_budget_notice', no_request_budget_notice)
     requests = 0
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
