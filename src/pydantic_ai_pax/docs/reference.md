@@ -2246,6 +2246,7 @@ system shell instead of starting an agent turn:
 > !git status
 $ git status
 Shell command and output saved for the next prompt
+Exit status included; stdout and stderr cut at 100,000 characters each
 ...
 Done (0.1s)
 ```
@@ -2277,8 +2278,9 @@ after the shell exits. On Windows the console
 delivers the Ctrl+C, and `taskkill` then ends the command's process tree. As at other times, a second Ctrl+C within two seconds exits
 Pax. The command, stdout, stderr, and completion status are saved in the
 conversation for the model's next turn, including partial output from interrupted
-commands. Each stream retains up to 100,000 characters, with a truncation notice
-when it exceeds that limit; all output continues streaming to the terminal.
+commands. Each stream is cut at 100,000 characters for the model. The transcript
+marks the cut, with `[stdout past 100,000 characters is shown, not sent to the model]`
+or the same for `stderr`, and keeps showing the output after it.
 Running a command does not request a model reply. This context survives
 `/resume` without re-running the command; `/new` starts without it. Do not use `!`
 for output you do not want saved or shared with the model.
@@ -2292,6 +2294,7 @@ or the editor `!git commit` opens, gets the terminal to itself:
 > !nano .env
 $ nano .env
 Shell command and output saved for the next prompt
+Exit status included; stdout and stderr cut at 100,000 characters each
 Full-screen command: only its exit status is saved
 Done (12.4s)
 ```
@@ -2335,6 +2338,7 @@ agent's commands run, not on this machine:
 > !git status
 $ git status
 Runs in the Daytona sandbox; command and output saved for the next prompt
+Exit status included; stdout and stderr cut at 100,000 characters each
 ...
 Done (0.8s)
 ```
@@ -2343,7 +2347,9 @@ It runs with the sandbox's shell in the sandbox's copy of the checkout, with the
 with `request_env`. The output shows once the command exits, not as it arrives, and the command gets no
 input from you. Ctrl+C stops it. If the sandbox fails the command, or was deleted, Pax says so; the line
 never runs on this machine instead. `!!` needs this terminal, so in a sandbox Pax refuses it and saves
-nothing. The command, output, and status are saved for the next prompt as on this machine.
+nothing. The command, output, and status are saved for the next prompt as on this machine. The transcript
+shows the output as saved: a stream past 100,000 characters ends with `[Output truncated after 100000 characters]`,
+and the rest is not shown.
 
 With [bubblewrap](#bubblewrap-workspace-bubblewrap) on, a `!` line runs the same way in the bubblewrap wrapper,
 in the folder the agent's commands run in and with their environment, which holds back LLM API keys.

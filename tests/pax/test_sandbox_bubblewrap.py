@@ -390,7 +390,10 @@ async def test_shell_lines_run_in_bubblewrap(
     assert await shell.run() == 'exit'
 
     text = output.getvalue()
-    assert f'Runs in the bubblewrap wrapper; command and output saved for the next prompt\n{folder}\nDone (' in text
+    assert (
+        'Runs in the bubblewrap wrapper; command and output saved for the next prompt\n'
+        f'Exit status included; stdout and stderr cut at 100,000 characters each\n{folder}\nDone ('
+    ) in text
     assert '!! needs this terminal, which the bubblewrap wrapper does not have. Nothing ran.' in text
     assert (folder / 'made').exists()
     assert saved_prompts(shell) == [], 'no unframed preamble'

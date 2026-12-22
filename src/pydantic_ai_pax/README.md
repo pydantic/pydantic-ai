@@ -321,9 +321,12 @@ remember-my-choice option. It never approves tools: approvals require explicitly
 
 ### Run a shell command: `!`
 
-Start a line with `!` to run it as a shell command, without asking the model. The command and
-its output are saved, so the model sees them on your next prompt. In a `/workspace` conversation it runs in
-the sandbox. The prompt stays usable while it runs, with a row above it showing the command, its time and
+Start a line with `!` to run it as a shell command, without asking the model. In a `/workspace` conversation
+it runs in the sandbox, which refuses `!!` lines. The command and its output are saved, so the model sees them
+on your next prompt: the command, its exit status, and its stdout and stderr, each cut at 100,000 characters.
+They go in as shell output data, not as your own words, and the transcript marks where a long output is cut. A
+full-screen program or a `!!` command saves only its exit status. The prompt stays usable while a line runs,
+with a row above it showing the command, its time and
 latest output: <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> stops it, and <kbd>Ctrl</kbd>+<kbd>B</kbd> moves it to the
 background. A `!` line typed during a turn starts at once and runs as in the background, so <kbd>Esc</kbd> and
 <kbd>Ctrl</kbd>+<kbd>C</kbd> still stop the turn. A line running in the background shows its ID in its row, such as

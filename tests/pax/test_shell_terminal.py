@@ -132,7 +132,7 @@ async def test_keys_reach_the_command(user: int) -> None:
     task = asyncio.create_task(
         run_shell_command(command, console=Console(file=console), interrupts=Interrupts(), cwd=Path.cwd())
     )
-    await _console_shows(console, 'prompt\nname? ')
+    await _console_shows(console, 'characters each\nname? ')
     os.write(user, b'bob\r')
     parts = await task
     # The pseudo-terminal echoes what was typed, as a terminal does.
@@ -192,7 +192,7 @@ async def test_full_screen_program_gets_the_terminal(user: int) -> None:
     assert b'oops' in screen
     assert b'got:typed\x03' in screen
     _assert_interactive(parts, command, 'Exit code 3')
-    shown = console.getvalue().split('saved for the next prompt\n', 1)[1]
+    shown = console.getvalue().split('cut at 100,000 characters each\n', 1)[1]
     assert shown.startswith('before\n')
     assert 'Full-screen command: only its exit status is saved' in shown
     assert 'Exit code 3 (' in shown
