@@ -85,6 +85,8 @@ async def test_elevenlabs_stream_with_timestamps(elevenlabs_api_key: str):
 
 
 async def test_elevenlabs_validation_and_format_warnings():
+    """Not a VCR test: validation fails before any request and cross-chunk merge needs a hand-built NDJSON response."""
+
     def ok_mp3(request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(
             200,

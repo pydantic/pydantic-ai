@@ -91,6 +91,7 @@ async def test_fishaudio_stream_with_timestamps(fishaudio_api_key: str, request_
 
 
 async def test_fishaudio_validation_errors():
+    """Not a VCR test: both invalid settings are rejected before any HTTP request is made."""
     model = FishAudioSpeechModel('s3-pro', provider=FishAudioProvider(api_key='test-key'))
 
     with pytest.raises(UserError, match='flac'):

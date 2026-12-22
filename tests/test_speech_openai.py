@@ -91,6 +91,8 @@ async def test_openai_gpt4o_mini_tts_stream_sse(openai_api_key: str):
 
 
 async def test_openai_validation_errors_and_warnings():
+    """Not a VCR test: pre-request validation never hits the wire and warning cases use a synthetic transport response."""
+
     def ok_mp3(request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(200, content=b'ID3', headers={'content-type': 'audio/mpeg'})
 

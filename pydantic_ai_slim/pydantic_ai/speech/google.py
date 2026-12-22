@@ -17,13 +17,13 @@ from pydantic_ai.models._decode_errors import map_decode_errors
 from pydantic_ai.models._google_common import caller_api_version
 from pydantic_ai.models._transport_errors import transport_error_message
 from pydantic_ai.providers import Provider, infer_provider
+from pydantic_ai.realtime._utils import pcm_from_wav
 from pydantic_ai.usage import RequestUsage
 
 from ._audio import (
     output_format_media_type,
     parse_pcm_sample_rate,
     pcm_duration_seconds,
-    pcm_from_wav,
     pcm_to_wav,
     placeholder_wav_header,
     repair_wav_header,
@@ -266,7 +266,7 @@ class GoogleSpeechModel(SpeechModel):
             output_format=stream_format,
             model_name=self.model_name,
             provider_name=self.system,
-            event_stream=self._iter_stream_events(stream, requested_format),
+            event_stream=self._iter_stream_events(stream, stream_format),
             sample_rate=_GOOGLE_SAMPLE_RATE,
             provider_url=self.base_url,
         )

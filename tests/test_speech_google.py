@@ -83,9 +83,14 @@ async def test_google_gemini_38_flash_tts_stream(gemini_api_key: str):
     assert chunks
     assert result.output_format == 'wav'
     assert result.usage.output_tokens > 0
+    assert result.audio.data[:4] == b'RIFF'
+    with wave.open(io.BytesIO(result.audio.data), 'rb') as wav:
+        assert wav.getframerate() == 24000
+        assert wav.getnframes() == (len(result.audio.data) - 44) // (wav.getsampwidth() * wav.getnchannels())
 
 
 async def test_google_validation_and_warnings():
+    """Not a VCR test: invalid settings fail before any request and the WAV-stream check needs a hand-built SSE body."""
     pcm_b64 = base64.b64encode(b'\x00\x00' * 240).decode()
     body = {
         'candidates': [
