@@ -13,7 +13,7 @@ from unittest.mock import Mock
 import anyio.to_thread
 import pytest
 
-from pydantic_ai import Agent, DeferredToolRequests, RunContext
+from pydantic_ai import Agent, DeferredToolRequests, RunContext, capture_run_messages
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, PrefixTools
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
@@ -1611,16 +1611,16 @@ class TestDeferredLoading:
         await agent.run('go')
         assert (tmp_path / 'ran').exists()
 
-
     async def test_rechecks_before_each_authoring_tool_call_but_not_other_tools(self, tmp_path: Path) -> None:
         # The directory, or a parent, could be replaced after activation, so each authoring call checks again.
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if len(messages) == 1:
                 return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'capability_creation'})])
             if len(messages) == 3:
+                # Replaced after activation: the other tool still runs, the authoring tool is refused.
+                (tmp_path / 'store').symlink_to(tmp_path / 'vendor', target_is_directory=True)
                 return ModelResponse(parts=[ToolCallPart('other', {})])
             if len(messages) == 5:
-                (tmp_path / 'store').symlink_to(tmp_path / 'vendor', target_is_directory=True)
                 return ModelResponse(parts=[ToolCallPart('list_authored_capabilities', {})])
             return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
 
@@ -1637,8 +1637,10 @@ class TestDeferredLoading:
         def other() -> str:
             return 'ok'
 
-        with pytest.raises(UserError, match="has `'none'` authority"):
+        with capture_run_messages() as messages, pytest.raises(UserError, match="has `'none'` authority"):
             await agent.run('go')
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        assert [(part.tool_name, part.content) for part in returns][1:] == [('other', 'ok')]
 
 
 def _deferred(directory: Path) -> CapabilityCreation[Any]:
