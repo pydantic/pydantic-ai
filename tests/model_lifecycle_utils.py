@@ -1,4 +1,4 @@
-"""Lifecycle-tracking models shared by the durable-execution test suites.
+"""Lifecycle-tracking models shared by the test suites that check model context-manager lifecycles.
 
 Temporal, DBOS, Prefect, and the common durability capability tests all need to
 prove which durable unit owns a rebuilt model's context-manager lifecycle. This
@@ -9,6 +9,8 @@ engine-specific subclasses can add hooks with their existing event vocabulary.
 from __future__ import annotations
 
 from types import TracebackType
+
+import anyio.lowlevel
 
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import ModelRequestParameters
@@ -69,3 +71,16 @@ class LifecycleTrackingModel(TestModel):
         if self.fail:
             raise RuntimeError('request failed')
         return await super().request(messages, model_settings, model_request_parameters)
+
+
+class CheckpointingLifecycleModel(LifecycleTrackingModel):
+    """Record the exit only after a cancellation checkpoint, so an exit that a cancelled scope cuts records nothing."""
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> bool | None:
+        await anyio.lowlevel.checkpoint()
+        return await super().__aexit__(exc_type, exc_val, exc_tb)

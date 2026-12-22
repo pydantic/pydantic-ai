@@ -4,8 +4,6 @@ Run your agent's commands and file edits in a [BoxLite](https://github.com/boxli
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/boxlite_sandbox/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: BoxLite Sandbox: your agent's commands run in a local micro-VM
@@ -46,7 +44,7 @@ pip:
 pip install "pydantic-ai-harness[coder,boxlite,anthropic]"
 ```
 
-The `boxlite` extra installs [BoxLite's Python SDK](https://github.com/boxlite-ai/boxlite/tree/main/sdks/python), which runs VMs in your process, with no daemon. It needs Python 3.14 or older on one of:
+The `boxlite` extra installs [BoxLite's Python SDK](https://github.com/boxlite-ai/boxlite/tree/main/sdks/python), which runs VMs in your process, with no daemon. It needs CPython 3.14 or older on one of:
 
 - macOS 14 or newer on Apple silicon.
 - Linux on x86_64 or aarch64 with glibc 2.28 or newer. The user running the agent needs read and write access to `/dev/kvm`.
@@ -287,8 +285,8 @@ Whoever passes a ref runs commands in the box it names. BoxLite can open any box
 | `allowed_hosts` | With `allow_internet_access`, the only hostnames, IP addresses and CIDR ranges a new box can connect to. Default: `None`, any. |
 | `working_dir` | Absolute directory commands start in and relative paths resolve against, created if missing. Default: `/workspace`. `None` uses the box's own, `/` on Alpine. |
 | `env` | Environment variables every command gets, on top of the image's. Default: `None`. Nothing from your machine's environment reaches the box. The agent's commands can read these, so leave out secrets it shouldn't see. |
-| `authority` | Who wrote the box's files: `'none'` for files nobody on your side wrote, such as a cloned third-party repository, or `'user'` for the user's own. Capabilities that put a file into the prompt give it no more [authority](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority) than this. Default: `'operator'`, files you wrote. |
-| `path_authority` | An `authority` level for specific directories and files, overriding `authority` under them. The longest matching path wins. Paths are box paths, relative to the working directory or absolute, and `~` isn't expanded. Default: `None`. |
+| `authority` | Who wrote the box's files: `'none'` for files nobody on your side wrote, such as a cloned third-party repository, or `'user'` for the user's own. Capabilities that put a file into the prompt give it no more [authority](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority) than this. Default: `'operator'`, files you wrote. A mapping gives directories and files their own levels, such as `{'.': 'none', 'AGENTS.md': 'operator'}`: `'.'` is the working directory (`'operator'` when left out), and the most specific path wins. Paths are box paths, relative to the working directory or absolute, and `~` isn't expanded. |
+| `path_authority` | Deprecated: put these paths in the `authority` mapping instead. Default: `None`. |
 | `box_options` | Other `boxlite.BoxOptions` arguments for a new box, such as `volumes`, `ports`, `secrets` or `disk_size_gb`. Default: `None`. |
 | `desktop` | Give the box a graphical display for [`ComputerUse`](../computer_use/): `True` for 1280x800, or its `(width, height)`. The size applies when the display first starts. Default: `False`. |
 
@@ -309,7 +307,7 @@ Whoever passes a ref runs commands in the box it names. BoxLite can open any box
 
 ## Telemetry
 
-`BoxLiteSandbox` emits no spans of its own. Core's [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records `pydantic_ai.workspace.provider` (`boxlite`) and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation runs inside its tool call's span.
+`BoxLiteSandbox` records creating its box, or attaching to the one `ref` names, as a `workspace create` or `workspace attach` span, under the call that needed it ([workspace spans](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans)), with `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`. A failure sets `error.type` and an error status. Core's [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records `pydantic_ai.workspace.provider` (`boxlite`) and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation is a [`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans) under its tool call's span.
 
 ## API reference
 

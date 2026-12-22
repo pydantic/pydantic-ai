@@ -923,6 +923,7 @@ STRUCTURED_OUTPUT_MESSAGES: dict[tuple[str, bool], list[ModelMessage]] = {
                         tool_name='final_result',
                         args={'country': 'France', 'name': 'Paris'},
                         tool_call_id='call_322247',
+                        tool_kind='output',
                         provider_name='google',
                         provider_details={'google_interactions_step_index': 1, 'google_interactions_content_index': 0},
                     ),
@@ -968,6 +969,7 @@ STRUCTURED_OUTPUT_MESSAGES: dict[tuple[str, bool], list[ModelMessage]] = {
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='call_322247',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -999,6 +1001,7 @@ STRUCTURED_OUTPUT_MESSAGES: dict[tuple[str, bool], list[ModelMessage]] = {
                         tool_name='final_result',
                         args='{"country":"France","name":"Paris"}',
                         tool_call_id='call_352375',
+                        tool_kind='output',
                         provider_name='google',
                         provider_details={'google_interactions_step_index': 1, 'google_interactions_content_index': 0},
                     ),
@@ -1044,6 +1047,7 @@ STRUCTURED_OUTPUT_MESSAGES: dict[tuple[str, bool], list[ModelMessage]] = {
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='call_352375',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -3531,6 +3535,24 @@ async def test_native_voice_configuration(
     assert any(isinstance(part, FilePart) and part.content.data for part in response.parts)
     config = TypeAdapter(dict[str, JsonValue]).validate_python(request_capture.body()['generation_config'])
     assert config['speech_config'] == [{'voice': 'Kore', 'language': 'en-US'}]
+
+
+async def test_sampling_params_omitted_live(
+    interactions_model: GoogleInteractionsModel, request_capture: RequestCapture, allow_model_requests: None
+):
+    """The recorded request for a documented model carries none of the ignored sampling parameters."""
+    await model_request(
+        interactions_model,
+        [ModelRequest.user_text_prompt('Say hello.')],
+        model_settings={'temperature': 0.5, 'top_p': 0.9},
+    )
+
+    generation_config = request_capture.body().get('generation_config')
+    assert generation_config is None or (
+        isinstance(generation_config, dict)
+        and 'temperature' not in generation_config
+        and 'top_p' not in generation_config
+    )
 
 
 @pytest.mark.parametrize(

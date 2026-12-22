@@ -3,8 +3,6 @@
 Guardrails run a callable you supply on the user prompt before the model sees it, on each tool call and its result, and on the final output before the caller sees it. Use them to redact secrets or PII, cheaply refuse off-topic prompts, vet or approve tool calls, or require citations. The callable allows, blocks, redacts, retries, or (for tool calls) defers for approval.
 
 > [!NOTE]
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/guardrails/)
 
 ```mermaid
@@ -39,14 +37,14 @@ flowchart TB
 | **allow** | send the prompt to the model | return the output to the caller |
 | **block** | skip the model call; a refusal message becomes the response (`SkipModelRequest`) | raise `OutputBlocked` |
 | **replace** | rewrite the prompt sent to the model (redaction) | substitute a sanitized output |
-| **retry** | -- (not valid for input) | send the output back to the model to try again (`ModelRetry`) |
-| **approve** | -- (not valid for input) | -- (not valid for output) |
+| **retry** | not valid for input | send the output back to the model to try again (`ModelRetry`) |
+| **approve** | not valid for input | not valid for output |
 
 `ToolGuardrail` uses the same outcomes on both sides of a tool call; see [Tool calls](#tool-calls). A guard that raises an exception instead propagates it as a hard failure. Input `block` refuses gracefully because it spends no tokens. Output `block` raises because the model already produced something you do not want exposed, so the caller must decide what to do next.
 
 ## Usage
 
-`pydantic_ai_harness` exports the four capabilities, `GuardrailResult`, the `InputGuardrailFunc`, `OutputGuardrailFunc` and `StreamGuardrailFunc` aliases, and the `GuardrailError`, `InputBlocked`, and `OutputBlocked` exceptions. Import `ToolCallInfo`, `ToolResultInfo`, `ToolBlocked`, `StreamGuardrailPart`, the tool guard aliases, and `detectors` from `pydantic_ai_harness.guardrails`:
+`pydantic_ai_harness` exports everything in `pydantic_ai_harness.guardrails` except `detectors`: the four capabilities, `GuardrailResult`, the guard aliases, the types they take, and the exceptions. Import `detectors` from `pydantic_ai_harness.guardrails`:
 
 ```python
 from pydantic_ai import Agent
@@ -72,11 +70,21 @@ agent = Agent(
 )
 ```
 
-A guard returns `True` (allow), `False` (block), or a `GuardrailResult`, and may be async, for example to call a moderation API. Any other return value is read for truthiness with a `HarnessDeprecationWarning`, so a classifier label such as `'unsafe'` lets the value through; a future release will raise `UserError`. Wrap NumPy or tensor score comparisons in `bool(...)`.
+A guard returns `True` (allow), `False` (block), or a `GuardrailResult`, and may be async, for example to call a moderation API. A sync guard runs in a worker thread, as a sync tool does, so slow work in it does not block the event loop. Any other return value raises `UserError`, since a classifier label such as `'unsafe'` read for truthiness would let the value through. Wrap NumPy or tensor score comparisons in `bool(...)`.
 
 `OutputGuardrail` receives the output unchanged, not stringified. A typed output arrives as the Pydantic model instance, so read a field or call `output.model_dump_json()`; `str(MyModel(...))` gives a repr that hides field contents from regex checks.
 
-`InputGuardrail` checks the run's user prompt. A run without one, such as `agent.run(None)`, checks the latest user prompt in its history, skipping peer messages (recognized by their metadata) and the background results `SubAgents` and `BackgroundTools` deliver as capability parts. Peer messages are not screened, so do not treat them as checked user input. Tool and sub-agent output reaches the model as data with a note saying who wrote it, so it is not screened as a prompt either. An earlier version delivered `BackgroundTools` results as user text and screened them; if you relied on that, screen the result in the tool itself. A `SubAgents` report or question an earlier version delivered as user text is recognized by its metadata and skipped too. History passed in `message_history` is trusted as the caller's own, metadata included. Load untrusted client history with a [UI adapter](https://pydantic.dev/docs/ai/integrations/ui/overview/), which never puts client metadata on message content, or `sanitize_messages`, which resets `TextContent.metadata` on user prompts.
+`InputGuardrail` checks the run's user prompt on the first model request. A run without one, such as `agent.run(None)`, checks the latest user prompt in its history. It skips peer messages (recognized by their metadata) and the background results `SubAgents` and `BackgroundTools` deliver as capability parts, so do not treat those as checked user input. Tool and sub-agent output reaches the model as data noting who wrote it, so it is not screened as a prompt either. To screen a `BackgroundTools` result, screen it in the tool itself.
+
+Beyond the prompt, `InputGuardrail` screens every part at the user's authority that enters a model request, each once, when it first enters: a message queued for the run (`ctx.enqueue` with user content, or `AgentRun.enqueue`), and a system prompt a client sent that `sanitize_messages(max_authority='user')` lowered to the user's authority, which comes with the history it is in. A lowered system prompt is screened once: the guard records it in the reserved `__pydantic_ai__` metadata of the request that holds it, so a run that continues the history you kept doesn't screen it again. The record is kept under the guard's `id`, or, without one, under the module-level functions it runs: a guard without an `id` whose function is built in a function, such as a lambda or a configured detector, keeps none and screens such prompts on every run. `sanitize_messages` drops that record from a history a client sends, so a client can't mark its own system prompts as screened.
+
+A message a capability's `before_model_request` hook queues joins that request and is screened before the model reads it; one queued by a hook that runs after the guard's waits for the next request, which screens it. A message queued from outside the run while the request is being prepared, such as with `AgentRun.enqueue` while the guard awaits a verdict, waits for the next model request, which screens it; without an `InputGuardrail`, it would join the request being prepared.
+
+A `block` ends the request as it does for the prompt, but the blocked part's text is also replaced by `[Withheld by input guardrail.]`, in the request and in the history (a blocked multimodal message loses its attachments too), so the history you read with `all_messages()` or save to a conversation store holds the placeholder; the run's own blocked prompt, by contrast, stays as it is in the history. A `replace` is written over the part, in the request and in the history. Operator and system text, tool results and other data below the user's authority are not screened. A user's speech with audio and no transcript can't be screened, so a request that carries it raises a `UserError` instead of reaching the model unchecked: send the transcript with it, or leave `InputGuardrail` off that agent. Speech the guard screens reaches the model as its transcript only, in the request and in the history: the guard reads text, so the recording and word timings, which a model that takes audio would be sent instead, are dropped.
+
+Model-backed compaction, such as `SummarizingCompaction`, runs before `InputGuardrail`, so it can read a lowered client system prompt or a queued message that the guard has not screened yet; if the turn is replaced by the summary, the guard never sees it. It does not screen the earlier user turns of the history passed in, so an application that accepts a client-held history should keep the turns it has already screened on the server, or screen the imported turns itself. Parts with the same text entering one request are screened once, and each distinct text costs one guard call, outside the agent's request limits: an application that accepts a client-held history should bound how many messages and how much text it accepts, which also bounds the model tokens it pays for. The instructions of a capability lowered to the user's authority with `with_authority('user')`, such as an `MCP` server's, are not screened yet ([#18828](https://github.com/pydantic/pydantic-ai/issues/18828)): they reach the model as instructions rather than as a part.
+
+History passed in `message_history` is trusted as the caller's own, metadata included. Load untrusted client history with a [UI adapter](https://pydantic.dev/docs/ai/integrations/ui/overview/), which never puts client metadata on message content, or `sanitize_messages`, which resets `TextContent.metadata` on user prompts.
 
 ## Several guards at once
 
@@ -119,7 +127,7 @@ detectors.redact_personal_data  # rewrites emails, card numbers, IBANs, US SSNs
 detectors.blocked_keywords(['internal-only'])  # refuses text containing any of them
 ```
 
-The redactors rewrite rather than refuse: an agent that quoted a key back has still done the work, and blocking would lose it while leaving the key in the history. They are `secret_data()` and `personal_data()` with defaults; call the factories to narrow or extend them:
+The redactors rewrite rather than refuse: an agent that quoted a key back has still done the work, and blocking would lose it while leaving the key in the history. Text NFKC normalization lengthens by more than `max_added_chars` is blocked instead (see below). They are `secret_data()` and `personal_data()` with defaults; call the factories to narrow or extend them:
 
 ```python
 from pydantic_ai_harness.guardrails.detectors import secret_data
@@ -148,11 +156,11 @@ from pydantic_ai_harness.guardrails.detectors import for_tool_result_text, redac
 ToolGuardrail(result_guard=for_tool_result_text(redact_secrets))
 ```
 
-It checks a string `return_value` and all text in `content`, which core sends as a separate user-prompt part. Adjacent text parts are also scanned joined, so a secret split across two parts is caught; a `CachePoint` does not separate parts, an image or document does. If sanitizing the joined text differs from sanitizing each part, the span becomes one part with the first part's metadata, and a `CachePoint` between merged parts moves ahead of it; otherwise each part keeps its metadata. `ToolReturn` metadata, kind, and non-text parts are kept.
+It checks a string `return_value` and all text in `content`, which core sends as a separate user-prompt part. Adjacent text parts are also scanned joined, so a secret split across two parts is caught; an image or document separates parts, a `CachePoint` does not. A redaction spanning multiple parts merges them into one part keeping the first part's metadata. `ToolReturn` metadata, kind, and non-text parts are kept.
 
 A non-text result raises by default. `on_other='allow'` skips the whole result, including the `content` of a `ToolReturn` whose `return_value` is not a string; if that `content` may be sensitive, keep the default and apply the detector to a field instead.
 
-On the input side, a multimodal prompt reaches the guard rendered as text, and `InputGuardrail` refuses a `replace` for it rather than drop the attachments (see [Redaction](#redaction-replace)). Guard the output when prompts can carry attachments.
+On the input side, a prompt made of content items reaches the guard as text: its `str` and `TextContent` items as their text, a `StructuredContent` item as its text plus its value as JSON, and any other item, such as an image, as its repr, joined with spaces (a prompt with no text items at all arrives as the list's repr), and `InputGuardrail` refuses a `replace` for it rather than drop the attachments (see [Redaction](#redaction-replace)). Guard the output when prompts can carry attachments.
 
 **Where a shape is not enough.** `email` matches anything shaped like an address:
 
@@ -168,10 +176,14 @@ An input guard rewrites the prompt in place, so the model receives the broken co
 - `credit_card` matches 13 to 19 digits in any grouping, starting with 2 to 6 and passing Luhn. Some digit runs pass by chance, so a list of numbers can lose a value.
 - `iban` matches a country code and two check digits, allows spaces only where the printed form puts them, and verifies the ISO 7064 mod-97 check digits.
 - An AWS *secret* access key is not in the defaults: forty prefix-less base64 characters would match ordinary base64. Pass a pattern anchored on the name beside it (`aws_secret_access_key = ...`) through `extra=` if keys reach your agent that way.
-- `only=` selects patterns without reordering them: `iban` always runs before `credit_card`, so a spaced account number is not labelled a card.
+- Every pattern matches the input before any redaction, and overlapping matches become one placeholder named for the match that starts first, with list order breaking a tie. A spaced IBAN starts with its country code, so it is labelled `iban`, not `credit_card`. `only=` selects patterns without reordering them. Overlapping `extra=` patterns merge too: `extra={'a': 'ab', 'b': 'bc'}` turns `abc` into one `[redacted:a]`.
 - `private_key` matches real newlines or the escaped `\n` of a JSON or `.env` file, and covers a block pasted without its `END` marker.
 
 **What these do not do.** A regex finds credentials by shape. It does not find prompt injection, which is ordinary language, or understand context, so a redactor will sometimes take a string that only looks like a key. Use detectors as one layer among other controls.
+
+Detectors match text as a reader sees it: NFKC-normalized, with default-ignorable characters such as a zero-width space or a soft hyphen removed, so full-width letters or an invisible character inside a match do not hide it. A combining mark that would make more than 30 in a row, counted after decomposition, does not compose with its letter ([Unicode's Stream-Safe Text Format](https://www.unicode.org/reports/tr15/#Stream_Safe_Text_Format)), which keeps folding linear. A redaction replaces the original span, hidden characters included. An encoded value, such as base64 or hex, still gets past any regex.
+
+Each detector blocks, without scanning, text that NFKC normalization lengthens by more than its `max_added_chars`, 1,000,000 by default: one character can fold to 18, so the bound keeps a match over the fold from taking seconds. The added length is measured in slices, so it can come out a little high. Text that does not grow, or grows less, is scanned whatever its length. Pass a larger `max_added_chars` to the factory if you expect more.
 
 ## `GuardrailResult`
 
@@ -245,7 +257,7 @@ OutputGuardrail(guard=must_cite_sources)
 A guard may take a `RunContext` first for run state, such as `deps` for tenant- or role-aware policy or message history. It is detected from the signature:
 
 - A required second positional parameter, or `*args` alongside another parameter, means `RunContext` comes first.
-- If the second parameter has a default, the first one's annotation decides: `RunContext` (also in a union or `Annotated`) means the run context, any other type the guarded value. No annotation, `Any`, `object`, or an unresolvable type still gets `RunContext`, with a `HarnessDeprecationWarning` unless the unresolved annotation names `RunContext`.
+- If the second parameter has a default, the first one's annotation decides: `RunContext` (also in a union or `Annotated`) means the run context, any other type the guarded value. No annotation, `Any`, `object`, or an unresolvable type raises `UserError`, unless the unresolved annotation names `RunContext`: annotate the first parameter.
 - Keyword-only parameters are left to the guard. A guard that needs only the prompt declares no `RunContext`.
 
 ```python
@@ -309,7 +321,9 @@ Guard exceptions propagate as-is: raise `InputBlocked`, `OutputBlocked`, `ToolBl
 
 ## Tool calls
 
-`InputGuardrail` screens only the user prompt, on a run's first model request, so tool arguments and results pass unchecked without a `ToolGuardrail`. A `ToolGuardrail`'s `guard` sees the validated arguments before the tool runs; `result_guard` sees the return value before the model does. `result_guard` also screens the message of a `ModelRetry` or `ToolFailed` raised while the tool runs, including inside `CodeMode`, since that text reaches the model; a screened failure stays a failure. Capabilities ordered inside this one (another `position='innermost'` capability) run in the same screening window, so their raw retries are screened too, except one from an error hook, which this guard's error hook closes the window on; those ordered outside pass through. A `ToolGuardrail` `retry` verdict is the guard's own instruction and is never screened.
+`InputGuardrail` screens only the user prompt, on a run's first model request, so tool arguments and results pass unchecked without a `ToolGuardrail`. A `ToolGuardrail`'s `guard` sees the validated arguments before the tool runs; `result_guard` sees the return value before the model does.
+
+`result_guard` also screens the message of a `ModelRetry` or `ToolFailed` raised while the tool runs, including inside `CodeMode`, since that text reaches the model; a screened failure stays a failure. A `ToolGuardrail` `retry` verdict is the guard's own instruction and is not screened.
 
 ```python
 import re
@@ -317,8 +331,8 @@ from pathlib import Path
 
 import httpx2
 from pydantic_ai import Agent
-from pydantic_ai_harness import GuardrailResult, ToolGuardrail
-from pydantic_ai_harness.guardrails import ToolCallInfo, ToolResultInfo
+from pydantic_ai_harness import GuardrailResult, ToolCallInfo, ToolGuardrail
+from pydantic_ai_harness.guardrails.detectors import for_tool_result_text
 
 WORKSPACE = Path('/workspace')
 SECRET_RE = re.compile(r'\bsk-[A-Za-z0-9_-]{20,}')
@@ -333,17 +347,20 @@ def stay_in_the_workspace(call: ToolCallInfo) -> GuardrailResult:
     return GuardrailResult.allow()
 
 
-def scrub_secrets(info: ToolResultInfo) -> GuardrailResult:
-    # Text only: replacing a structured result or `ToolReturn` with a string changes its type.
-    if not isinstance(info.result, str):
-        return GuardrailResult.allow()
-    cleaned = SECRET_RE.sub('[redacted]', info.result)
-    return GuardrailResult.replace(cleaned) if cleaned != info.result else GuardrailResult.allow()
+def scrub_secrets(text: str) -> GuardrailResult:
+    cleaned = SECRET_RE.sub('[redacted]', text)
+    return GuardrailResult.replace(cleaned) if cleaned != text else GuardrailResult.allow()
 
 
 agent = Agent(
     'openai:gpt-5.4',
-    capabilities=[ToolGuardrail(guard=stay_in_the_workspace, result_guard=scrub_secrets)],
+    capabilities=[
+        ToolGuardrail(
+            guard=stay_in_the_workspace,
+            # Scrubs plain strings and `ToolReturn[str]` (such as `shell`), keeping `metadata`.
+            result_guard=for_tool_result_text(scrub_secrets, on_other='allow'),
+        )
+    ],
 )
 
 
@@ -358,17 +375,19 @@ def fetch_page(url: str) -> str:
     return httpx2.get(url).text
 ```
 
+`for_tool_result_text` scrubs plain strings and the text channels of a `ToolReturn` (such as [`Shell`](../shell/)'s `shell` tool), keeping `metadata` like `exit_code`. A custom `result_guard` that inspects `ToolResultInfo` directly should handle `ToolReturn` alongside `str` and rebuild it with `dataclasses.replace(result, return_value=...)` rather than returning a bare string.
+
 The outcomes map onto Pydantic AI control flow:
 
 | Outcome | `guard` (arguments) | `result_guard` (result) |
 |---|---|---|
 | **allow** | run the tool | return the result unchanged (the guard gets the tool's own object: use `replace`, don't mutate it) |
-| **block** | skip execution; the refusal message becomes the tool result (`SkipToolExecution`) | the refusal message replaces the result |
+| **block** | skip execution; the refusal message becomes the tool result, recorded with `outcome='denied'` (`SkipToolExecution(ToolDenied(...))`); in `CodeMode` or `IPythonCodeMode` code the call raises an error carrying it, as a `Permissions` denial does | the refusal message replaces the result |
 | **replace** | run the tool with substituted arguments (a mapping); the message history keeps the model's original arguments. Keys are not checked against the tool's signature: an unknown one raises a bare `TypeError` naming neither the tool nor the guard | substitute a sanitized result |
 | **retry** | ask the model to redo the call (`ModelRetry`) | same, but the tool has already run, so its side effects happened and the retry runs it again |
-| **approve** | defer the call for human approval (`ApprovalRequired`) | -- (the tool has already run) |
+| **approve** | defer the call for human approval (`ApprovalRequired`) | not valid (the tool has already run) |
 
-`block` is graceful at both stages: the agent sees the refusal as the tool result and can explain or try another approach. To fail the run, raise `ToolBlocked`.
+`block` is graceful at both stages: the agent sees the refusal as the tool result and can explain or try another approach. To fail the run, raise `ToolBlocked`. This holds for tools called from `CodeMode` or `IPythonCodeMode` code too: the code gets only a short error, even if it catches it, and the run ends with the `ToolBlocked` once the code stops.
 
 Both guards get `args` as a read-only `MappingProxyType` over a deep copy made per guard call, so large arguments are copied every time. For several tool checks, stack `ToolGuardrail` capabilities: they share the innermost tier in list order, so argument guards run first to last and result guards last to first.
 
@@ -379,8 +398,7 @@ Both guards get `args` as a read-only `MappingProxyType` over a deep copy made p
 ```python
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, ToolDenied
 from pydantic_ai.messages import ToolCallPart
-from pydantic_ai_harness import GuardrailResult, ToolGuardrail
-from pydantic_ai_harness.guardrails import ToolCallInfo
+from pydantic_ai_harness import GuardrailResult, ToolCallInfo, ToolGuardrail
 
 
 def operator_says_yes(call: ToolCallPart) -> bool:
@@ -433,8 +451,7 @@ import asyncio
 from collections.abc import Mapping
 from typing import Any
 
-from pydantic_ai_harness import GuardrailResult, ToolGuardrail
-from pydantic_ai_harness.guardrails import ToolCallInfo
+from pydantic_ai_harness import GuardrailResult, ToolCallInfo, ToolGuardrail
 
 
 async def operator_approves(name: str, args: Mapping[str, Any]) -> bool:
@@ -458,8 +475,7 @@ Two fields narrow what a guard sees:
 ```python
 from pathlib import Path
 
-from pydantic_ai_harness import ToolGuardrail
-from pydantic_ai_harness.guardrails import ToolCallInfo
+from pydantic_ai_harness import ToolCallInfo, ToolGuardrail
 
 
 def stay_in_the_workspace(call: ToolCallInfo) -> bool:
@@ -487,7 +503,9 @@ Three kinds of call never reach the execution hooks, so neither guard sees them:
 
 ## Streaming
 
-`OutputGuardrail` inspects only the final output. Under `run_stream()` partial chunks reach the caller first, and `block` or `replace` cannot un-send them; use `run()` or `run_sync()` when no output may be exposed unscreened, or `StreamGuardrail` (below) to screen each streamed part. `retry` is not supported under `run_stream()`, since Pydantic AI does not retry output during streaming, and surfaces as `UnexpectedModelBehavior`. `InputGuardrail` behaves the same in streamed and non-streamed runs, except with `parallel=True`: chunks sent before the guard blocks reach the caller before the block message replaces them, with a [`ModelResponseRejectedEvent`](https://pydantic.dev/docs/ai/core-concepts/agent/#rejected-responses) between the two, and a block after the whole response has streamed raises `SkipModelRequest` and reports no such event, as nothing takes the response's place.
+`OutputGuardrail` inspects only the final output. Under `run_stream()`, partial chunks reach the caller first, and `block` or `replace` cannot un-send them. Use `run()` or `run_sync()` when no output may be exposed unscreened, or `StreamGuardrail` below to screen each streamed part. `retry` is not supported under `run_stream()`, since Pydantic AI does not retry output during streaming; it raises `UnexpectedModelBehavior`.
+
+`InputGuardrail` behaves the same in streamed and non-streamed runs, except with `parallel=True`: chunks sent before the guard blocks reach the caller before the block message replaces them, with a [`ModelResponseRejectedEvent`](https://pydantic.dev/docs/ai/core-concepts/agent/#rejected-responses) between the two. A block after the whole response has streamed raises `SkipModelRequest` without that event, since nothing takes the response's place.
 
 ### Screening streamed parts
 
@@ -498,8 +516,7 @@ from dataclasses import replace
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import TextPart
-from pydantic_ai_harness import GuardrailResult, StreamGuardrail
-from pydantic_ai_harness.guardrails import StreamGuardrailPart
+from pydantic_ai_harness import GuardrailResult, StreamGuardrail, StreamGuardrailPart
 
 
 def no_ssn(part: StreamGuardrailPart) -> GuardrailResult:
@@ -511,24 +528,59 @@ def no_ssn(part: StreamGuardrailPart) -> GuardrailResult:
 agent = Agent('openai:gpt-5.4', capabilities=[StreamGuardrail(guard=no_ssn)])
 ```
 
-A text or thinking part is complete at its end event, so its first chunk is delayed by the part's generation time plus the guard's latency. A tool call is complete only when the model response ends, as a provider can still stream its arguments after another part started. It is then released as one start and one end event carrying the screened part, since argument deltas can overwrite earlier keys. A delta for a part already released is dropped, as the guard never saw it. The guard screens the event stream: `run_stream_events()`, the `event_stream_handler` argument to a run, `node.stream()` under `iter()`, and the UI adapters built on them. A [`ModelResponseRejectedEvent`](https://pydantic.dev/docs/ai/core-concepts/agent/#rejected-responses) passes with its response's text, thinking and tool-call parts left out, as the stream already carried what the guard released of them, and with what can quote them, its response's `provider_details` and its retry feedback's `content`, left empty. A `ProcessEventStream` capability and an `on_event` hook see each event before the guard, so they are not screened. `run_stream()` is not screened. It reads the event stream only until the final result, and its `stream_text()`, `stream_output()` and `stream_response()` then read the accumulated response, which never carries a replacement and can hold the start of a part before the guard has decided on it. A `block` still ends the run with `OutputBlocked`. Adding `StreamGuardrail` also makes `run()` and `run_sync()` stream every model request, so the guard runs, and a `block` raises, even when nothing reads the events, and a model that cannot stream fails with `UserError`. A replacement changes only what the event stream carries, not the message history or the run's output: add `OutputGuardrail` and `ToolGuardrail` for those. Under durable execution the model request streams its events to the durability's own event stream handler before any capability wraps them, so `StreamGuardrail` raises `UserError` there instead of letting them through unscreened. It also raises `UserError` in a realtime session, whose event stream lasts the whole session, so a held tool call would hold back every later event.
+A text or thinking part is complete at its end event, so its first chunk is delayed by the part's generation time plus the guard's latency. A tool call is complete only when the model response ends, since a provider can still stream its arguments after another part starts; it is then released as one start and one end event carrying the screened part. A delta arriving after its part was released is dropped, since the guard never saw it.
+
+The guard screens the event stream: `run_stream_events()`, `event_stream_handler`, `node.stream()` under `iter()`, and the UI adapters built on them. It does not screen:
+
+- **`run_stream()`**: `stream_text()`, `stream_output()`, and `stream_response()` read the accumulated response, which never carries a replacement and can expose the start of a part before the guard decides. A `block` still ends the run with `OutputBlocked`.
+- **`ProcessEventStream` capabilities and `on_event` hooks**: both see each event before the guard.
+
+A replacement changes only the event stream, not message history or run output: add `OutputGuardrail` and `ToolGuardrail` for those.
+
+A [`ModelResponseRejectedEvent`](https://pydantic.dev/docs/ai/core-concepts/agent/#rejected-responses) passes with its response's text, thinking, and tool-call parts removed (the stream already carried what the guard released) and its `provider_details` and retry feedback `content` left empty, since those could quote screened parts.
+
+Adding `StreamGuardrail` makes `run()` and `run_sync()` stream every model request, so the guard runs (and `block` raises) even when nothing reads the events. A model that cannot stream fails with `UserError`.
+
+`StreamGuardrail` raises `UserError` under durable execution, where model requests stream to the durability handler before any capability wraps them, and in realtime sessions, whose single event stream lasts the whole session so holding a tool call would stall every later event.
 
 ## Durable execution
 
 In a durable workflow or flow (Temporal, DBOS, Prefect), each guard chain is a durable operation, checkpointed as `<agent>__capability__<id>.guard` (and `.result_guard` for a `ToolGuardrail` result guard). Replay reuses the recorded verdict, so a classifier is paid for once and cannot decide differently on recovery.
 
 - The guarded value and the verdict cross the engine's serializer, so keep them serializable.
+- An `InputGuardrail(parallel=True)` guard runs in a [unit of its own](https://pydantic.dev/docs/ai/harness/dbos/#parallel-tool-execution) on DBOS, Absurd and pgtask, which number steps in the order they start, so recovery can't swap its steps with the model request's. On AWS Lambda and Hatchet, which can't, it runs before the model request, as in sequential mode.
 - On a JSON transport such as Temporal, a structured output or tool result (including a `ToolReturn`) reaches the guard as plain JSON data, so serialize it with `pydantic_core.to_json(value)`, not a model method. A replacement of the original value's type is rebuilt as that type.
 - Under Temporal the guard's `RunContext` carries only its serialized fields, without `messages` or `prompt`.
 - `GuardrailError`, `InputBlocked`, `OutputBlocked`, `ToolBlocked`, `ApprovalRequired` and `ModelRetry` raised by a guard reach the run on every engine; only these exact types are carried, not subclasses. Under Temporal any other exception type, including a subclass, fails the activity, which is retried under its retry policy (unbounded by default).
 
 Each guardrail on a durable-capable agent needs an explicit, distinct `id`, which addresses its operations: `InputGuardrail(guard=no_secrets, id='input-guard')`. Without one, Pydantic AI refuses to bind the agent and names the fix. Outside durable execution `id` is optional.
 
-## Tracing
+## Telemetry
 
-`replace` and `block` record spans on the active OpenTelemetry tracer (`guardrail redacted input`, `guardrail blocked output`, `guardrail redacted stream`, and so on) with `guardrail.*` attributes, visible in Logfire. The replacement value and the refusal `message` are attached only when `RunContext.trace_include_content` is enabled, since they can quote guarded content. The value a redaction removed is never recorded. `retry` records no guardrail span; its retry appears as a normal model request.
+`block`, `replace`, `approve` and an output `retry` are recorded as spans on the run's tracer, so a guardrail decision shows up in Logfire traces with `pydantic_ai.guardrail.*` attributes:
 
-Tool spans add a `guardrail.tool` attribute. `approve` records `guardrail deferred tool args` with `guardrail.tool_call_id`, to correlate with the `DeferredToolRequests` your application answers, and `guardrail.arguments` under the same `trace_include_content` rule. A deferred call never executes, so no `execute_tool` span records it.
+| Span | Recorded when |
+| --- | --- |
+| `guardrail blocked input`, `guardrail blocked output`, `guardrail blocked stream`, `guardrail blocked tool args`, `guardrail blocked tool result` | a guard returns `block` |
+| `guardrail redacted input`, `guardrail redacted output`, `guardrail redacted stream`, `guardrail redacted tool args`, `guardrail redacted tool result` | a guard returns `replace` |
+| `guardrail retried output` | an `OutputGuardrail` guard returns `retry` |
+| `guardrail deferred tool args` | a `ToolGuardrail` argument guard returns `approve` |
+
+| Attribute | On | Value |
+| --- | --- | --- |
+| `pydantic_ai.guardrail.direction` | every span | `input`, `output`, `stream`, `tool args` or `tool result` |
+| `pydantic_ai.guardrail.action` | every span | the verdict: `block`, `replace`, `retry` or `approve` |
+| `pydantic_ai.guardrail.guard` | every span except a redaction, which several guards can make together. A replayed durable verdict names the guard now at its recorded position, so a different one if the chain was reordered since, and none if the chain is now shorter | the deciding guard's qualified name, such as `no_secrets` (a `functools.partial` is named by the function it wraps, a callable object by its class name) |
+| `pydantic_ai.guardrail.position` | `InputGuardrail`, `OutputGuardrail` and `StreamGuardrail` spans except a redaction; a tool guardrail stage takes a single guard | the deciding guard's index in its chain, starting at 0 |
+| `gen_ai.tool.name` | tool spans, and stream spans for a tool call | the tool's name |
+| `gen_ai.tool.call.id` | `guardrail deferred tool args` | the call id, to correlate with the `DeferredToolRequests` the application answers |
+| `pydantic_ai.guardrail.message` | blocked and retried spans, content only | the refusal or retry message |
+| `pydantic_ai.guardrail.replacement` | redacted spans, content only | the replacement value: text as is, anything else as JSON |
+| `pydantic_ai.guardrail.arguments` | `guardrail deferred tool args`, content only | the call's arguments as JSON |
+
+Content attributes are attached only when `RunContext.trace_include_content` is enabled, since they can quote the content the guard exists to keep out of traces. A guardrail span never records the value a redaction removed. Core spans can still record it when content capture is on: the call's `execute_tool` span records the tool arguments it was called with, before the guard replaces them, and the model request span records the response before `OutputGuardrail` rewrites it. A `retry` on tool arguments or a tool result records no guardrail span: core records the retry on the call's `execute_tool` span, with `pydantic_ai.tool.retry.*` attributes.
+
+In an instrumented run, the call's `execute_tool` span also records the deferral, with `pydantic_ai.tool.deferral.name`; `guardrail deferred tool args` adds which guard asked for approval.
 
 `OutputGuardrail` declares `position='outermost', wrapped_by=[Instrumentation]`, so an enclosing `Instrumentation` span captures its spans whatever the list order.
 
@@ -540,7 +592,9 @@ Tool spans add a `guardrail.tool` attribute. `approve` records `guardrail deferr
 - For a copy with changed text, the guard runs again on the original's text, so a guard with side effects or per-call cost runs twice for that request. Only a redaction from that call is written to the history; `allow` leaves the original, and `block` blocks the run before anything is rewritten.
 - For a request rebuilt with a new prompt part, only the part sent to the model is rewritten.
 
-`ToolGuardrail` is also `position='innermost'`: last among argument hooks, so it sees arguments after every other capability modified them, and first among result hooks, so it sees the raw result before a capability such as `ToolOutputLimits` truncates or offloads it.
+`ToolGuardrail` is also `position='innermost'`: last among argument hooks, so it sees arguments after every other capability modified them, and first among result hooks, so it sees the raw result before a capability such as `ToolOutputLimits` truncates or offloads it. Its `result_guard` also screens `ModelRetry` messages from capabilities ordered inside it (such as another `position='innermost'` capability listed after it), except those from their error hooks; retries from capabilities ordered outside it are not screened.
+
+With `defer_loading=True` on its own, `ToolGuardrail` does nothing until the model loads it, and it warns about that. Keep it always on, or defer it inside the `CombinedCapability` of the tools it guards.
 
 ## API
 

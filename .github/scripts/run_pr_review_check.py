@@ -1,4 +1,4 @@
-"""Run one PR review check with read-only OpenCode tools inside its step and time budget."""
+"""Run one PR review check with read-only OpenCode, or Vibe, tools inside its step and time budget."""
 
 from __future__ import annotations
 
@@ -9,40 +9,61 @@ import secrets
 import shutil
 import signal
 import subprocess
-import threading
 import time
 import urllib.request
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass, field
 from pathlib import Path
-from types import FrameType
-from typing import Literal, TextIO
+from typing import Literal
 from urllib.parse import quote
 
-from douwebot_opencode_result import final_text, rejection_reason, unfenced
+from douwebot_opencode_result import rejection_reason, unfenced
 from douwebot_opencode_run import (
+    RESTART_ERRORS,
+    TOOLS,
+    AnswerInvalid,
     AnswerRejected,
     Attempt,
+    Usage,
+    attempt_span_fields,
     check_symlinks,
+    cli_runner,
+    correction_runner,
     export_spans,
+    final_text_for,
+    interrupt,
     otlp_span,
     run_with_fallback,
-    step_tokens,
 )
-from publish_pr_review_checks import CheckResult, ReviewFinding, Severity
+from pr_review_checks import (
+    AREA_LABELER,
+    HUNK,
+    INSTRUCTION_DIRECTORIES,
+    ReviewCheck,
+    changed_files,
+    check_named,
+    select_checks,
+)
+from publish_pr_review_checks import AreaClaim, CheckResult, ReviewFinding, Severity
 from pydantic import BaseModel, Field, ValidationError
-from pr_review_checks import HUNK, INSTRUCTION_DIRECTORIES, ReviewCheck, changed_files, check_named, select
+from review_areas import AREA_IDS, AREAS, prompt_table
 
 PROMPTS = Path('.github/pr-review-checks/prompts')
 REVIEW_CONTEXT = Path('.github/.review-context')
 MAX_FINDINGS = 20
+MAX_CLAIMS = 2 * len(AREAS)
 # The instruction layer an agent could load from the head checkout. Their changes stay reviewable in the diffs.
 INSTRUCTION_NAMES = frozenset({'AGENTS.md', 'CLAUDE.md', 'CLAUDE.local.md', 'THREAT_MODEL.md', '.mcp.json'})
 _TSV_ESCAPES: dict[str, str] = {'\\': '\\', 't': '\t', 'n': '\n', 'r': '\r'}
 # Slack reads `<url|label>`, `<!channel>` and entities in webhook text as formatting, so model text arrives escaped.
 _SLACK_ESCAPES = str.maketrans({'&': '&amp;', '<': '&lt;', '>': '&gt;'})
 PRIVATE_REPORT_LIMIT = 3000
+# The correction turn's message. The rejection names only validation error types and a parse position, never answer
+# text.
+CORRECTION = (
+    '{rejection}. Return the same review as only one JSON object that matches the schema in the first message. '
+    'Write no other text.'
+)
 
 
 class ModelResult(BaseModel):
@@ -50,20 +71,10 @@ class ModelResult(BaseModel):
 
     outcome: Literal['COMPLETE', 'INCOMPLETE']
     findings: list[ReviewFinding] = Field(max_length=MAX_FINDINGS)
+    # Unbounded here so a stray entry can't fail any check's answer; the labeler keeps at most MAX_CLAIMS known ids.
+    areas: list[AreaClaim] = Field(default_factory=list[AreaClaim])
     coverage: str
     private_report: str
-
-
-@dataclass
-class Usage:
-    """Steps and tokens the stream reported, and whether the runner stopped it at its time budget."""
-
-    steps: int = 0
-    tokens: int = 0
-    tokens_by_kind: Counter[str] = field(default_factory=Counter[str])
-    """The tokens by kind, as `step_tokens` names them."""
-    stopped: bool = False
-    seconds: int = 0
 
 
 def strip_instructions(head: Path) -> None:
@@ -143,9 +154,12 @@ def _annotated_diff(repository: Path, base: str, head: str, path: str) -> str:
     return '\n'.join(lines) + '\n'
 
 
-def build_prompt(check: ReviewCheck, context: Path, workspace: Path, *, pr_number: int, repository: str) -> str:
-    """Fill the shared prompt with this check's fragment and limits."""
+def build_prompt(
+    check: ReviewCheck, context: Path, workspace: Path, *, pr_number: int, repository: str, cli: str
+) -> str:
+    """Fill the shared prompt with this check's fragment and limits, and the tools `cli` gives the reviewer."""
     values = {
+        '{tools}': TOOLS[cli],
         '{check_title}': check.title,
         '{check_scope}': check.scope,
         '{pr_number}': str(pr_number),
@@ -157,6 +171,7 @@ def build_prompt(check: ReviewCheck, context: Path, workspace: Path, *, pr_numbe
             (workspace / PROMPTS / f'{name}.md').read_text(encoding='utf-8').strip()
             for name in (['security'] if check.security_rubric else []) + [check.name]
         ),
+        '{areas}': prompt_table(),
         '{schema}': json.dumps(ModelResult.model_json_schema(), separators=(',', ':')),
     }
     prompt = (workspace / PROMPTS / 'shared.md').read_text(encoding='utf-8')
@@ -165,41 +180,42 @@ def build_prompt(check: ReviewCheck, context: Path, workspace: Path, *, pr_numbe
     return prompt
 
 
-def run_opencode(
-    command: list[str], prompt: str, *, cwd: Path, env: dict[str, str], log: TextIO, seconds: float
-) -> Usage:
-    """Stream the event log to `log`, counting steps and tokens, and stop the run at its time budget."""
-    usage = Usage()
-    started = time.monotonic()
-    with subprocess.Popen(
-        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=cwd, env=env, encoding='utf-8'
-    ) as process:
+# A finding that says a Python file doesn't parse. Models on the review chain have quoted text that isn't in the file,
+# such as `mat'...'` for `match=f'...'`, and reported it as a syntax error.
+SYNTAX_ERROR_CLAIM = re.compile(
+    r'\bsyntax\s*error\b|\binvalid\s+(python\s+)?syntax\b|\bis\s+(not\s+valid|invalid)\s+python\b', re.I
+)
 
-        def stop() -> None:
-            usage.stopped = True
-            process.kill()
 
-        timer = threading.Timer(seconds, stop)
-        timer.start()
-        try:
-            assert process.stdin is not None and process.stdout is not None
-            process.stdin.write(prompt)
-            process.stdin.close()
-            for line in process.stdout:
-                log.write(line)
-                tokens = step_tokens(line) if line.strip() else None
-                if tokens is None:
-                    continue
-                usage.steps += 1
-                usage.tokens += tokens.total()
-                usage.tokens_by_kind += tokens
-            process.wait()
-        finally:
-            timer.cancel()
-    usage.seconds = round(time.monotonic() - started)
-    if not usage.stopped and process.returncode:
-        raise subprocess.CalledProcessError(process.returncode, command)
-    return usage
+def misquoted_match(finding: ReviewFinding, head: Path | None) -> bool:
+    """Verify the specific `mat` misquote against the reported line, not just a mention of SyntaxError."""
+    if (
+        head is None
+        or finding.side != 'RIGHT'
+        or not finding.path.endswith('.py')
+        or not SYNTAX_ERROR_CLAIM.search(finding.body)
+    ):
+        return False
+    quote = re.search(r"""\bmat(['"])""", finding.body)
+    if not quote:
+        return False
+    file = head / finding.path
+    try:
+        if not file.is_file() or file.resolve() != file.absolute():
+            return False
+        source = file.read_bytes()
+        line = source.split(b'\n')[finding.line - 1].decode()
+        if (
+            not line.lstrip().startswith('with pytest.raises(')
+            or f', match=f{quote[1]}' not in line
+            or quote[0] in line
+        ):
+            return False
+        # Compile without executing. Parsing alone accepts e.g. a repeated keyword argument.
+        compile(source, finding.path, 'exec', dont_inherit=True)
+    except (IndexError, OSError, RuntimeError, SyntaxError, ValueError):
+        return False
+    return True
 
 
 def check_result(
@@ -209,33 +225,44 @@ def check_result(
     usage: Usage,
     *,
     changed: Mapping[str, frozenset[tuple[str, int]]],
+    head: Path | None = None,
 ) -> tuple[CheckResult, str]:
     """Validate the model's result; a spent budget is an incomplete review, never a crash."""
     outcome: Literal['COMPLETE', 'INCOMPLETE'] = 'INCOMPLETE'
     findings: list[ReviewFinding] = []
     dropped: Counter[Severity] = Counter()
     private_report = ''
+    areas: list[AreaClaim] = []
     at_step_budget = usage.steps >= check.max_steps
     if usage.stopped:
         coverage = f'Review stopped at its time budget of {check.max_minutes} minutes.'
     else:
+        text: str | None = None
         try:
-            result = ModelResult.model_validate_json(unfenced(final_text(stream)))
+            text = final_text_for(usage.cli, stream)
+            result = ModelResult.model_validate_json(unfenced(text))
         except (ValueError, ValidationError) as error:
             if not at_step_budget:
+                # Only an answer read from a well-formed stream failed the schema; anything else rejects the stream.
+                rejected = AnswerRejected if text is None else AnswerInvalid
                 # The error would repeat the answer, private report included, into the public job log.
-                raise AnswerRejected(f'The review answer was rejected: {rejection_reason(error)}') from None
+                raise rejected(f'The review answer was rejected: {rejection_reason(error)}') from None
             coverage = f'Review stopped at its step budget of {check.max_steps}.'
         else:
             # The result artifact is public, and a finding on a line the pull request did not change can describe a
             # weakness it did not add. A finding on a file outside this check is misplaced. Only the severity of
             # either leaves this job, so the publisher can fail a blocking one.
-            for finding in result.findings:
-                if finding.path in files and (finding.side, finding.line) in changed.get(finding.path, frozenset()):
-                    findings.append(finding)
-                else:
+            # The labeler reports areas, never findings.
+            for finding in [] if check.name == AREA_LABELER.name else result.findings:
+                if finding.path not in files or (finding.side, finding.line) not in changed.get(
+                    finding.path, frozenset()
+                ):
                     dropped[finding.severity] += 1
+                elif check.name != 'tests-and-dependencies' or not misquoted_match(finding, head):
+                    findings.append(finding)
             coverage, private_report = result.coverage, result.private_report
+            if check.name == AREA_LABELER.name:
+                areas, private_report = [c for c in result.areas if c.area in AREA_IDS][:MAX_CLAIMS], ''
             # OpenCode withdraws the tools at the step budget, so a review that reached it may have stopped short.
             if at_step_budget:
                 coverage = f'Review reached its step budget of {check.max_steps}. {coverage}'
@@ -251,6 +278,7 @@ def check_result(
         steps=usage.steps,
         tokens=usage.tokens,
         seconds=usage.seconds,
+        areas=areas,
     ), private_report
 
 
@@ -266,13 +294,6 @@ def report_privately(webhook: str, check: str, pr_number: int, repository: str, 
     )
     with urllib.request.urlopen(request, timeout=30):
         pass
-
-
-def _interrupt(signum: int, frame: FrameType | None) -> None:
-    """Raise `KeyboardInterrupt` once, then ignore the cancellation's later signals while the spans export."""
-    for each in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(each, signal.SIG_IGN)
-    raise KeyboardInterrupt
 
 
 def main() -> None:
@@ -295,7 +316,7 @@ def main() -> None:
     # SIGTERM 7.5 s later, and kills it 2.5 s after that. The first raises `KeyboardInterrupt`, so the `finally` below
     # exports the review's span, and the rest cannot cut that export short.
     for signum in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(signum, _interrupt)
+        signal.signal(signum, interrupt)
     started = time.time_ns()
     # The review's span, which each OpenCode run's span names as its parent.
     trace_id, span_id = secrets.token_hex(16), secrets.token_hex(8)
@@ -305,39 +326,37 @@ def main() -> None:
         workspace = Path(env['GITHUB_WORKSPACE']).resolve(strict=True)
         head = workspace / 'pr-head'
         changes = changed_files(head, env['BASE_SHA'], env['HEAD_SHA'])
-        selected = select(changes)
+        selected = select_checks(changes)
         files = selected[check.name]
         strip_instructions(head)
         check_symlinks(workspace, skip_pr_head=True)
         check_symlinks(head)
         context = write_context(check.name, files, workspace, base=env['BASE_SHA'], head=env['HEAD_SHA'])
-        prompt = build_prompt(check, context, workspace, pr_number=pr_number, repository=repository)
+        prompts = {
+            cli: build_prompt(check, context, workspace, pr_number=pr_number, repository=repository, cli=cli)
+            for cli in TOOLS
+        }
         stream = runner_temp / f'pr-review-checks-{check.name}.ndjson'
         changed = {change.path: change.positions for change in changes}
         # A run on the fallback provider gets only what is left of the time budget.
         deadline = time.monotonic() + check.max_minutes * 60
         usage, _ = run_with_fallback(
-            lambda command, opencode_env, log: run_opencode(
-                command, prompt, cwd=workspace, env=opencode_env, log=log, seconds=deadline - time.monotonic()
-            ),
+            cli_runner(prompts, cwd=workspace, deadline=deadline),
             agent='reviewer',
             output=stream,
             steps=check.max_steps,
             attributes=attributes,
-            # The `detect` job builds the matrix in `select` order.
+            # The `detect` job builds the matrix in `select_checks` order, area labeler first.
             matrix_index=list(selected).index(check.name),
             attempts=attempts,
             trace_id=trace_id,
             parent_id=span_id,
             configured_chain=env.get('PR_REVIEW_MODEL_CHAIN', ''),
-            # OpenCode 2.2.5 retries a failed step up to 10 times when `isRetryable` accepts its error, so such an error
-            # in the stream either outlasted those retries or was one OpenCode does not retry, and the next link's
-            # provider can still serve. See `isRetryable` in
-            # https://github.com/anomalyco/opencode/blob/v2.2.5/packages/ai/src/provider-error.ts, and its callers in
-            # packages/core/src/session/runner/step.ts and packages/core/src/model-retry.ts.
-            go_restart_errors=frozenset({'provider.transport', 'provider.internal', 'provider.invalid-output'}),
+            restart_errors=RESTART_ERRORS,
             # A rejected answer hands the review to the next link; the last link's answer fails it below.
-            validate=lambda served: check_result(check, files, stream, served, changed=changed),
+            validate=lambda served: check_result(check, files, stream, served, changed=changed, head=head),
+            # An answer that fails the schema first gets one correction turn on its own link, in the rest of the budget.
+            correct=correction_runner(CORRECTION, cwd=workspace, deadline=deadline),
         )
         values = {
             'pr_review_checks.steps': usage.steps,
@@ -347,7 +366,7 @@ def main() -> None:
             'pr_review_checks.cache_read_tokens': usage.tokens_by_kind['cache.read'],
             'pr_review_checks.seconds': usage.seconds,
         }
-        result, private_report = check_result(check, files, stream, usage, changed=changed)
+        result, private_report = check_result(check, files, stream, usage, changed=changed, head=head)
         values |= {
             'pr_review_checks.outcome': result.outcome,
             'pr_review_checks.findings': len(result.findings),
@@ -359,24 +378,7 @@ def main() -> None:
         values |= {'pr_review_checks.outcome': 'FAILED', 'pr_review_checks.exception': type(error).__name__}
         raise
     finally:
-        if attempts:
-            # The provider, model and plan of the last OpenCode run, which served the review or failed it.
-            last = attempts[-1]
-            failure = {'error_type': last.error_type, 'error_status': last.status, 'error_code': last.code}
-            values |= {
-                'pr_review_checks.provider': last.provider.name,
-                'pr_review_checks.model': last.provider.model,
-                'pr_review_checks.plan': last.provider.plan,
-                'pr_review_checks.attempts': len(attempts),
-                **{f'pr_review_checks.{key}': value for key, value in failure.items() if value is not None},
-                **({} if last.finished is None else {'pr_review_checks.step_finish': last.finished}),
-                # Only a restart moves the chain past a run that finished a step or served a rejected answer.
-                **(
-                    {'pr_review_checks.restarted': True}
-                    if any(run.finished or run.rejected for run in attempts[:-1])
-                    else {}
-                ),
-            }
+        values |= attempt_span_fields(attempts, 'pr_review_checks')
         if token := env.get('LOGFIRE_TOKEN', ''):
             # OpenCode's own spans carry no model, token or step counts.
             span = otlp_span(

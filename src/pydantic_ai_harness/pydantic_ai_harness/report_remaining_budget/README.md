@@ -4,8 +4,6 @@ Tell the model, on every model request, how much of the run's usage limits and t
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/report_remaining_budget/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ## Usage
 
 uv:
@@ -34,6 +32,23 @@ agent = Agent('anthropic:claude-opus-5-5', capabilities=[spend, ReportRemainingB
 Without `spend_limits`, only the run's limits are reported. The run's figures come from the `UsageLimits` the run enforces, such as `agent.run(..., usage_limits=UsageLimits(request_limit=20, total_tokens_limit=200_000))` (`RunContext.usage_limits`), so they are not configured twice.
 
 ## What the model sees
+
+```mermaid
+flowchart LR
+    accTitle: Report Remaining Budget: tell the model what is left before each request
+    accDescr: Before each model request, ReportRemainingBudget reads the run's UsageLimits and, when spend_limits is passed, the SpendLimits budgets, and adds a status listing what is left to the request the model receives. UsageLimits and SpendLimits still enforce the limits.
+    limits["run's UsageLimits"]
+    spend["SpendLimits budgets"]
+    rrb["ReportRemainingBudget()<br/>builds the status"]:::capability
+    req["model request with<br/>Budget remaining status"]
+    model["model"]:::external
+    limits --> rrb
+    spend -.->|"with spend_limits="| rrb
+    rrb --> req --> model
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
 
 Each model request carries a status like this:
 

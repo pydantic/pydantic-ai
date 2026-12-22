@@ -7,11 +7,17 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any, Final, TypeVar, assert_never, overload
 
+from pydantic import ValidationError
+from pydantic_core import PydanticCustomError
+
 from pydantic_ai import messages as _messages
 from pydantic_ai._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.messages import (
     BaseToolReturnPart,
+    BinaryContent,
+    CapabilityLoadDeltaPart,
+    FileUrl,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -21,10 +27,12 @@ from pydantic_ai.messages import (
     NativeToolReturnPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]
     TextContent,
+    ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnContent,
     ToolReturnPart,
     ToolUIVisibility,
+    _multi_modal_content_identifier,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
 )
 
@@ -38,6 +46,29 @@ MCP_APPS_UI_TYPE: Final = 'mcp-apps'
 The AG-UI MCP Apps middleware fixes this name, and renderers such as CopilotKit's only render activities of this
 type. Vercel AI reuses it so both protocols send the same event.
 """
+
+TOOL_INTERRUPTED_BY_ERROR: Final = 'Tool execution was interrupted by an error.'
+"""The synthetic result content that closes a pending tool call a run error interrupted."""
+
+
+def load_provider_details(value: object) -> dict[str, Any] | None:
+    """A part's `provider_details` from client-sent metadata, or `None` if it isn't a dict.
+
+    Models read `provider_details` as a dict, so anything else would fail the run.
+    """
+    return value if is_str_dict(value) else None
+
+
+def client_file_error(message: str, value: object) -> ValidationError:
+    """The `ValidationError` for a client file that can't be decoded.
+
+    [`dispatch_request`][pydantic_ai.ui.UIAdapter.dispatch_request] answers a `ValidationError` from loading
+    client-held history with a 422, where a bare `ValueError` would be a 500.
+    """
+    return ValidationError.from_exception_data(
+        'ClientFile',
+        [{'type': PydanticCustomError('invalid_client_file', '{message}', {'message': message}), 'input': value}],
+    )
 
 
 def set_ui_message_id(message: ModelMessage, ui_message_id: str) -> None:
@@ -103,6 +134,19 @@ def client_error_text(part: BaseToolReturnPart[Any]) -> str:
     `TextContent`, which the text otherwise includes as JSON.
     """
     return replace(part, content=without_internal_text_metadata(part.content)).model_response_str(wrap_if_error=False)
+
+
+def custom_file_identifier(item: BinaryContent | FileUrl) -> str | None:
+    """The identifier `load_messages` could not compute again from the file's content, if any.
+
+    `_identifier` alone doesn't say for a `FileUrl`, which keeps the computed hash there after a reload from JSON.
+    `BinaryContent` clears a hash-equal identifier itself, so for it the comparison only confirms a custom one.
+    """
+    identifier = item._identifier  # pyright: ignore[reportPrivateUsage]
+    if not identifier:
+        return None
+    content = item.data if isinstance(item, BinaryContent) else item.url
+    return None if identifier == _multi_modal_content_identifier(content) else identifier
 
 
 def mcp_app_ui_payload(app: MCPAppToolResult) -> dict[str, Any]:
@@ -247,14 +291,77 @@ def client_request_part(
     return part
 
 
+def record_tool_ui_visibility(
+    visibility_by_tool_name: dict[str, ToolUIVisibility], tool_name: str, visibility: ToolUIVisibility | None
+) -> None:
+    """Record a `ui_visibility` stamp for `tool_name`: a `'private'` one stands, so a tool once private stays hidden."""
+    if visibility is not None and visibility_by_tool_name.get(tool_name) != 'private':
+        visibility_by_tool_name[tool_name] = visibility
+
+
+def record_unloaded_tool_ui_visibilities(
+    visibility_by_tool_name: dict[str, ToolUIVisibility], part: CapabilityLoadDeltaPart
+) -> None:
+    """Record the tools an unload's record keeps as `'private'`, so no reveal of one goes to a client after the unload."""
+    if (record := part._prepared_tools) is not None:  # pyright: ignore[reportPrivateUsage]
+        for name in record.private:
+            record_tool_ui_visibility(visibility_by_tool_name, name, 'private')
+
+
+def tool_ui_visibilities(messages: Sequence[ModelMessage]) -> dict[str, ToolUIVisibility]:
+    """The `ui_visibility` stamps `messages` hold for each function tool, by name.
+
+    Read from its calls and returns, from what an unloaded capability's record keeps of its tools, and from the tools
+    a reveal records as `'private'`. A tool stamped `'private'` anywhere is `'private'`, so every availability record
+    naming it is hidden alike.
+    """
+    visibility_by_tool_name: dict[str, ToolUIVisibility] = {}
+    for message in messages:
+        for part in message.parts:
+            if isinstance(part, (ToolCallPart, ToolReturnPart)):
+                record_tool_ui_visibility(visibility_by_tool_name, part.tool_name, part.ui_visibility)
+            elif isinstance(part, CapabilityLoadDeltaPart):
+                record_unloaded_tool_ui_visibilities(visibility_by_tool_name, part)
+            elif isinstance(part, ToolAvailabilityDeltaPart):
+                for name in part._private_tools:  # pyright: ignore[reportPrivateUsage]
+                    record_tool_ui_visibility(visibility_by_tool_name, name, 'private')
+    return visibility_by_tool_name
+
+
+def client_tool_availability_delta(
+    part: ToolAvailabilityDeltaPart,
+    visibility_by_tool_name: Mapping[str, ToolUIVisibility],
+    default_ui_visibility: ToolUIVisibility,
+) -> ToolAvailabilityDeltaPart | None:
+    """`part` as a client is sent it: its reveals of tools that aren't `'private'`, and `None` if there are none.
+
+    A tool the part records as `'private'` is `'private'`; any other tool's visibility is its stamp in
+    `visibility_by_tool_name`, else `default_ui_visibility`. A removal is the
+    server's record, which a client is never sent, so a record of removals alone sends nothing.
+    """
+    private = set(part._private_tools)  # pyright: ignore[reportPrivateUsage]
+    added = [
+        name
+        for name in part.tools_added
+        if name not in private and visibility_by_tool_name.get(name, default_ui_visibility) != 'private'
+    ]
+    if not added:
+        return None
+    if len(added) == len(part.tools_added) and not part.tools_removed:
+        return part
+    return replace(part, tools_added=added, tools_removed=[], _private_tools=[])
+
+
 def client_view(messages: Sequence[ModelMessage], default_ui_visibility: ToolUIVisibility) -> list[ModelMessage]:
     """`messages` as a client is sent them, by each tool part's `ui_visibility` stamp.
 
     A `'private'` call and its return are left out, a `'redacted'` return gets the placeholder, and a message
-    left with no parts is dropped. A part with no stamp takes its call's, then `default_ui_visibility`. The messages
-    themselves are not changed.
+    left with no parts is dropped. A part with no stamp takes its call's, then `default_ui_visibility`. A
+    `'private'` tool's name is left out of the tool availability records too (see `client_tool_availability_delta`),
+    by the stamps anywhere in `messages`. The messages themselves are not changed.
     """
     visibility_by_call_id: dict[str, ToolUIVisibility] = {}
+    visibility_by_tool_name = tool_ui_visibilities(messages)
     view: list[ModelMessage] = []
     for message in messages:
         if isinstance(message, ModelResponse):
@@ -268,7 +375,12 @@ def client_view(messages: Sequence[ModelMessage], default_ui_visibility: ToolUIV
             request_parts = [
                 shown
                 for part in message.parts
-                if (shown := client_request_part(part, visibility_by_call_id, default_ui_visibility)) is not None
+                if (
+                    shown := client_tool_availability_delta(part, visibility_by_tool_name, default_ui_visibility)
+                    if isinstance(part, ToolAvailabilityDeltaPart)
+                    else client_request_part(part, visibility_by_call_id, default_ui_visibility)
+                )
+                is not None
             ]
             projected = message_with_parts(message, request_parts)
         if projected is not None:

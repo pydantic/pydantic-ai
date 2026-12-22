@@ -19,9 +19,8 @@ with try_import() as imports_successful:
     from openai.types.responses.response_output_item import ResponseOutputItem
 
     from pydantic_ai.messages import ModelMessage, ModelResponse
-    from pydantic_ai.models._history_digest import history_hasher
+    from pydantic_ai.models._history_digest import history_hasher, with_history_digest
     from pydantic_ai.models.openai import NOT_GIVEN, OMIT
-    from pydantic_ai.models.openai._history_digest import with_history_digest
 
     MockChatCompletion = chat.ChatCompletion | Exception
     MockChatCompletionChunk = chat.ChatCompletionChunk | Exception
@@ -149,8 +148,13 @@ class MockOpenAIResponses:
         return SimpleNamespace(input_tokens=10)
 
     @classmethod
-    def create_mock(cls, responses: MockResponse | Sequence[MockResponse]) -> AsyncOpenAI:
-        return cast(AsyncOpenAI, cls(response=responses))
+    def create_mock(
+        cls,
+        responses: MockResponse | Sequence[MockResponse],
+        *,
+        retrieve_responses: Sequence[MockResponse] | None = None,
+    ) -> AsyncOpenAI:
+        return cast(AsyncOpenAI, cls(response=responses, retrieve_responses=retrieve_responses))
 
     @classmethod
     def create_mock_stream(

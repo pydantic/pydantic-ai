@@ -108,6 +108,26 @@ class Summarize(AbstractCapability[Any]):
 
 
 @dataclass
+class RecordUserId(AbstractCapability[Any]):
+    """Records the `user_id` the compaction run was given."""
+
+    seen: list[str | None] = field(default_factory=list[str | None])
+
+    async def before_run(self, ctx: RunContext[Any]) -> None:
+        self.seen.append(ctx.user_id)
+
+
+async def test_user_id_reaches_the_compaction_run():
+    record = RecordUserId()
+    agent = Agent(FunctionModel(not_sent, model_name='primary'), capabilities=[Summarize(), record])
+
+    await agent.compact_history(history(), user_id='u-7')
+    await agent.compact_history(history())
+
+    assert record.seen == ['u-7', None]
+
+
+@dataclass
 class Lifecycle(AbstractCapability[Any]):
     """Records the run lifecycle hooks and the compaction events, in order."""
 
@@ -422,10 +442,23 @@ async def test_a_run_started_by_a_handler_is_a_regular_run():
 
 async def test_a_wrapper_agent_compacts_through_the_wrapped_agent():
     summarize = Summarize()
-    agent = WrapperAgent(Agent(FunctionModel(not_sent), capabilities=[summarize]))
-    result = await agent.compact_history(history(), focus='the database')
+    wrapper_agent = WrapperAgent(Agent(FunctionModel(not_sent), capabilities=[summarize]))
+    result = await wrapper_agent.compact_history(history(), focus='the database')
     assert [request.focus for request in summarize.calls] == ['the database']
     assert [record.handler for record in result.compactions] == ['summarize']
+    assert wrapper_agent.name == 'wrapper_agent'
+
+    unnamed_wrapper = WrapperAgent(Agent(FunctionModel(not_sent), capabilities=[Summarize()]))
+    await unnamed_wrapper.compact_history(history(), infer_name=False)
+    assert unnamed_wrapper.name is None
+
+    class MyWrapper(WrapperAgent[None, str]):
+        async def compact_history(self, message_history: list[ModelMessage]) -> CompactionRunResult:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return await super().compact_history(message_history)
+
+    my_wrapper = MyWrapper(Agent(FunctionModel(not_sent), capabilities=[Summarize()]))
+    await my_wrapper.compact_history(history())
+    assert my_wrapper.name == 'my_wrapper'
 
 
 async def test_a_later_run_is_not_compaction_only():

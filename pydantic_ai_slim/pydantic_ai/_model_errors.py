@@ -2,6 +2,8 @@
 
 from __future__ import annotations as _annotations
 
+import re
+import sys
 from collections.abc import Iterator, Mapping
 from typing import Protocol, cast
 
@@ -81,10 +83,13 @@ _QUOTA_CODES = (
     'organization_spend_limit_exceeded',
     'project_spend_limit_exceeded',
     'organization_usage_limit_exceeded',
+    'usage_limit_reached',
 )
 """OpenAI error codes that say the account's quota, credits or spend limit is exhausted, rather than a rate limit.
 
 OpenAI sends them with a 429, like a rate limit; see https://developers.openai.com/api/docs/guides/error-codes.
+`usage_limit_reached` is the error `type` a ChatGPT subscription's backend sends when the plan's usage window is used
+up, with a `resets_at` in the body.
 """
 
 _OPENAI_COMPATIBLE_STATUSES: dict[str, int] = {
@@ -120,6 +125,29 @@ def openai_compatible_status(code: str | None, error_type: str | None) -> int | 
         # Gateways like OpenRouter send the HTTP status itself as the `code`.
         return int(code)
     return None
+
+
+def rejects_forced_tool_choice(status_code: int | None, message: object, param: object = None) -> bool:
+    """Whether an OpenAI-compatible 400 says it rejects the request's `tool_choice`, e.g. one that only accepts `"auto"`.
+
+    That's an error whose `param` is `tool_choice`, or whose message names `tool_choice` as something it only
+    supports, or doesn't support, so a rejection that merely quotes the request isn't taken for one. The caller must
+    know the request sent a forced `tool_choice`, or the rejection could be of anything else about it.
+    """
+    if status_code != 400:
+        return False
+    if param == 'tool_choice':
+        return True
+    return (
+        isinstance(message, str) and 'tool_choice' in message.lower() and _SUPPORTED_OR_ONLY.search(message) is not None
+    )
+
+
+_SUPPORTED_OR_ONLY = re.compile(r'\bsupport|\bonly\b', re.IGNORECASE)
+"""What a message naming `tool_choice` also says to reject it, like Meta's `only "auto" is supported for tool_choice`.
+
+Meta's is the only real provider message this has been checked against. A provider that rejects a forced `tool_choice`
+in other words, without a `param`, isn't recognized; add its wording here, with a test, once it's seen."""
 
 
 def openai_compatible_category(
@@ -513,6 +541,51 @@ def connection_error(model_name: str, message: str, error: BaseException, *, tim
     """A `ModelConnectionError` (or `ModelTimeoutError`) for a transport `error`, with its phase if known."""
     error_class = ModelTimeoutError if timeout else ModelConnectionError
     return error_class(model_name=model_name, message=message, phase=transport_phase(error))
+
+
+def bedrock_credential_error(model_name: str, error: Exception) -> ModelConnectionError:
+    """A `ModelConnectionError` for a botocore `error` retrieving AWS credentials, with a fixed message.
+
+    botocore refreshes temporary credentials while it signs a request. Its message can hold a credential command's
+    stderr or the metadata endpoint's response body, so it's only on `__cause__`.
+    """
+    message = f'Failed to retrieve AWS credentials (`{type(error).__name__}`)'
+    return connection_error(model_name, message, error, timeout=False)
+
+
+def google_credential_error(model_name: str, error: Exception, *, permanent: bool) -> ModelAPIError:
+    """The `ModelAPIError` for a google-auth `error` refreshing Google credentials, with a fixed message.
+
+    google-auth refreshes credentials while `google.genai` builds a request. Its message can hold the token
+    endpoint's response data or a credential executable's output, so it's only on `__cause__`.
+
+    The caller classifies with `isinstance` against google-auth's types, which this module needn't import:
+    a transport failure, a `RefreshError` google-auth marks `retryable` (its token-endpoint client sets
+    that from the status and body), or a `RefreshError` caused by a transport failure (Compute Engine
+    credentials wrap a metadata-server outage that way, without marking it retryable), is a
+    `ModelConnectionError`, which waiting may fix. Any other `RefreshError` — a revoked refresh token, a
+    missing token file, an unflagged IAM impersonation failure — is a `ModelAuthenticationError`, which
+    `FallbackModel` still falls back on but transient-error retries do not retry.
+    """
+    message = f'Failed to retrieve Google credentials (`{type(error).__name__}`)'
+    if permanent:
+        return ModelAuthenticationError(model_name=model_name, message=message)
+    return connection_error(model_name, message, error, timeout=False)
+
+
+def aws_credential_retrieval_errors() -> tuple[type[Exception], ...]:
+    """The botocore errors that `bedrock_credential_error` maps, or none while botocore isn't imported.
+
+    `TokenRetrievalError` isn't one: botocore does not tell a dead SSO login from a transient sso-oidc failure.
+
+    This runs in `except` clauses on the event loop, so it never imports botocore for the first time: that reads from
+    disk. Nothing is lost, as no botocore error can exist before `botocore.exceptions` is imported.
+    """
+    if sys.modules.get('botocore.exceptions') is None:
+        return ()
+    from botocore.exceptions import CredentialRetrievalError, MetadataRetrievalError
+
+    return (CredentialRetrievalError, MetadataRetrievalError)
 
 
 class HTTPStatusResponse(Protocol):

@@ -1,0 +1,5 @@
+{
+  "against": "v2.78.0",
+  "reason": "Pax 0.x pre-V1 cleanup (#15749): removes the `settings` parameter from `SessionStart.__init__` along with the `SessionStart.settings` field; plugins read individual settings via `host.setting(key)`.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15759"
+}

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import math
+import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from pydantic import BaseModel, TypeAdapter
@@ -252,6 +253,15 @@ def test_confusion_matrix_labels_requires_key():
         evaluator.evaluate(ctx)
 
 
+def test_confusion_matrix_labels_requires_key_without_cases():
+    """The missing key is reported even when no case reached the report, e.g. because every case failed."""
+    evaluator = ConfusionMatrixEvaluator(expected_from='labels')
+    ctx = ReportEvaluatorContext(name='test', report=_make_report([]), experiment_metadata=None)
+
+    with pytest.raises(ValueError, match="'key' is required when from_='labels'"):
+        evaluator.evaluate(ctx)
+
+
 # --- PrecisionRecallEvaluator tests ---
 
 
@@ -314,6 +324,29 @@ def test_precision_recall_evaluator_from_metrics():
     assert len(pr_result.curves) == 1
 
 
+def test_precision_recall_evaluator_anchor_threshold_selects_no_case():
+    """Every curve point's precision and recall are what applying `score >= threshold` gives."""
+    rows = [(0.9, False), (0.2, True)]
+    report = _make_report(
+        [
+            _make_report_case(str(index), expected_output=positive, scores={'s': score})
+            for index, (score, positive) in enumerate(rows)
+        ]
+    )
+    ctx = ReportEvaluatorContext(name='test', report=report, experiment_metadata=None)
+    pr, _ = PrecisionRecallEvaluator(score_key='s', positive_from='expected_output', n_thresholds=2).evaluate(ctx)
+
+    assert isinstance(pr, PrecisionRecall)
+    anchor = pr.curves[0].points[0]
+    assert all(score < anchor.threshold for score, _ in rows)
+    for point in pr.curves[0].points:
+        selected = [positive for score, positive in rows if score >= point.threshold]
+        # With nothing selected, the evaluator defines precision as 1
+        precision = sum(selected) / len(selected) if selected else 1.0
+        recall = sum(selected) / sum(positive for _, positive in rows)
+        assert (point.precision, point.recall) == (precision, recall)
+
+
 def test_precision_recall_evaluator_downsamples():
     """PrecisionRecallEvaluator downsamples when there are more unique thresholds than n_thresholds."""
     cases = [_make_report_case(f'c{i}', scores={'s': i * 0.1}, assertions={'p': i >= 5}) for i in range(10)]
@@ -364,7 +397,7 @@ def test_precision_recall_evaluator_empty():
             [(0.5, True), (0.5, False), (0.25, True), (0.25, False)],
             snapshot(
                 {
-                    'pr_thresholds': ['0.5', '0.5', '0.25'],
+                    'pr_thresholds': ['0.5000000000000001', '0.5', '0.25'],
                     'pr_points': [(1.0, 0.0), (0.5, 0.5), (0.5, 1.0)],
                     'pr_auc': 0.625,
                     'roc_points': [(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)],
@@ -377,7 +410,7 @@ def test_precision_recall_evaluator_empty():
             [(-0.0, False), (0.0, True)],
             snapshot(
                 {
-                    'pr_thresholds': ['-0.0', '-0.0'],
+                    'pr_thresholds': ['5e-324', '-0.0'],
                     'pr_points': [(1.0, 0.0), (0.5, 1.0)],
                     'pr_auc': 0.75,
                     'roc_points': [(0.0, 0.0), (1.0, 1.0)],
@@ -390,7 +423,7 @@ def test_precision_recall_evaluator_empty():
             [(0.0, True), (-0.0, False)],
             snapshot(
                 {
-                    'pr_thresholds': ['0.0', '0.0'],
+                    'pr_thresholds': ['5e-324', '0.0'],
                     'pr_points': [(1.0, 0.0), (0.5, 1.0)],
                     'pr_auc': 0.75,
                     'roc_points': [(0.0, 0.0), (1.0, 1.0)],
@@ -411,6 +444,19 @@ def test_precision_recall_evaluator_empty():
                 }
             ),
             id='infinities',
+        ),
+        pytest.param(
+            [(sys.float_info.max, True), (0.0, False)],
+            snapshot(
+                {
+                    'pr_thresholds': ['1.7976931348623157e+308', '1.7976931348623157e+308', '0.0'],
+                    'pr_points': [(1.0, 0.0), (1.0, 1.0), (0.5, 1.0)],
+                    'pr_auc': 1.0,
+                    'roc_points': [(0.0, 0.0), (0.0, 1.0), (1.0, 1.0)],
+                    'roc_auc': 1.0,
+                }
+            ),
+            id='largest-float',
         ),
     ],
 )
@@ -437,6 +483,62 @@ def test_curve_threshold_counting(rows: list[tuple[float, bool]], expected: dict
         'roc_points': [(point.x, point.y) for point in roc.curves[0].points],
         'roc_auc': roc_scalar.value,
     } == expected
+
+
+@pytest.mark.parametrize('score_from', ['scores', 'metrics'])
+def test_curve_statistics_preserve_integer_ranking(score_from: Literal['scores', 'metrics']) -> None:
+    # Adjacent integers above the float precision boundary must not become a tie.
+    cases = [
+        _make_report_case(
+            str(i),
+            expected_output=bool(i),
+            scores={'score': 2**53 + i} if score_from == 'scores' else None,
+            metrics={'score': 2**53 + i} if score_from == 'metrics' else None,
+        )
+        for i in range(2)
+    ]
+    ctx = ReportEvaluatorContext(name='test', report=_make_report(cases), experiment_metadata=None)
+    for evaluator in (ROCAUCEvaluator, PrecisionRecallEvaluator, KolmogorovSmirnovEvaluator):
+        chart, scalar = evaluator(score_key='score', score_from=score_from, positive_from='expected_output').evaluate(
+            ctx
+        )
+        assert isinstance(scalar, ScalarResult)
+        assert scalar.value == 1.0
+        if isinstance(chart, PrecisionRecall):
+            # Chart thresholds stay floats even though ranking kept the integers exact.
+            assert all(isinstance(point.threshold, float) for point in chart.curves[0].points)
+            # The no-predictions anchor threshold sits above every score, as for float scores.
+            assert all(score < chart.curves[0].points[0].threshold for score in (2**53, 2**53 + 1))
+
+
+@pytest.mark.parametrize(
+    'rows',
+    [
+        pytest.param([(10**400, True), (0, False)], id='positive-huge'),
+        pytest.param([(0, True), (-(10**400), False)], id='negative-huge'),
+    ],
+)
+def test_curve_statistics_out_of_float_range_integers(rows: list[tuple[int, bool]]) -> None:
+    # Chart thresholds are finite floats, so evaluators that emit score thresholds raise
+    # OverflowError for integers beyond float range; ROC has no score sink and stays exact.
+    report = _make_report(
+        [
+            _make_report_case(str(index), expected_output=positive, metrics={'score': score})
+            for index, (score, positive) in enumerate(rows)
+        ]
+    )
+    ctx = ReportEvaluatorContext(name='test', report=report, experiment_metadata=None)
+    _, roc_scalar = ROCAUCEvaluator(score_key='score', score_from='metrics', positive_from='expected_output').evaluate(
+        ctx
+    )
+    assert isinstance(roc_scalar, ScalarResult)
+    assert roc_scalar.value == 1.0
+    with pytest.raises(OverflowError):
+        PrecisionRecallEvaluator(score_key='score', score_from='metrics', positive_from='expected_output').evaluate(ctx)
+    with pytest.raises(OverflowError):
+        KolmogorovSmirnovEvaluator(score_key='score', score_from='metrics', positive_from='expected_output').evaluate(
+            ctx
+        )
 
 
 def test_curve_threshold_counting_with_nan() -> None:
@@ -497,6 +599,15 @@ def test_precision_recall_labels_requires_key():
     ctx = ReportEvaluatorContext(name='test', report=report, experiment_metadata=None)
 
     with pytest.raises(ValueError, match="'positive_key' is required"):
+        evaluator.evaluate(ctx)
+
+
+def test_positive_key_required_without_cases():
+    """The missing key is reported even when no case reached the report, e.g. because every case failed."""
+    evaluator = ROCAUCEvaluator(score_key='s', positive_from='labels')
+    ctx = ReportEvaluatorContext(name='test', report=_make_report([]), experiment_metadata=None)
+
+    with pytest.raises(ValueError, match="'positive_key' is required when positive_from='labels'"):
         evaluator.evaluate(ctx)
 
 

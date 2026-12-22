@@ -12,8 +12,8 @@ import pytest
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.agent import WrapperAgent
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
-from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import Authority, ModelResponse, TextPart
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UserError
+from pydantic_ai.messages import Authority, InstructionDeltaPart, ModelRequest, ModelResponse, TextPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
@@ -41,6 +41,10 @@ async def test_override_workspace_precedence(tmp_path: Path) -> None:
         assert (
             await agent.run('go', workspace=LocalWorkspaceBackend(explicit))
         ).workspace.ref == replacement_backend.ref
+    assert (await agent.run('go')).workspace.ref == WorkspaceRef(provider='local', id=str(original))
+    with pytest.raises(UserError, match='Unknown model'):
+        with agent.override(workspace=replacement_backend, model='no-such-provider:model'):
+            pass  # pragma: no cover
     assert (await agent.run('go')).workspace.ref == WorkspaceRef(provider='local', id=str(original))
     with WrapperAgent(agent).override(workspace=replacement_backend):
         assert (await agent.run('go')).workspace.ref == replacement_backend.ref
@@ -285,14 +289,12 @@ async def test_local_workspace_path_authority(tmp_path: Path, monkeypatch: pytes
     home = root.parent / 'home'
     (home / '.config' / 'app').mkdir(parents=True)
     monkeypatch.setenv('HOME', str(home))
-    capability = LocalWorkspace(
-        root, authority='none', path_authority={'~/.config/app': 'operator', 'vendor/ours': 'user'}
-    )
-    assert capability.path_authority == {str(home / '.config' / 'app'): 'operator', 'vendor/ours': 'user'}
+    capability = LocalWorkspace(root, authority={'.': 'none', '~/.config/app': 'operator', 'vendor/ours': 'user'})
+    assert capability.authority == {'.': 'none', str(home / '.config' / 'app'): 'operator', 'vendor/ours': 'user'}
     # Two spellings of one path keep the lower level, whichever comes first.
-    assert LocalWorkspace(
-        root, path_authority={'~/vendor': 'none', str(home / 'vendor'): 'operator'}
-    ).path_authority == {str(home / 'vendor'): 'none'}
+    assert LocalWorkspace(root, authority={'~/vendor': 'none', str(home / 'vendor'): 'operator'}).authority == {
+        str(home / 'vendor'): 'none'
+    }
     agent = Agent(TestModel(call_tools=['probe']), capabilities=[capability])
 
     @agent.tool
@@ -308,10 +310,62 @@ async def test_local_workspace_path_authority(tmp_path: Path, monkeypatch: pytes
     assert workspace_layers(result.workspace) == [AuthorityWorkspace, LocalWorkspaceBackend]
 
 
+def test_local_workspace_path_authority_is_deprecated(tmp_path: Path) -> None:
+    """Not a VCR test: the deprecation and the merge happen in the constructor, before any provider exchange."""
+    root = tmp_path / 'repo'
+    root.mkdir()
+    with pytest.warns(
+        PydanticAIDeprecationWarning,
+        match=r'`LocalWorkspace\(path_authority=\.\.\.\)` is deprecated and will be removed in v3; '
+        r'pass one `authority` mapping',
+    ):
+        deprecated = LocalWorkspace(root, authority='none', path_authority={'trusted': 'operator'})
+
+    assert deprecated.authority == {'.': 'none', 'trusted': 'operator'}
+    assert deprecated.path_authority is None
+    with pytest.raises(UserError, match='not both an `authority` mapping'):
+        LocalWorkspace(root, authority={'.': 'none'}, path_authority={'trusted': 'operator'})
+    # A `path_authority` entry for the working directory keeps naming only it, as `'./'`.
+    with pytest.warns(PydanticAIDeprecationWarning):
+        legacy = LocalWorkspace(root, authority='none', path_authority={'.': 'operator'})
+    assert legacy.authority == {'.': 'none', './': 'operator'}
+
+
+class _InstructedWorkspace(LocalWorkspace[object]):
+    def get_instructions(self) -> str:
+        return 'Workspace rules.'
+
+
+@pytest.mark.parametrize(
+    'authority,stated_as',
+    [({'.': 'none', 'AGENTS.md': 'operator'}, 'none'), ({'vendor': 'none'}, 'operator')],
+)
+async def test_local_workspace_states_its_instructions_at_its_working_directory_level(
+    tmp_path: Path, authority: dict[str, Authority], stated_as: Authority
+) -> None:
+    """What the capability says itself gets `'.'`'s level, not a path's.
+
+    Not a VCR test: the claim is where the run puts the capability's instructions, which `TestModel` shows without a
+    provider exchange.
+    """
+    root = tmp_path / 'repo'
+    root.mkdir()
+    result = await Agent(TestModel(), capabilities=[_InstructedWorkspace(root, authority=authority)]).run('go')
+
+    first = result.all_messages()[0]
+    assert isinstance(first, ModelRequest)
+    lowered = [part for part in first.parts if isinstance(part, InstructionDeltaPart)]
+    if stated_as == 'operator':
+        assert 'Workspace rules.' in (first.instructions or '') and lowered == []
+    else:
+        assert 'Workspace rules.' not in (first.instructions or '')
+        assert [(part.content, part.authority) for part in lowered] == [('Workspace rules.', 'none')]
+
+
 async def test_local_workspace_path_authority_alone_adds_the_wrapper(tmp_path: Path) -> None:
     root = tmp_path / 'repo'
     root.mkdir()
-    agent = Agent(TestModel(), capabilities=[LocalWorkspace(root, path_authority={'vendor': 'none'})])
+    agent = Agent(TestModel(), capabilities=[LocalWorkspace(root, authority={'vendor': 'none'})])
 
     result = await agent.run('go')
 

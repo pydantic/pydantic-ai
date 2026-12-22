@@ -11,7 +11,21 @@ the result.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/computer_use/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
+```mermaid
+flowchart TB
+    accTitle: Computer Use: control a workspace desktop through the computer tool
+    accDescr: The model sends mouse and keyboard actions to the computer tool provided by ComputerUse, which exposes either the provider's native computer use tool or a function tool. ComputerUse runs the actions on the workspace display, such as DockerContainer(desktop=True), captures a PNG screenshot, and returns that screenshot to the model.
+    model(["model"])
+    cap["ComputerUse()<br/>computer tool<br/>native or function"]:::capability
+    display["workspace display<br/>e.g. DockerContainer(desktop=True)"]:::external
+    model -->|"mouse and keyboard<br/>actions"| cap
+    cap -->|"act()"| display
+    display -->|"PNG screenshot"| cap
+    cap -->|"screenshot result"| model
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
 
 ## Get started
 
@@ -21,7 +35,7 @@ pip/uv-add "pydantic-ai-harness[anthropic]"
 
 Use your model provider's extra instead of `anthropic`. Set `ANTHROPIC_API_KEY`, and have Docker running.
 
-```python {title="computer_use.py" test="skip"}
+```python {title="computer_use.py" test="skip - starts a Docker desktop container"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import ComputerUse, DockerContainer
 
@@ -54,7 +68,7 @@ tool.
 | Kubernetes | [`KubernetesSandbox(warm_pool=..., desktop=True)`](kubernetes-sandbox.md#give-the-agent-a-desktop) |
 | Modal | [`ModalSandbox(desktop=True)`](modal-sandbox.md#give-the-agent-a-desktop) |
 | OpenSandbox | [`OpenSandbox(image=..., desktop=True)`](opensandbox-sandbox.md#give-the-agent-a-desktop) |
-| Render | [`RenderSandbox(desktop=True)`](render-sandbox.md#give-the-agent-a-desktop) |
+| Render | [`RenderSandbox(desktop=True)`](render-sandboxes.md#give-the-agent-a-desktop) |
 | smolvm | [`SmolSandbox(desktop=True)`](smol-sandbox.md#give-the-agent-a-desktop) |
 
 For any other workspace, see [Your own display](#your-own-display).
@@ -86,7 +100,7 @@ The model controls a real screen, and anything it clicks or types happens. Run i
 the task needs. To approve each call that does more than look at the screen, raise `ApprovalRequired` from a
 [`before_tool_execute` hook](../hooks.md):
 
-```python {title="computer_use_ask_before_acting.py" test="skip" lint="skip"}
+```python {title="computer_use_ask_before_acting.py" lint="skip"}
 from pydantic_ai import ApprovalRequired
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.computer_use import COMPUTER_KIND
@@ -104,11 +118,35 @@ async def ask_before_acting(ctx, *, call, tool_def, args):
 ```
 
 Gemini can flag an action for a person to approve. `ComputerUse` then asks for approval itself, after your hooks run,
-so no hook can skip it. If your own hook already asked and the call was approved, that approval counts. A Gemini
-agent without a way to resolve the approval fails at the first flagged action; see
+so no hook can skip it. If your own hook already asked and the call was approved, that approval counts.
+A Gemini agent without a way to resolve the approval fails at the first flagged action; see
 [Google](../models/google.md#actions-that-need-approval) for the handler to add.
 
+!!! warning "An `ApprovalReviewer` can confirm flagged actions for you"
+    An [`ApprovalReviewer`](approval-reviewer.md) whose `tools` include `computer` (true for the default `'all'`) also
+    answers approvals Gemini flagged for a person. If its model approves, Gemini is told the action was confirmed even
+    though no person saw it. On Gemini, give the `ApprovalReviewer` a `tools` list that excludes `computer`, so flagged
+    actions still reach a person.
+
 A read-only workspace gets no `computer` tool, since actions on the screen can change anything the workspace holds.
+
+## Events
+
+`ComputerUse` emits two [capability events](../capabilities/overview.md#capability-events) in the `computer_use`
+namespace so your app can follow the screen. Each event's `tool_call_id` names its `computer` call.
+
+- [`ActionsPerformedEvent`][pydantic_ai_harness.computer_use.ActionsPerformedEvent]: a call finished with a screenshot.
+  `result` is the call's [`ComputerResult`][pydantic_ai.computer_use.ComputerResult].
+- [`DisplayRestartedEvent`][pydantic_ai_harness.computer_use.DisplayRestartedEvent]: the display restarted and open
+  windows are gone. Emitted just before `ActionsPerformedEvent` when the result sets `display_restarted` (the call that
+  restarted the display, or the next succeeding call on the same backend object). The model isn't told; it sees the new
+  screen in the screenshot.
+
+Every sandbox above except boxd reports restarts; custom displays don't. Because the pending restart lives on the
+backend object, durable runs (fresh backend per step) report only restarts during a succeeding `computer` call, not
+those from a shell command or failed attempt. Daytona also requires the same backend object to have seen the desktop
+running, so durable runs report only restarts during a `computer` call. An image built from a snapshot of an X11 sandbox
+whose display already ran reports a restart on its first call.
 
 ## Durable execution
 
@@ -121,7 +159,7 @@ before it was recorded can run again. On Temporal, set these on `TemporalDurabil
   default retries without limit).
 - `model_activity_config=ActivityConfig(retry_policy=RetryPolicy())`, and `toolset_activity_config` for other tools:
   this gives them back the retries the line above takes away.
-- [External storage](../durable_execution/temporal.md#large-payloads): after a few steps, the screenshots pass
+- [External storage](temporal.md#large-payloads): after a few steps, the screenshots pass
   Temporal's 2 MB payload limit.
 
 ## Your own display
@@ -154,11 +192,21 @@ For the `zoom` and `cursor_position` actions, also implement
   is told so.
 - A drag must finish within one run, approvals included: when a run ends, held mouse buttons are released.
 
+## Telemetry
+
+Core's tool-call spans record each `computer` call. `ComputerUse` adds one span of its own, for starting the display.
+
+- **Events.** `ActionsPerformedEvent` and `DisplayRestartedEvent`, in the `computer_use` namespace, as listed under [Events](#events). They are sent from workflow code, so a retried durable step doesn't send them twice.
+- **`computer_use display start`** (span). The first use starts the display (Xvfb) and installs missing packages with `apt-get`, which can take minutes, usually while the tool is prepared, outside any tool call. The span covers that start, and a restart after the display was lost, on a sandbox backend's display. `pydantic_ai.computer_use.display_restarted` is `true` when the start replaced a display that ran before, so the windows open on it are gone. A failed start marks the span as an error, with `error.type` set to the exception's class. It records no content. A backend object checks for the display on its first use, so a durable run, whose steps each get their own backend, opens one span per durable step that uses the screen; when the display already runs, that check is quick and `display_restarted` is `false`. A start that a shell command causes is inside that command's span instead, and a display of your own that doesn't build on the harness's display starter records nothing.
+- **Logging.** If releasing a pressed mouse button at the end of a run fails, a warning is logged through `logging`.
+
 ## API reference
 
 ::: pydantic_ai_harness.computer_use.ComputerUse
 
 ::: pydantic_ai_harness.computer_use.ActionsPerformedEvent
+
+::: pydantic_ai_harness.computer_use.DisplayRestartedEvent
 
 ::: pydantic_ai_harness.computer_use.Display
 

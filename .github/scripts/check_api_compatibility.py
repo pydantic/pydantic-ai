@@ -20,12 +20,40 @@ PACKAGES = {
     'pydantic_ai_harness': 'src/pydantic_ai_harness',
     'pydantic_ai_pax': 'src/pydantic_ai_pax',
 }
-# The `clai2` web UI and the `workspaces` plugin behind it are application code, not an SDK for others to build on,
-# so their changes need no compatibility waiver. Each excludes every module in the package.
-EXCLUDED_PACKAGES = (
-    'pydantic_ai_pax.builtin_plugins.web',
-    'pydantic_ai_pax.builtin_plugins.workspaces',
-)
+# Pax is an application whose stable public Python API is its package root, `app` entry points, `commands`, `config`,
+# `pax_docs`, `customization`, the plugin authoring modules (`plugins/__init__.py`, `plugins/keys.py`,
+# `plugins/menus.py`, `plugins/sign_in.py`), and the defining modules of symbols re-exported by
+# `pydantic_ai_pax.__all__` and `pydantic_ai_pax.plugins.__all__` (Griffe reports findings at the defining file path).
+# Internal shell modules (`builtin_plugins/`, `cli/`, `models/`, other `runtime/` and `ui/` modules, and loader
+# internals) are excluded.
+INCLUDED_PATHS: dict[str, tuple[str, ...]] = {
+    'pydantic_ai_pax': (
+        'pydantic_ai_pax/__init__.py',
+        'pydantic_ai_pax/app.py',
+        'pydantic_ai_pax/commands.py',
+        'pydantic_ai_pax/config/__init__.py',
+        'pydantic_ai_pax/config/api_keys.py',
+        'pydantic_ai_pax/config/builtins.py',
+        'pydantic_ai_pax/config/features.py',
+        'pydantic_ai_pax/config/input_bindings.py',
+        'pydantic_ai_pax/config/plugin_requirements.py',
+        'pydantic_ai_pax/customization.py',
+        'pydantic_ai_pax/mcp/tokens.py',
+        'pydantic_ai_pax/pax_docs.py',
+        'pydantic_ai_pax/pkce.py',
+        'pydantic_ai_pax/plugins/__init__.py',
+        'pydantic_ai_pax/plugins/keys.py',
+        'pydantic_ai_pax/plugins/menus.py',
+        'pydantic_ai_pax/plugins/sign_in.py',
+        'pydantic_ai_pax/runtime/auxiliary_usage.py',
+        'pydantic_ai_pax/runtime/session.py',
+        'pydantic_ai_pax/ui/prompt/line_input.py',
+        'pydantic_ai_pax/ui/rendering/rendering.py',
+        'pydantic_ai_pax/ui/rendering/spinners.py',
+        'pydantic_ai_pax/ui/rendering/status.py',
+        'pydantic_ai_pax/ui/rendering/theme.py',
+    ),
+}
 # Run from its own tool environment: `griffe` 1.x, which `prefect` accepts, installs over `griffelib`'s `griffe`
 # module, and `griffecli` crashes against it. A bump of either package can reword or add findings, which changes
 # their fingerprints.
@@ -125,6 +153,23 @@ def main() -> None:
 
     model_name_literals, growing_collections = load_allowlist(args.allowlist)
     waivers = load_waivers(args.waivers)
+    # A waiver against an older release that the `--against` release doesn't hold is new since that release, as
+    # when its PR waited in the merge queue across it. One the release holds shipped with its change, so a
+    # finding firing again is a new change that needs a new waiver.
+    released_waivers: set[str] = (
+        released_files(args.against, args.waivers)
+        if any(release_version(waiver.against) < release_version(args.against) for waiver in waivers.values())
+        else set()
+    )
+    accepted_waivers = {
+        fingerprint: waiver
+        for fingerprint, waiver in waivers.items()
+        if waiver.against == args.against
+        or (
+            release_version(waiver.against) < release_version(args.against)
+            and f'{fingerprint}.json' not in released_waivers
+        )
+    }
     used_waivers: set[str] = set()
     failed = False
     for package, search_path in PACKAGES.items():
@@ -163,15 +208,7 @@ def main() -> None:
                 continue
             waiver = waivers.get(finding.fingerprint)
             path = args.waivers / f'{finding.fingerprint}.json'
-            # A waiver against an older release that the `--against` release doesn't hold is new since that release, as
-            # when its PR waited in the merge queue across it. One the release holds shipped with its change, so the
-            # finding firing again is a new change that needs a new waiver.
-            unreleased = (
-                waiver is not None
-                and release_version(waiver.against) < release_version(args.against)
-                and not is_released(args.against, path)
-            )
-            if waiver is None or (waiver.against != args.against and not unreleased):
+            if finding.fingerprint not in accepted_waivers:
                 failed = True
                 message = (
                     f'{finding.message} [fingerprint: {finding.fingerprint}]. '
@@ -186,19 +223,38 @@ def main() -> None:
                 emit_annotation('error', finding, message)
             else:
                 used_waivers.add(finding.fingerprint)
+                allowed = accepted_waivers[finding.fingerprint]
                 emit_annotation(
                     'warning',
                     finding,
-                    f'{finding.message} Allowed by {waiver.pull_request}: {waiver.reason}',
+                    f'{finding.message} Allowed by {allowed.pull_request}: {allowed.reason}',
                 )
 
-    current_waivers = {fingerprint for fingerprint, waiver in waivers.items() if waiver.against == args.against}
-    for fingerprint in sorted(current_waivers - used_waivers):
+    for fingerprint in sorted(set(accepted_waivers) - used_waivers):
         failed = True
-        print(f'::error::Unused API compatibility waiver for {args.against}: {fingerprint}')
+        waiver = accepted_waivers[fingerprint]
+        path = args.waivers / f'{fingerprint}.json'
+        print(f'::error::Unused API compatibility waiver in `{path}` against {waiver.against}: delete the file.')
 
     if failed:
         raise SystemExit(1)
+
+
+def released_files(against: str, path: PurePath) -> set[str]:
+    """The file names `git ls-tree` lists under `path` in the `against` release's tree.
+
+    One recursive read serves a whole directory, instead of one `ls-tree` per file in it. A release Git can't
+    read fails the check, so it never reads as a release holding nothing.
+    """
+    result = subprocess.run(
+        ['git', 'ls-tree', '-r', '--name-only', against, '--', path.as_posix()],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise SystemExit(f'`git ls-tree {against}` failed: {result.stderr.strip()}')
+    return {PurePath(line).name for line in result.stdout.splitlines()}
 
 
 def is_released(against: str, path: PurePath) -> bool:
@@ -207,12 +263,7 @@ def is_released(against: str, path: PurePath) -> bool:
     `ls-tree` reads only the release's trees, so a checkout without the release's file contents still answers. A
     release Git can't read fails the check, so it never reads as a release without `path`.
     """
-    result = subprocess.run(
-        ['git', 'ls-tree', '--name-only', against, '--', path.as_posix()], check=False, capture_output=True, text=True
-    )
-    if result.returncode != 0:
-        raise SystemExit(f'`git ls-tree {against}` failed: {result.stderr.strip()}')
-    return bool(result.stdout)
+    return bool(released_files(against, path))
 
 
 def release_version(tag: str) -> tuple[int, ...]:
@@ -221,9 +272,12 @@ def release_version(tag: str) -> tuple[int, ...]:
 
 
 def is_excluded(finding: Finding, search_path: str) -> bool:
-    """Whether the finding is in a file of one of `EXCLUDED_PACKAGES` under `search_path`."""
+    """Whether the finding is outside the public paths configured in `INCLUDED_PATHS` for its package."""
+    included = INCLUDED_PATHS.get(finding.package)
+    if included is None:
+        return False
     path = Path(finding.path)
-    return any(path.is_relative_to(Path(search_path, *package.split('.'))) for package in EXCLUDED_PACKAGES)
+    return not any(path.is_relative_to(Path(search_path, entry)) for entry in included)
 
 
 def load_allowlist(path: Path) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:

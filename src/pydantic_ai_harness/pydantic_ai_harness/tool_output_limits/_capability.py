@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import codecs
 import logging
-import posixpath
 import re
 import sys
 import warnings
@@ -13,13 +12,13 @@ from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Any
+from typing import Any, ClassVar, Literal
 
 from pydantic_ai import FunctionToolset, Tool, ToolKind
-from pydantic_ai._framing import second_model_prompt
 from pydantic_ai._utils import replace_no_init
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, durable_operation
 from pydantic_ai.exceptions import ModelRetry, UserError
+from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.messages import (
     LoadCapabilityReturnPart,
     ToolCallPart,
@@ -36,9 +35,10 @@ from pydantic_ai.workspaces import WorkspaceError, WorkspaceReadOnlyError
 from pydantic_ai_harness._line_slice import MAX_READ_CHARS, MAX_READ_LINES, ReadUnit
 from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness._typeguards import is_mapping, is_object_list, is_object_list_or_tuple
-from pydantic_ai_harness._usage import reserved_usage_limits
+from pydantic_ai_harness._usage import limits_before_parent_request
+from pydantic_ai_harness._warn import positional_args_deprecated, renamed_selector
 from pydantic_ai_harness._work_log_kinds import WORK_LOG_READ_KIND, WORK_LOG_SEARCH_KIND
-from pydantic_ai_harness._workspace import METADATA_DIR, raise_tool_failure
+from pydantic_ai_harness._workspace import METADATA_DIR, is_inside_dir, raise_tool_failure
 from pydantic_ai_harness.file_system import READ_FILE_KIND
 from pydantic_ai_harness.file_system._tool_kinds import step_aside_for_read_file
 from pydantic_ai_harness.tool_output_limits._bands import (
@@ -60,7 +60,12 @@ from pydantic_ai_harness.tool_output_limits._payload import (
     to_text,
     truncate_text,
 )
-from pydantic_ai_harness.tool_output_limits._store import SPILL_DIR, OverflowStore, WorkspaceOverflowStore, iter_payload
+from pydantic_ai_harness.tool_output_limits._store import (
+    SPILL_DIR,
+    OverflowStore,
+    WorkspaceOverflowStore,
+    iter_payload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +91,7 @@ _EXEMPT_KINDS = frozenset(
         ToolSearchReturnPart.tool_kind,
     }
 )
-"""Kinds whose returns are never reduced, whatever `tool_filter` says.
+"""Kinds whose returns are never reduced, whatever `tools` says.
 
 The spill query tools and `WorkLog`'s `search_work_log` and `read_work_log` return a bounded page of a
 stored result, so reducing one would store the page a second time. The others are core's `load_capability` and
@@ -135,7 +140,46 @@ class _Unit:
     value: ToolReturnContent
     suffix: str
 
+    @property
+    def attribute_prefix(self) -> str:
+        """The prefix of this unit's span attributes: `content` gets its own, so both can be recorded."""
+        return f'pydantic_ai.tool_output_limits{self.suffix}'
 
+
+_ActionName = Literal['truncate', 'spill', 'summarize']
+
+
+@dataclass
+class _Reduction:
+    """What an action replaced a unit with, and which action that was after any fallbacks."""
+
+    text: str
+    action: _ActionName
+    handle: str | None = None
+    """The spill handle, set only when `action` is `'spill'`."""
+    fallback_from: _ActionName | None = None
+    """The band's action, when it could not run and a `then` fallback produced `text` instead."""
+
+
+@dataclass
+class _Unreduced:
+    """The band's action failed and no `then` fallback produced a replacement, so the unit is kept as is."""
+
+    fallback_from: _ActionName
+    """The band's action."""
+
+
+@positional_args_deprecated(
+    'bands',
+    'per_tool',
+    'tool_filter',
+    'over_tokens',
+    'tokenizer',
+    'store',
+    'strip_ansi',
+    'summary_prompt',
+    'serializer',
+)
 @dataclass
 class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     """Reduce oversized tool returns when they are produced, persisting the reduction.
@@ -154,7 +198,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     - `Summarize`: size-gated LLM summary. Inherits the run's model by default.
 
     The first band whose `over` threshold the measured size meets wins; smaller returns pass
-    through. `per_tool` replaces the band list for named tools; `tool_filter` scopes which
+    through. `per_tool` replaces the band list for named tools; `tools` scopes which
     tools are touched at all. The default is `Spill(then=Truncate())`: lossless when a store
     accepts the write, a bounded truncation otherwise.
 
@@ -189,14 +233,20 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    telemetry_namespace = 'tool_output_limits'
+
+    _: KW_ONLY
     bands: Sequence[Band] = field(default_factory=_default_bands)
     """Ordered size bands. The first band whose `over` threshold is met wins."""
 
     per_tool: Mapping[str, Sequence[Band]] = field(default_factory=dict[str, Sequence[Band]])
     """Per-tool band lists that replace `bands` for the named tools."""
 
-    tool_filter: ToolSelector[AgentDepsT] = 'all'
+    tools: ToolSelector[AgentDepsT] = 'all'
     """Which tools this capability touches. Non-matching tools always pass through."""
+
+    tool_filter: ToolSelector[AgentDepsT] | None = None
+    """Deprecated: renamed to `tools`."""
 
     over_tokens: bool = False
     """Measure band thresholds in estimated tokens instead of characters."""
@@ -227,24 +277,30 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     serialized text is only model-visible once a band triggers."""
 
     # Override the inherited default ID because durable-operation recovery needs a stable identity.
-    _: KW_ONLY
     id: str | None = 'tool_output_limits'
 
     _store: OverflowStore | WorkspaceOverflowStore = field(init=False, repr=False)
     _bands: list[Band] = field(init=False, repr=False)
     _per_tool: dict[str, list[Band]] = field(init=False, repr=False)
     _toolset: AgentToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
-    _spilled_calls: dict[str, int] = field(default_factory=dict[str, int], init=False, repr=False, compare=False)
-    """Spill name -> the run step that first wrote it, on the per-run instance `for_run` returns.
+
+    # Only `after_tool_execute` reads and changes it, in the run's own code, which a durable engine replays, so the
+    # default `tool_access='refuse'` keeps it out of every durable unit's payload.
+    _spilled_calls: ClassVar[CapabilityState[dict[str, int]]] = CapabilityState(dict[str, int])
+    """Spill name -> the run step that first wrote it, held by the run.
 
     A `tool_call_id` is only unique within one response, so a later response can reuse one. The step
     of a name's first spill is what tells the two apart: the call that wrote it first keeps the
     documented `run_id/tool_call_id.retry` handle, and a later call that would land on the same name
-    is parked one level down. Kept on the instance rather than read off the history, which a
+    is parked one level down. Kept on the run rather than read off the history, which a
     capability such as a compaction may rewrite mid-run.
     """
 
     def __post_init__(self) -> None:
+        self.tools, self.tool_filter = (
+            renamed_selector('ToolOutputLimits', 'tool_filter', self.tool_filter, self.tools),
+            None,
+        )
         self._store = self.store if self.store is not None else WorkspaceOverflowStore()
         self._bands = self._prepare_bands(self.bands)
         self._per_tool = {name: self._prepare_bands(bands) for name, bands in self.per_tool.items()}
@@ -293,12 +349,13 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             )
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> ToolOutputLimits[AgentDepsT]:
-        """Return a copy with no spill names recorded, so runs don't share them.
+        """Return a copy, so each registration of one instance records its spill names on its own.
 
-        A shallow copy rather than `replace`, which would rebuild the toolset that `get_toolset`
-        builds once for durable execution.
+        The spill names are per-run capability state, which is kept per instance: without a copy for each
+        registration, two registrations of one instance would share their spill names. A shallow copy rather than
+        `replace`, which would rebuild the toolset that `get_toolset` builds once for durable execution.
         """
-        return replace_no_init(self, _spilled_calls={})
+        return replace_no_init(self)
 
     @property
     def _spills_to_run_workspace(self) -> bool:
@@ -397,19 +454,22 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         original: object = result
         if tool_def.tool_kind in _EXEMPT_KINDS or await _reads_a_spill(ctx, tool_def, args):
             return original
-        if not await matches_tool_selector(self.tool_filter, ctx, tool_def):
+        if not await matches_tool_selector(self.tools, ctx, tool_def):
             return original
 
         metadata: object
+        tools: list[str] | None
         if isinstance(result, ToolReturn):
             return_value: ToolReturnContent = result.return_value
             content = result.content
             metadata = result.metadata
+            tools = result.tools
             wrapped = True
         else:
             return_value = result
             content = None
             metadata = None
+            tools = None
             wrapped = False
 
         if isinstance(return_value, BaseException):
@@ -421,9 +481,9 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             new_value, value_handle, value_bytes = await self._reduce_data_beside_files(ctx, call, bands, items)
         else:
             value_unit = self._make_unit(return_value, tool_name=call.tool_name, suffix='')
-            new_value, value_handle = await self._reduce(ctx, call, bands, value_unit)
+            new_value, value_handle = _text_and_handle(await self._reduce(ctx, call, bands, value_unit))
             value_bytes = len(value_unit.data)
-        content_text, content_handle = await self._reduce_content(ctx, call, bands, content)
+        content_text, content_handle = _text_and_handle(await self._reduce_content(ctx, call, bands, content))
 
         if new_value is None and content_text is None:
             return original
@@ -433,6 +493,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             return_value=return_value,
             content=content,
             metadata=metadata,
+            tools=tools,
             new_value=new_value,
             value_handle=value_handle,
             value_bytes=value_bytes,
@@ -460,10 +521,10 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             return None, None, 0
         value = data[0] if len(data) == 1 else data
         unit = self._make_unit(to_text(value) if is_binary(value) else value, tool_name=call.tool_name, suffix='')
-        reduced, handle = await self._reduce(ctx, call, bands, unit)
-        if reduced is None:
+        reduction = await self._reduce(ctx, call, bands, unit)
+        if reduction is None:
             return None, None, 0
-        return [reduced, *files], handle, len(unit.data)
+        return [reduction.text, *files], reduction.handle, len(unit.data)
 
     def _assemble(
         self,
@@ -472,6 +533,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         return_value: ToolReturnContent,
         content: str | Sequence[UserContent] | None,
         metadata: object,
+        tools: list[str] | None,
         new_value: object | None,
         value_handle: str | None,
         value_bytes: int,
@@ -487,6 +549,8 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
                 return_value=new_value if new_value is not None else return_value,
                 content=content_text if content_text is not None else content,
                 metadata=new_metadata,
+                # The deferred tools this call revealed: dropping them would hide those tools from the model.
+                tools=tools,
             )
             return wrapped_out
 
@@ -526,12 +590,8 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         call: ToolCallPart,
         bands: Sequence[Band],
         unit: _Unit,
-    ) -> tuple[str | None, str | None]:
-        """Select a band for `unit` and apply it. Returns `(replacement, handle)`.
-
-        `replacement` is None when the unit passes through unchanged; `handle` is set only
-        when the unit was spilled.
-        """
+    ) -> _Reduction | None:
+        """Select a band for `unit` and apply it. Returns `None` when the unit passes through unchanged."""
         size = (
             len(unit.data)
             if unit.binary
@@ -539,8 +599,47 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         )
         action = _select_action(bands, size)
         if action is None:
-            return None, None
-        return await self._apply(ctx, call, action, unit)
+            return None
+        reduction = await self._apply(ctx, call, action, unit)
+        if isinstance(reduction, _Unreduced):
+            ctx.instrumentation.annotate_tool_call({f'{unit.attribute_prefix}.fallback_from': reduction.fallback_from})
+            return None
+        # A `Truncate` whose `max_chars` the text already fits returns it unchanged: nothing was cut. A
+        # fallback is still recorded: that the band's own action failed is what an operator needs to see.
+        if reduction is not None and (reduction.text != unit.text or reduction.fallback_from is not None):
+            self._record_reduction(ctx, unit, size, reduction)
+        return reduction
+
+    def _record_reduction(
+        self, ctx: RunContext[AgentDepsT], unit: _Unit, original_size: int, reduction: _Reduction
+    ) -> None:
+        """Say on the call's `execute_tool` span how a unit was reduced, in the unit its band was measured in."""
+        # Measuring the replacement can mean running a tokenizer. Private until core makes this public:
+        # https://github.com/pydantic/pydantic-ai/issues/17357
+        if not ctx.instrumentation._is_recording_tool_call:  # pyright: ignore[reportPrivateUsage]
+            return
+        prefix = unit.attribute_prefix
+        attributes: dict[str, str | int] = {
+            f'{prefix}.action': reduction.action,
+            f'{prefix}.original_size': original_size,
+            f'{prefix}.size_unit': 'bytes' if unit.binary else _text_size_unit(self.over_tokens),
+        }
+        if reduction.text == unit.text:
+            attributes[f'{prefix}.reduced_size'] = original_size
+        elif unit.binary:
+            attributes[f'{prefix}.reduced_size'] = len(reduction.text.encode('utf-8'))
+        else:
+            try:
+                attributes[f'{prefix}.reduced_size'] = measure(
+                    reduction.text, over_tokens=self.over_tokens, tokenizer=self.tokenizer
+                )
+            except Exception:
+                # The tokenizer accepted the return but not the replacement: the trace loses one number, the
+                # run keeps its result.
+                pass
+        if reduction.fallback_from is not None:
+            attributes[f'{prefix}.fallback_from'] = reduction.fallback_from
+        ctx.instrumentation.annotate_tool_call(attributes)
 
     async def _reduce_content(
         self,
@@ -548,10 +647,10 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         call: ToolCallPart,
         bands: Sequence[Band],
         content: str | Sequence[UserContent] | None,
-    ) -> tuple[str | None, str | None]:
+    ) -> _Reduction | None:
         """Reduce model-visible `content`. Text content is reduced; other content warns."""
         if content is None:
-            return None, None
+            return None
         if isinstance(content, str):
             return await self._reduce(
                 ctx, call, bands, self._make_unit(content, tool_name=call.tool_name, suffix='.content')
@@ -566,7 +665,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
                 f'content ({len(content)} parts); leaving it unreduced.',
                 stacklevel=2,
             )
-        return None, None
+        return None
 
     async def _apply(
         self,
@@ -574,19 +673,17 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         call: ToolCallPart,
         action: Action,
         unit: _Unit,
-    ) -> tuple[str | None, str | None]:
+    ) -> _Reduction | _Unreduced | None:
         """Apply one action to a unit, falling back to its `then` when it cannot run."""
         if isinstance(action, Passthrough):
-            return None, None
+            return None
 
         if isinstance(action, Truncate):
             if unit.binary:
-                return await self._fallback(ctx, call, action.then, unit)
+                return await self._fallback(ctx, call, action, unit)
             assert unit.text is not None
-            return (
-                truncate_text(unit.text, action.max_chars, action.strategy, keep_tail_lines=action.keep_tail_lines),
-                None,
-            )
+            text = truncate_text(unit.text, action.max_chars, action.strategy, keep_tail_lines=action.keep_tail_lines)
+            return _Reduction(text, 'truncate')
 
         if isinstance(action, Spill):
             return await self._spill(ctx, call, action, unit)
@@ -597,13 +694,20 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         self,
         ctx: RunContext[AgentDepsT],
         call: ToolCallPart,
-        then: Action | None,
+        failed: Truncate | Spill | Summarize,
         unit: _Unit,
-    ) -> tuple[str | None, str | None]:
-        """Run the fallback action, or keep the unit unchanged when there is none."""
-        if then is None:
-            return None, None
-        return await self._apply(ctx, call, then, unit)
+    ) -> _Reduction | _Unreduced:
+        """Run the `then` of an action that could not run, or keep the unit unchanged when there is none."""
+        name: _ActionName = (
+            'truncate' if isinstance(failed, Truncate) else 'spill' if isinstance(failed, Spill) else 'summarize'
+        )
+        reduction = await self._apply(ctx, call, failed.then, unit) if failed.then is not None else None
+        # Set on the way out of a chain of fallbacks, so the outermost, the band's own action, is kept.
+        # Why each action failed is in the log.
+        if not isinstance(reduction, _Reduction):
+            return _Unreduced(name)
+        reduction.fallback_from = name
+        return reduction
 
     def _handle_key(self, ctx: RunContext[AgentDepsT], call: ToolCallPart, suffix: str = '') -> str:
         """Build a per-run, per-call, per-retry key so concurrent and retried calls never clash.
@@ -614,7 +718,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         """
         run_id = ctx.run_id or 'run'
         name = f'{call.tool_call_id or "call"}.{ctx.retry}{suffix}'
-        first_step = self._spilled_calls.setdefault(name, ctx.run_step)
+        first_step = self._spilled_calls(ctx).setdefault(name, ctx.run_step)
         if first_step == ctx.run_step:
             return f'{run_id}/{name}'
         return f'{run_id}/{ctx.run_step}/{name}'
@@ -625,7 +729,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         call: ToolCallPart,
         action: Spill,
         unit: _Unit,
-    ) -> tuple[str | None, str | None]:
+    ) -> _Reduction | _Unreduced:
         key = self._handle_key(ctx, call, unit.suffix)
         # Text crosses the durable boundary as is; only binary needs base64 to travel as JSON.
         if unit.binary:
@@ -635,12 +739,12 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             payload = unit.text
         handle = await self._write_spill(ctx, call.tool_name, key, payload, unit.binary, _fallback_label(action.then))
         if handle is None:
-            return await self._fallback(ctx, call, action.then, unit)
+            return await self._fallback(ctx, call, action, unit)
 
         preview = _build_spill_preview(
             handle, unit, action.preview_chars, over_tokens=self.over_tokens, read_hint=self._read_hint(ctx, handle)
         )
-        return preview, handle
+        return _Reduction(preview, 'spill', handle)
 
     # A durable operation, so a replay returns the recorded outcome instead of writing again: a
     # second write could return a different handle, or succeed where the first failed.
@@ -676,9 +780,9 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         call: ToolCallPart,
         action: Summarize,
         unit: _Unit,
-    ) -> tuple[str | None, str | None]:
+    ) -> _Reduction | _Unreduced:
         if unit.binary:
-            return await self._fallback(ctx, call, action.then, unit)
+            return await self._fallback(ctx, call, action, unit)
         assert unit.text is not None
         try:
             if action.summarize is not None:
@@ -693,8 +797,8 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             raise
         except Exception as exc:
             _log_fallback('Summarizing', call.tool_name, _fallback_label(action.then), exc)
-            return await self._fallback(ctx, call, action.then, unit)
-        return f'[summary of {len(unit.text):,} chars of output{RERUN_NOTE}]\n{summary}', None
+            return await self._fallback(ctx, call, action, unit)
+        return _Reduction(f'[summary of {len(unit.text):,} chars of output{RERUN_NOTE}]\n{summary}', 'summarize')
 
     @durable_operation('summarize')
     async def _summarize(
@@ -718,7 +822,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
                 prompt,
                 conversation_id=ctx.conversation_id,
                 usage=ctx.usage,
-                usage_limits=reserved_usage_limits(ctx.usage_limits),
+                usage_limits=limits_before_parent_request(ctx.usage_limits),
             )
         return run.output.strip()
 
@@ -778,10 +882,24 @@ async def _reads_a_spill(ctx: RunContext[Any], tool_def: ToolDefinition, args: d
         return False
     # Ordinary reads are told apart without asking the workspace for its working directory.
     workspace = ctx.workspace
-    if f'{METADATA_DIR}/{SPILL_DIR}/' not in posixpath.normpath(path) or not workspace.attached:
+    paths = workspace.paths
+    sep = paths.sep
+    spill_marker = f'{METADATA_DIR}{sep}{SPILL_DIR}{sep}'
+    if spill_marker not in paths.normcase(paths.normpath(path)) or not workspace.attached:
         return False
-    spill_dir = posixpath.join(await workspace.working_dir(), METADATA_DIR, SPILL_DIR)
-    return (await workspace.resolve(path)).startswith(spill_dir + '/')
+    spill_dir = paths.join(await workspace.working_dir(), METADATA_DIR, SPILL_DIR)
+    return is_inside_dir(paths, await workspace.resolve(path), spill_dir)
+
+
+def _text_and_handle(reduction: _Reduction | None) -> tuple[str | None, str | None]:
+    """A reduction's replacement text and spill handle, both `None` when the unit passed through."""
+    if reduction is None:
+        return None, None
+    return reduction.text, reduction.handle
+
+
+def _text_size_unit(over_tokens: bool) -> Literal['chars', 'tokens']:
+    return 'tokens' if over_tokens else 'chars'
 
 
 def _next_action(action: Action) -> Action | None:
@@ -854,11 +972,11 @@ def _with_handles(
 
 def _is_ui_event(value: object) -> bool:
     """Whether `value` is a single AG-UI event or Vercel AI data chunk the UI adapters pass through."""
-    try:
+    # No value is an AG-UI event before something imports `ag_ui`. Importing it here would be a late
+    # import inside a Temporal workflow, which its sandbox warns about.
+    if 'ag_ui.core' in sys.modules:
         from ag_ui.core import BaseEvent
-    except ImportError:
-        pass
-    else:
+
         if isinstance(value, BaseEvent):
             return True
     try:
@@ -876,7 +994,7 @@ def _build_spill_preview(handle: str, unit: _Unit, preview_chars: int, *, over_t
         sketch = ''
     else:
         text = unit.text or ''
-        size_unit = 'tokens' if over_tokens else 'chars'
+        size_unit = _text_size_unit(over_tokens)
         amount = measure(text, over_tokens=over_tokens, tokenizer=None) if over_tokens else len(text)
         size_description = f'{amount:,} {size_unit}'
         body = _head_tail_preview(text, preview_chars)

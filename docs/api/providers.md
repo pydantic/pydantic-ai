@@ -18,6 +18,10 @@
 
 ::: pydantic_ai.providers.openai_compatible
 
+::: pydantic_ai.providers.claude_agent
+    options:
+      inherited_members: true
+
 ::: pydantic_ai.providers.openai_codex
     options:
       inherited_members: true
@@ -33,6 +37,8 @@
 ::: pydantic_ai.providers.xai
 
 ::: pydantic_ai.providers.elevenlabs
+
+::: pydantic_ai.providers.deepgram
 
 ::: pydantic_ai.providers.deepseek
 
@@ -105,5 +111,7 @@
 ::: pydantic_ai.providers.typesafe.TypeSafeProvider
 
 ::: pydantic_ai.providers.system_one.SystemOneProvider
+
+::: pydantic_ai.providers.cloudflare.CloudflareProvider
 
 ::: pydantic_ai.providers.zai.ZaiProvider

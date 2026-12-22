@@ -1,22 +1,39 @@
-"""What every `/sandbox` provider implements, and the GitHub credential it gives the sandbox's `git` and `gh`."""
+"""What every `/workspace` provider implements, and the GitHub credential it gives the sandbox's `git` and `gh`."""
 
 import base64
 import os
 import posixpath
-from collections.abc import Mapping
+import uuid
+from abc import ABC, abstractmethod
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Protocol, runtime_checkable
+from functools import partial
+from importlib.util import find_spec
+from typing import Generic, Protocol, TypeVar, runtime_checkable
+from weakref import WeakKeyDictionary
+
+import anyio
+from anyio import to_thread
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.workspaces import Workspace, WorkspaceRef
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import GITHUB_TOKEN_FILE, SandboxBackend
+from pydantic_ai_pax.cli.install import install_hint
 from pydantic_ai_pax.config.api_keys import load_keys
+
+ClientT = TypeVar('ClientT')
 
 GITHUB_HOSTS = ('github.com', 'api.github.com', 'uploads.github.com')
 """The hosts the proxy signs requests to. None of them echoes request headers back, which would show the token."""
 
 SANDBOX_ENV: Mapping[str, str] = {'GIT_TERMINAL_PROMPT': '0'}
 """What every command in a sandbox gets: git fails instead of waiting for a password no one can type."""
+
+SECRET_PREFIX = 'PAX_GITHUB_'
+"""The start of the name of each GitHub secret Pax makes on a provider whose proxy holds the token."""
+FORMER_SECRET_PREFIX = 'CLAI_GITHUB_'
+"""`SECRET_PREFIX` of secrets made before the `pax` name, which `delete` cleans up too."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -50,11 +67,11 @@ def ref_provider(name: str) -> str:
 
 
 class SandboxProvider(Protocol):
-    """A sandbox service, on this machine or in the cloud, that `/sandbox` can make, reopen, and delete sandboxes on."""
+    """A sandbox service, here or in the cloud, that `/workspace` can make, reopen, and delete sandboxes on."""
 
     @property
     def name(self) -> str:
-        """The name `/sandbox` takes, such as `e2b` or `local smol`; its refs' `provider` is `ref_provider(name)`."""
+        """The name `/workspace` takes, such as `e2b` or `local smol`; its refs' `provider` is `ref_provider(name)`."""
         ...
 
     @property
@@ -87,7 +104,7 @@ class SandboxProvider(Protocol):
         """A new, running sandbox whose commands get `SANDBOX_ENV`, and its reference.
 
         With `github`, a provider whose proxy can sign requests gives the proxy the token for this sandbox only,
-        and the sandbox holds a stand-in the proxy replaces. Where it cannot (`token_in_sandbox`), `/sandbox`
+        and the sandbox holds a stand-in the proxy replaces. Where it cannot (`token_in_sandbox`), `/workspace`
         writes the token in afterwards with `give_github_login`. Before raising, `create` deletes whatever it
         made, as no caller has its reference to delete it later. `desktop=True` gives the sandbox a screen
         for `ComputerUse`.
@@ -127,13 +144,113 @@ def saved_key(name: str) -> str | None:
     """The key saved in `/keys` as `name`, else the environment variable `name`, without surrounding whitespace.
 
     A key with a space or control character inside is refused: the provider's SDK would send it in a header, and
-    the HTTP library refusing that header quotes the key in its error, which `/sandbox` then shows.
+    the HTTP library refusing that header quotes the key in its error, which `/workspace` then shows.
     """
     saved = load_keys().get(name)
     key = (saved.get_secret_value() if saved is not None else os.environ.get(name) or '').strip()
     if any(char.isspace() or not char.isprintable() for char in key):
         raise UserError(f'{name} contains a space or control character; save it again in /keys.')
     return key or None
+
+
+def not_installed(*, title: str, extra: str, modules: Sequence[str] = ()) -> str | None:
+    """What `missing` says when any of `modules` (by default `extra`'s own) is not installed; else `None`."""
+    if any(find_spec(module) is None for module in modules or (extra,)):
+        return f'{title} support is not installed. Install Pax with it: {install_hint(extra)}.'
+    return None
+
+
+def check_extra_or_key(*, title: str, extra: str, add_keys: str, keys: Sequence[str]) -> str | None:
+    """What `missing` says when `extra` is not installed, or `add_keys` when any of `keys` is not saved; else `None`."""
+    if (missing := not_installed(title=title, extra=extra)) is not None:
+        return missing
+    return add_keys if any(saved_key(key) is None for key in keys) else None
+
+
+async def undo(*steps: Callable[[], Awaitable[object]] | None) -> None:
+    """Undo a failed `create`: run each of `steps` that is not `None` in order, shielded, even if one before raised."""
+    with anyio.CancelScope(shield=True):
+        for index, step in enumerate(steps):
+            if step is not None:
+                try:
+                    await step()
+                except BaseException:
+                    await undo(*steps[index + 1 :])
+                    raise
+
+
+def github_secret_name() -> str:
+    """A new name for the provider secret that holds the GitHub token for one sandbox."""
+    return f'{SECRET_PREFIX}{uuid.uuid4().hex.upper()}'
+
+
+async def verify_github_stand_in(
+    backend: SandboxBackend, *, variable: str, github: GitHubCredential, title: str, sandbox: str = 'sandbox'
+) -> str:
+    """The stand-in the provider's proxy put in the sandbox's `variable` for `github.token`.
+
+    Raises if it put nothing there, or the token itself, which would then sit in every command's environment.
+    """
+    stand_in = (await backend.run(['printenv', variable])).stdout.strip()
+    if not stand_in or stand_in == github.token:
+        raise RuntimeError(f'{title} did not give the {sandbox} a stand-in for the GitHub token')
+    return stand_in
+
+
+@dataclass(frozen=True)
+class ClientProvider(ABC, Generic[ClientT]):
+    """A provider whose backends are each given an API client, which the backend leaves open, so `close` closes it."""
+
+    _clients: 'WeakKeyDictionary[SandboxBackend, ClientT]' = field(
+        default_factory=WeakKeyDictionary[SandboxBackend, ClientT], init=False, compare=False, repr=False
+    )
+
+    @abstractmethod
+    def _client(self) -> ClientT:
+        """A new client, with keys from `/keys`; it may read files, so async callers run it in a thread."""
+
+    @abstractmethod
+    async def _aclose(self, client: ClientT) -> None:
+        """Close `client`'s connections."""
+
+    @abstractmethod
+    async def _destroy(self, client: ClientT, ref: WorkspaceRef) -> None:
+        """Delete the sandbox `ref` names, with `client`."""
+
+    def _track(self, backend: SandboxBackend, client: ClientT) -> None:
+        self._clients[backend] = client
+
+    @asynccontextmanager
+    async def _open_client(self) -> AsyncGenerator[ClientT]:
+        client = await to_thread.run_sync(self._client)
+        try:
+            yield client
+        finally:
+            await self._aclose(client)
+
+    async def _rollback(
+        self,
+        client: ClientT,
+        backend: SandboxBackend | None,
+        *,
+        delete_secret: Callable[[], Awaitable[object]] | None = None,
+    ) -> None:
+        """Undo a failed `create`: delete the GitHub secret, then the sandbox `backend` recorded, if any, then close `client`.
+
+        The secret, which holds the token, goes first, so it goes even if deleting the sandbox fails.
+        """
+        ref = None if backend is None else backend.ref
+        await undo(
+            delete_secret, None if ref is None else partial(self._destroy, client, ref), partial(self._aclose, client)
+        )
+
+    async def close(self, backend: SandboxBackend) -> None:
+        if (client := self._clients.pop(backend, None)) is not None:
+            await self._aclose(client)
+
+    async def delete(self, ref: WorkspaceRef) -> None:
+        async with self._open_client() as client:
+            await self._destroy(client, ref)
 
 
 async def give_github_login(backend: SandboxBackend, github: GitHubCredential) -> None:

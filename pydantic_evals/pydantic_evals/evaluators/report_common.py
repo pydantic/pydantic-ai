@@ -3,7 +3,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections.abc import Iterator
 from dataclasses import dataclass
-from math import isnan
+from math import inf, isnan, nextafter
 from typing import Any, Literal, TypeVar, assert_never, cast
 
 from ..reporting import ReportCase
@@ -39,13 +39,13 @@ def _get_score(
     case: ReportCase[Any, Any, Any],
     score_key: str,
     score_from: Literal['scores', 'metrics'],
-) -> float | None:
+) -> float | int | None:
+    # Keep integers intact: converting to float first collapses distinct values above 2**53 into a tie.
     if score_from == 'scores':
         result = case.scores.get(score_key)
-        return float(result.value) if result else None
+        return result.value if result else None
     elif score_from == 'metrics':
-        val = case.metrics.get(score_key)
-        return float(val) if val is not None else None
+        return case.metrics.get(score_key)
     assert_never(score_from)
 
 
@@ -57,13 +57,11 @@ def _get_positive(
     if positive_from == 'expected_output':
         return bool(case.expected_output) if case.expected_output is not None else None
     elif positive_from == 'assertions':
-        if positive_key is None:
-            raise ValueError("'positive_key' is required when positive_from='assertions'")
+        assert positive_key is not None  # checked by `_extract_scored_cases`
         assertion = case.assertions.get(positive_key)
         return assertion.value if assertion else None
     elif positive_from == 'labels':
-        if positive_key is None:
-            raise ValueError("'positive_key' is required when positive_from='labels'")
+        assert positive_key is not None  # checked by `_extract_scored_cases`
         label = case.labels.get(positive_key)
         return bool(label.value) if label else None
     assert_never(positive_from)
@@ -75,9 +73,12 @@ def _extract_scored_cases(
     score_from: Literal['scores', 'metrics'],
     positive_from: Literal['expected_output', 'assertions', 'labels'],
     positive_key: str | None,
-) -> list[tuple[float, bool]]:
+) -> list[tuple[float | int, bool]]:
     """Extract (score, is_positive) pairs from report cases, skipping cases with missing data."""
-    scored_cases: list[tuple[float, bool]] = []
+    # Checked before the loop, so the error is raised even when the report has no cases.
+    if positive_from != 'expected_output' and positive_key is None:
+        raise ValueError(f"'positive_key' is required when positive_from={positive_from!r}")
+    scored_cases: list[tuple[float | int, bool]] = []
     for case in cases:
         score = _get_score(case, score_key, score_from)
         is_positive = _get_positive(case, positive_from, positive_key)
@@ -88,10 +89,10 @@ def _extract_scored_cases(
 
 
 def _iter_threshold_counts(
-    scored_cases: list[tuple[float, bool]], thresholds: list[float]
-) -> Iterator[tuple[float, int, int]]:
+    scored_cases: list[tuple[float | int, bool]], thresholds: list[float | int]
+) -> Iterator[tuple[float | int, int, int]]:
     # NaNs are unordered, so cumulative counts would change the comparison semantics.
-    if any(isnan(score) for score, _ in scored_cases):
+    if any(isinstance(score, float) and isnan(score) for score, _ in scored_cases):
         yield from _iter_threshold_counts_by_scan(scored_cases, thresholds)
         return
 
@@ -108,8 +109,8 @@ def _iter_threshold_counts(
 
 
 def _iter_threshold_counts_by_scan(
-    scored_cases: list[tuple[float, bool]], thresholds: list[float]
-) -> Iterator[tuple[float, int, int]]:
+    scored_cases: list[tuple[float | int, bool]], thresholds: list[float | int]
+) -> Iterator[tuple[float | int, int, int]]:
     for threshold in thresholds:
         tp = sum(1 for s, p in scored_cases if s >= threshold and p)
         fp = sum(1 for s, p in scored_cases if s >= threshold and not p)
@@ -148,6 +149,11 @@ class ConfusionMatrixEvaluator(ReportEvaluator):
     title: str = 'Confusion Matrix'
 
     def evaluate(self, ctx: ReportEvaluatorContext[Any, Any, Any]) -> ConfusionMatrix:
+        # Checked before the loop, so the error is raised even when the report has no cases.
+        if (self.predicted_from == 'labels' and self.predicted_key is None) or (
+            self.expected_from == 'labels' and self.expected_key is None
+        ):
+            raise ValueError("'key' is required when from_='labels'")
         predicted: list[str] = []
         expected: list[str] = []
 
@@ -185,8 +191,7 @@ class ConfusionMatrixEvaluator(ReportEvaluator):
         elif from_ == 'metadata':
             return ConfusionMatrixEvaluator._extract_metadata(case, key)
         elif from_ == 'labels':
-            if key is None:
-                raise ValueError("'key' is required when from_='labels'")
+            assert key is not None  # checked by `evaluate`
             label_result = case.labels.get(key)
             return label_result.value if label_result else None
         assert_never(from_)
@@ -235,14 +240,20 @@ class PrecisionRecallEvaluator(ReportEvaluator):
 
         # Compute precision/recall at every unique score for exact AUC
         unique_thresholds = sorted({s for s, _ in scored_cases}, reverse=True)
-        # Start with anchor at (recall=0, precision=1) — the "no predictions" point
-        max_score = unique_thresholds[0]
-        all_points: list[PrecisionRecallPoint] = [PrecisionRecallPoint(threshold=max_score, precision=1.0, recall=0.0)]
+        # Start with anchor at (recall=0, precision=1) — the "no predictions" point.
+        # Its threshold sits just above the max score, so applying it selects no case.
+        # When no finite float lies above (a max of `+inf` or the largest float), it keeps the max score.
+        float_max = float(unique_thresholds[0])
+        above_max = nextafter(float_max, inf)
+        no_predictions_threshold = float_max if above_max == inf else above_max
+        all_points: list[PrecisionRecallPoint] = [
+            PrecisionRecallPoint(threshold=no_predictions_threshold, precision=1.0, recall=0.0)
+        ]
         for threshold, tp, fp in _iter_threshold_counts(scored_cases, unique_thresholds):
             fn = total_positives - tp
             precision = tp / (tp + fp) if (tp + fp) > 0 else 1.0
             recall = tp / (fn + tp) if (fn + tp) > 0 else 0.0
-            all_points.append(PrecisionRecallPoint(threshold=threshold, precision=precision, recall=recall))
+            all_points.append(PrecisionRecallPoint(threshold=float(threshold), precision=precision, recall=recall))
 
         # Exact AUC from the full-resolution points (anchor included)
         auc_points = [(p.recall, p.precision) for p in all_points]
@@ -384,8 +395,8 @@ class KolmogorovSmirnovEvaluator(ReportEvaluator):
         # Compute CDFs at all unique scores using binary search
         all_scores = sorted({s for s, _ in scored_cases})
         # Start both CDFs at y=0 at the minimum score
-        pos_cdf: list[tuple[float, float]] = [(all_scores[0], 0.0)]
-        neg_cdf: list[tuple[float, float]] = [(all_scores[0], 0.0)]
+        pos_cdf: list[tuple[float | int, float]] = [(all_scores[0], 0.0)]
+        neg_cdf: list[tuple[float | int, float]] = [(all_scores[0], 0.0)]
         ks_stat = 0.0
 
         for score in all_scores:
@@ -401,12 +412,12 @@ class KolmogorovSmirnovEvaluator(ReportEvaluator):
 
         pos_curve = LinePlotCurve(
             name='Positive',
-            points=[LinePlotPoint(x=s, y=v) for s, v in display_pos],
+            points=[LinePlotPoint(x=float(s), y=v) for s, v in display_pos],
             step='end',
         )
         neg_curve = LinePlotCurve(
             name='Negative',
-            points=[LinePlotPoint(x=s, y=v) for s, v in display_neg],
+            points=[LinePlotPoint(x=float(s), y=v) for s, v in display_neg],
             step='end',
         )
 
