@@ -1183,7 +1183,8 @@ class TestRunCommand:
         assert isinstance(toolset, ShellToolset)
         schema = toolset.tools['run_command'].function_schema
         assert set(schema.json_schema['properties']) == {'command', 'timeout'}
-        assert schema.json_schema['properties']['timeout']['description'] == 'Maximum seconds to wait (default: 30).'
+        description = schema.json_schema['properties']['timeout']['description']
+        assert description == 'Maximum seconds to wait (default: the configured timeout).'
         assert schema.validator.validate_python({'command': 'ls', 'timeout_seconds': 1})['timeout'] == 1
 
     async def test_persist_cwd_disabled_no_update(self, shell_dir: Path) -> None:

@@ -114,6 +114,20 @@ def _toolset() -> ShellToolset[None]:
     )
 
 
+def _run_command_toolset() -> ShellToolset[None]:
+    """`_toolset`'s options with only `run_command` enabled."""
+    return ShellToolset(
+        allowed_commands=[],
+        denied_commands=[],
+        denied_operators=[],
+        default_timeout=10,
+        max_output_chars=50_000,
+        persist_cwd=False,
+        allow_interactive=True,
+        tools=['run_command'],
+    )
+
+
 def _ctx(backend: LocalWorkspaceBackend) -> TemporalRunContext[None]:
     """A tool call's context as an activity rebuilds it: the same run and tool call ID on every attempt."""
     return TemporalRunContext[None](
@@ -167,6 +181,29 @@ async def test_foreground_wait_ends_before_the_activity_times_out(tmp_path: Path
     # Well under the 20 s counted wait, with room for a loaded runner.
     assert elapsed < 10
     assert '"exit_code": null' in returned.return_value
+
+
+@pytest.mark.parametrize('schedule_to_close', [False, True], ids=['start_to_close', 'schedule_to_close'])
+async def test_run_command_ends_before_the_activity_times_out(tmp_path: Path, schedule_to_close: bool) -> None:
+    # A `run_command` timeout past the activity's used to outlive it, and Temporal retried the activity, which ran the
+    # command again (#19641).
+    toolset = _run_command_toolset()
+    short = timedelta(seconds=6)
+    env = _activity(timedelta(minutes=5), schedule_to_close=short) if schedule_to_close else _activity(short)
+    started = anyio.current_time()
+    returned = await env.run(toolset.run_command, _ctx(LocalWorkspaceBackend(tmp_path)), 'sleep 60', timeout=600)
+    elapsed = anyio.current_time() - started
+    # Stopped about a second in, leaving the reserve before the 6 s activity timeout, well under the 600 s asked for.
+    assert elapsed < 6
+    assert 'timed out' in str(returned).lower()
+
+
+async def test_run_command_keeps_its_timeout_in_a_long_activity(tmp_path: Path) -> None:
+    toolset = _run_command_toolset()
+    returned = await _activity(timedelta(minutes=5)).run(
+        toolset.run_command, _ctx(LocalWorkspaceBackend(tmp_path)), 'sleep 0.2; echo done', timeout=20
+    )
+    assert 'done' in str(returned)
 
 
 class PollWatch(LaunchWatch):
