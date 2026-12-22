@@ -154,7 +154,7 @@ class Script:
         return agent
 
 
-def _tool_returns(messages: list[ModelMessage]) -> dict[str, Any]:
+def _tool_returns(messages: list[ModelMessage]) -> dict[str, object]:
     """The content of the latest return of each tool in `messages`, a refusal's included."""
     return {
         part.tool_name: part.content
@@ -241,6 +241,7 @@ async def test_the_unknown_tool_hint_leaves_out_host_only_capabilities() -> None
     result = await script.agent(_refunds(), _ops()).run('Hello')
 
     refusal = _tool_returns(result.new_messages())['ops_status']
+    assert isinstance(refusal, str)
     assert "Not loaded: 'refunds'." in refusal
     assert "'ops'" not in refusal
 
