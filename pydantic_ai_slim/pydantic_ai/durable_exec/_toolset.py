@@ -606,9 +606,9 @@ _ContentItem = Annotated[
 class _RawContent:
     """A whole `ToolReturn.content` value kept as returned when it isn't a valid content sequence."""
 
-    value: Any
+    value: _ContentItem | list[int]
     _: KW_ONLY
-    bytes_content: bool = False
+    bytes_kind: Literal['bytes', 'bytearray'] | None = None
     kind: Literal['raw_content'] = 'raw_content'
 
 
@@ -631,9 +631,10 @@ class _ToolReturnWithRawContentResult(_RecordsContentFiles):
 class _ToolReturnWithRawContent(_RecordsContentFiles, _CarriesSideEffects):
     # Emitted for a `ToolReturn` whose `content` can't be decoded as returned by the tool. Loading
     # `ToolReturn.content` validates each sequence item as `UserContent`, which would turn a dict shaped like a file
-    # part into that part; this keeps invalid items and non-list values in the shape the plain run sees: rejected,
-    # unless a tool-execution hook repairs it. Workers predating this variant can't decode it, so they can't replay
-    # or resume a run that recorded it; every other result keeps its existing shape.
+    # part into that part; this keeps invalid items and whole non-sequence values (a mapping, `bytes` or `bytearray`,
+    # a single item) in the shape the plain run sees: rejected, unless a tool-execution hook repairs it. Workers
+    # predating this variant — and workers with the variant but without the whole-content payload — can't decode it,
+    # so they can't replay or resume a run that recorded it; every other result keeps its existing shape.
     _content_field: ClassVar[str] = 'result'
 
     result: _ToolReturnWithRawContentResult
@@ -648,23 +649,25 @@ def _record_tool_return(result: ToolReturn[Any]) -> _ToolReturn | _ToolReturnWit
         or content is None
         or (
             isinstance(content, Sequence)
-            and not isinstance(content, bytes)
+            and not isinstance(content, bytes | bytearray)
             and all(isinstance(item, _USER_CONTENT_TYPES) for item in content)
         )
     ):
         return _ToolReturn(result=result)
 
-    if isinstance(content, bytes):
-        # JSON codecs represent bytes as text by default, so record their integer sequence and restore the bytes below.
-        recorded_content: list[_ContentItem] | _RawContent = _RawContent(value=list(content), bytes_content=True)
-    elif isinstance(content, Mapping):
-        recorded_content = _RawContent(value=content)
-    elif not isinstance(content, Sequence):
-        return _ToolReturn(result=result)
-    else:
+    if isinstance(content, bytes | bytearray):
+        # JSON codecs represent bytes as text by default, so record their integer sequence and restore them below.
+        recorded_content: list[_ContentItem] | _RawContent = _RawContent(
+            value=cast(list[int], list(content)), bytes_kind='bytes' if isinstance(content, bytes) else 'bytearray'
+        )
+    elif isinstance(content, Sequence):
         recorded_content = [
             item if isinstance(item, _USER_CONTENT_TYPES) else _RawContentItem(item) for item in content
         ]
+    else:
+        recorded_content = _RawContent(
+            value=content if isinstance(content, _USER_CONTENT_TYPES) else _RawContentItem(content)
+        )
 
     return _ToolReturnWithRawContent(
         result=_ToolReturnWithRawContentResult(
@@ -679,7 +682,13 @@ def _record_tool_return(result: ToolReturn[Any]) -> _ToolReturn | _ToolReturnWit
 def _tool_return_with_raw_content(result: _ToolReturnWithRawContentResult) -> ToolReturn[Any]:
     content: Any
     if isinstance(result.content, _RawContent):
-        content = bytes(result.content.value) if result.content.bytes_content else result.content.value
+        raw = result.content
+        if raw.bytes_kind is not None and isinstance(raw.value, list):
+            content = bytes(raw.value) if raw.bytes_kind == 'bytes' else bytearray(raw.value)
+        elif isinstance(raw.value, _RawContentItem):
+            content = raw.value.value
+        else:
+            content = raw.value
     else:
         content = [item.value if isinstance(item, _RawContentItem) else item for item in result.content]
     return ToolReturn(

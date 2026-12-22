@@ -1685,11 +1685,25 @@ async def test_durable_run_rejects_non_user_content_tool_return_content_like_pla
     assert durability.recorded_names[-1] == 'compat__function_toolset__functions.call_tool:tool'
 
 
-async def test_tool_return_non_list_content_plain_matches_durable() -> None:
-    """A journal round trip preserves a single dict so the plain-path `ValueError` remains unchanged."""
+@pytest.mark.parametrize(
+    ('content', 'type_name'),
+    [
+        pytest.param({'x': 1}, 'dict', id='dict'),
+        pytest.param(b'ab', 'bytes', id='bytes'),
+        pytest.param(bytearray(b'ab'), 'bytearray', id='bytearray'),
+        pytest.param(ImageUrl('https://example.com/a.png'), 'ImageUrl', id='single-image-url'),
+        pytest.param(5, 'int', id='int'),
+    ],
+)
+async def test_tool_return_non_list_content_plain_matches_durable(content: Any, type_name: str) -> None:
+    """A journal round trip preserves a whole non-list `content` so the plain-path `ValueError` remains unchanged.
+
+    Not a VCR test: `TestModel` and an in-process journal pin journal and validation behavior no provider
+    request carries.
+    """
 
     def tool() -> ToolReturn:
-        return ToolReturn('ok', content=cast(Any, {'x': 1}))
+        return ToolReturn('ok', content=content)
 
     async def run(*capabilities: AbstractCapability[Any]) -> ValueError:
         agent = Agent(
@@ -1708,34 +1722,7 @@ async def test_tool_return_non_list_content_plain_matches_durable() -> None:
     assert type(durable) is type(plain) is ValueError
     assert str(durable) == str(plain)
     assert str(plain).startswith(
-        '`UserPromptPart.content` must be a `str` or a sequence of `UserContent` items, got `dict`.'
-    )
-
-
-async def test_tool_return_bytes_content_plain_matches_durable() -> None:
-    """A journal round trip preserves raw bytes so the plain-path `ValueError` remains unchanged."""
-
-    def tool() -> ToolReturn:
-        return ToolReturn('ok', content=cast(Any, b'ab'))
-
-    async def run(*capabilities: AbstractCapability[Any]) -> ValueError:
-        agent = Agent(
-            TestModel(),
-            name='compat',
-            toolsets=[FunctionToolset([tool], id='functions')],
-            capabilities=list(capabilities),
-        )
-        with pytest.raises(ValueError) as exc_info:
-            await agent.run('go')
-        return exc_info.value
-
-    plain = await run()
-    durable = await run(JournalDurability())
-
-    assert type(durable) is type(plain) is ValueError
-    assert str(durable) == str(plain)
-    assert str(plain).startswith(
-        '`UserPromptPart.content` must be a `str` or a sequence of `UserContent` items, got `bytes`.'
+        f'`UserPromptPart.content` must be a `str` or a sequence of `UserContent` items, got `{type_name}`.'
     )
 
 
@@ -1960,6 +1947,72 @@ async def test_tool_return_with_non_user_content_payload_golden() -> None:
         )
         assert unwrap_tool_call_result(recorded) == _mixed_content_tool()
         assert unwrap_recorded_tool_call_result(recorded) == _mixed_content_tool()
+
+    # The whole-content forms record under the same variant, with the value kept as returned.
+    whole_content_cases: list[tuple[ToolReturn[Any], dict[str, Any]]] = [
+        (
+            ToolReturn('ok', content=cast(Any, {'x': 1})),
+            {
+                'result': {
+                    'return_value': 'ok',
+                    'content': {
+                        'value': {'value': {'x': 1}, 'kind': 'raw_content_item'},
+                        'bytes_kind': None,
+                        'kind': 'raw_content',
+                    },
+                    'metadata': None,
+                    'tools': None,
+                },
+                'kind': 'tool_return_with_raw_content',
+                'content_file_digests': [],
+            },
+        ),
+        (
+            ToolReturn('ok', content=cast(Any, b'ab')),
+            {
+                'result': {
+                    'return_value': 'ok',
+                    'content': {'value': [97, 98], 'bytes_kind': 'bytes', 'kind': 'raw_content'},
+                    'metadata': None,
+                    'tools': None,
+                },
+                'kind': 'tool_return_with_raw_content',
+                'content_file_digests': [],
+            },
+        ),
+        (
+            ToolReturn('ok', content=cast(Any, ImageUrl('https://example.com/a.png'))),
+            {
+                'result': {
+                    'return_value': 'ok',
+                    'content': {
+                        'value': {
+                            'url': 'https://example.com/a.png',
+                            'force_download': False,
+                            'vendor_metadata': None,
+                            'kind': 'image-url',
+                            'media_type': 'image/png',
+                            'identifier': 'b86daf',
+                        },
+                        'bytes_kind': None,
+                        'kind': 'raw_content',
+                    },
+                    'metadata': None,
+                    'tools': None,
+                },
+                'kind': 'tool_return_with_raw_content',
+                'content_file_digests': ['9d06360376ec28c85e5a8882d04213f911b35e8b99a610855366bab6e62be5cd'],
+            },
+        ),
+    ]
+    for returned, expected_payload in whole_content_cases:
+        assert JSON_CODEC.dump(CallToolResult, await wrap_tool_call_result(_async_value(returned))) == expected_payload
+        for codec in (JSON_CODEC, IDENTITY_CODEC):
+            recorded = codec.load(
+                CallToolResult, codec.dump(CallToolResult, await wrap_tool_call_result(_async_value(returned)))
+            )
+            assert unwrap_tool_call_result(recorded) == returned
+            assert unwrap_recorded_tool_call_result(recorded) == returned
 
     # A worker predating this variant fails to decode it rather than reading it as something else.
     earlier_call_tool_result = Annotated[
