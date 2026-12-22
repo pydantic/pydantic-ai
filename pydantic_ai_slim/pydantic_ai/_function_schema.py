@@ -440,11 +440,11 @@ def function_schema(
         # `_validate_single_arg` reads this to tell unwrapped input from a wrapper envelope.
         single_arg_keys.update(json_schema.get('properties', {}))
         # `_validate_single_arg` also reads a validator of the argument alone, built here from the
-        # cleaned schema, to validate JSON input as JSON rather than as Python (see there).
+        # cleaned schema, to validate as JSON the JSON input that `handler` refuses. It is built only
+        # when the schema is strict somewhere, the only case where the handler can refuse JSON-form
+        # values a strict schema accepts as JSON; otherwise the list stays empty and no second parse runs.
         [single_arg_schema] = arguments.parameters.values()
-        single_arg_json_validators.append(
-            SchemaValidator(_with_definitions(single_arg_schema, arguments.definitions), core_config)
-        )
+        single_arg_json_validators.extend(_strict_single_arg_json_validators(arguments, single_arg_schema, core_config))
     elif not json_schema.get('properties'):
         # The model wasn't asked for a field the JSON schema leaves out, so the validated args stay whole.
         single_field_name = None
@@ -1058,6 +1058,15 @@ def _serializer(
     return SchemaSerializer(_with_definitions(schema, definitions), core_config)
 
 
+def _strict_single_arg_json_validators(
+    arguments: _ArgumentSchemas, schema: core_schema.CoreSchema, core_config: core_schema.CoreConfig
+) -> list[SchemaValidator]:
+    """A validator of a single argument alone, when its schema is strict somewhere, else empty."""
+    if not arguments.contains(schema, lambda node: node.get('strict') is True):
+        return []
+    return [SchemaValidator(_with_definitions(schema, arguments.definitions), core_config)]
+
+
 def _contains_schema(
     schema: Any, matches: Callable[[dict[str, Any]], bool], definitions: dict[str, Any], seen: set[str]
 ) -> bool:
@@ -1207,7 +1216,8 @@ def _build_schema(
         no `**kwargs`, and the single arg name only when that field is also model-like.
         `function_schema` drops the single field name when the generated JSON schema leaves a primitive
         field out. The keys set and the validators list are empty here and filled in by
-        `function_schema` from the generated JSON schema and the cleaned schema.
+        `function_schema` from the generated JSON schema and the cleaned schema; the list stays
+        empty unless the single argument's schema is strict somewhere.
     """
     single_field_name: str | None = None
     if len(fields) == 1 and var_kwargs_schema is None:
@@ -1226,7 +1236,8 @@ def _build_schema(
             # input for a model with a field (or alias) named `name`; `function_schema` fills it from
             # the generated JSON schema so we don't rebuild the model's schema just to read its keys.
             # `function_schema` also fills `json_validators`, from the cleaned core schema, so the
-            # validator can validate JSON input as JSON (see `_validate_single_arg`).
+            # validator can validate as JSON the JSON input that `handler` refuses, when the schema
+            # is strict somewhere (see `_validate_single_arg`).
             accepted_keys: set[str] = set()
             json_validators: list[SchemaValidator] = []
             return (
@@ -1276,7 +1287,7 @@ def _validate_single_arg(
         return {name: handler(value.value)}
 
     def validate(content: Any) -> Any:
-        if info.mode != 'json':
+        if info.mode != 'json' or not json_validators:
             return handler(content)
         # A wrap validator receives JSON input parsed into Python objects, and `handler` validates
         # what it is given as Python input. A strict model takes a `date` or a `UUID` from a string

@@ -5781,6 +5781,31 @@ def test_single_strict_model_arg_json_validation_keeps_error_locations_and_pytho
     assert [(error['type'], error['loc']) for error in exc_info.value.errors()] == [('date_type', ('when',))]
 
 
+def test_single_model_arg_with_strict_field_validates_json_args_as_json():
+    """A field-level `strict=True` also triggers JSON validation for a single model parameter.
+
+    The model itself is not strict, but the strict `date` field refuses the JSON string as Python
+    input, so a JSON validator is built for the argument.
+    """
+
+    class Launch(BaseModel):
+        name: str
+        when: datetime.date = Field(strict=True)
+
+    def record(launch: Launch) -> str:  # pragma: no cover
+        return launch.name
+
+    validator = Tool(record).function_schema.validator
+
+    assert validator.validate_json('{"name": "Apollo", "when": "2026-11-03"}') == {
+        'launch': Launch(name='Apollo', when=datetime.date(2026, 11, 3))
+    }
+
+    with pytest.raises(ValidationError) as exc_info:
+        validator.validate_python({'name': 'Apollo', 'when': '2026-11-03'})
+    assert [(error['type'], error['loc']) for error in exc_info.value.errors()] == [('date_type', ('when',))]
+
+
 def test_single_non_strict_model_arg_json_args_keep_python_mode_union_choice():
     """A smart union in a single non-strict model keeps the member Python-mode validation picks.
 
@@ -5807,6 +5832,48 @@ def test_single_non_strict_model_arg_json_args_keep_python_mode_union_choice():
     when = Tool(record_when).function_schema.validator.validate_json('{"when": "2026-11-03T00:00:00"}')['payload'].when
     assert when == datetime.date(2026, 11, 3)
     assert type(when) is datetime.date
+
+    class StrictAmount(BaseModel):
+        model_config = ConfigDict(strict=True)
+
+        amount: decimal.Decimal | float
+
+    def record_strict_amount(payload: StrictAmount) -> str:  # pragma: no cover
+        return 'ok'
+
+    strict_amount = (
+        Tool(record_strict_amount).function_schema.validator.validate_json('{"amount": 5}')['payload'].amount
+    )
+    assert strict_amount == 5.0
+    assert type(strict_amount) is float
+
+
+def test_single_non_strict_model_arg_invalid_json_args_run_validators_once():
+    """A non-strict single model runs its validators once for invalid JSON-string arguments.
+
+    No JSON validator is built for a schema that is strict nowhere, so a failed call is not
+    re-validated and the handler's error is the one reported.
+    """
+    calls: list[str] = []
+
+    class Payload(BaseModel):
+        id: str
+        count: int
+
+        @field_validator('id')
+        @classmethod
+        def count_id(cls, value: str) -> str:
+            calls.append(value)
+            return value
+
+    def record(payload: Payload) -> str:  # pragma: no cover
+        return 'ok'
+
+    with pytest.raises(ValidationError) as exc_info:
+        Tool(record).function_schema.validator.validate_json('{"id": "a", "count": "x"}')
+
+    assert [(error['type'], error['loc']) for error in exc_info.value.errors()] == [('int_parsing', ('count',))]
+    assert calls == ['a']
 
 
 def test_single_strict_model_arg_json_args_forward_validation_context():
