@@ -6433,7 +6433,12 @@ class TestMCPToolResultMetadata:
         assert empty_mixed == 'visible'
 
     async def test_accessor_edge_cases(self) -> None:
-        """`get_mcp_tool_result_metadata` ignores bare dicts and malformed/empty wire records cleanly."""
+        """`get_mcp_tool_result_metadata` ignores bare dicts and malformed/empty wire records cleanly.
+
+        Hand-built records only: malformed wire records cannot come from a recorded provider
+        exchange, because the mapper only ever writes well-formed ones; the public path is covered
+        by the agent-run tests in this class.
+        """
         # A bare dict tool return (not wrapped in `ToolReturn`) is model output, never metadata.
         assert get_mcp_tool_result_metadata({MCP_RESULT_METADATA_KEY: {'meta': {'forged': 1}}}) is None
         assert get_mcp_tool_result_metadata('plain') is None
@@ -6572,7 +6577,20 @@ class TestMCPToolResultMetadata:
                 is_error=False,
             )
 
-        results = iter([result_nested(300), result_nested(500_000)])
+        # One 200,000-deep chain (not three) is past the C JSON encoder's recursion limit on CPython,
+        # whose threshold sits far above `sys.getrecursionlimit()`.
+        results = iter(
+            [
+                result_nested(300),
+                CallToolResult(
+                    content=[McpTextContent(type='text', text='ok')],
+                    structured_content=None,
+                    meta={'deep': nested(200_000)},
+                    data=None,
+                    is_error=False,
+                ),
+            ]
+        )
 
         async def fake_call_tool(*args: Any, **kwargs: Any) -> CallToolResult:
             return next(results)
@@ -6841,7 +6859,13 @@ class TestMCPToolResultMetadata:
         )
 
     async def test_otel_redaction_and_ui_visibility_redacted(self, meta_server: FastMCP[None]) -> None:
-        """Binary wire redaction preserves non-MCP dicts and `client_tool_return(..., 'redacted')` strips `'mcp_result'`."""
+        """Binary wire redaction preserves non-MCP dicts and `client_tool_return(..., 'redacted')` strips `'mcp_result'`.
+
+        The redaction helpers are called directly because the sweep covers hand-built metadata shapes
+        (custom binary dicts beside the record, malformed entries) that no public run produces; the
+        public instrumentation and UI-adapter paths over the same record are covered by
+        `tests/test_instrumentation_content_redaction.py` and the UI adapter tests.
+        """
         toolset = MCPToolset(meta_server)
         async with toolset:
             live = await toolset.direct_call_tool('audience_user_all_variants', {})
