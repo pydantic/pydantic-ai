@@ -17,7 +17,7 @@ from pydantic_ai._agent_graph import AgentNode, SetFinalResult
 from pydantic_ai._enqueue import resumes_suspended_response
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, WrapRunHandler, durable_operation, on_event
 from pydantic_ai.exceptions import ModelRetry, UserError
-from pydantic_ai.messages import EnqueuedMessagesEvent, ModelMessage, ModelRequest, ModelResponse
+from pydantic_ai.messages import EnqueuedMessagesEvent, ModelMessage, ModelRequest
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset, ToolsetTool
@@ -511,6 +511,9 @@ class Peers(AbstractCapability[AgentDepsT]):
             await self._acknowledge_batch(ctx, address, ctx.run_id, to_ack, state.claim_token)
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
+        # Resolve and cache the run's address once in hook code so resumed parallel tool calls
+        # (e.g. two concurrent `list_peers` calls before the first model request) only read it.
+        self._resolve_address(ctx)
         run_exc: BaseException | None = None
         try:
             return await handler()
@@ -544,12 +547,6 @@ class Peers(AbstractCapability[AgentDepsT]):
         if not resumes_suspended_response(request_context):
             await self._take(ctx, phase='before', attempt=request_context.attempt)
         return request_context
-
-    async def after_model_request(
-        self, ctx: RunContext[AgentDepsT], *, request_context: ModelRequestContext, response: ModelResponse
-    ) -> ModelResponse:
-        # Acknowledgements run in `after_node_run` once every capability's `after_model_request` has accepted the response.
-        return response
 
     async def after_node_run(
         self,

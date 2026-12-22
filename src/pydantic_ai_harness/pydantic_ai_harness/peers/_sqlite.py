@@ -88,6 +88,10 @@ CREATE TABLE IF NOT EXISTS peer_take_batches (
     created_at TEXT NOT NULL,
     PRIMARY KEY (recipient, run_id, read_key)
 );
+CREATE TABLE IF NOT EXISTS peer_counters (
+    name TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
 """
 
 
@@ -220,7 +224,9 @@ class SqlitePeerNetwork:
     directories), uses atomic `BEGIN IMMEDIATE` transactions, keyed take batches for crash
     recovery, monotonic epoch fencing on `acknowledge` and `release`, automatic `claim_ttl_seconds`
     claim reaping for crashed workers, and scrubs acknowledged message bodies while keeping a
-    bounded dedup window (`max_pending * 4` recent IDs per recipient).
+    bounded dedup window (`max_pending * 4` recent IDs per recipient). Once an unregistered address
+    is unclaimed and has no pending messages, its address row, batch rows, and acknowledged message
+    rows are deleted so dynamic per-conversation addresses stay bounded on disk.
 
     `claim_ttl_seconds` defaults to `300.0` seconds (5 minutes) and is refreshed on `take()`. If a
     durable run can suspend for longer than `claim_ttl_seconds` (for example waiting hours on an
@@ -492,6 +498,7 @@ class SqlitePeerNetwork:
                 (address,),
             )
             conn.execute('DELETE FROM peer_take_batches WHERE recipient = ?', (address,))
+            self._prune_idle_unregistered_locked(conn, address)
 
     async def list_pending(self, address: str) -> list[PeerMessage]:
         """Undelivered messages waiting for `address`, oldest first."""
@@ -524,6 +531,23 @@ class SqlitePeerNetwork:
             (address, address, self._max_pending * 4),
         )
 
+    def _prune_idle_unregistered_locked(self, conn: sqlite3.Connection, address: str) -> None:
+        row = conn.execute(
+            'SELECT registered, owner_run_id FROM peer_addresses WHERE address = ?',
+            (address,),
+        ).fetchone()
+        if row is None or int(row['registered']) or row['owner_run_id'] is not None:
+            return
+        pending = conn.execute(
+            'SELECT 1 FROM peer_messages WHERE recipient = ? AND acked_at IS NULL LIMIT 1',
+            (address,),
+        ).fetchone()
+        if pending is not None:
+            return
+        conn.execute('DELETE FROM peer_take_batches WHERE recipient = ?', (address,))
+        conn.execute('DELETE FROM peer_messages WHERE recipient = ?', (address,))
+        conn.execute('DELETE FROM peer_addresses WHERE address = ?', (address,))
+
     def _clear_sync(self, address: str) -> int:
         now = datetime.now(UTC).isoformat()
         with self._transaction() as conn:
@@ -536,6 +560,7 @@ class SqlitePeerNetwork:
                 (now, address),
             )
             self._prune_acked_locked(conn, address)
+            self._prune_idle_unregistered_locked(conn, address)
             return cur.rowcount
 
     async def deliver(
@@ -570,7 +595,7 @@ class SqlitePeerNetwork:
                 'INSERT OR IGNORE INTO peer_addresses (address, handle, registered) VALUES (?, ?, 0)',
                 (recipient, recipient),
             )
-            return self._insert_message_locked(
+            delivery = self._insert_message_locked(
                 conn,
                 recipient=recipient,
                 msg_id=msg_id,
@@ -579,6 +604,9 @@ class SqlitePeerNetwork:
                 sent_at=sent_at,
                 reply_to=reply_to,
             )
+            if delivery.status == 'refused':
+                self._prune_idle_unregistered_locked(conn, recipient)
+            return delivery
 
     def _insert_message_locked(
         self,
@@ -742,10 +770,17 @@ class SqlitePeerNetwork:
                 (address,),
             )
             conn.execute('DELETE FROM peer_take_batches WHERE recipient = ?', (address,))
+            self._prune_idle_unregistered_locked(conn, address)
             owner = None
 
         if owner is None:
-            epoch += 1
+            conn.execute(
+                """
+                INSERT INTO peer_counters (name, value) VALUES ('epoch', 1)
+                ON CONFLICT(name) DO UPDATE SET value = value + 1
+                """
+            )
+            epoch = int(conn.execute("SELECT value FROM peer_counters WHERE name = 'epoch'").fetchone()[0])
             conn.execute(
                 'UPDATE peer_addresses SET owner_run_id = ?, owner_epoch = ?, claimed_at = ? WHERE address = ?',
                 (run_id, epoch, now, address),
@@ -862,3 +897,4 @@ class SqlitePeerNetwork:
                 'UPDATE peer_addresses SET owner_run_id = NULL, claimed_at = NULL WHERE address = ?',
                 (address,),
             )
+            self._prune_idle_unregistered_locked(conn, address)

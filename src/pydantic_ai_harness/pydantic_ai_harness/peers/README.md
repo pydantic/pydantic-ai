@@ -83,6 +83,8 @@ assistant = Agent(
 
 Without `allow_discover` and `allow_send`, every registered address on `InMemoryPeerNetwork` or `SqlitePeerNetwork` can discover and message every other registered address. Always pass both callbacks whenever one network is shared across tenants. Because dynamic addresses are only known per run, `Peers` does not pre-register them when the agent is built. Call `await network.register(addr, ...)` to make a conversation discoverable in `list_peers` and reachable via `send_message`, or call `await network.deliver(...)` to queue host-delivered messages directly to an unregistered address.
 
+Both built-in networks keep deduplication history (`max_pending * 4` recent acknowledged IDs per recipient) while an address is registered, holds an active run claim, or has pending messages. Once an unregistered address is unclaimed and has no pending messages, its mailbox and deduplication history are reclaimed (and its rows deleted on disk in `SqlitePeerNetwork`), so dynamic per-conversation addresses do not grow memory or disk without bound. Keep an address registered if you need deduplication to outlive idle gaps.
+
 For receive-only agents that accept messages delivered by the host (for example from Slack, a webhook, or a CLI) without giving the model peer tools, pass `tools=()`. The host writes incoming messages with `await network.deliver(...)`, and `Peers` delivers them into the run as untrusted `PeerMessagePart` items without adding peer tools or extra instructions. You can also expose a subset of `PEER_TOOL_NAMES`, such as `tools=['list_peers']` or `tools=['send_message']`.
 
 ## Multi-process and custom networks

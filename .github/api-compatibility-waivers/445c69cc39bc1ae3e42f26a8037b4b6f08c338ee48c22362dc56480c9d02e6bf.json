@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "`Peers` no longer overrides `after_model_request`: inbox acknowledgements now run in `after_node_run` once all `after_model_request` hooks have accepted the response. `Peers.after_model_request` still exists, inherited from `AbstractCapability` with the same signature, so no caller breaks.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19261"
+}

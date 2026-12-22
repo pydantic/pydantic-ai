@@ -343,6 +343,106 @@ class TestPeerNetworkConformance:
         assert _peer_texts(r_acme.all_messages()) == ['u1:ACME_SECRET']
         assert _peer_texts(r_beta.all_messages()) == ['u2:BETA_SECRET']
 
+    async def test_resumed_parallel_list_peers_calls_do_not_conflict(self, kind: str, tmp_path: Path) -> None:
+        net = _make_network(kind, tmp_path)
+        await net.register('alice', handle='alice', title='Peer A')
+        await net.register('bob', handle='bob', title='Peer B')
+
+        agent = Agent(
+            FunctionModel(
+                lambda m, i: ModelResponse(parts=[TextPart('done')]),
+                stream_function=_stream_fn(lambda m, i: ModelResponse(parts=[TextPart('done')])),
+            ),
+            deps_type=str,
+            capabilities=[Peers(net, address=lambda ctx: f'{ctx.deps}:{ctx.conversation_id}')],
+        )
+        # History ending in a ModelResponse with two parallel list_peers tool calls executes tools before
+        # any before_model_request hook runs.
+        resumed_history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('check peers')]),
+            ModelResponse(
+                parts=[
+                    ToolCallPart('list_peers', {'query': 'Peer A'}, tool_call_id='tc-1'),
+                    ToolCallPart('list_peers', {'query': 'Peer B'}, tool_call_id='tc-2'),
+                ]
+            ),
+        ]
+        res = await agent.run(message_history=resumed_history, deps='org1', conversation_id='c1')
+        assert res.output == 'done'
+        tool_returns = [
+            str(part.content)
+            for msg in res.new_messages()
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert len(tool_returns) == 2
+        assert any('alice' in content for content in tool_returns)
+        assert any('bob' in content for content in tool_returns)
+
+    async def test_dynamic_unregistered_addresses_reclaim_storage_when_idle(self, kind: str, tmp_path: Path) -> None:
+        net = _make_network(kind, tmp_path, max_pending=2, max_message_bytes=32)
+
+        def ok_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('ok')])
+
+        agent = Agent(
+            FunctionModel(ok_model, stream_function=_stream_fn(ok_model)),
+            deps_type=str,
+            capabilities=[Peers(net, address=lambda ctx: f'{ctx.deps}:{ctx.conversation_id}', tools=())],
+        )
+
+        # Many dynamic unregistered conversations run and finish cleanly.
+        for idx in range(25):
+            addr = f'tenant:{idx}'
+            await net.deliver(
+                sender=PeerSender(id='host', handle='host'),
+                recipient=addr,
+                text=f'msg-{idx}',
+                idempotency_key=f'k-{idx}',
+            )
+            res = await agent.run('go', deps='tenant', conversation_id=str(idx))
+            assert _peer_texts(res.all_messages()) == [f'host:msg-{idx}']
+
+        # Refused delivery to a brand-new unregistered address leaves no mailbox behind either.
+        refused = await net.deliver(
+            sender=PeerSender(id='host', handle='host'),
+            recipient='tenant:oversized',
+            text='x' * 64,
+            idempotency_key='k-over',
+        )
+        assert refused.status == 'refused' and refused.reason == 'too long'
+
+        # Unregistering an address with pending messages keeps them until cleared, then reclaims everything.
+        await net.register('temp-reg')
+        await net.deliver(
+            sender=PeerSender(id='host', handle='host'),
+            recipient='temp-reg',
+            text='keep-until-cleared',
+            idempotency_key='k-temp',
+        )
+        await net.unregister('temp-reg')
+        assert [m.text for m in await net.list_pending('temp-reg')] == ['keep-until-cleared']
+        assert await net.clear_pending('temp-reg') == 1
+
+        if isinstance(net, SqlitePeerNetwork):
+            with closing(sqlite3.connect(net.path)) as conn:
+                addr_count = int(conn.execute('SELECT COUNT(*) FROM peer_addresses').fetchone()[0])
+                msg_count = int(conn.execute('SELECT COUNT(*) FROM peer_messages').fetchone()[0])
+                batch_count = int(conn.execute('SELECT COUNT(*) FROM peer_take_batches').fetchone()[0])
+            assert (addr_count, msg_count, batch_count) == (0, 0, 0)
+
+        # Re-delivering an old idempotency key to a reclaimed unregistered address is queued again,
+        # confirming its dedup history was reclaimed rather than retained unboundedly.
+        requeued = await net.deliver(
+            sender=PeerSender(id='host', handle='host'),
+            recipient='tenant:0',
+            text='msg-0',
+            idempotency_key='k-0',
+        )
+        assert requeued.status == 'queued'
+        assert await net.clear_pending('tenant:0') == 1
+
     async def test_receive_only_and_tool_subset_selection(self, kind: str, tmp_path: Path) -> None:
         net = _make_network(kind, tmp_path)
         await net.deliver(
@@ -1149,7 +1249,7 @@ async def test_sqlite_explicit_registration_custom_network_dispatch_and_bounded_
         assert pruned_old.status == 'queued'
         assert await bounded.clear_pending('reg-tenant') == 1
 
-        # Reclaiming an idle unregistered mailbox preserves dedup history and advances the fencing epoch
+        # Reclaiming an idle unregistered mailbox drops its dedup history while keeping fencing epochs monotonic
         await bounded.deliver(
             sender=PeerSender(id='s', handle='s'), recipient='ephemeral', text='once', idempotency_key='eph-1'
         )
@@ -1157,12 +1257,14 @@ async def test_sqlite_explicit_registration_custom_network_dispatch_and_bounded_
         b_old = await ep_eph.take('same-run', read_key='1')
         assert [m.text for m in b_old.messages] == ['once']
         await ep_eph.acknowledge('same-run', [m.id for m in b_old.messages], claim_token=b_old.claim_token)
-        await ep_eph.release('same-run', claim_token=b_old.claim_token)
-        dup_after_prune = await bounded.deliver(
+        # While the claim is still active, retrying the same idempotency key is deduplicated.
+        dup_while_live = await bounded.deliver(
             sender=PeerSender(id='s', handle='s'), recipient='ephemeral', text='once', idempotency_key='eph-1'
         )
-        assert dup_after_prune.status == 'delivered'
+        assert dup_while_live.status == 'delivered'
         assert await bounded.list_pending('ephemeral') == []
+        await ep_eph.release('same-run', claim_token=b_old.claim_token)
+        # After release with no pending messages, reclaiming and re-taking still advances the fencing epoch.
         b_new = await ep_eph.take('same-run', read_key='1')
         assert b_new.claim_token != b_old.claim_token
         await ep_eph.release('same-run', claim_token=b_old.claim_token)
