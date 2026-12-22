@@ -1227,19 +1227,21 @@ class TestPeers:
     ) -> None:
         # It misses `wrap_run`, but claims the mailbox at the request after the load, and `on_deactivate` releases it.
         calls = _record_endpoint_calls(monkeypatch)
-        peers = Peers[None](InMemoryPeerNetwork(), defer_loading=True, description='Message other sessions.')
+        network = InMemoryPeerNetwork()
+        peers = Peers[None](network, defer_loading=True, description='Message other sessions.')
         agent = Agent(
             tool_model('load_capability', {'id': 'peers'}), name='receiver', deps_type=type(None), capabilities=[peers]
         )
         assert (await agent.run('work')).output == 'done'
         assert calls[-1] == 'release' and calls.count('release') == 1 and 'take' in calls
+        assert await _mailbox_is_free(network)
 
     @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
     async def test_unloading_a_copy_loaded_mid_run_releases_its_mailbox_then(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         calls = _record_endpoint_calls(monkeypatch)
-        at_check: list[list[str]] = []
+        at_check: list[tuple[list[str], bool]] = []
         script = [
             ToolCallPart('load_capability', {'id': 'peers'}, tool_call_id='load'),
             ToolCallPart('stop_messaging', {}, tool_call_id='stop'),
@@ -1256,7 +1258,8 @@ class TestPeers:
             else:
                 yield 'done'
 
-        peers = Peers[None](InMemoryPeerNetwork(), defer_loading=True, description='Message other sessions.')
+        network = InMemoryPeerNetwork()
+        peers = Peers[None](network, defer_loading=True, description='Message other sessions.')
         agent = Agent(
             FunctionModel(stream_function=stream), name='receiver', deps_type=type(None), capabilities=[peers]
         )
@@ -1267,14 +1270,15 @@ class TestPeers:
             return 'unloaded'
 
         @agent.tool_plain
-        def check() -> str:
-            at_check.append(list(calls))
+        async def check() -> str:
+            seen = list(calls)
+            at_check.append((seen, await _mailbox_is_free(network)))
             return 'checked'
 
         assert (await agent.run('work')).output == 'done'
-        # Released at the step after the unload, not again when the run ends.
-        [seen] = at_check
-        assert seen[-1] == 'release' and calls.count('release') == 1
+        # Released at the step after the unload, while the run goes on, and not again when the run ends.
+        [(seen, free)] = at_check
+        assert seen[-1] == 'release' and free and calls.count('release') == 1
 
     @pytest.mark.parametrize('deferred', [True, False], ids=['deferred', 'always-on'])
     async def test_the_release_patch_is_asked_as_the_run_starts_only_for_a_deferred_copy(
@@ -1337,7 +1341,8 @@ class TestPeers:
             else:
                 yield 'done'
 
-        peers = Peers[None](InMemoryPeerNetwork(), defer_loading=True, description='Message other sessions.')
+        network = InMemoryPeerNetwork()
+        peers = Peers[None](network, defer_loading=True, description='Message other sessions.')
         agent = Agent(
             FunctionModel(stream_function=stream), name='receiver', deps_type=type(None), capabilities=[peers]
         )
@@ -1355,6 +1360,8 @@ class TestPeers:
         else:
             assert (await agent.run('work')).output == 'done'
         assert calls.count('release') == (1 if patched else 0)
+        # An older recorded run keeps the claim, for `claim_ttl_seconds` to reap.
+        assert await _mailbox_is_free(network) == patched
 
     async def test_network_address_and_handle_errors(self) -> None:
         network = InMemoryPeerNetwork()
@@ -1433,6 +1440,12 @@ class TestPeers:
             Peers(network=network, max_listed=limit)  # pyright: ignore[reportDeprecated]
         with pytest.raises(UserError, match='positive'):
             Peers(network=network, max_message_bytes=limit)  # pyright: ignore[reportDeprecated]
+
+
+async def _mailbox_is_free(network: InMemoryPeerNetwork, address: str = 'receiver') -> bool:
+    """Whether another run can claim `address`'s mailbox, so the run that claimed it last released it."""
+    batch = await network.endpoint(address).take('another-run', read_key='check')
+    return batch.claim_token is not None
 
 
 @dataclass
