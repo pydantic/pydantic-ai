@@ -144,6 +144,20 @@ class TestReportStaleFiles:
         # Unchanged on the fourth request, so nothing is added; the re-read on the fifth withdraws it.
         assert _notices(result.all_messages()) == [[], [], [f'{CHANGED}\n- `config.py`'], [], [None]]
 
+    async def test_changed_file_restored_to_what_was_read_is_withdrawn(self, tmp_path: Path) -> None:
+        """A file put back as the model last saw it is fresh again, without the model reading it."""
+        config = tmp_path / 'config.py'
+        config.write_text('A = 1\n')
+        agent = _agent(
+            tmp_path,
+            (None, _read('config.py')),
+            (lambda: config.write_text('A = 2\n'), _LIST),
+            (lambda: config.write_text('A = 1\n'), _LIST),
+            (None, 'done'),
+        )
+        result = await agent.run('go')
+        assert _notices(result.all_messages()) == [[], [], [f'{CHANGED}\n- `config.py`'], [None]]
+
     async def test_own_writes_and_edits_are_not_reported(self, tmp_path: Path) -> None:
         (tmp_path / 'notes.md').write_text('Sunny.\n')
         agent = _agent(
