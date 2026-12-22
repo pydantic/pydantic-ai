@@ -5535,6 +5535,7 @@ class TestLoadedMidRun:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             result = await parent.run('Go.')
 
-        # As before a copy loaded mid-run could be set up: it opens no owner, so the delegation runs in the foreground.
-        assert result.output.endswith('(ok):\ndurable output')
+        # As before a copy loaded mid-run could be set up: it opens no owner, so the delegation runs in the foreground
+        # and returns the child's output as it is, not a task's report.
+        assert result.output == 'durable output'
         assert not recorder.of(TaskAssignedEvent)
