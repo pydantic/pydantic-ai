@@ -5819,6 +5819,30 @@ def _register_reserved_and_ui_meta_tools(server: FastMCP[None]) -> None:
         )
 
     @server.tool()
+    async def reserved_block_meta_only() -> FastMCPToolResult:
+        return FastMCPToolResult(
+            content=[
+                McpTextContent(
+                    type='text',
+                    text='bare',
+                    _meta={'io.modelcontextprotocol/related-task': {'taskId': 't1'}, 'fastmcp': {'x': 1}},
+                )
+            ]
+        )
+
+    @server.tool()
+    async def mixed_block_meta() -> FastMCPToolResult:
+        return FastMCPToolResult(
+            content=[
+                McpTextContent(
+                    type='text',
+                    text='tagged',
+                    _meta={'io.modelcontextprotocol/related-task': {'taskId': 't1'}, 'app-key': 'kept'},
+                )
+            ]
+        )
+
+    @server.tool()
     async def big_int_meta() -> FastMCPToolResult:
         return FastMCPToolResult(content=[McpTextContent(type='text', text='VISIBLE')], meta={'n': 10**5000})
 
@@ -6448,6 +6472,19 @@ class TestMCPToolResultMetadata:
         ):
             reloaded_part = next(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
             assert get_mcp_tool_result_metadata(reloaded_part) == expected
+
+    async def test_reserved_block_meta_keys_are_ignored(self, meta_server: FastMCP[None]) -> None:
+        """Per-block protocol-reserved and `'fastmcp'` `_meta` keys do not wrap a plain result in `ToolReturn`."""
+        toolset = MCPToolset(meta_server)
+        async with toolset:
+            assert await toolset.direct_call_tool('reserved_block_meta_only', {}) == 'bare'
+            mixed = await toolset.direct_call_tool('mixed_block_meta', {})
+
+        assert get_mcp_tool_result_metadata(mixed) == MCPToolResultMetadata(
+            content_meta=(MCPContentMeta(index=0, assistant_index=0, type='text', meta={'app-key': 'kept'}),)
+        )
+        assert isinstance(mixed, ToolReturn)
+        assert mixed.return_value == 'tagged'
 
     async def test_big_int_meta_is_dropped_and_run_succeeds(self, meta_server: FastMCP[None]) -> None:
         """An `_meta` int past the int-to-str digit limit drops the record; the run still succeeds."""

@@ -2101,8 +2101,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             toolset_id=self._explicit_id,
         )
         if isinstance(return_value, messages.ToolReturn):
-            assert _utils.is_str_dict(return_value.metadata)
-            return replace(return_value, metadata={**return_value.metadata, MCP_APP_METADATA_KEY: app})
+            base = dict(return_value.metadata) if isinstance(return_value.metadata, Mapping) else {}
+            return replace(return_value, metadata={**base, MCP_APP_METADATA_KEY: app})
         return messages.ToolReturn(return_value=return_value, metadata={MCP_APP_METADATA_KEY: app})
 
     async def list_prompts(self) -> list[Prompt]:
@@ -2774,12 +2774,39 @@ def _is_ignored_result_meta_key(key: str) -> bool:
     return len(labels) >= 2 and labels[1] in {'modelcontextprotocol', 'mcp'}
 
 
+def _application_meta(meta: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """`meta` without protocol-reserved or FastMCP-internal keys, or `None` when nothing application-level remains."""
+    if not meta:
+        return None
+    return {key: value for key, value in meta.items() if not _is_ignored_result_meta_key(key)} or None
+
+
+def _without_ignored_meta_keys(container: dict[str, Any]) -> dict[str, Any]:
+    """`container` with ignored keys removed from its `_meta`, dropping `_meta` when nothing application-level remains."""
+    meta = container.get('_meta')
+    if not _utils.is_str_dict(meta):
+        return container
+    cleaned = _application_meta(meta)
+    if cleaned is not None:
+        return {**container, '_meta': cleaned}
+    return {key: value for key, value in container.items() if key != '_meta'}
+
+
+def _clean_user_block_wire(block: dict[str, Any]) -> dict[str, Any]:
+    """A user-only block in wire form with ignored `_meta` keys removed (including its resource's)."""
+    cleaned = _without_ignored_meta_keys(block)
+    resource = cleaned.get('resource')
+    if _utils.is_str_dict(resource):
+        cleaned = {**cleaned, 'resource': _without_ignored_meta_keys(resource)}
+    return cleaned
+
+
 def _build_mcp_content_meta_wire(
     index: int, assistant_index: int, part: mcp_types.ContentBlock
 ) -> MCPContentMetaWire | None:
     """Build a JSON-native per-block `_meta` wire entry for an assistant-visible MCP block, if any `_meta` exists."""
-    meta = part.meta or None
-    resource_meta = part.resource.meta or None if isinstance(part, mcp_types.EmbeddedResource) else None
+    meta = _application_meta(part.meta)
+    resource_meta = _application_meta(part.resource.meta) if isinstance(part, mcp_types.EmbeddedResource) else None
     if meta is None and resource_meta is None:
         return None
     entry: MCPContentMetaWire = {'index': index, 'assistant_index': assistant_index, 'type': part.type}
@@ -2867,7 +2894,7 @@ def _map_mcp_call_tool_result(result: CallToolResult) -> ToolResult:
     return_value = _select_mcp_return_value(result, assistant_parts)
 
     wire: MCPResultMetadataWire = {}
-    if result.meta and (cleaned := {k: v for k, v in result.meta.items() if not _is_ignored_result_meta_key(k)}):
+    if result.meta and (cleaned := _application_meta(result.meta)):
         wire['meta'] = cleaned
 
     content_meta = [
@@ -2881,7 +2908,9 @@ def _map_mcp_call_tool_result(result: CallToolResult) -> ToolResult:
     if indexed_user:
         wire['user_content'] = [
             # A Python-mode dump, as a JSON-mode one raises on values nested past pydantic-core's serialization limit.
-            MCPUserBlockWire(index=index, block=part.model_dump(by_alias=True, exclude_none=True))
+            MCPUserBlockWire(
+                index=index, block=_clean_user_block_wire(part.model_dump(by_alias=True, exclude_none=True))
+            )
             for index, part in indexed_user
         ]
 

@@ -9,6 +9,8 @@ from __future__ import annotations
 import importlib
 import json
 from collections.abc import AsyncIterator
+from dataclasses import replace
+from types import MappingProxyType
 from typing import Any, Literal, cast
 
 import httpx
@@ -16,6 +18,7 @@ import httpx2
 import pytest
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai._mcp_apps import MCP_APP_METADATA_KEY, MCP_RESULT_METADATA_KEY
 from pydantic_ai.capabilities import AbstractCapability, Instrumentation, ValidatedToolArgs, WrapToolExecuteHandler
 from pydantic_ai.messages import (
     ModelMessage,
@@ -477,6 +480,27 @@ async def test_app_data_with_process_tool_call(hooked_weather: MCPToolset[Any], 
         tools = await hooked_weather.get_tools(run_context)
         returned = await hooked_weather.call_tool('get_forecast', {'city': 'a'}, run_context, tools['get_forecast'])
     assert returned == expected
+
+
+async def test_app_data_with_non_dict_metadata_from_hook() -> None:
+    """A hook returning an equal `ToolReturn` whose metadata is not a plain dict still gets app data merged."""
+
+    async def hook(ctx: RunContext[Any], call_tool: CallToolFunc, name: str, args: dict[str, Any]) -> ToolResult:
+        result = await call_tool(name, args)
+        assert isinstance(result, ToolReturn)
+        metadata: dict[str, Any] = result.metadata
+        return replace(result, metadata=MappingProxyType(metadata))
+
+    toolset = MCPToolset(weather_server(), process_tool_call=hook)
+    run_context = forecast_run_context('a')
+    async with toolset:
+        tools = await toolset.get_tools(run_context)
+        returned = await toolset.call_tool('get_forecast', {'city': 'a'}, run_context, tools['get_forecast'])
+
+    assert isinstance(returned, ToolReturn)
+    metadata: dict[str, Any] = returned.metadata
+    assert MCP_APP_METADATA_KEY in metadata
+    assert MCP_RESULT_METADATA_KEY in metadata
 
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
