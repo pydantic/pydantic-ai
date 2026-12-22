@@ -215,8 +215,9 @@ When the tool finishes, the run enqueues a `BackgroundToolResultPart` (from
 
 Results of background calls the model made in the same response arrive in the order it made them: a call that
 finishes first waits for the ones made before it, so the history is the same however the calls' timing goes.
-A durable run recorded before this ordering, on an engine that replays the run's code, such as Temporal, keeps
-delivering each result as soon as it finishes when it replays, as its history expects.
+On Temporal, a run recorded before this ordering keeps delivering each result as soon as it finishes when it
+replays, as its history expects. Azure Durable Task can't tell such a run apart, so it would fail to replay:
+before upgrading, let its runs with background calls running at once finish, or cancel them.
 
 - **History and UI adapters:** Find follow-ups in history by `BackgroundToolResultPart`; its
   `tool_name`, `tool_call_id`, and `outcome` fields identify the call. The Vercel AI and AG-UI
