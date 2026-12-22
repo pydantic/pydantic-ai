@@ -1383,3 +1383,28 @@ async def test_on_deactivate_for_an_unload_mid_run_sees_no_run_error() -> None:
     with pytest.raises(LookupError, match='boom'):
         await agent.run('hi')
     assert capability.seen == [None]
+
+
+async def test_on_deactivate_sees_an_error_raised_while_the_run_ends() -> None:
+    """A `cancel` callback that fails while a successful run ends fails the run, and `on_deactivate` sees that error."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('start', {}, tool_call_id='start')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    capability = _SeesRunError()
+    agent = Agent(FunctionModel(respond), capabilities=[capability], deps_type=type(None))
+
+    def fail_to_cancel() -> None:
+        raise RuntimeError('process already gone')
+
+    @agent.tool
+    async def start(ctx: RunContext[None]) -> str:
+        ctx.in_flight.register(kind='test', name='job', id='job', on_end='cancel', cancel=fail_to_cancel)
+        return 'started'
+
+    with pytest.raises(RuntimeError, match='process already gone'):
+        await agent.run('hi')
+    [error] = capability.seen
+    assert isinstance(error, RuntimeError) and str(error) == 'process already gone'

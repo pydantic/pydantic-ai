@@ -6107,6 +6107,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
     ) -> None:
         """Stop the run's in-flight work and deactivate its capabilities, before `after_run` and the toolset's exit."""
         graph_deps = self.graph_deps
+        ending_error: BaseException | None = None
         try:
             try:
                 # In-flight work may still be using what `on_deactivate` releases, and the toolset, so it
@@ -6115,6 +6116,10 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             finally:
                 if agent_run.result is not None:
                     self.resolve_metadata(agent_run.ctx)
+        except BaseException as error:
+            # Raised while ending a run that hadn't failed, it's what the run fails with.
+            ending_error = error
+            raise
         finally:
             # Whether the run ended, failed or was cancelled. Not when a durable engine suspends it: the run isn't
             # over, and resumes in a later invocation, which deactivates its capabilities at its end.
@@ -6125,6 +6130,8 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                     # The node's own error, as `on_run_error` gets it, not what the graph's exit turned it into.
                     node_error = agent_run._node_error  # pyright: ignore[reportPrivateUsage]
                     teardown_ctx._run_error = node_error or run_error  # pyright: ignore[reportPrivateUsage]
+                else:
+                    teardown_ctx._run_error = ending_error  # pyright: ignore[reportPrivateUsage]
                 await _deactivate_recording_failure(teardown_ctx, run_error, deactivation_errors)
 
 
