@@ -177,11 +177,11 @@ def _edited_record_id(edit_sha: str, message_index: int, part_index: int) -> str
 
 
 def _is_request_scoped(part: object) -> bool:
-    return isinstance(part, CapabilityPart) and part.scope == 'request'
+    return isinstance(part, SystemPromptPart | CapabilityPart) and part.scope == 'request'
 
 
 def _strip_request_scoped_parts(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
-    """Drop ephemeral request-scoped capability parts (such as the per-turn meter) before writing `transcript.json`."""
+    """Drop request-scoped system prompts and capability parts, such as the meter, before writing `transcript.json`."""
     cleaned: list[ModelMessage] = []
     for message in messages:
         if not isinstance(message, ModelRequest):

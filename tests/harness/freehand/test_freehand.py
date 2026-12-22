@@ -561,6 +561,28 @@ class TestFreehandMeter:
         assert seen_instructions[0] is not None
         assert 'status meter' not in seen_instructions[0]
 
+    async def test_transcript_leaves_out_request_scoped_system_prompts(self, tmp_path: Path) -> None:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[_workspace_cap(tmp_path), Freehand(meter=False)])
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[SystemPromptPart('One-off nudge.', scope='request'), UserPromptPart('first')]),
+            ModelResponse(parts=[TextPart('reply')]),
+        ]
+        result = await agent.run('second', message_history=history)
+        assert result.output == 'done'
+
+        persisted = ModelMessagesTypeAdapter.validate_json(_find_transcript(tmp_path).read_bytes())
+        assert isinstance(persisted[0], ModelRequest)
+        assert [type(part) for part in persisted[0].parts] == [UserPromptPart]
+        assert not any(
+            isinstance(part, SystemPromptPart)
+            for message in persisted
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+        )
+
 
 class TestFreehandEditableTranscript:
     @pytest.mark.moves_cache_prefix(reason='Freehand lets the model intentionally rewrite earlier transcript entries.')
