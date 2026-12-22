@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 import anyio.to_thread
 
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits, durable_operation
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -142,6 +142,16 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
             await self._check_operator_path(ws, module, label='module file', fix=_MODULE_FIX)
         return await anyio.to_thread.run_sync(self.store.load_active, abandon_on_cancel=True)
 
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(replay_patches=(_CHECK_ON_ACTIVATE_PATCH,))
+
+    def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
+        # Asked as the run starts for a deferred copy only, so on pgtask a load after the run suspended finds the
+        # answer the first attempt recorded, rather than asking it first in a later attempt.
+        if patch_id != _CHECK_ON_ACTIVATE_PATCH:
+            return super()._needs_replay_patch(ctx, patch_id)
+        return self.defer_loading
+
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Refuse the run up front, rather than on the first tool call, when the workspace doesn't allow authoring."""
         await self._check_workspace(ctx.workspace)
@@ -152,9 +162,8 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
         That's when the model or code loads it, or as the run starts for one loaded in the history the run resumes
         from. The `UserError` fails the run. A copy that's always on is checked by `before_run` instead, before the
         run's toolsets are entered, and in the order a durable engine recorded it. A deferred copy in a run a durable
-        engine recorded before this replays without the check (see `_CHECK_ON_ACTIVATE_PATCH`), as does one loaded
-        after a wait on pgtask, where a patch first asked after the run suspended answers that way: the check before
-        each authoring tool call still refuses.
+        engine recorded before this replays without the check (see `_CHECK_ON_ACTIVATE_PATCH`, which a deferred copy
+        declares, so the run asks it as it starts): the check before each authoring tool call still refuses.
         """
         if self.defer_loading and await replay_patched(ctx, _CHECK_ON_ACTIVATE_PATCH):
             await self._check_workspace(ctx.workspace)

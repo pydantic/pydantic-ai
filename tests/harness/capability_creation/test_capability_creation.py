@@ -1622,6 +1622,32 @@ class TestDeferredLoading:
         assert [part.tool_name for part in loaded] == ['load_capability']
         assert not (tmp_path / 'ran').exists()
 
+    @pytest.mark.parametrize('defer_loading', [True, False], ids=['deferred', 'always-on'])
+    async def test_only_a_deferred_copy_asks_its_patch_as_the_run_starts(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defer_loading: bool
+    ) -> None:
+        # Asked before the first step, so on pgtask a load after the run suspended finds the first attempt's answer.
+        asked: list[str] = []
+
+        async def _patched(self: RunDurability, patch_id: str) -> bool:
+            asked.append(patch_id)
+            return True
+
+        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        asked_before_first_request: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            asked_before_first_request.extend(asked)
+            return ModelResponse(parts=[TextPart('done')])
+
+        creation = CapabilityCreation[Any](
+            directory=tmp_path / 'store', defer_loading=defer_loading, description='Author capabilities.'
+        )
+        await Agent(FunctionModel(respond), capabilities=[LocalWorkspace(tmp_path), creation]).run('go')
+
+        patch = 'pydantic_ai_harness:capability_creation_check_on_activate'
+        assert asked_before_first_request.count(patch) == asked.count(patch) == (1 if defer_loading else 0)
+
     async def test_refuses_at_the_load_before_any_authoring_tool_is_offered(self, tmp_path: Path) -> None:
         # `on_activate` refuses inside the `load_capability` call, so no load result or authoring call follows it.
         agent = Agent(
