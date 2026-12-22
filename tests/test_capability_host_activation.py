@@ -251,6 +251,15 @@ async def test_a_load_queued_while_calls_run_refuses_the_calls_that_have_not_sta
     returns = _returns(run.all_messages())
     assert returns['c1'] == 'First done.'
     assert _REFUSAL in str(returns['c2'])
+    refusal = next(
+        part
+        for message in run.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'c2'
+    )
+    # The call never reached the tool or its hooks, so it's recorded as unavailable, not as the tool's own retry.
+    assert refusal.retry is not None and refusal.retry.cause == 'unavailable_tool'
     assert returns['c3'] == 'Second done.'
     assert second_runs == ['ran']
     # Only the call made again ran under the guard, which the request that followed the refusal loaded.
