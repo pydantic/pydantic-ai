@@ -740,6 +740,125 @@ class TestSubAgentsTaskControl:
         assert seen[-1] == 'Focus on y.'
         assert instructions[-1].endswith(AGENT_TASK_INSTRUCTIONS)
 
+    async def test_message_task_reports_finished_when_child_queue_is_closed(self) -> None:
+        """Steering after the child's end-of-run drain closes its queue reports finished instead of sent."""
+        entered_after_run = anyio.Event()
+        release_after_run = anyio.Event()
+
+        class HoldAfterRun(AbstractCapability[object]):
+            async def after_run(
+                self, ctx: RunContext[object], *, result: AgentRunResult[object]
+            ) -> AgentRunResult[object]:
+                entered_after_run.set()
+                await release_after_run.wait()
+                return result
+
+        child = Agent(scripted(text('done')), capabilities=[HoldAfterRun()])
+
+        async def steer_during_after_run(messages: list[ModelMessage]) -> ModelResponse:
+            await entered_after_run.wait()
+            return call('message_task', task_id=task_id_in(tool_returns(messages)[-1]), message='Too late.')
+
+        def release(messages: list[ModelMessage]) -> ModelResponse:
+            release_after_run.set()
+            return text('Waiting.')
+
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='researcher', task='Work.', background=True),
+                steer_during_after_run,
+                release,
+                text('done'),
+            ),
+            capabilities=[controlled(researcher(child))],
+        )
+        with anyio.fail_after(WAIT):
+            result = await parent.run('Go.')
+        assert tool_returns(result.all_messages())[1].endswith('finished before the message reached it.')
+
+    async def test_accepted_steering_is_carried_into_resume_after_child_failure(self) -> None:
+        """Steering accepted before a resumable child fails is delivered when the child is resumed."""
+        gate = Gate()
+        attempts = 0
+        seen: list[str] = []
+
+        async def flaky_tool() -> str:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                await gate.pause()
+                raise RuntimeError('transient failure')
+            return 'ok'
+
+        def respond(messages: list[ModelMessage]) -> ModelResponse:
+            seen.extend(user_texts(messages))
+            if attempts == 0:
+                return call('flaky_tool')
+            return text('recovered')
+
+        child = Agent(scripted(respond, respond), tools=[flaky_tool])
+
+        async def steer(messages: list[ModelMessage]) -> ModelResponse:
+            await gate.entered.wait()
+            return call('message_task', task_id=task_id_in(tool_returns(messages)[-1]), message='Carry this over.')
+
+        def release(messages: list[ModelMessage]) -> ModelResponse:
+            gate.opened.set()
+            return text('Waiting.')
+
+        def resume(messages: list[ModelMessage]) -> ModelResponse:
+            task_id = task_id_in(tool_returns(messages)[0])
+            return call('delegate_task', agent_name='researcher', task='Try again.', resume=task_id)
+
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='researcher', task='Work.', background=True),
+                steer,
+                release,
+                resume,
+                echo_last_return,
+            ),
+            capabilities=[controlled(researcher(child))],
+        )
+        with anyio.fail_after(WAIT):
+            result = await parent.run('Go.')
+        assert tool_returns(result.all_messages())[1].startswith('Message sent to task ')
+        assert 'Carry this over.' in seen
+        assert result.output.endswith('(ok):\nrecovered')
+
+    async def test_accepted_steering_is_noted_in_failure_report_for_one_shot_child(self) -> None:
+        """Steering accepted before a non-resumable child fails is included in its failure report."""
+        gate = Gate()
+
+        async def failing_tool() -> str:
+            await gate.pause()
+            raise RuntimeError('boom')
+
+        child = Agent(scripted(call('failing_tool')), tools=[failing_tool])
+
+        async def steer(messages: list[ModelMessage]) -> ModelResponse:
+            await gate.entered.wait()
+            return call('message_task', task_id=task_id_in(tool_returns(messages)[-1]), message='Note this.')
+
+        def release(messages: list[ModelMessage]) -> ModelResponse:
+            gate.opened.set()
+            return text('Waiting.')
+
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='researcher', task='Work.', background=True),
+                steer,
+                release,
+                text('done'),
+            ),
+            capabilities=[controlled(SubAgent(child, name='researcher', resumable=False))],
+        )
+        with anyio.fail_after(WAIT):
+            result = await parent.run('Go.')
+        assert tool_returns(result.all_messages())[1].startswith('Message sent to task ')
+        reports = task_texts(result.all_messages())
+        assert any('Undelivered steering messages: Note this.' in report for report in reports)
+
     async def test_an_output_while_a_task_runs_is_refused_until_its_report_arrives(self) -> None:
         """The parent can't finish while a background task it started is running (#16679).
 
@@ -1913,6 +2032,84 @@ class TestRemoteSubAgents:
         assert seen[-1] == 'Hurry.'
         assert result.output.endswith('(ok):\nsecond')
         assert len(recorder.of(TaskResumedEvent)) == 1
+
+    async def test_remote_worker_retry_preserves_steering_from_failed_attempt(self) -> None:
+        """Steering sent during a failing remote attempt is re-queued on the retry attempt."""
+        transport = InMemoryTransport()
+        gate = Gate()
+        attempts = 0
+        seen: list[str] = []
+
+        async def flaky_tool() -> str:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                await gate.pause()
+                raise RuntimeError('worker glitch')
+            return 'ok'
+
+        def respond(messages: list[ModelMessage]) -> ModelResponse:
+            if attempts == 0:
+                return call('flaky_tool')
+            seen.extend(user_texts(messages))
+            return text('retried ok')
+
+        remote = Agent(scripted(respond, respond), name='remote', tools=[flaky_tool])
+        worker = SubAgentWorker(agents={'remote': remote}, transport=transport, deps=None, retries=1)
+
+        async def steer(messages: list[ModelMessage]) -> ModelResponse:
+            await gate.entered.wait()
+            return call('message_task', task_id=task_id_in(tool_returns(messages)[-1]), message='Keep this on retry.')
+
+        def release(messages: list[ModelMessage]) -> ModelResponse:
+            gate.opened.set()
+            return text('Waiting.')
+
+        parent, _ = remote_parent(
+            transport,
+            call('delegate_task', agent_name='remote', task='Work.', background=True),
+            steer,
+            release,
+            text('Done.'),
+        )
+        with anyio.fail_after(WAIT):
+            async with serving(worker):
+                result = await parent.run('Go.')
+        assert 'Keep this on retry.' in seen
+        assert any('retried ok' in report for report in task_texts(result.all_messages()))
+
+    async def test_remote_worker_failure_report_includes_undelivered_steering(self) -> None:
+        """When a remote worker fails without retrying, undelivered steering is noted in the failure report."""
+        transport = InMemoryTransport()
+        gate = Gate()
+
+        async def failing_tool() -> str:
+            await gate.pause()
+            raise RuntimeError('remote boom')
+
+        remote = Agent(scripted(call('failing_tool')), name='remote', tools=[failing_tool])
+        worker = SubAgentWorker(agents={'remote': remote}, transport=transport, deps=None, retries=0)
+
+        async def steer(messages: list[ModelMessage]) -> ModelResponse:
+            await gate.entered.wait()
+            return call('message_task', task_id=task_id_in(tool_returns(messages)[-1]), message='Lost on crash.')
+
+        def release(messages: list[ModelMessage]) -> ModelResponse:
+            gate.opened.set()
+            return text('Waiting.')
+
+        parent, _ = remote_parent(
+            transport,
+            call('delegate_task', agent_name='remote', task='Work.', background=True),
+            steer,
+            release,
+            text('Done.'),
+        )
+        with anyio.fail_after(WAIT):
+            async with serving(worker):
+                result = await parent.run('Go.')
+        reports = task_texts(result.all_messages())
+        assert any('Undelivered steering messages: Lost on crash.' in report for report in reports)
 
     async def test_check_task_on_a_remote_task_shows_no_activity(self) -> None:
         transport = InMemoryTransport()
@@ -4912,9 +5109,13 @@ class TestDelegationTasksConcurrency:
                     await delivered.wait()
             assert older == [] and newer[0].startswith('<pyai:data kind="subagents.task_output" ')
 
+            def accept_steer(part: ModelRequestPart) -> str:
+                steered.append(part)
+                return 'steered'
+
             async def steered_run(record: DelegationTask) -> str:
                 with owner.receiving(
-                    conversation_id='root', parent_id=record.id, enqueue=enqueue([]), steer=steered.append
+                    conversation_id='root', parent_id=record.id, enqueue=enqueue([]), steer=accept_steer
                 ):
                     inner = owner.receiving(
                         conversation_id='root', parent_id=record.id, enqueue=enqueue([]), steer=lambda part: None
@@ -4922,6 +5123,8 @@ class TestDelegationTasksConcurrency:
                     inner.__enter__()
                     inner.__exit__(None, None, None)
                     assert owner.steer(record.id, 'go on')
+                # After the receiver unregisters, steering before `_run` settles must return False (not queue to `_unsteered`).
+                assert not owner.steer(record.id, 'after unregister')
                 return 'done'
 
             receipt = await owner.delegate(

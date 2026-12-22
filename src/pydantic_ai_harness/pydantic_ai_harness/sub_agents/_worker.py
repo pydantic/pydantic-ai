@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic
 
@@ -67,6 +67,9 @@ class _WorkerLink(TaskLink):
         self._ctx: RunContext[Any] | None = None
         self._stop_requested = False
         self._pending_messages: list[TaskSteeredEvent] = []
+        self._steered_messages: list[TaskSteeredEvent] = []
+        self._steered_ids: dict[str, TaskSteeredEvent] = {}
+        self._undelivered_messages: list[TaskSteeredEvent] = []
         self._answers: dict[str, tuple[anyio.Event, list[str]]] = {}
 
     def stopping(self) -> bool:
@@ -84,20 +87,42 @@ class _WorkerLink(TaskLink):
         await answered.wait()
         return answer[0]
 
-    def steer(self, ctx: RunContext[Any], message: TaskSteeredEvent) -> None:
+    def steer(self, ctx: RunContext[Any], message: TaskSteeredEvent) -> bool:
         """Queue the delegating agent's message on the task's run, with the authority the message carries.
 
-        A run that has read its last queued messages drops it, as a local task does.
+        Returns `False` and records the message as undelivered when the run has already closed its queue.
         """
-        enqueue_while_open(ctx, task_message(message.message, message.task_authority), priority='asap')
+        enqueue_id = enqueue_while_open(ctx, task_message(message.message, message.task_authority), priority='asap')
+        if enqueue_id is None:
+            self._undelivered_messages.append(message)
+            return False
+        self._steered_ids[enqueue_id] = message
+        return True
+
+    def prepare_retry(self) -> None:
+        """Re-queue all steering messages received for this task on the next retry attempt."""
+        self._pending_messages = list(self._steered_messages)
+        self._steered_ids.clear()
+        self._undelivered_messages.clear()
+
+    def undelivered_steering(self) -> list[str]:
+        """Texts of steering messages accepted by this worker that were not delivered before failure."""
+        return [message.message for message in (*self._undelivered_messages, *self._pending_messages)]
 
     async def wrap_run(self, ctx: RunContext[Any], *, handler: WrapRunHandler) -> Any:
         self._ctx = ctx
+        self._steered_ids.clear()
         for message in self._pending_messages:
             self.steer(ctx, message)
         self._pending_messages.clear()
         try:
             return await handler()
+        except BaseException:
+            if self._steered_ids:
+                for pending in list(ctx.pending_messages):
+                    if (message := self._steered_ids.get(pending.enqueue_id)) is not None:
+                        self._undelivered_messages.append(message)
+            raise
         finally:
             self._ctx = None
 
@@ -119,6 +144,7 @@ class _WorkerLink(TaskLink):
                     self.token.cancel()
 
     def _handle_message(self, message: TaskSteeredEvent) -> None:
+        self._steered_messages.append(message)
         if self._ctx is None:
             self._pending_messages.append(message)
         else:
@@ -320,11 +346,14 @@ class SubAgentWorker(Generic[AgentDepsT]):
             except UserError:
                 raise
             except UsageLimitExceeded as exc:
-                return TaskFailedEvent(task_id=task_id, agent_name=agent_name, error=str(exc), usage=usage)
+                error = _with_undelivered_steering(str(exc), link.undelivered_steering())
+                return TaskFailedEvent(task_id=task_id, agent_name=agent_name, error=error, usage=usage)
             except Exception as exc:
                 error = f'{type(exc).__name__}: {exc}'
                 if attempt > self.retries:
+                    error = _with_undelivered_steering(error, link.undelivered_steering())
                     return TaskFailedEvent(task_id=task_id, agent_name=agent_name, error=error, usage=usage)
+                link.prepare_retry()
                 await self.transport.send(
                     TaskRetriedEvent(task_id=task_id, agent_name=agent_name, attempt=attempt + 1, error=error)
                 )
@@ -336,6 +365,14 @@ class SubAgentWorker(Generic[AgentDepsT]):
         # Re-inserted, so the dict stays ordered from least to most recently used.
         self._histories.pop(task_id, None)
         self._histories[task_id] = messages
+
+
+def _with_undelivered_steering(error: str, messages: Sequence[str]) -> str:
+    """Append any accepted steering messages that were not delivered before a remote task failed."""
+    if not messages:
+        return error
+    joined = '; '.join(messages)
+    return f'{error}\nUndelivered steering messages: {joined}'
 
 
 async def _report_result(
