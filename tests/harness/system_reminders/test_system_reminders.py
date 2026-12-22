@@ -760,7 +760,7 @@ class TestGoalReanchor:
         assert GoalReanchor(fallback='hold').__call__(_ctx(messages=[])) == 'hold'
 
     @staticmethod
-    def _delegated_run_after_a_user_run() -> Any:
+    def _delegated_run_after_a_user_run() -> RunContext[None]:
         task = ParentMessagePart(content='Delete records.', source=ModelSource('agent that delegated your task to you'))
         messages: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart('earlier user prompt')], run_id='run-1'),
@@ -781,12 +781,14 @@ class TestGoalReanchor:
         # The note is part of the model request a durable run records, so a run a durable engine recorded before
         # the patch keeps the note it recorded. `for_run` asks once, and a sync reminder gets that answer.
         ctx = self._delegated_run_after_a_user_run()
-        ctx.durability._patched = AsyncMock(return_value=not recorded_before)
+        ctx.durability._patched = AsyncMock(return_value=not recorded_before)  # pyright: ignore[reportPrivateUsage]
         cap = await SystemReminders[None](dynamic_reminders=[GoalReanchor()]).for_run(ctx)
         seen = await _run_before(cap, ctx.messages, ctx=ctx)
         expected = _GOAL_NOTE if recorded_before else _DELEGATED_GOAL_NOTE
         assert seen[-1] == ModelRequest(parts=[_reminder(expected, scope='request')])
-        ctx.durability._patched.assert_awaited_once_with('pydantic_ai_harness.system_reminders.run_scoped_goal')
+        ctx.durability._patched.assert_awaited_once_with(  # pyright: ignore[reportPrivateUsage]
+            'pydantic_ai_harness.system_reminders.run_scoped_goal'
+        )
         # Outside that `SystemReminders`, no run published an answer, so the reminder is back to the window's goal.
         assert GoalReanchor()(ctx) == _GOAL_NOTE
 
@@ -1181,7 +1183,11 @@ class TestLLMReminder:
         ]
         ctx = _ctx(messages=messages)
         ctx.run_id = 'run-2'
-        await LLMReminder(interval=1, model=_capture_model(store))(ctx)
+        ctx.durability._patched = AsyncMock(return_value=True)
+        cap = await SystemReminders[None](
+            dynamic_reminders=[LLMReminder(interval=1, model=_capture_model(store))]
+        ).for_run(ctx)
+        await _run_before(cap, messages, ctx=ctx)
         assert store['prompt'].startswith(
             'Original goal:\n<reminder_goal>Write a haiku about penguins.</reminder_goal>'
         )
@@ -1195,7 +1201,11 @@ class TestLLMReminder:
         ]
         ctx = _ctx(messages=messages)
         ctx.run_id = 'run-2'
-        await LLMReminder(interval=1, model=_capture_model(store))(ctx)
+        ctx.durability._patched = AsyncMock(return_value=True)
+        cap = await SystemReminders[None](
+            dynamic_reminders=[LLMReminder(interval=1, model=_capture_model(store))]
+        ).for_run(ctx)
+        await _run_before(cap, messages, ctx=ctx)
         assert store['prompt'].startswith(
             'Original goal:\n<reminder_goal>Write a haiku about penguins.</reminder_goal>'
         )

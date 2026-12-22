@@ -11,7 +11,7 @@ import dataclasses
 import json
 import queue
 import re
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -1533,9 +1533,9 @@ async def test_run_scoped_goal_taken_by_a_new_run_and_its_replay(app: App):
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         first = await ref.aio_result()
     assert {'output': 'done'} == first
-    assert any(
-        'Original goal:' in prompt and 'Calculate the invoice total for PO-17.' in prompt for prompt in scenario.calls
-    )
+    goal_section = scenario.calls[-1].split('Recent activity:')[0]
+    assert 'Original goal:' in goal_section
+    assert 'Calculate the invoice total for PO-17.' in goal_section
 
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
@@ -1558,7 +1558,7 @@ async def test_run_scoped_goal_not_taken_by_a_run_recorded_before_it(app: App, m
 
     real_transcript = _system_reminders_capability._build_compact_transcript  # pyright: ignore[reportPrivateUsage]
 
-    def whole_window_goal(messages: Any, max_messages: int, run_id: str | None = None) -> str:
+    def whole_window_goal(messages: Sequence[ModelMessage], max_messages: int, run_id: str | None = None) -> str:
         return real_transcript(messages, max_messages, None)
 
     scenario = app.run_scoped_goal
@@ -1570,7 +1570,9 @@ async def test_run_scoped_goal_not_taken_by_a_run_recorded_before_it(app: App, m
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             first = await ref.aio_result()
     assert {'output': 'done'} == first
-    assert any('Write a haiku about penguins.' in prompt.split('Recent activity:')[0] for prompt in scenario.calls)
+    goal_section = scenario.calls[-1].split('Recent activity:')[0]
+    assert 'Write a haiku about penguins.' in goal_section
+    assert 'Calculate the invoice total for PO-17.' not in goal_section
 
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
@@ -1596,7 +1598,7 @@ async def test_run_scoped_goal_subclass_not_taken_by_a_run_recorded_before_it(
 
     real_transcript = _system_reminders_capability._build_compact_transcript  # pyright: ignore[reportPrivateUsage]
 
-    def whole_window_goal(messages: Any, max_messages: int, run_id: str | None = None) -> str:
+    def whole_window_goal(messages: Sequence[ModelMessage], max_messages: int, run_id: str | None = None) -> str:
         return real_transcript(messages, max_messages, None)
 
     scenario = app.run_scoped_goal_subclass
@@ -1608,7 +1610,9 @@ async def test_run_scoped_goal_subclass_not_taken_by_a_run_recorded_before_it(
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             first = await ref.aio_result()
     assert {'output': 'done'} == first
-    assert any('Write a haiku about penguins.' in prompt.split('Recent activity:')[0] for prompt in scenario.calls)
+    goal_section = scenario.calls[-1].split('Recent activity:')[0]
+    assert 'Write a haiku about penguins.' in goal_section
+    assert 'Calculate the invoice total for PO-17.' not in goal_section
 
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
@@ -1627,7 +1631,7 @@ async def test_run_scoped_goal_hook_not_taken_by_a_run_recorded_before_it(app: A
     """
     real_transcript = _system_reminders_capability._build_compact_transcript  # pyright: ignore[reportPrivateUsage]
 
-    def whole_window_goal(messages: Any, max_messages: int, run_id: str | None = None) -> str:
+    def whole_window_goal(messages: Sequence[ModelMessage], max_messages: int, run_id: str | None = None) -> str:
         return real_transcript(messages, max_messages, None)
 
     scenario = app.run_scoped_goal_hook
@@ -1638,7 +1642,9 @@ async def test_run_scoped_goal_hook_not_taken_by_a_run_recorded_before_it(app: A
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             first = await ref.aio_result()
     assert {'output': 'done'} == first
-    assert any('Write a haiku about penguins.' in prompt.split('Recent activity:')[0] for prompt in scenario.calls)
+    goal_section = scenario.calls[-1].split('Recent activity:')[0]
+    assert 'Write a haiku about penguins.' in goal_section
+    assert 'Calculate the invoice total for PO-17.' not in goal_section
 
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
@@ -2887,7 +2893,9 @@ def _build_run_scoped_goal_hook(hatchet: Hatchet) -> Scenario:
 
     @dataclass
     class OwnHook(AbstractCapability[None]):
-        async def before_model_request(self, ctx: RunContext[None], request_context: Any) -> Any:
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
             await direct(ctx)
             return request_context
 
