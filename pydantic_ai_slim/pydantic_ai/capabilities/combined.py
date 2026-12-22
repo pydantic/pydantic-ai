@@ -1117,8 +1117,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 held = _held_to_ceiling(cap_ctx, 'on_model_request_error')
                 said = _what_it_says(error, copy=True) if held is not None else None
                 # What it appends to the run's history stays there when it raises: a retry starts from it, and a run
-                # driven by `iter` keeps it.
-                history = _RunHistory.held_by(cap_ctx, held)
+                # driven by `iter` keeps it. What it changes in the request's messages is sent again with a retry.
+                history = _ErrorHookEdits.held_by(cap_ctx, held, request_context)
                 try:
                     recovered = await capability.on_model_request_error(
                         cap_ctx, request_context=request_context, error=error
@@ -2171,7 +2171,35 @@ def _overrides_hook(capability: AbstractCapability[Any], hook: _RunHook) -> bool
     return getattr(type(capability), hook) is not getattr(AbstractCapability, hook)
 
 
-def _hold_added_to(history: _RunHistory | None) -> None:
+@dataclass
+class _ErrorHookEdits:
+    """The request's messages and the run's history before a capability below `'operator'` ran `on_model_request_error`.
+
+    The next attempt starts from the messages and parts the request's messages hold, a request-only one included, so
+    what the hook changes in them is sent if it, or a capability that runs after it, raises `RetryModelRequest`.
+    """
+
+    request_context: ModelRequestContext
+    snapshot: MessagesSnapshot
+    history: _RunHistory
+
+    @classmethod
+    def held_by(
+        cls, cap_ctx: RunContext[Any], held: tuple[str, Authority] | None, request_context: ModelRequestContext
+    ) -> _ErrorHookEdits | None:
+        """The request's messages and `cap_ctx`'s history, for a capability `held` below `'operator'`, or `None`."""
+        if held is None:
+            return None
+        return cls(request_context, snapshot_messages(request_context.messages), _RunHistory.of(cap_ctx, held))
+
+    def hold_added(self) -> None:
+        """Hold what the hook added to the request's messages or the run's history, or changed in them in place."""
+        messages = self.request_context.messages
+        hold_added_messages(messages, self.snapshot, *self.history.held)
+        self.history.hold_added(messages)
+
+
+def _hold_added_to(history: _RunHistory | _ErrorHookEdits | None) -> None:
     """Hold what an error hook added to the run's history, when it's held: `history` is `None` at `'operator'`."""
     if history is not None:
         history.hold_added()
