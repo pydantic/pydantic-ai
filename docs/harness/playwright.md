@@ -385,6 +385,16 @@ string.
 
 ## Lifecycle
 
+A session's scope is how long its browser lives: `'call'` is one tool call, `'run'` is one agent run, and
+`'agent'` is across the agent's runs until `aclose()` is called or the `async with` block ends. The three browser
+capabilities support these values for `session_scope`:
+
+| Capability | `'call'` | `'run'` | `'agent'` |
+| --- | --- | --- | --- |
+| [`PlaywrightBrowser`](playwright.md) | not available | always (no `session_scope` parameter) | not available |
+| [`CDPBrowser`](cdp-browser.md) | not available | default | supported |
+| [`BrowserUse`](browser-use.md) | default | not available | supported |
+
 Each run gets a
 [`PlaywrightBrowserSession`][pydantic_ai_harness.playwright.PlaywrightBrowserSession]
 that starts or connects to Chromium on the first browser-tool call. A run with no browser use starts neither a
