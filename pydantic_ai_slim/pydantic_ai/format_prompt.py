@@ -152,13 +152,14 @@ class _ToXml:
         # by dumping the model we loose all metadata in nested data structures,
         # but we have collected it when called _init_structure_info
         try:
-            mapping = value.model_dump(mode='json')
+            dump = value.model_dump(mode='json')
         except PydanticSerializationError as e:
             raise TypeError(f'Unsupported type for XML formatting: {e}') from e
-        if isinstance(mapping, Mapping):
-            self._mapping_to_xml(element, mapping, path)
+        # A RootModel or @model_serializer model can dump to a scalar or list despite the declared return type.
+        if isinstance(dump, Mapping):
+            self._mapping_to_xml(element, dump, path)
         else:
-            root_element = self._to_xml(mapping, path, element.tag)
+            root_element = self._to_xml(dump, path)
             element.text = root_element.text
             element.extend(root_element)
 

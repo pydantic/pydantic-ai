@@ -757,13 +757,33 @@ def test_root_model_nested_in_parent_uses_field_name():
     class ListRoot(RootModel[list[int]]):
         pass
 
-    class Parent(BaseModel):
-        values: ListRoot
-
-    parent = Parent(values=ListRoot(root=[1, 2]))
-    assert format_as_xml(parent) == snapshot("""\
+    assert format_as_xml({'values': ListRoot(root=[1, 2])}) == snapshot("""\
 <values>
   <item>1</item>
   <item>2</item>
 </values>\
 """)
+
+
+def test_root_model_list_root_in_dataclass_parent_uses_field_name():
+    class ListRoot(RootModel[list[int]]):
+        pass
+
+    @dataclass
+    class Parent:
+        values: ListRoot = field(metadata={'description': 'the values'})
+
+    parent = Parent(values=ListRoot(root=[1, 2]))
+    assert format_as_xml(parent, include_field_info='once') == snapshot("""\
+<values description="the values">
+  <item>1</item>
+  <item>2</item>
+</values>\
+""")
+
+
+def test_root_model_none_root():
+    class MaybeRoot(RootModel[int | None]):
+        pass
+
+    assert format_as_xml(MaybeRoot(root=None)) == snapshot('<MaybeRoot>null</MaybeRoot>')
