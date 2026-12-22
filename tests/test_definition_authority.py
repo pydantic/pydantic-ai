@@ -1568,7 +1568,9 @@ async def test_a_returning_gated_tool_runs_when_a_hook_repairs_its_args_on_error
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-async def test_a_returning_gated_tool_runs_when_a_hook_defers_its_call_for_approval() -> None:
+async def test_a_returning_gated_tool_runs_when_a_hook_defers_its_call_for_approval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The gate catalog patch is asked on the deferral exit, before the approved gated call runs."""
 
     @dataclass
@@ -1583,7 +1585,19 @@ async def test_a_returning_gated_tool_runs_when_a_hook_defers_its_call_for_appro
             return args
 
     gate = gate_tool_name('ext', GateWording())
+    from pydantic_ai.durable_exec import _patches as durable_patches
+
+    asked: list[str] = []
+    original_replay_patched = durable_patches.replay_patched
+
+    async def spy_replay_patched(ctx: RunContext[None], patch_id: str) -> bool:
+        asked.append(patch_id)
+        return await original_replay_patched(ctx, patch_id)
+
+    monkeypatch.setattr(durable_patches, 'replay_patched', spy_replay_patched)
     agent, pending = await _run_returning_gated_tool(ApproveGateCall(gate_name=gate))
+    # Asked on the deferral exit of the first, paused run: resume alone would ask again on its success path.
+    assert durable_patches.GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH in asked
     requests = pending.output
     assert isinstance(requests, DeferredToolRequests)
     result = await agent.run(
