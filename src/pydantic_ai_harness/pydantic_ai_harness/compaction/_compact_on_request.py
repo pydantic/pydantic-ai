@@ -5,10 +5,10 @@ from __future__ import annotations
 import functools
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 from pydantic_ai import ToolKind
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
@@ -52,6 +52,16 @@ class _PendingRequest:
     """The run's request count when the next model request step began, before core compacted for it."""
     billed: bool | None = None
     """Whether that step made requests besides its model response, such as a summary a handler then discarded."""
+
+
+@dataclass
+class _Requests:
+    """The `compact_context` requests a run has made."""
+
+    accepted: int = 0
+    """How many of the run's requests a compaction served, kept or billed."""
+    pending: _PendingRequest | None = None
+    """The request made last, until the run's next model request shows whether it compacted the history."""
 
 
 def _compaction_parts(messages: list[ModelMessage]) -> tuple[CompactionPart, ...]:
@@ -141,12 +151,12 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
 
     id: str | None = field(default='compact_on_request', kw_only=True)
 
-    _accepted: int = field(default=0, init=False, repr=False, compare=False)
-    """How many of this run's requests a compaction served, kept or billed."""
-    _pending: _PendingRequest | None = field(default=None, init=False, repr=False, compare=False)
-    """The request made last, until the run's next model request shows whether it compacted the history."""
     _toolset: FunctionToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
-    """The one `compact_context` toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
+    """The one `compact_context` toolset, built once so durable execution sees the leaf it registered."""
+
+    # Only hooks read and change it, in the run's own code, which a durable engine replays: the `compact_context` tool
+    # itself decides nothing. So the default `tool_access='refuse'` keeps it out of every durable unit's payload.
+    _requests: ClassVar[CapabilityState[_Requests]] = CapabilityState(_Requests)
 
     def __post_init__(self) -> None:
         if self.min_tokens is not None and self.min_tokens < 1:
@@ -154,14 +164,8 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         if self.max_per_run is not None and self.max_per_run < 1:
             raise ValueError('max_per_run must be positive.')
 
-    async def for_run(self, ctx: RunContext[AgentDepsT]) -> CompactOnRequest[AgentDepsT]:
-        """Return a copy with no accepted requests counted."""
-        clone = replace(self)
-        clone._toolset = self._compact_toolset
-        return clone
-
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
-        """Register the `compact_context` tool, in the toolset shared with every per-run copy."""
+        """Register the `compact_context` tool, in the one toolset this instance builds."""
         return self._compact_toolset
 
     @property
@@ -188,8 +192,9 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         """
         if tool_def.tool_kind != _COMPACT_CONTEXT_KIND.id:
             return result
-        self._settle(ctx)
-        if self.max_per_run is not None and self._accepted + (self._pending is not None) >= self.max_per_run:
+        requests = self._requests(ctx)
+        _settle(ctx, requests)
+        if self.max_per_run is not None and requests.accepted + (requests.pending is not None) >= self.max_per_run:
             return f'Not compacted: the limit of {self.max_per_run} compaction requests for this run has been reached.'
         if self.min_tokens is not None:
             tokens = estimate_context_tokens(ctx.messages, self.tokenizer)
@@ -200,17 +205,18 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
                 )
         focus = args.get('focus')
         ctx.request_compaction(reason='model_requested', focus=focus if isinstance(focus, str) and focus else None)
-        if self._pending is None:
-            self._pending = _PendingRequest(step=ctx.run_step, parts=_compaction_parts(ctx.messages))
+        if requests.pending is None:
+            requests.pending = _PendingRequest(step=ctx.run_step, parts=_compaction_parts(ctx.messages))
         return result
 
     async def before_model_request(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         """Note the run's request count before core compacts for the pending request, to see if compacting billed."""
-        pending = self._pending
+        requests = self._requests(ctx)
+        pending = requests.pending
         if pending is not None and pending.requests_before is None and ctx.run_step != pending.step:
-            self._pending = replace(pending, requests_before=ctx.usage.requests)
+            requests.pending = replace(pending, requests_before=ctx.usage.requests)
         return request_context
 
     async def after_model_request(
@@ -221,24 +227,26 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         Core counts the step's own request in the run's usage when it commits the response, after this hook, so the
         requests counted since the step began are the compaction's.
         """
-        pending = self._pending
+        requests = self._requests(ctx)
+        pending = requests.pending
         if pending is not None and pending.requests_before is not None and pending.billed is None:
-            self._pending = replace(pending, billed=ctx.usage.requests > pending.requests_before)
+            requests.pending = replace(pending, billed=ctx.usage.requests > pending.requests_before)
         return response
 
-    def _settle(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Count the pending request if a compaction since it was kept or billed, or forget it if neither.
 
-        Core settles a request at the next model request: it compacts the history, or it's cancelled, dropped or
-        declined. A kept compaction leaves a `CompactionPart` the history didn't hold when the request was made;
-        a discarded one that made model requests leaves them in the run's usage. Both are read in workflow code, so
-        a durable replay counts as the run it replays did.
-        """
-        pending = self._pending
-        if pending is None or ctx.run_step == pending.step:
-            return
-        self._pending = None
-        if pending.billed or any(
-            all(part is not seen for seen in pending.parts) for part in _compaction_parts(ctx.messages)
-        ):
-            self._accepted += 1
+def _settle(ctx: RunContext[Any], requests: _Requests) -> None:
+    """Count the pending request if a compaction since it was kept or billed, or forget it if neither.
+
+    Core settles a request at the next model request: it compacts the history, or it's cancelled, dropped or
+    declined. A kept compaction leaves a `CompactionPart` the history didn't hold when the request was made;
+    a discarded one that made model requests leaves them in the run's usage. Both are read in workflow code, so
+    a durable replay counts as the run it replays did.
+    """
+    pending = requests.pending
+    if pending is None or ctx.run_step == pending.step:
+        return
+    requests.pending = None
+    if pending.billed or any(
+        all(part is not seen for seen in pending.parts) for part in _compaction_parts(ctx.messages)
+    ):
+        requests.accepted += 1
