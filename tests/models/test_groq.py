@@ -6367,6 +6367,58 @@ async def test_groq_web_search_tool_domain_filters(allow_model_requests: None, g
 
 
 @pytest.mark.parametrize(
+    ('provider_name', 'expected_content'),
+    [
+        pytest.param(
+            'groq',
+            '<pyai:native_tool_call provider="groq" tool="web_search" id="call-1">'
+            '{"query":"weather in San Francisco"}</pyai:native_tool_call>\n\n'
+            '<pyai:native_tool_result provider="groq" tool="web_search" id="call-1">'
+            '{"results":[{"title":"San Francisco","url":"https://example.com"}]}</pyai:native_tool_result>\n\n'
+            'It is sunny.',
+            id='own-web-search-framed',
+        ),
+        pytest.param('anthropic', 'It is sunny.', id='foreign-web-search-dropped'),
+    ],
+)
+async def test_groq_web_search_history_replay(provider_name: str, expected_content: str):
+    """Groq's own web search call/result stay in a continued conversation, framed as assistant text.
+
+    The assistant message Groq accepts has no `executed_tools` field to replay them in, so dropping
+    them loses the search from history. Asserted on the mapped messages directly: a cassette matcher
+    isn't sensitive to the request body, so a replay that dropped the parts would still replay green.
+    Another provider's web search parts are left out, as before.
+    """
+    m = GroqModel('groq/compound', provider=GroqProvider(api_key='<redacted>'))
+    history = [
+        ModelRequest(parts=[UserPromptPart(content='What is the weather in San Francisco?')]),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart(
+                    tool_name='web_search',
+                    args={'query': 'weather in San Francisco'},
+                    tool_call_id='call-1',
+                    provider_name=provider_name,
+                ),
+                NativeToolReturnPart(
+                    tool_name='web_search',
+                    content={'results': [{'title': 'San Francisco', 'url': 'https://example.com'}]},
+                    tool_call_id='call-1',
+                    provider_name=provider_name,
+                ),
+                TextPart(content='It is sunny.'),
+            ],
+            provider_name=provider_name,
+        ),
+        ModelRequest(parts=[UserPromptPart(content='And tomorrow?')]),
+    ]
+
+    messages = await m._map_messages(history, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
+
+    assert messages[1] == {'role': 'assistant', 'content': expected_content}
+
+
+@pytest.mark.parametrize(
     ('model_name', 'profile', 'expected'),
     [
         pytest.param('openai/gpt-oss-20b', None, frozenset[type[WebSearchTool]](), id='non-compound'),
