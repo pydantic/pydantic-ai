@@ -2854,6 +2854,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         # continuing would silently drop the change: resend everything instead.
         if not self._history_known_unchanged(response, prior_messages, chained_instructions):
             return True
+        # An expired background response's stored items may be gone, so chaining to it would fail
+        # the request the same way replaying its item IDs would; replay the history instead.
+        if self._is_expired_background_response(response):
+            return False
         # A response cached only on another socket, or one that's gone, means replaying the history.
         if not self._is_response_id_reachable(response, store, websocket_mode=websocket_mode):
             return False
@@ -3315,6 +3319,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             response_start=len(context.openai_messages),
             unresolvable_reasoning_ids=unresolvable_reasoning_ids,
             expired_background_reasoning=self._is_expired_background_response(message) and same_endpoint,
+            background_reasoning_by_id=bool(
+                self.profile.get('openai_responses_background_items_expire', False)
+                and (message.provider_details or {}).get('background')
+            ),
         )
         response_parts: Sequence[ModelResponsePart] = message.parts
         if not self.profile.get('openai_responses_supports_interleaved_function_calls', True):
@@ -3659,19 +3667,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             and item.tool_call_id
             and (args := item.args_as_dict())
         ):
-            # An expired background response: a `web_search_call` without its ID is accepted and
-            # the model still sees the call, where an ID OpenAI no longer knows would 404
-            # (live, 2026-12-21, gpt-5.6-luna and gpt-6.2-sol).
-            web_search_item = map_web_search_call_for_replay(item, args)
-            web_search_item.pop('id', None)
-            if (recorded_status := recorded_native_status(native_tool_return_part(item, response_context.message))) in (
-                'completed',
-                'failed',
-                'in_progress',
-                'searching',
-            ):
-                web_search_item['status'] = recorded_status
-            context.openai_messages.append(web_search_item)
+            self._map_expired_web_search_call(item, args, response_context, context)
         elif (
             context.send_item_ids
             and response_context.expired_background_reasoning
@@ -3707,6 +3703,31 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         ]
         # The return part's status doesn't belong to an earlier call replayed by its ID.
         response_context.web_search_item = None
+
+    def _map_expired_web_search_call(
+        self,
+        item: NativeToolCallPart,
+        args: dict[str, Any],
+        response_context: _ResponsesMapModelResponseContext,
+        context: _ResponsesMapMessagesContext,
+    ) -> None:
+        """Replay an expired background web search as a bare `web_search_call`, without its ID.
+
+        A `web_search_call` without its ID is accepted and the model still sees the call,
+        where an ID OpenAI no longer knows would 404 (live, 2026-12-21, gpt-5.6-luna and
+        gpt-6.2-sol). A recorded status outside the web search statuses is not sent, so the
+        replay keeps the mapped default.
+        """
+        web_search_item = map_web_search_call_for_replay(item, args)
+        web_search_item.pop('id', None)
+        if (recorded_status := recorded_native_status(native_tool_return_part(item, response_context.message))) in (
+            'completed',
+            'failed',
+            'in_progress',
+            'searching',
+        ):
+            web_search_item['status'] = recorded_status
+        context.openai_messages.append(web_search_item)
 
     def _map_code_execution_as_function_call(
         self,
@@ -3844,20 +3865,26 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 tool_search_output['id'] = output_id
             context.openai_messages.append(tool_search_output)
         elif should_send_item_id:  # pragma: no branch
-            status = item.content.get('status') if _is_str_dict(item.content) else None
-            kind_to_item = {
-                CodeExecutionTool.kind: response_context.code_interpreter_item,
-                WebSearchTool.kind: response_context.web_search_item,
-                FileSearchTool.kind: response_context.file_search_item,
-            }
-            if status and (builtin_item := kind_to_item.get(item.tool_name)) is not None:
-                builtin_item['status'] = status
-            elif item.tool_name == ImageGenerationTool.kind:
-                # Image generation result does not need to be sent back, just the `id` off of `NativeToolCallPart`.
-                pass
-            elif item.tool_name.startswith(MCPServerTool.kind):
-                # MCP call result does not need to be sent back, just the fields off of `NativeToolCallPart`.
-                pass
+            self._stamp_recorded_native_status(item, response_context)
+
+    def _stamp_recorded_native_status(
+        self, item: NativeToolReturnPart, response_context: _ResponsesMapModelResponseContext
+    ) -> None:
+        """Stamp a builtin tool item's status from its recorded return, when the status is valid for its kind.
+
+        Image generation and MCP results need no status sent back, just the fields off of the
+        `NativeToolCallPart`.
+        """
+        status = recorded_native_status(item)
+        if item.tool_name == CodeExecutionTool.kind and response_context.code_interpreter_item is not None:
+            if status in ('in_progress', 'completed', 'incomplete', 'interpreting', 'failed'):
+                response_context.code_interpreter_item['status'] = status
+        elif item.tool_name == WebSearchTool.kind and response_context.web_search_item is not None:
+            if status in ('in_progress', 'searching', 'completed', 'failed', 'incomplete'):
+                response_context.web_search_item['status'] = status
+        elif item.tool_name == FileSearchTool.kind and response_context.file_search_item is not None:
+            if status in ('in_progress', 'searching', 'completed', 'failed', 'incomplete'):
+                response_context.file_search_item['status'] = status
 
     def _map_response_thinking_part(
         self,
@@ -3929,11 +3956,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # (https://github.com/pydantic/pydantic-ai/issues/15815). The caller only reaches
             # here for such a part when item IDs are being sent, which an expired background
             # response (see `_is_expired_background_response`) turns off.
-            or (
-                self.profile.get('openai_responses_background_items_expire', False)
-                and (response_context.message.provider_details or {}).get('background')
-                and is_empty_reasoning_part(item)
-            )
+            or (response_context.background_reasoning_by_id and is_empty_reasoning_part(item))
         ):  # pragma: no branch
             # The SDK types `id` as required, but the API accepts a reasoning item without one: it's left out below
             # for a part from another provider or endpoint.
@@ -4228,6 +4251,9 @@ class _ResponsesMapModelResponseContext:
     expired_background_reasoning: bool = False
     """Whether this is an old OpenAI background response whose stored items may be gone, so it
     replays without item IDs and without its empty reasoning item (see `_is_expired_background_response`)."""
+    background_reasoning_by_id: bool = False
+    """Whether this is a background response under the expire flag, so its empty reasoning item goes
+    back by ID while the stored response exists."""
 
 
 def group_settled_portable_function_calls(

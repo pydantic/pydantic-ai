@@ -14,13 +14,13 @@ from __future__ import annotations as _annotations
 import json
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any, TypeGuard, cast
+from typing import Any, cast
 
 import pytest
 from cassetter import Cassette, RecordMode
-from pydantic import JsonValue
 
 from pydantic_ai import Agent
+from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import NativeTool
 from pydantic_ai.messages import (
     ModelMessage,
@@ -159,15 +159,11 @@ def _background_completed(output_items: Sequence[resp.ResponseOutputItem]) -> re
     return r
 
 
-def _is_json_dict(item: object) -> TypeGuard[dict[str, JsonValue]]:
-    return isinstance(item, dict)
+def _input_dicts(input_items: Sequence[object]) -> list[dict[str, Any]]:
+    return [item for item in input_items if is_str_dict(item)]
 
 
-def _input_dicts(input_items: Sequence[object]) -> list[dict[str, JsonValue]]:
-    return [item for item in input_items if _is_json_dict(item)]
-
-
-def _reasoning_inputs(input_items: Sequence[object]) -> list[dict[str, JsonValue]]:
+def _reasoning_inputs(input_items: Sequence[object]) -> list[dict[str, Any]]:
     return [item for item in _input_dicts(input_items) if item.get('type') == 'reasoning']
 
 
@@ -261,7 +257,7 @@ async def test_background_empty_reasoning_replayed_for_function_calls(allow_mode
     second_input = get_mock_responses_kwargs(mock_client)[1]['input']
     reasoning = _reasoning_inputs(second_input)
     assert reasoning == [snapshot({'id': 'rs_1', 'summary': [], 'encrypted_content': None, 'type': 'reasoning'})]
-    types = [item.get('type') for item in second_input if _is_json_dict(item)]
+    types = [item.get('type') for item in second_input if is_str_dict(item)]
     assert types.index('reasoning') < types.index('function_call')
 
 
@@ -302,7 +298,7 @@ async def test_background_empty_reasoning_replayed_for_plain_message(allow_model
     assert _reasoning_inputs(second_input) == [
         snapshot({'id': 'rs_1', 'summary': [], 'encrypted_content': None, 'type': 'reasoning'})
     ]
-    assert [item.get('id') for item in second_input if _is_json_dict(item)] == [
+    assert [item.get('id') for item in second_input if is_str_dict(item)] == [
         None,
         'rs_1',
         'msg_1',
@@ -350,7 +346,7 @@ async def test_background_empty_reasoning_replayed_for_web_search(allow_model_re
     assert _reasoning_inputs(second_input) == [
         snapshot({'id': 'rs_1', 'summary': [], 'encrypted_content': None, 'type': 'reasoning'})
     ]
-    types = [item.get('type') for item in second_input if _is_json_dict(item)]
+    types = [item.get('type') for item in second_input if is_str_dict(item)]
     assert types.index('reasoning') < types.index('web_search_call')
 
 
@@ -403,6 +399,31 @@ async def test_background_empty_reasoning_previous_response_id_auto_unchanged(al
     assert sent['input'] == snapshot([{'role': 'user', 'content': 'again'}])
 
 
+async def test_expired_background_previous_response_id_auto_does_not_chain(allow_model_requests: None):
+    """Past 5 minutes, `openai_previous_response_id='auto'` must not chain to the dropped response."""
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
+    history = with_history_digests(
+        _history_with_empty_thinking(
+            [
+                _empty_thinking_part(),
+                ToolCallPart(tool_name='lookup', args='{}', tool_call_id='call_1', id='fc_1', provider_name='openai'),
+            ],
+            completed_at=datetime.now(UTC) - timedelta(minutes=6),
+        )
+    )
+
+    await model.request(
+        history,
+        OpenAIResponsesModelSettings(openai_background=True, openai_previous_response_id='auto'),
+        ModelRequestParameters(),
+    )
+
+    sent = get_mock_responses_kwargs(mock_client)[0]
+    assert 'previous_response_id' not in sent
+    assert _reasoning_inputs(sent['input']) == snapshot([])
+
+
 async def test_background_empty_reasoning_not_sent_when_send_reasoning_ids_false(allow_model_requests: None):
     """`openai_send_reasoning_ids=False` is the opt-out: no reasoning item is sent."""
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
@@ -423,7 +444,7 @@ async def test_background_empty_reasoning_not_sent_when_send_reasoning_ids_false
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     assert _reasoning_inputs(sent_input) == []
-    function_calls = [item for item in sent_input if _is_json_dict(item) and item.get('type') == 'function_call']
+    function_calls = [item for item in sent_input if is_str_dict(item) and item.get('type') == 'function_call']
     assert function_calls == snapshot(
         [{'name': 'lookup', 'arguments': '{}', 'call_id': 'call_1', 'type': 'function_call'}]
     )
@@ -499,7 +520,7 @@ async def test_non_background_empty_reasoning_not_replayed(allow_model_requests:
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     assert _reasoning_inputs(sent_input) == []
-    assert [t for item in sent_input if _is_json_dict(item) and (t := item.get('type'))] == snapshot(
+    assert [t for item in sent_input if is_str_dict(item) and (t := item.get('type'))] == snapshot(
         [
             'function_call',
             'function_call_output',
@@ -528,6 +549,155 @@ async def test_background_empty_reasoning_replay_after_json_round_trip(allow_mod
     assert _reasoning_inputs(replayed) == snapshot(
         [{'id': 'rs_1', 'summary': [], 'encrypted_content': None, 'type': 'reasoning'}]
     )
+
+
+async def test_expired_background_replay_after_json_round_trip(allow_model_requests: None):
+    """A JSON round-tripped expired history gives the same no-ID follow-up as the direct one."""
+    mock_client = MockOpenAIResponses.create_mock([response_message([]), response_message([])])
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
+    history = _history_with_empty_thinking(
+        [
+            _empty_thinking_part(),
+            TextPart(content='done', id='msg_1', provider_name='openai'),
+        ],
+        completed_at=datetime.now(UTC) - timedelta(minutes=6),
+    )
+    settings = OpenAIResponsesModelSettings(openai_background=True)
+
+    await model.request(history, settings, ModelRequestParameters())
+    round_tripped = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(history))
+    await model.request(round_tripped, settings, ModelRequestParameters())
+
+    direct, replayed = (kwargs['input'] for kwargs in get_mock_responses_kwargs(mock_client))
+    assert replayed == direct
+    assert _reasoning_inputs(replayed) == snapshot([])
+
+
+async def test_expired_background_web_search_and_code_dropped_when_send_item_ids_false(allow_model_requests: None):
+    """Expired with `openai_send_reasoning_ids=False`: web search and code calls are not sent at all."""
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
+    history = _history_with_empty_thinking(
+        [
+            _empty_thinking_part(),
+            NativeToolCallPart(
+                tool_name='web_search',
+                args={'type': 'search', 'query': 'quito'},
+                tool_call_id='ws_1',
+                id='ws_1',
+                provider_name='openai',
+            ),
+            NativeToolCallPart(
+                tool_name='code_execution',
+                args={'container_id': 'cntr_1', 'code': 'print(1)'},
+                tool_call_id='ci_1',
+                id='ci_1',
+                provider_name='openai',
+            ),
+        ],
+        completed_at=datetime.now(UTC) - timedelta(minutes=6),
+    )
+
+    await model.request(
+        history,
+        OpenAIResponsesModelSettings(openai_background=True, openai_send_reasoning_ids=False),
+        ModelRequestParameters(),
+    )
+
+    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
+    sent_types = [item.get('type') for item in _input_dicts(sent_input)]
+    assert 'web_search_call' not in sent_types
+    assert 'code_interpreter_call' not in sent_types
+    assert 'function_call' not in sent_types
+
+
+async def test_expired_background_other_native_kinds_dropped(allow_model_requests: None):
+    """Past 5 minutes, file search, image generation and MCP calls are dropped, not replayed by ID."""
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
+    history = _history_with_empty_thinking(
+        [
+            _empty_thinking_part(),
+            NativeToolCallPart(
+                tool_name='file_search',
+                args={'type': 'file_search', 'queries': ['quito']},
+                tool_call_id='fs_1',
+                id='fs_1',
+                provider_name='openai',
+            ),
+            NativeToolCallPart(
+                tool_name='image_generation',
+                args={'type': 'image_generation'},
+                tool_call_id='ig_1',
+                id='ig_1',
+                provider_name='openai',
+            ),
+            NativeToolCallPart(
+                tool_name='mcp_server',
+                args={'type': 'mcp_call'},
+                tool_call_id='mcp_1',
+                id='mcp_1',
+                provider_name='openai',
+            ),
+        ],
+        completed_at=datetime.now(UTC) - timedelta(minutes=6),
+    )
+
+    await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
+
+    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
+    sent_types = [item.get('type') for item in _input_dicts(sent_input)]
+    assert 'file_search_call' not in sent_types
+    assert 'image_generation_call' not in sent_types
+    assert 'mcp_call' not in sent_types
+    assert _reasoning_inputs(sent_input) == snapshot([])
+
+
+async def test_expired_background_store_true_same_cutoff(allow_model_requests: None):
+    """`openai_store=True` gets the same 5-minute cutoff: history does not record the setting."""
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
+    history = _history_with_empty_thinking(
+        [
+            _empty_thinking_part(),
+            NativeToolCallPart(
+                tool_name='web_search',
+                args={'type': 'search', 'query': 'quito'},
+                tool_call_id='ws_1',
+                id='ws_1',
+                provider_name='openai',
+            ),
+        ],
+        completed_at=datetime.now(UTC) - timedelta(minutes=6),
+    )
+
+    await model.request(
+        history,
+        OpenAIResponsesModelSettings(openai_background=True, openai_store=True),
+        ModelRequestParameters(),
+    )
+
+    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
+    assert _reasoning_inputs(sent_input) == snapshot([])
+    web_search_items = [item for item in _input_dicts(sent_input) if item.get('type') == 'web_search_call']
+    assert web_search_items == snapshot(
+        [{'action': {'type': 'search', 'query': 'quito'}, 'status': 'completed', 'type': 'web_search_call'}]
+    )
+
+
+async def test_bogus_completed_at_string_counts_as_past_the_limit(allow_model_requests: None):
+    """An unparsable `completed_at` string counts as missing: the response replays as expired."""
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
+    call, tool_return = _tool_call_and_return()
+    history = _history_with_empty_thinking([_empty_thinking_part(), call], completed_at='not-a-date')
+    history.insert(2, tool_return)
+
+    await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
+
+    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
+    assert _reasoning_inputs(sent_input) == snapshot([])
+    assert all(item.get('id') is None for item in _input_dicts(sent_input))
 
 
 def _tool_call_and_return() -> tuple[ToolCallPart, ModelRequest]:
@@ -601,7 +771,7 @@ async def test_expired_background_reasoning_missing_completed_at(allow_model_req
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     assert _reasoning_inputs(sent_input) == snapshot([])
-    function_calls = [item for item in sent_input if _is_json_dict(item) and item.get('type') == 'function_call']
+    function_calls = [item for item in sent_input if is_str_dict(item) and item.get('type') == 'function_call']
     assert function_calls == snapshot(
         [{'name': 'lookup', 'arguments': '{}', 'call_id': 'call_1', 'type': 'function_call'}]
     )
@@ -624,7 +794,7 @@ async def test_pre_fix_background_history_without_thinking_part(allow_model_requ
     await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
-    calls = [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'function_call']
+    calls = [i for i in sent_input if is_str_dict(i) and i.get('type') == 'function_call']
     assert calls == snapshot(
         [{'name': 'lookup', 'arguments': '{}', 'call_id': 'call_1', 'type': 'function_call', 'id': 'fc_1'}]
     )
@@ -686,7 +856,7 @@ async def test_expired_background_web_search_sent_without_id(allow_model_request
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     assert _reasoning_inputs(sent_input) == snapshot([])
-    web_search_items = [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'web_search_call']
+    web_search_items = [i for i in sent_input if is_str_dict(i) and i.get('type') == 'web_search_call']
     assert web_search_items == snapshot(
         [{'action': {'type': 'search', 'query': 'Quito population'}, 'status': 'completed', 'type': 'web_search_call'}]
     )
@@ -714,7 +884,7 @@ async def test_expired_background_web_search_without_return_sent_without_id(allo
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     assert _reasoning_inputs(sent_input) == snapshot([])
-    web_search_items = [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'web_search_call']
+    web_search_items = [i for i in sent_input if is_str_dict(i) and i.get('type') == 'web_search_call']
     assert web_search_items == snapshot(
         [{'action': {'type': 'search', 'query': 'Quito population'}, 'status': 'completed', 'type': 'web_search_call'}]
     )
@@ -748,18 +918,22 @@ async def test_expired_code_interpreter_sent_as_function_call(allow_model_reques
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     assert _reasoning_inputs(sent_input) == snapshot([])
-    assert [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'code_interpreter_call'] == []
-    calls = [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'function_call']
-    assert len(calls) == 1
-    assert calls[0]['name'] == 'code_execution'
-    arguments = calls[0]['arguments']
-    assert isinstance(arguments, str)
-    assert json.loads(arguments) == {'code': 'print(1)'}
-    outputs = [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'function_call_output']
-    assert len(outputs) == 1
-    output = outputs[0]['output']
-    assert isinstance(output, str)
-    assert json.loads(output) == {'status': 'completed'}
+    assert [i for i in sent_input if is_str_dict(i) and i.get('type') == 'code_interpreter_call'] == []
+    calls = [i for i in sent_input if is_str_dict(i) and i.get('type') == 'function_call']
+    outputs = [i for i in sent_input if is_str_dict(i) and i.get('type') == 'function_call_output']
+    assert (calls, outputs) == snapshot(
+        (
+            [
+                {
+                    'name': 'code_execution',
+                    'arguments': '{"code":"print(1)"}',
+                    'call_id': 'ci_1',
+                    'type': 'function_call',
+                }
+            ],
+            [{'type': 'function_call_output', 'call_id': 'ci_1', 'output': '{"status":"completed"}'}],
+        )
+    )
 
 
 async def test_non_openai_provider_does_not_keep_empty_background_reasoning(allow_model_requests: None):
@@ -861,12 +1035,17 @@ async def test_expired_web_search_with_recorded_results_sends_results(allow_mode
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     assert _reasoning_inputs(sent_input) == snapshot([])
-    assert [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'web_search_call'] == []
-    outputs = [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'function_call_output']
-    assert len(outputs) == 1
-    output = outputs[0]['output']
-    assert isinstance(output, str)
-    assert 'Quito has 2.7M people' in output
+    assert [i for i in sent_input if is_str_dict(i) and i.get('type') == 'web_search_call'] == []
+    outputs = [i for i in sent_input if is_str_dict(i) and i.get('type') == 'function_call_output']
+    assert outputs == snapshot(
+        [
+            {
+                'type': 'function_call_output',
+                'call_id': 'ws_1',
+                'output': '[{"type":"text_result","url":"https://example.com","title":"Dummy","snippet":"Quito has 2.7M people"}]',
+            }
+        ]
+    )
 
 
 async def test_expired_background_from_other_endpoint_sends_only_text(allow_model_requests: None):
@@ -906,7 +1085,7 @@ async def test_expired_background_from_other_endpoint_sends_only_text(allow_mode
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     assert _reasoning_inputs(sent_input) == snapshot([])
-    types = [i.get('type') for i in sent_input if _is_json_dict(i)]
+    types = [i.get('type') for i in sent_input if is_str_dict(i)]
     assert 'web_search_call' not in types
     assert 'function_call' not in types
     assert {'role': 'assistant', 'content': 'done'} in sent_input
@@ -968,7 +1147,7 @@ async def test_expired_failed_web_search_keeps_failed_status(allow_model_request
     await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
-    web_search_items = [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'web_search_call']
+    web_search_items = [i for i in sent_input if is_str_dict(i) and i.get('type') == 'web_search_call']
     assert web_search_items == snapshot(
         [{'action': {'type': 'search', 'query': 'quito'}, 'status': 'failed', 'type': 'web_search_call'}]
     )
@@ -1001,7 +1180,7 @@ async def test_expired_web_search_with_unknown_recorded_status_defaults_complete
     await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
-    web_search_items = [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'web_search_call']
+    web_search_items = [i for i in sent_input if is_str_dict(i) and i.get('type') == 'web_search_call']
     assert web_search_items == snapshot(
         [{'action': {'type': 'search', 'query': 'quito'}, 'status': 'completed', 'type': 'web_search_call'}]
     )
@@ -1100,8 +1279,8 @@ async def test_expired_code_interpreter_status_from_return_part(allow_model_requ
     await model.request(no_return, settings, ModelRequestParameters())
 
     failed_input, no_return_input = (kwargs['input'] for kwargs in get_mock_responses_kwargs(mock_client))
-    failed_outputs = [i for i in failed_input if _is_json_dict(i) and i.get('type') == 'function_call_output']
-    no_return_outputs = [i for i in no_return_input if _is_json_dict(i) and i.get('type') == 'function_call_output']
+    failed_outputs = [i for i in failed_input if is_str_dict(i) and i.get('type') == 'function_call_output']
+    no_return_outputs = [i for i in no_return_input if is_str_dict(i) and i.get('type') == 'function_call_output']
     assert failed_outputs == snapshot(
         [{'type': 'function_call_output', 'call_id': 'ci_1', 'output': '{"status":"failed"}'}]
     )
@@ -1275,7 +1454,7 @@ async def test_background_items_expire_flag_off_drops_empty_reasoning(allow_mode
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     assert _reasoning_inputs(sent_input) == snapshot([])
-    calls = [i for i in sent_input if _is_json_dict(i) and i.get('type') == 'function_call']
+    calls = [i for i in sent_input if is_str_dict(i) and i.get('type') == 'function_call']
     assert calls == snapshot(
         [{'name': 'lookup', 'arguments': '{}', 'call_id': 'call_1', 'type': 'function_call', 'id': 'fc_1'}]
     )
