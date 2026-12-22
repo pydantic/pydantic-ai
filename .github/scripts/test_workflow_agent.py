@@ -382,12 +382,15 @@ async def test_attention_request_limit_is_enforced_and_reported(
     """Attention keeps read-only tools and reports its smaller request budget."""
     monkeypatch.setenv('GITHUB_WORKFLOW', cli.ATTENTION_WORKFLOW)
     monkeypatch.setenv('GH_AW_SAFE_OUTPUTS', str(tmp_path / 'safeoutputs.jsonl'))
-    offered: list[set[str]] = []
+    # This run has no safe-output tools, so the last tenth's reserve would leave it none; the reserve has its own test.
+    monkeypatch.setattr(cli, 'request_budget_notice', lambda ctx: None)  # pyright: ignore[reportUnknownLambdaType]
+    requests = 0
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal requests
         del messages
-        offered.append({tool.name for tool in info.function_tools})
-        # Called from memory in the last tenth too, where it is answered without running.
+        requests += 1
+        assert {tool.name for tool in info.function_tools} == {'read_file', 'list_files', 'grep'}
         return ModelResponse(parts=[ToolCallPart('list_files', {'path': '.'})])
 
     agent = workflow.build_agent()
@@ -400,8 +403,7 @@ async def test_attention_request_limit_is_enforced_and_reported(
             agent=agent,
         )
     assert exit_code == 1
-    # The last tenth of the 50 requests offers only safe-output tools, and this run has none.
-    assert offered == [{'read_file', 'list_files', 'grep'}] * 45 + [set()] * 5
+    assert requests == 50
     result_lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith('{')]
     assert len(result_lines) == 1
     assert result_lines[0]['provider_health']['failure'] == {'kind': 'request_limit'}
