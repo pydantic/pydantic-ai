@@ -2224,7 +2224,9 @@ async def test_reinject_system_prompt_renders_with_the_runs_fields(replace_exist
     Not VCR-backed: the claim is about the `RunContext` a dynamic prompt function is handed
     during `before_model_request`, which no provider response affects.
     """
-    seen: list[tuple[dict[str, Any] | None, str | None, str | None, str | None, int | None, Any]] = []
+    seen: list[
+        tuple[dict[str, Any] | None, str | None, str | None, str | None, int | None, Any, str | None, bool | None, bool]
+    ] = []
 
     def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[TextPart(content='ok')])
@@ -2245,6 +2247,9 @@ async def test_reinject_system_prompt_renders_with_the_runs_fields(replace_exist
                 ctx.run_id,
                 ctx.usage_limits.request_limit if ctx.usage_limits is not None else None,
                 ctx.validation_context,
+                ctx.attributed_capability_id,
+                ctx.capability_active,
+                ctx.deadline is not None,
             )
         )
         return f'customer={(ctx.metadata or {}).get("customer")}'
@@ -2262,9 +2267,12 @@ async def test_reinject_system_prompt_renders_with_the_runs_fields(replace_exist
         conversation_id='stationery-42',
         run_id='run-19478',
         usage_limits=UsageLimits(request_limit=7),
+        timeout=60.0,
     )
 
-    assert seen == snapshot([({'customer': 'contoso'}, 'buyer-42', 'stationery-42', 'run-19478', 7, {'vc': 'yes'})])
+    assert seen == snapshot(
+        [({'customer': 'contoso'}, 'buyer-42', 'stationery-42', 'run-19478', 7, {'vc': 'yes'}, None, None, True)]
+    )
     first_request = message(result.all_messages(), ModelRequest)
     assert [p.content for p in first_request.parts if isinstance(p, SystemPromptPart)] == snapshot(['customer=contoso'])
 
@@ -2295,7 +2303,7 @@ async def test_reinject_system_prompt_rerenders_with_the_current_run_step():
 
     await agent.run('hello')
 
-    assert 2 in steps
+    assert steps == snapshot([0, 1, 2])
 
 
 async def test_reinject_system_prompt_through_a_wrapper_agent():
