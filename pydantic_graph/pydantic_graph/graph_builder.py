@@ -1194,13 +1194,12 @@ def _decision_branch_matches(branch: DecisionBranch[Any], inputs: Any) -> bool:
     if branch_source in {Any, object}:
         return True
     if get_origin(branch_source) is Literal:
-        literal_values = get_args(branch_source)
-        if isinstance(inputs, int):
-            # `True == 1`, but `Literal[True]` and `Literal[1]` are distinct choices: match bools only to bools.
-            literal_values = tuple(
-                v for v in literal_values if not isinstance(v, int) or isinstance(v, bool) == isinstance(inputs, bool)
-            )
-        return inputs in literal_values
+        return any(
+            inputs == v
+            and isinstance(inputs, bool) == isinstance(v, bool)
+            and isinstance(inputs, int) == isinstance(v, int)
+            for v in get_args(branch_source)
+        )
     try:
         return isinstance(inputs, branch_source)
     except TypeError as e:  # pragma: no cover

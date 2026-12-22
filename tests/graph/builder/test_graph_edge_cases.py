@@ -412,6 +412,49 @@ async def test_literal_branch_matching_distinguishes_bool_and_int(
     assert result == expected
 
 
+@pytest.mark.parametrize(
+    ('value', 'literal_branch'),
+    [
+        pytest.param(1.0, TypeExpression[Literal[True]], id='float-1.0-vs-true'),
+        pytest.param(0.0, TypeExpression[Literal[False]], id='float-0.0-vs-false'),
+        pytest.param(1.0, TypeExpression[Literal[1]], id='float-1.0-vs-int-1'),
+        pytest.param(0.0, TypeExpression[Literal[0]], id='float-0.0-vs-int-0'),
+        pytest.param(1 + 0j, TypeExpression[Literal[True]], id='complex-1-vs-true'),
+        pytest.param(1 + 0j, TypeExpression[Literal[1]], id='complex-1-vs-int-1'),
+    ],
+)
+async def test_literal_branch_matching_rejects_cross_type_numerics(
+    value: object,
+    literal_branch: type[TypeExpression[object]],
+):
+    """Test that Literal[bool/int] branches do not match cross-type numeric values like 1.0."""
+    g = GraphBuilder(state_type=MyState, output_type=str)
+
+    @g.step
+    async def choose_option(ctx: StepContext[MyState, None, None]) -> object:
+        return value
+
+    @g.step
+    async def handle_literal(ctx: StepContext[MyState, None, object]) -> str:
+        return 'literal'
+
+    @g.step
+    async def handle_fallback(ctx: StepContext[MyState, None, object]) -> str:
+        return 'fallback'
+
+    g.add(
+        g.edge_from(g.start_node).to(choose_option),
+        g.edge_from(choose_option).to(
+            g.decision().branch(g.match(literal_branch).to(handle_literal)).branch(g.match(object).to(handle_fallback))
+        ),
+        g.edge_from(handle_literal, handle_fallback).to(g.end_node),
+    )
+
+    graph = g.build()
+    result = await graph.run(state=MyState())
+    assert result == 'fallback'
+
+
 async def test_path_with_label_marker():
     """Test that LabelMarker in paths doesn't affect execution."""
     g = GraphBuilder(state_type=MyState, output_type=int)
