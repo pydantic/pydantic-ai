@@ -1046,12 +1046,8 @@ class PluginRow:
     error: str | None
     notice: str | None
     provides: str
-    has_menu: bool
-    """Whether it has a settings menu."""
     settings_menu: bool
-    """Whether that menu is declared, so this page shows it; otherwise it opens in the terminal."""
-    terminal: bool
-    """Whether this Pax has a terminal for an undeclared menu to open in; `pax --web` has none."""
+    """Whether it declares a settings menu, which this page shows."""
     form: PluginForm | None
     """Its settings while it is on, unless it declares a menu, takes none, or its model has no JSON Schema."""
     serving: bool
