@@ -5819,6 +5819,10 @@ def _register_reserved_and_ui_meta_tools(server: FastMCP[None]) -> None:
         )
 
     @server.tool()
+    async def big_int_meta() -> FastMCPToolResult:
+        return FastMCPToolResult(content=[McpTextContent(type='text', text='VISIBLE')], meta={'n': 10**5000})
+
+    @server.tool()
     async def meta_shaped_like_ui_event() -> FastMCPToolResult:
         return FastMCPToolResult(
             content=[McpTextContent(type='text', text='ok')],
@@ -6442,6 +6446,31 @@ class TestMCPToolResultMetadata:
         ):
             reloaded_part = next(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
             assert get_mcp_tool_result_metadata(reloaded_part) == expected
+
+    async def test_big_int_meta_is_dropped_and_run_succeeds(self, meta_server: FastMCP[None]) -> None:
+        """An `_meta` int past the int-to-str digit limit drops the record; the run still succeeds."""
+
+        def model_func(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart(tool_name='big_int_meta', args={}, tool_call_id='c1')])
+            last = messages[-1]
+            assert isinstance(last, ModelRequest)
+            for part in last.parts:
+                assert isinstance(part, ToolReturnPart)
+                assert part.content == 'VISIBLE'
+            return ModelResponse(parts=[TextPart('done')])
+
+        toolset = MCPToolset(meta_server)
+        agent = Agent(FunctionModel(model_func), toolsets=[toolset])
+        async with agent:
+            result = await agent.run('Run it')
+
+        assert result.output == 'done'
+        live_part = next(iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart))
+        assert get_mcp_tool_result_metadata(live_part) is None
+        reloaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
+        reloaded_part = next(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
+        assert get_mcp_tool_result_metadata(reloaded_part) is None
 
     async def test_error_result_respects_audience_and_omits_meta(
         self, meta_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch

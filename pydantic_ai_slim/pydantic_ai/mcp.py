@@ -2894,9 +2894,10 @@ def _map_mcp_call_tool_result(result: CallToolResult) -> ToolResult:
         # record adds no nesting to `ToolReturnPart.metadata`, so no depth the server picks can keep message
         # history from being saved or loaded.
         encoded = json.dumps(wire, default=pydantic_core.to_jsonable_python)
-    except RecursionError:
-        # Nested past what this interpreter can encode: as without the record, the model-visible value is all
-        # that is kept.
+    except (RecursionError, ValueError):
+        # Nested past what this interpreter can encode, or an int past the int-to-str digit limit
+        # (`PydanticSerializationError`, a `ValueError`, lands here too): as without the record, the
+        # model-visible value is all that is kept.
         return return_value
     return messages.ToolReturn(return_value=return_value, metadata={MCP_RESULT_METADATA_KEY: encoded})
 

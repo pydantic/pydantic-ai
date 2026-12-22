@@ -31,7 +31,7 @@ MCPContentBlockType: TypeAlias = Literal['text', 'image', 'audio', 'resource', '
 
 
 class MCPContentMetaWire(TypedDict):
-    """JSON-native wire entry for an assistant-visible MCP content block carrying `_meta`."""
+    """Wire entry for an assistant-visible MCP content block carrying `_meta` (JSON-encoded with the record)."""
 
     index: int
     """Zero-based index of the block in `CallToolResult.content`."""
@@ -53,7 +53,7 @@ class MCPContentMetaWire(TypedDict):
 
 
 class MCPUserBlockWire(TypedDict):
-    """JSON-native wire entry for an `annotations.audience == ['user']` MCP content block."""
+    """Wire entry for an `annotations.audience == ['user']` MCP content block (JSON-encoded with the record)."""
 
     index: int
     """Zero-based index of the block in `CallToolResult.content`."""
