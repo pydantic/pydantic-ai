@@ -182,6 +182,25 @@ def element_name(action: Action) -> str | None:
             return None
 
 
+def _element_choices(el: Element, limit: int) -> tuple[dict[str, str], dict[str, Action], str]:
+    """The choices for one element, at most `limit` of them, with each key's action, and what the page says about it."""
+    name = f'element {el.id}'
+    if not el.options:
+        action: Action = TypeAction(element=el) if el.editable else ClickAction(element=el)
+        key = f'type_{el.id}' if el.editable else f'click_{el.id}'
+        description = f'Type into {name}' if el.editable else f'Click {name}'
+        return {key: description}, {key: action}, describe_element(el)
+    descriptions: dict[str, str] = {}
+    actions: dict[str, Action] = {}
+    offered = el.options[:limit]
+    for idx, opt in enumerate(offered):
+        key = f'select_{el.id}_{idx}'
+        descriptions[key] = f'Select option {idx} in {name}'
+        actions[key] = SelectAction(element=el, option=opt)
+    listed = ', '.join(f'{idx}="{opt.label}"' for idx, opt in enumerate(offered))
+    return descriptions, actions, f'{describe_element(el)} options: {listed}'
+
+
 def build_choices(snapshot: Snapshot) -> tuple[dict[str, str], dict[str, str], dict[str, Action]]:
     """The `Choices` descriptions offered to the decision model, the elements they name, and each key's action.
 
@@ -201,25 +220,10 @@ def build_choices(snapshot: Snapshot) -> tuple[dict[str, str], dict[str, str], d
     for el in snapshot.elements:
         if len(actions) >= room:
             break
-        name = f'element {el.id}'
-        if el.options:
-            offered = el.options[: room - len(actions)]
-            for idx, opt in enumerate(offered):
-                key = f'select_{el.id}_{idx}'
-                descriptions[key] = f'Select option {idx} in {name}'
-                actions[key] = SelectAction(element=el, option=opt)
-            listed = ', '.join(f'{idx}="{opt.label}"' for idx, opt in enumerate(offered))
-            elements[name] = f'{describe_element(el)} options: {listed}'
-        elif el.editable:
-            key = f'type_{el.id}'
-            descriptions[key] = f'Type into {name}'
-            elements[name] = describe_element(el)
-            actions[key] = TypeAction(element=el)
-        else:
-            key = f'click_{el.id}'
-            descriptions[key] = f'Click {name}'
-            elements[name] = describe_element(el)
-            actions[key] = ClickAction(element=el)
+        el_descriptions, el_actions, details = _element_choices(el, room - len(actions))
+        descriptions.update(el_descriptions)
+        actions.update(el_actions)
+        elements[f'element {el.id}'] = details
 
     if snapshot.typing:
         descriptions['press_enter'] = 'Press Enter to submit the active input field'
