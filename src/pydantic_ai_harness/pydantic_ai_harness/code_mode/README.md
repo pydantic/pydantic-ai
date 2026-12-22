@@ -147,6 +147,11 @@ These tools stay regular tool calls:
   `PrefixTools`: `CodeMode(native_capabilities=[FileSystem])` keeps all of `FileSystem`'s tools native
   without naming them. A deferred `CombinedCapability` contributes its children's tools itself, so they
   match only its own class.
+- Tools whose definition was written below `'operator'` (`description_authority`), such as a lowered
+  [`MCP`](https://pydantic.dev/docs/ai/capabilities/mcp/#lowering-an-untrusted-server) server's, which
+  the agent offers through their gate tool with the catalog as data. A gate call runs the tool through
+  every wrapper toolset, as a native call does, so a wrapper outside Code Mode, such as an approval
+  wrapper, handles it.
 
 To fold a code-execution tool, or one marked `NATIVE_IN_CODE_MODE`, anyway, set `FOLD_INTO_CODE_MODE`
 (from `pydantic_ai_harness`) to `True` in its metadata, for example from `prepare_tools`. It keeps its `code_arg_name`, so
@@ -167,9 +172,14 @@ model a short note naming the new functions, so earlier messages stay as sent an
 survives. A deferred tool that `run_code` will take over isn't declared to the model until found,
 and is then callable only from `run_code`.
 
-The catalog puts tool definitions, including MCP-supplied names, descriptions, and schemas, into the
-instructions. The model already receives tool definitions with the same authority, so this grants
-nothing new; connect only MCP servers you trust.
+The catalog text is each sandboxed tool's name, description, and schema as its toolset defines them,
+and the instructions give it the application's authority. A tool whose definition was written below
+`'operator'`, such as one from an
+[`MCP`](https://pydantic.dev/docs/ai/capabilities/mcp/#lowering-an-untrusted-server) capability or any
+other capability lowered with `with_authority()`, stays a regular tool call, as listed above, so its
+text isn't in the catalog. An MCP server or another capability at the default `'operator'` authority
+still has its tool definitions in the catalog as written, as the model already receives them in its
+tool definitions; connect only MCP servers you trust, or lower them.
 
 Two setups still move the cached prefix on discovery, as with `dynamic_catalog=False`:
 
@@ -205,6 +215,15 @@ from pydantic_ai_harness import CodeMode
 
 CodeMode(tools=lambda ctx, td: td.with_native is None)
 ```
+
+`CodeMode` can itself be an [on-demand
+capability](https://pydantic.dev/docs/ai/capabilities/on-demand/), with
+`CodeMode(defer_loading=True)`. Until the model loads it, its wrapper is skipped: the
+agent's tools are offered and called directly, and `run_code` isn't offered. On the request after
+the load, the tools move behind `run_code`, which moves the cached prefix once. A subclass that
+overrides `get_wrapper_toolset` applies its wrapper before the load instead, and so does a realtime
+session on a model that keeps its opening tools. See [Wrapper
+toolsets](https://pydantic.dev/docs/ai/capabilities/on-demand/#wrapper-toolsets).
 
 ### Metadata-based selection
 
@@ -310,6 +329,8 @@ CodeMode(
 
 Pass `resource_limits='unlimited'` only when another execution boundary supplies equivalent limits:
 it removes the time, sleep, and memory caps, but Monty's default suspension and recursion caps stay.
+`max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a
+warning.
 
 In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, AWS Lambda, Absurd
 or pgtask workflow, or a workflow of a
@@ -467,8 +488,9 @@ Memory is shared by the session.
 Limitations:
 
 - Side effects from code that already ran can't be undone.
-- With a parallel `InputGuardrail`, nested calls and host module calls
-  from eager statements wait for its verdict, so a blocked prompt runs no tool or module function.
+- With a parallel `InputGuardrail`, eager execution starts once the guard allows the prompt, so a
+  blocked prompt runs none of the snippet: no statement, mount write, `os_access` call, tool or
+  module function, and no REPL state is saved.
 - If the model later requests `restart: true`, some work may run again.
 - If the model changes an earlier line while streaming, `CodeMode` resets the REPL and asks it to
   resend the code.
@@ -645,8 +667,9 @@ namespace, for UIs and other capabilities to follow live:
 - `SpeculativeCallClaimedEvent`, `SpeculativeCallMissedEvent`, `SpeculativeCallEvictedEvent`: once
   the snippet runs.
 
-A payload saved under the earlier `closed_statements` and `sandbox_function` keys still loads into
-`closed_statement_count` and `sandbox_function_name`.
+`closed_statements` and `sandbox_function` are deprecated names of the `closed_statement_count` and
+`sandbox_function_name` fields; they still read, with a warning, and payloads saved under them still
+load.
 
 ### Why isn't a call speculating?
 
@@ -1038,7 +1061,8 @@ def my_os(*, name, args, kwargs, **_):
 CodeMode(os_access=my_os)
 ```
 
-The callback takes keyword arguments and may be `async`.
+The callback takes keyword arguments and may be `async`. The deprecated positional form,
+`my_os(name, args, kwargs)`, works until the next breaking release.
 
 The return value decides the call's fate:
 

@@ -75,7 +75,7 @@ where it can't run commands, they walk its files instead, as `find_files` and
 |---|---|
 | `read_file` | Read a text file with line numbers and a content hash. `offset` (the 1-indexed line to start from) and `limit` page through it, up to `max_read_lines` lines and `max_read_chars` characters per call, and the continuation hint names the next line to read. Images, PDFs, and videos up to `max_media_bytes` (5 MB by default) are returned as files (see [Security model](#security-model)); other binary files are described. A file over 64 MiB is described by its size, not read. A line longer than `max_line_chars` is cut ([Long lines and match counts](#long-lines-and-match-counts)). |
 | `write_file` | Create or overwrite a file. Optional `expected_hash` rejects stale writes (optimistic concurrency). |
-| `edit_file` | Exact-string replacement: one `old_text`/`new_text` pair, or a `replacements` batch applied in order. Each `old_text` must match exactly once; a batch is checked in memory and written only if every replacement matches. Optional `expected_hash`. |
+| `edit_file` | Exact-string replacement: one `old_text`/`new_text` pair, or a `replacements` batch applied in order. Each `old_text` must match exactly once; a batch is checked in memory and written only if every replacement matches. Optional `expected_hash`. Refuses a file over 64 MiB. |
 | `list_directory` | List a directory's entries with type indicators and sizes. |
 | `search_files` | Regex search over file contents, optionally narrowed by an `include_glob`; skips files over 10 MiB or unreadable files and reports skipped paths. Starts with a count of matching lines and files. |
 | `find_files` | Glob search over file names (e.g. `*.py`, `**/*.json`). The pattern is relative to `path`; absolute patterns are rejected. |
@@ -182,7 +182,10 @@ must contain the working directory. To work in a subdirectory, set it on the
 workspace instead (`LocalWorkspace('./repo')`).
 
 The instructions name the working directory through [`AnnounceWorkingDirectory`](../announce_working_directory/), which states it once however
-many capabilities bring it, and starts a sandbox that isn't running to ask for it.
+many capabilities bring it, and starts a sandbox that isn't running to ask for it. With `defer_loading=True`, the
+working directory is named in the capability's own instructions when the model loads it instead, so the sandbox starts
+at the load rather than at the start of the run (unless an always-on `AnnounceWorkingDirectory` states it already).
+Under durable execution, the workspace is started at the start of the run anyway.
 
 [`PrefixTools`](https://pydantic.dev/docs/ai/capabilities/prefix-tools/) renames the tools so the model can tell two
 `FileSystem`s apart (`FileSystem().prefix_tools('wiki')` offers `wiki_read_file`), but it
@@ -301,6 +304,8 @@ lands, without parsing tool arguments:
   what it is without a listener for readable targets. For a target the
   workspace cannot read, an approved write has no content guard; passing
   `expected_hash` instead refuses the write before announcement.
+  A `write_file` target over 64 MiB is treated the same way: it is announced
+  without its content and written with no content guard.
 - **Cancel or raise**: a listener that calls `cancel(reason)` stops the change
   before it touches the disk, and the model gets the reason as the tool result.
   A listener that raises instead aborts the run, as any raising event listener
@@ -318,8 +323,9 @@ very large change is not diffed at all, and its `diff` holds only the two file
 headers. A final line without a newline is marked the way `git diff` marks it,
 so a change to the final newline alone is visible. A `FilesSearchedEvent` counts
 the matches the model received; `truncated` says the search stopped at
-`max_search_results` or `max_find_results`. A payload saved under the earlier
-`search` key still loads into `search_kind`.
+`max_search_results` or `max_find_results`. `search` is the deprecated name of
+`search_kind`: it still reads, with a warning, and a payload saved under it
+still loads.
 
 `path` is the normalized location relative to `root_dir`, never an absolute
 path, so it is safe to echo to the model or a UI. `root_dir` is the emitting
@@ -420,7 +426,8 @@ applies the same rule to absolute symlink targets.
   hex.
 - **Optimistic concurrency.** `write_file`/`edit_file` accept an
   `expected_hash` so an agent operating on a stale read is told to re-read
-  rather than overwriting newer content.
+  rather than overwriting newer content. No tool reports a hash for a file over
+  64 MiB, so an `expected_hash` for one is refused.
 - **Ordered changes.** `write_file`, `edit_file` and `create_directory` are
   [sequential tools](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#parallel-tool-calls-concurrency):
   when a model sends several tool calls in one response, each change runs after the
@@ -433,8 +440,9 @@ applies the same rule to absolute symlink targets.
 - **Write targets.** `write_file` won't overwrite a directory. A FIFO, socket,
   or device is refused as not a regular file.
 - **Bounded reads.** `read_file` and `file_info` read a file whole, for its line
-  count and hash, so a file over 64 MiB is described by its size instead. A workspace that
-  doesn't report sizes still reads such a file before describing it.
+  count and hash, so a file over 64 MiB is described by its size instead.
+  `edit_file` refuses such a file, and `write_file` replaces it without reading
+  it. A workspace that doesn't report sizes still reads such a file.
 
 ### Custom storage
 
@@ -477,6 +485,7 @@ A directory pattern also applies to descendants: `denied_patterns=['private']` d
 readable; add a path to `denied_patterns` to make it unreadable. Harness capabilities keep their own files,
 such as spilled tool output and background job status, under `.pydantic-ai-harness/`. Pass an empty list to
 make every path writable.
+`protected_patterns` is its deprecated name and still works, with a warning.
 
 ### Direct access vs. walkers
 

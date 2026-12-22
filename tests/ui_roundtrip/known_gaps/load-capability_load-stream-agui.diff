@@ -1,17 +1,28 @@
 --- expected
 +++ actual
-@@ -45,7 +44,0 @@
+@@ -34,2 +34 @@
+-    "unstated_loads": true,
+-    "client_tool_evidence": true
++    "unstated_loads": true
+@@ -48,8 +46,0 @@
 -    },
 -    {
 -     "kind": "tool-availability-delta",
 -     "tools_added": [
 -      "refund_status"
 -     ],
+-     "tools_removed": [],
 -     "tool_call_id": "load-1"
-@@ -178,6 +170,0 @@
+@@ -179,3 +170 @@
+-   {
+-    "client_tool_evidence": true
+-   },
++   {},
+@@ -186,7 +174,0 @@
 -    },
 -    {
 -     "kind": "tool-availability-delta",
 -     "tools_added": [
 -      "refund_status"
--     ]
+-     ],
+-     "tools_removed": []

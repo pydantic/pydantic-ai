@@ -9,31 +9,30 @@ named `/keys` entry instead of the environment's.
 """
 
 import inspect
-import re
 from functools import partial
 from typing import Annotated, Protocol, TypeGuard
 from urllib.parse import urlsplit
 
 from anyio import to_thread
-from prompt_toolkit import PromptSession
 from pydantic import Field, SecretStr
 from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
 from pydantic_ai.providers import Provider, infer_provider_class
-from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, prompt_api_key, resolve_key
-from pydantic_ai_pax.config.credential_store import credentials_path
+from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, resolve_key
+from pydantic_ai_pax.config.credential_store import storage_summary
 from pydantic_ai_pax.models import COMPATIBLE, CONNECTIONS, DEPRECATED_CONNECTIONS, SignInCancelled, hosted
 from pydantic_ai_pax.models.connections import TokenConnection, load_connection, save_token_connection
-from pydantic_ai_pax.models.profiles import account, parse_model
+from pydantic_ai_pax.models.profiles import account, key_name, parse_model
 from pydantic_ai_pax.models.resolver import no_endpoint
-from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs
+from pydantic_ai_pax.ui.menus.dialogs import command_dialogs
+from pydantic_ai_pax.ui.menus.key_picker import pick_key
 
 
 class KeyConnection(TokenConnection):
-    """A profile's key: a `/keys` reference, or a key typed at sign-in."""
+    """A profile's key: a `/keys` reference, or a key an earlier Pax saved inline at sign-in."""
 
     token: Annotated[SecretStr, Field(min_length=1)] | KeyReference
     """Required and never empty: an empty key would let the provider fall back to the environment's key."""
@@ -72,8 +71,8 @@ KEY_VARIABLES = {
 }
 """Providers whose API key variables are not just `PROVIDER_API_KEY`."""
 
-KEYED_ELSEWHERE = (*CONNECTIONS, 'github-copilot', 'openai-codex')
-"""Providers Pax builds with the key `/model add` or `/login` saved, or a Codex sign-in, never a model's `api_key`."""
+KEYED_ELSEWHERE = ('github-copilot', 'openai-codex')
+"""Providers Pax builds from a GitHub Copilot or Codex sign-in, never a model's `api_key`."""
 
 
 class KeyedProvider(Protocol):
@@ -123,60 +122,43 @@ async def login(*, provider: str, profile: str | None, console: Console, dialogs
         if dialogs is not None:
             raise ValueError(f'Connect {name} in the terminal: /login {name}.')
         saved = await _connect(provider=provider, name=name, console=console)
-    elif dialogs is not None:
-        token = await choose_key(name=_key_name(name), label=f'{provider} API key for {name}', dialogs=dialogs)
-        saved = token is not None and await _save_token(provider=provider, name=name, token=token)
     else:
-        saved = await _save_key(provider=provider, name=name)
+        # Build it before saving, so a provider that also needs an endpoint or region leaves nothing in `/keys`.
+        token = await pick_key(
+            name=key_name(name),
+            label=f'{provider} API key for {name}',
+            dialogs=dialogs or command_dialogs(),
+            check=lambda value: _checked_provider(provider=provider, name=name, token=SecretStr(value)),
+        )
+        if token == '':
+            raise ValueError(f'An API key is required for {name}.')
+        saved = token is not None and await _save_token(name=name, token=token)
     if not saved:
         return SignInCancelled('Sign-in cancelled.')
-    path = credentials_path(account=name)
-    storage = (
-        f'saved in plaintext at {path}' if await to_thread.run_sync(path.exists) else 'saved in the OS credential store'
-    )
-    return f'{name} connected, {storage}. Use {name}:MODEL.'
+    storage = await to_thread.run_sync(partial(storage_summary, account=name))
+    return f'{name} connected. {storage} Use {name}:MODEL.'
 
 
 async def _connect(*, provider: str, name: str, console: Console) -> bool:
     if provider == 'openrouter':
         from pydantic_ai_pax.models import openrouter
 
-        connection = await openrouter.prompt_connection(console=console)
+        connection = await openrouter.prompt_connection(console=console, account=name)
         if connection is None:
             return False
         await to_thread.run_sync(partial(save_token_connection, connection, account=name))
         return True
     from pydantic_ai_pax.models import compatible
 
-    server = await compatible.prompt_connection(DEPRECATED_CONNECTIONS.get(provider, provider))
+    server = await compatible.prompt_connection(DEPRECATED_CONNECTIONS.get(provider, provider), account=name)
     if server is None:
         return False
     await to_thread.run_sync(partial(save_token_connection, server, account=name))
     return True
 
 
-async def _save_key(*, provider: str, name: str) -> bool:
-    prompt: PromptSession[str] = PromptSession()
-    token = await prompt_api_key(prompt=prompt, label=f'{provider} API key for {name}: ')
-    if token is None:
-        return False
-    if not isinstance(token, KeyReference) and not token.strip():
-        raise ValueError(f'An API key is required for {name}.')
-    return await _save_token(
-        provider=provider, name=name, token=token if isinstance(token, KeyReference) else SecretStr(token.strip())
-    )
-
-
-def _key_name(account: str) -> str:
-    """The `/keys` name a key typed for `account` is saved under, such as `OPENAI_WORK` for `openai@work`."""
-    return re.sub(r'\W', '_', account).upper()
-
-
-async def _save_token(*, provider: str, name: str, token: SecretStr | KeyReference) -> bool:
-    connection = KeyConnection(token=token)
-    # Build it now, so a provider that also needs an endpoint or region fails here, not on the next turn.
-    await to_thread.run_sync(partial(_checked_provider, provider=provider, name=name, token=connection.token))
-    await to_thread.run_sync(partial(save_token_connection, connection, account=name))
+async def _save_token(*, name: str, token: KeyReference) -> bool:
+    await to_thread.run_sync(partial(save_token_connection, KeyConnection(token=token), account=name))
     return True
 
 
@@ -186,7 +168,7 @@ def model(name: str, *, base_url: str | None = None, api_key: str | None = None)
     `api_key` names the `/keys` entry saved for the model, which wins over the profile's own key.
     """
     ref = parse_model(name)
-    key = None if api_key is None else _saved_key(api_key)
+    key = None if api_key is None else saved_key(api_key)
     if ref.profile is None and (ref.provider not in hosted.ENDPOINTS or key is not None):
         return hosted.model(name, provider_factory=partial(build_provider, key=key, base_url=base_url))
     if keyed_provider(ref.provider) is None:
@@ -236,7 +218,7 @@ def takes_endpoint(provider: str) -> bool:
         return True
 
 
-def _saved_key(name: str) -> str:
+def saved_key(name: str) -> str:
     """The `/keys` entry a model's `api_key` names, failing closed with the model setting as the fix."""
     keys = load_keys()
     if name not in keys:
@@ -245,13 +227,10 @@ def _saved_key(name: str) -> str:
 
 
 def takes_key(provider: str) -> bool:
-    """Whether a `/keys` entry saved for a `provider:` model replaces its environment's API key.
-
-    Connections such as OpenRouter keep the key `/model add` saved, and Codex signs in instead.
-    """
+    """Whether a `/keys` entry saved for a `provider:` model replaces its environment or connection API key."""
     if provider in KEYED_ELSEWHERE:
         return False
-    if provider.startswith('gateway/'):
+    if provider.startswith('gateway/') or provider in CONNECTIONS:
         return True
     try:
         return keyed_provider(provider) is not None

@@ -22,6 +22,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_pax.app import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.aoe import AoePlugin
+from pydantic_ai_pax.builtin_plugins.ask_user_menu import AskUserPlugin
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
 from pydantic_ai_pax.builtin_plugins.logfire import LogfirePlugin
@@ -648,6 +649,42 @@ async def test_repo_context_global_files_setting_is_tagged_for_older_builds(
     )
 
 
+async def test_ask_user_unattended_settings_are_tagged_for_older_builds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A build that predates the settings drops them and keeps asking, instead of rejecting the declaration.
+
+    Not a VCR test: this is local settings storage and plugin loading, with no provider exchange to record.
+    """
+    harness = Harness(tmp_path)
+    await harness.loader.command(
+        [
+            'add',
+            'ask_user',
+            'pydantic_ai_pax.builtin_plugins.ask_user_menu',
+            '{"questions": false, "question_timeout_seconds": 60}',
+        ]
+    )
+    assert tags(harness.store, 'ask_user') == {
+        'questions': ['ask-user-unattended'],
+        'question_timeout_seconds': ['ask-user-unattended'],
+    }
+    monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'ask-user-unattended'})
+    older = PluginLoader[None](
+        store=harness.store,
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+    )
+    await older.load('ask_user', reason='enabled')
+    entry = next(entry for entry in older.entries() if entry.name == 'ask_user')
+    assert entry.loaded is not None
+    assert (
+        entry.ignored
+        == 'ask_user: ignored saved question_timeout_seconds, questions (needs ask-user-unattended); using defaults.'
+    )
+
+
 def test_plugin_class_requires_passes_tags_through_from_host() -> None:
     class Options(BaseModel):
         mode: str = 'plain'
@@ -706,6 +743,7 @@ def test_plugin_class_requires_passes_tags_through_from_host() -> None:
 def test_builtin_plugins_declare_supported_requires() -> None:
     for plugin_cls in (
         AoePlugin,
+        AskUserPlugin,
         CoderPlugin,
         CompactionPlugin,
         LogfirePlugin,

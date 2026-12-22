@@ -50,6 +50,7 @@ from pydantic_ai_harness.experimental.acp import (
     default_coding_presenter,
 )
 from pydantic_ai_harness.permissions import PermissionRule, Permissions
+from pydantic_ai_pax.builtin_plugins.coder import CoderSettings, operator_paths
 from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths, with_codex_override
 from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
@@ -86,7 +87,7 @@ from pydantic_ai_pax.runtime.session import (
     requested_model,
     supplies_workspace,
 )
-from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
+from pydantic_ai_pax.runtime.stock_agent import open_stock_agent_plugins
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, local_workspace_roots, undecided_notice
 
@@ -534,6 +535,7 @@ async def _session_config(
     session: ACPSession | ACPv2Session,
     *,
     store: SettingsStore,
+    coder: CoderSettings,
     configured: Sequence[AgentCapability[None]] = (),
     global_file_paths: Sequence[str] = (),
 ) -> ACPSessionConfig[None]:
@@ -558,7 +560,9 @@ async def _session_config(
         print(f'The MCP servers the client offered are not connected: {names}.', file=sys.stderr)
 
     async def workspace(ctx: RunContext[None]) -> AbstractCapability[None] | None:
-        # Built each turn, so a `workspace.untrusted_paths` you change applies from the next prompt.
+        # Built each turn, so a `workspace.untrusted_paths` you change applies from the next prompt. Your own files, from
+        # the settings of the `coder` plugin the session loaded, stay `'operator'` in an untrusted folder unless one
+        # holds them.
         # For `workspace_authority` and Review, as `Session` sets it in the terminal.
         path_authority = await enter_run_folder(
             resolved,
@@ -567,6 +571,8 @@ async def _session_config(
             untrusted=lambda: store.load().workspace_untrusted_paths,
             trust=trust,
             working_dir=folder,
+            operator_trust=trust,
+            operator_paths=operator_paths(coder, home=Path.home()),
         )
         local: AgentCapability[None] | None = local_workspace(
             configured, folder, authority=trust.authority, path_authority=path_authority
@@ -687,6 +693,8 @@ async def _open_session_agent(
         config = await _session_config(
             session,
             store=store,
+            # Your own files come from the `coder` settings this session loaded, as in the terminal app.
+            coder=loader.loaded_settings(CoderSettings) or CoderSettings(),
             configured=plugin_capabilities,
             global_file_paths=active_global_file_paths(loader.loaded_plugins()),
         )
@@ -766,22 +774,25 @@ async def _open_stock_acp_router(
 ) -> AsyncGenerator[ACPRouter]:
     global_file_paths = await to_thread.run_sync(_saved_global_file_paths, store)
     acp_settings: dict[str, JsonValue] = {'repo_context.global_file_paths': [*global_file_paths]}
-    async with open_configured_stock_agent(
+    async with open_stock_agent_plugins(
         workspace=workspace,
         model=model,
         capabilities=[_read_only_permissions(store, managed)],
         plugin_settings={'coder': {'sub_agents': False}, 'repo_context': {'global_files': bool(global_file_paths)}},
         setting=acp_settings.__getitem__,
-    ) as agent:
+    ) as (agent, plugins):
+        coder = plugins.loaded_settings(CoderSettings) or CoderSettings()
         router = create_acp_router(
             agent,
             name=name,
             version=version,
-            session_config=lambda session: _session_config(session, store=store, global_file_paths=global_file_paths),
+            session_config=lambda session: _session_config(
+                session, store=store, coder=coder, global_file_paths=global_file_paths
+            ),
             # Pass native v2_session_config so v2 `OtherMcpServer` entries reach `_session_config`'s
             # stderr notice instead of being dropped by the v1 MCP bridge.
             v2_session_config=lambda session: _session_config(
-                session, store=store, global_file_paths=global_file_paths
+                session, store=store, coder=coder, global_file_paths=global_file_paths
             ),
             prompt_capabilities=_PROMPT_CAPABILITIES,
             models=advertised,

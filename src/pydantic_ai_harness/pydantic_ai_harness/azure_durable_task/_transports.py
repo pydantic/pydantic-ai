@@ -27,7 +27,7 @@ from pydantic_ai.durable_exec import (
     WorkspaceCallParams,
     revalidate_function_call,
 )
-from pydantic_ai.durable_exec._capability_operation import serialized_with_history_processed, split_history_processed
+from pydantic_ai.durable_exec._capability_operation import without_history_processed
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
@@ -393,24 +393,19 @@ _CAPABILITY_CALL = TypeAdapter(_CapabilityCall)
 
 
 def capability_transport(restore: RestoreContext) -> _Transport[CapabilityOperationParams, _CapabilityCall]:
-    def dump(params: CapabilityOperationParams) -> _CapabilityCall:
-        snapshot = ContextSnapshot.capture(params.run_context)
-        return _CapabilityCall(
+    return _Transport(
+        _CAPABILITY_CALL,
+        lambda params: _CapabilityCall(
             arguments=params.arguments,
-            context=replace(snapshot, context=serialized_with_history_processed(snapshot.context, params)),
+            context=ContextSnapshot.capture(params.run_context),
             model_id=params.model_id,
-        )
-
-    def load(wire: _CapabilityCall) -> CapabilityOperationParams:
-        context, history_processed = split_history_processed(wire.context.context)
-        return CapabilityOperationParams(
-            restore(replace(wire.context, context=context)),
+        ),
+        lambda wire: CapabilityOperationParams(
+            restore(replace(wire.context, context=without_history_processed(wire.context.context))),
             arguments=wire.arguments,
             model_id=wire.model_id,
-            history_processed=history_processed,
-        )
-
-    return _Transport(_CAPABILITY_CALL, dump, load)
+        ),
+    )
 
 
 @dataclass(kw_only=True)

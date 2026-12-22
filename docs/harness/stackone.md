@@ -11,8 +11,6 @@ Salesforce, or Zendesk. Each instance is scoped to one linked account, which is 
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/stackone/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: StackOne: run actions in a user's linked business apps
@@ -111,7 +109,7 @@ agent = Agent(
 )
 ```
 
-`auth` replaces the earlier `api_key` argument, which is removed.
+`auth` replaces `api_key`, which still works but emits a `HarnessDeprecationWarning`. Passing both raises an error.
 
 ## Control available actions
 
@@ -230,7 +228,7 @@ Handle the resulting deferred approval requests as described in the linked guide
 ## Define the agent in YAML or JSON
 
 The capability also works with Pydantic AI's [agent spec](../agent-spec.md) format for YAML or JSON.
-Keep the API key in `STACKONE_API_KEY` rather than storing it in the file. Specs take no `auth` or `api_key`:
+Keep the API key in `STACKONE_API_KEY` rather than storing it in the file. Specs take no `auth`, and a spec's `api_key` is deprecated:
 
 ```yaml
 # agent.yaml

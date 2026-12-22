@@ -4,8 +4,6 @@ Tell the model today's date, or the current hour, in a time zone you pick. Use i
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/announce_current_time/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Announce Current Time: tell the model the date
@@ -76,6 +74,6 @@ Two `AnnounceCurrentTime` on one agent share the default `id` and merge into one
 
 ## Renamed from `CurrentTime`
 
-This capability was `CurrentTime`, in `pydantic_ai_harness.current_time`. It was renamed to follow the harness naming convention, which names a capability that acts on the run with a verb phrase. The old name is removed. Its default `id` is still `current_time`, so conversations recorded before the rename keep their instruction key.
+This capability was `CurrentTime`, in `pydantic_ai_harness.current_time`. It was renamed to follow the harness naming convention, which names a capability that acts on the run with a verb phrase. The old name still imports, from `pydantic_ai_harness` and `pydantic_ai_harness.current_time`, with a `HarnessDeprecationWarning`, until a future release removes it. Its default `id` is still `current_time`, so conversations recorded before the rename keep their instruction key.
 
-Specs saved before the rename use the `CurrentTime` block name. Rename the block to `AnnounceCurrentTime` to load them; the options are unchanged.
+Specs saved before the rename use the `CurrentTime` block name. To keep loading them, pass the deprecated `CurrentTime` class in `custom_capability_types`, alongside or instead of `AnnounceCurrentTime`: its class name is the block name. To migrate a spec, rename its `CurrentTime` block to `AnnounceCurrentTime`; the options are unchanged.

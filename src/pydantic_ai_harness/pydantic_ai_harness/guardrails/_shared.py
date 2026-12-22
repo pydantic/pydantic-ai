@@ -18,6 +18,7 @@ from pydantic import Field, GetCoreSchemaHandler, TypeAdapter
 from pydantic_core import core_schema, to_json
 from typing_extensions import TypeIs
 
+from pydantic_ai._utils import is_async_callable, run_in_executor
 from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._callable import takes_context
@@ -212,8 +213,13 @@ async def evaluate(
     ctx: RunContext[AgentDepsT],
     value: object,
 ) -> GuardrailResult:
-    """Call `guard` (passing `ctx` when declared), await it, and normalize to `GuardrailResult`."""
-    outcome = guard(ctx, value) if takes_ctx(guard) else guard(value)
+    """Call `guard` (passing `ctx` when declared), await it, and normalize to `GuardrailResult`.
+
+    A sync guard runs in a worker thread, as a sync tool does. A plain `def` may still return an
+    awaitable, which is awaited here.
+    """
+    call = functools.partial(guard, ctx, value) if takes_ctx(guard) else functools.partial(guard, value)
+    outcome = call() if is_async_callable(guard) else await run_in_executor(call)
     if inspect.isawaitable(outcome):
         outcome = await outcome
     if isinstance(outcome, GuardrailResult):

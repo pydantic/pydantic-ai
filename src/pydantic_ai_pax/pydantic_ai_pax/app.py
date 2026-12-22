@@ -24,6 +24,7 @@ from pydantic_ai_pax.config import SETTING_FIELDS, PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings, opened_project, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.dotenv_loading import load_launch_dotenv, loads_after_trust, pending_variables, untrusted_notice
 from pydantic_ai_pax.pax_docs import LEGACY_CAPABILITY_ID, ClaiDocs, PaxDocs
 from pydantic_ai_pax.plugins import SessionEndReason
 from pydantic_ai_pax.plugins.loader import SessionPlugins, plugin_summary, plugin_tool_names
@@ -33,14 +34,20 @@ from pydantic_ai_pax.runtime.reloading import reload_pax
 from pydantic_ai_pax.runtime.session import StockAgent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell, saved_id
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
-from pydantic_ai_pax.runtime.workspace_trust import display_path, prompt_detail, trust_folder
+from pydantic_ai_pax.runtime.workspace_trust import (
+    WorkspaceTrust,
+    display_path,
+    prompt_detail,
+    trust_folder,
+    trust_scope,
+)
 from pydantic_ai_pax.runtime.worktrees import Worktree
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 from pydantic_ai_pax.ui.stderr_relay import relay_stderr
-from pydantic_ai_pax.ui.telemetry_log import telemetry_log, unhandled_log
+from pydantic_ai_pax.ui.telemetry_log import runtime_log, telemetry_log, unhandled_log
 from pydantic_ai_pax.ui.terminal_background import TerminalBackground, terminal_background
 
 DepsT = TypeVar('DepsT')
@@ -238,6 +245,7 @@ async def chat(
             notice='The event loop reported problems, such as connections reset while closing',
             console=console,
         ),
+        runtime_log(shell.context.store.path.with_name('pax.log'), console=console),
         relay_stderr() if console.is_terminal else nullcontext(),
     ):
         async with AsyncExitStack() as stack:
@@ -429,6 +437,9 @@ async def _decide_trust(
     """
     trust = shell.session.trust
     if trust is None or trust.decided or not (console.is_terminal and sys.stdin.isatty()):
+        # No question about the launch folder here; without a question at all (a pinned workspace), `/trust` is the way,
+        # except in the home folder or the filesystem root, whose notice says so.
+        await _say_dotenv_untrusted(console, loads_after_trust(), undecided=trust is not None)
         return
     target, detail = await to_thread.run_sync(
         lambda: (
@@ -443,6 +454,10 @@ async def _decide_trust(
             ),
         )
     )
+    # The launch folder whose `.env` waits for a Yes, when this question is about its trust scope.
+    dotenv = await _dotenv_for_question(console, trust)
+    if dotenv is not None:
+        detail = await _with_dotenv_variables(detail, dotenv)
     if ask is None:
         from pydantic_ai_pax.ui.menus.trust_prompt import ask_trust
 
@@ -450,6 +465,7 @@ async def _decide_trust(
     else:
         trusted = await ask(target, detail)
     if trusted is None:
+        await _say_dotenv_untrusted(console, dotenv)
         console.print(
             'Untrusted for this session. /trust changes it.',
             style=theme.color(theme.INFO),
@@ -457,9 +473,41 @@ async def _decide_trust(
         )
         return
     await shell.process.decide_trust(trust, trusted=trusted)
-    if not trusted:
-        held = '' if trust.scope.remembered else ' for this session'
-        console.print(f'Untrusted{held}. /trust changes it.', style=theme.color(theme.INFO), markup=False)
+    if trusted:
+        if dotenv is not None:
+            await to_thread.run_sync(lambda: load_launch_dotenv(dotenv))
+        return
+    await _say_dotenv_untrusted(console, dotenv)
+    held = '' if trust.scope.remembered else ' for this session'
+    console.print(f'Untrusted{held}. /trust changes it.', style=theme.color(theme.INFO), markup=False)
+
+
+async def _with_dotenv_variables(detail: str, folder: Path) -> str:
+    """`detail`, with the variables a Yes would apply from `folder`'s `.env` named on a line of their own."""
+    dotenv = await to_thread.run_sync(lambda: pending_variables(folder))
+    return detail if dotenv is None else f'{detail}\n{dotenv}'
+
+
+async def _dotenv_for_question(console: Console, trust: WorkspaceTrust) -> Path | None:
+    """The launch folder whose `.env` a Yes to `trust`'s question loads, saying why when the question is about another.
+
+    Only the `pax` command sets a launch folder (`loads_after_trust`); a `chat()` called from code never touches a
+    `.env`. A session that `--resume` moved into another repository is asked about that one, which doesn't cover it.
+    """
+    dotenv = loads_after_trust()
+    if dotenv is None or await to_thread.run_sync(lambda: trust_scope(dotenv).key == trust.scope.key):
+        return dotenv
+    await _say_dotenv_untrusted(console, dotenv, undecided=True)
+    return None
+
+
+async def _say_dotenv_untrusted(console: Console, folder: Path | None, *, undecided: bool = False) -> None:
+    """Say that `folder`'s `.env` is not loaded because the folder isn't trusted, when there is one; `None` says nothing."""
+    if folder is None:
+        return
+    notice = await to_thread.run_sync(lambda: untrusted_notice(folder, undecided=undecided))
+    if notice is not None:
+        console.print(notice, style=theme.color(theme.INFO), markup=False)
 
 
 def _loaded_names(shell: SessionRuntime[DepsT, OutputT], terminal: Terminal[DepsT, OutputT]) -> frozenset[str]:

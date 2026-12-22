@@ -26,6 +26,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.media import MediaStore
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
@@ -474,6 +475,38 @@ async def test_prune_runs_deletes_deep_chains_children_first(tmp_path: Path) -> 
     assert await store.prune_runs(finished_before=datetime.now(UTC)) == depth
 
 
+async def test_prune_runs_checks_each_runs_latest_event(tmp_path: Path) -> None:
+    """A reused `run_id` is pruned only when its latest event by `seq` is terminal and before the cutoff.
+
+    Not a VCR test: local SQLite state, with no model request.
+    """
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = SqliteStepStore(database=store.database)
+    now = datetime.now(UTC)
+    cutoff = now - timedelta(days=30)
+    old = now - timedelta(days=40)
+    runs: dict[str, list[tuple[EventKind, datetime]]] = {
+        'reused-active': [('run_started', old), ('run_completed', old), ('run_started', now)],
+        'reused-active-old': [('run_started', old), ('run_completed', old), ('run_started', old)],
+        'reused-recent': [('run_started', old), ('run_failed', old), ('run_started', now), ('run_completed', now)],
+        'latest-by-seq': [('run_completed', now), ('run_started', old)],
+        'reused-old': [('run_started', old), ('run_failed', old), ('run_started', old), ('run_completed', old)],
+        'old': [('run_started', old), ('run_completed', old)],
+    }
+    for run_id, events in runs.items():
+        await steps.register_run(RunRecord(run_id=run_id))
+        for step_index, (kind, timestamp) in enumerate(events):
+            await steps.append_event(StepEvent(run_id=run_id, kind=kind, step_index=step_index, timestamp=timestamp))
+
+    assert await store.prune_runs(finished_before=cutoff) == 2
+    assert sorted(run.run_id for run in await steps.list_runs()) == [
+        'latest-by-seq',
+        'reused-active',
+        'reused-active-old',
+        'reused-recent',
+    ]
+
+
 async def test_stale_naming_usage_is_still_accounted(tmp_path: Path) -> None:
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     first = await store.save(summary=ConversationSummary(workspace='/a'), messages=[])
@@ -542,6 +575,17 @@ def test_windows_probe_rejects_relative_system_root(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(sys, 'platform', 'win32')
     with pytest.raises(ValueError, match='absolute Windows path'):
         ensure_inactive(ConversationSummary(workspace='/a', outcome='running', owner_pid=123))
+
+
+def test_the_old_session_store_names_are_deprecated_aliases() -> None:
+    with pytest.warns(HarnessDeprecationWarning, match='renamed to `.*conversations.SqliteSessionStore`'):
+        alias = conversations_module.SqliteConversationStore
+    assert alias is SqliteSessionStore
+    with pytest.warns(HarnessDeprecationWarning, match='renamed to `.*conversations.SessionConflict`'):
+        conflict = conversations_module.ConversationConflict
+    assert conflict is SessionConflict
+    with pytest.raises(AttributeError, match='no attribute'):
+        conversations_module.Unknown
 
 
 async def test_only_remembered_writes_keep_their_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

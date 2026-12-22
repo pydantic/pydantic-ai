@@ -1511,6 +1511,10 @@ async def test_image_urls_in_tool_returns_are_downloaded_and_labeled(allow_model
             {'type': 'function_call', 'call_id': 'tool-1', 'name': 'lookup', 'arguments': '{}'},
             {'type': 'function_call_output', 'call_id': 'tool-1', 'output': tool_output},
         ]
+    # The history shows the model calling `lookup`, which this agent doesn't define.
+    removal: list[JsonValue] = (
+        [] if native else [{'role': 'system', 'content': 'The following tool(s) are no longer available: `lookup`'}]
+    )
     request_body: JsonValue = json.loads(captured.requests[0].content)
     assert request_body == {
         'model': 'gpt-6-luna',
@@ -1518,6 +1522,7 @@ async def test_image_urls_in_tool_returns_are_downloaded_and_labeled(allow_model
             {'role': 'user', 'content': 'Look up the image.'},
             *expected_history,
             {'role': 'user', 'content': 'Does the lookup contain an image?'},
+            *removal,
         ],
         'questions': [{'type': 'predicate', 'name': 'response', 'instructions': 'Does the lookup contain an image?'}],
     }
@@ -1584,6 +1589,12 @@ async def test_failed_tool_return_image_keeps_order_and_one_error_wrapper(allow_
                 ],
             },
             {'role': 'user', 'content': 'Does the failed lookup retain its image?'},
+            # The history shows the model calling `lookup`, which this agent doesn't define.
+            *(
+                []
+                if native
+                else [{'role': 'system', 'content': 'The following tool(s) are no longer available: `lookup`'}]
+            ),
         ],
         'questions': [
             {'type': 'predicate', 'name': 'response', 'instructions': 'Does the failed lookup retain its image?'}
@@ -1625,6 +1636,7 @@ async def test_failed_tool_return_keeps_a_structured_item_beside_an_image(allow_
                 ],
             },
             {'role': 'user', 'content': 'Is it warm?'},
+            {'role': 'system', 'content': 'The following tool(s) are no longer available: `weather`'},
         ]
     )
 

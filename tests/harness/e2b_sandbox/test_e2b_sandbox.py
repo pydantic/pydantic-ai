@@ -14,6 +14,7 @@ from typing import Any
 import anyio
 import pytest
 from e2b.exceptions import AuthenticationException, SandboxException
+from inline_snapshot import snapshot
 
 from pydantic_ai import Agent
 from pydantic_ai.agent.spec import AgentSpec
@@ -36,6 +37,7 @@ from pydantic_ai.workspaces import (
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.e2b_sandbox import E2BSandbox, E2BSandboxBackend
+from tests.conftest import Instrumented
 
 from .._tool_calls import call_tools
 from .fake_e2b import FakeE2B
@@ -576,3 +578,92 @@ async def test_every_operation_needs_asyncio(fake_e2b: FakeE2B, anyio_backend: s
         await operations[operation]()
     assert not fake_e2b.create_calls
     assert not fake_e2b.connect_calls
+
+
+async def test_creating_and_attaching_are_traced_under_the_call_that_needed_them(
+    fake_e2b: FakeE2B, instrumented: Instrumented
+) -> None:
+    """Starting a sandbox is slow setup, so it gets its own span inside the call that needed it.
+
+    The child's duration is what startup cost, and the rest of the call's span is the operation.
+    """
+    instrumentation, exporter = instrumented(False)
+    agent = Agent(TestModel(call_tools=['run_command']), capabilities=[instrumentation])
+
+    @agent.tool
+    async def run_command(ctx: RunContext[object]) -> str:
+        return (await ctx.workspace.run(['echo', 'ok'])).stdout
+
+    created = E2BSandboxBackend()
+    await agent.run('go', workspace=created)
+    assert created.ref is not None
+    # Outside a run, as on `result.workspace` after it, attaching records nothing.
+    await E2BSandboxBackend(ref=created.ref).get_sandbox()
+    await agent.run('go', workspace=E2BSandboxBackend(ref=created.ref))
+    fake_e2b.create_error = SandboxException('template sensitive-template-name not found')
+    with pytest.raises(WorkspaceError):
+        await agent.run('go', workspace=E2BSandboxBackend())
+    # Startup that fails once the sandbox exists still names it, so the billed sandbox can be found.
+    fake_e2b.create_error = None
+    fake_e2b.fs_error = SandboxException('mkdir refused')
+    with pytest.raises(WorkspaceError):
+        await agent.run('go', workspace=E2BSandboxBackend(working_dir='/work'))
+
+    spans = sorted(exporter.get_finished_spans(), key=lambda span: span.start_time or 0)
+    names: dict[int, str] = {}
+    for span in spans:
+        context = span.get_span_context()
+        assert context is not None
+        names[context.span_id] = span.name
+    shapes = [
+        (
+            span.name,
+            names.get(span.parent.span_id) if span.parent is not None else None,
+            span.status.status_code.name,
+            dict(span.attributes or {}),
+        )
+        for span in spans
+        if span.name in ('workspace create', 'workspace attach')
+    ]
+    assert shapes == snapshot(
+        [
+            (
+                'workspace create',
+                'workspace run',
+                'UNSET',
+                {'pydantic_ai.workspace.provider': 'e2b', 'pydantic_ai.workspace.id': 'sbx-1'},
+            ),
+            (
+                'workspace attach',
+                'workspace run',
+                'UNSET',
+                {'pydantic_ai.workspace.provider': 'e2b', 'pydantic_ai.workspace.id': 'sbx-1'},
+            ),
+            (
+                'workspace create',
+                'workspace run',
+                'ERROR',
+                {
+                    'pydantic_ai.workspace.provider': 'e2b',
+                    'error.type': 'pydantic_ai.workspaces.protocol.WorkspaceError',
+                },
+            ),
+            (
+                'workspace create',
+                'workspace run',
+                'ERROR',
+                {
+                    'pydantic_ai.workspace.provider': 'e2b',
+                    'pydantic_ai.workspace.id': 'sbx-2',
+                    'error.type': 'pydantic_ai.workspaces.protocol.WorkspaceError',
+                },
+            ),
+        ]
+    )
+
+    exported = [
+        (span.name, dict(span.attributes or {}), [(event.name, dict(event.attributes or {})) for event in span.events])
+        for span in spans
+    ]
+    assert 'sensitive-template-name' not in repr(exported)
+    assert all('sensitive-template-name' not in (span.status.description or '') for span in spans)
