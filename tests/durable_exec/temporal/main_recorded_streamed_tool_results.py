@@ -32,6 +32,9 @@ MAIN_RECORDED_STREAMED_TOOL_RESULTS_HISTORY = (
 )
 MAIN_RECORDED_STREAMED_TOOL_RESULTS_WORKFLOW_ID = 'main-recorded-streamed-tool-results'
 
+IDENTITY = 'main-recorded-streamed-tool-results'
+"""The client and worker identity the history records, in place of the default `<pid>@<host>`."""
+
 
 class _StreamedOut(BaseModel):
     text: str
@@ -92,7 +95,7 @@ async def _record() -> None:  # pragma: no cover
     from tests.temporal_utils import temporal_dev_server_cache_dir
 
     async with await WorkflowEnvironment.start_time_skipping(
-        plugins=[PydanticAIPlugin()], download_dest_dir=temporal_dev_server_cache_dir()
+        plugins=[PydanticAIPlugin()], download_dest_dir=temporal_dev_server_cache_dir(), identity=IDENTITY
     ) as env:
         task_queue = f'main-recorded-streamed-tool-results-{uuid.uuid4()}'
         async with Worker(
@@ -101,6 +104,7 @@ async def _record() -> None:  # pragma: no cover
             workflows=[MainRecordedStreamedToolResultsWorkflow],
             plugins=[AgentPlugin(main_recorded_streamed_tool_results_agent)],
             workflow_runner=UnsandboxedWorkflowRunner(),
+            identity=IDENTITY,
         ):
             handle = await env.client.start_workflow(
                 MainRecordedStreamedToolResultsWorkflow.run,

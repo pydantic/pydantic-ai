@@ -6733,7 +6733,24 @@ async def test_run_stream_captured_history_includes_tool_return_when_history_pro
             await result.get_output()
 
     assert captured == result.all_messages()
-    assert isinstance(captured[-1].parts[0], ToolReturnPart)
+    # The processor trimmed the prior history to its last two messages before the streamed response.
+    assert [
+        (
+            type(message).__name__,
+            [
+                (type(part).__name__, getattr(part, 'content', getattr(part, 'tool_name', None)))
+                for part in message.parts
+            ],
+        )
+        for message in captured
+    ] == snapshot(
+        [
+            ('ModelResponse', [('TextPart', 'third')]),
+            ('ModelRequest', [('UserPromptPart', 'hi')]),
+            ('ModelResponse', [('ToolCallPart', 'final_result')]),
+            ('ModelRequest', [('ToolReturnPart', 'Final result processed.')]),
+        ]
+    )
 
 
 async def test_run_stream_captured_history_keeps_queued_request_ahead_of_response_at_deferred_pause():

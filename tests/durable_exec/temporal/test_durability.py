@@ -4624,7 +4624,7 @@ async def test_a_wrapped_hook_recorded_inline_replays(monkeypatch: pytest.Monkey
 async def test_a_streamed_tool_results_history_recorded_on_main_replays(monkeypatch: pytest.MonkeyPatch):
     """A history whose streamed run held no tool-return request on `main` replays with the gate.
 
-    The history was recorded on `main` at 0b62f6a584ae06c22373db8943a0fe6d433a5d4f with
+    The history was recorded on `main` at c6b632de7afa8cc010c725787f305a7e50181919 with
     `main_recorded_streamed_tool_results.py`, not with this code, which a history recorded in the test itself
     would be. It continues from the history captured from
     `run_stream()`, ending on the unanswered streamed calls, so the continuation re-runs them. Committing the tool
