@@ -2724,16 +2724,28 @@ class Session(Generic[DepsT, OutputT]):
         self._unsaved_turn = False
 
     async def _committed(self, write: Awaitable[ConversationSummary]) -> ConversationSummary:
-        """Await a turn's store write to its end, keeping the revision it committed if the turn is cancelled meanwhile.
+        """Await a turn's store write, keeping the revision it committed if the turn is cancelled meanwhile.
 
         Esc and Ctrl+C cancel a turn with `Task.cancel`, which the shield around the store's worker thread doesn't
         stop: the thread commits while the turn moves on. The session would then keep the revision from before that
         commit, and every later save of the conversation would be refused as changed in another process.
+
+        So the write runs in a task of its own, and a cancelled turn cancels it through anyio instead: a write that
+        hasn't reached the worker thread, or that is stuck, ends at once, while the store's shield lets a commit in
+        that thread finish, and its revision is kept.
         """
-        writing = asyncio.ensure_future(write)
+        scope = CancelScope()
+
+        async def run() -> ConversationSummary | None:
+            with scope:
+                return await write
+            return None
+
+        writing = asyncio.ensure_future(run())
         try:
-            return await asyncio.shield(writing)
+            saved = await asyncio.shield(writing)
         except asyncio.CancelledError:
+            scope.cancel()
             # Waited out as `Interrupts.run` waits out a cancelled operation: the shield stops anyio cancelling
             # this wait again on every await, and a second `Task.cancel` is absorbed.
             with CancelScope(shield=True):
@@ -2741,8 +2753,10 @@ class Session(Generic[DepsT, OutputT]):
                     with suppress(asyncio.CancelledError):
                         await asyncio.wait({writing})
             with suppress(Exception):  # A write that failed committed nothing to keep.
-                self.summary = writing.result()
+                self.summary = writing.result() or self.summary
             raise
+        assert saved is not None, 'only a cancelled turn cancels the write'
+        return saved
 
     async def _save_completed_turn(self) -> None:
         """Save a finished turn; while another Pax holds the database too long, keep it to save later instead.
