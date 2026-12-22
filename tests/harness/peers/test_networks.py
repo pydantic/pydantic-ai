@@ -593,6 +593,16 @@ class TestPeerNetworkConformance:
         assert calls == ['deploy']
         assert _peer_texts(granted.all_messages()) == ['api:approved']
         assert await net.list_pending('bob') == []
+        assert [
+            any(
+                'approved' in str(part.content)
+                for message in request
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, UserPromptPart)
+            )
+            for request in requests
+        ] == [False, True]
 
     async def test_max_received_per_request_caps_across_after_and_before(self, kind: str, tmp_path: Path) -> None:
         net = _make_network(kind, tmp_path)
