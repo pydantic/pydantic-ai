@@ -1952,6 +1952,8 @@ async def test_tool_return_private_tools_survive_serialization() -> None:
     """A `ToolReturn`'s private reveal names survive the durable serialize-and-rebuild, on both record shapes.
 
     An empty list serializes exactly as before the field existed, so older workers' payloads are unchanged.
+    Not a VCR test: the recorded `CallToolResult` is internal to the durable journal and never reaches a
+    provider request, so no cassette could catch a change to it.
     """
     stamped = ToolReturn(return_value='ok', tools=['secret_tool', 'gadget'], _private_tools=['secret_tool'])
     payload = JSON_CODEC.dump(CallToolResult, await wrap_tool_call_result(_async_value(stamped)))
