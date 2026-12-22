@@ -17,7 +17,7 @@ from pydantic_ai.exceptions import (
 )
 
 from .. import _model_errors, usage
-from .._file_input import file_input_feature
+from .._file_input import file_input_feature, generated_file_note
 from .._run_context import RunContext
 from .._utils import (
     PeekableAsyncStream as _PeekableAsyncStream,
@@ -492,7 +492,11 @@ class CohereModel(Model[AsyncClientV2]):
                     thinking.append(item.content)
                 case ToolCallPart():
                     tool_calls.append(self._map_tool_call(item))
-                case NativeToolCallPart() | NativeToolReturnPart() | FilePart() | CompactionPart():  # pragma: no cover
+                case FilePart():
+                    # An assistant turn carries no file content, so the file is named in a text
+                    # note instead of being dropped from the history.
+                    texts.append(generated_file_note(item))
+                case NativeToolCallPart() | NativeToolReturnPart() | CompactionPart():  # pragma: no cover
                     pass
                 case SpeechPart():  # pragma: no cover
                     # Unconverted realtime speech; `prepare_messages` turns these into `TextPart`s in `Model.prepare_messages`.

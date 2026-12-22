@@ -13,6 +13,7 @@ from .messages import (
     BinaryContent,
     DocumentMediaType,
     DocumentUrl,
+    FilePart,
     FileUrl,
     ImageMediaType,
     ImageUrl,
@@ -148,6 +149,22 @@ def unsupported_file_note(item: SendableFile, unsupported: str) -> str:
         details.append(f'{len(item.data):,} bytes')
     described = f' ({", ".join(details)})' if details else ''
     return f'File {item.identifier}{described} was not sent: this model cannot read {unsupported}.'
+
+
+def generated_file_note(part: FilePart) -> str:
+    """The text sent in place of a `FilePart` an adapter cannot send back as a file.
+
+    Assistant turns in most APIs carry text and tool calls only, so a file an earlier turn
+    generated (possibly with another provider) would otherwise vanish from the history the
+    next model is sent. The note names the file the way a tool result would (`See file
+    <identifier>.`), with its media type and size, and says its contents are not included,
+    so the model knows the file exists without mistaking the note for the file itself.
+    """
+    content = part.content
+    return (
+        f'[Generated file {content.identifier} ({content.media_type}, {len(content.data):,} bytes) '
+        'was produced in this turn; its contents are not included here.]'
+    )
 
 
 def inferred_media_type(item: SendableFile) -> str | None:

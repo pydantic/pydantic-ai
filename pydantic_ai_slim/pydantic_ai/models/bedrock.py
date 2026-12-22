@@ -78,7 +78,12 @@ from pydantic_ai import (
     _utils,
     usage,
 )
-from pydantic_ai._file_input import KNOWN_IMAGE_MEDIA_TYPES, KNOWN_VIDEO_MEDIA_TYPES, file_input_feature
+from pydantic_ai._file_input import (
+    KNOWN_IMAGE_MEDIA_TYPES,
+    KNOWN_VIDEO_MEDIA_TYPES,
+    file_input_feature,
+    generated_file_note,
+)
 from pydantic_ai._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
@@ -2133,8 +2138,12 @@ class BedrockConverseModel(Model[BaseClient]):
                     content.extend(self._map_native_tool_call(part))
                 case NativeToolReturnPart():
                     content.extend(self._map_native_tool_return(part))
-                case CompactionPart() | FilePart():
-                    # Compaction and file parts are not sent back to models that don't support them.
+                case FilePart():
+                    # An assistant turn carries no file blocks, so the file is named in a text
+                    # note instead of being dropped from the history.
+                    content.append({'text': generated_file_note(part)})
+                case CompactionPart():
+                    # Compaction parts are not sent back to models that don't support them.
                     pass  # pragma: no cover
                 case SpeechPart():
                     # Unconverted realtime speech; `prepare_messages` turns these into `TextPart`s in `Model.prepare_messages`.
