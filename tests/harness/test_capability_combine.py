@@ -247,7 +247,7 @@ def test_restate_changed_instructions_repeat_every_name_either_lists() -> None:
 
     Not a VCR test: `combine` makes no request.
     """
-    merged = RestateChangedInstructions.combine(
+    merged = RestateChangedInstructions[None].combine(
         [
             RestateChangedInstructions[None](names=['plan', 'mode']),
             RestateChangedInstructions[None](names=['mode', 'tone']),
@@ -263,7 +263,7 @@ def test_deny_unanswered_keeps_the_later_custom_message_over_a_plain_one() -> No
 
     Not a VCR test: `combine` makes no request.
     """
-    merged = DenyUnanswered.combine(
+    merged = DenyUnanswered[None].combine(
         [
             DenyUnanswered[None](message='Nobody approved it.', question_message='Nobody can answer.'),
             DenyUnanswered[None](message='No approver was on duty.'),
@@ -298,7 +298,9 @@ async def test_repo_context_keeps_sniffing_custom_traversal_tools_after_combinin
 
     custom = RepoContext[None](autoload_instructions=False, traversal_tool_names=frozenset({'list_dir'}))
     plain = RepoContext[None](autoload_instructions=False)
-    agent = Agent(FunctionModel(stream_function=stream), capabilities=[custom, plain], tools=[list_dir])
+    agent = Agent(
+        FunctionModel(stream_function=stream), deps_type=type(None), capabilities=[custom, plain], tools=[list_dir]
+    )
     await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
 
     assert surfaced == [True]
