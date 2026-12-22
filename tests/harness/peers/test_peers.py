@@ -41,6 +41,8 @@ from pydantic_ai.run import EnqueueContent
 from pydantic_ai_harness import InputGuardrail, Peers
 from pydantic_ai_harness.guardrails import GuardrailResult
 from pydantic_ai_harness.peers import (
+    MAX_MESSAGE_BYTES,
+    MAX_PENDING,
     InMemoryPeerNetwork,
     PeerDelivery,
     PeerEndpoint,
@@ -52,6 +54,7 @@ from pydantic_ai_harness.peers import (
     SqlitePeerNetwork,
     read_peer_message,
 )
+from pydantic_ai_harness.peers._inbox import InMemoryInbox
 
 
 def message(text: str = 'hello', *, id: str = 'first') -> PeerMessage:
@@ -583,6 +586,33 @@ class TestPeers:
             assert len(pending) == 1
         # The claim was released, so the receiving session reads as idle again.
         assert [peer.status for peer in await sender.list_peers()] == ['idle']
+
+    async def test_listing_survives_a_peer_join_while_reading_an_inbox(self) -> None:
+        started = anyio.Event()
+        release = anyio.Event()
+
+        class WaitingInbox(InMemoryInbox):
+            async def pending(self) -> list[PeerMessage]:
+                started.set()
+                await release.wait()
+                return await super().pending()
+
+        network = InMemoryPeerNetwork()
+        _, sender = await join(network, 'a')
+        b, _ = await join(network, 'b', receiving=True)
+        network._members[b].inbox = WaitingInbox(max_pending=MAX_PENDING, max_message_bytes=MAX_MESSAGE_BYTES)  # pyright: ignore[reportPrivateUsage]
+        result: list[PeerInfo] = []
+        async with anyio.create_task_group() as group:
+
+            async def listing() -> None:
+                result.extend(await sender.list_peers())
+
+            group.start_soon(listing)
+            await started.wait()
+            await join(network, 'c')
+            release.set()
+        assert [peer.handle for peer in result] == ['b']
+        assert [peer.handle for peer in await sender.list_peers()] == ['b', 'c']
 
     @pytest.mark.parametrize('disappears', [False, True])
     async def test_failed_send_can_retry_without_spending_budget_or_duplicate_slot(self, disappears: bool) -> None:
