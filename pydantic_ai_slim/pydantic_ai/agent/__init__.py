@@ -31,6 +31,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, NamedTuple, Self, cast, overload
+from uuid import uuid4
 
 import anyio
 from opentelemetry.trace import NoOpTracer
@@ -7073,7 +7074,7 @@ def _synthetic_capability_id(cls: type[AbstractCapability[Any]], *, taken: Colle
     """
     base_id = to_snake(cls.__name__)
     while True:
-        candidate = _utils.synthetic_capability_id(base_id)
+        candidate = _utils.synthetic_capability_id(base_id, uuid4().hex)
         if candidate not in taken:
             return candidate
 
