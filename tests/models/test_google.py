@@ -160,6 +160,7 @@ with try_import() as imports_successful:
         _metadata_as_usage,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+    from pydantic_ai.profiles.google import GoogleModelProfile
     from pydantic_ai.providers.gateway import gateway_provider
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
@@ -1098,6 +1099,59 @@ def test_google_cloud_penalty_support_by_model(model_name: str, supports_penalti
     assert (penalties <= google_cloud._unsupported_settings()) is not supports_penalties  # pyright: ignore[reportPrivateUsage]
     assert gemini_api.profile.get('google_supports_penalties') is False
     assert penalties <= gemini_api._unsupported_settings()  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'google_cloud', 'ignores_sampling_params'),
+    [
+        ('gemini-3.5-flash', True, False),
+        ('gemini-3.5-flash-lite', True, False),
+        ('gemini-3.5-flash', False, True),
+        ('gemini-3.6-flash', True, True),
+        ('gemini-3.6-flash', False, True),
+    ],
+)
+def test_google_sampling_params_by_route(model_name: str, google_cloud: bool, ignores_sampling_params: bool):
+    """Google Cloud documents the sampling parameters ignored only from Gemini 3.6 Flash on, so the
+    Gemini 3.5 models keep sending them there; the Gemini API documents them ignored for both.
+
+    Unit test: pins profile resolution by model name and route; no request is sent, so there is
+    nothing a cassette could record.
+    """
+    provider: GoogleProvider | GoogleCloudProvider = (
+        GoogleCloudProvider(client=Client(vertexai=True, project='p', location='global'))
+        if google_cloud
+        else GoogleProvider(api_key='key')
+    )
+    model = GoogleModel(model_name, provider=provider)
+    assert model.profile.get('google_ignores_sampling_params', False) is ignores_sampling_params
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'google_cloud', 'override', 'ignores_sampling_params'),
+    [
+        # A user `profile=` wins over both the model-name declaration and the Google Cloud default.
+        ('gemini-3.8-flash', False, False, False),
+        ('gemini-2.5-flash', False, True, True),
+        ('gemini-3.5-flash', True, True, True),
+    ],
+)
+def test_google_sampling_params_profile_override(
+    model_name: str, google_cloud: bool, override: bool, ignores_sampling_params: bool
+):
+    """A user `profile=` wins over both the model-name declaration and the Google Cloud default.
+
+    Unit test: pins profile resolution by model name and route; no request is sent, so there is
+    nothing a cassette could record.
+    """
+    provider: GoogleProvider | GoogleCloudProvider = (
+        GoogleCloudProvider(api_key='test-key') if google_cloud else GoogleProvider(api_key='key')
+    )
+    model = GoogleModel(
+        model_name, provider=provider, profile=GoogleModelProfile(google_ignores_sampling_params=override)
+    )
+    assert model.profile.get('google_ignores_sampling_params', False) is ignores_sampling_params
+    assert ('temperature' in model._unsupported_settings()) is ignores_sampling_params  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_google_model_safety_settings(allow_model_requests: None, google_provider: GoogleProvider):
@@ -7960,6 +8014,117 @@ async def test_google_non_json_response_body_raises_model_api_error(
     cause = errors.UnknownApiResponseError if call == 'stream' else json.JSONDecodeError
     assert isinstance(exc_info.value.__cause__, cause)
     assert exc_info.value.message.startswith('Failed to decode response as JSON')
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'sent'),
+    [
+        ('gemini-3.8-flash', False),
+        ('gemini-3.6-pro', True),
+    ],
+)
+async def test_google_sampling_params_omitted_on_documented_models(
+    allow_model_requests: None, model_name: str, sent: bool, request_capture: RequestCapture
+):
+    """`temperature`, `top_p` and `top_k` reach the wire only when the model doesn't ignore them.
+
+    No recording was made for this test, so a mock transport answers the request and
+    `request_capture` records what the live code built.
+    """
+
+    async def handler(request: HTTPX2Request) -> HTTPX2Response:
+        return HTTPX2Response(
+            200,
+            json={
+                'candidates': [{'content': {'parts': [{'text': 'ok'}], 'role': 'model'}, 'finishReason': 'STOP'}],
+                'usageMetadata': {'promptTokenCount': 1, 'candidatesTokenCount': 1, 'totalTokenCount': 2},
+            },
+        )
+
+    model = GoogleModel(
+        model_name,
+        provider=GoogleProvider(
+            api_key='test-key',
+            http_client=request_capture.http_client(transport=HTTPX2MockTransport(handler)),
+            base_url='http://localhost',
+        ),
+    )
+    await Agent(model, model_settings={'temperature': 0.5, 'top_p': 0.9, 'top_k': 40}).run('Hello')
+
+    generation_config = request_capture.body(':generateContent')['generationConfig']
+    assert isinstance(generation_config, dict)
+    if sent:
+        assert generation_config['temperature'] == 0.5
+        assert generation_config['topP'] == 0.9
+        assert generation_config['topK'] == 40
+    else:
+        assert 'temperature' not in generation_config
+        assert 'topP' not in generation_config
+        assert 'topK' not in generation_config
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'sent'),
+    [
+        # Google Cloud documents the parameters ignored only from Gemini 3.6 Flash on.
+        ('gemini-3.5-flash', True),
+        ('gemini-3.5-flash-lite', True),
+        ('gemini-3.6-flash', False),
+    ],
+)
+async def test_google_sampling_params_on_google_cloud(allow_model_requests: None, model_name: str, sent: bool):
+    """On Google Cloud the 3.5 models keep sending the sampling parameters; from 3.6 on they are omitted.
+
+    No recording was made for this test, so a mock transport answers the request and the handler
+    records what the live code built. `base_url='http://localhost'` keeps the cassette layer out:
+    `vcr_config` ignores localhost, so the mock transport sees the request.
+    """
+    captured: list[bytes] = []
+
+    async def handler(request: HTTPX2Request) -> HTTPX2Response:
+        captured.append(request.content)
+        return HTTPX2Response(
+            200,
+            json={
+                'candidates': [{'content': {'parts': [{'text': 'ok'}], 'role': 'model'}, 'finishReason': 'STOP'}],
+                'usageMetadata': {'promptTokenCount': 1, 'candidatesTokenCount': 1, 'totalTokenCount': 2},
+            },
+        )
+
+    async with HTTPX2AsyncClient(transport=HTTPX2MockTransport(handler)) as http_client:
+        model = GoogleModel(
+            model_name,
+            provider=GoogleCloudProvider(api_key='test-key', http_client=http_client, base_url='http://localhost'),
+        )
+        await Agent(model, model_settings={'temperature': 0.5, 'top_p': 0.9, 'top_k': 40}).run('Hello')
+
+    generation_config = json.loads(captured[0])['generationConfig']
+    assert isinstance(generation_config, dict)
+    if sent:
+        assert generation_config['temperature'] == 0.5
+        assert generation_config['topP'] == 0.9
+        assert generation_config['topK'] == 40
+    else:
+        assert 'temperature' not in generation_config
+        assert 'topP' not in generation_config
+        assert 'topK' not in generation_config
+
+
+async def test_google_sampling_params_omitted_live(
+    allow_model_requests: None, gemini_api_key: str, request_capture: RequestCapture
+):
+    """The recorded request for a documented model carries none of the ignored sampling parameters."""
+    model = GoogleModel(
+        'gemini-3.8-flash',
+        provider=GoogleProvider(api_key=gemini_api_key, http_client=request_capture.http_client(timeout=30)),
+    )
+    await Agent(model, model_settings={'temperature': 0.5, 'top_p': 0.9, 'top_k': 40}).run('Hello')
+
+    generation_config = request_capture.body(':generateContent')['generationConfig']
+    assert isinstance(generation_config, dict)
+    assert 'temperature' not in generation_config
+    assert 'topP' not in generation_config
+    assert 'topK' not in generation_config
 
 
 @pytest.mark.parametrize('stream', [False, True])
