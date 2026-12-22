@@ -38,7 +38,7 @@ if ! jq -e --argjson id "$review_id" '
 fi
 reviewer=$(jq -er '.user.login | select(type == "string" and length > 0) | sub("\\[bot\\]$"; "")' <<<"$review")
 if [ -z "$decision_url" ] && jq -e '
-  .user.login == "github-actions[bot]" and ((.body // "") | test("\\n\\n<!-- douwebot:review run=[123456789][0123456789]* head=[0123456789abcdef]{40}( engine=(claude|opencode|opencode-zai|opencode-deepinfra|opencode-refuseless))? -->\\z"))
+  .user.login == "github-actions[bot]" and ((.body // "") | test("\\n\\n<!-- douwebot:review run=[123456789][0123456789]* head=[0123456789abcdef]{40}( engine=[abcdefghijklmnopqrstuvwxyz0123456789-]+)? -->\\z"))
 ' <<<"$review" >/dev/null; then
   echo 'A douwebot review stays for a maintainer to dismiss. Pass --decision-url <url> linking the public comment that records the maintainer decision.' >&2
   exit 1

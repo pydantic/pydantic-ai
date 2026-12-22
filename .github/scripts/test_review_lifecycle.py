@@ -291,6 +291,12 @@ DECISION_URL = 'https://github.com/pydantic/pydantic-ai/pull/123#issuecomment-45
             None,
             True,
         ),
+        (
+            'github-actions[bot]',
+            f'Blocking findings are recorded inline.\n\n<!-- douwebot:review run=1 head={HEAD} engine=newengine -->',
+            None,
+            False,
+        ),
     ],
 )
 def test_closeout_douwebot_needs_decision_url(
