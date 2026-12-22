@@ -1726,7 +1726,9 @@ them as environment variables.
 
 When saved keys exist, a compatible server's token prompt and OpenRouter's **Use or enter API key** flow
 show a searchable list of names. Choose one, enter a different key privately, or
-choose **No API key** for a compatible server. Esc closes the picker without connecting. Browser
+choose **No API key** for a compatible server. When `/keys` is empty, a compatible server still
+offers **Enter an API key** and **No API key**, and names the entry a typed key is saved as.
+Esc closes the picker without connecting. Browser
 login flows are unchanged. Select keys only for endpoints you trust.
 
 Named keys use the existing credential backend, separate from provider logins and
@@ -1961,7 +1963,7 @@ request already sent. Older queued entries keep their after-turn timing: Enter n
 opens a menu or waits for them. The line below the draft shows checkpoint status without
 replacing the model footer. **Steering at next checkpoint** counts accepted messages still
 waiting for the next model request. **Steering delivered** counts those the turn's run included in its history,
-which is not an acknowledgement from the provider; it stays until the next turn starts. If the run stops first, **Not delivered** tells
+which is not an acknowledgement from the provider; it clears after 5 seconds, or when the turn ends. If the run stops first, **Not delivered** tells
 you to recall and retry. A draft the run does not take, because it has already ended
 while the turn finishes or is not accepting steering, is queued once after any older
 entries to run when the turn ends, and the footer says why (`Run was ending; queued to
