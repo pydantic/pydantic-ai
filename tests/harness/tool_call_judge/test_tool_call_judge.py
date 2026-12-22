@@ -200,7 +200,7 @@ def _ctx(
         tracer=tracer if tracer is not None else NoOpTracer(),
         trace_include_content=trace_include_content,
         messages=messages or [],
-    )
+    ).with_capability_state()  # The run's capability state, which the hooks keep their coverage in.
 
 
 def _tool_def(name: str = 'danger', *, metadata: dict[str, Any] | None = None) -> ToolDefinition:
@@ -1219,6 +1219,24 @@ class TestObservability:
             if span.name == 'tool_call_judge coverage'
         ]
         assert counts == [1, 1], 'each run counts its own matches'
+
+    async def test_each_registration_of_one_judge_counts_its_own_matches(self) -> None:
+        """Each registration of one instance keeps its own coverage, so each reports the call it matched."""
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        judge = _judge(_judge_model('no'))
+        agent = _agent(
+            judge, _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='call-1')), ran=[], extra=judge
+        )
+        agent.instrument = InstrumentationSettings(tracer_provider=provider)
+        await agent.run('go')
+        counts = [
+            (span.attributes or {})['pydantic_ai.tool_call_judge.matched_calls']
+            for span in exporter.get_finished_spans()
+            if span.name == 'tool_call_judge coverage'
+        ]
+        assert counts == [1, 1]
 
     async def test_the_span_records_the_verdict_and_confidence_without_arguments(self) -> None:
         tracer, exporter = _recording_tracer()
