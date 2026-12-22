@@ -442,6 +442,8 @@ RUN_STREAM_TEXT_WAITS_FOR_QUEUED_PATCH = 'pydantic_ai:run_stream_text_waits_for_
 
 A history recorded before committed it and ended the run there, so its next recorded unit is the caller's, not the
 next model request's. Asked through `replay_patched`, only when content is queued as a text output streams in.
+That's mid-run, so on an engine that takes a patch only when first asked in a task's first attempt, such as pgtask,
+a task that suspended or was retried before that keeps committing the text.
 """
 
 _CONVERSATION_ID_NAMESPACE = uuid.UUID('b4a5470b-7dc5-4744-b6d4-27f7c81a3775')

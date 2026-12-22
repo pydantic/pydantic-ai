@@ -179,7 +179,8 @@ def drain_pending_messages_at_end(
     then, and at a [`PendingModelResponse`][pydantic_ai.output.PendingModelResponse] pause, the
     messages stay queued, readable on [`AgentRun.pending_messages`][pydantic_ai.run.AgentRun.pending_messages].
     They stay queued too when the run can't continue (not `can_continue`), as when `run_stream()` already handed
-    its output to the caller.
+    its output to the caller: they aren't delivered or recorded in history, and `run_stream()` doesn't expose them
+    yet (#19683).
     Emits one [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] per drained
     [`enqueue`][pydantic_ai.tools.RunContext.enqueue] call, in enqueue order.
     """

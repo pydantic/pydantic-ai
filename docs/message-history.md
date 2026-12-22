@@ -1299,7 +1299,7 @@ A `priority` controls when the enqueued content is delivered:
 
 An [output tool](output.md#tool-output) call made while content is queued doesn't end the run: it's refused, and the content goes into the next request, whatever its priority, since the run would otherwise have ended there. See [Output while work or messages are pending](output.md#output-while-work-is-pending).
 
-[`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] doesn't commit a streamed text output while content is queued either, so the content goes into another request, as in `run()`. Content queued once it has committed an output stays queued, as you already have the output.
+[`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] doesn't commit a streamed text output while content is queued either, so the content goes into another request, as in `run()`. Content queued once it has committed an output isn't delivered, and isn't in the result's messages. `run_stream()` doesn't give you that content yet ([#19683](https://github.com/pydantic/pydantic-ai/issues/19683)).
 
 A pause is never redirected, so queued content can't skip an approval or abandon a provider's job.
 
