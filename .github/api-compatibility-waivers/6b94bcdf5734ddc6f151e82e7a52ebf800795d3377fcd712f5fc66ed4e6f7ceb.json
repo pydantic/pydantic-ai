@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Harness 0.x, not a break: `ReportStaleFiles` states the stale files from `get_state()` instead of enqueuing them from its own `before_model_request` override, so the override is gone. `ReportStaleFiles().before_model_request` still exists, inherited from `AbstractCapability`, with the same signature, and a subclass that overrides it still runs.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19395"
+}
