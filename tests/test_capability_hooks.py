@@ -3120,7 +3120,7 @@ class TestNodeRunHooks:
         with pytest.raises(UserError) as exc_info:
             if streaming:
                 async with agent.run_stream('hello') as stream:
-                    await stream.get_output()  # pragma: lax no cover
+                    await stream.get_output()  # pragma: no cover
             else:
                 await agent.run('hello')
 
@@ -3154,7 +3154,7 @@ class TestNodeRunHooks:
         with pytest.raises(UserError) as exc_info:
             if streaming:
                 async with agent.run_stream('hello') as stream:
-                    await stream.get_output()  # pragma: lax no cover
+                    await stream.get_output()  # pragma: no cover
             else:
                 await agent.run('hello')
 
@@ -3175,7 +3175,7 @@ class TestNodeRunHooks:
         with pytest.raises(UserError) as exc_info:
             if streaming:
                 async with agent.run_stream('hello') as stream:
-                    await stream.get_output()  # pragma: lax no cover
+                    await stream.get_output()  # pragma: no cover
             else:
                 await agent.run('hello')
 
@@ -3372,7 +3372,7 @@ class TestRunErrorHooks:
         with pytest.raises(UserError) as exc_info:
             if streaming:
                 async with agent.run_stream('hello') as stream:
-                    await stream.get_output()  # pragma: lax no cover
+                    await stream.get_output()  # pragma: no cover
             else:
                 await agent.run('hello')
 
