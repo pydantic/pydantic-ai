@@ -377,7 +377,7 @@ def _group(
     if excerpt is not None:
         text, attributes = _excerpted(text, attributes, excerpt(role, text))
     element = _finished(tag, step, role, text, attributes, part_max_chars)
-    files = _file_elements(part, tag, step, part_max_chars, descriptions)
+    files = _file_elements(part, tag, step, part_max_chars, descriptions, excerpt)
     alone = element
     if files:
         assert isinstance(part, UserPromptPart)
@@ -619,22 +619,20 @@ def _file_elements(
     step: int,
     part_max_chars: int | None,
     descriptions: Mapping[str, str],
+    excerpt: Excerpt | None = None,
 ) -> list[str]:
     """An element for each file attached to a user prompt that has a recorded description: data, nobody's words."""
     if not isinstance(part, UserPromptPart):
         return []
-    return [
-        _finished(
-            tag,
-            step,
-            'data',
-            description,
-            {'authority': 'none', 'kind': 'file', 'file': _file_kind(item)},
-            part_max_chars,
-        )
-        for item in _files(part)
-        if (description := _file_description(item, descriptions)) is not None
-    ]
+    elements: list[str] = []
+    for item in _files(part):
+        if (description := _file_description(item, descriptions)) is None:
+            continue
+        attributes: dict[str, str | None] = {'authority': 'none', 'kind': 'file', 'file': _file_kind(item)}
+        if excerpt is not None:
+            description, attributes = _excerpted(description, attributes, excerpt('data', description))
+        elements.append(_finished(tag, step, 'data', description, attributes, part_max_chars))
+    return elements
 
 
 def _text(content: str | TextContent | Sequence[UserContent]) -> str:
@@ -745,9 +743,7 @@ def _describe_capability(
     return 'data', text, {**written, 'kind': part.kind}
 
 
-def _excerpted(
-    text: str, attributes: dict[str, str | None], kept: range | None
-) -> tuple[str, dict[str, str | None]]:
+def _excerpted(text: str, attributes: dict[str, str | None], kept: range | None) -> tuple[str, dict[str, str | None]]:
     """`text` cut to `kept`, marked where text was removed, with a `truncated` attribute that says which end.
 
     `truncated` is `start`, `end` or `both`, so a reader never takes an excerpt for the whole part. The cut is made
@@ -755,7 +751,8 @@ def _excerpted(
     """
     if kept is None:
         return text, attributes
-    start, stop = max(kept.start, 0), min(kept.stop, len(text))
+    start = max(kept.start, 0)
+    stop = max(start, min(kept.stop, len(text)))
     cut_start, cut_end = start > 0, stop < len(text)
     if not cut_start and not cut_end:
         return text, attributes
