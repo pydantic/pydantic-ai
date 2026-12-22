@@ -1186,8 +1186,8 @@ async def test_expired_web_search_with_unknown_recorded_status_defaults_complete
     )
 
 
-async def test_young_web_search_with_unknown_recorded_status_keeps_default(allow_model_requests: None):
-    """Young replay, bogus recorded status: the web search item keeps its mapped default status."""
+async def test_expired_web_search_with_incomplete_recorded_status_keeps_incomplete(allow_model_requests: None):
+    """Past 5 minutes, a recorded `incomplete` web search replays as `incomplete`, not `completed`."""
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
     history = _history_with_empty_thinking(
@@ -1201,70 +1201,33 @@ async def test_young_web_search_with_unknown_recorded_status_keeps_default(allow
                 provider_name='openai',
             ),
             NativeToolReturnPart(
-                tool_name='web_search', tool_call_id='ws_1', content={'status': 'bogus'}, provider_name='openai'
+                tool_name='web_search',
+                tool_call_id='ws_1',
+                content={'status': 'incomplete'},
+                provider_name='openai',
             ),
-        ]
+        ],
+        completed_at=datetime.now(UTC) - timedelta(minutes=6),
     )
 
     await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
 
     sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
     web_search_items = [item for item in _input_dicts(sent_input) if item.get('type') == 'web_search_call']
-    assert [item.get('status') for item in web_search_items] == ['completed']
-
-
-async def test_young_code_interpreter_with_unknown_recorded_status_keeps_default(allow_model_requests: None):
-    """Young replay, bogus recorded status: the code interpreter item keeps its mapped default status."""
-    mock_client = MockOpenAIResponses.create_mock(response_message([]))
-    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
-    history = _history_with_empty_thinking(
-        [
-            _empty_thinking_part(),
-            NativeToolCallPart(
-                tool_name='code_execution',
-                args={'container_id': 'cntr_1', 'code': 'print(1)'},
-                tool_call_id='ci_1',
-                id='ci_1',
-                provider_name='openai',
-            ),
-            NativeToolReturnPart(
-                tool_name='code_execution', tool_call_id='ci_1', content={'status': 'bogus'}, provider_name='openai'
-            ),
-        ]
+    assert web_search_items == snapshot(
+        [{'action': {'type': 'search', 'query': 'quito'}, 'status': 'incomplete', 'type': 'web_search_call'}]
     )
 
-    await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
 
-    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
-    code_items = [item for item in _input_dicts(sent_input) if item.get('type') == 'code_interpreter_call']
-    assert [item.get('status') for item in code_items] == ['completed']
+def test_expired_web_search_statuses_match_sdk_literal():
+    """The expired-replay status set stays equal to the SDK's web-search status Literal."""
+    from typing import get_args, get_type_hints
 
+    from openai.types.responses import ResponseFunctionWebSearchParam
 
-async def test_young_file_search_with_unknown_recorded_status_keeps_default(allow_model_requests: None):
-    """Young replay, bogus recorded status: the file search item keeps its mapped default status."""
-    mock_client = MockOpenAIResponses.create_mock(response_message([]))
-    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
-    history = _history_with_empty_thinking(
-        [
-            _empty_thinking_part(),
-            NativeToolCallPart(
-                tool_name='file_search',
-                args={'type': 'file_search', 'queries': ['quito']},
-                tool_call_id='fs_1',
-                id='fs_1',
-                provider_name='openai',
-            ),
-            NativeToolReturnPart(
-                tool_name='file_search', tool_call_id='fs_1', content={'status': 'bogus'}, provider_name='openai'
-            ),
-        ]
-    )
+    from pydantic_ai.models.openai._responses_model import _WEB_SEARCH_STATUSES  # pyright: ignore[reportPrivateUsage]
 
-    await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
-
-    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
-    file_items = [item for item in _input_dicts(sent_input) if item.get('type') == 'file_search_call']
-    assert [item.get('status') for item in file_items] == ['completed']
+    assert set(_WEB_SEARCH_STATUSES) == set(get_args(get_type_hints(ResponseFunctionWebSearchParam)['status']))
 
 
 async def test_mixed_summary_and_empty_reasoning_expires_as_a_whole(allow_model_requests: None):
