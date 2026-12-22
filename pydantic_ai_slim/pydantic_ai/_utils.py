@@ -87,10 +87,11 @@ if TYPE_CHECKING:
 
 
 def validate_agent_run_result(result: AgentRunResult[Any] | None) -> AgentRunResult[Any]:
-    """Return `result`, raising `UserError` when an `after_run` hook returned `None` instead of one."""
+    """Return `result`, raising `UserError` when a run-lifecycle hook returned `None` instead of one."""
     if result is None:
         raise UserError(
-            'An `after_run` hook returned `None` instead of an `AgentRunResult`. Return an `AgentRunResult`.'
+            'An `after_run`, `wrap_run` or `on_run_error` hook returned `None` instead of an `AgentRunResult`. '
+            'Return an `AgentRunResult`.'
         )
     return result
 
@@ -124,7 +125,8 @@ def validate_validated_tool_args(args: dict[str, Any] | None) -> dict[str, Any]:
     """Return `args`, raising `UserError` when a tool-validation hook returned `None` instead of them."""
     if args is None:
         raise UserError(
-            'An `on_tool_validate_error` hook returned `None` instead of validated tool arguments. '
+            'An `on_tool_validate_error`, `after_tool_validate` or `wrap_tool_validate` hook returned `None` '
+            'instead of validated tool arguments. '
             'Return a `dict` of validated tool arguments to recover from the validation error, or raise to let it propagate.'
         )
     return args

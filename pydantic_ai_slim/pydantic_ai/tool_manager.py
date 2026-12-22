@@ -895,6 +895,7 @@ class ToolManager(Generic[AgentDepsT]):
         """Run validation with `wrap_tool_validate` around the complete validation lifecycle."""
         cap = self.root_capability
         handler_validated_args: dict[str, Any] | None = None
+        lifecycle_completed = False
 
         # Output tools are internal — they don't fire user-facing tool hooks, matching how
         # `WrapperToolset` and `prepare_tools` exclude them.
@@ -902,12 +903,16 @@ class ToolManager(Generic[AgentDepsT]):
             tool_def = tool.tool_def
 
             async def lifecycle(args: str | dict[str, Any]) -> dict[str, Any]:
-                nonlocal handler_validated_args
+                nonlocal handler_validated_args, lifecycle_completed
                 handler_validated_args = None
+                lifecycle_completed = False
                 validated_args = await self._run_validation_lifecycle(
                     cap, ctx, call, tool, args, allow_partial=allow_partial
                 )
                 # A wrap deferral is valid only after its most recent handler call completed.
+                # Completion is tracked separately: the lifecycle can complete with `None` args
+                # when a validation hook returned `None`, which is not "has not run yet".
+                lifecycle_completed = True
                 handler_validated_args = validated_args
                 return validated_args
 
@@ -920,9 +925,9 @@ class ToolManager(Generic[AgentDepsT]):
                     handler=lifecycle,
                 )
             except (CallDeferred, ApprovalRequired) as e:
-                if handler_validated_args is None:
+                if not lifecycle_completed:
                     raise _validate_hook_deferral_error('wrap_tool_validate', e) from e
-                raise _ValidationDeferral(e, handler_validated_args) from e
+                raise _ValidationDeferral(e, _utils.validate_validated_tool_args(handler_validated_args)) from e
         else:
             validated_args = await self._validate_tool_args(
                 call,

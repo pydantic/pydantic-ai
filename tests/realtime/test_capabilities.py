@@ -1538,6 +1538,27 @@ async def test_after_run_transforms_session_result() -> None:
     assert session.result.output == 'transformed: answer'
 
 
+async def test_after_run_returning_none_raises_user_error() -> None:
+    """An `after_run` hook returning `None` in a realtime session raises `UserError` naming the hooks."""
+
+    class ReturnNoneCapability(AbstractCapability[None]):
+        async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
+            return None  # pyright: ignore[reportReturnType]
+
+    agent = Agent(capabilities=[ReturnNoneCapability()], deps_type=type(None))
+    model = _RecordingModel(connection_events=[OutputTranscript(text='answer', is_final=True), ResponseDone()])
+
+    with pytest.raises(UserError) as exc_info:
+        async with agent.realtime(model).session() as session:
+            async for _ in session:
+                pass
+
+    assert str(exc_info.value) == (
+        'An `after_run`, `wrap_run` or `on_run_error` hook returned `None` instead of an `AgentRunResult`. '
+        'Return an `AgentRunResult`.'
+    )
+
+
 async def test_wrap_run_short_circuits_before_session_connects() -> None:
     """A `wrap_run` short-circuit returns a closed result-only session without connecting."""
 

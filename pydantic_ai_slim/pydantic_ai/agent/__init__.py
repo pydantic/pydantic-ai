@@ -479,7 +479,7 @@ class _WrapRunHandoff:
         # cancellation is still pending on this task, re-assert it rather than let the run
         # finalize as a success.
         _utils.raise_if_cancelling()
-        await self.finalize(result)
+        await self.finalize(_utils.validate_agent_run_result(result))
         self.run_error = None
 
     async def recover(self, wrap: _utils.ScopedTask[AgentRunResult[Any]], run_error: BaseException) -> None:
@@ -6048,7 +6048,6 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 await stack.enter_async_context(self.model._run_scope())  # pyright: ignore[reportPrivateUsage]
 
             async def _finalize_result(result: AgentRunResult[Any]) -> None:
-                result = _utils.validate_agent_run_result(result)
                 self.usage_limits.check_cost(result.usage)
                 # A first-party cancellation request remains terminal even if a hook consumed the
                 # task's cancellation counter (past the helper's `raise_if_cancelling` backstop).
