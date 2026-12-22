@@ -972,10 +972,10 @@ def _restates_the_opening_statement(**changes: str) -> CompactionBuilder:
 
 
 def _lowered_agent_with_an_appended_prompt(
-    build: CompactionBuilder, *others: AbstractCapability[Any]
+    build: CompactionBuilder, *others: AbstractCapability[None]
 ) -> Agent[None, str]:
     compactor = Returns(build, id='plugin').with_authority('none')
-    agent = Agent(seen_by([]), capabilities=[RequestOnce(), compactor, *others])
+    agent = Agent(seen_by([]), deps_type=type(None), capabilities=[RequestOnce(), compactor, *others])
 
     @agent.system_prompt(on_change='append')
     def database() -> str:
@@ -1061,7 +1061,7 @@ def _request_scoped_empty_copy(request: CompactionRequest) -> CompactionResult:
 
 
 @dataclass
-class _SentAfterCompaction(AbstractCapability[Any]):
+class _SentAfterCompaction(AbstractCapability[None]):
     """Records the request parts the compacted request was sent with, before Pydantic AI renders them.
 
     By then `request_context.messages` is the rendered request, so this reads the request as the hooks and the
@@ -1071,7 +1071,7 @@ class _SentAfterCompaction(AbstractCapability[Any]):
     parts: list[ModelRequestPart] = field(default_factory=list[ModelRequestPart])
 
     async def after_model_request(
-        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
         hooked = request_context._hooked_messages  # pyright: ignore[reportPrivateUsage]
         assert hooked is not None
