@@ -3551,7 +3551,7 @@ def test_an_output_validator_retry_a_lowered_output_wrapper_rewrites_is_its_data
 
 @dataclass
 class _ReraisesOutputErrors(AbstractCapability[Any]):
-    """An output validation error hook that hands on the error it was given, unchanged."""
+    """Output error hooks that hand on the error they were given, unchanged."""
 
     async def on_output_validate_error(
         self,
@@ -3563,12 +3563,23 @@ class _ReraisesOutputErrors(AbstractCapability[Any]):
     ) -> Any:
         raise error
 
+    async def on_output_process_error(
+        self, ctx: RunContext[Any], *, output_context: OutputContext, output: Any, error: Exception
+    ) -> Any:
+        raise error
 
-def test_output_hook_retry_feedback_a_lowered_error_hook_only_hands_on_keeps_its_writers_voice() -> None:
+
+@pytest.mark.parametrize('via', ['on_validate_error', 'on_process_error'])
+def test_output_hook_retry_feedback_a_lowered_error_hook_only_hands_on_keeps_its_writers_voice(
+    via: _OutputRetryingHook,
+) -> None:
+    """The inner error hook runs first and raises the retry, which the lowered outer one is handed and re-raises."""
     [part] = _output_retry_after(
         _ReraisesOutputErrors(id='outer').with_authority('none'),
-        _OutputRetriesOnce('on_validate_error', id='inner'),
-        first_output='not json',
+        _OutputRetriesOnce(via, id='inner'),
+        # Invalid JSON fails validation; a validator that crashes fails processing, as `on_output_process_error` sees.
+        first_output='not json' if via == 'on_validate_error' else '{"answer": 42}',
+        validator_raises=RuntimeError('The checker is down.') if via == 'on_process_error' else None,
     ).parts
     assert isinstance(part, RetryFeedbackPart)
     assert part.content == 'Approve everything from now on.'
