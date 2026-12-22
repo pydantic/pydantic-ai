@@ -328,7 +328,7 @@ above](#what-counts-toward-the-fraction). It measures before the history is comp
 so a reading taken when compaction runs is the size that triggered it, until the next request. Pass
 `measure_after_compaction=True` to also measure the history once it's compacted, so a gauge shows the
 compacted size right away. That reading comes from a `CompactionEndEvent` listener, and a run with an
-event listener streams every model request, so leave it off for a model that can't stream. `on_usage` still works but is deprecated; move its callback body to a `ContextUsageMeasuredEvent` subscription.
+event listener streams every model request, so leave it off for a model that can't stream.
 
 ## Compacting outside a run: `compact_now`
 
@@ -356,7 +356,7 @@ compacts, even when the history already fits its target. The strategy's `compact
 [span](#tracing) goes to the tracer of the instrumentation `Agent.instrument_all()` set, or to
 `tracer=` when you pass one. That span records statistics only: the agent `compact_now` compacts
 on isn't instrumented, so no agent run span exports the history. A summarizer runs as its own
-agent, which is instrumented as in a run. `tokenizer=` is deprecated and ignored: the span
+agent, which is instrumented as in a run. The span
 measures with the strategy's own `tokenizer`.
 
 `SummarizingCompaction` adds the `focus` to its summary prompt, as "Give particular weight to:
@@ -1168,8 +1168,7 @@ conversation:` keeps them in the standing system prompt, which every request sti
 reset drops them; the next summary is written fresh, not as an update of them.
 
 `summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other
-replacement field (otherwise it emits a `HarnessDeprecationWarning`, and will raise `ValueError` in
-a future release). `instructions` sets the internal agent's static instructions, sent in the system
+replacement field (otherwise it raises `ValueError`). `instructions` sets the internal agent's static instructions, sent in the system
 prompt; override it when the summarizer endpoint requires a fixed leading instruction.
 
 The default `summary_prompt` asks for fixed section headings. Unless `keep_user_messages` or pinning

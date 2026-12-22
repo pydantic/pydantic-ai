@@ -4,7 +4,6 @@ handler ids, the kept tail, the layout around the part, and the usage of its own
 from __future__ import annotations
 
 import importlib
-import warnings
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -36,7 +35,6 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai.workspaces import WorkspaceRef
-from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.compaction import (
     DEFAULT_CONTEXT_WINDOW,
@@ -178,13 +176,10 @@ class TestRemovedNames:
         [
             ('pydantic_ai_harness.compaction', 'CompactionStrategy', '`compact_history`'),
             ('pydantic_ai_harness.compaction', 'SupportsFocus', '`CompactionRequest.focus`'),
-            ('pydantic_ai_harness.experimental.compaction', 'CompactionStrategy', '`compact_history`'),
         ],
     )
     def test_importing_a_removed_name_says_what_replaces_it(self, module: str, name: str, replacement: str) -> None:
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore', HarnessDeprecationWarning)
-            imported = importlib.import_module(module)
+        imported = importlib.import_module(module)
         with pytest.raises(ImportError, match=rf'`{name}` was removed from `{module}`\..*{replacement}'):
             exec(f'from {module} import {name}', {})
         with pytest.raises(ImportError, match=f'`{name}` was removed'):

@@ -20,8 +20,6 @@ import anyio
 import pytest
 from inline_snapshot import snapshot
 
-import pydantic_ai_harness
-import pydantic_ai_harness.bubblewrap_sandbox as bubblewrap_sandbox
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.exceptions import UserError
@@ -786,29 +784,6 @@ async def test_capability_keeps_the_wrapped_policy_and_declines_foreign_refs(tmp
     assert workspace_layers(result.workspace) == [BubblewrapWorkspace, ReadOnlyWorkspace, LocalWorkspaceBackend]
     with pytest.raises(UserError, match="none of the agent's workspace capabilities recognized it"):
         await agent.run('go', workspace=WorkspaceRef(provider='local', id=str(tmp_path / 'elsewhere')))
-
-
-async def test_deprecated_bubblewrap_sandbox_alias_warns_and_wraps(tmp_path: Path) -> None:
-    expected = 'BubblewrapSandbox is deprecated, use BubblewrappedWorkspace instead; it will be removed in v1.'
-    with pytest.warns(HarnessDeprecationWarning, match=f'^{expected}$'):
-        from_root = pydantic_ai_harness.BubblewrapSandbox
-    with pytest.warns(HarnessDeprecationWarning, match=f'^{expected}$'):
-        from_submodule = bubblewrap_sandbox.BubblewrapSandbox
-
-    assert from_root is BubblewrappedWorkspace
-    assert from_submodule is BubblewrappedWorkspace
-    assert 'BubblewrapSandbox' not in pydantic_ai_harness.__all__
-    assert 'BubblewrapSandbox' not in bubblewrap_sandbox.__all__
-    with pytest.raises(AttributeError, match='has no attribute'):
-        _ = bubblewrap_sandbox.DoesNotExist
-
-    wrapped = LocalWorkspace(tmp_path)
-    assert from_root(wrapped, allow_internet_access=True, bwrap_args=('--tmpfs', '/opt')) == BubblewrappedWorkspace(
-        wrapped, allow_internet_access=True, bwrap_args=('--tmpfs', '/opt')
-    )
-    agent = Agent(TestModel(), capabilities=[from_root(wrapped)])
-    result = await agent.run('go')
-    assert workspace_layers(result.workspace) == [BubblewrapWorkspace, LocalWorkspaceBackend]
 
 
 def test_network_is_a_deprecated_name_for_allow_internet_access(tmp_path: Path) -> None:

@@ -242,7 +242,7 @@ agent = Agent('{{ anthropic:large }}', deps_type=User, capabilities=[UsersModal(
 | `create_app_if_missing` | Create that app if it doesn't exist. Default: `True`. |
 | `sandbox_timeout` | Seconds a new sandbox lives before Modal stops it, from 10 to 86,400. Default: `86_400`. |
 | `idle_timeout` | Seconds without activity before Modal stops a new sandbox. Default: `None`, no idle limit. |
-| `allow_internet_access` | Network access for newly created sandboxes. `False` sets Modal's `block_network` but doesn't change an existing sandbox, including one a run resumes from message history or a deprecated `sandbox_id=` pins. To continue a conversation in a new sandbox with networking off, remove any `sandbox_id=` and pass `workspace='new'` to the run. Default: `True`. |
+| `allow_internet_access` | Network access for newly created sandboxes. `False` sets Modal's `block_network` but doesn't change an existing sandbox, including one a run resumes from message history. To continue a conversation in a new sandbox with networking off, pass `workspace='new'` to the run. Default: `True`. |
 | `working_dir` | Absolute directory commands start in and relative paths resolve against. Default: `/root` on the default image, otherwise the image's own. Created on a new sandbox. On an attached one, it must already exist. |
 | `env` | Environment variables every command gets. Default: `None`. Nothing from your machine reaches the sandbox. The agent's commands can read these, so leave out secrets it shouldn't see. |
 | `client` | A `modal.Client`, such as one from `modal.Client.from_credentials`. Default: `None`, Modal's client from the environment or config. |
@@ -275,22 +275,22 @@ Add `TemporalDurability()` next to `ModalSandbox()` and install the `temporal` e
 
 <span id="migration-table"></span><span id="what-changed-in-the-lifecycle"></span>
 
-The previous `ModalSandbox` registered its own `run_command`, `read_file`, `write_file` and `list_directory` tools and terminated its sandbox when the run ended. Now it only supplies the sandbox, so add `Coder()`, or `Shell()` and `FileSystem()`. Old arguments still construct, with a `HarnessDeprecationWarning` that names the replacement, and are ignored (`sandbox_id` still attaches). Removed imports fail with an error that names the replacement.
+The previous `ModalSandbox` registered its own `run_command`, `read_file`, `write_file` and `list_directory` tools and terminated its sandbox when the run ended. Now it only supplies the sandbox, so add `Coder()`, or `Shell()` and `FileSystem()`. The old arguments are removed: passing one raises `TypeError`. Removed imports fail with an error that names the replacement.
 
 | Previous API | Now |
 | --- | --- |
 | Sandbox terminated when the run ends | No longer: it keeps running, and billing, until its `sandbox_timeout` (24 hours by default) ends it. Set `idle_timeout=`, or call `await ModalSandbox().destroy(result.workspace.ref)`. |
 | `image`, `app_name`, `create_app_if_missing`, `env` | Unchanged. `image` also takes a `modal.Image`, and its default now has `git` and `ripgrep`. |
 | `sandbox_timeout` | Unchanged name. The default is now `86_400` (24 hours) instead of `300`. |
-| `workdir` | Renamed `working_dir`. `workdir=` still works, with a deprecation warning. |
+| `workdir` | Renamed `working_dir`. |
 | Default working directory | `/root` on the default image, where the old default image (`python:3.12-slim`) started commands in `/`. A custom image keeps its own `WORKDIR`. |
-| `sandbox_id` | Deprecated. It still attaches to that sandbox when the run has no ref of its own, even with `workspace='new'`. Use `agent.run(..., workspace=WorkspaceRef(provider='modal', id=sandbox_id))`. |
-| `session`, `ModalSandboxSession` | `session` is deprecated and ignored. `ModalSandboxSession` is removed. Use `agent.run(..., workspace=ModalSandboxBackend(sandbox=<modal.Sandbox>))`. |
-| `default_command_timeout` | Deprecated and ignored. Use `Shell(default_timeout=...)`. |
-| `max_command_timeout` | Deprecated and ignored, with no direct equivalent. Nothing caps a timeout the model asks for. `Shell(default_timeout=...)` sets the timeout of commands that don't give one. `sandbox_timeout` limits the lifetime of a new sandbox and does not apply to attached sandboxes. |
-| `max_output_bytes`, `max_output_lines` | Deprecated and ignored. Use `Shell(max_output_chars=...)` or `ToolOutputLimits`. A command whose combined stdout and stderr pass 10 MiB is stopped and raises `WorkspaceOutputLimitError`. |
-| `max_read_bytes` | Deprecated and ignored. Use `FileSystem(max_read_lines=..., max_read_chars=...)`. |
-| `instructions` | Deprecated and ignored. Use the agent's `instructions`. |
+| `sandbox_id` | Removed. Use `agent.run(..., workspace=WorkspaceRef(provider='modal', id=sandbox_id))`. |
+| `session`, `ModalSandboxSession` | Removed. Use `agent.run(..., workspace=ModalSandboxBackend(sandbox=<modal.Sandbox>))`. |
+| `default_command_timeout` | Removed. Use `Shell(default_timeout=...)`. |
+| `max_command_timeout` | Removed, with no direct equivalent. Nothing caps a timeout the model asks for. `Shell(default_timeout=...)` sets the timeout of commands that don't give one. `sandbox_timeout` limits the lifetime of a new sandbox and does not apply to attached sandboxes. |
+| `max_output_bytes`, `max_output_lines` | Removed. Use `Shell(max_output_chars=...)` or `ToolOutputLimits`. A command whose combined stdout and stderr pass 10 MiB is stopped and raises `WorkspaceOutputLimitError`. |
+| `max_read_bytes` | Removed. Use `FileSystem(max_read_lines=..., max_read_chars=...)`. |
+| `instructions` | Removed. Use the agent's `instructions`. |
 | `run_command` tool | Removed. Use `Shell()`. |
 | `read_file`, `write_file`, `list_directory` tools | Removed. Use `FileSystem()`. It only reaches the working directory and below. `FileSystem(root_dir='/')` reaches the whole sandbox, as the old tools did. `read_file`'s `offset` counts lines from 1, as the old tool did. |
 | `PrefixTools(ModalSandbox(...), prefix='modal')` next to `Shell()` or `FileSystem()` | The `modal_*` tools are gone, and the unprefixed `Shell` and `FileSystem` tools, which used to act on your machine, now run in the sandbox. Drop `PrefixTools`. |
