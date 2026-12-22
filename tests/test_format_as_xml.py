@@ -765,6 +765,34 @@ def test_root_model_nested_in_parent_uses_field_name():
 """)
 
 
+def test_root_model_in_base_model_parent_uses_field_name():
+    class ListRoot(RootModel[list[int]]):
+        pass
+
+    class Parent(BaseModel):
+        values: ListRoot
+
+    parent = Parent(values=ListRoot(root=[1, 2]))
+    assert format_as_xml(parent) == snapshot("""\
+<values>
+  <item>1</item>
+  <item>2</item>
+</values>\
+""")
+
+
+def test_root_model_list_root_with_root_tag():
+    class ListRoot(RootModel[list[int]]):
+        pass
+
+    assert format_as_xml(ListRoot(root=[1, 2]), root_tag='x') == snapshot("""\
+<x>
+  <item>1</item>
+  <item>2</item>
+</x>\
+""")
+
+
 def test_root_model_list_root_in_dataclass_parent_uses_field_name():
     class ListRoot(RootModel[list[int]]):
         pass
