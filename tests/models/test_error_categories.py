@@ -364,15 +364,18 @@ class _ErrorBodyBreakingOff(httpx2.AsyncByteStream):
         raise (httpx2.RemoteProtocolError if self.kind == 'protocol' else httpx2.ReadTimeout)('failed')
 
 
-class _LegacyErrorBodyBreakingOff(httpx.AsyncByteStream):
-    """`_ErrorBodyBreakingOff` on a legacy `httpx.AsyncClient`, raising its own transport errors."""
+def _legacy_body_breaking_off(first_chunk: bytes, error: Exception) -> httpx.AsyncByteStream:
+    """A legacy `httpx` response body that breaks off with `error` after its first chunk.
 
-    def __init__(self, kind: Literal['protocol', 'timeout']) -> None:
-        self.kind = kind
+    The class is defined on call, as legacy `httpx` is only importable with the provider SDKs.
+    """
 
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        yield b'{"error": {"mess'
-        raise (httpx.RemoteProtocolError if self.kind == 'protocol' else httpx.ReadTimeout)('failed')
+    class BreakingOff(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield first_chunk
+            raise error
+
+    return BreakingOff()
 
 
 def _error_body_breaking_off(kind: Literal['protocol', 'timeout']) -> Handler:
@@ -384,9 +387,9 @@ def _error_body_breaking_off(kind: Literal['protocol', 'timeout']) -> Handler:
 
     def handler(request: Any) -> Any:
         if isinstance(request, httpx.Request):
-            return httpx.Response(
-                503, headers={'content-type': 'application/json'}, stream=_LegacyErrorBodyBreakingOff(kind)
-            )
+            error = (httpx.RemoteProtocolError if kind == 'protocol' else httpx.ReadTimeout)('failed')
+            stream = _legacy_body_breaking_off(b'{"error": {"mess', error)
+            return httpx.Response(503, headers={'content-type': 'application/json'}, stream=stream)
         return httpx2.Response(503, headers={'content-type': 'application/json'}, stream=_ErrorBodyBreakingOff(kind))
 
     return handler
@@ -2848,15 +2851,16 @@ async def test_http_provider_error_category(allow_model_requests: None, case: Ca
 
 
 _LEGACY_GOOGLE_ERRORS = [
-    pytest.param(_gave_up(429), ModelRateLimitError, httpx.HTTPStatusError, id='gave-up-rate-limit'),
-    pytest.param(_raise('connect'), ModelConnectionError, httpx.ConnectError, id='connect'),
-    pytest.param(_raise('timeout'), ModelTimeoutError, httpx.ReadTimeout, id='timeout'),
+    pytest.param(_gave_up(429), ModelRateLimitError, 'HTTPStatusError', id='gave-up-rate-limit'),
+    pytest.param(_raise('connect'), ModelConnectionError, 'ConnectError', id='connect'),
+    pytest.param(_raise('timeout'), ModelTimeoutError, 'ReadTimeout', id='timeout'),
 ]
+"""Each with the legacy `httpx` error it causes, by name: legacy `httpx` is only importable with the provider SDKs."""
 
 
 @pytest.mark.parametrize(('handler', 'expected', 'cause'), _LEGACY_GOOGLE_ERRORS)
 async def test_google_legacy_client_count_tokens_error_category(
-    allow_model_requests: None, handler: Handler, expected: type[ModelAPIError], cause: type[Exception]
+    allow_model_requests: None, handler: Handler, expected: type[ModelAPIError], cause: str
 ):
     """`count_tokens` maps a legacy `httpx.AsyncClient`'s errors like a request does."""
     with pytest.raises(ModelAPIError) as exc_info:
@@ -2866,23 +2870,17 @@ async def test_google_legacy_client_count_tokens_error_category(
 
     assert isinstance(exc_info.value, expected)
     assert isinstance(exc_info.value, ModelTimeoutError) == (expected is ModelTimeoutError)
-    assert isinstance(exc_info.value.__cause__, cause)
-
-
-class _LegacyBrokenOffStream(httpx.AsyncByteStream):
-    """An SSE body on a legacy `httpx.AsyncClient` whose connection breaks off after its first event."""
-
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        chunk = {'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'Hel'}]}, 'index': 0}]}
-        yield f'data: {json.dumps(chunk)}\r\n\r\n'.encode()
-        raise httpx.ReadError('connection reset')
+    assert isinstance(exc_info.value.__cause__, getattr(httpx, cause))
 
 
 async def test_google_legacy_client_error_mid_stream(allow_model_requests: None):
     """A legacy transport error raised while the streamed body is read is mapped too, not only on opening it."""
 
+    chunk = {'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'Hel'}]}, 'index': 0}]}
+
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, headers={'content-type': 'text/event-stream'}, stream=_LegacyBrokenOffStream())
+        stream = _legacy_body_breaking_off(f'data: {json.dumps(chunk)}\r\n\r\n'.encode(), httpx.ReadError('reset'))
+        return httpx.Response(200, headers={'content-type': 'text/event-stream'}, stream=stream)
 
     with pytest.raises(ModelConnectionError) as exc_info:
         async with Agent(_legacy_google(handler)).run_stream('hello') as result:
