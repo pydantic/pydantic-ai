@@ -301,7 +301,7 @@ class Memory(AbstractCapability[AgentDepsT]):
                 "to this run. Attach one, such as `LocalWorkspace('.')`, or pass "
                 '`FileMemoryStore(..., workspace=LocalWorkspaceBackend(...))` to keep them somewhere else.'
             )
-        # Only once it succeeded: a failed load by the model is retried, and must note the run's start again.
+        # Set only once the check passed, so a copy that raised here isn't marked as noted.
         self._run_noted = True
 
     def resolve_scope(self, ctx: RunContext[AgentDepsT]) -> tuple[MemoryStore, str]:
