@@ -766,8 +766,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         context_file = await find_dir_context_file(ctx.workspace, directory, self.filenames, self._excluded_files)
         source = None if context_file is None else await _lower_source(ctx.workspace, context_file)
         # `_enqueue_context` skipped it if it was already surfaced, but parallel traversals can probe the same
-        # directory concurrently, so check again after the await.
-        if self._surfaced(key, in_history):
+        # directory concurrently, so check again after the await. File events reach `RepoContext` one at a time
+        # now the sniff fallback is gone, so no traversal overlaps this one today.
+        if self._surfaced(key, in_history):  # pragma: no cover
             return
         self._checked_dirs.add(key)
         if context_file is None or source is None:
