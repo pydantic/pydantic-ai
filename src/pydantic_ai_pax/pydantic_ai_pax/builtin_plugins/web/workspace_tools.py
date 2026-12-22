@@ -484,7 +484,7 @@ class WorkspaceTools:
         return f'{idle} It gave no answer.'
 
     async def session_interrupt(self, workspace: str) -> str:
-        """Stop the workspace's running turn, as Esc does."""
+        """Stop the workspace's running turn; the next `session_send` starts another."""
         async with self._using(workspace) as view:
             stopped = await view.client.interrupt()
         return 'Interrupted.' if stopped else 'Nothing was running.'

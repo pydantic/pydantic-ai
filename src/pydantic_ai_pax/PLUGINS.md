@@ -2443,7 +2443,7 @@ neither waits for nor cancels it; a later run that prompts the same workspace ta
 | `session_send(workspace, text)` | another prompt, which a running turn reads before it ends; one that is interrupted or fails first leaves it for the next turn |
 | `session_read(workspace, last=5)` | in short: whether a turn runs, how the last one ended, what is asked, and the last items, each cut to 600 characters |
 | `session_wait(workspace, timeout=300)` | wait, up to an hour, until the turn ends (then its final answer, or its error), the session asks something, or an approval first waits for you; also names the other workspaces this run prompted that are still busy |
-| `session_interrupt(workspace)` | stop the running turn |
+| `session_interrupt(workspace)` | stop the running turn, with `LiveSession.interrupt(hold=False)`: unlike after Esc, the session doesn't wait for your next prompt, so the next `session_send` starts a turn |
 | `session_answer(workspace, request, answers=None)` | answer a question request, not an approval (below); no `answers` declines |
 | `sessions_find(query='', project='', older_than_days=None, include_archived=False, limit=50)` | saved sessions of every project, from `host.sessions`, as a table: ID, title (with `(from Claude Code)` or `(from Codex)` for an imported one), project, worktree, last active, live state (`no` when not live), archived; `(kept open)` after the title marks a session the terminal or a page shows, or the launch or default one |
 | `sessions_archive(ids)` | archive them, closing an idle live one first as the sidebar does, reporting each one archived and each refused (`(kept open)` ones, busy ones) with the reason |

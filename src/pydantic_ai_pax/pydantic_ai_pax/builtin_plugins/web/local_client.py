@@ -64,7 +64,11 @@ class LocalClient:
             raise ValueError(f'/{menu} opens a menu in the page; send it with arguments instead.')
 
     async def interrupt(self) -> bool:
-        return self._channel().session.interrupt()
+        """Cancel the running turn, as the page's stop button does, but leave the session taking peer messages.
+
+        The orchestrator drives the session with `send_message`, which the hold Esc leaves would only queue.
+        """
+        return self._channel().session.interrupt(hold=False)
 
     async def answer(self, request_id: str, answers: Sequence[AskUserAnswer] | None) -> None:
         self._channel().answer(request_id, answers, answering_agent=self.answering_agent)

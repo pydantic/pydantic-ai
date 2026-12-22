@@ -658,11 +658,12 @@ class LiveSession(Protocol):
         """
         ...
 
-    def interrupt(self) -> bool:
+    def interrupt(self, *, hold: bool = True) -> bool:
         """Cancel the session's running turn or command; `False` when nothing was running.
 
         As after Esc, automated wake-ups and peer messages then wait for the next prompt: redirect the session with
-        `send_input`, not `send_message`.
+        `send_input`, not `send_message`. With `hold=False`, as for an agent that drives the session with
+        `send_message`, they don't: its next message starts a turn, as on an idle session that was never interrupted.
         """
         ...
 
@@ -1357,7 +1358,7 @@ class PluginHost(Generic[DepsT]):
         can_wake: Callable[[], bool] | None = None,
         idle: Callable[[], bool] | None = None,
         process_idle: Callable[[], bool] | None = None,
-        interrupt: Callable[[], bool] = lambda: False,
+        interrupt: Callable[[bool], bool] = lambda hold: False,
         commands: Commands | Callable[[], Commands | None] | None = None,
         sessions: SessionCatalog | None = None,
         setting: Callable[[str], JsonValue] | None = None,
@@ -1622,13 +1623,14 @@ class PluginHost(Generic[DepsT]):
             return None
         return await self._composer(request, approval=approval, preamble=preamble)
 
-    def interrupt(self) -> bool:
+    def interrupt(self, *, hold: bool = True) -> bool:
         """Cancel the running turn or command, as Esc does; `False` when nothing was running.
 
         A menu open over the cancelled turn or command closes with it, as it does for Ctrl+C; a
-        headless `-p` run is not cancelled.
+        headless `-p` run is not cancelled. As after Esc, automated wake-ups and peer messages then wait for
+        the next prompt; with `hold=False` they don't, so the next `LiveSession.send_message` starts a turn.
         """
-        return self._interrupt()
+        return self._interrupt(hold)
 
     async def complete(self, text: str, /) -> list[Completion]:
         """What Tab offers at the prompt for `text`: command names with descriptions, their arguments, `@` paths.

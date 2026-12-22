@@ -458,6 +458,44 @@ async def test_a_message_sent_during_a_failed_run_waits_for_the_next_prompt(tmp_
     assert not runtime.session.peer_input.pending
 
 
+@pytest.mark.parametrize(
+    ('interrupt', 'delivered'),
+    [pytest.param({}, 'queued', id='holds'), pytest.param({'hold': False}, 'started', id='hold-false')],
+)
+async def test_an_interrupt_holds_peer_messages_unless_told_not_to(
+    tmp_path: Path, interrupt: dict[str, bool], delivered: str
+) -> None:
+    """After `interrupt()`, as after Esc, a message waits for the next prompt; after `interrupt(hold=False)` it runs."""
+    started = anyio.Event()
+    seen: list[list[ModelMessage]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(messages)
+        if len(seen) == 1:
+            started.set()
+            await anyio.sleep_forever()
+        yield 'ok'
+
+    fleet = Fleet(tmp_path)
+    fleet.agents['home'] = Agent(FunctionModel(stream_function=stream), instructions='Be brief.')
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with fleet.live.serving():
+            home = await fleet.live.new(directory=fleet.folder('home'))
+            runtime = fleet.runtimes[home.id]
+            home.send_input('go')
+            await started.wait()
+            assert home.interrupt(**interrupt)
+            await until(fleet.live, lambda: runtime.idle)
+            assert home.send_message('after', sender='bob') == delivered
+            if delivered == 'queued':
+                await anyio.wait_all_tasks_blocked()
+                assert len(seen) == 1 and not runtime.idle, 'held for the user, and kept open for them'
+                home.send_input('next')
+            await until(fleet.live, lambda: peer_parts(runtime.session.messages) != [] and runtime.idle)
+    assert peer_parts(runtime.session.messages) == [('bob', 'after')]
+    assert peer_parts(seen[-1]) == [('bob', 'after')] and len(seen) == 2, 'one turn after the interrupt read it'
+
+
 async def test_the_transcript_shows_each_delivered_message_with_its_sender() -> None:
     """Messages starting a run, steered into it, or read as it ends each print one muted row, cut to fit."""
     peers = PeerInput[None]()
