@@ -61,9 +61,9 @@ for a competitor claim.
 
 ## Budget
 
-Fourteen pages are a lot of research for one run, and a run that reaches its
-request or time limit before filing loses everything it found. Work so that
-never happens:
+Re-checking every `vs-*.md` page is a lot of research for one run, and a run
+that reaches its request or time limit before filing loses everything it
+found. Work so that never happens:
 
 - Spend at most about 20 tool calls on any one page, then move on. Leave out a
   cell you could not settle rather than chasing it.
