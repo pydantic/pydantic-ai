@@ -20,7 +20,6 @@ that signs a part in the middle of its text matches under it, which is independe
 from __future__ import annotations as _annotations
 
 import dataclasses
-import itertools
 import re
 from collections.abc import AsyncIterator
 from typing import Any
@@ -46,14 +45,11 @@ pytestmark = pytest.mark.skipif(not imports_successful(), reason='google-genai n
 _MODEL_NAME_PATTERN = re.compile(r'/models/([^/:]+):streamGenerateContent')
 
 
-@pytest.fixture(scope='module')
-def recorded_streams() -> dict[str, dict[str, Any]]:
+def _recorded_streams() -> dict[str, dict[str, Any]]:
     streams: dict[str, dict[str, Any]] = {}
     for name, interaction in recorded_interactions(':streamGenerateContent'):
         if ':streamGenerateContent' in interaction['request']['uri']:
             streams[name] = interaction
-    # Guards against a cassette format change silently leaving nothing to compare.
-    assert len(streams) >= 20
     return streams
 
 
@@ -182,18 +178,13 @@ async def _streamed_and_complete(interaction: dict[str, Any]) -> tuple[dict[str,
     return _comparable(streamed.get()), _comparable(complete)
 
 
-# Splits the replays across tests so that no single test carries all of them against the per-test budget.
-_STRIDE = 8
+async def test_recorded_streams_match_the_complete_response() -> None:
+    streams = _recorded_streams()
+    # Guards against a cassette format change silently leaving nothing to compare.
+    assert len(streams) >= 20
 
-
-# One worker runs every offset, so the cassettes are scanned once.
-@pytest.mark.xdist_group(name='google_stream_parity')
-@pytest.mark.parametrize('offset', range(_STRIDE))
-async def test_recorded_streams_match_the_complete_response(
-    offset: int, recorded_streams: dict[str, dict[str, Any]]
-) -> None:
     streamed: dict[str, dict[str, Any]] = {}
     complete: dict[str, dict[str, Any]] = {}
-    for name, interaction in itertools.islice(recorded_streams.items(), offset, None, _STRIDE):
+    for name, interaction in streams.items():
         streamed[name], complete[name] = await _streamed_and_complete(interaction)
     assert streamed == complete
