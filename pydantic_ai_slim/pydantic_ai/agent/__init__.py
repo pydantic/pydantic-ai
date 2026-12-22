@@ -3440,6 +3440,12 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         return decorator
 
+    async def _resolve_system_prompts(self, run_context: RunContext[AgentDepsT]) -> list[_messages.SystemPromptPart]:
+        """Resolve the agent's configured system prompts against `run_context`, as given."""
+        return await _system_prompt.resolve_system_prompts(
+            self._system_prompts, self._system_prompt_functions, run_context
+        )
+
     async def system_prompt_parts(
         self,
         *,
@@ -3500,9 +3506,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             model_settings=model_settings,
             run_step=1,
         )
-        return await _system_prompt.resolve_system_prompts(
-            self._system_prompts, self._system_prompt_functions, run_context
-        )
+        return await self._resolve_system_prompts(run_context)
 
     @overload
     def system_prompt(

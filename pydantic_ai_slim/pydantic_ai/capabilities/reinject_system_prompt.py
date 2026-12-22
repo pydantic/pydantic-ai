@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING
 
 from pydantic_ai.messages import (
     ModelMessage,
@@ -13,17 +13,13 @@ from pydantic_ai.messages import (
     _is_lowered_system_prompt,  # pyright: ignore[reportPrivateUsage]
     _lowered_system_prompt,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai.models import (
-    Model,
-    _standing_system_prompt_count,  # pyright: ignore[reportPrivateUsage]
-)
+from pydantic_ai.models import _standing_system_prompt_count  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.tools import AgentDepsT, RunContext
 
 from .abstract import AbstractCapability
 
 if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
-    from pydantic_ai.settings import ModelSettings
 
 
 @dataclass
@@ -178,25 +174,18 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
         if ctx.agent is None:
             # `ctx.agent` is always set during an agent run.
             return request_context  # pragma: no cover
-        # `ctx.model` is an `AbstractModel`, which is a regular `Model` on every path that makes
-        # model requests; fall back to the agent's configured model otherwise. The `cast` only
-        # pins `Model`'s client type parameter, which `isinstance` can't recover.
-        ctx_model = ctx.model
-        model = cast('Model[Any]', ctx_model) if isinstance(ctx_model, Model) else None
         replaceable = self._replaceable_parts(persistent_messages) if self.replace_existing else []
-        sys_parts = await ctx.agent.system_prompt_parts(
-            deps=ctx.deps,
-            model=model,
-            # The history's system prompts that aren't the agent's own are hidden from it too: the model reads them
-            # as data, not in the application's voice, so a dynamic prompt has no business with them.
-            message_history=_without_parts(request_messages, [*replaceable, *self._foreign_parts])
-            if self.replace_existing
-            else request_messages,
-            prompt=ctx.prompt,
-            usage=ctx.usage,
-            # This hook only runs in the classic request pipeline, where `ctx.model_settings`
-            # never holds `RealtimeModelSettings`.
-            model_settings=cast('ModelSettings | None', ctx.model_settings),
+        # Render with the run's own context, so a dynamic prompt sees this run's fields as a fresh
+        # run's render does. The filtered history is unchanged: the history's system prompts that
+        # aren't the agent's own are hidden from it too, as the model reads them as data, not in
+        # the application's voice, so a dynamic prompt has no business with them.
+        sys_parts = await ctx.agent._resolve_system_prompts(  # pyright: ignore[reportPrivateUsage]
+            replace(
+                ctx,
+                messages=_without_parts(request_messages, [*replaceable, *self._foreign_parts])
+                if self.replace_existing
+                else request_messages,
+            )
         )
         if self.replace_existing:
             if self._keeps_head(sys_parts, request_messages, persistent_messages):
