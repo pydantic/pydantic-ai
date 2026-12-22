@@ -309,6 +309,12 @@ class MistralModelSettings(ModelSettings, total=False):
     mistral_watermarking: bool
     """Ask Mistral to watermark the model output, forwarded as the SDK's `watermarking` argument.
 
+    Marking is off by default and must be requested on every call: the organization setting in the
+    Mistral console does not apply to API requests. See the
+    [Mistral watermarking documentation](https://docs.mistral.ai/inference/watermarking) for how
+    detection works and its limits, such as short or constrained output carrying too little signal
+    to detect reliably.
+
     Pydantic AI forwards the flag only: it neither detects nor strips watermarks.
     """
 

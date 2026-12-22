@@ -41,6 +41,8 @@ class _InheritedRunSettings(ModelSettings, total=False):
     google_safety_settings: object
     google_model_armor_config: object
     google_interactions_safety_settings: object
+    # Compliance marking of generated output.
+    mistral_watermarking: object
 
 
 # Run settings a nested request on the run's own model inherits: data-handling, safety/compliance,

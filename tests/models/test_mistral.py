@@ -4418,60 +4418,82 @@ async def test_prompt_cache_key_stream(allow_model_requests: None) -> None:
     assert mock_client.chat_completion_kwargs[-1]['prompt_cache_key'] == 'conv-123'
 
 
-async def test_watermarking_sent(allow_model_requests: None) -> None:
-    """`mistral_watermarking` reaches the SDK call when set.
+def _watermarking_answer(request: httpx2.Request) -> httpx2.Response:
+    """Answer a chat completion, streaming when the request body asks for it.
 
-    Asserts on `MockMistralAI.chat_completion_kwargs` (pre-serialization SDK kwargs) rather than
-    a VCR cassette, since the cassette only captures the serialized HTTP body and can't
-    distinguish an omitted kwarg from one explicitly set to its default.
+    A mock transport stands in for a cassette so the tests assert on the serialized request body the
+    SDK sends. The live recording is outstanding, so no recorded cassette proves the API accepts the
+    field yet.
     """
-    c = completion_message(MistralAssistantMessage(content='hello', role='assistant'))
-    mock_client = MockMistralAI(completions=c)
-    m = MistralModel('mistral-small-latest', provider=MistralProvider(mistral_client=cast(Mistral, mock_client)))
-    agent = Agent(m)
+    if json.loads(request.content).get('stream'):
+        chunks = [
+            {
+                'id': 'watermarking-test',
+                'object': 'chat.completion.chunk',
+                'created': 0,
+                'model': 'mistral-small-latest',
+                'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'hello'}, 'finish_reason': None}],
+            },
+            {
+                'id': 'watermarking-test',
+                'object': 'chat.completion.chunk',
+                'created': 0,
+                'model': 'mistral-small-latest',
+                'choices': [{'index': 0, 'delta': {'content': ''}, 'finish_reason': 'stop'}],
+                'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2},
+            },
+        ]
+        body = ''.join(f'data: {json.dumps(chunk)}\n\n' for chunk in chunks) + 'data: [DONE]\n\n'
+        return httpx2.Response(200, content=body, headers={'content-type': 'text/event-stream'})
+    return httpx2.Response(
+        200,
+        json={
+            'id': 'watermarking-test',
+            'object': 'chat.completion',
+            'created': 0,
+            'model': 'mistral-small-latest',
+            'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'hello'}, 'finish_reason': 'stop'}],
+            'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2},
+        },
+    )
 
-    result = await agent.run('hello', model_settings=MistralModelSettings(mistral_watermarking=True))
+
+async def test_watermarking_sent(allow_model_requests: None, request_capture: RequestCapture) -> None:
+    """`mistral_watermarking` serializes as `watermarking: true` in the `/chat/completions` body."""
+    client = request_capture.http_client(transport=httpx2.MockTransport(_watermarking_answer))
+    agent = Agent(MistralModel('mistral-small-latest', provider=MistralProvider(api_key='test', http_client=client)))
+
+    result = await agent.run('Say hello.', model_settings=MistralModelSettings(mistral_watermarking=True))
+
     assert result.output == 'hello'
-    assert mock_client.chat_completion_kwargs[-1]['watermarking'] is True
+    assert request_capture.body('/chat/completions')['watermarking'] is True
 
 
-async def test_watermarking_unset_without_config(allow_model_requests: None) -> None:
-    """Without `mistral_watermarking`, `watermarking` stays `UNSET`.
+async def test_watermarking_unset_without_config(allow_model_requests: None, request_capture: RequestCapture) -> None:
+    """Without `mistral_watermarking`, the request body has no `watermarking` key."""
+    client = request_capture.http_client(transport=httpx2.MockTransport(_watermarking_answer))
+    agent = Agent(MistralModel('mistral-small-latest', provider=MistralProvider(api_key='test', http_client=client)))
 
-    Asserts on `MockMistralAI.chat_completion_kwargs` (pre-serialization SDK kwargs) rather than
-    a VCR cassette, since the cassette only captures the serialized HTTP body and can't
-    distinguish an omitted kwarg from one explicitly set to its default.
-    """
-    c = completion_message(MistralAssistantMessage(content='hello', role='assistant'))
-    mock_client = MockMistralAI(completions=c)
-    m = MistralModel('mistral-small-latest', provider=MistralProvider(mistral_client=cast(Mistral, mock_client)))
-    agent = Agent(m)
+    result = await agent.run('Say hello.')
 
-    result = await agent.run('hello')
     assert result.output == 'hello'
-    assert isinstance(mock_client.chat_completion_kwargs[-1]['watermarking'], MistralUnset)
+    assert 'watermarking' not in request_capture.body('/chat/completions')
 
 
-async def test_watermarking_stream(allow_model_requests: None) -> None:
-    """`mistral_watermarking` reaches the SDK call in streaming mode too, and is `UNSET` by default.
+async def test_watermarking_stream(allow_model_requests: None, request_capture: RequestCapture) -> None:
+    """`mistral_watermarking` serializes on streaming requests when set, and is absent when unset."""
+    client = request_capture.http_client(transport=httpx2.MockTransport(_watermarking_answer))
+    agent = Agent(MistralModel('mistral-small-latest', provider=MistralProvider(api_key='test', http_client=client)))
 
-    Asserts on `MockMistralAI.chat_completion_kwargs` (pre-serialization SDK kwargs) rather than
-    a VCR cassette, since the cassette only captures the serialized HTTP body and can't
-    distinguish an omitted kwarg from one explicitly set to its default.
-    """
-    stream = [text_chunk('hello', finish_reason='stop')]
-    mock_client = MockMistralAI(stream=stream)
-    m = MistralModel('mistral-small-latest', provider=MistralProvider(mistral_client=cast(Mistral, mock_client)))
-    agent = Agent(m)
-
-    async with agent.run_stream('hello') as result:
+    async with agent.run_stream('Say hello.') as result:
         await result.get_output()
-    assert isinstance(mock_client.chat_completion_kwargs[-1]['watermarking'], MistralUnset)
-
-    async with agent.run_stream('hello', model_settings=MistralModelSettings(mistral_watermarking=True)) as result:
+    async with agent.run_stream('Say hello.', model_settings=MistralModelSettings(mistral_watermarking=True)) as result:
         text = await result.get_output()
+
     assert text == 'hello'
-    assert mock_client.chat_completion_kwargs[-1]['watermarking'] is True
+    bodies = request_capture.bodies('/chat/completions')
+    assert 'watermarking' not in bodies[0]
+    assert bodies[1]['watermarking'] is True
 
 
 async def test_parallel_tool_calls_sent(allow_model_requests: None) -> None:

@@ -88,6 +88,18 @@ The [`extra_headers`][pydantic_ai.settings.ModelSettings.extra_headers] model se
 
 The Mistral provider also accepts a legacy `httpx.AsyncClient` during Pydantic AI v2, but emits a deprecation warning. Use `httpx2.AsyncClient` for new code; legacy HTTPX client support will be removed in Pydantic AI v3.
 
+## Watermarking
+
+Mistral can mark generated text with an imperceptible watermark, which its detection API can find later. Marking is off by default and must be requested on every API request; the organization setting in the Mistral console does not apply to API requests. To request it, set `mistral_watermarking` in [`MistralModelSettings`][pydantic_ai.models.mistral.MistralModelSettings.mistral_watermarking]:
+
+```python
+from pydantic_ai.models.mistral import MistralModelSettings
+
+settings = MistralModelSettings(mistral_watermarking=True)
+```
+
+Pass the settings as `model_settings` on a run or streaming run. Pydantic AI forwards the flag only; it neither detects nor strips watermarks. Detection is statistical and has limits: text under about 200 tokens may not be reliably detected, constrained output such as JSON mode or code carries less signal, and detection can miss marked output or flag text Mistral did not generate. See [Mistral's watermarking documentation](https://docs.mistral.ai/inference/watermarking) for the detection API and its limits.
+
 ## Tool call IDs
 
 Mistral's tool-calling chat template uses tool call IDs of exactly 9 ASCII letters and digits, and models that validate them reject any other ID with a 400 error. That includes IDs from another provider, like OpenAI's `call_...` or Anthropic's `toolu_...`, and the `pyd_ai_...` IDs Pydantic AI generates. A [message history](../message-history.md) started on another model, or a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] that switches to Mistral, can contain such IDs.
