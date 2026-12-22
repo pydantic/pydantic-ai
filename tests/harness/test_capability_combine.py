@@ -275,6 +275,18 @@ def test_deny_unanswered_keeps_the_later_custom_message_over_a_plain_one() -> No
     assert (merged.message, merged.question_message) == ('No approver was on duty.', 'Nobody can answer.')
 
 
+def test_deny_unanswered_keeps_the_default_messages_when_no_instance_changes_them() -> None:
+    """Two plain instances combine to one with the default texts.
+
+    Not a VCR test: `combine` makes no request.
+    """
+    plain = DenyUnanswered[None]()
+    merged = DenyUnanswered[None].combine([DenyUnanswered[None](), DenyUnanswered[None]()])
+
+    assert isinstance(merged, DenyUnanswered)
+    assert (merged.message, merged.question_message) == (plain.message, plain.question_message)
+
+
 @pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning')
 async def test_repo_context_keeps_sniffing_custom_traversal_tools_after_combining(tmp_path: Path) -> None:
     """Custom traversal tool names stated before a plain `RepoContext` still surface a nested file once combined.
