@@ -487,7 +487,8 @@ prompt the keyboard does:
   `False` when nothing was running. A menu open over the cancelled turn or command closes with
   it, as it does for Ctrl+C; a headless `-p` run is not cancelled. As after Esc, automated
   wake-ups and peer messages then wait for the next prompt; `interrupt(hold=False)` leaves them
-  running, so the next peer message starts a turn.
+  running, so the next peer message starts a turn. A standalone host without
+  `interrupt_without_hold=` cancels for `interrupt(hold=False)` with its `interrupt=`, which holds them.
 - `await self.host.complete(text)` returns what Tab offers for `text`: termflow `Completion`s
   for command names (with their descriptions), their arguments, and `@` paths. As in the
   editor, they are computed in a worker thread, at most 100 of them, and none when a completer

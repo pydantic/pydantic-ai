@@ -1818,7 +1818,8 @@ async def test_a_process_plugin_follows_the_session_being_handled(
             session_start=lambda: SessionStart(agent=Agent(TestModel())),
             submit_prompt=lambda text: calls.append(f'{name} submit {text}'),
             send_input=lambda text, images: calls.append(f'{name} send {text}'),
-            interrupt=lambda hold: calls.append(f'{name} interrupt' + ('' if hold else ' without hold')) is None,
+            interrupt=lambda: calls.append(f'{name} interrupt') is None,
+            interrupt_without_hold=lambda: calls.append(f'{name} interrupt without hold') is None,
             setting=lambda key: f'{name}-{key}',
             workspace=lambda: tmp_path / name,
             running=lambda: name == 'b',
@@ -1848,6 +1849,10 @@ async def test_a_process_plugin_follows_the_session_being_handled(
     other.send_input('hi')
     assert other.interrupt() and calls == ['b send hi', 'b interrupt']
     assert other.interrupt(hold=False) and calls[-1] == 'b interrupt without hold', 'passed on to the session'
+    held = PluginHost[None](
+        name='held', console=Console(file=io.StringIO()), settings={}, interrupt=lambda: calls.append('held') is None
+    )
+    assert held.interrupt(hold=False) and calls[-1] == 'held', 'without `interrupt_without_hold`, it cancels and holds'
     assert [completion.text for completion in await other.complete('/he')] == ['help']
     await a.close('exit')
     await b.close('exit')

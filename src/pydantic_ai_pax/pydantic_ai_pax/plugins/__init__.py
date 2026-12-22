@@ -1358,7 +1358,8 @@ class PluginHost(Generic[DepsT]):
         can_wake: Callable[[], bool] | None = None,
         idle: Callable[[], bool] | None = None,
         process_idle: Callable[[], bool] | None = None,
-        interrupt: Callable[[bool], bool] = lambda hold: False,
+        interrupt: Callable[[], bool] = lambda: False,
+        interrupt_without_hold: Callable[[], bool] | None = None,
         commands: Commands | Callable[[], Commands | None] | None = None,
         sessions: SessionCatalog | None = None,
         setting: Callable[[str], JsonValue] | None = None,
@@ -1380,7 +1381,9 @@ class PluginHost(Generic[DepsT]):
         `settings_database` is the settings store's exact path, if the host has one.
         `save_settings` writes changed settings back to the plugin's declaration; without it they
         last until the plugin unloads. `submit_prompt` runs a prompt as the next turn, `send_input`
-        and `interrupt` drive the prompt as the keyboard does, and `wake` / `can_wake` trigger and
+        and `interrupt` drive the prompt as the keyboard does (`interrupt_without_hold` cancels without
+        holding wake-ups after, for `interrupt(hold=False)`; without it, that cancels with `interrupt`, which
+        holds them), and `wake` / `can_wake` trigger and
         check automated idle wake-up turns with no user prompt, and `idle` and `process_idle` read the
         session's and the process's full idle checks; see the methods and properties of the same names.
         `commands` is the shell's registry, or a function returning it, read on each `complete` and `command_menu`; `sessions` its saved
@@ -1420,6 +1423,7 @@ class PluginHost(Generic[DepsT]):
         self._idle = idle
         self._process_idle = process_idle
         self._interrupt = interrupt
+        self._interrupt_without_hold = interrupt_without_hold
         self._commands = commands if callable(commands) else lambda: commands
         self.sessions = sessions
         """The saved conversations `/resume` lists; `None` on a host without session persistence."""
@@ -1629,8 +1633,11 @@ class PluginHost(Generic[DepsT]):
         A menu open over the cancelled turn or command closes with it, as it does for Ctrl+C; a
         headless `-p` run is not cancelled. As after Esc, automated wake-ups and peer messages then wait for
         the next prompt; with `hold=False` they don't, so the next `LiveSession.send_message` starts a turn.
+        A host built without `interrupt_without_hold=` still cancels for `hold=False`, but then holds.
         """
-        return self._interrupt(hold)
+        if not hold and self._interrupt_without_hold is not None:
+            return self._interrupt_without_hold()
+        return self._interrupt()
 
     async def complete(self, text: str, /) -> list[Completion]:
         """What Tab offers at the prompt for `text`: command names with descriptions, their arguments, `@` paths.
