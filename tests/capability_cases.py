@@ -211,8 +211,8 @@ class DurableSteps:
     """The durable units a case's calls record under each engine, in the order they record them.
 
     The names are persisted: a workflow recorded by one release replays by them in the next, so `DURABLE_DBOS`,
-    `DURABLE_TEMPORAL`, `DURABLE_PREFECT`, `DURABLE_AWS_LAMBDA`, `DURABLE_ABSURD` and `DURABLE_PGTASK` fail when a case
-    records anything else. The run's own model requests are left out, as every case makes one per call, one per
+    `DURABLE_TEMPORAL`, `DURABLE_PREFECT`, `DURABLE_AWS_LAMBDA`, `DURABLE_ABSURD`, `DURABLE_PGTASK` and
+    `DURABLE_HATCHET` fail when a case records anything else. The run's own model requests are left out, as every case makes one per call, one per
     follow-up its calls' `follow_ups` counts, and one to answer. A case whose tools do no I/O through a durable unit
     records nothing, which is checked too.
     """
@@ -241,6 +241,15 @@ class DurableSteps:
     """pgtask step names, without the `<agent name>__` prefix or the occurrence that tells a step's repeats apart:
     `function_toolset__<toolset id>.call_tool:<tool name>` for a function tool, `capability__<id>.<operation>` for a
     `durable_operation` or a workspace call, and `mcp_server__<toolset id>.<operation>` for an MCP server."""
+    hatchet: tuple[str, ...] = ()
+    """Hatchet task names, without the `<agent name>__` prefix, escaped as a Hatchet task name is (each character
+    outside `[a-zA-Z0-9._]`, `-` included, becomes `-<hex>-`): `function_toolset__<toolset id>.call_tool` for a
+    function tool, `capability__<id>.<operation>` for a `durable_operation` or a workspace call, and
+    `mcp_server__<toolset id>.<operation>` for an MCP server.
+
+    Only child tasks are units: like Azure Durable Task's activities, they don't name the tool a toolset's call ran.
+    The run's own model requests run as child tasks too, but are left out, as every case makes one per call, one per
+    follow-up its calls' `follow_ups` counts, and one to answer."""
     streams: bool = False
     """Whether the run's model requests are streamed units (`model.request_stream`, `model_request_stream`), as they
     are when a capability listens for events. The unit's name is persisted like the others, so a case whose model
@@ -250,7 +259,7 @@ class DurableSteps:
     a case's stand-in that stops making its request then fails its cells, instead of passing with nothing to repeat."""
 
     def for_engine(
-        self, engine: Literal['dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd', 'pgtask']
+        self, engine: Literal['dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd', 'pgtask', 'hatchet']
     ) -> tuple[str, ...]:
         """The units the calls record under `engine`."""
         match engine:
@@ -266,6 +275,8 @@ class DurableSteps:
                 return self.absurd
             case 'pgtask':
                 return self.pgtask
+            case 'hatchet':
+                return self.hatchet
             case _:
                 assert_never(engine)
 
@@ -491,9 +502,10 @@ ECHO_STEPS = DurableSteps(
     aws_lambda=('function_toolset__echo.call_tool:echo',),
     absurd=('function_toolset__echo.call_tool:echo',),
     pgtask=('function_toolset__echo.call_tool:echo',),
+    hatchet=('function_toolset__echo.call_tool',),
 )
 """What a call to the `echo` tool records under each durable engine: `echo` does no I/O, so only the activity Temporal
-runs it in, the task Prefect does, and the step AWS Lambda, Absurd and pgtask do."""
+runs it in, the task Prefect does, the step AWS Lambda, Absurd and pgtask do, and the child task Hatchet does."""
 
 
 def _keep_history(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -794,6 +806,7 @@ CASES: dict[str, CapabilityCase] = {
             aws_lambda=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
             absurd=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
             pgtask=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
+            hatchet=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
         ),
     ),
     'ContextState': CapabilityCase(
@@ -847,6 +860,7 @@ CASES: dict[str, CapabilityCase] = {
         # Prefect, AWS Lambda, Absurd and pgtask name a model request's unit after its model, so the fallback model's
         # request is a unit of its own.
         durable_steps=DurableSteps(
+            hatchet=('model.request.conformance:fallback', *ECHO_STEPS.hatchet),
             temporal=ECHO_STEPS.temporal,
             prefect=('Model Request: conformance:fallback', *ECHO_STEPS.prefect),
             aws_lambda=('model.request.conformance:fallback', *ECHO_STEPS.aws_lambda),
@@ -1202,7 +1216,7 @@ generator (`scripts/durable_exec_support.py`) read them. An engine that doesn't 
 measured elsewhere. Importing a table imports its engine's SDK, through its package.
 """
 
-PENDING_ENGINES: tuple[Engine, ...] = ('azure_durable_task', 'render', 'hatchet')
+PENDING_ENGINES: tuple[Engine, ...] = ('azure_durable_task', 'render')
 """The engines that don't run `DurableEngineSuite` yet, whose tables list only what is measured elsewhere.
 
 It may only shrink, which `test_every_durability_capability_has_a_suite` pins: a new engine joins with a suite.
@@ -1507,6 +1521,18 @@ pgtask runs a function tool in a step named after its toolset's `id`, so the too
 retry runs again is the task handler's code around the steps: hooks, instructions and event handlers.
 """
 
+DURABLE_HATCHET = Contract(
+    'durable_hatchet', applies=lambda _, case: case.calls is not None, exempt=_EngineExemptions('hatchet')
+)
+"""D1: in a Hatchet durable task, a case's calls record the child tasks its `durable_steps.hatchet` lists, and a
+replay of the durable task from its event log serves their results without a request. `TestHatchet`
+(`tests/harness/test_durable_hatchet.py`) checks it. Its exemptions are the cases Hatchet's support table marks
+`refused` or `broken`.
+
+Hatchet runs a function tool in a child task named after its toolset's `id`, so the tool's own I/O is recorded, and
+what a replay runs again is the durable task's code around the child tasks: hooks, instructions and event handlers.
+"""
+
 DEFAULT_ID_MATCHES_COMBINE = Contract('default_id_matches_combine', applies=lambda _name, _case: True)
 """A capability's class declares a default `id`, as `_declares_default_id` reads it, exactly when its `combine`
 policy says two of it are one: `Combines` and `Narrows` declare one, so two meet and `combine` resolves them;
@@ -1531,6 +1557,7 @@ CONTRACTS = (
     DURABLE_AWS_LAMBDA,
     DURABLE_ABSURD,
     DURABLE_PGTASK,
+    DURABLE_HATCHET,
     DEFAULT_ID_MATCHES_COMBINE,
     DECLARES_STREAMS,
     SENDS_ONLY_ITS_STREAMS,

@@ -183,6 +183,8 @@ def _mcp_steps(toolset_id: str, *, instructions: bool = True) -> DurableSteps:
     reads = ('get_instructions',) if instructions else ()
     operations = ('get_tools', *reads, 'call_tool', *reads)
     prefect_reads = (f'Get MCP Instructions: {toolset_id}',) if instructions else ()
+    # Hatchet task names escape each character outside `[a-zA-Z0-9._]`, `-` included, as `-<hex>-`.
+    hatchet_id = toolset_id.replace('-', '-2d-')
     return DurableSteps(
         prefect=(
             f'Get MCP Tools: {toolset_id}',
@@ -195,6 +197,7 @@ def _mcp_steps(toolset_id: str, *, instructions: bool = True) -> DurableSteps:
         aws_lambda=tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
         absurd=tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
         pgtask=tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
+        hatchet=tuple(f'mcp_server__{hatchet_id}.{operation}' for operation in operations),
     )
 
 
@@ -521,6 +524,11 @@ CASES: dict[str, CapabilityCase] = {
         build=_skills,
         calls=CALLS['Skills'],
         durable_steps=DurableSteps(
+            hatchet=(
+                *('capability__workspace.call',) * 8,
+                'function_toolset__skills_lowered.call_tool',
+                'function_toolset__skills_lowered.call_tool',
+            ),
             dbos=(SKILLS_NAME_CLASH_STEP, *_workspace_steps(22)),
             # Under Temporal, the tools' own workspace reads run inside their `call_tool` activities.
             temporal=(*('capability__workspace__call',) * 8, *('toolset__skills_lowered__call_tool',) * 2),
@@ -552,6 +560,13 @@ CASES: dict[str, CapabilityCase] = {
         ),
         calls=CALLS['Memory'],
         durable_steps=DurableSteps(
+            hatchet=(
+                'capability__memory.load_snapshot',
+                'function_toolset__memory.call_tool',
+                'function_toolset__memory.call_tool',
+                'function_toolset__memory.call_tool',
+                'function_toolset__memory.call_tool',
+            ),
             requests=('memory.write',),
             dbos=(
                 'capability__memory.load_snapshot',
@@ -643,6 +658,13 @@ CASES: dict[str, CapabilityCase] = {
         ),
         calls=CALLS['Planning'],
         durable_steps=DurableSteps(
+            hatchet=(
+                'capability__planning.read_plan',
+                'function_toolset__planning.call_tool',
+                'capability__planning.read_plan',
+                'function_toolset__planning.call_tool',
+                'capability__planning.read_plan',
+            ),
             requests=('plan.set_items', 'plan.add_item'),
             dbos=(
                 'capability__planning.read_plan',
@@ -714,6 +736,11 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['SpendLimits'],
         # Each request reads the clock and the counter before it's sent, and accrues its response after.
         durable_steps=DurableSteps(
+            hatchet=(
+                *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
+                'function_toolset__spend.call_tool',
+                *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
+            ),
             # Under DBOS, `get_spend` reads the clock and the counter in workflow code too.
             dbos=_spend_steps(*_SPEND_REQUEST, 'now', 'read', *_SPEND_REQUEST, separator='.'),
             temporal=(
@@ -763,6 +790,21 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['StepPersistence'],
         # Every hook that records the run is a `durable_operation` that workflow code calls.
         durable_steps=DurableSteps(
+            hatchet=(
+                'capability__step_persistence.registration_id',
+                'capability__step_persistence.register_run',
+                *('capability__step_persistence.append_event',) * 3,
+                'capability__step_persistence.record_tool_effect',
+                'capability__step_persistence.append_event',
+                'function_toolset__echo.call_tool',
+                'capability__step_persistence.finish_tool_effect',
+                'capability__step_persistence.append_event',
+                'capability__step_persistence.save_snapshot',
+                'capability__step_persistence.append_event',
+                'capability__step_persistence.append_event',
+                'capability__step_persistence.save_snapshot',
+                'capability__step_persistence.append_event',
+            ),
             dbos=(
                 'capability__step_persistence.registration_id',
                 'capability__step_persistence.register_run',
@@ -882,6 +924,10 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['SummarizingCompaction'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
         durable_steps=DurableSteps(
+            hatchet=(
+                'function_toolset__echo.call_tool',
+                'capability__summarizing_compaction.summarize',
+            ),
             dbos=('capability__summarizing_compaction.summarize',),
             temporal=('toolset__echo__call_tool', 'capability__summarizing_compaction__summarize'),
             requests=('model.unprompted_request',),
@@ -912,6 +958,11 @@ CASES: dict[str, CapabilityCase] = {
         ),
         # The screen is a provider workspace, which DBOS creates under a replay-stable token, from workflow code.
         durable_steps=DurableSteps(
+            hatchet=(
+                'capability__workspace.call',
+                'capability__computer_use.display_size',
+                'capability__computer_use.call',
+            ),
             dbos=(
                 'DBOS.patch-pydantic_ai:replay_stable_workspace_token',
                 'ComputerUse_agent.workspace_create_token',
@@ -984,6 +1035,10 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['CompactOnRequest'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
         durable_steps=DurableSteps(
+            hatchet=(
+                'function_toolset__compact_on_request.call_tool',
+                'capability__summarizing_compaction.summarize',
+            ),
             dbos=('capability__summarizing_compaction.summarize',),
             temporal=('toolset__compact_on_request__call_tool', 'capability__summarizing_compaction__summarize'),
             prefect=('Call Tool: compact_context', 'Capability: summarizing_compaction.summarize'),
@@ -1011,6 +1066,10 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['PruneToolResults'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
         durable_steps=DurableSteps(
+            hatchet=(
+                'function_toolset__prune_tool_results.call_tool',
+                'function_toolset__prune_tool_results.call_tool',
+            ),
             temporal=('toolset__prune_tool_results__call_tool',) * 2,
             prefect=('Call Tool: prune_tool_result',) * 2,
             aws_lambda=(
@@ -1055,6 +1114,7 @@ CASES: dict[str, CapabilityCase] = {
         ),
         calls=CALLS['SubAgents'],
         durable_steps=DurableSteps(
+            hatchet=('function_toolset__sub_agents.call_tool',),
             temporal=('toolset__sub_agents__call_tool',),
             dbos=(
                 'DBOS.patch-pydantic_ai_harness.sub_agents.plain_delegation_in_unit',
@@ -1098,6 +1158,7 @@ CASES: dict[str, CapabilityCase] = {
             ],
         ),
         durable_steps=DurableSteps(
+            hatchet=('function_toolset__advisor.call_tool',),
             requests=('advisor.model',),
             dbos=('capability__advisor.consult',),
             temporal=('toolset__advisor__call_tool',),
@@ -1171,6 +1232,7 @@ CASES: dict[str, CapabilityCase] = {
         requires='pillow_heif',
         calls=CALLS['ConvertFiles'],
         durable_steps=DurableSteps(
+            hatchet=('function_toolset__snapshot.call_tool', 'capability__convert_files.convert'),
             dbos=('capability__convert_files.convert',),
             temporal=('toolset__snapshot__call_tool', 'capability__convert_files__convert'),
             prefect=('Call Tool: snapshot', 'Capability: convert_files.convert'),
@@ -1224,6 +1286,12 @@ CASES: dict[str, CapabilityCase] = {
         build=_workspace(Coder),
         calls=CALLS['Coder'],
         durable_steps=DurableSteps(
+            hatchet=(
+                *('capability__workspace.call',) * 31,
+                'function_toolset__file_system.call_tool',
+                *('capability__workspace.call',) * 4,
+                'function_toolset__shell.call_tool',
+            ),
             streams=True,
             # The bundled `Skills` asks its replay patches, which DBOS records as steps, before its workspace calls,
             # and `RepoContext` asks its own two after the first three workspace calls, then reads `.gitmodules`.
@@ -1335,6 +1403,7 @@ CASES: dict[str, CapabilityCase] = {
             ),
         ),
         durable_steps=DurableSteps(
+            hatchet=('function_toolset__echo.call_tool',),
             dbos=(
                 'capability__workspace.call',
                 'capability__freehand_transcript.write_transcript',
@@ -1497,6 +1566,11 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['DeduplicateFileReads'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
         durable_steps=DurableSteps(
+            hatchet=(
+                'capability__workspace.call',
+                'function_toolset__file_system.call_tool',
+                'function_toolset__file_system.call_tool',
+            ),
             dbos=(*_workspace_steps(8), COMPACTED_SIZE_STEP),
             temporal=('capability__workspace__call', *('toolset__file_system__call_tool',) * 2),
             prefect=('Capability: workspace.call', 'Call Tool: read_file', 'Call Tool: read_file'),
@@ -1573,6 +1647,10 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['Permissions'],
         # `write_file` runs in the workflow, and the denied push never reaches its activity.
         durable_steps=DurableSteps(
+            hatchet=(
+                *('capability__workspace.call',) * 8,
+                'function_toolset__shell.call_tool',
+            ),
             dbos=_workspace_steps(9),
             temporal=(*('capability__workspace__call',) * 8, 'toolset__shell__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: write_file', 'Call Tool: run_command'),
@@ -1601,6 +1679,7 @@ CASES: dict[str, CapabilityCase] = {
         ),
         calls=CALLS['PlanModeGuard'],
         durable_steps=DurableSteps(
+            hatchet=('function_toolset__plan_mode.call_tool',),
             dbos=(),
             temporal=('toolset__plan_mode__call_tool',),
             prefect=('Call Tool: exit_plan_mode',),
@@ -1613,6 +1692,7 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('a packaged harness; composing two is composing their members'),
         calls=CALLS['PlanMode'],
         durable_steps=DurableSteps(
+            hatchet=('function_toolset__plan_mode.call_tool',),
             dbos=(),
             temporal=('toolset__plan_mode__call_tool',),
             prefect=('Call Tool: exit_plan_mode',),
@@ -1649,6 +1729,11 @@ CASES: dict[str, CapabilityCase] = {
         # reads the working directory's `.gitmodules` once, and the nested file costs a `realpath` of itself, the
         # authority of the file it resolves to, and a `stat` of `src/.git` to tell a submodule or clone apart.
         durable_steps=DurableSteps(
+            hatchet=(
+                *('capability__workspace.call',) * 17,
+                'function_toolset__file_system.call_tool',
+                *('capability__workspace.call',) * 10,
+            ),
             streams=True,
             dbos=(
                 'capability__workspace.call',
@@ -1753,6 +1838,7 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: TrajectoryJudge(model=TestModel()),
         calls=CALLS['TrajectoryJudge'],
         durable_steps=DurableSteps(
+            hatchet=('function_toolset__echo.call_tool', 'capability__trajectory_judge.evaluate'),
             dbos=('capability__trajectory_judge.evaluate',),
             temporal=('toolset__echo__call_tool', 'capability__trajectory_judge__evaluate'),
             requests=('trajectory_judge.evaluate',),
@@ -1817,6 +1903,10 @@ CASES: dict[str, CapabilityCase] = {
         build=_workspace(FileSystem),
         calls=CALLS['FileSystem'],
         durable_steps=DurableSteps(
+            hatchet=(
+                *('capability__workspace.call',) * 14,
+                'function_toolset__file_system.call_tool',
+            ),
             dbos=_workspace_steps(17),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
             temporal=(*('capability__workspace__call',) * 14, 'toolset__file_system__call_tool'),
@@ -1862,6 +1952,10 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['AskUser'],
         # The answer is an external event the run waits for, which the answerer sends from the `ask` operation.
         durable_steps=DurableSteps(
+            hatchet=(
+                'function_toolset__ask_user.call_tool',
+                'capability__ask_user.ask',
+            ),
             dbos=('external_event.ask_user_question', 'external_event.ask_user_question.ask'),
             temporal=('toolset__ask_user__call_tool', 'capability__ask_user__ask'),
             prefect=(
@@ -1978,6 +2072,7 @@ CASES: dict[str, CapabilityCase] = {
         build=_workspace(Shell),
         calls=CALLS['Shell'],
         durable_steps=DurableSteps(
+            hatchet=('capability__workspace.call', 'function_toolset__shell.call_tool'),
             dbos=_workspace_steps(2),
             temporal=('capability__workspace__call', 'toolset__shell__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: run_command'),
@@ -1994,6 +2089,24 @@ CASES: dict[str, CapabilityCase] = {
         build=_capabilities_of(CALLS['CapabilityCreation'].build),
         calls=CALLS['CapabilityCreation'],
         durable_steps=DurableSteps(
+            hatchet=(
+                'capability__workspace.call',
+                'capability__capability_creation.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'capability__capability_creation.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__capability_creation.call_tool',
+                'capability__capability_creation.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__capability_creation.call_tool',
+                'capability__capability_creation.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__capability_creation.call_tool',
+            ),
             requests=('store.write', 'store.list_all', 'store.disable'),
             dbos=(
                 'capability__workspace.call',
@@ -2115,6 +2228,26 @@ CASES: dict[str, CapabilityCase] = {
         build=_capabilities_of(CALLS['DynamicOutput'].build),
         calls=CALLS['DynamicOutput'],
         durable_steps=DurableSteps(
+            hatchet=(
+                'capability__workspace.call',
+                'capability__dynamic_output.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'capability__dynamic_output.active_record',
+                'capability__dynamic_output.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__dynamic_output.call_tool',
+                'capability__dynamic_output.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__dynamic_output.call_tool',
+                'capability__dynamic_output.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__dynamic_output.call_tool',
+                'capability__dynamic_output.deactivate',
+            ),
             dbos=(
                 'capability__workspace.call',
                 'capability__dynamic_output.absolute_directory',
@@ -2246,6 +2379,10 @@ CASES: dict[str, CapabilityCase] = {
         # The engines other than DBOS refused it before its run copies shared one toolset, so no earlier history records
         # these names.
         durable_steps=DurableSteps(
+            hatchet=(
+                'capability__workspace.call',
+                'function_toolset__pydantic_ai_docs.call_tool',
+            ),
             dbos=_workspace_steps(2),
             temporal=('capability__workspace__call', 'toolset__pydantic_ai_docs__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: read_pyai_docs'),
@@ -2277,6 +2414,10 @@ CASES: dict[str, CapabilityCase] = {
         build=_workspace(Macroscope),
         calls=CALLS['Macroscope'],
         durable_steps=DurableSteps(
+            hatchet=(
+                'capability__workspace.call',
+                'function_toolset__macroscope.call_tool',
+            ),
             dbos=_workspace_steps(2),
             temporal=('capability__workspace__call', 'toolset__macroscope__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: run_macroscope_review'),
@@ -2295,6 +2436,7 @@ CASES: dict[str, CapabilityCase] = {
             build=lambda tmp_path: [LocalStack(aws_cli_path=counting_aws_cli(tmp_path), include_instructions=False)],
         ),
         durable_steps=DurableSteps(
+            hatchet=('function_toolset__localstack.call_tool',),
             requests=('aws_cli',),
             dbos=('capability__localstack.aws_cli',),
             temporal=('toolset__localstack__call_tool',),
@@ -2368,6 +2510,7 @@ CASES: dict[str, CapabilityCase] = {
         # CodeMode asks its `tool_as_value` patch at the first catalog render, so engines that record a
         # patch answer as a step list that marker first.
         durable_steps=DurableSteps(
+            hatchet=('function_toolset__echo.call_tool',),
             dbos=('DBOS.patch-pydantic_ai_harness.code_mode.tool_as_value',),
             temporal=('toolset__echo__call_tool',),
             prefect=('Call Tool: echo',),
@@ -2410,6 +2553,7 @@ CASES: dict[str, CapabilityCase] = {
         # Its stand-in browser agent's two requests, one per step: the suite counts a capability's own run on the
         # run's model as `model.unprompted_request`, numbering each one after the first.
         durable_steps=DurableSteps(
+            hatchet=('function_toolset__browser_use.call_tool',),
             prefect=('Call Tool: browse_web',),
             aws_lambda=('function_toolset__browser_use.call_tool:browse_web',),
             absurd=('function_toolset__browser_use.call_tool:browse_web',),
@@ -2425,6 +2569,7 @@ CASES: dict[str, CapabilityCase] = {
         build=_workspace(lambda: SmartSearch(model=TestModel())),
         calls=Calls((('smart_search', {'query': 'parse the config'}),), build=_smart_search),
         durable_steps=DurableSteps(
+            hatchet=('capability__workspace.call', 'function_toolset__smart_search.call_tool'),
             requests=('smart_search.judge',),
             dbos=(*_workspace_steps(6), 'capability__smart_search.judge'),
             temporal=('capability__workspace__call', 'toolset__smart_search__call_tool'),
@@ -2458,6 +2603,11 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['WorkLog'],
         # The answer's text is recorded after the last request, from workflow code.
         durable_steps=DurableSteps(
+            hatchet=(
+                'function_toolset__work_log.call_tool',
+                'function_toolset__work_log.call_tool',
+                'capability__work_log.append',
+            ),
             dbos=('capability__work_log.search', 'capability__work_log.read', 'capability__work_log.append'),
             temporal=(*('toolset__work_log__call_tool',) * 2, 'capability__work_log__append'),
             requests=('work_log.read[1:]', 'work_log.read[1:2]'),
@@ -2490,6 +2640,7 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: ConversationSearch(SnapshotHistorySource(InMemoryStepStore()), scope='conversation'),
         calls=CALLS['ConversationSearch'],
         durable_steps=DurableSteps(
+            hatchet=('function_toolset__conversation-2d-search.call_tool',),
             requests=('history.list_runs',),
             dbos=('capability__conversation_search.search',),
             temporal=('toolset__conversation-search__call_tool',),
@@ -2510,6 +2661,7 @@ CASES: dict[str, CapabilityCase] = {
             (('exa_agent', {'query': 'q'}),), build=lambda _: [pydantic_ai_harness.ExaAgent(runs=ExaAgentRuns())]
         ),
         durable_steps=DurableSteps(
+            hatchet=('function_toolset__exa_agent.call_tool', 'capability__exa_agent.resolve_run'),
             requests=('exa_agent.create', 'exa_agent.poll'),
             dbos=('capability__exa_agent.create_run', 'capability__exa_agent.resolve_run'),
             temporal=('toolset__exa_agent__call_tool', 'capability__exa_agent__resolve_run'),
@@ -2545,6 +2697,11 @@ CASES: dict[str, CapabilityCase] = {
             ],
         ),
         durable_steps=DurableSteps(
+            hatchet=(
+                'function_toolset__exa_search.call_tool',
+                'function_toolset__exa_search.call_tool',
+                'function_toolset__exa_search.call_tool',
+            ),
             requests=('exa.search.None', 'exa.get_contents', 'exa.search.deep'),
             dbos=(
                 'capability__exa_search.web_search',
@@ -2591,6 +2748,11 @@ CASES: dict[str, CapabilityCase] = {
             build=lambda _: [pydantic_ai_harness.YouResearch(client=YouClient())],
         ),
         durable_steps=DurableSteps(
+            hatchet=(
+                'function_toolset__you_research.call_tool',
+                'function_toolset__you_research.call_tool',
+                'function_toolset__you_research.call_tool',
+            ),
             requests=('you.answer', 'you.research', 'you.finance_research'),
             dbos=(
                 'capability__you_research.answer',
@@ -2628,6 +2790,10 @@ CASES: dict[str, CapabilityCase] = {
             build=lambda _: [pydantic_ai_harness.YouSearch(client=YouClient())],
         ),
         durable_steps=DurableSteps(
+            hatchet=(
+                'function_toolset__you_search.call_tool',
+                'function_toolset__you_search.call_tool',
+            ),
             requests=('you.search', 'you.contents'),
             dbos=('capability__you_search.web_search', 'capability__you_search.get_page'),
             temporal=('toolset__you_search__call_tool',) * 2,
@@ -2656,6 +2822,10 @@ CASES: dict[str, CapabilityCase] = {
             build=lambda _: [FirecrawlSearch(client=FirecrawlClient())],
         ),
         durable_steps=DurableSteps(
+            hatchet=(
+                'function_toolset__firecrawl_search.call_tool',
+                'function_toolset__firecrawl_search.call_tool',
+            ),
             dbos=('capability__firecrawl_search.web_search', 'capability__firecrawl_search.get_page'),
             temporal=('toolset__firecrawl_search__call_tool',) * 2,
             prefect=('Call Tool: web_search', 'Call Tool: get_page'),
@@ -2690,6 +2860,10 @@ CASES: dict[str, CapabilityCase] = {
             build=lambda _: [KeenableSearch(client=KeenableClient())],
         ),
         durable_steps=DurableSteps(
+            hatchet=(
+                'function_toolset__keenable_search.call_tool',
+                'function_toolset__keenable_search.call_tool',
+            ),
             requests=('keenable.search', 'keenable.fetch'),
             dbos=('capability__keenable_search.web_search', 'capability__keenable_search.get_page'),
             temporal=('toolset__keenable_search__call_tool',) * 2,
