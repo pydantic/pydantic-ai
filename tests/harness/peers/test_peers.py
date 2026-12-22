@@ -7,7 +7,7 @@ import re
 import weakref
 from collections.abc import AsyncIterator, Sequence
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -44,6 +44,7 @@ from pydantic_ai_harness.peers import (
     InMemoryPeerNetwork,
     LocalPeerInbox,  # pyright: ignore[reportDeprecated]
     PeerDelivery,
+    PeerEndpoint,
     PeerInfo,
     PeerMessage,
     PeerMessageBatch,
@@ -51,7 +52,6 @@ from pydantic_ai_harness.peers import (
     PeerSender,
     read_peer_message,
 )
-from pydantic_ai_harness.peers._network import _InMemoryEndpoint  # pyright: ignore[reportPrivateUsage]
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 
@@ -1435,23 +1435,45 @@ class TestPeers:
             Peers(network=network, max_message_bytes=limit)  # pyright: ignore[reportDeprecated]
 
 
-def _record_endpoint_calls(monkeypatch: pytest.MonkeyPatch, *, fail_release: bool = False) -> list[str]:
-    """Record each `take` and `release` an `InMemoryPeerNetwork` endpoint gets, in order."""
-    calls: list[str] = []
-    take, release = _InMemoryEndpoint.take, _InMemoryEndpoint.release
+@dataclass
+class _RecordingEndpoint:
+    """A `PeerEndpoint` that records each `take` and `release` it forwards, and can fail the release."""
 
-    async def recording_take(
-        self: _InMemoryEndpoint, run_id: str, *, read_key: str, limit: int | None = None
-    ) -> PeerMessageBatch:
-        calls.append('take')
-        return await take(self, run_id, read_key=read_key, limit=limit)
+    endpoint: PeerEndpoint
+    calls: list[str]
+    fail_release: bool
 
-    async def recording_release(self: _InMemoryEndpoint, run_id: str, *, claim_token: str | None = None) -> None:
-        calls.append('release')
-        await release(self, run_id, claim_token=claim_token)
-        if fail_release:
+    async def list_peers(self) -> Sequence[PeerInfo]:  # pragma: no cover - forwarded only to satisfy the protocol
+        return await self.endpoint.list_peers()
+
+    async def send(  # pragma: no cover - forwarded only to satisfy the protocol
+        self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
+    ) -> PeerDelivery:
+        return await self.endpoint.send(recipient, text, idempotency_key=idempotency_key, reply_to=reply_to)
+
+    async def take(self, run_id: str, *, read_key: str, limit: int | None = None) -> PeerMessageBatch:
+        self.calls.append('take')
+        return await self.endpoint.take(run_id, read_key=read_key, limit=limit)
+
+    async def acknowledge(  # pragma: no cover - forwarded only to satisfy the protocol
+        self, run_id: str, message_ids: Sequence[str], *, claim_token: str | None = None
+    ) -> None:
+        await self.endpoint.acknowledge(run_id, message_ids, claim_token=claim_token)
+
+    async def release(self, run_id: str, *, claim_token: str | None = None) -> None:
+        self.calls.append('release')
+        await self.endpoint.release(run_id, claim_token=claim_token)
+        if self.fail_release:
             raise RuntimeError('release failed')
 
-    monkeypatch.setattr(_InMemoryEndpoint, 'take', recording_take)
-    monkeypatch.setattr(_InMemoryEndpoint, 'release', recording_release)
+
+def _record_endpoint_calls(monkeypatch: pytest.MonkeyPatch, *, fail_release: bool = False) -> list[str]:
+    """Record each `take` and `release` an `InMemoryPeerNetwork` endpoint gets, in order, through its public API."""
+    calls: list[str] = []
+    endpoint = InMemoryPeerNetwork.endpoint
+
+    def recording_endpoint(self: InMemoryPeerNetwork, address: str) -> PeerEndpoint:
+        return _RecordingEndpoint(endpoint(self, address), calls, fail_release)
+
+    monkeypatch.setattr(InMemoryPeerNetwork, 'endpoint', recording_endpoint)
     return calls
