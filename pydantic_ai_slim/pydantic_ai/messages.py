@@ -6345,7 +6345,12 @@ def _class_compaction_survival(
             f'Capability part {cls.__qualname__} keeps its latest part per {", ".join(map(repr, missing))}, but '
             'declares no such field.'
         )
-    return CompactionSurvival(keep_latest_by=tuple(keep_latest_by))
+    if compaction_survival.lifetime not in ('conversation', 'run'):
+        raise UserError(
+            f"Capability part {cls.__qualname__} takes `lifetime` as `'conversation'` or `'run'`, "
+            f'not {compaction_survival.lifetime!r}.'
+        )
+    return CompactionSurvival(keep_latest_by=tuple(keep_latest_by), lifetime=compaction_survival.lifetime)
 
 
 def _declared_fields(cls: type[CapabilityPart]) -> set[str]:
