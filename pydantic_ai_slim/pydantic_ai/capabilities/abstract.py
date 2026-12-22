@@ -357,10 +357,22 @@ _ModelRequestHook: TypeAlias = Literal[
     'wrap_model_request',
     'after_model_request',
     'on_model_request_error',
+    # Not a model request hook, but it shapes the request's tool definitions.
+    'prepare_tools',
 ]
+_RunHook: TypeAlias = Literal[
+    'before_run',
+    'wrap_run',
+    'before_node_run',
+    'after_node_run',
+    'wrap_node_run',
+    'on_node_run_error',
+]
+_HeldHook: TypeAlias = _ModelRequestHook | _RunHook
+"""A hook in which what a capability below `'operator'` adds to the run's history is held to its authority."""
 
 
-def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _ModelRequestHook) -> tuple[str, Authority] | None:
+def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _HeldHook) -> tuple[str, Authority] | None:
     """The capability running `hook` with `cap_ctx` and its authority, when that's below `'operator'`.
 
     `None` for a capability at `'operator'`, and for an app-facing callback capability such as `Hooks`, whose
@@ -528,8 +540,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return False
 
-    def _runs_app_callbacks(self, hook: _ModelRequestHook) -> bool:
-        """Whether this capability's model request `hook` runs only the application's own functions, as `Hooks` does.
+    def _runs_app_callbacks(self, hook: _HeldHook) -> bool:
+        """Whether this capability's `hook` runs only the application's own functions, as `Hooks` does.
 
         Those aren't held to the capability's authority. A wrapper's own override of `hook` is the wrapper's code.
         """
@@ -1067,12 +1079,15 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         record_resolution(self, resolved)
         return resolved
 
-    async def _for_run_keeping_authority(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+    async def _for_run_keeping_authority(
+        self, ctx: RunContext[AgentDepsT], *, attribute: bool = True
+    ) -> AbstractCapability[AgentDepsT]:
         """`for_run`, keeping the authority `with_authority` lowered this instance to.
 
-        `for_run` gets a context attributed to this capability, so what it enqueues is held to the same authority.
+        `for_run` gets a context attributed to this capability, so what it enqueues is held to the same authority. With
+        `attribute=False` it gets `ctx` as given, for a capability whose code runs as the wrapper the run knows it by.
         """
-        resolved = await self.for_run(ctx._attributed_to(self))  # pyright: ignore[reportPrivateUsage]
+        resolved = await self.for_run(ctx._attributed_to(self) if attribute else ctx)  # pyright: ignore[reportPrivateUsage]
         kept = self._keep_authority(resolved)
         if (run_state := ctx._run_state) is not None:  # pyright: ignore[reportPrivateUsage]
             # The instance the agent was built with, which a toolset it built may hold, reads the copy's state.
@@ -1504,6 +1519,16 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [`PreparedToolset`][pydantic_ai.toolsets.PreparedToolset],
         [`FilteredToolset`][pydantic_ai.toolsets.FilteredToolset],
         or custom [`WrapperToolset`][pydantic_ai.toolsets.WrapperToolset] subclasses.
+
+        During a run, the returned toolset's `for_run`, `for_run_step`, `get_tools` and instructions get a context
+        attributed to this capability, as its hooks do:
+        [`ctx.attributed_capability_id`][pydantic_ai.tools.RunContext.attributed_capability_id] names it there, and
+        what that code records, emits or enqueues is the capability's. The toolset it wraps gets the context the run
+        would have given it, so the tools beneath aren't taken for this capability's.
+
+        Its `call_tool` isn't attributed to this capability: it gets the context of the tool being called, which is
+        attributed to the capability that tool belongs to, if any, through the tool's `capability_id`. So in a wrapper
+        that logs tool calls, `get_tools` runs as this capability and `call_tool` as the called tool.
 
         Under [Temporal](../harness/temporal.md) or [Prefect](../harness/prefect.md), the durability
         capability also calls this once when the agent is constructed, around an empty placeholder toolset, to register
