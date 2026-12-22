@@ -1363,10 +1363,13 @@ def _same_message(a: _messages.ModelMessage, b: _messages.ModelMessage) -> bool:
     return a is b or a == b
 
 
-def _check_compaction_result(result: CompactionResult, given: Sequence[_messages.ModelMessage]) -> int:
+def _check_compaction_result(
+    result: CompactionResult, given: Sequence[_messages.ModelMessage], given_standing: int
+) -> int:
     """Check that a compacted history keeps what core and the providers rely on, whichever capability compacted.
 
-    Returns where the messages kept as they were start: `result.kept_from`, or the default for it.
+    `given_standing` is how many parts the standing system prompt of `given` had before the hooks ran. Returns where
+    the messages kept as they were start: `result.kept_from`, or the default for it.
     """
     messages = result.messages
     handler = result.handler
@@ -1397,9 +1400,7 @@ def _check_compaction_result(result: CompactionResult, given: Sequence[_messages
             f'The compaction by {handler!r} produced an empty summary, which would replace the history with nothing.'
         )
     holder = latest[0]
-    if isinstance(messages[holder], _messages.ModelRequest) and _standing_prompt_count(
-        messages
-    ) < _standing_prompt_count(given):
+    if isinstance(messages[holder], _messages.ModelRequest) and _standing_prompt_count(messages) < given_standing:
         raise exceptions.UserError(
             f'The history compacted by {handler!r} must open with the standing system prompt of the history it was '
             'given, ahead of its `CompactionPart`: put the summary after the opening `SystemPromptPart`s, or the '
@@ -6556,6 +6557,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 model=model, settings=prepared.model_settings, parameters=prepared.model_request_parameters
             ),
         )
+        # Counted before the hooks run: holding a hook's in-place edit to the standing system prompt changes the history
+        # it was given too, which would then no longer open with that prompt either.
+        standing = _standing_prompt_count(view.messages)
         try:
             result = await root._compact_history_for(run_context, request)  # pyright: ignore[reportPrivateUsage]
         except exceptions.ModelAPIError as error:
@@ -6564,7 +6568,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             return
         if result is None:
             return
-        kept_from = _check_compaction_result(result, view.messages)
+        kept_from = _check_compaction_result(result, view.messages, standing)
         committed, committed_kept_from = _keep_capability_loads(
             run_context, history, view.committed(result.messages, kept_from), kept_from
         )

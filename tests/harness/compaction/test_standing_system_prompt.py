@@ -77,7 +77,7 @@ def _agent(
         compaction = SlidingWindowCompaction(keep_messages=2, preserve_first_user_message=preserve_first_user_message)
         capabilities = [CompactPastMessages(5)]
     capabilities.append(compaction.with_authority('none') if lowered else compaction)
-    agent = Agent(model, system_prompt=SYSTEM_PROMPT, capabilities=capabilities)
+    agent = Agent(model, deps_type=type(None), system_prompt=SYSTEM_PROMPT, capabilities=capabilities)
 
     @agent.tool_plain
     def step() -> str:

@@ -407,7 +407,7 @@ async def _process_history_held(
     return processed
 
 
-async def _compact_history_held(
+async def _compact_history_held(  # pyright: ignore[reportUnusedFunction]
     compact: Callable[[RunContext[AgentDepsT], CompactionRequest], Awaitable[CompactionResult | None]],
     ctx: RunContext[AgentDepsT],
     request: CompactionRequest,
