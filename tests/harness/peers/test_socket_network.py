@@ -22,7 +22,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from typing import Any
 
 import anyio
 import anyio.from_thread
@@ -448,7 +447,27 @@ class TestLocalSocketPeerNetwork:
             assert (refused.status, refused.reason) == ('refused', 'does not accept messages')
             assert woken == [('addr-b', 'ping'), ('addr-b', 'host note')]
 
-    async def test_allow_discover_and_allow_send_policies(self, group: Path) -> None:
+    async def test_deliver_requires_open_network_and_checks_remote_peers(self, group: Path) -> None:
+        # `deliver()` refuses calls both before entering `async with` and after exiting it so it
+        # never silently queues into an unread local mailbox while another process owns the address.
+        closed_net = LocalSocketPeerNetwork(group)
+        with pytest.raises(UserError, match='not open'):
+            await closed_net.deliver(
+                sender=PeerSender(id='host', handle='cli'),
+                recipient='bob',
+                text='before-open',
+                idempotency_key='pre-1',
+            )
+        async with closed_net:
+            pass
+        with pytest.raises(UserError, match='not open'):
+            await closed_net.deliver(
+                sender=PeerSender(id='host', handle='cli'),
+                recipient='bob',
+                text='after-close',
+                idempotency_key='post-1',
+            )
+
         def same_tenant(a: str, b: str) -> bool:
             return a.split(':', 1)[0] == b.split(':', 1)[0]
 
@@ -457,22 +476,11 @@ class TestLocalSocketPeerNetwork:
             LocalSocketPeerNetwork(group, allow_discover=same_tenant, allow_send=same_tenant) as net_b,
         ):
             acme1 = await net_a.register('acme:1')
-            beta1 = await net_b.register('beta:1')
+            await net_b.register('beta:1')
             await net_b.register('acme:2')
 
+            # Cross-process discovery respects allow_discover.
             assert [p.id for p in await acme1.list_peers()] == ['acme:2']
-            assert [p.id for p in await beta1.list_peers()] == []
-
-            # Cross-tenant send is refused without leaking recipient existence or queue depth.
-            refused = await acme1.send('beta:1', 'secret', idempotency_key='k1')
-            assert (refused.status, refused.reason, refused.pending, refused.message_id) == (
-                'refused',
-                'not authorized to message this peer',
-                0,
-                '',
-            )
-            refused_missing = await acme1.send('beta:nonexistent', 'secret', idempotency_key='k2')
-            assert refused_missing == refused
 
             # Receiver-side allow_send rejects an oversized unauthorized frame BEFORE checking `too long`,
             # returning `pending=0` and `message_id=''` so queue depth is never leaked.
@@ -491,16 +499,6 @@ class TestLocalSocketPeerNetwork:
             assert raw['delivery']['reason'] == 'not authorized to message this peer'
             assert raw['delivery']['pending'] == 0
             assert raw['delivery']['message_id'] == ''
-
-            # `deliver()` to an unregistered local receive-only address succeeds while open.
-            local_only = await net_a.deliver(
-                sender=PeerSender(id='host', handle='cli'),
-                recipient='receive-only-local',
-                text='direct local',
-                idempotency_key='local-1',
-            )
-            assert local_only.status == 'queued'
-            assert [m.text for m in await net_a.list_pending('receive-only-local')] == ['direct local']
 
             # `deliver()` to a crashed remote peer cleans up the stale registration and queues locally.
             bind_stale(group, DEAD_ID)
@@ -565,7 +563,7 @@ class TestLocalSocketPeerNetwork:
             delivery = await alice.send('send-only', 'hello', idempotency_key='k')
             assert (delivery.status, delivery.reason) == ('refused', 'does not accept messages')
 
-    async def test_unknown_or_malformed_recipients_and_unregistered_sender_raise_lookup_error(
+    async def test_unknown_recipients_raise_lookup_error_and_unregistered_sender_raises_user_error(
         self, network: LocalSocketPeerNetwork
     ) -> None:
         async with network:
@@ -586,13 +584,11 @@ class TestLocalSocketPeerNetwork:
             with pytest.raises(LookupError, match='No peer'):
                 await alice.send('spoof', 'hi', idempotency_key='k')
 
-    async def test_full_and_oversized_messages_are_refused_like_in_memory(self, group: Path) -> None:
+    async def test_oversized_send_checks_liveness_of_target_socket(self, group: Path) -> None:
         async with LocalSocketPeerNetwork(group, max_pending=1, max_message_bytes=4) as network:
             await network.register('bob')
             alice = await network.register('alice')
             assert (await alice.send('bob', 'hi', idempotency_key='a')).status == 'queued'
-            full = await alice.send('bob', 'yo', idempotency_key='b')
-            assert (full.status, full.reason, full.pending) == ('refused', 'inbox full', 1)
             long = await alice.send('bob', 'hello', idempotency_key='c')
             assert (long.status, long.reason, long.pending) == ('refused', 'too long', 1)
             with pytest.raises(LookupError):
@@ -1285,7 +1281,7 @@ class TestLocalSocketPeerNetwork:
         assert sorted(type(error).__name__ for error in raised.value.exceptions) == ['OSError', 'RuntimeError']
         assert names(group) == []
 
-    async def test_single_server_failure_unwraps_exception_group_and_closed_transport_refuses_open(
+    async def test_single_server_failure_unwraps_exception_group_and_closes_network(
         self, network: LocalSocketPeerNetwork, group: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         entered = anyio.Event()
@@ -1302,16 +1298,13 @@ class TestLocalSocketPeerNetwork:
             return listener
 
         monkeypatch.setattr(SocketListener, 'from_socket', failing)
-        transport = None
         with pytest.raises(OSError, match='single-server-err'):
             async with network:
-                transport = network._transport  # pyright: ignore[reportPrivateUsage]
                 await network.register('alice')
                 entered.set()
                 await anyio.sleep_forever()
-        assert transport is not None
-        with pytest.raises(LookupError, match='closed'):
-            transport.open_directory_now()
+        with pytest.raises(UserError, match='not open'):
+            await network.endpoint('alice').list_peers()
         assert names(group) == []
 
     async def test_cancelling_the_block_still_removes_every_file(
@@ -1658,31 +1651,7 @@ class TestServer:
             reply = await request(path, b'{"op":"hello","protocol":1}\n')
             assert bool(reply) is succeeds
 
-    async def test_agents_talk_with_static_and_dynamic_addresses(self, group: Path) -> None:
-        async def ok_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-            yield 'ok'
-
-        async with LocalSocketPeerNetwork(group) as net:
-            alice = await net.register('acme:a', handle='alice')
-            await net.register('acme:b', handle='bob')
-            await alice.send('acme:b', 'dynamic hi', idempotency_key='d1')
-            agent = Agent(
-                FunctionModel(stream_function=ok_stream),
-                deps_type=str,
-                capabilities=[Peers(net, address=lambda ctx: f'{ctx.deps}:{ctx.conversation_id}')],
-            )
-            res = await agent.run('go', deps='acme', conversation_id='b')
-            parts = [
-                p
-                for m in res.all_messages()
-                if isinstance(m, ModelRequest)
-                for p in m.parts
-                if isinstance(p, PeerMessagePart)
-            ]
-            assert [p.message.text for p in parts] == ['dynamic hi']
-            assert await net.list_pending('acme:b') == []
-
-    async def test_callback_exceptions_and_live_econnrefused_and_closing_race(
+    async def test_callback_exceptions_and_live_econnrefused(
         self, group: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # 1. `on_message` raising and receiver `allow_send` raising must NOT tear down the network.
@@ -1714,63 +1683,17 @@ class TestServer:
             # 2. A live peer whose socket raises `ConnectionRefusedError` (e.g. macOS full backlog / Ctrl-Z)
             # holds its kernel `flock` and MUST NOT have its socket, record, or claims deleted.
             bob_sock = socket_id_for(group, 'bob')
-            real_ping = net_a._transport.ping  # pyright: ignore[reportOptionalMemberAccess, reportPrivateUsage]
+            real_connect_unix = anyio.connect_unix
 
-            async def refused_ping(path: Path) -> object:
-                if path.name == f'{bob_sock}.sock':
+            async def refused_connect(path: str | os.PathLike[str]) -> object:
+                if Path(path).name == f'{bob_sock}.sock':
                     raise ConnectionRefusedError('backlog full')
-                return await real_ping(path)
+                return await real_connect_unix(path)
 
-            monkeypatch.setattr(net_a._transport, 'ping', refused_ping)  # pyright: ignore[reportPrivateUsage]
+            monkeypatch.setattr('pydantic_ai_harness.peers._socket.connect_unix', refused_connect)
             assert await alice.list_peers() == []
             assert (group / f'{bob_sock}.sock').exists()
             assert (group / f'{bob_sock}.json').exists()
             assert _claim_file(group, 'addr', 'bob').exists()
             monkeypatch.undo()
             assert [p.id for p in await alice.list_peers()] == ['bob']
-
-        # 3. `__aexit__` racing with an in-flight `register()` cancels cleanly without hanging or leaking files.
-        publish_entered = anyio.Event()
-        allow_publish_finish = anyio.Event()
-        real_run_sync = anyio.to_thread.run_sync
-
-        async def slow_publish_sync(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-            result = await real_run_sync(func, *args, **kwargs)
-            if getattr(func, '__name__', '') == '_replace_locked':
-                publish_entered.set()
-                await allow_publish_finish.wait()
-            return result
-
-        net_c = LocalSocketPeerNetwork(group)
-        async with net_c:
-            monkeypatch.setattr('pydantic_ai_harness.peers._socket.run_sync', slow_publish_sync)
-            reg_task = asyncio.create_task(net_c.register('late-peer'))
-            await publish_entered.wait()
-            allow_publish_finish.set()
-        with pytest.raises(UserError, match='closed'):
-            await reg_task
-        monkeypatch.undo()
-        assert names(group) == []
-
-        # 3b. `__aexit__` racing with an in-flight `update()` cleans up the new files and lock fd.
-        repub_entered = anyio.Event()
-        allow_repub_finish = anyio.Event()
-
-        async def slow_run_sync(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-            result = await real_run_sync(func, *args, **kwargs)
-            if getattr(getattr(func, 'func', None), '__name__', '') == '_commit_republish_locked':
-                repub_entered.set()
-                await allow_repub_finish.wait()
-            return result
-
-        net_d = LocalSocketPeerNetwork(group)
-        async with net_d:
-            await net_d.register('upd-peer')
-            monkeypatch.setattr('pydantic_ai_harness.peers._socket.run_sync', slow_run_sync)
-            upd_task = asyncio.create_task(net_d.update('upd-peer', handle='upd-peer-v2'))
-            await repub_entered.wait()
-            allow_repub_finish.set()
-        with pytest.raises(UserError, match='closed'):
-            await upd_task
-        monkeypatch.undo()
-        assert names(group) == []

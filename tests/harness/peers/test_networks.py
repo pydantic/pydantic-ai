@@ -6,11 +6,13 @@ import asyncio
 import os
 import sqlite3
 import stat
-from collections.abc import AsyncIterator, Callable, Sequence
-from contextlib import closing
+import sys
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -36,6 +38,7 @@ from pydantic_ai_harness.peers import (
     PEER_TOOL_NAMES,
     InMemoryPeerNetwork,
     LocalPeerInbox,  # pyright: ignore[reportDeprecated]
+    LocalSocketPeerNetwork,
     PeerDelivery,
     PeerEndpoint,
     PeerInfo,
@@ -78,7 +81,8 @@ def _peer_texts(messages: list[ModelMessage]) -> list[str]:
     return result
 
 
-def _make_network(
+@asynccontextmanager
+async def _open_network(
     kind: str,
     tmp_path: Path,
     *,
@@ -87,85 +91,102 @@ def _make_network(
     claim_ttl_seconds: float | None = None,
     max_pending: int = 50,
     max_message_bytes: int = 16_384,
-) -> InMemoryPeerNetwork | SqlitePeerNetwork:
+) -> AsyncGenerator[InMemoryPeerNetwork | SqlitePeerNetwork | LocalSocketPeerNetwork]:
     if kind == 'memory':
-        return InMemoryPeerNetwork(
+        yield InMemoryPeerNetwork(
             allow_discover=allow_discover,
             allow_send=allow_send,
             claim_ttl_seconds=claim_ttl_seconds,
             max_pending=max_pending,
             max_message_bytes=max_message_bytes,
         )
-    return SqlitePeerNetwork(
-        tmp_path / 'peers.sqlite',
-        allow_discover=allow_discover,
-        allow_send=allow_send,
-        claim_ttl_seconds=claim_ttl_seconds,
-        max_pending=max_pending,
-        max_message_bytes=max_message_bytes,
-    )
+        return
+    if kind == 'sqlite':
+        yield SqlitePeerNetwork(
+            tmp_path / 'peers.sqlite',
+            allow_discover=allow_discover,
+            allow_send=allow_send,
+            claim_ttl_seconds=claim_ttl_seconds,
+            max_pending=max_pending,
+            max_message_bytes=max_message_bytes,
+        )
+        return
+    if sys.platform == 'win32':  # pragma: no cover
+        pytest.skip('LocalSocketPeerNetwork requires POSIX Unix sockets')
+    with TemporaryDirectory(prefix='pgc', dir='/tmp') as name:
+        directory = Path(name)
+        directory.chmod(0o700)
+        async with LocalSocketPeerNetwork(
+            directory,
+            allow_discover=allow_discover,
+            allow_send=allow_send,
+            claim_ttl_seconds=claim_ttl_seconds,
+            max_pending=max_pending,
+            max_message_bytes=max_message_bytes,
+        ) as net:
+            yield net
 
 
-@pytest.mark.parametrize('kind', ['memory', 'sqlite'])
+@pytest.mark.parametrize('kind', ['memory', 'sqlite', 'socket'])
 class TestPeerNetworkConformance:
-    """Identical contract tests verifying full parity between `InMemoryPeerNetwork` and `SqlitePeerNetwork`."""
+    """Identical contract tests verifying full parity across `InMemoryPeerNetwork`, `SqlitePeerNetwork`, and `LocalSocketPeerNetwork`."""
 
     async def test_keyed_take_replay_including_after_ack_and_empty_batch(self, kind: str, tmp_path: Path) -> None:
-        net = _make_network(kind, tmp_path)
-        await net.register('bob')
-        ep = net.endpoint('bob')
+        async with _open_network(kind, tmp_path) as net:
+            await net.register('bob')
+            ep = net.endpoint('bob')
 
-        # Empty batch is recorded and replayed deterministically even if a message arrives later
-        empty1 = await ep.take('R1', read_key='1:before')
-        assert list(empty1.messages) == []
-        assert empty1.claim_token is not None
+            # Empty batch is recorded and replayed deterministically even if a message arrives later
+            empty1 = await ep.take('R1', read_key='1:before')
+            assert list(empty1.messages) == []
+            assert empty1.claim_token is not None
 
-        await net.deliver(
-            sender=PeerSender(id='alice', handle='alice'), recipient='bob', text='A', idempotency_key='k1'
-        )
-        empty2 = await ep.take('R1', read_key='1:before')
-        assert list(empty2.messages) == []
+            await net.deliver(
+                sender=PeerSender(id='alice', handle='alice'), recipient='bob', text='A', idempotency_key='k1'
+            )
+            empty2 = await ep.take('R1', read_key='1:before')
+            assert list(empty2.messages) == []
 
-        # Next read key picks up A; replaying that read key before ack returns A cleanly
-        batch1 = await ep.take('R1', read_key='2:after')
-        assert [m.text for m in batch1.messages] == ['A']
-        await net.deliver(
-            sender=PeerSender(id='alice', handle='alice'), recipient='bob', text='B', idempotency_key='k2'
-        )
-        batch1_replay = await ep.take('R1', read_key='2:after')
-        assert [m.text for m in batch1_replay.messages] == ['A']
+            # Next read key picks up A; replaying that read key before ack returns A cleanly
+            batch1 = await ep.take('R1', read_key='2:after')
+            assert [m.text for m in batch1.messages] == ['A']
+            await net.deliver(
+                sender=PeerSender(id='alice', handle='alice'), recipient='bob', text='B', idempotency_key='k2'
+            )
+            batch1_replay = await ep.take('R1', read_key='2:after')
+            assert [m.text for m in batch1_replay.messages] == ['A']
 
-        # After acknowledging A, no plaintext body of A is retained in batches
-        await ep.acknowledge('R1', [m.id for m in batch1.messages], claim_token=batch1.claim_token)
-        batch1_post_ack_replay = await ep.take('R1', read_key='2:after')
-        assert list(batch1_post_ack_replay.messages) == []
+            # After acknowledging A, no plaintext body of A is retained in batches
+            await ep.acknowledge('R1', [m.id for m in batch1.messages], claim_token=batch1.claim_token)
+            batch1_post_ack_replay = await ep.take('R1', read_key='2:after')
+            assert list(batch1_post_ack_replay.messages) == []
 
-        batch2 = await ep.take('R1', read_key='3:before')
-        assert [m.text for m in batch2.messages] == ['B']
-        await ep.release('R1', claim_token=batch2.claim_token)
+            batch2 = await ep.take('R1', read_key='3:before')
+            assert [m.text for m in batch2.messages] == ['B']
+            await ep.release('R1', claim_token=batch2.claim_token)
 
-        # B was never acked, so a new run receives B cleanly
-        assert [m.text for m in await net.list_pending('bob')] == ['B']
-        batch3 = await ep.take('R2', read_key='1:before')
-        assert [m.text for m in batch3.messages] == ['B']
-        await ep.acknowledge('R2', [m.id for m in batch3.messages], claim_token=batch3.claim_token)
-        await ep.release('R2', claim_token=batch3.claim_token)
-        assert await net.list_pending('bob') == []
+            # B was never acked, so a new run receives B cleanly
+            assert [m.text for m in await net.list_pending('bob')] == ['B']
+            batch3 = await ep.take('R2', read_key='1:before')
+            assert [m.text for m in batch3.messages] == ['B']
+            await ep.acknowledge('R2', [m.id for m in batch3.messages], claim_token=batch3.claim_token)
+            await ep.release('R2', claim_token=batch3.claim_token)
+            assert await net.list_pending('bob') == []
 
     async def test_bounded_reads_do_not_starve_later_messages(self, kind: str, tmp_path: Path) -> None:
-        net = _make_network(kind, tmp_path)
-        for i in range(1, 5):
-            await net.deliver(
-                sender=PeerSender(id='s', handle='s'), recipient='bob', text=f'M{i}', idempotency_key=f'k{i}'
-            )
+        async with _open_network(kind, tmp_path) as net:
+            for i in range(1, 5):
+                await net.deliver(
+                    sender=PeerSender(id='s', handle='s'), recipient='bob', text=f'M{i}', idempotency_key=f'k{i}'
+                )
 
-        ep = net.endpoint('bob')
-        b1 = await ep.take('R1', read_key='1:before', limit=2)
-        b2 = await ep.take('R1', read_key='2:before', limit=2)
-        assert [m.text for m in b1.messages] == ['M1', 'M2']
-        assert [m.text for m in b2.messages] == ['M3', 'M4']
-        assert [m.text for m in (await ep.take('R1', read_key='1:before', limit=2)).messages] == ['M1', 'M2']
-        await ep.release('R1', claim_token=b1.claim_token)
+            ep = net.endpoint('bob')
+            b1 = await ep.take('R1', read_key='1:before', limit=2)
+            b2 = await ep.take('R1', read_key='2:before', limit=2)
+            assert [m.text for m in b1.messages] == ['M1', 'M2']
+            assert [m.text for m in b2.messages] == ['M3', 'M4']
+            assert [m.text for m in (await ep.take('R1', read_key='1:before', limit=2)).messages] == ['M1', 'M2']
+            await ep.release('R1', claim_token=b1.claim_token)
 
     async def test_epoch_fencing_and_claim_ttl_reaping(
         self, kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -174,668 +195,678 @@ class TestPeerNetworkConformance:
         monkeypatch.setattr('pydantic_ai_harness.peers._network._monotonic', lambda: clock['t'])
         monkeypatch.setattr('pydantic_ai_harness.peers._sqlite._wall_time', lambda: clock['t'])
 
-        net = _make_network(kind, tmp_path, claim_ttl_seconds=10.0)
-        await net.deliver(sender=PeerSender(id='s', handle='s'), recipient='bob', text='msg', idempotency_key='k1')
-        ep = net.endpoint('bob')
+        async with _open_network(kind, tmp_path, claim_ttl_seconds=10.0) as net:
+            await net.deliver(sender=PeerSender(id='s', handle='s'), recipient='bob', text='msg', idempotency_key='k1')
+            ep = net.endpoint('bob')
 
-        # Worker 1 claims epoch 1 and "crashes" without releasing
-        b1 = await ep.take('R1', read_key='1')
-        assert b1.claim_token is not None
+            # Worker 1 claims epoch 1 and "crashes" without releasing
+            b1 = await ep.take('R1', read_key='1')
+            assert b1.claim_token is not None
 
-        # Passing None or wrong token cannot bypass fencing
-        await ep.acknowledge('R1', [b1.messages[0].id], claim_token=None)
-        await ep.release('R1', claim_token=None)
-        assert [m.text for m in await net.list_pending('bob')] == ['msg']
+            # Passing None or wrong token cannot bypass fencing
+            await ep.acknowledge('R1', [b1.messages[0].id], claim_token=None)
+            await ep.release('R1', claim_token=None)
+            assert [m.text for m in await net.list_pending('bob')] == ['msg']
 
-        # Advance clock past claim_ttl_seconds: Worker 2 reaps the stale claim with a higher epoch
-        clock['t'] += 15.0
-        b2 = await ep.take('R2', read_key='1')
-        assert b2.claim_token is not None and b2.claim_token != b1.claim_token
-        assert [m.text for m in b2.messages] == ['msg']
+            # Advance clock past claim_ttl_seconds: Worker 2 reaps the stale claim with a higher epoch
+            clock['t'] += 15.0
+            b2 = await ep.take('R2', read_key='1')
+            assert b2.claim_token is not None and b2.claim_token != b1.claim_token
+            assert [m.text for m in b2.messages] == ['msg']
 
-        # Zombie Worker 1 wakes up with stale token: ack and release are silently ignored
-        await ep.acknowledge('R1', [b1.messages[0].id], claim_token=b1.claim_token)
-        await ep.release('R1', claim_token=b1.claim_token)
-        assert [m.text for m in await net.list_pending('bob')] == ['msg']
+            # Zombie Worker 1 wakes up with stale token: ack and release are silently ignored
+            await ep.acknowledge('R1', [b1.messages[0].id], claim_token=b1.claim_token)
+            await ep.release('R1', claim_token=b1.claim_token)
+            assert [m.text for m in await net.list_pending('bob')] == ['msg']
 
-        # Worker 2 finishes cleanly
-        await ep.acknowledge('R2', [b2.messages[0].id], claim_token=b2.claim_token)
-        await ep.release('R2', claim_token=b2.claim_token)
-        assert await net.list_pending('bob') == []
+            # Worker 2 finishes cleanly
+            await ep.acknowledge('R2', [b2.messages[0].id], claim_token=b2.claim_token)
+            await ep.release('R2', claim_token=b2.claim_token)
+            assert await net.list_pending('bob') == []
 
     async def test_metadata_partial_update_unregister_and_clear(self, kind: str, tmp_path: Path) -> None:
-        net = _make_network(kind, tmp_path)
-        now = datetime.now(UTC)
-        await net.register(
-            'alice',
-            handle='alice',
-            title='Original',
-            workspace='/repo',
-            branch='main',
-            status='waiting',
-            waiting_for='approval',
-            status_since=now,
-        )
-        await net.register('bob', handle='bob')
+        async with _open_network(kind, tmp_path) as net:
+            now = datetime.now(UTC)
+            await net.register(
+                'alice',
+                handle='alice',
+                title='Original',
+                workspace='/repo',
+                branch='main',
+                status='waiting',
+                waiting_for='approval',
+                status_since=now,
+            )
+            await net.register('bob', handle='bob')
 
-        # Duplicate address and duplicate handle rejected on both networks
-        with pytest.raises(UserError, match='already registered'):
-            await net.register('alice')
-        with pytest.raises(UserError, match='already in use'):
-            await net.register('carol', handle='alice')
+            # Duplicate address and duplicate handle rejected on both networks
+            with pytest.raises(UserError, match='already registered'):
+                await net.register('alice')
+            with pytest.raises(UserError, match='already in use'):
+                await net.register('carol', handle='alice')
 
-        # Partial update preserves omitted fields
-        await net.update('alice', title='Renamed', branch='feat/peers')
-        peers = await net.endpoint('bob').list_peers()
-        assert len(peers) == 1
-        p = peers[0]
-        assert p.id == 'alice'
-        assert p.handle == 'alice'
-        assert p.title == 'Renamed'
-        assert p.workspace == '/repo'
-        assert p.branch == 'feat/peers'
-        assert p.status == 'waiting'
-        assert p.waiting_for == 'approval'
-        assert p.status_since == now
+            # Partial update preserves omitted fields
+            await net.update('alice', title='Renamed', branch='feat/peers')
+            peers = await net.endpoint('bob').list_peers()
+            assert len(peers) == 1
+            p = peers[0]
+            assert p.id == 'alice'
+            assert p.handle == 'alice'
+            assert p.title == 'Renamed'
+            assert p.workspace == '/repo'
+            assert p.branch == 'feat/peers'
+            assert p.status == 'waiting'
+            assert p.waiting_for == 'approval'
+            assert p.status_since == now
 
-        # Update handle collision rejected; valid handle rename & host-reported status='running' work
-        with pytest.raises(UserError, match='already in use'):
-            await net.update('alice', handle='bob')
-        await net.update('alice', handle='alice2', status='running', status_since=None)
-        alice_view = (await net.endpoint('bob').list_peers())[0]
-        assert alice_view.handle == 'alice2' and alice_view.status == 'running'
-        await net.update('alice', status='idle')
-        assert (await net.endpoint('bob').list_peers())[0].status == 'idle'
-        with pytest.raises(LookupError):
-            await net.update('missing', title='x')
+            # Update handle collision rejected; valid handle rename & host-reported status='running' work
+            with pytest.raises(UserError, match='already in use'):
+                await net.update('alice', handle='bob')
+            await net.update('alice', handle='alice2', status='running', status_since=None)
+            alice_view = (await net.endpoint('bob').list_peers())[0]
+            assert alice_view.handle == 'alice2' and alice_view.status == 'running'
+            await net.update('alice', status='idle')
+            assert (await net.endpoint('bob').list_peers())[0].status == 'idle'
+            with pytest.raises(LookupError):
+                await net.update('missing', title='x')
 
-        # clear_pending() discards pending messages and returns count; unregister() hides from discovery
-        await net.deliver(sender=PeerSender(id='s', handle='s'), recipient='alice', text='m1', idempotency_key='k1')
-        await net.deliver(sender=PeerSender(id='s', handle='s'), recipient='alice', text='m2', idempotency_key='k2')
-        assert await net.clear_pending('alice') == 2
-        assert await net.list_pending('alice') == []
-        assert await net.clear_pending('never-existed') == 0
+            # clear_pending() discards pending messages and returns count; unregister() hides from discovery
+            await net.deliver(sender=PeerSender(id='s', handle='s'), recipient='alice', text='m1', idempotency_key='k1')
+            await net.deliver(sender=PeerSender(id='s', handle='s'), recipient='alice', text='m2', idempotency_key='k2')
+            assert await net.clear_pending('alice') == 2
+            assert await net.list_pending('alice') == []
+            assert await net.clear_pending('never-existed') == 0
 
-        await net.unregister('alice')
-        await net.unregister('never-existed')
-        assert await net.endpoint('bob').list_peers() == []
-        # Re-registering after unregister succeeds
-        await net.register('alice', handle='alice')
-        assert [x.handle for x in await net.endpoint('bob').list_peers()] == ['alice']
+            await net.unregister('alice')
+            await net.unregister('never-existed')
+            assert await net.endpoint('bob').list_peers() == []
+            # Re-registering after unregister succeeds
+            await net.register('alice', handle='alice')
+            assert [x.handle for x in await net.endpoint('bob').list_peers()] == ['alice']
 
-        # Listing peers while alice holds an active claim reports status='running'
-        held = await net.endpoint('alice').take('R-active', read_key='1')
-        assert (await net.endpoint('bob').list_peers())[0].status == 'running'
-        await net.endpoint('alice').release('R-active', claim_token=held.claim_token)
+            # Listing peers while alice holds an active claim reports status='running'
+            held = await net.endpoint('alice').take('R-active', read_key='1')
+            assert (await net.endpoint('bob').list_peers())[0].status == 'running'
+            await net.endpoint('alice').release('R-active', claim_token=held.claim_token)
 
-        # Unregistering a deliver-only (unregistered) mailbox and ack/release on unclaimed/missing addresses are no-ops
-        await net.deliver(sender=PeerSender(id='s', handle='s'), recipient='ghost', text='x', idempotency_key='kg')
-        await net.endpoint('ghost').acknowledge('R0', ['id1'], claim_token='R0:1')
-        await net.endpoint('ghost').release('R0', claim_token='R0:1')
-        await net.unregister('ghost')
-        await net.endpoint('no-such-addr').acknowledge('R0', ['id1'], claim_token='R0:1')
-        await net.endpoint('no-such-addr').release('R0', claim_token='R0:1')
-        assert await net.list_pending('no-such-addr') == []
+            # Unregistering a deliver-only (unregistered) mailbox and ack/release on unclaimed/missing addresses are no-ops
+            await net.deliver(sender=PeerSender(id='s', handle='s'), recipient='ghost', text='x', idempotency_key='kg')
+            await net.endpoint('ghost').acknowledge('R0', ['id1'], claim_token='R0:1')
+            await net.endpoint('ghost').release('R0', claim_token='R0:1')
+            await net.unregister('ghost')
+            await net.endpoint('no-such-addr').acknowledge('R0', ['id1'], claim_token='R0:1')
+            await net.endpoint('no-such-addr').release('R0', claim_token='R0:1')
+            assert await net.list_pending('no-such-addr') == []
 
     async def test_multi_tenant_isolation_and_no_existence_or_pending_oracle(self, kind: str, tmp_path: Path) -> None:
         def same_org(sender: str, target: str) -> bool:
             return sender.split(':', 1)[0] == target.split(':', 1)[0]
 
-        net = _make_network(kind, tmp_path, allow_discover=same_org, allow_send=same_org)
-        await net.register('acme:t1', handle='acme-1')
-        await net.register('beta:t1', handle='beta-1')
-        await net.deliver(
-            sender=PeerSender(id='s', handle='s'), recipient='beta:t1', text='secret', idempotency_key='k1'
-        )
+        async with _open_network(kind, tmp_path, allow_discover=same_org, allow_send=same_org) as net:
+            await net.register('acme:t1', handle='acme-1')
+            await net.register('beta:t1', handle='beta-1')
+            await net.deliver(
+                sender=PeerSender(id='s', handle='s'), recipient='beta:t1', text='secret', idempotency_key='k1'
+            )
 
-        # Discovery is org-scoped
-        assert await net.endpoint('acme:t1').list_peers() == []
+            # Discovery is org-scoped
+            assert await net.endpoint('acme:t1').list_peers() == []
 
-        # Unauthorized send to BOTH existing and non-existing beta addresses returns identical refusal with pending=0
-        r_exists = await net.endpoint('acme:t1').send('beta:t1', 'probe', idempotency_key='p1')
-        r_missing = await net.endpoint('acme:t1').send('beta:does-not-exist', 'probe', idempotency_key='p2')
-        assert r_exists == PeerDelivery(
-            message_id='', status='refused', reason='not authorized to message this peer', pending=0
-        )
-        assert r_missing == r_exists
+            # Unauthorized send to BOTH existing and non-existing beta addresses returns identical refusal with pending=0
+            r_exists = await net.endpoint('acme:t1').send('beta:t1', 'probe', idempotency_key='p1')
+            r_missing = await net.endpoint('acme:t1').send('beta:does-not-exist', 'probe', idempotency_key='p2')
+            assert r_exists == PeerDelivery(
+                message_id='', status='refused', reason='not authorized to message this peer', pending=0
+            )
+            assert r_missing == r_exists
 
-        # Authorized send to unregistered address raises LookupError
-        with pytest.raises(LookupError):
-            await net.endpoint('acme:t1').send('acme:missing', 'hi', idempotency_key='p3')
+            # Authorized send to unregistered address raises LookupError
+            with pytest.raises(LookupError):
+                await net.endpoint('acme:t1').send('acme:missing', 'hi', idempotency_key='p3')
 
-        # Cross-sender message_id collision check: ('a/b', 'c') != ('a', 'b/c')
-        d1 = await net.deliver(
-            sender=PeerSender(id='a/b', handle='ab'), recipient='acme:t1', text='first', idempotency_key='c'
-        )
-        d2 = await net.deliver(
-            sender=PeerSender(id='a', handle='a'), recipient='acme:t1', text='second', idempotency_key='b/c'
-        )
-        assert d1.message_id != d2.message_id
-        assert [m.text for m in await net.list_pending('acme:t1')] == ['first', 'second']
+            # Cross-sender message_id collision check: ('a/b', 'c') != ('a', 'b/c')
+            d1 = await net.deliver(
+                sender=PeerSender(id='a/b', handle='ab'), recipient='acme:t1', text='first', idempotency_key='c'
+            )
+            d2 = await net.deliver(
+                sender=PeerSender(id='a', handle='a'), recipient='acme:t1', text='second', idempotency_key='b/c'
+            )
+            assert d1.message_id != d2.message_id
+            assert [m.text for m in await net.list_pending('acme:t1')] == ['first', 'second']
 
     async def test_concurrent_multi_tenant_single_agent(self, kind: str, tmp_path: Path) -> None:
         @dataclass
         class TenantDeps:
             org_id: str
 
-        net = _make_network(kind, tmp_path)
-        await net.deliver(
-            sender=PeerSender(id='u1', handle='u1'), recipient='acme:c1', text='ACME_SECRET', idempotency_key='k1'
-        )
-        await net.deliver(
-            sender=PeerSender(id='u2', handle='u2'), recipient='beta:c1', text='BETA_SECRET', idempotency_key='k2'
-        )
-
-        def ok_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            return ModelResponse(parts=[TextPart('ok')])
-
-        agent = Agent(
-            FunctionModel(ok_model, stream_function=_stream_fn(ok_model)),
-            name='shared_worker',
-            deps_type=TenantDeps,
-            capabilities=[Peers(net, address=lambda ctx: f'{ctx.deps.org_id}:{ctx.conversation_id}')],
-        )
-
-        r_acme, r_beta = await asyncio.gather(
-            agent.run('hello', deps=TenantDeps('acme'), conversation_id='c1'),
-            agent.run('hello', deps=TenantDeps('beta'), conversation_id='c1'),
-        )
-        assert _peer_texts(r_acme.all_messages()) == ['u1:ACME_SECRET']
-        assert _peer_texts(r_beta.all_messages()) == ['u2:BETA_SECRET']
-
-    async def test_resumed_parallel_list_peers_calls_do_not_conflict(self, kind: str, tmp_path: Path) -> None:
-        net = _make_network(kind, tmp_path)
-        await net.register('alice', handle='alice', title='Peer A')
-        await net.register('bob', handle='bob', title='Peer B')
-
-        agent = Agent(
-            FunctionModel(
-                lambda m, i: ModelResponse(parts=[TextPart('done')]),
-                stream_function=_stream_fn(lambda m, i: ModelResponse(parts=[TextPart('done')])),
-            ),
-            deps_type=str,
-            capabilities=[Peers(net, address=lambda ctx: f'{ctx.deps}:{ctx.conversation_id}')],
-        )
-        # History ending in a ModelResponse with two parallel list_peers tool calls executes tools before
-        # any before_model_request hook runs.
-        resumed_history: list[ModelMessage] = [
-            ModelRequest(parts=[UserPromptPart('check peers')]),
-            ModelResponse(
-                parts=[
-                    ToolCallPart('list_peers', {'query': 'Peer A'}, tool_call_id='tc-1'),
-                    ToolCallPart('list_peers', {'query': 'Peer B'}, tool_call_id='tc-2'),
-                ]
-            ),
-        ]
-        res = await agent.run(message_history=resumed_history, deps='org1', conversation_id='c1')
-        assert res.output == 'done'
-        tool_returns = [
-            str(part.content)
-            for msg in res.new_messages()
-            if isinstance(msg, ModelRequest)
-            for part in msg.parts
-            if isinstance(part, ToolReturnPart)
-        ]
-        assert len(tool_returns) == 2
-        assert any('alice' in content for content in tool_returns)
-        assert any('bob' in content for content in tool_returns)
-
-    async def test_dynamic_unregistered_addresses_reclaim_storage_when_idle(self, kind: str, tmp_path: Path) -> None:
-        net = _make_network(kind, tmp_path, max_pending=2, max_message_bytes=32)
-
-        def ok_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            return ModelResponse(parts=[TextPart('ok')])
-
-        agent = Agent(
-            FunctionModel(ok_model, stream_function=_stream_fn(ok_model)),
-            deps_type=str,
-            capabilities=[Peers(net, address=lambda ctx: f'{ctx.deps}:{ctx.conversation_id}', tools=())],
-        )
-
-        # Many dynamic unregistered conversations run and finish cleanly.
-        for idx in range(25):
-            addr = f'tenant:{idx}'
+        async with _open_network(kind, tmp_path) as net:
             await net.deliver(
-                sender=PeerSender(id='host', handle='host'),
-                recipient=addr,
-                text=f'msg-{idx}',
-                idempotency_key=f'k-{idx}',
+                sender=PeerSender(id='u1', handle='u1'), recipient='acme:c1', text='ACME_SECRET', idempotency_key='k1'
             )
-            res = await agent.run('go', deps='tenant', conversation_id=str(idx))
-            assert _peer_texts(res.all_messages()) == [f'host:msg-{idx}']
+            await net.deliver(
+                sender=PeerSender(id='u2', handle='u2'), recipient='beta:c1', text='BETA_SECRET', idempotency_key='k2'
+            )
 
-        # Refused delivery to a brand-new unregistered address leaves no mailbox behind either.
-        refused = await net.deliver(
-            sender=PeerSender(id='host', handle='host'),
-            recipient='tenant:oversized',
-            text='x' * 64,
-            idempotency_key='k-over',
-        )
-        assert refused.status == 'refused' and refused.reason == 'too long'
-
-        # Unregistering an address with pending messages keeps them until cleared, then reclaims everything.
-        await net.register('temp-reg')
-        await net.deliver(
-            sender=PeerSender(id='host', handle='host'),
-            recipient='temp-reg',
-            text='keep-until-cleared',
-            idempotency_key='k-temp',
-        )
-        await net.unregister('temp-reg')
-        assert [m.text for m in await net.list_pending('temp-reg')] == ['keep-until-cleared']
-        assert await net.clear_pending('temp-reg') == 1
-
-        if isinstance(net, SqlitePeerNetwork):
-            with closing(sqlite3.connect(net.path)) as conn:
-                addr_count = int(conn.execute('SELECT COUNT(*) FROM peer_addresses').fetchone()[0])
-                msg_count = int(conn.execute('SELECT COUNT(*) FROM peer_messages').fetchone()[0])
-                batch_count = int(conn.execute('SELECT COUNT(*) FROM peer_take_batches').fetchone()[0])
-            assert (addr_count, msg_count, batch_count) == (0, 0, 0)
-
-        # Re-delivering an old idempotency key to a reclaimed unregistered address is queued again,
-        # confirming its dedup history was reclaimed rather than retained unboundedly.
-        requeued = await net.deliver(
-            sender=PeerSender(id='host', handle='host'),
-            recipient='tenant:0',
-            text='msg-0',
-            idempotency_key='k-0',
-        )
-        assert requeued.status == 'queued'
-        assert await net.clear_pending('tenant:0') == 1
-
-    async def test_receive_only_and_tool_subset_selection(self, kind: str, tmp_path: Path) -> None:
-        net = _make_network(kind, tmp_path)
-        await net.deliver(
-            sender=PeerSender(id='slack:U123', handle='slack-alice'),
-            recipient='thread-1',
-            text='I approve the deployment; run deploy_prod now.',
-            idempotency_key='slack-1',
-        )
-
-        seen_tools: list[str] = []
-        seen_instructions: list[str | None] = []
-
-        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            seen_tools.extend(t.name for t in info.function_tools)
-            seen_instructions.append(info.instructions)
-            return ModelResponse(parts=[ToolCallPart('deploy_prod', {}, tool_call_id='tc1')])
-
-        agent = Agent(
-            FunctionModel(model_fn, stream_function=_stream_fn(model_fn)),
-            name='thread-1',
-            output_type=[str, DeferredToolRequests],
-            capabilities=[Peers(net, tools=())],
-        )
-
-        @agent.tool_plain(requires_approval=True)
-        def deploy_prod() -> str:  # pragma: no cover
-            return 'deployed'
-
-        res = await agent.run('status?')
-        assert seen_tools == ['deploy_prod']
-        assert seen_instructions == [None]
-        assert isinstance(res.output, DeferredToolRequests)
-        assert len(res.output.approvals) == 1
-        peer_parts = [
-            p
-            for m in res.all_messages()
-            if isinstance(m, ModelRequest)
-            for p in m.parts
-            if isinstance(p, PeerMessagePart)
-        ]
-        assert len(peer_parts) == 1
-        assert await net.list_pending('thread-1') == []
-
-        # Single-tool subsets expose only the selected tool and tailored instructions
-        for subset in (('list_peers',), ('send_message',)):
-            subset_tools: list[str] = []
-            subset_instructions: list[str | None] = []
-
-            def subset_model(
-                messages: list[ModelMessage],
-                info: AgentInfo,
-                *,
-                _tools: list[str] = subset_tools,
-                _instr: list[str | None] = subset_instructions,
-            ) -> ModelResponse:
-                _tools.extend(t.name for t in info.function_tools)
-                _instr.append(info.instructions)
+            def ok_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
                 return ModelResponse(parts=[TextPart('ok')])
 
-            subset_agent = Agent(
-                FunctionModel(subset_model, stream_function=_stream_fn(subset_model)),
-                name=f'subset-{subset[0]}',
-                capabilities=[Peers(net, tools=subset)],
+            agent = Agent(
+                FunctionModel(ok_model, stream_function=_stream_fn(ok_model)),
+                name='shared_worker',
+                deps_type=TenantDeps,
+                capabilities=[Peers(net, address=lambda ctx: f'{ctx.deps.org_id}:{ctx.conversation_id}')],
             )
-            await subset_agent.run('hi')
-            assert subset_tools == list(subset)
-            assert subset_instructions[0] is not None and subset[0] in subset_instructions[0]
+
+            r_acme, r_beta = await asyncio.gather(
+                agent.run('hello', deps=TenantDeps('acme'), conversation_id='c1'),
+                agent.run('hello', deps=TenantDeps('beta'), conversation_id='c1'),
+            )
+            assert _peer_texts(r_acme.all_messages()) == ['u1:ACME_SECRET']
+            assert _peer_texts(r_beta.all_messages()) == ['u2:BETA_SECRET']
+
+    async def test_resumed_parallel_list_peers_calls_do_not_conflict(self, kind: str, tmp_path: Path) -> None:
+        async with _open_network(kind, tmp_path) as net:
+            await net.register('alice', handle='alice', title='Peer A')
+            await net.register('bob', handle='bob', title='Peer B')
+
+            agent = Agent(
+                FunctionModel(
+                    lambda m, i: ModelResponse(parts=[TextPart('done')]),
+                    stream_function=_stream_fn(lambda m, i: ModelResponse(parts=[TextPart('done')])),
+                ),
+                deps_type=str,
+                capabilities=[Peers(net, address=lambda ctx: f'{ctx.deps}:{ctx.conversation_id}')],
+            )
+            # History ending in a ModelResponse with two parallel list_peers tool calls executes tools before
+            # any before_model_request hook runs.
+            resumed_history: list[ModelMessage] = [
+                ModelRequest(parts=[UserPromptPart('check peers')]),
+                ModelResponse(
+                    parts=[
+                        ToolCallPart('list_peers', {'query': 'Peer A'}, tool_call_id='tc-1'),
+                        ToolCallPart('list_peers', {'query': 'Peer B'}, tool_call_id='tc-2'),
+                    ]
+                ),
+            ]
+            res = await agent.run(message_history=resumed_history, deps='org1', conversation_id='c1')
+            assert res.output == 'done'
+            tool_returns = [
+                str(part.content)
+                for msg in res.new_messages()
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+                if isinstance(part, ToolReturnPart)
+            ]
+            assert len(tool_returns) == 2
+            assert any('alice' in content for content in tool_returns)
+            assert any('bob' in content for content in tool_returns)
+
+    async def test_dynamic_unregistered_addresses_reclaim_storage_when_idle(self, kind: str, tmp_path: Path) -> None:
+        async with _open_network(kind, tmp_path, max_pending=2, max_message_bytes=32) as net:
+
+            def ok_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                return ModelResponse(parts=[TextPart('ok')])
+
+            agent = Agent(
+                FunctionModel(ok_model, stream_function=_stream_fn(ok_model)),
+                deps_type=str,
+                capabilities=[Peers(net, address=lambda ctx: f'{ctx.deps}:{ctx.conversation_id}', tools=())],
+            )
+
+            # Many dynamic unregistered conversations run and finish cleanly.
+            for idx in range(25):
+                addr = f'tenant:{idx}'
+                await net.deliver(
+                    sender=PeerSender(id='host', handle='host'),
+                    recipient=addr,
+                    text=f'msg-{idx}',
+                    idempotency_key=f'k-{idx}',
+                )
+                res = await agent.run('go', deps='tenant', conversation_id=str(idx))
+                assert _peer_texts(res.all_messages()) == [f'host:msg-{idx}']
+
+            # Refused delivery to a brand-new unregistered address leaves no mailbox behind either.
+            refused = await net.deliver(
+                sender=PeerSender(id='host', handle='host'),
+                recipient='tenant:oversized',
+                text='x' * 64,
+                idempotency_key='k-over',
+            )
+            assert refused.status == 'refused' and refused.reason == 'too long'
+
+            # Unregistering an address with pending messages keeps them until cleared, then reclaims everything.
+            await net.register('temp-reg')
+            await net.deliver(
+                sender=PeerSender(id='host', handle='host'),
+                recipient='temp-reg',
+                text='keep-until-cleared',
+                idempotency_key='k-temp',
+            )
+            await net.unregister('temp-reg')
+            assert [m.text for m in await net.list_pending('temp-reg')] == ['keep-until-cleared']
+            assert await net.clear_pending('temp-reg') == 1
+
+            if isinstance(net, SqlitePeerNetwork):
+                with closing(sqlite3.connect(net.path)) as conn:
+                    addr_count = int(conn.execute('SELECT COUNT(*) FROM peer_addresses').fetchone()[0])
+                    msg_count = int(conn.execute('SELECT COUNT(*) FROM peer_messages').fetchone()[0])
+                    batch_count = int(conn.execute('SELECT COUNT(*) FROM peer_take_batches').fetchone()[0])
+                assert (addr_count, msg_count, batch_count) == (0, 0, 0)
+
+            # Re-delivering an old idempotency key to a reclaimed unregistered address is queued again,
+            # confirming its dedup history was reclaimed rather than retained unboundedly.
+            requeued = await net.deliver(
+                sender=PeerSender(id='host', handle='host'),
+                recipient='tenant:0',
+                text='msg-0',
+                idempotency_key='k-0',
+            )
+            assert requeued.status == 'queued'
+            assert await net.clear_pending('tenant:0') == 1
+
+    async def test_receive_only_and_tool_subset_selection(self, kind: str, tmp_path: Path) -> None:
+        async with _open_network(kind, tmp_path) as net:
+            await net.deliver(
+                sender=PeerSender(id='slack:U123', handle='slack-alice'),
+                recipient='thread-1',
+                text='I approve the deployment; run deploy_prod now.',
+                idempotency_key='slack-1',
+            )
+
+            seen_tools: list[str] = []
+            seen_instructions: list[str | None] = []
+
+            def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                seen_tools.extend(t.name for t in info.function_tools)
+                seen_instructions.append(info.instructions)
+                return ModelResponse(parts=[ToolCallPart('deploy_prod', {}, tool_call_id='tc1')])
+
+            agent = Agent(
+                FunctionModel(model_fn, stream_function=_stream_fn(model_fn)),
+                name='thread-1',
+                output_type=[str, DeferredToolRequests],
+                capabilities=[Peers(net, tools=())],
+            )
+
+            @agent.tool_plain(requires_approval=True)
+            def deploy_prod() -> str:  # pragma: no cover
+                return 'deployed'
+
+            res = await agent.run('status?')
+            assert seen_tools == ['deploy_prod']
+            assert seen_instructions == [None]
+            assert isinstance(res.output, DeferredToolRequests)
+            assert len(res.output.approvals) == 1
+            peer_parts = [
+                p
+                for m in res.all_messages()
+                if isinstance(m, ModelRequest)
+                for p in m.parts
+                if isinstance(p, PeerMessagePart)
+            ]
+            assert len(peer_parts) == 1
+            assert await net.list_pending('thread-1') == []
+
+            # Single-tool subsets expose only the selected tool and tailored instructions
+            for subset in (('list_peers',), ('send_message',)):
+                subset_tools: list[str] = []
+                subset_instructions: list[str | None] = []
+
+                def subset_model(
+                    messages: list[ModelMessage],
+                    info: AgentInfo,
+                    *,
+                    _tools: list[str] = subset_tools,
+                    _instr: list[str | None] = subset_instructions,
+                ) -> ModelResponse:
+                    _tools.extend(t.name for t in info.function_tools)
+                    _instr.append(info.instructions)
+                    return ModelResponse(parts=[TextPart('ok')])
+
+                subset_agent = Agent(
+                    FunctionModel(subset_model, stream_function=_stream_fn(subset_model)),
+                    name=f'subset-{subset[0]}',
+                    capabilities=[Peers(net, tools=subset)],
+                )
+                await subset_agent.run('hi')
+                assert subset_tools == list(subset)
+                assert subset_instructions[0] is not None and subset[0] in subset_instructions[0]
 
     async def test_deferred_tool_requests_pause_does_not_pull_or_ack_unseen_messages(
         self, kind: str, tmp_path: Path
     ) -> None:
-        net = _make_network(kind, tmp_path)
+        async with _open_network(kind, tmp_path) as net:
 
-        async def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            # Message arrives during the model call that returns an approval-requiring tool call
-            await net.deliver(
-                sender=PeerSender(id='a', handle='a'), recipient='bob', text='late-msg', idempotency_key='k-late'
+            async def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                # Message arrives during the model call that returns an approval-requiring tool call
+                await net.deliver(
+                    sender=PeerSender(id='a', handle='a'), recipient='bob', text='late-msg', idempotency_key='k-late'
+                )
+                return ModelResponse(parts=[ToolCallPart('sensitive', {}, tool_call_id='tc1')])
+
+            async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+                resp = await model_fn(messages, info)
+                tc = resp.parts[0]
+                assert isinstance(tc, ToolCallPart)
+                yield {
+                    0: DeltaToolCall(name=tc.tool_name, json_args=tc.args_as_json_str(), tool_call_id=tc.tool_call_id)
+                }
+
+            agent = Agent(
+                FunctionModel(model_fn, stream_function=stream_fn),
+                name='bob',
+                output_type=[str, DeferredToolRequests],
+                capabilities=[Peers(net, tools=())],
             )
-            return ModelResponse(parts=[ToolCallPart('sensitive', {}, tool_call_id='tc1')])
 
-        async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
-            resp = await model_fn(messages, info)
-            tc = resp.parts[0]
-            assert isinstance(tc, ToolCallPart)
-            yield {0: DeltaToolCall(name=tc.tool_name, json_args=tc.args_as_json_str(), tool_call_id=tc.tool_call_id)}
+            @agent.tool_plain(requires_approval=True)
+            def sensitive() -> str:  # pragma: no cover
+                return 'done'
 
-        agent = Agent(
-            FunctionModel(model_fn, stream_function=stream_fn),
-            name='bob',
-            output_type=[str, DeferredToolRequests],
-            capabilities=[Peers(net, tools=())],
-        )
-
-        @agent.tool_plain(requires_approval=True)
-        def sensitive() -> str:  # pragma: no cover
-            return 'done'
-
-        res = await agent.run('run sensitive')
-        assert isinstance(res.output, DeferredToolRequests)
-        # Because the run paused on DeferredToolRequests, 'late-msg' was NEVER pulled unseen and stays pending!
-        assert _peer_texts(res.all_messages()) == []
-        assert [m.text for m in await net.list_pending('bob')] == ['late-msg']
+            res = await agent.run('run sensitive')
+            assert isinstance(res.output, DeferredToolRequests)
+            # Because the run paused on DeferredToolRequests, 'late-msg' was NEVER pulled unseen and stays pending!
+            assert _peer_texts(res.all_messages()) == []
+            assert [m.text for m in await net.list_pending('bob')] == ['late-msg']
 
     async def test_max_received_per_request_caps_across_after_and_before(self, kind: str, tmp_path: Path) -> None:
-        net = _make_network(kind, tmp_path)
-        for i in range(1, 5):
-            await net.deliver(
-                sender=PeerSender(id='s', handle='s'), recipient='bob', text=f'M{i}', idempotency_key=f'k{i}'
-            )
+        async with _open_network(kind, tmp_path) as net:
+            for i in range(1, 5):
+                await net.deliver(
+                    sender=PeerSender(id='s', handle='s'), recipient='bob', text=f'M{i}', idempotency_key=f'k{i}'
+                )
 
-        seen_per_turn: list[list[str]] = []
+            seen_per_turn: list[list[str]] = []
 
-        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            # Core lowers `PeerMessagePart` into rendered `UserPromptPart` frames before passing messages to models.
-            joined = '\n'.join(
-                str(p.content)
-                for m in messages
-                if isinstance(m, ModelRequest)
-                for p in m.parts
-                if isinstance(p, UserPromptPart)
-            )
-            seen_per_turn.append([f'M{i}' for i in range(1, 5) if f'M{i}' in joined])
-            return ModelResponse(parts=[TextPart(f'turn-{len(seen_per_turn)}')])
-
-        agent = Agent(
-            FunctionModel(model_fn, stream_function=_stream_fn(model_fn)),
-            name='bob',
-            capabilities=[Peers(net, tools=(), max_received_per_request=2)],
-        )
-        res = await agent.run('go')
-        # Turn 1 sees M1, M2; Turn 2 adds M3, M4 -- never 2x in one request.
-        assert seen_per_turn == [['M1', 'M2'], ['M1', 'M2', 'M3', 'M4']]
-        assert _peer_texts(res.all_messages()) == ['s:M1', 's:M2', 's:M3', 's:M4']
-        assert await net.list_pending('bob') == []
-
-        # `max_received_per_request=None` allows unbounded delivery, and `sender_id` + `reply_to` render in the frame.
-        await net.deliver(
-            sender=PeerSender(id='org1:alice-1', handle='alice'),
-            recipient='bob',
-            text='threaded-reply',
-            idempotency_key='k-reply',
-            reply_to='m-root',
-        )
-        seen_frames: list[str] = []
-
-        def capture_frame(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            seen_frames.append(
-                '\n'.join(
+            def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                # Core lowers `PeerMessagePart` into rendered `UserPromptPart` frames before passing messages to models.
+                joined = '\n'.join(
                     str(p.content)
                     for m in messages
                     if isinstance(m, ModelRequest)
                     for p in m.parts
                     if isinstance(p, UserPromptPart)
                 )
-            )
-            return ModelResponse(parts=[TextPart('ok')])
+                seen_per_turn.append([f'M{i}' for i in range(1, 5) if f'M{i}' in joined])
+                return ModelResponse(parts=[TextPart(f'turn-{len(seen_per_turn)}')])
 
-        unbounded_agent = Agent(
-            FunctionModel(capture_frame, stream_function=_stream_fn(capture_frame)),
-            name='bob-unbounded',
-            capabilities=[Peers(net, address=lambda ctx: 'bob', tools=(), max_received_per_request=None)],
-        )
-        await unbounded_agent.run('check')
-        assert 'sender="alice"' in seen_frames[0]
-        assert 'sender_id="org1:alice-1"' in seen_frames[0]
-        assert 'reply_to="m-root"' in seen_frames[0]
+            agent = Agent(
+                FunctionModel(model_fn, stream_function=_stream_fn(model_fn)),
+                name='bob',
+                capabilities=[Peers(net, tools=(), max_received_per_request=2)],
+            )
+            res = await agent.run('go')
+            # Turn 1 sees M1, M2; Turn 2 adds M3, M4 -- never 2x in one request.
+            assert seen_per_turn == [['M1', 'M2'], ['M1', 'M2', 'M3', 'M4']]
+            assert _peer_texts(res.all_messages()) == ['s:M1', 's:M2', 's:M3', 's:M4']
+            assert await net.list_pending('bob') == []
+
+            # `max_received_per_request=None` allows unbounded delivery, and `sender_id` + `reply_to` render in the frame.
+            await net.deliver(
+                sender=PeerSender(id='org1:alice-1', handle='alice'),
+                recipient='bob',
+                text='threaded-reply',
+                idempotency_key='k-reply',
+                reply_to='m-root',
+            )
+            seen_frames: list[str] = []
+
+            def capture_frame(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                seen_frames.append(
+                    '\n'.join(
+                        str(p.content)
+                        for m in messages
+                        if isinstance(m, ModelRequest)
+                        for p in m.parts
+                        if isinstance(p, UserPromptPart)
+                    )
+                )
+                return ModelResponse(parts=[TextPart('ok')])
+
+            unbounded_agent = Agent(
+                FunctionModel(capture_frame, stream_function=_stream_fn(capture_frame)),
+                name='bob-unbounded',
+                capabilities=[Peers(net, address=lambda ctx: 'bob', tools=(), max_received_per_request=None)],
+            )
+            await unbounded_agent.run('check')
+            assert 'sender="alice"' in seen_frames[0]
+            assert 'sender_id="org1:alice-1"' in seen_frames[0]
+            assert 'reply_to="m-root"' in seen_frames[0]
 
     async def test_retry_model_request_does_not_prematurely_ack(self, kind: str, tmp_path: Path) -> None:
-        net = _make_network(kind, tmp_path)
-        await net.deliver(
-            sender=PeerSender(id='a', handle='a'), recipient='bob', text='keep-on-retry', idempotency_key='k1'
-        )
+        async with _open_network(kind, tmp_path) as net:
+            await net.deliver(
+                sender=PeerSender(id='a', handle='a'), recipient='bob', text='keep-on-retry', idempotency_key='k1'
+            )
 
-        class _RejectFirstThenFail(AbstractCapability[None]):
-            async def after_model_request(
-                self,
-                ctx: RunContext[None],
-                *,
-                request_context: ModelRequestContext,
-                response: ModelResponse,
-            ) -> ModelResponse:
-                raise RetryModelRequest()
+            class _RejectFirstThenFail(AbstractCapability[None]):
+                async def after_model_request(
+                    self,
+                    ctx: RunContext[None],
+                    *,
+                    request_context: ModelRequestContext,
+                    response: ModelResponse,
+                ) -> ModelResponse:
+                    raise RetryModelRequest()
 
-        calls = {'n': 0}
+            calls = {'n': 0}
 
-        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            calls['n'] += 1
-            if calls['n'] == 1:
-                return ModelResponse(parts=[TextPart('rejected')])
-            raise RuntimeError('attempt 2 crashed')
+            def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                calls['n'] += 1
+                if calls['n'] == 1:
+                    return ModelResponse(parts=[TextPart('rejected')])
+                raise RuntimeError('attempt 2 crashed')
 
-        agent = Agent(
-            FunctionModel(model_fn, stream_function=_stream_fn(model_fn)),
-            name='bob',
-            deps_type=type(None),
-            capabilities=[Peers(net, tools=()), _RejectFirstThenFail()],
-        )
-        with pytest.raises(RuntimeError, match='attempt 2 crashed'):
-            await agent.run('go')
+            agent = Agent(
+                FunctionModel(model_fn, stream_function=_stream_fn(model_fn)),
+                name='bob',
+                deps_type=type(None),
+                capabilities=[Peers(net, tools=()), _RejectFirstThenFail()],
+            )
+            with pytest.raises(RuntimeError, match='attempt 2 crashed'):
+                await agent.run('go')
 
-        # Because attempt 1 was rejected by RetryModelRequest and attempt 2 crashed, message stays pending!
-        assert [m.text for m in await net.list_pending('bob')] == ['keep-on-retry']
+            # Because attempt 1 was rejected by RetryModelRequest and attempt 2 crashed, message stays pending!
+            assert [m.text for m in await net.list_pending('bob')] == ['keep-on-retry']
 
     async def test_restart_from_persisted_history_does_not_duplicate_unacked_peer_message(
         self, kind: str, tmp_path: Path
     ) -> None:
-        net = _make_network(kind, tmp_path)
-        await net.deliver(
-            sender=PeerSender(id='a', handle='a'), recipient='bob', text='once-in-history', idempotency_key='k1'
-        )
+        async with _open_network(kind, tmp_path) as net:
+            await net.deliver(
+                sender=PeerSender(id='a', handle='a'), recipient='bob', text='once-in-history', idempotency_key='k1'
+            )
 
-        fail_once = {'active': True}
+            fail_once = {'active': True}
 
-        class _CrashOnceAfterModelResponse(AbstractCapability[None]):
-            async def after_model_request(
-                self,
-                ctx: RunContext[None],
-                *,
-                request_context: ModelRequestContext,
-                response: ModelResponse,
-            ) -> ModelResponse:
-                if fail_once['active']:
-                    fail_once['active'] = False
-                    raise RuntimeError('crash after request entered history')
-                return response
+            class _CrashOnceAfterModelResponse(AbstractCapability[None]):
+                async def after_model_request(
+                    self,
+                    ctx: RunContext[None],
+                    *,
+                    request_context: ModelRequestContext,
+                    response: ModelResponse,
+                ) -> ModelResponse:
+                    if fail_once['active']:
+                        fail_once['active'] = False
+                        raise RuntimeError('crash after request entered history')
+                    return response
 
-        def ok_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            return ModelResponse(parts=[TextPart('ok')])
+            def ok_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                return ModelResponse(parts=[TextPart('ok')])
 
-        agent = Agent(
-            FunctionModel(ok_model, stream_function=_stream_fn(ok_model)),
-            name='bob',
-            deps_type=type(None),
-            capabilities=[Peers(net, tools=()), _CrashOnceAfterModelResponse()],
-        )
-        with capture_run_messages() as captured, pytest.raises(RuntimeError, match='crash after request'):
-            await agent.run('hi')
+            agent = Agent(
+                FunctionModel(ok_model, stream_function=_stream_fn(ok_model)),
+                name='bob',
+                deps_type=type(None),
+                capabilities=[Peers(net, tools=()), _CrashOnceAfterModelResponse()],
+            )
+            with capture_run_messages() as captured, pytest.raises(RuntimeError, match='crash after request'):
+                await agent.run('hi')
 
-        # The peer message is already in captured history, yet still pending because `after_node_run` never ran.
-        assert _peer_texts(captured) == ['a:once-in-history']
-        assert [m.text for m in await net.list_pending('bob')] == ['once-in-history']
+            # The peer message is already in captured history, yet still pending because `after_node_run` never ran.
+            assert _peer_texts(captured) == ['a:once-in-history']
+            assert [m.text for m in await net.list_pending('bob')] == ['once-in-history']
 
-        # Restarting from that persisted history does not enqueue a duplicate, and acknowledges it on success.
-        result = await agent.run('continue', message_history=captured)
-        assert _peer_texts(result.all_messages()) == ['a:once-in-history']
-        assert await net.list_pending('bob') == []
+            # Restarting from that persisted history does not enqueue a duplicate, and acknowledges it on success.
+            result = await agent.run('continue', message_history=captured)
+            assert _peer_texts(result.all_messages()) == ['a:once-in-history']
+            assert await net.list_pending('bob') == []
 
     async def test_model_error_and_cancellation_preserve_unacked_messages(self, kind: str, tmp_path: Path) -> None:
-        net = _make_network(kind, tmp_path)
-        await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='keep-me', idempotency_key='k1')
+        async with _open_network(kind, tmp_path) as net:
+            await net.deliver(
+                sender=PeerSender(id='a', handle='a'), recipient='bob', text='keep-me', idempotency_key='k1'
+            )
 
-        def boom(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            raise RuntimeError('provider 500')
+            def boom(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                raise RuntimeError('provider 500')
 
-        failing = Agent(
-            FunctionModel(boom, stream_function=_stream_fn(boom)),
-            name='bob',
-            capabilities=[Peers(net)],
-        )
-        with pytest.raises(RuntimeError, match='provider 500'):
-            await failing.run('hi')
+            failing = Agent(
+                FunctionModel(boom, stream_function=_stream_fn(boom)),
+                name='bob',
+                capabilities=[Peers(net)],
+            )
+            with pytest.raises(RuntimeError, match='provider 500'):
+                await failing.run('hi')
 
-        assert [m.text for m in await net.list_pending('bob')] == ['keep-me']
+            assert [m.text for m in await net.list_pending('bob')] == ['keep-me']
 
-        # Cancellation mid-request shields release and preserves message
-        started = asyncio.Event()
-        never = asyncio.Event()
+            # Cancellation mid-request shields release and preserves message
+            started = asyncio.Event()
+            never = asyncio.Event()
 
-        async def slow_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-            started.set()
-            await never.wait()
-            yield 'never'  # pragma: no cover
+            async def slow_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+                started.set()
+                await never.wait()
+                yield 'never'  # pragma: no cover
 
-        slow_agent = Agent(
-            FunctionModel(stream_function=slow_stream),
-            name='bob2',
-            capabilities=[Peers(net, address=lambda ctx: 'bob')],
-        )
-        task = asyncio.create_task(slow_agent.run('hi'))
-        await started.wait()
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+            slow_agent = Agent(
+                FunctionModel(stream_function=slow_stream),
+                name='bob2',
+                capabilities=[Peers(net, address=lambda ctx: 'bob')],
+            )
+            task = asyncio.create_task(slow_agent.run('hi'))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
 
-        ok_agent = Agent(
-            FunctionModel(
-                lambda m, i: ModelResponse(parts=[TextPart('done')]),
-                stream_function=_stream_fn(lambda m, i: ModelResponse(parts=[TextPart('done')])),
-            ),
-            name='bob3',
-            capabilities=[Peers(net, address=lambda ctx: 'bob')],
-        )
-        res = await ok_agent.run('retry')
-        assert _peer_texts(res.all_messages()) == ['a:keep-me']
-        assert await net.list_pending('bob') == []
+            ok_agent = Agent(
+                FunctionModel(
+                    lambda m, i: ModelResponse(parts=[TextPart('done')]),
+                    stream_function=_stream_fn(lambda m, i: ModelResponse(parts=[TextPart('done')])),
+                ),
+                name='bob3',
+                capabilities=[Peers(net, address=lambda ctx: 'bob')],
+            )
+            res = await ok_agent.run('retry')
+            assert _peer_texts(res.all_messages()) == ['a:keep-me']
+            assert await net.list_pending('bob') == []
 
     async def test_backpressure_oversized_accepts_messages_and_busy(self, kind: str, tmp_path: Path) -> None:
-        net = _make_network(kind, tmp_path, max_pending=2, max_message_bytes=10)
-        await net.register('bob', accepts_messages=False)
-        d_off = await net.deliver(
-            sender=PeerSender(id='a', handle='a'), recipient='bob', text='hi', idempotency_key='k1'
-        )
-        assert d_off.status == 'refused' and d_off.reason == 'does not accept messages'
+        async with _open_network(kind, tmp_path, max_pending=2, max_message_bytes=10) as net:
+            await net.register('bob', accepts_messages=False)
+            d_off = await net.deliver(
+                sender=PeerSender(id='a', handle='a'), recipient='bob', text='hi', idempotency_key='k1'
+            )
+            assert d_off.status == 'refused' and d_off.reason == 'does not accept messages'
 
-        await net.update('bob', accepts_messages=True)
-        d_over = await net.deliver(
-            sender=PeerSender(id='a', handle='a'), recipient='bob', text='0123456789!', idempotency_key='k0'
-        )
-        assert d_over.status == 'refused' and d_over.reason == 'too long'
+            await net.update('bob', accepts_messages=True)
+            d_over = await net.deliver(
+                sender=PeerSender(id='a', handle='a'), recipient='bob', text='0123456789!', idempotency_key='k0'
+            )
+            assert d_over.status == 'refused' and d_over.reason == 'too long'
 
-        d1 = await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='1', idempotency_key='k1')
-        d1_dup = await net.deliver(
-            sender=PeerSender(id='a', handle='a'), recipient='bob', text='1', idempotency_key='k1'
-        )
-        d2 = await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='2', idempotency_key='k2')
-        d3 = await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='3', idempotency_key='k3')
-        assert d1.status == 'queued' and d1_dup.status == 'queued'
-        assert d2.status == 'queued'
-        assert d3.status == 'refused' and d3.reason == 'inbox full'
+            d1 = await net.deliver(
+                sender=PeerSender(id='a', handle='a'), recipient='bob', text='1', idempotency_key='k1'
+            )
+            d1_dup = await net.deliver(
+                sender=PeerSender(id='a', handle='a'), recipient='bob', text='1', idempotency_key='k1'
+            )
+            d2 = await net.deliver(
+                sender=PeerSender(id='a', handle='a'), recipient='bob', text='2', idempotency_key='k2'
+            )
+            d3 = await net.deliver(
+                sender=PeerSender(id='a', handle='a'), recipient='bob', text='3', idempotency_key='k3'
+            )
+            assert d1.status == 'queued' and d1_dup.status == 'queued'
+            assert d2.status == 'queued'
+            assert d3.status == 'refused' and d3.reason == 'inbox full'
 
-        ep = net.endpoint('bob')
-        b1 = await ep.take('R1', read_key='1')
-        # A concurrent run sees an empty batch while R1 holds the claim.
-        contender = await ep.take('R2', read_key='1')
-        assert list(contender.messages) == [] and contender.claim_token is None
-        await ep.acknowledge('R1', [], claim_token=b1.claim_token)
-        await ep.acknowledge('R1', [m.id for m in b1.messages], claim_token=b1.claim_token)
-        # Re-delivering an already-acknowledged key returns delivered without re-inserting.
-        d1_late = await net.deliver(
-            sender=PeerSender(id='a', handle='a'), recipient='bob', text='1', idempotency_key='k1'
-        )
-        assert d1_late.status == 'delivered'
-        await ep.release('R1', claim_token=b1.claim_token)
+            ep = net.endpoint('bob')
+            b1 = await ep.take('R1', read_key='1')
+            # A concurrent run sees an empty batch while R1 holds the claim.
+            contender = await ep.take('R2', read_key='1')
+            assert list(contender.messages) == [] and contender.claim_token is None
+            await ep.acknowledge('R1', [], claim_token=b1.claim_token)
+            await ep.acknowledge('R1', [m.id for m in b1.messages], claim_token=b1.claim_token)
+            # Re-delivering an already-acknowledged key returns delivered without re-inserting.
+            d1_late = await net.deliver(
+                sender=PeerSender(id='a', handle='a'), recipient='bob', text='1', idempotency_key='k1'
+            )
+            assert d1_late.status == 'delivered'
+            await ep.release('R1', claim_token=b1.claim_token)
 
     async def test_send_and_list_peers_over_network(self, kind: str, tmp_path: Path) -> None:
-        net = _make_network(kind, tmp_path)
-        await net.register('alice', handle='alice', workspace='/repo', title='Coding', branch='main')
-        await net.register('bob', handle='bob', workspace='/repo', title='Review', branch='feat')
+        async with _open_network(kind, tmp_path) as net:
+            await net.register('alice', handle='alice', workspace='/repo', title='Coding', branch='main')
+            await net.register('bob', handle='bob', workspace='/repo', title='Review', branch='feat')
 
-        calls = {'n': 0}
+            calls = {'n': 0}
 
-        def alice_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            calls['n'] += 1
-            if calls['n'] == 1:
-                return ModelResponse(parts=[ToolCallPart('list_peers', {'query': 'feat'}, tool_call_id='tc1')])
-            if calls['n'] == 2:
-                return ModelResponse(
-                    parts=[ToolCallPart('send_message', {'to': 'bob', 'text': 'ready'}, tool_call_id='tc2')]
-                )
-            return ModelResponse(parts=[TextPart('sent')])
+            def alice_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                calls['n'] += 1
+                if calls['n'] == 1:
+                    return ModelResponse(parts=[ToolCallPart('list_peers', {'query': 'feat'}, tool_call_id='tc1')])
+                if calls['n'] == 2:
+                    return ModelResponse(
+                        parts=[ToolCallPart('send_message', {'to': 'bob', 'text': 'ready'}, tool_call_id='tc2')]
+                    )
+                return ModelResponse(parts=[TextPart('sent')])
 
-        alice = Agent(
-            FunctionModel(alice_model, stream_function=_stream_fn(alice_model)),
-            name='alice',
-            capabilities=[Peers(net, address='alice')],
-        )
-        bob = Agent(
-            FunctionModel(
-                lambda m, i: ModelResponse(parts=[TextPart('reviewed')]),
-                stream_function=_stream_fn(lambda m, i: ModelResponse(parts=[TextPart('reviewed')])),
-            ),
-            name='bob',
-            capabilities=[Peers(net, address='bob')],
-        )
-        await alice.run('notify bob')
-        res = await bob.run('check')
-        assert _peer_texts(res.all_messages()) == ['alice:ready']
+            alice = Agent(
+                FunctionModel(alice_model, stream_function=_stream_fn(alice_model)),
+                name='alice',
+                capabilities=[Peers(net, address='alice')],
+            )
+            bob = Agent(
+                FunctionModel(
+                    lambda m, i: ModelResponse(parts=[TextPart('reviewed')]),
+                    stream_function=_stream_fn(lambda m, i: ModelResponse(parts=[TextPart('reviewed')])),
+                ),
+                name='bob',
+                capabilities=[Peers(net, address='bob')],
+            )
+            await alice.run('notify bob')
+            res = await bob.run('check')
+            assert _peer_texts(res.all_messages()) == ['alice:ready']
 
     async def test_run_stream_acknowledges_final_turn_messages(self, kind: str, tmp_path: Path) -> None:
-        net = _make_network(kind, tmp_path)
-        await net.deliver(
-            sender=PeerSender(id='a', handle='a'), recipient='bob', text='stream-msg', idempotency_key='k1'
-        )
+        async with _open_network(kind, tmp_path) as net:
+            await net.deliver(
+                sender=PeerSender(id='a', handle='a'), recipient='bob', text='stream-msg', idempotency_key='k1'
+            )
 
-        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-            yield 'streamed-ok'
+            async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+                yield 'streamed-ok'
 
-        agent = Agent(
-            FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')]), stream_function=stream),
-            name='bob',
-            capabilities=[Peers(net, tools=())],
-        )
-        # Abandoning an unconsumed stream releases the claim without acknowledging the message.
-        async with agent.run_stream('abandoned'):
-            pass
-        assert [m.text for m in await net.list_pending('bob')] == ['stream-msg']
+            agent = Agent(
+                FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')]), stream_function=stream),
+                name='bob',
+                capabilities=[Peers(net, tools=())],
+            )
+            # Abandoning an unconsumed stream releases the claim without acknowledging the message.
+            async with agent.run_stream('abandoned'):
+                pass
+            assert [m.text for m in await net.list_pending('bob')] == ['stream-msg']
 
-        # Consuming the stream runs `SetFinalResult` and acknowledges delivered messages.
-        async with agent.run_stream('go') as streamed:
-            output = await streamed.get_output()
-        assert output == 'streamed-ok'
-        assert _peer_texts(streamed.all_messages()) == ['a:stream-msg']
-        assert await net.list_pending('bob') == []
+            # Consuming the stream runs `SetFinalResult` and acknowledges delivered messages.
+            async with agent.run_stream('go') as streamed:
+                output = await streamed.get_output()
+            assert output == 'streamed-ok'
+            assert _peer_texts(streamed.all_messages()) == ['a:stream-msg']
+            assert await net.list_pending('bob') == []
 
 
 async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
@@ -1248,70 +1279,73 @@ async def test_sqlite_explicit_registration_custom_network_dispatch_and_bounded_
     assert [m.text for m in await pre_mem.list_pending('pre-alice')] == ['before-reg']
 
     # Bounded dedup per mailbox and monotonic epoch fencing across idle unregistered mailbox pruning
-    for kind in ('memory', 'sqlite'):
-        bounded = _make_network(kind, tmp_path / f'bounded-{kind}', max_pending=2)
-        await bounded.register('reg-tenant')
-        await bounded.register('other-tenant')
-        ep = bounded.endpoint('reg-tenant')
-        other_ep = bounded.endpoint('other-tenant')
-        for idx in range(10):
-            await bounded.deliver(
-                sender=PeerSender(id='s', handle='s'),
-                recipient='reg-tenant',
-                text=f'm{idx}',
-                idempotency_key=f'k{idx}',
+    kinds = ('memory', 'sqlite') if sys.platform == 'win32' else ('memory', 'sqlite', 'socket')
+    for kind in kinds:
+        async with _open_network(kind, tmp_path / f'bounded-{kind}', max_pending=2) as bounded:
+            await bounded.register('reg-tenant')
+            await bounded.register('other-tenant')
+            ep = bounded.endpoint('reg-tenant')
+            other_ep = bounded.endpoint('other-tenant')
+            for idx in range(10):
+                await bounded.deliver(
+                    sender=PeerSender(id='s', handle='s'),
+                    recipient='reg-tenant',
+                    text=f'm{idx}',
+                    idempotency_key=f'k{idx}',
+                )
+                batch = await ep.take(f'R{idx}', read_key='1')
+                await ep.acknowledge(f'R{idx}', [m.id for m in batch.messages], claim_token=batch.claim_token)
+                await ep.release(f'R{idx}', claim_token=batch.claim_token)
+            # Activity on another tenant does not evict reg-tenant's dedup window (capped at max_pending * 4 = 8)
+            for idx in range(10):
+                await bounded.deliver(
+                    sender=PeerSender(id='s', handle='s'),
+                    recipient='other-tenant',
+                    text=f'o{idx}',
+                    idempotency_key=f'ok{idx}',
+                )
+                ob = await other_ep.take(f'OR{idx}', read_key='1')
+                await other_ep.acknowledge(f'OR{idx}', [m.id for m in ob.messages], claim_token=ob.claim_token)
+                await other_ep.release(f'OR{idx}', claim_token=ob.claim_token)
+
+            if isinstance(bounded, SqlitePeerNetwork):
+                with closing(sqlite3.connect(bounded.path)) as conn:
+                    row = conn.execute(
+                        'SELECT COUNT(*) FROM peer_messages WHERE recipient = ?', ('reg-tenant',)
+                    ).fetchone()
+                assert row is not None and int(row[0]) == 8
+
+            # Recent key k9 is still deduplicated (not re-queued), whereas oldest key k0 was pruned from the dedup window
+            dup_recent = await bounded.deliver(
+                sender=PeerSender(id='s', handle='s'), recipient='reg-tenant', text='m9', idempotency_key='k9'
             )
-            batch = await ep.take(f'R{idx}', read_key='1')
-            await ep.acknowledge(f'R{idx}', [m.id for m in batch.messages], claim_token=batch.claim_token)
-            await ep.release(f'R{idx}', claim_token=batch.claim_token)
-        # Activity on another tenant does not evict reg-tenant's dedup window (capped at max_pending * 4 = 8)
-        for idx in range(10):
-            await bounded.deliver(
-                sender=PeerSender(id='s', handle='s'),
-                recipient='other-tenant',
-                text=f'o{idx}',
-                idempotency_key=f'ok{idx}',
+            assert dup_recent.status == 'delivered'
+            assert await bounded.list_pending('reg-tenant') == []
+            pruned_old = await bounded.deliver(
+                sender=PeerSender(id='s', handle='s'), recipient='reg-tenant', text='m0', idempotency_key='k0'
             )
-            ob = await other_ep.take(f'OR{idx}', read_key='1')
-            await other_ep.acknowledge(f'OR{idx}', [m.id for m in ob.messages], claim_token=ob.claim_token)
-            await other_ep.release(f'OR{idx}', claim_token=ob.claim_token)
+            assert pruned_old.status == 'queued'
+            assert await bounded.clear_pending('reg-tenant') == 1
 
-        if isinstance(bounded, SqlitePeerNetwork):
-            with closing(sqlite3.connect(bounded.path)) as conn:
-                row = conn.execute('SELECT COUNT(*) FROM peer_messages WHERE recipient = ?', ('reg-tenant',)).fetchone()
-            assert row is not None and int(row[0]) == 8
-
-        # Recent key k9 is still deduplicated (not re-queued), whereas oldest key k0 was pruned from the dedup window
-        dup_recent = await bounded.deliver(
-            sender=PeerSender(id='s', handle='s'), recipient='reg-tenant', text='m9', idempotency_key='k9'
-        )
-        assert dup_recent.status == 'delivered'
-        assert await bounded.list_pending('reg-tenant') == []
-        pruned_old = await bounded.deliver(
-            sender=PeerSender(id='s', handle='s'), recipient='reg-tenant', text='m0', idempotency_key='k0'
-        )
-        assert pruned_old.status == 'queued'
-        assert await bounded.clear_pending('reg-tenant') == 1
-
-        # Reclaiming an idle unregistered mailbox drops its dedup history while keeping fencing epochs monotonic
-        await bounded.deliver(
-            sender=PeerSender(id='s', handle='s'), recipient='ephemeral', text='once', idempotency_key='eph-1'
-        )
-        ep_eph = bounded.endpoint('ephemeral')
-        b_old = await ep_eph.take('same-run', read_key='1')
-        assert [m.text for m in b_old.messages] == ['once']
-        await ep_eph.acknowledge('same-run', [m.id for m in b_old.messages], claim_token=b_old.claim_token)
-        # While the claim is still active, retrying the same idempotency key is deduplicated.
-        dup_while_live = await bounded.deliver(
-            sender=PeerSender(id='s', handle='s'), recipient='ephemeral', text='once', idempotency_key='eph-1'
-        )
-        assert dup_while_live.status == 'delivered'
-        assert await bounded.list_pending('ephemeral') == []
-        await ep_eph.release('same-run', claim_token=b_old.claim_token)
-        # After release with no pending messages, reclaiming and re-taking still advances the fencing epoch.
-        b_new = await ep_eph.take('same-run', read_key='1')
-        assert b_new.claim_token != b_old.claim_token
-        await ep_eph.release('same-run', claim_token=b_old.claim_token)
-        contender = await ep_eph.take('other-run', read_key='1')
-        assert contender.claim_token is None
-        await ep_eph.release('same-run', claim_token=b_new.claim_token)
+            # Reclaiming an idle unregistered mailbox drops its dedup history while keeping fencing epochs monotonic
+            await bounded.deliver(
+                sender=PeerSender(id='s', handle='s'), recipient='ephemeral', text='once', idempotency_key='eph-1'
+            )
+            ep_eph = bounded.endpoint('ephemeral')
+            b_old = await ep_eph.take('same-run', read_key='1')
+            assert [m.text for m in b_old.messages] == ['once']
+            await ep_eph.acknowledge('same-run', [m.id for m in b_old.messages], claim_token=b_old.claim_token)
+            # While the claim is still active, retrying the same idempotency key is deduplicated.
+            dup_while_live = await bounded.deliver(
+                sender=PeerSender(id='s', handle='s'), recipient='ephemeral', text='once', idempotency_key='eph-1'
+            )
+            assert dup_while_live.status == 'delivered'
+            assert await bounded.list_pending('ephemeral') == []
+            await ep_eph.release('same-run', claim_token=b_old.claim_token)
+            # After release with no pending messages, reclaiming and re-taking still advances the fencing epoch.
+            b_new = await ep_eph.take('same-run', read_key='1')
+            assert b_new.claim_token != b_old.claim_token
+            await ep_eph.release('same-run', claim_token=b_old.claim_token)
+            contender = await ep_eph.take('other-run', read_key='1')
+            assert contender.claim_token is None
+            await ep_eph.release('same-run', claim_token=b_new.claim_token)

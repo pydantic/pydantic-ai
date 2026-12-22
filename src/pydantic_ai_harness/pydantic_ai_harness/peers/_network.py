@@ -422,6 +422,24 @@ class InMemoryPeerNetwork:
                 return delivery, not already_pending
             return replace(delivery, status=status), not already_pending
 
+    async def _listed_info(self, address: str) -> PeerInfo | None:
+        member = self._members.get(address)
+        if member is None:  # pragma: no cover -- callers look up existing members
+            return None
+        running = member.owner_run_id is not None or member.inbox.running
+        if member.info.status == 'waiting':
+            effective_status: PeerStatus = 'waiting'
+        elif member.info.status == 'running' or running:
+            effective_status = 'running'
+        else:
+            effective_status = 'idle'
+        return replace(
+            member.info,
+            status=effective_status,
+            pending=len(await member.inbox.pending()),
+            accepts_messages=member.inbox.accepting,
+        )
+
     async def _list_peers_for(self, address: str) -> list[PeerInfo]:
         peers: list[PeerInfo] = []
         for peer_addr, member in tuple(self._members.items()):
@@ -429,21 +447,9 @@ class InMemoryPeerNetwork:
                 continue
             if self._allow_discover is not None and not self._allow_discover(address, peer_addr):
                 continue
-            running = member.owner_run_id is not None or member.inbox.running
-            if member.info.status == 'waiting':
-                effective_status: PeerStatus = 'waiting'
-            elif member.info.status == 'running' or running:
-                effective_status = 'running'
-            else:
-                effective_status = 'idle'
-            peers.append(
-                replace(
-                    member.info,
-                    status=effective_status,
-                    pending=len(await member.inbox.pending()),
-                    accepts_messages=member.inbox.accepting,
-                )
-            )
+            info = await self._listed_info(peer_addr)
+            if info is not None:  # pragma: no branch
+                peers.append(info)
         return peers
 
     async def _send_from(

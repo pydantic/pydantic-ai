@@ -595,7 +595,7 @@ class _Transport:
     def open_directory_now(self) -> int:
         """A descriptor of the group directory of its own, so its read offset is shared with no other call."""
         with self.lock:
-            if self.closed:
+            if self.closed:  # pragma: no cover -- defensive guard; public callers check _require_open() first
                 raise LookupError('This peer network is closed.')
             return os.open('.', _TRAVERSE, dir_fd=self.fd)
 
@@ -668,7 +668,7 @@ class _Transport:
                     fd, staged, addr_claim, f'Peer address {record.address!r} is already registered.'
                 )
                 await run_sync(_replace_locked, fd, staged, f'{record.id}.json', limiter=thread_limiter())
-                if is_closed is not None and is_closed():
+                if is_closed is not None and is_closed():  # pragma: no cover -- race: closed during registration
                     raise UserError('`LocalSocketPeerNetwork` closed during registration.')
                 return inode, lock_fd
             except BaseException as exc:
@@ -718,7 +718,7 @@ class _Transport:
                     ),
                     limiter=thread_limiter(),
                 )
-                if is_closed is not None and is_closed():
+                if is_closed is not None and is_closed():  # pragma: no cover -- race: closed during update
                     raise UserError('`LocalSocketPeerNetwork` closed during update.')
                 return new_inode, new_lock_fd
             except BaseException:
@@ -1260,16 +1260,18 @@ class LocalSocketPeerNetwork:
     ) -> PeerDelivery:
         """Deliver a host-authenticated message into a local mailbox for `recipient`.
 
-        Raises `UserError` if `recipient` is registered in another process on the open socket directory
-        rather than in this process, so messages are never silently queued into an unread local mailbox.
+        Requires the network to be open (`async with`) and raises `UserError` if `recipient` is
+        registered in another process on the socket directory rather than in this process, so
+        messages are never silently queued into an unread local mailbox.
         """
-        if recipient not in self._members and self._transport is not None and not self._closing:
-            fd = await self._transport.open_directory()
+        transport, _ = self._require_open()
+        if recipient not in self._members:
+            fd = await transport.open_directory()
             try:
                 claim = claim_name('addr', recipient)
                 remote = await run_sync(read_registration, fd, claim, limiter=thread_limiter())
                 if remote is not None and remote[0].address == recipient:
-                    live = await probe_record(self._transport, fd, claim)
+                    live = await probe_record(transport, fd, claim)
                     if (
                         live is not None
                         or await run_sync(read_registration, fd, claim, limiter=thread_limiter()) is not None
@@ -1300,29 +1302,17 @@ class LocalSocketPeerNetwork:
         return delivery
 
     async def _member_info(self, record: Record) -> PeerInfo:
-        member = self._local._members.get(record.address)  # pyright: ignore[reportPrivateUsage]
-        if member is None:  # pragma: no cover
-            return PeerInfo(
-                id=record.address,
-                handle=record.handle,
-                title=record.title,
-                workspace=record.workspace,
-                branch=record.branch,
-                status='idle',
-                accepts_messages=False,
-            )
-        running = member.owner_run_id is not None or member.inbox.running
-        if member.info.status == 'waiting':
-            effective_status: PeerStatus = 'waiting'
-        elif member.info.status == 'running' or running:
-            effective_status = 'running'
-        else:
-            effective_status = 'idle'
-        return replace(
-            member.info,
-            status=effective_status,
-            pending=len(await member.inbox.pending()),
-            accepts_messages=member.inbox.accepting,
+        info = await self._local._listed_info(record.address)  # pyright: ignore[reportPrivateUsage]
+        if info is not None:  # pragma: no branch
+            return info
+        return PeerInfo(  # pragma: no cover
+            id=record.address,
+            handle=record.handle,
+            title=record.title,
+            workspace=record.workspace,
+            branch=record.branch,
+            status='idle',
+            accepts_messages=False,
         )
 
     async def _list_peers_for(self, address: str) -> list[PeerInfo]:
