@@ -37,6 +37,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.run import EnqueueContent
+from pydantic_ai.tools import RunDurability
 from pydantic_ai_harness import InputGuardrail, Peers
 from pydantic_ai_harness.guardrails import GuardrailResult
 from pydantic_ai_harness.peers import (
@@ -45,10 +46,13 @@ from pydantic_ai_harness.peers import (
     PeerDelivery,
     PeerInfo,
     PeerMessage,
+    PeerMessageBatch,
     PeerMessagePart,
     PeerSender,
     read_peer_message,
 )
+from pydantic_ai_harness.peers._network import _InMemoryEndpoint  # pyright: ignore[reportPrivateUsage]
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 
 def message(text: str = 'hello', *, id: str = 'first') -> PeerMessage:
@@ -1217,6 +1221,110 @@ class TestPeers:
         assert inbox.calls == ['take', 'acknowledge first', 'take', 'release']
         await LocalPeerInbox().acknowledge('missing')  # pyright: ignore[reportDeprecated]
 
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_a_copy_loaded_mid_run_releases_its_mailbox_when_the_run_ends(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # It misses `wrap_run`, but claims the mailbox at the request after the load, and `on_deactivate` releases it.
+        calls = _record_endpoint_calls(monkeypatch)
+        peers = Peers[None](InMemoryPeerNetwork(), defer_loading=True, description='Message other sessions.')
+        agent = Agent(
+            tool_model('load_capability', {'id': 'peers'}), name='receiver', deps_type=type(None), capabilities=[peers]
+        )
+        assert (await agent.run('work')).output == 'done'
+        assert calls[-1] == 'release' and calls.count('release') == 1 and 'take' in calls
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_unloading_a_copy_loaded_mid_run_releases_its_mailbox_then(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls = _record_endpoint_calls(monkeypatch)
+        at_check: list[list[str]] = []
+        script = [
+            ToolCallPart('load_capability', {'id': 'peers'}, tool_call_id='load'),
+            ToolCallPart('stop_messaging', {}, tool_call_id='stop'),
+            ToolCallPart('check', {}, tool_call_id='check'),
+        ]
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+            step = sum(isinstance(message, ModelResponse) for message in messages)
+            if step < len(script):
+                call = script[step]
+                yield {0: DeltaToolCall(call.tool_name, call.args_as_json_str(), tool_call_id=call.tool_call_id)}
+            else:
+                yield 'done'
+
+        peers = Peers[None](InMemoryPeerNetwork(), defer_loading=True, description='Message other sessions.')
+        agent = Agent(
+            FunctionModel(stream_function=stream), name='receiver', deps_type=type(None), capabilities=[peers]
+        )
+
+        @agent.tool
+        def stop_messaging(ctx: RunContext[None]) -> str:
+            ctx.unload_capability('peers')
+            return 'unloaded'
+
+        @agent.tool_plain
+        def check() -> str:
+            at_check.append(list(calls))
+            return 'checked'
+
+        assert (await agent.run('work')).output == 'done'
+        # Released at the step after the unload, not again when the run ends.
+        [seen] = at_check
+        assert seen[-1] == 'release' and calls.count('release') == 1
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    @pytest.mark.parametrize(
+        ('run_fails', 'release_fails', 'patched'),
+        [(True, False, True), (False, True, True), (True, True, True), (False, False, False)],
+        ids=['run-fails', 'release-fails', 'both-fail', 'recorded-before-the-patch'],
+    )
+    async def test_a_copy_loaded_mid_run_releases_like_wrap_run(
+        self, monkeypatch: pytest.MonkeyPatch, run_fails: bool, release_fails: bool, patched: bool
+    ) -> None:
+        """A release failure surfaces only when the run itself succeeded, and an older recorded run releases nothing."""
+        calls = _record_endpoint_calls(monkeypatch, fail_release=release_fails)
+
+        async def _patched(self: RunDurability, patch_id: str) -> bool:
+            return patched
+
+        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        script = [ToolCallPart('load_capability', {'id': 'peers'}, tool_call_id='load')]
+        if run_fails:
+            script.append(ToolCallPart('fail', {}, tool_call_id='fail'))
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+            step = sum(isinstance(message, ModelResponse) for message in messages)
+            if step < len(script):
+                call = script[step]
+                yield {0: DeltaToolCall(call.tool_name, call.args_as_json_str(), tool_call_id=call.tool_call_id)}
+            else:
+                yield 'done'
+
+        peers = Peers[None](InMemoryPeerNetwork(), defer_loading=True, description='Message other sessions.')
+        agent = Agent(
+            FunctionModel(stream_function=stream), name='receiver', deps_type=type(None), capabilities=[peers]
+        )
+
+        @agent.tool_plain
+        def fail() -> str:
+            raise LookupError('run failed')
+
+        if run_fails:
+            with pytest.raises(LookupError, match='run failed'):
+                await agent.run('work')
+        elif release_fails:
+            with pytest.raises(RuntimeError, match='release failed'):
+                await agent.run('work')
+        else:
+            assert (await agent.run('work')).output == 'done'
+        assert calls.count('release') == (1 if patched else 0)
+
     async def test_network_address_and_handle_errors(self) -> None:
         network = InMemoryPeerNetwork()
         sender = network.join(handle='a')  # pyright: ignore[reportDeprecated]
@@ -1294,3 +1402,25 @@ class TestPeers:
             Peers(network=network, max_listed=limit)  # pyright: ignore[reportDeprecated]
         with pytest.raises(UserError, match='positive'):
             Peers(network=network, max_message_bytes=limit)  # pyright: ignore[reportDeprecated]
+
+
+def _record_endpoint_calls(monkeypatch: pytest.MonkeyPatch, *, fail_release: bool = False) -> list[str]:
+    """Record each `take` and `release` an `InMemoryPeerNetwork` endpoint gets, in order."""
+    calls: list[str] = []
+    take, release = _InMemoryEndpoint.take, _InMemoryEndpoint.release
+
+    async def recording_take(
+        self: _InMemoryEndpoint, run_id: str, *, read_key: str, limit: int | None = None
+    ) -> PeerMessageBatch:
+        calls.append('take')
+        return await take(self, run_id, read_key=read_key, limit=limit)
+
+    async def recording_release(self: _InMemoryEndpoint, run_id: str, *, claim_token: str | None = None) -> None:
+        calls.append('release')
+        await release(self, run_id, claim_token=claim_token)
+        if fail_release:
+            raise RuntimeError('release failed')
+
+    monkeypatch.setattr(_InMemoryEndpoint, 'take', recording_take)
+    monkeypatch.setattr(_InMemoryEndpoint, 'release', recording_release)
+    return calls
