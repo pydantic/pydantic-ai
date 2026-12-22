@@ -67,7 +67,7 @@ from pydantic_ai.capabilities import Thinking
 summary_agent = Agent('openai:gpt-6.1-sol', name='summary_agent', capabilities=[Thinking(effort='high', summary=True)])
 ```
 
-Thinking is model parity, not a per-model feature: a `ThinkingPart` from message history is sent back to whatever model you switch to. It rides the provider's own reasoning channel where the part is still usable there — it has to carry the credential that channel checks (a signature, a reasoning-item id) and have come from that same provider — and goes as text where it isn't: in the model's thinking tags for most models, and for the Anthropic family in a `user` message ahead of the assistant turn, wrapped in `<assistant_thinking>`, because Claude copies formatting it finds in assistant turns into the answers your users read. You do not have to strip thinking from history before switching models; the one profile that can turn the send-back off is `openai_chat_send_back_thinking_parts=False`, which no shipped model sets.
+Thinking is model parity, not a per-model feature: a `ThinkingPart` from message history is sent back to whatever model you switch to. It rides the provider's own reasoning channel where the part is still usable there — it has to carry the credential that channel checks (a signature, a reasoning-item id) and have come from that same provider — and goes as text where it isn't: in the model's thinking tags for most models, and for the Anthropic family in a `user` message ahead of the assistant turn, wrapped in `<assistant_thinking>`, because Claude copies formatting it finds in assistant turns into the answers your users read. Claude is the exception to sending it back: it refuses another model's reasoning as `reasoning_extraction`, so the Anthropic profile's `drops_carried_thinking=True` leaves out reasoning whose `provider_name` names a provider with another canonical system. Reasoning from Claude's own provider, signed or not, and reasoning with no `provider_name` are still sent, and `drops_carried_thinking=False` sends the rest too. You do not have to strip thinking from history before switching models: the drop only changes the request, never your stored history.
 
 To change effort between runs or steps, change the unified `thinking` setting (a `model_settings` callable or a capability's `get_model_settings`); don't switch to `openai_reasoning_effort`/`anthropic_effort` for it. The framework records each change as a `ModelSettingsDeltaPart` and sends it as a mid-conversation `configuration_update` (OpenAI Responses, GPT-6; OpenRouter, as a content-less `system` message on GPT-6 and recent Claude models) or per-message `output_config` (Anthropic), so the prompt cache survives; elsewhere it goes out as the request-level effort. On Anthropic, a change takes effect at the next user turn with new input, not after a tool-result-only step.
 
@@ -301,11 +301,31 @@ Under durable execution, override `durable_traits()` to return a `DurableTraits`
 - `ctx.unload_capability()` ends the activation when the unload takes effect. `on_deactivate` runs then instead of at run end, and reloading calls `on_activate` again.
 - Toolsets are entered before `on_activate` and exited after `on_deactivate`; capabilities deactivate in reverse order of activation, before `after_run`, once the run's `ctx.in_flight` work that doesn't outlive it has stopped.
 - `on_activate` runs with the toolsets already entered, so a check meant to keep them from connecting belongs before the load, not in `on_activate`.
-- A raising `on_activate` fails a load by the model like a toolset that can't be entered (readable `load_capability` failure, capability stays unloaded, no `on_deactivate`); elsewhere (run start, a load from code) it's raised from that step's node, so `on_node_run_error` and `on_run_error` see it and can recover the run.
+- A raising `on_activate` fails a load by the model like a toolset that can't be entered (readable `load_capability` failure, capability stays unloaded, no `on_deactivate`; a `UserError` or `AgentRunError` is raised as it is); elsewhere (run start, a load from code) it's raised from that step's node, so `on_node_run_error` and `on_run_error` see it and can recover the run.
 - Every `on_deactivate` runs even if another raises; the failures are raised afterwards, as an `ExceptionGroup` if several. An unload propagates cleanup errors from that step without repeating cleanup at run end. A cancelled run still raises its cancellation, not those failures.
 - Don't rely on `on_activate` running in the task `on_deactivate` runs in: in an agent run it never does (at run start it's the first step's node's task, for a load by the model the `load_capability` tool call's own task), so a `ContextVar`, task group or cancel scope it sets up doesn't last until `on_deactivate`. Start background work on `ctx.in_flight` and keep what `on_deactivate` needs on the capability instance.
 - Both run in workflow code on durable engines, with `before_run`'s I/O rules: I/O goes through `@durable_operation`s. Whether they fire is decided from message history, so a replay fires them at the same points. An engine that suspends a run by ending it (AWS Lambda, Absurd, pgtask) doesn't fire `on_deactivate` at the suspension, nor roll back a load it interrupts: it fires once, at the end of the resumed run, on the resumed run's own copies. So on an engine whose worker keeps running (Absurd, pgtask), what `on_activate` set up in memory before the suspension isn't released: don't hold process resources that need an explicit release there. Toolsets still exit at the suspension. A realtime session is a run and fires them too.
 - `Hooks` registers them as `hooks.on.activate` and `hooks.on.deactivate`.
+
+### Set Up Lazily
+
+A deferred capability may be loaded mid-run or never, so start resources when it becomes active:
+
+1. Put resources in a toolset the capability owns (`get_toolset()`), or start them on first use. Owned toolsets are entered at activation, and a failure to enter one when the model loads the capability is a readable load failure. A resource started on first use must still be released in `on_deactivate` or the owned toolset's `__aexit__`. Never start resources in `__init__`, `for_run`, `before_run` or `wrap_run`.
+2. `before_run` is a check, not setup: it never runs for a capability loaded mid-run. Other setup goes in `on_activate`/`on_deactivate` (above).
+3. Instructions that need I/O belong in the capability's own instructions; a deferred capability's are resolved at the load.
+4. Don't wait inside a hook for the capability to be loaded: a deferred capability's per-step hooks are skipped until it's active. In a toolset's `prepare` callback or another capability's hooks, check the deferred capability's ID, for example `'ledger' in ctx.active_capability_ids`.
+5. Per-run state lives on the run, not the shared capability instance (see the next section).
+
+| Hook | Runs | Use it for |
+|---|---|---|
+| `for_run` | Once per run, before any run hook | A fresh instance for per-run state; no resources |
+| `before_run` | Once, as the run starts, for capabilities active then | Run-wide checks, not setup |
+| `wrap_run` | Once, around the whole run, for capabilities active when it starts | Wrapping the run (tracing, timing), not setup a mid-run load needs |
+| `on_activate` | Each activation, including a mid-run load | Setup that isn't a toolset |
+| `on_deactivate` | Run end, also on failure or cancellation, or earlier when it's unloaded or a per-step `DynamicCapability` drops it | Releasing what `on_activate` set up |
+| `after_run` | After the run produces a result | Changing the result, not cleanup |
+| Owned toolset `__aenter__`/`__aexit__` | Before `on_activate` / after `on_deactivate` | Connections and processes the tools use. Overlapping runs can enter the same toolset. For shared resources, lock the entry count and resource changes, open on first entry and close on last exit. |
 
 ### Isolate Mutable State Per Run
 

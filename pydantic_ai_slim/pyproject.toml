@@ -166,22 +166,27 @@ xai-realtime = ["pydantic-ai-slim[xai,openai,realtime]"]
 elevenlabs-agents-realtime = ["pydantic-ai-slim[realtime]"]
 # `openai` supplies the event types of the OpenAI Realtime codec the ElevenLabs realtime model reuses.
 elevenlabs-realtime = ["pydantic-ai-slim[openai,realtime]"]
+# Fish Audio Hosted Voice Agents connect over LiveKit WebRTC (`livekit>=1.2.0` provides `rtc.StreamError`,
+# `RoomOptions.connect_timeout`, `register_text_stream_handler`, and `rtc.Room` text streams; `<2` caps below
+# the next untested major like the other provider SDKs per #11919, since the transport relies on those 1.x APIs).
+fishaudio-agents-realtime = ["livekit>=1.2.0,<2"]
 # MCP — `fastmcp-slim[client]` is the lightweight client-only distribution (no Starlette /
 # Uvicorn server stack). Pulls the `mcp` SDK transitively. For an in-process FastMCP server,
 # install the full `fastmcp` package directly alongside `[mcp]`. FastMCP 3 (MCP SDK v1) and
 # FastMCP 4 (MCP SDK v2) are both supported (#6661).
-# Capped below 4.2.6: from 4.2.6 (https://github.com/PrefectHQ/fastmcp/pull/6717), a `Client`'s
+# Excludes 4.2.6–4.2.9: from 4.2.6 (https://github.com/PrefectHQ/fastmcp/pull/6717), a `Client`'s
 # sampling, elicitation and roots callbacks hold the client, so a kept-alive stdio connection keeps
-# its transport alive and the server never stops once the toolset is dropped (#15162). #15175
-# tracks lifting the cap.
-mcp = ["fastmcp-slim[client]>=3.3.0,<4.2.6"]
+# its transport alive and the server never stops once the toolset is dropped (#15162). 4.2.10 fixes
+# it by closing over the live kwargs dict instead of the client (#15175).
+mcp = ["fastmcp-slim[client]>=3.3.0,!=4.2.6,!=4.2.7,!=4.2.8,!=4.2.9,<5"]
 # Explicit task execution (`use_task=True`) on FastMCP 4, where tasks live in the separate
 # `fastmcp-tasks` extension. Kept out of `[mcp]` mirroring fastmcp's own opt-in `tasks` extra:
 # it pulls the full FastMCP server stack, and ordinary calls drive task-only tools to
-# completion without it. `<4.2.6` matches the `[mcp]` cap. `fastmcp-tasks` only requires
-# `fastmcp-slim[server]`, so the client half is required here. The floors are stable releases
-# because a pre-release floor opts resolvers into FastMCP pre-releases.
-mcp-tasks = ["fastmcp-tasks>=4.0.0,<4.2.6", "fastmcp-slim[client]>=4.0.0,<4.2.6"]
+# completion without it. The exclusion matches the `[mcp]` one, and `fastmcp-tasks` pins
+# `fastmcp-slim[server]` to its own version, so the pair stays off the broken releases together.
+# `fastmcp-tasks` only requires `fastmcp-slim[server]`, so the client half is required here. The
+# floors are stable releases because a pre-release floor opts resolvers into FastMCP pre-releases.
+mcp-tasks = ["fastmcp-tasks>=4.0.0,!=4.2.6,!=4.2.7,!=4.2.8,!=4.2.9,<5", "fastmcp-slim[client]>=4.0.0,!=4.2.6,!=4.2.7,!=4.2.8,!=4.2.9,<5"]
 # Evals
 evals = ["pydantic-evals=={{ version }}"]
 # UI
