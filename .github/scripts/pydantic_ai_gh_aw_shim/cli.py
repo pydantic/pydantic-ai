@@ -359,6 +359,34 @@ def request_budget_notice(ctx: RunContext[object]) -> str | None:
     return REQUEST_BUDGET_NOTICE
 
 
+def as_request_limit(error: BaseException, usage: RunUsage, request_limit: int | None) -> BaseException:
+    """`error` as the request limit it stands for, when the model spent the request reserve calling withdrawn tools.
+
+    The last tenth of the run's requests offers only the safe-output tools. A call to another tool is refused
+    without running, and a model that keeps calling one runs out of that tool's retries before the limit. That ends
+    the run inside its reserve as surely as reaching the limit would, so it is reported, and once the safe output is
+    written succeeds, the same way.
+    """
+    # Read as attributes of `ToolRetriesExceeded`, not by importing it: the workflow installs a released
+    # pydantic-ai, which can predate it. On such a release the refused calls end in a plain
+    # `UnexpectedModelBehavior`, which this leaves as it is, so a shim run reports `request_limit` for them, and
+    # succeeds once its safe output is written, only from the release that ships `ToolRetriesExceeded`.
+    if (
+        getattr(error, 'last_cause', None) != 'unavailable_tool'
+        or request_limit is None
+        # The reserve was in force for the request that made the call, as `request_budget_notice` decided before it.
+        or request_limit - (usage.requests - 1) > request_limit // 10
+    ):
+        return error
+    tool_name = getattr(error, 'tool_name', None)
+    limit_error = UsageLimitExceeded(
+        f'The model kept calling {tool_name!r} in the last tenth of the request_limit of {request_limit}, '
+        'where only the safe-output tools are offered'
+    )
+    limit_error.__cause__ = error
+    return limit_error
+
+
 # `output_type=str` ends the run on any text-only response, even when the model
 # narrates its next step without calling a tool. gh-aw then reports the run as
 # "produced no safe outputs". The safe-outputs MCP server appends every safe
@@ -677,16 +705,15 @@ def _safe_output_type(tool_name: str) -> str | None:
     return None
 
 
-def hold_time_reserve_for_safe_output(
-    _ctx: RunContext[object], tool_defs: list[ToolDefinition]
-) -> list[ToolDefinition]:
-    """Offer only the safe-output tools once the run is inside the parent's time reserve.
+def hold_reserve_for_safe_output(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+    """Offer only the safe-output tools once the run is inside its time reserve or its last tenth of requests.
 
-    The notice alone does not stop a model from investigating into the reserve. The request in
-    flight when the reserve starts still completes and its tool calls still run; the notice
-    stays, so the model knows why its other tools are gone.
+    The notice alone does not stop a model from investigating into the reserve: Comparison Drift's
+    model kept researching after the request notice, and reached the limit with two confirmed
+    findings unfiled. The request in flight when the reserve starts still completes and its tool
+    calls still run; the notice stays, so the model knows why its other tools are gone.
     """
-    if time_budget_notice() is None:
+    if time_budget_notice() is None and request_budget_notice(ctx) is None:
         return tool_defs
     return [tool_def for tool_def in tool_defs if _safe_output_type(tool_def.name) is not None]
 
@@ -1733,7 +1760,7 @@ async def run(
             MarkTimedOutSpans(),
             RecordRunTotals(),
             EndRunAfterReserveNoop(),
-            PrepareTools(hold_time_reserve_for_safe_output),
+            PrepareTools(hold_reserve_for_safe_output),
         ],
     )
     agent.output_validator(require_safe_output)
@@ -1744,7 +1771,8 @@ async def run(
     try:
         async with agent:
             result = await agent.run(RUN_TRIGGER, usage_limits=limits, usage=run_usage)
-    except Exception as exc:
+    except Exception as caught:
+        exc = as_request_limit(caught, run_usage, limits.request_limit)
         # The limit is checked before a request, so a safe-output tool called on the
         # last one has already run: the task is done, only the closing turn is lost.
         if isinstance(exc, UsageLimitExceeded) and not safe_output_pending():

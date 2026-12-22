@@ -72,21 +72,21 @@ class WorkflowPolicy(AbstractCapability[object]):
                 if _model is not None:
                     await stack.enter_async_context(_model.client)
                 return await handler()
-        except UsageLimitExceeded as exc:
-            if cli.safe_output_pending():
-                error = exc
-                raise
-            return TypeAdapter(AgentRunResult[object]).validate_python(
-                {
-                    'output': 'Request limit reached after the safe output was emitted',
-                    'messages': ctx.messages,
-                    'usage': ctx.usage,
-                    'run_id': ctx.run_id,
-                    'conversation_id': ctx.conversation_id,
-                }
-            )
-        except BaseException as exc:
-            error = exc
+        except BaseException as caught:
+            request_limit = ctx.usage_limits.request_limit if ctx.usage_limits else None
+            limit_or_error = cli.as_request_limit(caught, ctx.usage, request_limit)
+            if isinstance(limit_or_error, UsageLimitExceeded) and not cli.safe_output_pending():
+                return TypeAdapter(AgentRunResult[object]).validate_python(
+                    {
+                        'output': 'Request limit reached after the safe output was emitted',
+                        'messages': ctx.messages,
+                        'usage': ctx.usage,
+                        'run_id': ctx.run_id,
+                        'conversation_id': ctx.conversation_id,
+                    }
+                )
+            # Reported as the request limit; the run still fails with `caught`, since only a result replaces it.
+            error = limit_or_error
             raise
         finally:
             timer.cancel()
@@ -171,7 +171,7 @@ def build_agent() -> Agent[None, str]:
             cli.RecordRunTotals(),
             cli.EndRunAfterReserveNoop(),
             cli.RecoverMCPToolErrors(),
-            PrepareTools(cli.hold_time_reserve_for_safe_output),
+            PrepareTools(cli.hold_reserve_for_safe_output),
             *(
                 [PrepareTools(lambda _, tool_defs: [tool_def for tool_def in tool_defs if tool_def.name != 'shell'])]
                 if workflow in NO_SHELL_WORKFLOWS
