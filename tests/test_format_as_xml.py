@@ -1,3 +1,5 @@
+"""Tests for `format_as_xml`. These are not VCR tests: `format_as_xml` is a pure function that makes no requests."""
+
 from __future__ import annotations as _annotations
 
 from dataclasses import dataclass, field
