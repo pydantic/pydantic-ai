@@ -355,11 +355,12 @@ async def _either(finished: anyio.Event, requested: asyncio.Event) -> None:
 
 @asynccontextmanager
 async def _granted(
-    released: Callable[[], AbstractAsyncContextManager[bool]], finished: anyio.Event
+    released: Callable[[], AbstractAsyncContextManager[bool]], finished: anyio.Event, *, grace: float = 0
 ) -> AsyncGenerator[bool]:
-    """`released()`, or `False` if the command has ended and another line still has the terminal.
+    """`released()`, or `False` once the command has ended and `grace` passed with another line on the terminal.
 
-    An ended command still gets a terminal no one holds, so a full-screen program that exits at once is shown.
+    With `grace`, an ended command still gets a terminal no one holds, so a full-screen program that exits at
+    once is shown; without it, an ended command gets none.
     """
     granted = False
     async with AsyncExitStack() as stack:
@@ -367,13 +368,13 @@ async def _granted(
 
             async def stop() -> None:
                 await finished.wait()
-                await anyio.sleep(_ENDED_GRANT_GRACE)
+                await anyio.sleep(grace)
                 race.cancel_scope.cancel()
 
             race.start_soon(stop)
             granted = await stack.enter_async_context(released())
             race.cancel_scope.cancel()
-        yield granted
+        yield granted and (bool(grace) or not finished.is_set())
 
 
 async def _take_screen(
@@ -382,7 +383,7 @@ async def _take_screen(
     """Hand a full-screen command the terminal until it ends, or drop its screen when there is none to take."""
     if line.backgrounded:
         return pty.discard_screen()
-    async with _granted(released, finished) as granted:
+    async with _granted(released, finished, grace=_ENDED_GRANT_GRACE) as granted:
         # Its session is no longer on the terminal, or it ended while another line had it.
         if not granted:
             return pty.discard_screen()

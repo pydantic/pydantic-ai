@@ -356,6 +356,32 @@ async def test_a_line_that_ends_before_its_screen_is_taken_still_shows_it(
     _assert_interactive(parts, command, 'Exit code 0')
 
 
+async def test_an_ended_password_line_takes_no_keys_once_the_terminal_frees(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a full-screen handover waits for a terminal after the command ends; a password relay gives up at once."""
+    from pydantic_ai_pax.cli import shell_passthrough
+
+    finished = anyio.Event()
+    finished.set()
+
+    @asynccontextmanager
+    async def released() -> AsyncGenerator[bool]:
+        yield True
+
+    relayed: list[bool] = []
+
+    class Pty:
+        def reading_secret(self) -> bool:
+            return False  # pragma: no cover
+
+        @contextmanager
+        def keys_relayed(self) -> Generator[None]:  # pragma: no cover -- an ended command gets no keys.
+            relayed.append(True)
+            yield
+
+    await shell_passthrough._relay_secret(Pty(), released, finished)  # pyright: ignore[reportPrivateUsage, reportArgumentType]
+    assert relayed == []
+
+
 async def test_an_ended_line_stops_waiting_for_a_terminal_another_line_holds(user: int) -> None:
     """A command that goes full screen and ends while another line has the terminal finishes without it."""
     held = anyio.Event()
