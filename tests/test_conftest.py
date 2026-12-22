@@ -156,6 +156,17 @@ def test_blockbuster_disabled_when_explicitly_configured(monkeypatch: pytest.Mon
         next(fixture)
 
 
+def test_function_model_prefix_check_disabled_when_explicitly_configured(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv('FUNCTION_MODEL_PREFIX_CHECK', 'false')
+    fixture = conftest.fail_function_model_prefix_violations._fixture_function(request, monkeypatch)  # pyright: ignore[reportPrivateUsage]
+
+    assert next(fixture) is None
+    with pytest.raises(StopIteration):
+        next(fixture)
+
+
 @pytest.mark.subprocess(reason='asserts what a fresh interpreter imports')
 def test_disabled_blockbuster_does_not_import_instrumentation() -> None:
     subprocess.run(

@@ -35,7 +35,7 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Literal, TypeGuard, assert_never, cast, get_args
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard, assert_never, cast, get_args
 from unittest.mock import patch
 
 import httpx2
@@ -104,13 +104,10 @@ from pydantic_ai.native_tools import CodeExecutionTool, WebFetchTool, WebSearchT
 from pydantic_ai.toolsets import FunctionToolset
 
 from .append_only import Fixture, drain_events
-from .conftest import try_import
 from .manifests import Exempt
 
-with try_import():
+if TYPE_CHECKING:
     from fastmcp.server import FastMCP
-
-    from pydantic_ai.mcp import MCPToolset
 
 
 CORE_CAPABILITY_PACKAGES = ('pydantic_ai.capabilities', 'pydantic_ai.models')
@@ -440,6 +437,8 @@ def shipped_capability_types(packages: Sequence[str]) -> tuple[dict[str, type[Ab
 
 
 def _mcp_server() -> FastMCP[None]:
+    from fastmcp.server import FastMCP
+
     server: FastMCP[None] = FastMCP('extra', instructions='Extra server instructions.')
 
     @server.tool()
@@ -448,6 +447,12 @@ def _mcp_server() -> FastMCP[None]:
         return 'extra'  # pragma: no cover
 
     return server
+
+
+def _mcp_capability(_: Path) -> MCP[Any]:
+    from pydantic_ai.mcp import MCPToolset
+
+    return MCP(local=MCPToolset(_mcp_server()))
 
 
 def lowered(calls: Calls) -> Calls:
@@ -460,6 +465,10 @@ def lowered(calls: Calls) -> Calls:
 
 def _lowerable_mcp(_: Path) -> list[AbstractCapability[None]]:
     """`CALLS['MCP']`'s server, with the capability `id` that names its bridge tool at `'none'`."""
+    from fastmcp.server import FastMCP
+
+    from pydantic_ai.mcp import MCPToolset
+
     server: FastMCP[None] = FastMCP('extra', instructions='Extra server instructions.')
 
     @server.tool()
@@ -783,7 +792,7 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous(
             'several servers per agent is the normal case; the URL derives its *toolset* id, not a capability id'
         ),
-        build=lambda _: MCP(local=MCPToolset(_mcp_server())),
+        build=_mcp_capability,
         requires='fastmcp',
         calls=CALLS['MCP'],
         # The server's instructions are left out, as `include_instructions` is off by default.

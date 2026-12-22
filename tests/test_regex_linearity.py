@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import re
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -90,25 +91,29 @@ RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
 pattern comes from, in source order. A built-in table they compile is checked through `PATTERN_TABLES`; a caller's
 own pattern can't be."""
 
-_SCAN = PackageScan(Path(pydantic_ai.__file__).parent)
+
+@cache
+def _scan() -> PackageScan:
+    return PackageScan(Path(pydantic_ai.__file__).parent)
 
 
-@pytest.mark.parametrize(
-    ('pattern', 'flags', 'method'),
-    [pytest.param(*p, id=label) for label, p in _SCAN.checked_patterns(PATTERN_TABLES).items()],
-)
-def test_scanning_is_linear(pattern: str, flags: int, method: Method):
-    assert linearity_failure(pattern, flags, method) is None
+def test_scanning_is_linear():
+    failures = {
+        label: failure
+        for label, (pattern, flags, method) in _scan().checked_patterns(PATTERN_TABLES).items()
+        if (failure := linearity_failure(pattern, flags, method)) is not None
+    }
+    assert failures == {}
 
 
 def test_every_runtime_pattern_says_where_it_comes_from():
     """Each call whose pattern only exists at runtime has an entry, and each entry still has its call."""
-    assert _SCAN.unresolved() == {location: len(sources) for location, sources in RUNTIME_PATTERNS.items()}
+    assert _scan().unresolved() == {location: len(sources) for location, sources in RUNTIME_PATTERNS.items()}
 
 
 def test_re_functions_are_only_called_directly():
     """A `from re import compile`, a renamed `re` or `re.compile` passed on would hide calls from the scan above."""
-    assert _SCAN.hidden_re_uses() == []
+    assert _scan().hidden_re_uses() == []
 
 
 _UNRESOLVED_SOURCE = """\

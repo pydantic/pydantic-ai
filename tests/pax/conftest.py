@@ -187,22 +187,30 @@ def isolated_environment(
     credential_store._NO_OLDER_ENTRY.clear()  # pyright: ignore[reportPrivateUsage]
 
 
+def set_code_mode_default(value: bool) -> None:
+    """Update `Settings.code_mode`'s default only when it changes, avoiding per-test schema rebuilds."""
+    setting = Settings.model_fields['code_mode']
+    if setting.default != value:
+        setting.default = value
+        Settings.model_rebuild(force=True)
+
+
+@pytest.fixture(scope='session', autouse=True)
+def _restore_code_mode_default() -> Iterator[None]:
+    """Restore the shipped `code_mode` default when the worker session ends."""
+    shipped = bool(Settings.model_fields['code_mode'].default)
+    yield
+    set_code_mode_default(shipped)
+
+
 @pytest.fixture(autouse=True)
-def native_tools() -> Iterator[None]:
+def native_tools() -> None:
     """Default code mode to off, so shells run native tools unless a test turns it on.
 
     Pax turns code mode on by default, folding tools into `run_code`, but most shell tests script
     native tool calls with `TestModel`. Override this fixture to test the real default.
     """
-    setting = Settings.model_fields['code_mode']
-    shipped = setting.default
-    setting.default = False
-    Settings.model_rebuild(force=True)
-    try:
-        yield
-    finally:
-        setting.default = shipped
-        Settings.model_rebuild(force=True)
+    set_code_mode_default(False)
 
 
 def stored_accounts() -> set[str]:

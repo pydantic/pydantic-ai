@@ -312,6 +312,9 @@ class TestCodeMode:
     @pytest.fixture
     def native_tools(self) -> None:
         """The shipped code mode default, not the suite's code-mode-off stand-in."""
+        from tests.pax.conftest import set_code_mode_default
+
+        set_code_mode_default(True)
 
     def test_agent_launch_starts_with_code_mode_off(
         self, fixture_module: Path, monkeypatch: pytest.MonkeyPatch

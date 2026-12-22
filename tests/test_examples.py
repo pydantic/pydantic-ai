@@ -259,6 +259,8 @@ def find_filter_examples() -> Iterable[ParameterSet]:
                 )
             if title in _MOVES_CACHE_PREFIX:
                 marks.append(pytest.mark.moves_cache_prefix(reason=_MOVES_CACHE_PREFIX[title]))
+            if _HEAVY_IMPORTS.search(ex.source):
+                marks.append(pytest.mark.xdist_group(name='torch'))
             yield pytest.param(ex, id=test_id, marks=marks)
 
 

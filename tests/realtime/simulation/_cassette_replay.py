@@ -112,8 +112,10 @@ def _is_websocket(path: Path) -> bool:
     # All three formats can open with `version:`, so tell them apart by their top-level markers: HTTP
     # recordings hold `request`/`response` pairs, LiveKit recordings carry `local_identity:`, and
     # WebSocket ones hold frames and closes.
-    # Matched on the text rather than parsed: this runs at collection, in every worker, over every cassette.
-    return _NON_WEBSOCKET_CASSETTE.search(path.read_text(encoding='utf-8')) is None
+    # Read only the header rather than the entire multi-megabyte cassette: this runs at collection, in every worker.
+    with path.open(encoding='utf-8') as f:
+        head = f.read(512)
+    return _NON_WEBSOCKET_CASSETTE.search(head) is None
 
 
 def _segments(cassette: RealtimeCassette) -> Iterator[tuple[list[dict[str, Any]], CassetteClose | None, int]]:
