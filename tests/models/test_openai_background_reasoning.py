@@ -1186,6 +1186,87 @@ async def test_expired_web_search_with_unknown_recorded_status_defaults_complete
     )
 
 
+async def test_young_web_search_with_unknown_recorded_status_keeps_default(allow_model_requests: None):
+    """Young replay, bogus recorded status: the web search item keeps its mapped default status."""
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
+    history = _history_with_empty_thinking(
+        [
+            _empty_thinking_part(),
+            NativeToolCallPart(
+                tool_name='web_search',
+                args={'type': 'search', 'query': 'quito'},
+                tool_call_id='ws_1',
+                id='ws_1',
+                provider_name='openai',
+            ),
+            NativeToolReturnPart(
+                tool_name='web_search', tool_call_id='ws_1', content={'status': 'bogus'}, provider_name='openai'
+            ),
+        ]
+    )
+
+    await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
+
+    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
+    web_search_items = [item for item in _input_dicts(sent_input) if item.get('type') == 'web_search_call']
+    assert [item.get('status') for item in web_search_items] == ['completed']
+
+
+async def test_young_code_interpreter_with_unknown_recorded_status_keeps_default(allow_model_requests: None):
+    """Young replay, bogus recorded status: the code interpreter item keeps its mapped default status."""
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
+    history = _history_with_empty_thinking(
+        [
+            _empty_thinking_part(),
+            NativeToolCallPart(
+                tool_name='code_execution',
+                args={'container_id': 'cntr_1', 'code': 'print(1)'},
+                tool_call_id='ci_1',
+                id='ci_1',
+                provider_name='openai',
+            ),
+            NativeToolReturnPart(
+                tool_name='code_execution', tool_call_id='ci_1', content={'status': 'bogus'}, provider_name='openai'
+            ),
+        ]
+    )
+
+    await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
+
+    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
+    code_items = [item for item in _input_dicts(sent_input) if item.get('type') == 'code_interpreter_call']
+    assert [item.get('status') for item in code_items] == ['completed']
+
+
+async def test_young_file_search_with_unknown_recorded_status_keeps_default(allow_model_requests: None):
+    """Young replay, bogus recorded status: the file search item keeps its mapped default status."""
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
+    history = _history_with_empty_thinking(
+        [
+            _empty_thinking_part(),
+            NativeToolCallPart(
+                tool_name='file_search',
+                args={'type': 'file_search', 'queries': ['quito']},
+                tool_call_id='fs_1',
+                id='fs_1',
+                provider_name='openai',
+            ),
+            NativeToolReturnPart(
+                tool_name='file_search', tool_call_id='fs_1', content={'status': 'bogus'}, provider_name='openai'
+            ),
+        ]
+    )
+
+    await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
+
+    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
+    file_items = [item for item in _input_dicts(sent_input) if item.get('type') == 'file_search_call']
+    assert [item.get('status') for item in file_items] == ['completed']
+
+
 async def test_mixed_summary_and_empty_reasoning_expires_as_a_whole(allow_model_requests: None):
     """One response with a summarized and an empty reasoning item: expiry applies to the whole response.
 
