@@ -6,7 +6,17 @@ import inspect
 import keyword
 import re
 import warnings
-from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Coroutine, Generator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Collection,
+    Container,
+    Coroutine,
+    Generator,
+    Mapping,
+    Sequence,
+)
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -148,6 +158,7 @@ _SANDBOX_LIMIT_MARKERS = {
 
 _DURABLE_TURNS_PATCH = 'pydantic_ai_harness.code_mode.durable_turns'
 _ASYNC_SEQUENTIAL_PATCH = 'pydantic_ai_harness.code_mode.async_sequential_tools'
+_TOOL_AS_VALUE_PATCH = 'pydantic_ai_harness.code_mode.tool_as_value'
 
 
 def monty_sandbox_from_url(
@@ -980,6 +991,9 @@ class _RunCodeTool(ToolsetTool[AgentDepsT]):
     inline_names: frozenset[str] = frozenset()
     """The sandbox functions rendered as `def` and resolved inline: output functions, and `sequential` tools in a durable run recorded before they were `async def`."""
 
+    value_names: frozenset[str] = frozenset()
+    """The session tools a lookup may bind as callable values; empty when the run predates the gate."""
+
 
 @dataclass
 class RunCodeExecution:
@@ -1598,6 +1612,10 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
         output_names = self._add_output_functions(ctx, callable_defs) if self.allow_final_output else {}
         inline_names = set(output_names)
+        # Output functions are submitted, not called as tools, so only session tools bind as values.
+        value_names: frozenset[str] = (
+            frozenset(callable_defs) - frozenset(output_names) if await self._binds_tool_values(ctx) else frozenset()
+        )
         sequential = {name for name, tool_def in callable_defs.items() if tool_def.sequential}
         if sequential and not await self._renders_sequential_async(ctx):
             inline_names |= sequential
@@ -1669,6 +1687,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             wrapped_tools=wrapped_tools,
             output_names=output_names,
             inline_names=frozenset(inline_names),
+            value_names=value_names,
         )
         return result
 
@@ -1684,6 +1703,19 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         if run_state.async_sequential is None:
             run_state.async_sequential = await replay_patched(ctx, _ASYNC_SEQUENTIAL_PATCH)
         return run_state.async_sequential
+
+    async def _binds_tool_values(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether a tool name used as a value binds, which a durable run recorded before that keeps undefined.
+
+        Asked at the first `get_tools`, before the first model request can suspend the run, and fixed from
+        then on: a replayed run that recorded the `NameError` for such a snippet finds its recorded retry.
+        """
+        run_state = self._run_state
+        if run_state is None:
+            return True
+        if run_state.binds_tool_values is None:
+            run_state.binds_tool_values = await replay_patched(ctx, _TOOL_AS_VALUE_PATCH)
+        return run_state.binds_tool_values
 
     @staticmethod
     def _add_output_functions(ctx: RunContext[AgentDepsT], callable_defs: dict[str, ToolDefinition]) -> dict[str, str]:
@@ -1874,6 +1906,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         type_check_stubs: str | None,
         limits: ResourceLimits,
         blocks_thread_wakeups: bool,
+        value_names: Collection[str],
     ) -> tuple[Callable[[], Awaitable[Snapshot]], BlockingPortal | None]:
         """How to start feeding `code`, and the portal to call Monty through: in turns, or on the live session."""
         read_only_mounts = requires_read_only_mounts(tuple(ctx.capabilities.values()), ctx)
@@ -1887,6 +1920,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 _resolve_resource_limits(self.resource_limits),
                 read_only_mounts=read_only_mounts,
                 escaped=in_durable_task_orchestration(),
+                value_names=value_names,
             )
             return partial(feed.start, code, type_check_stubs), None
         type_check = type_check_stubs is not None
@@ -2045,6 +2079,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             MontyExecutor,
             dispatch=partial(self._dispatch_tool_call, ctx, execution, tool_manager, tool),
             valid_names=callable_defs,
+            value_names=tool.value_names,
             sequential_names=sequential_tools,
             inline_names=set(tool.inline_names),
             global_sequential=global_sequential,
@@ -2067,6 +2102,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 type_check_stubs=type_check_stubs if type_check else None,
                 limits=limits,
                 blocks_thread_wakeups=blocks_thread_wakeups,
+                value_names=tool.value_names,
             )
             return await self._feed(executor(portal=portal), start, run_state, execution, fresh_repl=fresh_repl)
 
