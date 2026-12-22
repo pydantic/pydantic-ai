@@ -721,6 +721,9 @@ async def test_run_stream_text_output_with_content_queued_goes_on_to_deliver_it(
 
     As in `run()`, the text ends the model's turn, the end-of-run drain sends the queued content in another request,
     and the answer to that one is the output the caller streams.
+
+    A `FunctionModel` test, not VCR: the claim is when queued content is sent relative to the streamed text, which a
+    recording of the requests can't pin.
     """
     agent, contexts, prompts_seen = _queued_before_or_while_text_streams_agent(while_streaming=False)
     events: list[AgentStreamEvent] = []
@@ -794,6 +797,9 @@ async def test_run_stream_leaves_content_queued_after_it_committed_a_text_output
 
     The caller already has the output, so the run ends there without another model request: the content isn't
     delivered, and isn't taken off the queue either.
+
+    A `FunctionModel` test, not VCR: the claim is what's left in the in-process queue after the stream commits, which
+    no request shows.
     """
     agent, contexts, prompts_seen = _queued_before_or_while_text_streams_agent(while_streaming=True)
     events: list[AgentStreamEvent] = []
@@ -854,6 +860,9 @@ async def test_run_stream_leaves_queued_what_drain_work_queues_after_a_text_outp
 
     The run waits for the work before it ends, as in `run()`, but the caller already has the output, so the result
     the work queued isn't delivered or recorded.
+
+    A `FunctionModel` test, not VCR: the claim is the order of the in-process work, the commit and the queue, which a
+    recording can't pin.
     """
     agent, contexts = _drain_work_queues_after_text_agent()
     events: list[AgentStreamEvent] = []
@@ -916,6 +925,9 @@ async def test_run_stream_leaves_content_queued_after_it_committed_an_output_too
 
     Taking it off the queue would record all but the last message in the history and report them as delivered,
     though the run ends without the request the last one was for.
+
+    A `FunctionModel` test, not VCR: the claim is the history shape and the in-process queue once the output tool call
+    is cut, which no request shows.
     """
     agent, contexts = _queued_after_output_tool_agent()
     events: list[AgentStreamEvent] = []
@@ -996,6 +1008,9 @@ async def test_run_stream_recorded_committing_a_text_output_with_content_queued_
 
     Its next recorded unit is the caller's, not another model request, so the text is committed, and the content
     stays queued.
+
+    A `FunctionModel` test, not VCR: the claim is which branch a replay takes on a mocked patch answer, which no
+    request shows.
     """
     asked: list[str] = []
 
