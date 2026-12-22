@@ -78,14 +78,11 @@ def _cut(history: list[pb.HistoryEvent], after: int) -> list[pb.HistoryEvent]:
     The in-memory worker runs activities one at a time, in the order they were scheduled, so every activity scheduled
     later than the last one kept is dropped with its result: the replay schedules it again and it runs live.
     """
-    ended = 0
-    kept: list[pb.HistoryEvent] = []
-    for event in history:
-        if event.HasField('taskCompleted') or event.HasField('taskFailed'):
-            if ended == after:
-                break
-            ended += 1
-        kept.append(event)
+    # The suite only cuts before the run's last activity, so the history holds more than `after` of them.
+    ends = [
+        index for index, event in enumerate(history) if event.HasField('taskCompleted') or event.HasField('taskFailed')
+    ]
+    kept = history[: ends[after]]
     done = {e.taskCompleted.taskScheduledId for e in kept if e.HasField('taskCompleted')} | {
         e.taskFailed.taskScheduledId for e in kept if e.HasField('taskFailed')
     }
