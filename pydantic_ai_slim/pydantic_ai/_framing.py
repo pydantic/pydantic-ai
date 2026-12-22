@@ -226,9 +226,10 @@ _VOICE_TAG_OPENERS: Final = _tag_openers(SYSTEM_TAG)
 
 
 def _escape_prefix_slack() -> int:  # pyright: ignore[reportUnusedFunction]
-    """How far past a cut an escaping pattern can look: the longest tag name, a closing slash, a boundary, and `![CDATA[`.
+    """The base slack past a cut when escaping only the prefix a cut keeps: the longest tag name, a closing slash, a boundary, and `![CDATA[`.
 
-    For escaping only the prefix a cut keeps: a `<` whose escaped form lands in the kept prefix can look this far past it.
+    The patterns' whitespace, backslash and slash runs are unbounded, so the caller extends the prefix through the
+    run after the last `<` it keeps (`_history_data._capped_prefix_end`); this covers the bounded lookaheads past it.
     """
     return max((len(tag) for tag in (*_BUILTIN_TAGS, *_registered_tags)), default=0) + 10
 

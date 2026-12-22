@@ -390,20 +390,52 @@ def _finished(
     part_max_chars: int | None,
 ) -> str:
     """The element for a part's `role`, `text` and `attributes`: its text escaped, and capped where `role` is."""
-    capped = part_max_chars is not None and role in _CAPPED_ROLES and attributes.get('authority', 'none') == 'none'
-    if capped:
-        # Escape only a prefix: the cut below keeps at most `part_max_chars` of the escaped text, and escaping
-        # never shrinks text, so the kept text comes from this prefix. The slack past the cap covers a tag or
-        # markup lookahead straddling it, which keeps the escaped prefix the same as escaping the whole text.
-        assert part_max_chars is not None
-        text = text[: part_max_chars + _escape_prefix_slack()]
+    cap = (
+        part_max_chars
+        if part_max_chars is not None and role in _CAPPED_ROLES and attributes.get('authority', 'none') == 'none'
+        else None
+    )
+    if cap is not None:
+        # Escape only a prefix: `_capped_prefix_end` makes its escaping agree with escaping the whole text.
+        text = text[: _capped_prefix_end(text, cap)]
     # Every framing tag, not only `tag`: a JSON spelling of another frame in the reader's prompt is no less one.
     text = neutralize_json_tags(_MARKUP_OPENER.sub('&lt;', text))
-    if capped:
-        # Escape before cutting, so the cap bounds what the reader receives. A cut inside `&lt;` leaves no `<`.
-        assert part_max_chars is not None
-        text = _cut(neutralize_tags(text), part_max_chars)
+    if cap is not None:
+        # Cut after escaping, so the cap bounds what the reader receives.
+        text = _cut(neutralize_tags(text), cap)
     return _wrap(tag, text, role=role, step=str(step), **attributes)
+
+
+_WHITESPACE_RUN = re.compile(r'\s*')
+_BACKSLASH_RUN = re.compile(r'\\*')
+
+
+def _after_run(pattern: re.Pattern[str], text: str, start: int) -> int:
+    """The end of `pattern`'s run in `text` at `start`."""
+    match = pattern.match(text, start)
+    assert match is not None
+    return match.end()
+
+
+def _capped_prefix_end(text: str, cap: int) -> int:
+    """The end of the prefix of `text` to escape for a cut at `cap`, such that escaping it keeps the kept prefix unchanged.
+
+    Escaping never shrinks text, so the kept `cap` characters of the escaped text come from its first `cap` raw
+    characters. Every `<` among them must still see the lookahead its pattern consults: past the base slack (the
+    longest tag name and the bounded lookaheads), the slice runs through the whitespace, backslash and slash runs
+    after the last such `<` and the tag-name window after them. An earlier `<`'s lookahead stops at that `<` or
+    before it, so its decision is already made inside the prefix.
+    """
+    slack = _escape_prefix_slack()
+    end = min(len(text), cap + slack)
+    last_lt = text.rfind('<', 0, cap)
+    if last_lt == -1 or end == len(text):
+        return end
+    i = _after_run(_WHITESPACE_RUN, text, last_lt + 1)
+    i = _after_run(_BACKSLASH_RUN, text, i)
+    if i < len(text) and text[i] == '/':
+        i = _after_run(_WHITESPACE_RUN, text, i + 1)
+    return min(len(text), max(end, i + slack))
 
 
 def _clamped(groups: Sequence[_Group], elision: str, max_chars: int, *, keep: _PublicKeep) -> str:

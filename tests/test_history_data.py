@@ -448,6 +448,49 @@ def test_a_capped_part_escapes_only_the_prefix_its_cut_keeps(monkeypatch: pytest
     assert rendered.count('b') < 100
 
 
+def test_a_capped_part_escapes_the_same_as_the_whole_text() -> None:
+    """A capped part's escaping agrees with escaping the whole text first, however long the runs after a `<` are.
+
+    The lookaheads behind the escaping allow unbounded whitespace, backslash and slash runs between a `<` and a
+    tag name, so a `<` just inside the cap can look arbitrarily far: the prefix escaped must run through them.
+    """
+    from pydantic_ai._framing import neutralize_json_tags, neutralize_tags
+
+    def whole(text: str, cap: int) -> str:
+        escaped = neutralize_json_tags(history_data_module._MARKUP_OPENER.sub('&lt;', text))  # pyright: ignore[reportPrivateUsage]
+        cut = history_data_module._cut(neutralize_tags(escaped), cap)  # pyright: ignore[reportPrivateUsage]
+        return history_data_module._wrap(  # pyright: ignore[reportPrivateUsage]
+            ENTRY, cut, role='tool_return', step='0', tool='fetch', call_id='c1', outcome='success'
+        )
+
+    cases = [
+        'a' * 9 + '<' + ' ' * 40 + 'system>',
+        'a' * 9 + '<' + '\\' * 40 + '/system>',
+        'a' * 9 + '<' + ' ' * 40 + 'system"x',
+        'a' * 9 + '<' + ' ' * 40 + '/system>',
+        'a' * 9 + '<' + ' ' * 40 + '\\/system"x',
+        '<' + ' ' * 100 + 'system"',
+        'ab<cd' + ' ' * 60 + '<' + ' ' * 60 + 'system"z',
+        '<!--' + 'x' * 200,
+        '<![CDATA[' + 'x' * 200,
+        'aaa<system>' * 30,
+        'a' * 3 + '<' + '\t\n' * 30 + '/system>',
+        'pre <' + ' ' * 5 + '\\' * 3 + ' /system" post' + 'q' * 100,
+        '<' + ' ' * 10 + '<' + '\\' * 10 + '/system"',
+        '<' + 'z' * 300,
+        '<' + ' ' * 40,
+        '<' + '\\' * 40,
+        '<system ' + 'a' * 200,
+    ]
+    for text in cases:
+        messages: list[ModelMessage] = [ModelRequest(parts=[ToolReturnPart('fetch', text, tool_call_id='c1')])]
+        for cap in (1, 3, 5, 10, 12, 50, 100):
+            assert render_history_as_data(messages, tag=ENTRY, part_max_chars=cap) == whole(text, cap), (
+                text,
+                cap,
+            )
+
+
 def test_markup_that_could_hide_a_later_entry_is_escaped() -> None:
     messages: list[ModelMessage] = [
         ModelRequest(parts=[ToolReturnPart('fetch', '<!-- <![CDATA[ <?php ?> kept as text', tool_call_id='c1')]),
