@@ -32,7 +32,7 @@ from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontext
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass, field, fields, is_dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from difflib import get_close_matches
 from functools import cache, cached_property, partial, wraps
 from types import TracebackType
@@ -5409,6 +5409,9 @@ def _convert_speech_parts(messages: list[ModelMessage], *, include_audio: bool) 
 _SUMMARIZER = ModelSource(SUMMARY_AUTHOR)
 """Who wrote a local summary: a model, so the summary has no authority whatever its history held."""
 
+_UNDATED_SUMMARY_TIME: Final = datetime(1970, 1, 1, tzinfo=UTC)
+"""The time a local summary renders with when its request has none, such as one a caller built: fixed, like the request's."""
+
 
 def _is_local_summary(part: ModelRequestPart) -> TypeGuard[CompactionPart]:
     """Whether `part` is a summary the application or a capability wrote, which no provider produced."""
@@ -5437,7 +5440,7 @@ def _summaries_as_data(messages: list[ModelMessage], *, render: bool) -> list[Mo
                     source=_SUMMARIZER,
                     # The summary's own time, so the part renders the same on every request: a model that continues
                     # server-side state compares a digest of the history it was sent.
-                    timestamp=message.timestamp,
+                    timestamp=message.timestamp or _UNDATED_SUMMARY_TIME,
                     rendering=_TRUNCATION_NOTE_RENDERING
                     if part.kind == 'truncation'
                     else _CONVERSATION_SUMMARY_RENDERING,
