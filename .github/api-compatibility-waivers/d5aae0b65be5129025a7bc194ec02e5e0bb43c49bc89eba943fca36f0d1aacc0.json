@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "`CapabilityCreation` checks its workspace in `on_activate` instead of `before_run`, so a copy loaded mid-run with `defer_loading=True` is checked when it loads, before its tools are offered. `CapabilityCreation.before_run` still resolves to the `AbstractCapability` base hook, so a subclass that calls `super().before_run(...)` keeps working.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19394"
+}

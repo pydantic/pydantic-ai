@@ -18,10 +18,17 @@ from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest
 from pydantic_ai_harness._workspace import confines_commands
 from pydantic_ai_harness.capability_creation._store import AuthoredCapability, CapabilityStore
-from pydantic_ai_harness.capability_creation._toolset import CapabilityCreationOperations, CapabilityCreationToolset
+from pydantic_ai_harness.capability_creation._toolset import (
+    AUTHORING_TOOL_METADATA_KEY,
+    CapabilityCreationOperations,
+    CapabilityCreationToolset,
+)
 
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
+    from pydantic_ai.capabilities.abstract import ValidatedToolArgs
+    from pydantic_ai.messages import ToolCallPart
+    from pydantic_ai.tools import ToolDefinition
 
 _DEFAULT_GUIDANCE = (
     'You can author new pydantic-ai capabilities at runtime with `author_capability(name, code)`. '
@@ -81,8 +88,9 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
     [authority][pydantic_ai.messages.Authority] in that workspace, because the
     code there runs as the operator's. The checks run when the capability
     becomes active (`on_activate`), so with `defer_loading` they run when the
-    capability loads, and a refusal fails the run either way. `load_active`
-    makes them against the workspace it is given before it loads anything.
+    capability loads, and again before each authoring tool call, in case the
+    directory was replaced since. A refusal fails the run. `load_active` makes
+    them against the workspace it is given before it loads anything.
 
     Each store read and write runs as a durable operation, so under durable
     execution a recovered run reuses the recorded result instead of writing
@@ -136,6 +144,14 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
         when it loads with `defer_loading`. The `UserError` fails the run either way.
         """
         await self._check_workspace(ctx.workspace)
+
+    async def before_tool_execute(
+        self, ctx: RunContext[AgentDepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        """Check again before an authoring tool runs, in case `directory` or a parent was replaced since activation."""
+        if tool_def.metadata and tool_def.metadata.get(AUTHORING_TOOL_METADATA_KEY):
+            await self._check_workspace(ctx.workspace)
+        return args
 
     async def _check_workspace(self, workspace: Workspace) -> None:
         """Raise unless the workspace is this machine, unsandboxed, writable, and holds `directory` at `'operator'`."""

@@ -601,7 +601,7 @@ Gotchas: a run raises `UserError` unless its workspace is a writable `LocalWorks
 authored code executes in your process and would bypass a sandbox. A run also raises `UserError` unless
 `ctx.workspace.authority_of(directory)` is `'operator'`, so point `directory` at code the operator controls, not
 a clone or an upload; a directory outside the working directory needs `authority={path: 'operator'}`.
-With `defer_loading=True` they run in `on_activate`, when the capability loads, and fail the run the same way. `creation.load_active(workspace)`
+They run in `on_activate` (with `defer_loading=True`, when the capability loads) and again before each authoring tool call. `creation.load_active(workspace)`
 makes them against `workspace` before loading, and only against it, so pass the same workspace as `agent.run(workspace=...)`
 instead of a `LocalWorkspace` capability (for a directory outside the working directory,
 `AuthorityWorkspace(Workspace(LocalWorkspaceBackend('.')), authority={'/abs/path': 'operator'})`); `creation.store.load_active()` has no workspace and skips them, so only

@@ -132,7 +132,7 @@ model that it changes nothing.
 - A lower directory inside an operator workspace, such as one under `authority={'vendor': 'none'}`, is refused, including through a symlink.
 - A directory outside the workspace's working directory has `'none'` authority, so name it: `LocalWorkspace('./project', authority={'/var/lib/my-app/authored': 'operator'})`.
 
-With `defer_loading=True`, these checks, and the writable `LocalWorkspace` one above, run when the capability is [loaded](../capabilities/on-demand.md), or as the run starts for one loaded in the history it resumes from, and a refusal fails the run as it does for a capability that's always on.
+With `defer_loading=True`, these checks, and the writable `LocalWorkspace` one above, run when the capability is [loaded](../capabilities/on-demand.md), or as the run starts for one loaded in the history it resumes from, and a refusal fails the run as it does for a capability that's always on. Either way, they run again before each authoring tool call, in case the directory was replaced since.
 
 `creation.load_active(workspace)` makes the same checks against `workspace` before it loads anything, and also refuses an active module file below `'operator'`, such as one the workspace's `authority` mapping lowers or one linked to a lower path. It checks only the workspace it is given, so pass the one the run uses: configure the workspace with `agent.run(..., workspace=...)` rather than a `LocalWorkspace` capability, and pass the same object to both. For a `directory` outside the working directory, name it in an `AuthorityWorkspace`, whose `authority` mapping refuses `~` paths:
 

@@ -184,7 +184,8 @@ gives `directory` `'operator'` authority:
 
 With `defer_loading=True`, these checks, and the writable `LocalWorkspace` one above, run
 when the capability is loaded, or as the run starts for one loaded in the history it resumes
-from, and a refusal fails the run as it does for a capability that's always on.
+from, and a refusal fails the run as it does for a capability that's always on. Either way,
+they run again before each authoring tool call, in case the directory was replaced since.
 
 `creation.load_active(workspace)` makes the same checks against `workspace` before it loads
 anything, and also refuses an active module file below `'operator'`, such as one the workspace's
