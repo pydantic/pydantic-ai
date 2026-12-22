@@ -1737,6 +1737,7 @@ async def test_lowering_an_eager_capability_with_append_mode_instructions_opens_
         )
 
 
+@pytest.mark.moves_cache_prefix(reason=AUTHORITY_LOWERED)
 async def test_a_loaded_capability_lowered_from_operator_says_its_instructions_are_replaced():
     """The loaded block's statement as data replaces the one in the operator's voice, and the note says so."""
 

@@ -1022,8 +1022,10 @@ def superseded_at(messages: Sequence[ModelMessage], index: int) -> set[str]:
         and part.content is not None
         and (capability_id := named_capability_id(part.id)) is not None
     }
+    if not stated:
+        return set()
     earlier = [*messages[:index], replace(message, parts=message.parts[:boundary])]
-    if not stated or (window := instruction_window(earlier)) is None:
+    if (window := instruction_window(earlier)) is None:
         return set()
     recorded = _recorded_instruction_values(earlier, window) or {}
     return lowered_from_operator(recorded, InstructionValues.at(baseline).values, stated)
