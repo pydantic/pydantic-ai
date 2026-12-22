@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Widens `AudioMediaType` `Literal[...]` to add `'audio/pcm'`, `'audio/l16'`, `'audio/opus'`, `'audio/webm'`, and `'audio/mp4'` for speech synthesis outputs. Every existing literal value is preserved.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19598"
+}
