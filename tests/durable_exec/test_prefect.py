@@ -1112,6 +1112,60 @@ async def test_prefect_unit_usage_is_not_charged_to_another_flow_run() -> None:
     assert default_runs == ['ask', 'ask']
 
 
+async def test_prefect_capability_operation_usage_is_not_charged_to_another_flow_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A capability operation's cached result from another flow run does not charge this run (#16262).
+
+    With a cache policy that shares results across flow runs (here the default capability task config is
+    replaced by one keying on inputs alone) and a shared `run_id`, a second flow run takes the first run's
+    cached operation result without running the operation; the recorded usage is stamped with the first
+    flow run and must not be charged again through the legacy fallback either.
+
+    Not a VCR test: it pins the tasks Prefect caches and replays; the models are `FunctionModel`s.
+    """
+    monkeypatch.setattr(
+        'pydantic_ai.durable_exec.prefect._durability.default_task_config',
+        TaskConfig(cache_policy=PrefectAgentInputs()),
+    )
+    op_runs: list[str] = []
+
+    def delegate_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=100, output_tokens=10))
+
+    delegate = Agent(FunctionModel(delegate_model), name='prefect_capability_cache_delegate')
+
+    class DelegateOp(AbstractCapability[None]):
+        id = 'prefect_capability_cache_usage'
+
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            await self.ask(ctx)
+
+        @durable_operation('ask')
+        async def ask(self, ctx: RunContext[None]) -> None:
+            op_runs.append('ask')
+            await delegate.run('go', usage=ctx.usage)
+
+    def lead_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(input_tokens=1, output_tokens=1))
+
+    agent = Agent(
+        FunctionModel(lead_model),
+        name='prefect_capability_cache_usage_agent',
+        deps_type=type(None),
+        capabilities=[DelegateOp(), PrefectDurability()],
+    )
+    prompt = f'Ask {uuid.uuid4()}'
+
+    @flow(name='test_prefect_capability_operation_cache_usage')
+    async def run_flow() -> str:
+        return _prefect_usage_show(await agent.run(prompt, run_id='prefect-capability-cache-usage'))
+
+    assert await run_flow() == snapshot('req=2 in=101 out=11 tools=0')
+    assert await run_flow() == snapshot('req=1 in=1 out=1 tools=0')
+    assert op_runs == ['ask']
+
+
 async def test_prefect_durability_a_tool_call_made_inside_a_task_records_its_state_change_in_that_task() -> None:
     """A tool task's call through the run's tool manager records its change in that task's result.
 
