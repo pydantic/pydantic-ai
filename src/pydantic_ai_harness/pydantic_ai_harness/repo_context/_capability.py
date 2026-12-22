@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import warnings
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import KW_ONLY, dataclass, field
@@ -1219,7 +1220,8 @@ async def _read_gitmodules(workspace: Workspace, working_dir: Path) -> frozenset
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if line.startswith('['):
-            in_submodule = line[1:].lstrip().lower().startswith('submodule')
+            section = _SECTION_NAME.match(line)
+            in_submodule = section is not None and section.group(1).lower() == 'submodule'
             continue
         key, separator, value = line.partition('=')
         if in_submodule and separator and key.strip().lower() == 'path':
@@ -1228,14 +1230,21 @@ async def _read_gitmodules(workspace: Workspace, working_dir: Path) -> frozenset
 
 
 def _config_value(raw: str) -> str:
-    """A Git config value, with its double quotes removed and a `#` or `;` comment outside them cut off.
+    """A Git config value, with its double quotes removed, its escapes decoded and a `#` or `;` comment outside the
+    quotes cut off.
 
-    Whitespace outside the quotes is trimmed; inside them it is kept, as Git keeps it.
+    Whitespace outside the quotes is trimmed; inside them, or escaped, it is kept, as Git keeps it.
     """
     chars: list[tuple[str, bool]] = []
     quoted = False
-    for char in raw:
-        if char == '"':
+    index = 0
+    while index < len(raw):
+        char = raw[index]
+        index += 1
+        if char == '\\' and index < len(raw):
+            chars.append((_CONFIG_ESCAPES.get(raw[index], raw[index]), True))
+            index += 1
+        elif char == '"':
             quoted = not quoted
         elif char in '#;' and not quoted:
             break
@@ -1247,6 +1256,12 @@ def _config_value(raw: str) -> str:
     while end > start and not chars[end - 1][1] and chars[end - 1][0].isspace():
         end -= 1
     return ''.join(char for char, _ in chars[start:end])
+
+
+_CONFIG_ESCAPES = {'n': '\n', 't': '\t', 'b': '\b'}
+"""The escapes Git decodes in a config value besides an escaped backslash or double quote, which stand for themselves."""
+_SECTION_NAME = re.compile(r'\[\s*([A-Za-z0-9.-]*?)(?=[\s".\]]|$)')
+"""A Git config section header's name, before a subsection in quotes or after a `.`."""
 
 
 async def _lower_source(workspace: Workspace, context_file: ContextFile) -> WorkspaceSource:

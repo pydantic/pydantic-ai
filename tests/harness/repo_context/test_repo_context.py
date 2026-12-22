@@ -2588,6 +2588,22 @@ NESTED BODY
             'also_commented',
         ]
 
+    async def test_only_a_section_named_submodule_records_paths(self, tmp_path: Path) -> None:
+        """`[submoduleMetadata]` is another section, not a `submodule` one."""
+        _write(tmp_path / '.gitmodules', '[submoduleMetadata]\n\tpath = meta\n')
+        _write(tmp_path / 'meta' / 'AGENTS.md', 'META BODY')
+        _write(tmp_path / 'meta' / 'one.py', 'one')
+        result = await self._read_files(tmp_path, ['meta/one.py'])
+        assert [Path(note.directory).name for note in self._note_parts(result.all_messages())] == ['meta']
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='a double quote is not allowed in a Windows file name')
+    async def test_an_escaped_quote_in_a_gitmodules_path_is_decoded(self, tmp_path: Path) -> None:
+        _write(tmp_path / '.gitmodules', '[submodule "q"]\n\tpath = "q\\"uote"\n')
+        _write(tmp_path / 'q"uote' / 'AGENTS.md', 'Q BODY')
+        _write(tmp_path / 'q"uote' / 'one.py', 'one')
+        result = await self._read_files(tmp_path, ['q"uote/one.py'])
+        assert self._note_parts(result.all_messages()) == []
+
     async def test_whitespace_inside_a_quoted_gitmodules_path_is_kept(self, tmp_path: Path) -> None:
         """Git keeps whitespace inside quotes, so `" dep"` names a different directory than `dep`."""
         _write(tmp_path / '.gitmodules', '[submodule "dep"]\n\tpath = " dep"\n')
