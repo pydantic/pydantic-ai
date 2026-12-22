@@ -5435,6 +5435,9 @@ def _summaries_as_data(messages: list[ModelMessage], *, render: bool) -> list[Mo
                 _ConversationSummaryPart(
                     content=part.content or '',
                     source=_SUMMARIZER,
+                    # The summary's own time, so the part renders the same on every request: a model that continues
+                    # server-side state compares a digest of the history it was sent.
+                    timestamp=message.timestamp,
                     rendering=_TRUNCATION_NOTE_RENDERING
                     if part.kind == 'truncation'
                     else _CONVERSATION_SUMMARY_RENDERING,
