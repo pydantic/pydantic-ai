@@ -214,9 +214,7 @@ def api_error(
     if status_code == 400 and is_schema_too_complex_error(reported_message):
         category, hint = ModelSchemaTooComplexError, SCHEMA_TOO_COMPLEX_HINT
     if hint is None:
-        hint = _model_errors.invalid_tool_name_hint(
-            status_code, reported_message, tool_defs or {}, url_derived_toolset_ids
-        )
+        hint = _model_errors.invalid_tool_name_hint(status_code, reported_message, tool_defs, url_derived_toolset_ids)
     return ModelHTTPError.for_category(
         category or _model_errors.http_status_category(status_code, reported_message),
         status_code=status_code,

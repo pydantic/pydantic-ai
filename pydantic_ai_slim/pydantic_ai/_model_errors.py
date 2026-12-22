@@ -478,7 +478,7 @@ Anthropic's `tools.0.input_schema.properties.name`), or a `tool_choice` never ma
 def invalid_tool_name_hint(
     status_code: int,
     message: object,
-    tool_defs: Mapping[str, ToolDefinition],
+    tool_defs: Mapping[str, ToolDefinition] | None,
     url_derived_toolset_ids: AbstractSet[str] | None = None,
 ) -> str | None:
     """A hint naming a request's tools whose names a provider rejected as outside `[a-zA-Z0-9_-]`, if it did.
@@ -491,7 +491,8 @@ def invalid_tool_name_hint(
     """
     if status_code != 400 or not isinstance(message, str) or not _TOOL_DEFINITION_NAME_FIELD.search(message):
         return None
-    invalid = [tool_def for tool_def in tool_defs.values() if TOOL_NAME_SANITIZER.search(tool_def.name)]
+    url_derived_ids = url_derived_toolset_ids or frozenset()
+    invalid = [tool_def for tool_def in (tool_defs or {}).values() if TOOL_NAME_SANITIZER.search(tool_def.name)]
     if not invalid:
         return None
     # A `toolset_id` is user-chosen, except the framework's own role ids (`<agent>`, `<output>`), which name no
@@ -502,7 +503,7 @@ def invalid_tool_name_hint(
             f' (toolset {toolset_id!r})'
             if (toolset_id := tool_def.toolset_id)
             and not toolset_id.startswith('<')
-            and toolset_id not in (url_derived_toolset_ids or frozenset())
+            and toolset_id not in url_derived_ids
             else ''
         )
         for tool_def in invalid[:5]

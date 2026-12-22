@@ -212,7 +212,7 @@ def status_error(
         body=body,
         headers=headers,
         suggested_model_id=suggested_model_id,
-        hint=_model_errors.invalid_tool_name_hint(status_code, message, tool_defs or {}, url_derived_toolset_ids),
+        hint=_model_errors.invalid_tool_name_hint(status_code, message, tool_defs, url_derived_toolset_ids),
         provider_error_code=code,
         provider_error_type=error_type,
     )

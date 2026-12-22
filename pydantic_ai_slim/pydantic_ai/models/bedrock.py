@@ -312,7 +312,7 @@ def _map_client_error(
         if strict_schema_limits and status_code == 400 and is_schema_too_complex_error(message):
             category, hint = ModelSchemaTooComplexError, SCHEMA_TOO_COMPLEX_HINT
         elif hint is None:
-            hint = _model_errors.invalid_tool_name_hint(status_code, message, tool_defs or {}, url_derived_toolset_ids)
+            hint = _model_errors.invalid_tool_name_hint(status_code, message, tool_defs, url_derived_toolset_ids)
         return ModelHTTPError.for_category(
             category or _model_errors.http_status_category(status_code, message),
             status_code=status_code,

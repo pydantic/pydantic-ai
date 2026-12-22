@@ -108,6 +108,7 @@ from pydantic_ai.native_tools import (
 )
 from pydantic_ai.native_tools._tool_search import ToolSearchTool
 from pydantic_ai.output import NativeOutput, PromptedOutput, TextOutput, ToolOutput
+from pydantic_ai.providers.gateway import gateway_provider
 from pydantic_ai.result import RunUsage
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import FunctionToolset
@@ -1190,8 +1191,6 @@ async def test_anthropic_tool_name_outside_charset_hint(allow_model_requests: No
 
     Recorded through the Pydantic AI Gateway, which forwards the API's own error.
     """
-    from pydantic_ai.providers.gateway import gateway_provider
-
     provider = gateway_provider(
         'anthropic',
         api_key=gateway_api_key or 'test-api-key',
