@@ -2058,9 +2058,9 @@ class Session(Generic[DepsT, OutputT]):
         self._accepted_steering: list[ModelRequest] = []
         """Every steering request the running turn accepted, in order."""
         self._delivered_steering_parts: dict[int, tuple[ModelRequestPart, ...]] = {}
+        """The parts each accepted steering request put in the running turn's history when delivered, by request id."""
         self._completed_run: str | None = None
         """The run of the last turn that completed, whose history holds everything it delivered."""
-        """The parts each accepted steering request put in the running turn's history when delivered, by request id."""
         self._delivered_steering = 0
         self._steering_delivered_at = 0.0
         self._held_steering: list[ModelRequest] = []
