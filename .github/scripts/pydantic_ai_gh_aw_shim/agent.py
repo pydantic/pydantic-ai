@@ -85,10 +85,9 @@ class WorkflowPolicy(AbstractCapability[object]):
                         'conversation_id': ctx.conversation_id,
                     }
                 )
+            # Reported as the request limit; the run still fails with `caught`, since only a result replaces it.
             error = limit_or_error
-            if limit_or_error is caught:
-                raise
-            raise limit_or_error from caught
+            raise
         finally:
             timer.cancel()
             cli.run_deadline = None

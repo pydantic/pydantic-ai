@@ -17,7 +17,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from pydantic_ai import Agent, ModelRetry, PydanticAIDeprecationWarning, RunContext, UsageLimitExceeded
+from pydantic_ai import Agent, ModelRetry, PydanticAIDeprecationWarning, RunContext, ToolRetriesExceeded
 from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import (
     FunctionToolResultEvent,
@@ -304,7 +304,8 @@ async def test_withdrawn_calls_in_the_last_tenth_end_the_run_at_its_request_limi
         if safe_output_emitted:
             assert (await run).output == 'Request limit reached after the safe output was emitted'
         else:
-            with pytest.raises(UsageLimitExceeded):
+            # `wrap_run` can replace a failure only with a result, so the run fails with the original error.
+            with pytest.raises(ToolRetriesExceeded):
                 await run
     assert 'Task' in offered[0]
     # The refused calls ran out of retries before the 100th request.
