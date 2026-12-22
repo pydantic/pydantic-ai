@@ -1,9 +1,11 @@
 """Saved sessions restore context, never tool execution or executable configuration."""
 
+import asyncio
 import json
 import logging
 import os
 import sqlite3
+import threading
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
 from io import StringIO
@@ -76,8 +78,10 @@ from pydantic_ai_pax.runtime.session import (
 )
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin, Sessions
 from pydantic_ai_pax.runtime.tasks import TaskRouter, Tasks
+from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs
 from pydantic_ai_pax.ui.rendering.status import Status
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.step_persistence._histories import CountingMediaStore, lookup_twice
 from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.test_session_browser import repository
@@ -433,6 +437,45 @@ async def test_cancellation_persists_and_live_session_resumes_as_a_fork(tmp_path
     assert loaded.summary.outcome == 'cancelled'
     assert loaded.messages == session.messages
     assert loaded.summary.owner_pid is None
+
+
+@pytest.mark.parametrize('outcome', ['running', 'completed'])
+async def test_esc_while_a_turn_save_commits_keeps_the_conversation_saveable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, outcome: str
+) -> None:
+    """#19353: Esc lands once the store's thread committed a turn's save, so the session must keep that revision.
+
+    Esc cancels the turn's task with `Task.cancel`, which the thread's shield doesn't stop.
+    """
+    interrupts = Interrupts(signals=False)
+    loop = asyncio.get_running_loop()
+    commit = SqliteSessionStore._save  # pyright: ignore[reportPrivateUsage]
+
+    def esc_once_committed(
+        store: SqliteSessionStore, expected: int, summary: ConversationSummary, *rest: Any
+    ) -> ConversationSummary | None:
+        saved = commit(store, expected, summary, *rest)
+        if summary.outcome == outcome:
+            pressed = threading.Event()
+            loop.call_soon_threadsafe(lambda: (interrupts.cancel(), pressed.set()))
+            pressed.wait()
+        return saved
+
+    monkeypatch.setattr(SqliteSessionStore, '_save', esc_once_committed)
+    session = saved_session(tmp_path)
+    assert session.conversations is not None
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        assert not await interrupts.run(session.prompt('hello'))
+    assert 'Could not save cancelled turn' not in caplog.text
+    loaded = await session.conversations.get(conversation_id=session.summary.id)
+    assert loaded.summary.revision == session.summary.revision
+    assert loaded.summary.outcome == 'cancelled'
+    await session.commit_messages([*session.messages, ModelRequest(parts=[UserPromptPart('next')])])
+    loaded = await session.conversations.get(conversation_id=session.summary.id)
+    assert loaded.messages == session.messages
+    last = loaded.messages[-1]
+    assert isinstance(last, ModelRequest)
+    assert [part.content for part in last.parts if isinstance(part, UserPromptPart)] == ['next']
 
 
 async def test_persistence_plugin_uses_session_store(tmp_path: Path) -> None:

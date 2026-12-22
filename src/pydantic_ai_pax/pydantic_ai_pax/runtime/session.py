@@ -1,5 +1,6 @@
 """Conversation state and run-scoped capability plugins."""
 
+import asyncio
 import logging
 import os
 import sqlite3
@@ -25,7 +26,7 @@ from pathlib import Path, PurePath
 from typing import Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
-from anyio import Lock, get_cancelled_exc_class, move_on_after, to_thread
+from anyio import CancelScope, Lock, get_cancelled_exc_class, move_on_after, to_thread
 
 from pydantic_ai import (
     Agent,
@@ -2714,10 +2715,34 @@ class Session(Generic[DepsT, OutputT]):
             await to_thread.run_sync(self.write_diffs.sync_store)
         if self.conversations is None:
             return
-        self.summary = await self.conversations.save(
-            summary=replace(self.summary, outcome=outcome, model=self.model, owner_pid=None), messages=self._messages
+        self.summary = await self._committed(
+            self.conversations.save(
+                summary=replace(self.summary, outcome=outcome, model=self.model, owner_pid=None),
+                messages=self._messages,
+            )
         )
         self._unsaved_turn = False
+
+    async def _committed(self, write: Awaitable[ConversationSummary]) -> ConversationSummary:
+        """Await a turn's store write to its end, keeping the revision it committed if the turn is cancelled meanwhile.
+
+        Esc and Ctrl+C cancel a turn with `Task.cancel`, which the shield around the store's worker thread doesn't
+        stop: the thread commits while the turn moves on. The session would then keep the revision from before that
+        commit, and every later save of the conversation would be refused as changed in another process.
+        """
+        writing = asyncio.ensure_future(write)
+        try:
+            return await asyncio.shield(writing)
+        except asyncio.CancelledError:
+            # Waited out as `Interrupts.run` waits out a cancelled operation: the shield stops anyio cancelling
+            # this wait again on every await, and a second `Task.cancel` is absorbed.
+            with CancelScope(shield=True):
+                while not writing.done():
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.wait({writing})
+            with suppress(Exception):  # A write that failed committed nothing to keep.
+                self.summary = writing.result()
+            raise
 
     async def _save_completed_turn(self) -> None:
         """Save a finished turn; while another Pax holds the database too long, keep it to save later instead.
@@ -3358,13 +3383,13 @@ class Session(Generic[DepsT, OutputT]):
         assert self.conversations is not None
         for _ in range(_RUNNING_SAVE_ATTEMPTS - 1):
             try:
-                return await self.conversations.save(summary=summary, messages=messages)
+                return await self._committed(self.conversations.save(summary=summary, messages=messages))
             except sqlite3.OperationalError as exc:
                 if not is_lock_error(exc):
                     raise
                 # Below `WARNING`, so `logging` does not print it over the live display.
                 logging.getLogger(__name__).info('Could not save the running turn yet; trying again: %s', exc)
-        return await self.conversations.save(summary=summary, messages=messages)
+        return await self._committed(self.conversations.save(summary=summary, messages=messages))
 
     async def prompt(
         self,
