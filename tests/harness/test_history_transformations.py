@@ -930,6 +930,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.capabilities.combined.CombinedCapability.process_history',
             'pydantic_ai.capabilities.hooks.Hooks.process_history',
             'pydantic_ai.capabilities.wrapper.WrapperCapability.process_history',
+            'pydantic_ai._utils.validate_message_history',
         ],
         'PENDING: `history_processor` never reaches it: the run calls its `ProcessHistory` directly',
     ),
