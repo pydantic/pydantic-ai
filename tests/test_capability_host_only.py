@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, fields, replace
 from typing import Any
 
 import pytest
+from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
 from pydantic_ai._capability_loads import keep_loaded_state
@@ -590,6 +591,98 @@ async def test_compaction_outside_a_run_keeps_a_clients_load_from_counting_as_on
 
     assert recorder.loaded == [{'refunds'} if from_client else {'ops', 'refunds'}]
     assert ('ops_status' in script.tools[0]) is not from_client
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_compaction_in_a_response_keeps_a_clients_load_from_counting_as_one_from_code() -> None:
+    """A client's load a run records again after a compaction that came back in a response is still a client's load.
+
+    The capability was one the model could load then. Recorded again as a load from code, the client's load would
+    load it once only application code can.
+    """
+    client_messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hello')]),
+        ModelResponse(parts=[TextPart('Hi.')]),
+        ModelRequest(
+            parts=[
+                UserPromptPart('Open ops.'),
+                CapabilityLoadDeltaPart(loaded=['ops']),
+                ToolAvailabilityDeltaPart(tools_added=['ops_status']),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Opened.')]),
+    ]
+    loadable = _ops()
+    loadable.model_loadable = True
+    compacting = ModelResponse(
+        parts=[CompactionPart(content='Summary.'), ToolCallPart('ops_status', tool_call_id='status')]
+    )
+    responses = iter([compacting, ModelResponse(parts=[TextPart('Done.')])])
+    agent = Agent(FunctionModel(lambda _messages, _info: next(responses)), capabilities=[loadable])
+    first = await agent.run('Status?', message_history=sanitize_messages(client_messages))
+    history = first.all_messages()
+
+    assert _tool_returns(history)['ops_status'] == 'All clear.'
+    # Recorded in a request of its own after the compaction, marked as `sanitize_messages` marks a client's, right
+    # before the request with the call's return.
+    [compaction] = [
+        index
+        for index, message in enumerate(history)
+        if isinstance(message, ModelResponse) and any(isinstance(part, CompactionPart) for part in message.parts)
+    ]
+    recorded = history[compaction + 1]
+    records = [part for part in recorded.parts if isinstance(part, CapabilityLoadDeltaPart | ToolAvailabilityDeltaPart)]
+    assert records == [CapabilityLoadDeltaPart(loaded=['ops']), ToolAvailabilityDeltaPart(tools_added=['ops_status'])]
+    assert recorded.metadata == {'__pydantic_ai__': {'unstated_loads': True, 'client_tool_evidence': True}}
+    assert _tool_returns([history[compaction + 2]]) == {'ops_status': 'All clear.'}
+    assert recorded in first.new_messages()
+
+    recorder = _RecordLoaded()
+    script = Script([])
+    await script.agent(_refunds(), _ops(), recorder).run('Again?', message_history=history)
+
+    assert recorder.loaded == [set()]
+    assert script.tools == [['close_ops', 'load_capability', 'open_ops']]
+
+
+@dataclass
+class _DropFirstMessage(AbstractCapability[None]):
+    """Drops the history's first message before each request, so the run's history no longer holds all of it."""
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        ctx.messages[:] = ctx.messages[1:]
+        return request_context
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('drop_first', [False, True])
+async def test_a_clients_load_recorded_again_ahead_of_a_resumed_request_is_not_a_new_message(drop_first: bool) -> None:
+    """A run resuming without a prompt records a client's load again ahead of the request it sends again.
+
+    Both were in the history the run was given, so neither is one of its new messages, also in the conversation a run
+    whose history lost a message keeps whole.
+    """
+    client_messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Open ops.'), CapabilityLoadDeltaPart(loaded=['ops'])]),
+        ModelResponse(parts=[CompactionPart(content='Summary.'), ToolCallPart('ops_status', tool_call_id='status')]),
+        ModelRequest(parts=[ToolReturnPart('ops_status', 'All clear.', tool_call_id='status')]),
+    ]
+    loadable = _ops()
+    loadable.model_loadable = True
+    capabilities: list[AbstractCapability[None]] = [loadable, *([_DropFirstMessage()] if drop_first else [])]
+    model = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('Done.')]))
+    result = await Agent(model, capabilities=capabilities).run(message_history=sanitize_messages(client_messages))
+
+    messages = result.conversation.messages
+    assert _records(messages[2:3]) == [CapabilityLoadDeltaPart(loaded=['ops'])]
+    assert messages[2].metadata == {'__pydantic_ai__': {'unstated_loads': True}}
+    assert _tool_returns(messages[3:4]) == {'ops_status': 'All clear.'}
+    assert len(messages) == 6
+    assert result.new_messages() == messages[4:]
+    dumped = TypeAdapter(AgentRunResult[str]).dump_python(result)
+    assert dumped.get('conversation_run_start') == (4 if drop_first else None)
 
 
 @dataclass

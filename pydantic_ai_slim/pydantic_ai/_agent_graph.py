@@ -152,6 +152,7 @@ from ._context_size import (
 )
 from ._conversation_marks import stored_boundary
 from ._deferred_capabilities import (
+    _holds_client_loads,  # pyright: ignore[reportPrivateUsage]
     _parse_loaded_capabilities,  # pyright: ignore[reportPrivateUsage]
     code_unloaded_capability_ids,
     code_unloaded_prepared_tools,
@@ -8214,10 +8215,13 @@ def _keep_loaded_state_across_response_compaction(
         host_only=host_only_capability_ids(ctx.deps.capabilities),
     )
     existing = {id(message) for message in history}
+    added = [message for message in restored if id(message) not in existing]
+    # A client's loads keep the request marked as `sanitize_messages` marks one, so they stay a client's loads.
+    from_client = [message for message in added if _holds_client_loads(message)]
     records = [
         part
-        for message in restored
-        if id(message) not in existing
+        for message in added
+        if not _holds_client_loads(message)
         for part in message.parts
         if isinstance(part, _enqueue.CapabilityLoadRecord)
     ]
@@ -8239,7 +8243,30 @@ def _keep_loaded_state_across_response_compaction(
     ]
     kept = len(request.parts) - len(delivered)
     request.parts = [*request.parts[:kept], *surviving, *records, *request.parts[kept:]]
+    if from_client:
+        _record_client_loads_before(ctx, from_client)
     return [*records, *delivered]
+
+
+def _record_client_loads_before(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]], requests: list[_messages.ModelMessage]
+) -> None:
+    """Record `requests`, holding a client's loads, right before the request being prepared, the history's last.
+
+    Their own requests, so `sanitize_messages`'s mark covers only them; ahead of the one being prepared, which is what
+    the next records and states go on. The records are emitted as events now, as they aren't the step's own.
+    """
+    for request in requests:
+        fill_run_metadata(request, run_id=ctx.state.run_id, conversation_id=ctx.state.conversation_id)
+    ctx.state.appended_messages.insert_before_last(ctx.state.message_history, *requests)
+    ctx.state.event_stream_buffer.extend(
+        _messages.CapabilityLoadDeltaEvent(part=part)
+        if isinstance(part, _messages.CapabilityLoadDeltaPart)
+        else _messages.ToolAvailabilityDeltaEvent(part=part)
+        for request in requests
+        for part in request.parts
+        if isinstance(part, _enqueue.CapabilityLoadRecord)
+    )
 
 
 def _reveal_tools_of_loads_before_run(
