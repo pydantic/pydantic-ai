@@ -354,7 +354,8 @@ class TestSqliteIndexedHistorySource:
         found = await source.search('token', conversation_id=None, run_id=None, limit=10, context_lines=0)
 
         assert best.first_index in (14, 16)
-        assert sorted(match.first_index for match in found) == [14, 16]
+        assert len(found) == 2
+        assert {match.first_index for match in found} == {14, 16}
 
     async def test_a_match_left_out_makes_room_for_the_next(self, tmp_path: Path) -> None:
         """The best match holding only a replaced value doesn't take the place of one `limit` would still return."""
