@@ -1393,12 +1393,8 @@ _PRIVATE_DROP_IN = re.compile(r'pax_plugins_[0-9a-f]{16}_\d+(\.|$)')
 
 
 def drop_in_modules(before: set[str]) -> set[str]:
-    """The per-import drop-in module graphs added since `before`, each under its own `_<n>` package.
-
-    The counter-free stable alias `import_file` keeps for a class's `__module__` is shared across imports, so it
-    is left out here: these tests count and prune the per-import graphs, which `_<n>` tells apart.
-    """
-    return {name for name in set(sys.modules) - before if _PRIVATE_DROP_IN.match(name)}
+    """The drop-in modules added since `before`: each import's private `_<n>` graph, and a single file's stable name."""
+    return {name for name in set(sys.modules) - before if name.startswith('pax_plugins_')}
 
 
 async def test_sessions_loading_one_drop_in_keep_their_own_modules(tmp_path: Path) -> None:
@@ -1415,10 +1411,8 @@ async def test_sessions_loading_one_drop_in_keep_their_own_modules(tmp_path: Pat
     await a.loader.load_all()
     first = sys.modules[type(next(entry.loaded for entry in a.loader.entries() if entry.loaded).plugin).__module__]
     await b.loader.load_all()
-    # `__name__` is the shared stable alias, which `b`'s import has taken over; the per-import graph stays under
-    # the private `__spec__.name`, so the first session's own modules are still reachable there.
-    assert sys.modules[first.__spec__.name] is first
-    assert sys.modules[f'{first.__spec__.name}.helper'] is first.helper
+    assert sys.modules[first.__name__] is first
+    assert sys.modules[f'{first.__name__}.helper'] is first.helper
     await a.loader.unload('shared')
     assert 'same helper' in a.text
     assert drop_in_modules(before)
@@ -1477,7 +1471,8 @@ async def test_reloading_and_removing_a_drop_in_prunes_its_modules(tmp_path: Pat
     harness.write('alpha')
     await harness.loader.load_all()
     await harness.loader.reload('alpha')
-    assert len({name.partition('.')[0] for name in drop_in_modules(before)}) == 1
+    # One private graph, the reload's; the file's stable name is shared by every import of it.
+    assert len({name.partition('.')[0] for name in drop_in_modules(before) if _PRIVATE_DROP_IN.match(name)}) == 1
     await harness.loader.remove('alpha')
     assert not drop_in_modules(before)
 
