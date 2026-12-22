@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 from pydantic_ai import ToolKind
+from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool, ToolDefinition
@@ -165,8 +166,13 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
             raise ValueError('max_per_run must be positive.')
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> CompactOnRequest[AgentDepsT]:
-        """Return this instance: the requests a run accepted are per-run capability state, so a run needs no copy."""
-        return self
+        """Return a copy, so each registration of one instance counts its own requests.
+
+        The requests are per-run capability state, which is kept per instance: without a copy, two registrations of
+        one instance would share them, and the second would refuse a request the first accepted. A shallow copy, sharing
+        the toolset this instance builds once, as durable execution registers it.
+        """
+        return replace_no_init(self, _toolset=self._compact_toolset)
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         """Register the `compact_context` tool, in the one toolset this instance builds."""
