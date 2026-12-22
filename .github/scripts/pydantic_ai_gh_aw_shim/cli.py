@@ -368,7 +368,9 @@ def as_request_limit(error: BaseException, usage: RunUsage, request_limit: int |
     written succeeds, the same way.
     """
     # Read as attributes of `ToolRetriesExceeded`, not by importing it: the workflow installs a released
-    # pydantic-ai, which can predate it, and an older release never raises one.
+    # pydantic-ai, which can predate it. On such a release the refused calls end in a plain
+    # `UnexpectedModelBehavior`, which this leaves as it is, so a shim run reports `request_limit` for them, and
+    # succeeds once its safe output is written, only from the release that ships `ToolRetriesExceeded`.
     if (
         getattr(error, 'last_cause', None) != 'unavailable_tool'
         or request_limit is None
