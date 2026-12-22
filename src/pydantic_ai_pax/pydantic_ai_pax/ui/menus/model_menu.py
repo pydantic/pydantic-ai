@@ -465,7 +465,9 @@ async def open_add_model_menu(
             result = await _create_and_configure(context, request, runners, accumulated)
         except _OpenSettings as request:
             accumulated += await edit_model_settings(context, request.model, runners)
-            refreshed = ModelMenu(context, provider=request.menu.provider, discovered=request.menu.discovered)
+            refreshed = await to_thread.run_sync(
+                partial(ModelMenu, context, provider=request.menu.provider, discovered=request.menu.discovered)
+            )
             result = (
                 '\n'.join(accumulated) if await _browse(refreshed, runners, accumulated, focus=request.model) else None
             )
@@ -499,7 +501,9 @@ async def _connect(
         if signed_in:
             for model in models:
                 context.store.add_model(name=model.name)
-        provider_menu = ModelMenu(context, provider='github-copilot', discovered=models)
+        provider_menu = await to_thread.run_sync(
+            partial(ModelMenu, context, provider='github-copilot', discovered=models)
+        )
         if await _browse(provider_menu, runners, messages):
             return '\n'.join(messages) or 'No changes.'
         return None
@@ -523,7 +527,9 @@ async def _browse(menu: ModelMenu, runners: Runners, messages: list[str], *, foc
         except _OpenSettings as request:
             messages += await edit_model_settings(menu.context, request.model, runners)
             focus = request.model
-            menu = ModelMenu(menu.context, provider=menu.provider, discovered=menu.discovered)
+            menu = await to_thread.run_sync(
+                partial(ModelMenu, menu.context, provider=menu.provider, discovered=menu.discovered)
+            )
 
 
 class _CreateCustom(Exception):
