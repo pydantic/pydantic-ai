@@ -776,8 +776,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
         """The error the run is ending with, for `on_deactivate` to read.
 
         Set only on the context [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] gets
-        when the run (or realtime session) ends: the exception it failed
-        or was cancelled with, or `None` when it succeeded. It's `None` everywhere else, including for a capability
+        when the run (or realtime session) ends: the exception its body failed
+        or was cancelled with, or `None` when it succeeded. `on_deactivate` runs before
+        [`on_run_error`][pydantic_ai.capabilities.AbstractCapability.on_run_error] and the rest of `wrap_run`, which
+        can still recover the run from this error. It's `None` everywhere else, including for a capability
         deactivated mid-run because it was unloaded or a per-step factory stopped returning it. A capability that
         releases a resource there can use it the way `wrap_run` uses the exception it sees, for instance to drop a
         cleanup error when the run already failed, so the run's own error is the one reported.
