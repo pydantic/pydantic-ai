@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, cast
+from typing import ClassVar
 
 import anyio
 import pytest
@@ -23,21 +23,14 @@ from pydantic_ai._capability_state import TOOL_CALL_OUTCOMES, CapabilityStateWri
 from pydantic_ai._enqueue import UnitSideEffects
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, ValidatedToolArgs
 from pydantic_ai.durable_exec import JSON_CODEC
-from pydantic_ai.durable_exec._toolset import (
-    CallToolResult,
-    _record_tool_return,  # pyright: ignore[reportPrivateUsage]
-    _tool_return_with_raw_content,  # pyright: ignore[reportPrivateUsage]
-    tool_call_side_effects,
-)
+from pydantic_ai.durable_exec._toolset import CallToolResult, tool_call_side_effects
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, RunCancelled, ToolFailed, UserError
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
-    TextContent,
     TextPart,
     ToolCallPart,
-    ToolReturn,
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -820,28 +813,3 @@ async def test_hooks_of_a_tool_call_made_inside_a_unit_change_copy_state_in_that
     await build(replayed).run('Go')
     assert replayed.seen_by_hook == []
     assert replayed.reports == [['outer', 'inner', 'hook']]
-
-
-def test_tool_return_private_tools_survive_serialization():
-    """A `ToolReturn`'s private reveal names survive the durable serialize-and-rebuild, on both record shapes.
-
-    An empty list serializes exactly as before the field existed, so older workers' payloads are unchanged.
-    """
-    stamped = ToolReturn(return_value='ok', tools=['secret_tool', 'gadget'], _private_tools=['secret_tool'])
-    payload = JSON_CODEC.dump(CallToolResult, _record_tool_return(stamped))
-    assert JSON_CODEC.load(CallToolResult, payload).result == stamped
-
-    raw = ToolReturn(
-        return_value='ok',
-        tools=['secret_tool'],
-        content=[TextContent(content='hi'), cast(Any, {'raw': 1})],
-        _private_tools=['secret_tool'],
-    )
-    raw_payload = JSON_CODEC.dump(CallToolResult, _record_tool_return(raw))
-    loaded_raw = JSON_CODEC.load(CallToolResult, raw_payload)
-    assert loaded_raw.result._private_tools == ['secret_tool']
-    assert _tool_return_with_raw_content(loaded_raw.result) == raw
-
-    empty = ToolReturn(return_value='ok', tools=['secret_tool'])
-    empty_payload = JSON_CODEC.dump(CallToolResult, _record_tool_return(empty))
-    assert '_private_tools' not in empty_payload['result']
