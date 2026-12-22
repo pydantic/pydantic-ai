@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation == 'CPython' and sys_platform != 'emscripten'",
@@ -17,23 +17,23 @@ exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for 
 exclude-newer-span = "P7D"
 
 [options.exclude-newer-package]
-pydantic-monty-runtime = false
-pydantic-handlebars = false
-pydantic-extra-types = false
-pydantic = false
-pydantic-core = false
-pydantic-ai-harness = false
-logfire-api = false
 cassetter = false
+genai-prices = false
 listentome = false
 logfire = false
-pydantic-settings = false
-pydantic-monty-client = false
-genai-prices = false
-pydantic-monty = false
-termflow-md = "2026-12-16T00:00:00Z"
-openai = "2026-12-16T04:00:00Z"
+logfire-api = false
 logfire-sdk = false
+openai = "2026-12-16T04:00:00Z"
+pydantic = false
+pydantic-ai-harness = false
+pydantic-core = false
+pydantic-extra-types = false
+pydantic-handlebars = false
+pydantic-monty = false
+pydantic-monty-client = false
+pydantic-monty-runtime = false
+pydantic-settings = false
+termflow-md = "2026-12-16T00:00:00Z"
 
 [manifest]
 members = [
@@ -7089,6 +7089,7 @@ wheels = [
 [[package]]
 name = "pydantic-ai"
 source = { editable = "." }
+default-groups = ["dev", "lint"]
 dependencies = [
     { name = "pydantic-ai-slim", extra = ["anthropic", "cli", "evals", "google", "logfire", "mcp", "openai", "web"] },
 ]
@@ -7293,7 +7294,7 @@ provides-extras = ["ag-ui", "bedrock", "bedrock-mantle", "cohere", "dbos", "duck
 [package.metadata.requires-dev]
 coverage = [{ name = "strict-no-cover", git = "https://github.com/pydantic/strict-no-cover.git?rev=6c644106e03138abae01d8d60105d4a7ad4916a1" }]
 dev = [
-    { name = "anyio", specifier = ">=4.15.0" },
+    { name = "anyio", specifier = ">=4.11.0" },
     { name = "asgi-lifespan", specifier = ">=2.1.0" },
     { name = "azure-identity", specifier = ">=1.25.3" },
     { name = "beartype", marker = "python_full_version >= '3.15'", specifier = ">=0.23.0rc2" },
