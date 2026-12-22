@@ -9,8 +9,6 @@ Watch a live agent run with a second model, and steer it back on course mid-run.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/trajectory_judge/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Trajectory Judge: a second model reviews the run while it runs
@@ -34,14 +32,14 @@ Over a long run, an agent can lose track of its instructions, build on unsupport
 
 ## The solution
 
-`TrajectoryJudge` reviews the run's recent trajectory with a second model on a cadence: every `every` model requests, the most recent `window` tokens of the conversation (user messages, assistant messages, tool calls, and tool results, rendered as a JSON transcript) go to the judge model for evaluation. Outside durable execution, the evaluation runs concurrently with the agent, so the run is never blocked waiting on a judge.
+`TrajectoryJudge` reviews the run's recent trajectory with a second model on a cadence: every `every` model requests, the most recent `window` tokens of the conversation (user messages, assistant messages, tool calls, and tool results, as one `<conversation_entry>` element per part rendered by [`render_history_as_data`](../capabilities/custom.md#handing-a-conversation-to-another-model)) go to the judge model for evaluation. Outside durable execution, the evaluation runs concurrently with the agent, so the run is never blocked waiting on a judge.
 
 The judge delivers exactly one verdict per evaluation, as its output type:
 
 - `AllGood`: the run is on track; nothing happens.
 - `Steer(message=...)`: the run needs correction. The message is enqueued into the running conversation ([`RunContext.enqueue`][pydantic_ai.tools.RunContext.enqueue]) and delivered on the next model request, attributed to the judge (see [How steering is framed](#how-steering-is-framed)).
 
-    The steering stays in the conversation (the default `scope='conversation'`), so the correction keeps applying on later requests. Later evaluations show earlier steering to the judge, so it can tell whether the agent followed it. To observe steering, use `on_verdict` (see [Telemetry](#telemetry)).
+    The steering stays in the conversation (the default `scope='conversation'`), so the correction keeps applying on later requests. Later evaluations show earlier steering to the judge as its own data, a `role="data"` element of kind `trajectory_judge.feedback` that names the judge, never as the user's words, so it can tell whether the agent followed it. To observe steering, use `on_verdict` (see [Telemetry](#telemetry)).
 
 Steering is the judge's output, not a tool it calls, so each evaluation ends in exactly one verdict.
 
@@ -89,8 +87,8 @@ There's no option to raise a kind's authority. A capability's own `authority` (s
 ## Cadence and window
 
 - `every` counts model requests within the run; the judge evaluates on each multiple.
-- `window` bounds what each evaluation sees: the transcript is clamped to its most recent `window` tokens (estimated at ~4 characters per token), so per-evaluation cost stays bounded no matter how long the run gets. When the transcript is longer than that, the request that started the current run (its user prompts before the agent's first response, or on a sub-agent its task, as a `delegating agent:` line) is kept at the top, truncated to half the window if it is longer, and the rest of the window holds the most recent trajectory. The judge can then compare the latest work against what was asked even after large tool results. Earlier runs passed as `message_history` are included ahead of it while they fit, and are the first to be dropped.
-- The transcript is the judge's own record of the run, kept on every model request as the request hooks left it. History that compaction or a `prune_tool_result` call rewrites after that request still reaches the judge as it was, and a compaction summary shows as a `compaction` entry.
+- `window` bounds what each evaluation sees: the transcript is clamped to its most recent `window` tokens (estimated at ~4 characters per token), so per-evaluation cost stays bounded no matter how long the run gets. When the transcript is longer than that, the request that started the current run (its requests before the agent's first response, which on a sub-agent include its task as a `data` element with `origin="delegating agent"`; for a run resumed with deferred tool results, the request of the run it continues) is kept whole at the top, and the rest of the window holds the most recent elements, with a `role="elided"` element where some were left out. The newest element that doesn't fit whole is cut from its start inside its own element, with a `truncated` attribute. A request too long to leave room for the most recent activity is cut to half the window. The judge can then compare the latest work against what was asked even after large tool results. Earlier runs passed as `message_history` are included ahead of it while they fit, and are the first to be dropped.
+- The transcript is the judge's own record of the run, kept on every model request as the request hooks left it. History that compaction or a `prune_tool_result` call rewrites after that request still reaches the judge as it was, and a compaction summary shows as a `summary` element.
 - At most one evaluation per judge is in flight at a time. A cadence tick that finds the previous evaluation still running is skipped, so a slow judge falls behind rather than piling up concurrent calls.
 - Each evaluation is in-flight work the run owns ([`ctx.in_flight`](../capabilities/custom.md#in-flight-work)), cancelled if still running when the run ends: its steering would have nowhere to go.
 

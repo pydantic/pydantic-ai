@@ -2099,5 +2099,7 @@ async def test_tool_guardrail_plugin_blocks_stock_shell_alongside_permissions(
     assert len(returns) == 1
     if expects_run:
         assert 'safe-marker' in returns[0]
+    elif code_mode:
+        assert returns[0].endswith("RuntimeError: Tool 'shell' call denied: Blocked by shell_gate.")
     else:
         assert returns[0] == 'Blocked by shell_gate.'

@@ -4,8 +4,9 @@ Not VCR tests: they drive local shell and session batching with `FunctionModel` 
 """
 
 import sqlite3
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
 from typing import TypeGuard
@@ -17,14 +18,16 @@ from pydantic import BaseModel
 from rich.console import Console
 from rich.text import Text
 
-from pydantic_ai import Agent, DeferredToolRequests, RunContext
-from pydantic_ai.capabilities import CombinedCapability
+from pydantic_ai import Agent, AgentStreamEvent, DeferredToolRequests, RunContext, SkipModelRequest
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    PartStartEvent,
+    TextPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
@@ -43,7 +46,12 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.interrupt_note import INTERRUPT_NOTE, InterruptNotePart, with_interrupt_note
 from pydantic_ai_pax.runtime.pending_deferred import PendingDeferredStore
-from pydantic_ai_pax.runtime.session import UNKNOWN_OUTCOME_TOOL_RETURN, Session
+from pydantic_ai_pax.runtime.session import (
+    UNKNOWN_OUTCOME_TOOL_RETURN,
+    Session,
+    latest_workspace_ref,
+    local_workspace_provider,
+)
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
@@ -1199,6 +1207,142 @@ async def test_batched_prompt_over_pending_deferred_requests_screened_by_input_g
     assert 'FORBIDDEN_DEFERRED' in screened[0]
     assert 'third ok' in screened[0]
     assert model_called is parallel
+
+
+def _blocks_after_the_stream() -> Agent[None, str]:
+    """An agent whose parallel input guard blocks only once its stream handler has received the whole response.
+
+    The run then raises the guard's refusal instead of ending with it, as the handler may have acted on the
+    response. The end of the event stream releases the guard, so the order is fixed rather than raced.
+    """
+    received = anyio.Event()
+
+    @dataclass
+    class ReleaseAtStreamEnd(AbstractCapability[None]):
+        async def wrap_run_event_stream(
+            self, ctx: RunContext[None], *, stream: AsyncIterable[AgentStreamEvent]
+        ) -> AsyncIterable[AgentStreamEvent]:
+            streamed = False
+            async for event in stream:
+                streamed = streamed or isinstance(event, PartStartEvent)
+                yield event
+            # Not after the stream of the deferred tool results a resumed run handles first.
+            if streamed:
+                received.set()
+
+    async def guard(prompt: str) -> GuardrailResult:
+        await received.wait()
+        return GuardrailResult.block('blocked after the stream')
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'should not answer'
+
+    agent = Agent(
+        FunctionModel(stream_function=stream),
+        deps_type=type(None),
+        capabilities=[InputGuardrail(guard=guard, parallel=True), ReleaseAtStreamEnd()],
+    )
+
+    @agent.tool_plain
+    def danger(cmd: str) -> str:
+        return cmd  # pragma: no cover
+
+    return agent
+
+
+@pytest.mark.parametrize('pending', [False, True], ids=['plain', 'over-pending-deferred'])
+async def test_a_parallel_input_guardrail_block_after_the_response_streamed_keeps_its_refusal(
+    tmp_path: Path, pending: bool
+) -> None:
+    """The turn fails with the refusal, and its history ends with it, as when the block comes first.
+
+    The refusal names the workspace the history last worked in, so the next turn continues there.
+    """
+    agent = _blocks_after_the_stream()
+    if pending:
+        session = await _session_with_pending_deferred(tmp_path, agent)
+    else:
+        store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+        workspace = WorkspaceRef(provider=local_workspace_provider(), id=str(tmp_path))
+        earlier: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('earlier')]),
+            ModelResponse(parts=[TextPart('ready')], workspace_ref=workspace),
+        ]
+        summary = ConversationSummary(workspace=str(tmp_path), title='earlier', outcome='completed', run_id='run-0')
+        await store.save(summary=summary, messages=earlier)
+        session = Session(agent, deps=None, conversations=store, workspace=tmp_path)
+        await session.resume(summary.id, unattended=True)
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(SkipModelRequest):
+        await session.prompt('FORBIDDEN')
+
+    request, last = session.messages[-2:]
+    assert isinstance(request, ModelRequest)
+    assert 'FORBIDDEN' in repr(request.parts)
+    assert isinstance(last, ModelResponse)
+    assert last.text == 'blocked after the stream'
+    # The latest response before it: the saved one, or the paused one the resumed run records its workspace on.
+    worked_in = latest_workspace_ref(session.messages[:-1])
+    assert worked_in is not None
+    assert last.workspace_ref == worked_in
+    assert last.model_id is not None
+    assert 'should not answer' not in repr(session.messages)
+    assert session.summary.outcome == 'failed'
+    assert session.conversations is not None
+    saved = await session.conversations.get(conversation_id=session.summary.id)
+    assert isinstance(saved_last := saved.messages[-1], ModelResponse)
+    assert saved_last.text == 'blocked after the stream'
+
+
+async def test_a_skip_a_tool_raises_fails_the_turn_without_keeping_its_response(tmp_path: Path) -> None:
+    """A skip that didn't end the request, like a sub-agent's refusal a tool lets through, isn't this turn's answer.
+
+    The turn fails as with any other error: the history ends on the tool call's result, not on the skip's response,
+    and the shell reports the error instead of a refusal.
+    """
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='delegate', json_args='{}', tool_call_id='call-1')}
+
+    agent = Agent(FunctionModel(stream_function=stream))
+
+    @agent.tool_plain
+    def delegate() -> str:
+        raise SkipModelRequest(ModelResponse(parts=[TextPart('a sub-agent refused')]))
+
+    transcript = StringIO()
+    shell = _shell(agent, tmp_path, transcript)
+
+    async with shell.process:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            ended = await shell.run_turn(TurnStart(text='go'))
+
+    assert ended.outcome == 'failed'
+    assert isinstance(ended.error, SkipModelRequest)
+    assert 'a sub-agent refused' not in repr(shell.session.messages)
+    output = transcript.getvalue()
+    assert 'SkipModelRequest: ' in output
+    assert 'Refused:' not in output
+
+
+async def test_a_parallel_input_guardrail_block_after_the_response_streamed_shows_its_refusal(tmp_path: Path) -> None:
+    """The shell replaces the answer it streamed with the refusal the history keeps, not a bare exception name."""
+    transcript = StringIO()
+    shell = _shell(_blocks_after_the_stream(), tmp_path, transcript)
+
+    async with shell.process:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            ended = await shell.run_turn(TurnStart(text='FORBIDDEN'))
+
+    assert ended.outcome == 'failed'
+    assert isinstance(ended.error, SkipModelRequest)
+    output = transcript.getvalue()
+    assert 'Refused: blocked after the stream' in output
+    assert 'The streamed response above was discarded; the conversation keeps this refusal instead.' in output
+    assert 'GuardedInputRefusal' not in output
+    last = shell.session.messages[-1]
+    assert isinstance(last, ModelResponse)
+    assert last.text == 'blocked after the stream'
 
 
 async def test_session_prompt_with_none_text_and_extra_prompts_delivers_and_screens_all_entries() -> None:

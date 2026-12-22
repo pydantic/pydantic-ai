@@ -35,6 +35,9 @@ from termflow.syntax import LANGUAGE_ALIASES
 from pydantic_ai import (
     AgentStreamEvent,
     CapabilityEvent,
+    CompactionEndEvent,
+    CompactionPart,
+    CompactionStartEvent,
     EnqueuedMessagesEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
@@ -46,6 +49,7 @@ from pydantic_ai import (
     ThinkingPart,
     ThinkingPartDelta,
 )
+from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.peers import PeerMessagePart
 from pydantic_ai_harness.sub_agents import TaskOutputPart
 from pydantic_ai_pax.config import ToolCallDisplay
@@ -54,6 +58,14 @@ from pydantic_ai_pax.ui.prompt.prompt_selection import trim_url
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import DROP, PREVIEW, MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.compaction import (
+    CompactionNotice,
+    compaction_end_label,
+    compaction_part_label,
+    compaction_start_label,
+    compaction_summary,
+    is_effective_compaction,
+)
 from pydantic_ai_pax.ui.rendering.explored_group import ExploredGroup
 from pydantic_ai_pax.ui.rendering.grep_output import GrepOutput
 from pydantic_ai_pax.ui.rendering.markdown_table import table_lines
@@ -62,6 +74,8 @@ from pydantic_ai_pax.ui.rendering.task_reports import print_task_report
 from pydantic_ai_pax.ui.rendering.tool_group import ToolCallGroup
 from pydantic_ai_pax.ui.rendering.tool_output import (
     PROSE,
+    BackgroundCompletionInfo,
+    BackgroundCompletionLookup,
     ColorSystemName,
     ToolOutput,
     color_system,
@@ -502,6 +516,8 @@ class StreamRenderer:
         tool_calls: ToolCallDisplay = 'detailed',
         renderers: Sequence[Callable[[AgentStreamEvent], RenderableType | None]] = (),
         smooth: bool = True,
+        is_background_handoff: Callable[[str], bool] | None = None,
+        background_completion: BackgroundCompletionLookup | None = None,
     ) -> None:
         """`smooth=False` writes each part at once, for history that has already streamed."""
         self.console = console
@@ -510,12 +526,19 @@ class StreamRenderer:
         self._sandbox_calls = SandboxCallOrder()
         self.show_tool_output = show_tool_output
         self.tool_arg_chars = tool_arg_chars
+        self._live_handoff = is_background_handoff
+        self._replayed_handoffs: set[str] = set()
+        self._background_completion = background_completion
         self._tool_output = ToolOutput(
-            console, shell_lines=shell_lines, show_output=show_tool_output, tool_calls=tool_calls
+            console,
+            shell_lines=shell_lines,
+            show_output=show_tool_output,
+            tool_calls=tool_calls,
         )
         self._grep_output = GrepOutput(self._tool_output, lines=grep_lines, show_output=show_tool_output)
         self._group = ToolCallGroup(console, colors=color_system(console)) if tool_calls == 'grouped' else None
         self._explored = ExploredGroup(self._tool_output)
+        self._compaction = CompactionNotice()
         self._delegations: set[str] = set()
         """Delegation calls in flight, whose outcome the task row already shows."""
         self.smooth_seconds = smooth_seconds
@@ -563,6 +586,8 @@ class StreamRenderer:
             return
         if isinstance(event, CapabilityEvent) and await self._render_capability(event):
             return
+        if await self._render_compaction_event(event):
+            return
         event = native_stream_event(event) or event
         match event:
             case PartStartEvent() if isinstance(event.part, (TextPart, ThinkingPart)):
@@ -582,18 +607,78 @@ class StreamRenderer:
             case _:
                 pass
 
+    async def _render_compaction_event(self, event: AgentStreamEvent) -> bool:
+        """Render compaction lifecycle events and provider-streamed `CompactionPart` endings."""
+        match event:
+            case CompactionStartEvent():
+                if not event.cancelled:
+                    await self._start_compaction(compaction_start_label(event))
+                return True
+            case CompactionEndEvent():
+                await self._finish_compaction(
+                    label=compaction_end_label(event), summary=compaction_summary(event.record.part)
+                )
+                return True
+            case PartEndEvent() if isinstance(event.part, CompactionPart):
+                if is_effective_compaction(event.part):
+                    await self.render_compaction_part(event.part)
+                return True
+            case _:
+                return False
+
+    async def _prepare_standalone_block(self) -> None:
+        """Flush open output before a standalone transcript block, keeping an active compaction notice."""
+        await self._drain()
+        self._close_group()
+
+    async def _start_compaction(self, label: str) -> None:
+        await self._prepare_standalone_block()
+        self.stop_loading()
+        self._compaction.start(self.console, label=label, render_markdown=render_markdown)
+
+    async def _finish_compaction(self, *, label: str, summary: str) -> None:
+        await self._prepare_standalone_block()
+        self.stop_loading()
+        self._compaction.finish(self.console, label=label, summary=summary, render_markdown=render_markdown)
+
+    async def render_compaction_part(self, part: CompactionPart) -> None:
+        """Render a saved or provider-streamed `CompactionPart` as a collapsible marker."""
+        await self._finish_compaction(label=compaction_part_label(part), summary=compaction_summary(part))
+
     async def _render_enqueued_messages(self, event: EnqueuedMessagesEvent) -> None:
-        """Print a row for each peer message or background task report `event` delivered."""
+        """Print a row for each peer message, settled background tool result or background task report `event` delivered."""
         for message in event.messages:
             for part in message.parts:
                 if isinstance(part, PeerMessagePart):
                     await self.print_renderable(peer_message_row(part))
+                elif isinstance(part, BackgroundToolResultPart):
+                    info = (
+                        self._background_completion(event.enqueue_id)
+                        if self._background_completion is not None
+                        else None
+                    )
+                    await self.render_background_completion(part, info=info)
                 elif isinstance(part, TaskOutputPart):
                     await self.render_task_report(part)
 
-    async def _prepare_standalone_block(self) -> None:
-        """Flush open output before a standalone transcript block."""
-        await self.finish()
+    async def render_background_completion(
+        self, part: BackgroundToolResultPart, *, info: BackgroundCompletionInfo | None = None
+    ) -> None:
+        """Render a delivered or replayed background tool result."""
+        await self._prepare_standalone_block()
+        self.stop_loading()
+        self._tool_output.render_background_completion(part, info)
+
+    def replay_background_handoff(self, tool_call_id: str) -> None:
+        """Show the next result for `tool_call_id` as a background handoff, for a restored conversation."""
+        self._replayed_handoffs.add(tool_call_id)
+
+    def _is_background_handoff(self, tool_call_id: str) -> bool:
+        """Consume a replayed or live handoff for `tool_call_id`, returning whether this result is one."""
+        if tool_call_id in self._replayed_handoffs:
+            self._replayed_handoffs.discard(tool_call_id)
+            return True
+        return self._live_handoff is not None and self._live_handoff(tool_call_id)
 
     async def render_task_report(self, part: TaskOutputPart) -> None:
         """Render a delivered or replayed background task report."""
@@ -613,6 +698,7 @@ class StreamRenderer:
 
     async def _stream_part(self, index: int, part: TextPart | ThinkingPart) -> None:
         """Start streaming a text or thinking part, unless it is reasoning the user hid."""
+        self._compaction.cancel()
         await self._drain()
         self.stop_loading()
         thinking = isinstance(part, ThinkingPart)
@@ -652,6 +738,7 @@ class StreamRenderer:
         return True
 
     async def _render_tool(self, event: FunctionToolCallEvent | FunctionToolResultEvent) -> None:
+        self._compaction.cancel()
         await self._drain()
         self.stop_loading()
         self._render_tool_event(event)
@@ -668,6 +755,14 @@ class StreamRenderer:
         """A grouped style counts calls only; otherwise a failure gets its row, after the explored group it ends."""
         delegated = event.part.tool_call_id in self._delegations
         self._delegations.discard(event.part.tool_call_id)
+        if self._is_background_handoff(event.part.tool_call_id):
+            self._explored.close()
+            if self._group is not None:
+                self._group.close()
+            self._grep_output.discard(event.part.tool_call_id)
+            self._tool_output.render_background_handoff(event.part.tool_call_id, name=event.part.tool_name)
+            self._tool_output.discard_call(event.part.tool_call_id)
+            return
         if event.part.outcome != 'success':
             self._explored.close()
         if self._group is None and not delegated and not self._grep_output.render(event):
@@ -694,6 +789,7 @@ class StreamRenderer:
 
     async def print_renderable(self, renderable: RenderableType) -> None:
         """Finish open output and print a standalone renderable followed by a blank line."""
+        self._compaction.cancel()
         await self.finish()
         self.stop_loading()
         self.console.print(renderable)
@@ -815,6 +911,7 @@ class StreamRenderer:
 
     async def finish(self) -> None:
         """Drain rendered Markdown and end any tool-call group before a plugin rendering, a widget, or the prompt appears."""
+        self._compaction.cancel()
         await self._drain()
         self._close_group()
 
@@ -851,6 +948,7 @@ class StreamRenderer:
 
     async def abort(self) -> None:
         """Discard pending output on cancellation and let the drainer terminate."""
+        self._compaction.cancel()
         self._tool_output.abort()
         self._close_group()
         if self._block is not None:

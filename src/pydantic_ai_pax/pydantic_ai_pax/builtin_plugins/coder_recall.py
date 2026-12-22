@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import anyio
 from anyio import to_thread
 
 from pydantic_ai.capabilities import AgentCapability, Capability
@@ -32,6 +33,7 @@ from pydantic_ai_harness.conversation_search._toolset import (
     DEFAULT_BM25_B,
     DEFAULT_BM25_K1,
     DEFAULT_MAX_SCANNED_MESSAGES,
+    SEARCH_DEADLINE_SECONDS,
     newest_sections,
     rank_windows,
 )
@@ -42,6 +44,11 @@ from pydantic_ai_pax.runtime.imported_sessions import held_with
 from pydantic_ai_pax.runtime.search_index import SearchIndex
 from pydantic_ai_pax.runtime.session import SessionStepStore
 from pydantic_ai_pax.runtime.workspace_trust import RepositoryGitDirs, TrustScope, repository_git_dirs, trust_scope
+
+_SCAN_SECONDS = SEARCH_DEADLINE_SECONDS / 2
+"""How long a scan loads runs before it ranks what it has, so a search of a large store answers (#18335).
+
+Half the tool's own deadline, which would otherwise end the search with no answer, so ranking has time left."""
 
 _SCAN_LIMIT = 5000
 """Maximum saved sessions read from the conversation store before scoping to the current repository."""
@@ -408,19 +415,29 @@ async def _scan(
     limit: int,
     context_lines: int,
 ) -> HistoryMatches:
-    """What `ConversationSearch` finds over `source` itself: BM25 over the newest in-scope messages."""
-    runs = await source.list_runs()
-    runs = [
-        run
-        for run in runs
-        if (conversation_id is None or run.conversation_id == conversation_id)
-        and (run_id is None or run.run_id == run_id)
-    ]
+    """What `ConversationSearch` finds over `source` itself: BM25 over the newest in-scope messages.
+
+    Loading stops after `_SCAN_SECONDS`, newest runs first, and what it loaded is ranked: the result then says
+    older messages were not searched, rather than the search running for as long as a large store takes to read.
+    """
+    fetched: list[tuple[RunRecord, list[ModelMessage]]] = []
+    complete = False
+    with anyio.move_on_after(_SCAN_SECONDS):
+        runs = [
+            run
+            for run in await source.list_runs()
+            if (conversation_id is None or run.conversation_id == conversation_id)
+            and (run_id is None or run.run_id == run_id)
+        ]
+        # `list_runs` returns runs oldest first.
+        for run in reversed(runs):
+            fetched.append((run, await source.run_history(run_id=run.run_id)))
+        complete = True
     loaded: list[tuple[str, list[ModelMessage], int]] = []
     owners: dict[str, RunRecord] = {}
     seen: set[str] = set()
-    for run in runs:
-        messages = await source.run_history(run_id=run.run_id)
+    # Oldest first, so history a later run inherits counts as the earlier run's.
+    for run, messages in reversed(fetched):
         inherited = inherited_count([[*part_hashes(message), *delta_keys(message)] for message in messages], seen)
         if messages := messages[inherited:]:
             loaded.append((run.run_id, messages, inherited))
@@ -444,7 +461,7 @@ async def _scan(
             for section, window, _, _ in windows
         ),
         searched_messages=sum(len(section.messages) for section in sections),
-        total_messages=total,
+        total_messages=total if complete else None,
     )
 
 

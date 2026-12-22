@@ -10,8 +10,6 @@ description: "Make Pydantic AI agents durable with Prefect, running model reques
 
 Import [`PrefectDurability`][pydantic_ai.durable_exec.prefect.PrefectDurability] and its supporting types from `pydantic_ai_harness.prefect`, and install the `pydantic-ai-harness[prefect]` extra. The code lives in `pydantic_ai.durable_exec.prefect` until Pydantic AI v3, when it moves to the harness. Both paths give the same objects, so imports from `pydantic_ai.durable_exec.prefect` keep working until v3, and switching between them doesn't change any recorded flow or task name. The deprecated `PrefectAgent`, `PrefectFunctionToolset`, and `PrefectMCPToolset` are not re-exported here; they stay importable from the core path until v3.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ## Durable Execution
 
 Prefect 3.0 brings [transactional semantics](https://www.prefect.io/blog/transactional-ml-pipelines-with-prefect-3-0) to your Python workflows: every task runs within a transaction that governs when and where its result record is persisted.
@@ -494,6 +492,9 @@ Prefect 3.0 provides built-in caching and transactional semantics. A task whose 
 
 !!! warning "`Tool` instance cache keys changed"
     A [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] now applies its `strict`, `include_return_schema`, `sequential=True` and `defer_loading=True` to the [`Tool`][pydantic_ai.tools.Tool] instances it holds, and model request and tool call tasks key on the tool definitions those values are part of. A flow retried across the upgrade re-executes the model requests and tool calls of runs holding such a tool, which can repeat their external effects, and under `defer_loading=True` the retried run hides those tools until tool search reveals them. Let in-flight flows holding such tools finish before upgrading. No manual cache deletion is required.
+
+!!! warning "Content item cache keys changed"
+    Task keys now include the type of a content item: a file item ([`ImageUrl`][pydantic_ai.messages.ImageUrl], [`AudioUrl`][pydantic_ai.messages.AudioUrl], [`VideoUrl`][pydantic_ai.messages.VideoUrl], [`DocumentUrl`][pydantic_ai.messages.DocumentUrl], [`BinaryContent`][pydantic_ai.messages.BinaryContent] or [`UploadedFile`][pydantic_ai.messages.UploadedFile]), a [`TextContent`][pydantic_ai.messages.TextContent] or [`StructuredContent`][pydantic_ai.messages.StructuredContent], or a [`CachePoint`][pydantic_ai.messages.CachePoint]. A dictionary with the same fields no longer shares its key. A task whose inputs hold such an item, directly or in the message history a model request or tool call task keys on, misses once after upgrading and runs again, which can repeat its external effects. Let in-flight flows with such inputs finish before upgrading. Other tasks keep their keys. No manual cache deletion is required.
 
 !!! warning "Streamed responses `ModelFallback` rejects"
     With [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] and a response handler in `fallback_on`, a streamed response the handlers reject now makes another attempt instead of being accepted, which runs another model request task. A flow retried across the upgrade that streams with such a `ModelFallback` can therefore run that task and end with another model's answer. Let in-flight flows that stream with such a `ModelFallback` finish before upgrading.

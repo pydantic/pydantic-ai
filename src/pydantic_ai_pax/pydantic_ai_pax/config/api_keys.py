@@ -222,6 +222,18 @@ class _SavedKeyRef(BaseModel):
     setup: str | None = None
 
 
+def referenced_key_name(raw: str) -> str | None:
+    """The `/keys` entry a saved credential's JSON references, or `None` for an inline token.
+
+    Raises `ValueError` when `raw` is not JSON.
+    """
+    data = json.loads(raw)
+    try:
+        return _SavedKeyRef.model_validate(data).token.name
+    except ValidationError:
+        return None
+
+
 @dataclass(frozen=True)
 class _KeyUser:
     label: str

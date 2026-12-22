@@ -18,6 +18,8 @@ from typing_extensions import deprecated
 from pydantic_ai import AgentStreamEvent, FunctionToolCallEvent, FunctionToolResultEvent, PartDeltaEvent, PartStartEvent
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
+    CompactionEndEvent,
+    CompactionStartEvent,
     ModelMessage,
     ModelResponse,
     ModelResponsePart,
@@ -280,6 +282,10 @@ class Status:
                 self._native_replacement = event.part.tool_call_id
             self._set_live_activity(f'running: {event.part.tool_name}')
         elif isinstance(event, FunctionToolResultEvent):
+            self._set_live_activity('working')
+        elif isinstance(event, CompactionStartEvent) and not event.cancelled:
+            self._set_live_activity('compacting')
+        elif isinstance(event, CompactionEndEvent):
             self._set_live_activity('working')
 
     def segments(self, frame: str = '') -> tuple[str, ...]:

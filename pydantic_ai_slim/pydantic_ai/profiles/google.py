@@ -11,6 +11,7 @@ from ..native_tools import WebSearchTool
 from . import ModelProfile, merge_profile
 
 if TYPE_CHECKING:
+    from ..messages import DocumentMediaType
     from ..realtime.google import GoogleRealtimeModelProfile
     from ..realtime.profiles import AsyncToolCallMode, RealtimeModelProfile
 
@@ -245,6 +246,16 @@ class GoogleModelProfile(ModelProfile, total=False):
     API. On Google Cloud (Vertex AI), Gemini 3.5 Flash-Lite, Gemini 3.6 Flash and newer, and the Gemini 3 image models
     reject them with a 400.
     """
+    google_ignores_sampling_params: bool
+    """Whether the model ignores `temperature`, `top_p` and `top_k` in its generation config.
+
+    Google documents these sampling parameters as deprecated and ignored for Gemini 3.5 Flash,
+    Gemini 3.5 Flash-Lite, Gemini 3.6 Flash, Gemini 3.7 Flash, Gemini 3.8 Flash and all Gemini 4
+    models, so `GoogleModel` and `GoogleInteractionsModel` omit them from the request instead of
+    sending values the service never applies. Earlier and unknown model names keep sending them.
+    On Google Cloud the Gemini 3.5 models keep sending them, as Google Cloud documents them ignored
+    only from Gemini 3.6 Flash on. Default: `False`.
+    """
 
     google_supports_batch_api: bool
     """Whether the endpoint serves the Gemini API's [Batch Mode](https://ai.google.dev/gemini-api/docs/batch-api).
@@ -383,7 +394,7 @@ recorded it only on Google's own APIs: `GoogleProvider` adds it for Gemini 3 and
 `_with_google_cloud_media_types` for Vertex AI. Gateways that reuse this profile keep it out.
 """
 
-_OFFICE_DOCUMENT_MEDIA_TYPES = frozenset(
+_OFFICE_DOCUMENT_MEDIA_TYPES: frozenset[DocumentMediaType] = frozenset(
     {
         'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -391,6 +402,67 @@ _OFFICE_DOCUMENT_MEDIA_TYPES = frozenset(
         'application/vnd.ms-excel',
     }
 )
+
+_GOOGLE_CLOUD_OFFICE_DOCUMENT_REJECTING_MODELS = ('gemini-3', 'gemini-4-argon')
+
+
+def _google_cloud_rejects_office_documents(model_name: str) -> bool:  # pyright: ignore[reportUnusedFunction]
+    """Whether Google Cloud rejects the Word and Excel documents that the Gemini API reads for the model.
+
+    Vertex AI answered Word and Excel files with a 400 for `gemini-3-flash-preview` through `GoogleModel`, and Word
+    files for `gemini-3.8-flash` over the Interactions API (`tests/models/test_file_format_support.py`). Google's
+    document understanding page says `gemini-4-argon`, Gemini 3 and Gemini 2.5 don't read Office files on Google
+    Cloud, while `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-4-neon` and `gemini-helium` do:
+    https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/document-understanding
+    Gemini 2.5 isn't listed: `google_model_profile` already leaves Word and Excel out for it on both APIs.
+    """
+    return model_name.rsplit('/', 1)[-1].startswith(_GOOGLE_CLOUD_OFFICE_DOCUMENT_REJECTING_MODELS)
+
+
+_SAMPLING_PARAM_IGNORING_MODEL_PREFIXES = (
+    'gemini-3.5-flash',
+    'gemini-3.6-flash',
+    'gemini-3.7-flash',
+    'gemini-3.8-flash',
+    'gemini-4',
+)
+"""Model name prefixes whose generation config Google documents as ignoring `temperature`, `top_p` and `top_k`.
+
+Google lists Gemini 3.5 Flash, Gemini 3.5 Flash-Lite, Gemini 3.6 Flash, Gemini 3.7 Flash, Gemini 3.8 Flash
+and all Gemini 4 models: <https://aistudio.google.com/docs/whats-new-gemini-3.6#sampling-parameter-deprecation>,
+also stated in the Gemini 3.8 migration checklist at
+<https://aistudio.google.com/docs/whats-new-gemini-3.8#migrate-to-gemini-3-8-flash>. The `gemini-3.5-flash`
+prefix covers both 3.5 Flash models. The list defaults to sending: any model name outside these prefixes
+keeps `temperature`, `top_p` and `top_k` in the request.
+"""
+
+
+def _set_google_ignores_sampling_params(profile: GoogleModelProfile, model_name: str) -> None:
+    """Set `google_ignores_sampling_params` on the profile when the model ignores `temperature`, `top_p`, and `top_k`."""
+    if model_name.rsplit('/', 1)[-1].startswith(_SAMPLING_PARAM_IGNORING_MODEL_PREFIXES):
+        profile['google_ignores_sampling_params'] = True
+
+
+_IGNORED_SAMPLING_PARAMS = frozenset({'temperature', 'top_p', 'top_k'})
+"""The sampling settings `google_ignores_sampling_params` models ignore, for both Google model classes."""
+
+
+_GOOGLE_CLOUD_SAMPLING_PARAM_SENDING_PREFIXES = ('gemini-3.5-flash',)
+"""Model prefixes that keep sending sampling parameters on Google Cloud, where Google does not document them ignored yet.
+
+Google Cloud documents custom sampling values as ignored only "for Gemini 3.6 Flash and later models", and says
+for Gemini 3.5 Flash only that `topK` is fixed at 64:
+<https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/content-generation-parameters>. The Gemini API
+documents the same models as ignoring them (see `_SAMPLING_PARAM_IGNORING_MODEL_PREFIXES`), so the route-specific
+default belongs in each model's `_instance_profile_defaults`, where a user's `profile=` still overrides it.
+"""
+
+
+def _with_google_cloud_sampling_params(profile: ModelProfile, model_name: str) -> ModelProfile:
+    """`profile` for Google Cloud, where the Gemini 3.5 models keep sending the sampling parameters (see the prefixes above)."""
+    if model_name.rsplit('/', 1)[-1].startswith(_GOOGLE_CLOUD_SAMPLING_PARAM_SENDING_PREFIXES):
+        return merge_profile(profile, GoogleModelProfile(google_ignores_sampling_params=False))
+    return profile
 
 
 def _thinks_by_default(
@@ -487,11 +559,12 @@ def google_model_profile(model_name: str) -> ModelProfile | None:
     if thinking_levels is not None:
         profile['google_thinking_levels'] = thinking_levels
     _set_gemini_file_input(profile, is_gemma=is_gemma, is_gemini_2_5=is_gemini_2_5)
+    _set_google_ignores_sampling_params(profile, model_name)
     return profile
 
 
 def _with_google_cloud_media_types(profile: ModelProfile) -> ModelProfile:
-    """`profile` with the image media types Vertex AI reads beyond the Gemini API: TIFF (checked live, 2026-11-04)."""
+    """`profile` with the TIFF images Vertex AI reads (checked live, 2026-11-04), which the Gemini API rejected."""
     if (image_media_types := profile.get('supported_image_media_types')) is None:
         return profile
     return merge_profile(profile, ModelProfile(supported_image_media_types=image_media_types | {'image/tiff'}))
@@ -500,7 +573,11 @@ def _with_google_cloud_media_types(profile: ModelProfile) -> ModelProfile:
 def google_cloud_model_profile(model_name: str) -> ModelProfile | None:
     """Get the model profile for a Google model served by Vertex AI."""
     profile = google_model_profile(model_name)
-    return None if profile is None else _with_google_cloud_media_types(profile)
+    return (
+        None
+        if profile is None
+        else _with_google_cloud_media_types(_with_google_cloud_sampling_params(profile, model_name))
+    )
 
 
 def _set_gemini_file_input(profile: ModelProfile, *, is_gemma: bool, is_gemini_2_5: bool) -> None:
@@ -516,6 +593,7 @@ def google_interactions_model_profile(model_name: str) -> GoogleModelProfile:
     """Profile overrides for Google's Interactions API, independent of GenerateContent."""
     profile = GoogleModelProfile(supports_tool_return_schema=False)
     model_name = model_name.rsplit('/', 1)[-1]
+    _set_google_ignores_sampling_params(profile, model_name)
     if model_name in _INTERACTIONS_SYSTEM_INPUT_MODELS:
         profile['supports_system_prompts_before_user_turn'] = True
     mime_types = next(
