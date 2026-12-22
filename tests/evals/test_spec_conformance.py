@@ -107,3 +107,18 @@ def test_evaluator_names_are_unique():
 
 def test_unwritable_entries_name_evaluators():
     assert KNOWN_UNWRITABLE.keys() <= EVALUATORS.keys()
+
+
+def test_dataset_schema_rejects_non_mapping_extra_body(schema: JsonSchema):
+    """`ModelSettings.extra_body` is typed `Mapping[str, object] | None`, so the published `Dataset` evaluator schema rejects a non-mapping value in a judge's `model_settings`."""
+
+    def with_extra_body(extra_body: JsonValue) -> dict[str, JsonValue]:
+        return {
+            'name': 'x',
+            'cases': [{'inputs': 'hello'}],
+            'evaluators': [{'LLMJudge': {'rubric': 'r', 'model_settings': {'extra_body': extra_body}}}],
+        }
+
+    assert schema_errors(schema, with_extra_body(['not-a-mapping']))
+    assert schema_errors(schema, with_extra_body({'key': 1})) == []
+    assert schema_errors(schema, with_extra_body(None)) == []
