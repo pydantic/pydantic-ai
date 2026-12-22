@@ -446,25 +446,33 @@ def _write_index(directory: Path, entries: dict[str, _IndexEntry]) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def _write_private(destination: Path, payload: bytes) -> os.stat_result:
+def _private_temporary(destination: Path) -> str:
+    """Create an empty temporary file for `destination` in its directory, readable by its owner only.
+
+    `mkstemp` creates it `0o600`, with a name no other writer can share.
+    """
+    descriptor, name = tempfile.mkstemp(dir=destination.parent, prefix=f'{destination.stem}.', suffix='.tmp')
+    os.close(descriptor)
+    return name
+
+
+async def _write_private(destination: Path, payload: bytes) -> os.stat_result:
     """Replace `destination` with `payload` atomically, readable by its owner only, and return the file's status.
 
     A task file holds the child run's whole history, so it is written `0o600`, like the index. It goes through a
-    temporary file of its own in the same directory, removed if the write fails, so processes sharing the directory
-    never rename each other's half-written file into place. The status is taken before the replace, so it is this
-    content's even if another process replaces the file next.
+    temporary file of its own in the same directory, removed if the write fails or is cancelled, so processes sharing
+    the directory never rename each other's half-written file into place. The status is taken before the replace,
+    so it is this content's even if another process replaces the file next.
     """
-    # `mkstemp` creates the file `0o600` and with a name no other writer can share.
-    descriptor, name = tempfile.mkstemp(dir=destination.parent, prefix=f'{destination.stem}.', suffix='.tmp')
-    temporary = Path(name)
+    temporary = anyio.Path(await to_thread.run_sync(_private_temporary, destination))
     try:
-        with os.fdopen(descriptor, 'wb') as file:
-            file.write(payload)
-        stat = temporary.stat()
-        temporary.replace(destination)
+        # Writing to the existing file keeps its `0o600` mode.
+        await temporary.write_bytes(payload)
+        stat = await temporary.stat()
+        await temporary.replace(destination)
     except BaseException:
-        with suppress(OSError):
-            temporary.unlink(missing_ok=True)
+        with anyio.CancelScope(shield=True), suppress(OSError):
+            await temporary.unlink(missing_ok=True)
         raise
     return stat
 
@@ -960,7 +968,7 @@ class DelegationTasks:
                     record.owner_pid = os.getpid() if record.status == 'running' else None
                     record.usage = _history_usage(record.messages) if record.status == 'finished' else None
                     payload = _ADAPTER.dump_json(record)
-                    stat = await to_thread.run_sync(_write_private, self.directory / f'{record.id}.json', payload)
+                    stat = await _write_private(self.directory / f'{record.id}.json', payload)
                     if record.status == 'finished':
                         entry = _IndexEntry.of(record, stat)
                         async with self._index_lock:
