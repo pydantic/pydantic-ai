@@ -1456,10 +1456,12 @@ class _RecordingEndpoint:
     calls: list[str]
     fail_release: bool
 
-    async def list_peers(self) -> Sequence[PeerInfo]:  # pragma: no cover - forwarded only to satisfy the protocol
+    # Forwarded only to satisfy the protocol.
+    async def list_peers(self) -> Sequence[PeerInfo]:  # pragma: no cover
         return await self.endpoint.list_peers()
 
-    async def send(  # pragma: no cover - forwarded only to satisfy the protocol
+    # Forwarded only to satisfy the protocol.
+    async def send(  # pragma: no cover
         self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
     ) -> PeerDelivery:
         return await self.endpoint.send(recipient, text, idempotency_key=idempotency_key, reply_to=reply_to)
@@ -1468,7 +1470,8 @@ class _RecordingEndpoint:
         self.calls.append('take')
         return await self.endpoint.take(run_id, read_key=read_key, limit=limit)
 
-    async def acknowledge(  # pragma: no cover - forwarded only to satisfy the protocol
+    # Forwarded only to satisfy the protocol.
+    async def acknowledge(  # pragma: no cover
         self, run_id: str, message_ids: Sequence[str], *, claim_token: str | None = None
     ) -> None:
         await self.endpoint.acknowledge(run_id, message_ids, claim_token=claim_token)
