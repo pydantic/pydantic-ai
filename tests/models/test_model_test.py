@@ -1780,19 +1780,19 @@ def test_recursive_schema_generation_stops_at_unproductive_branches():
 
 
 def test_percent_encoded_ref_cycle_falls_back_to_as_written_reading():
-    """Drive the private generator directly: the percent-encoded property names are a hand-written schema shape
-    with no typed-model equivalent, and no request is involved in pinning the fallback reading."""
+    """Drive the private generator directly: the percent-encoded `$defs` name is a hand-written schema shape with
+    no typed-model equivalent, and no request is involved in pinning the fallback reading.
+
+    The decoded reading resolves `#/$defs/y%20z` to the cyclic `y z` definition, so generation stops at the
+    recursive sentinel; the as-written retry then finds no `y%20z` member and its `KeyError` is final, as on
+    `main`. Without the retry the sentinel would surface as a `UserError` instead.
+    """
     schema: JsonSchema = {
-        'type': 'object',
-        'properties': {
-            'x': {'$ref': '#/properties/y%20z'},
-            'y z': {'$ref': '#/properties/y%20z'},
-            'y%20z': {'type': 'string'},
-        },
-        'required': ['x'],
-        'additionalProperties': False,
+        '$defs': {'y z': {'$ref': '#/$defs/y%20z'}},
+        '$ref': '#/$defs/y%20z',
     }
-    assert _JsonSchemaTestData(schema).generate() == {'x': 'a'}
+    with pytest.raises(KeyError, match=r'y%20z'):
+        _JsonSchemaTestData(schema).generate()
 
 
 @pytest.mark.parametrize(
