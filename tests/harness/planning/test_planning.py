@@ -1486,8 +1486,8 @@ class TestPlanState:
         assert len(second_run) == 3
 
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
-    async def test_plan_is_stated_again_after_clear_tool_results_and_a_compaction(self) -> None:
-        """Clearing tool results doesn't touch the plan; a compaction that drops it gets it stated again."""
+    async def test_clearing_tool_results_leaves_the_plan_statements_alone(self) -> None:
+        """Clearing the plan tools' results neither drops nor repeats the plan, which isn't in them."""
         captured: list[list[ModelMessage]] = []
         agent: Agent[None, str] = Agent(
             _tool_loop_model(captured),
