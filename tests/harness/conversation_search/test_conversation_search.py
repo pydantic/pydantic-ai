@@ -1547,7 +1547,7 @@ Found 1 match(es) for 'DELTATAIL' in 1 persisted messages:
         rendered = await _search(SnapshotHistorySource(store), '1')
         assert 'No matches' in rendered
 
-    async def test_unrenderable_message_gets_placeholder_and_stays_unindexed(self) -> None:
+    async def test_a_thinking_only_message_contributes_no_element_and_stays_unindexed(self) -> None:
         store = InMemoryStepStore()
         thinking = ModelResponse(parts=[ThinkingPart(content='private reasoning')])
         await _seed_run(store, 'r1', [_user('the needle target'), thinking, _user('after')])
@@ -2034,6 +2034,17 @@ class TestCapabilityPartsAreSearchable:
             'the QUOKKA figures are in</recalled_entry>'
         ) in rendered
         assert 'role="user" step="0" authority="user">the QUOKKA' not in rendered
+
+    async def test_user_channel_text_a_capability_added_is_recalled_as_its_data(self) -> None:
+        """Text a capability tagged with its origin is found, and shown as that capability's data, not the user's."""
+        origin = 'pydantic-ai-harness.subagents.report.v1'
+        report = UserPromptPart(content=[TextContent('the QUOKKA report is in', metadata={'origin': origin})])
+        history: list[ModelMessage] = [_user('start the report'), ModelRequest(parts=[report])]
+        rendered = await _search(_StubSource({'r1': history}), 'QUOKKA', context_lines=0)
+        assert rendered.endswith(
+            f'<recalled_entry role="data" step="0" authority="none" origin="{origin}">'
+            'the QUOKKA report is in</recalled_entry>'
+        )
 
     async def test_a_request_scoped_capability_part_is_not_indexed(self) -> None:
         """A request-scoped part applied to its own request only, so it is not conversation."""
