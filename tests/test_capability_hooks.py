@@ -23,6 +23,7 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import ModelResponseOrigin, ModelSelectionContext, RetryFeedbackPart, UsageLimitUnavailableWarning
+from pydantic_ai._agent_graph import CallToolsNode, ModelRequestNode
 from pydantic_ai._run_context import RunContext
 from pydantic_ai.agent import Agent, capture_run_messages
 from pydantic_ai.capabilities import (
@@ -3093,7 +3094,6 @@ class TestNodeRunHooks:
 
     @pytest.mark.parametrize('streaming', [False, True])
     async def test_after_node_run_hook_returns_none_raises_user_error_naming_hook(self, streaming: bool):
-        from pydantic_ai._agent_graph import ModelRequestNode
 
         hooks = Hooks()
 
@@ -3130,7 +3130,6 @@ class TestNodeRunHooks:
 
     @pytest.mark.parametrize('streaming', [False, True])
     async def test_wrap_node_run_hook_returns_none_raises_user_error_naming_hook(self, streaming: bool):
-        from pydantic_ai._agent_graph import ModelRequestNode
 
         hooks = Hooks()
 
@@ -3348,7 +3347,6 @@ class TestRunErrorHooks:
             return None
 
         if streaming:
-            from pydantic_ai._agent_graph import CallToolsNode
 
             @hooks.on.node_run
             async def raise_after_model_stream(ctx: RunContext[Any], *, node: Any, handler: Any) -> Any:
