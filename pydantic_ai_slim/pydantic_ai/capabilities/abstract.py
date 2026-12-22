@@ -425,7 +425,11 @@ async def _compact_history_held(  # pyright: ignore[reportUnusedFunction]
         return await compact(ctx, request)
     snapshot = snapshot_messages(request.messages)
     result = await compact(ctx, request)
-    if result is not None:
+    if result is None:
+        # Declining commits nothing, but the messages it was given are the run's history objects, and the next
+        # capability is given them too: what it changed there in place, or added, is held as if it had compacted.
+        hold_added_messages(request.messages, snapshot, *held)
+    else:
         allowed = [result.part, *emptied_standing_statements(result.messages, snapshot)]
         hold_added_messages(result.messages, snapshot, *held, allowed=allowed)
     return result
