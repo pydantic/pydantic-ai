@@ -483,8 +483,12 @@ async def test_esc_while_a_turn_save_commits_keeps_the_conversation_saveable(
         workspace=tmp_path,
     )
     assert session.conversations is not None
+
+    async def turn() -> None:
+        await session.prompt('hello')
+
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        assert not await interrupts.run(session.prompt('hello'))
+        assert not await interrupts.run(turn())
     assert 'Could not save cancelled turn' not in caplog.text
     loaded = await session.conversations.get(conversation_id=session.summary.id)
     assert loaded.summary.revision == session.summary.revision
