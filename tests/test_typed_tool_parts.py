@@ -60,7 +60,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import DEFAULT_OUTPUT_TOOL_NAME, is_output_tool_part
 from pydantic_ai.tool_manager import ToolManager
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolDenied
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolDenied, ToolPrepareFunc
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage
 
@@ -1012,12 +1012,7 @@ _FITTING_PERCENT_REF: dict[str, Any] = {
 }
 
 
-def _returns_escaped(sku: str) -> LookupResult:
-    """A return type whose `prepare` declares a schema naming its `$defs` entry through a `$ref` escape."""
-    return _lookup(sku)
-
-
-def _declaring_return_schema(return_schema: dict[str, Any]) -> Any:
+def _declaring_return_schema(return_schema: dict[str, Any]) -> ToolPrepareFunc[object]:
     """A `prepare` that swaps a tool's return schema for `return_schema`."""
 
     def prepare(ctx: RunContext[object], tool_def: ToolDefinition) -> ToolDefinition:
@@ -1034,15 +1029,15 @@ def _declaring_return_schema(return_schema: dict[str, Any]) -> Any:
         (_returns_maybe_stocked, None, "its return value's 'in_stock' field is not required"),
         (_returns_text_stock, None, "its return value's 'in_stock' field is of type string, not boolean"),
         (
-            _returns_escaped,
+            _lookup,
             _declaring_return_schema(_MISMATCHED_TILDE_REF),
             "its return value has no 'in_stock' field",
         ),
-        (_returns_escaped, _declaring_return_schema(_MISMATCHED_PERCENT_REF), 'it returns string, not object'),
+        (_lookup, _declaring_return_schema(_MISMATCHED_PERCENT_REF), 'it returns string, not object'),
     ],
 )
 async def test_a_run_refuses_a_tool_whose_return_type_does_not_fit_its_kind(
-    function: Any, prepare: Any, problem: str
+    function: Any, prepare: ToolPrepareFunc[object] | None, problem: str
 ) -> None:
     agent = Agent(TestModel(), tools=[Tool(function, name='lookup', tool_kind=lookup_kind, prepare=prepare)])
     with pytest.raises(UserError) as exc_info:
@@ -1083,10 +1078,12 @@ def _returns_tree(sku: str) -> _StockTree:
         (_returns_optional, None),
         (_returns_tool_return, None),
         (_returns_tree, None),
-        (_returns_escaped, _declaring_return_schema(_FITTING_PERCENT_REF)),
+        (_lookup, _declaring_return_schema(_FITTING_PERCENT_REF)),
     ],
 )
-async def test_return_types_that_fit_or_cannot_be_checked_are_accepted(function: Any, prepare: Any) -> None:
+async def test_return_types_that_fit_or_cannot_be_checked_are_accepted(
+    function: Any, prepare: ToolPrepareFunc[object] | None
+) -> None:
     agent = Agent(TestModel(), tools=[Tool(function, name='lookup', tool_kind=lookup_kind, prepare=prepare)])
     result = await agent.run('go')
     assert isinstance(result.all_messages()[2].parts[0], LookupReturnPart)
