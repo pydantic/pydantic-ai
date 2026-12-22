@@ -12,13 +12,13 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from hashlib import sha256
 from itertools import takewhile
-from typing import TYPE_CHECKING, Literal, TypeAlias
+from typing import TYPE_CHECKING, ClassVar, Literal, TypeAlias
 
 import anyio
 from opentelemetry.util.types import AttributeValue
 
 from pydantic_ai._utils import ScopedTask
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, WrapModelRequestHandler
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CapabilityState, WrapModelRequestHandler
 from pydantic_ai.exceptions import AgentRunError, ModelRetry
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -197,6 +197,27 @@ class _Step:
 
 
 @dataclass
+class _Record:
+    """What a run's model responses did, and how much of it reported loops used up."""
+
+    steps: list[_Step] = field(default_factory=list[_Step])
+    """What each of the run's model responses did, in order."""
+
+    results_pending: bool = False
+    """Whether the last recorded response's results are still to be read."""
+
+    counted_steps: int = 0
+    """How many of `steps` a reported loop already used up."""
+
+    offered_tool_names: set[str] = field(default_factory=set[str])
+    """Tool names offered by any model request in the run."""
+
+    reported_in_stream: bool = False
+    """Whether a loop was reported in the response being streamed, which then went on, so the response
+    `after_model_request` records next isn't counted again across responses."""
+
+
+@dataclass
 class _Part:
     """What one thinking part, text part or tool call's arguments in a response has had so far."""
 
@@ -331,24 +352,17 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
       request again.
     """
 
-    _steps: list[_Step] = field(default_factory=list[_Step], init=False, repr=False, compare=False)
-    """What each of this run's model responses did, in order."""
-
-    _results_pending: bool = field(default=False, init=False, repr=False, compare=False)
-    """Whether the last recorded response's results are still to be read."""
-
-    _counted_steps: int = field(default=0, init=False, repr=False, compare=False)
-    """How many of `_steps` a reported loop already used up."""
-
-    _offered_tool_names: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
-    """Tool names offered by any model request in this run."""
+    # Only hooks read and change it, in the run's own code, which a durable engine replays, so the default
+    # `tool_access='refuse'` keeps it out of every durable unit's payload.
+    _record: ClassVar[CapabilityState[_Record]] = CapabilityState(_Record)
 
     _streaming: _ResponseCheck | None = field(default=None, init=False, repr=False, compare=False)
-    """The checks on the response being streamed, while one is."""
+    """The checks on the response being streamed, while one is, on the instance `for_run` creates for the run.
 
-    _reported_in_stream: bool = field(default=False, init=False, repr=False, compare=False)
-    """Whether a loop was reported in the response being streamed, which then went on, so the response
-    `after_model_request` records next isn't counted again across responses."""
+    Not capability state: `wrap_run_event_stream` reads and changes it, and under durable execution that hook runs in
+    the model request's durable unit, which can't read capability state. It holds nothing there: a durable run's
+    responses are checked whole, in workflow code.
+    """
 
     def __post_init__(self) -> None:
         if self.window < 2:
@@ -385,7 +399,11 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
         return CapabilityOrdering(position='outermost')
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> DetectLoops[AgentDepsT]:
-        """Return a fresh instance, so runs don't share what they recorded."""
+        """Return a fresh instance, so runs don't share the response being streamed.
+
+        It also keeps a record for each registration of an instance registered more than once: what a run recorded is
+        per-run capability state, kept for each `for_run` copy apart from the others.
+        """
         return replace(self)
 
     async def after_model_request(
@@ -397,23 +415,25 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
             for tool_name, tool_call_id, fingerprint in _call_keys(response)
         )
         text = None if calls else ' '.join((response.text or '').split()).lower() or None
-        self._steps.append(_Step(timestamp=response.timestamp, calls=calls, text=text))
-        self._results_pending = True
-        if self._reported_in_stream:
-            self._counted_steps = len(self._steps)
+        record = self._record(ctx)
+        record.steps.append(_Step(timestamp=response.timestamp, calls=calls, text=text))
+        record.results_pending = True
+        if record.reported_in_stream:
+            record.counted_steps = len(record.steps)
         return response
 
     async def before_model_request(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         """Record the results of the previous response's tool calls, then act on the first loop found."""
-        self._offered_tool_names.update(ctx.tools)
-        if self._results_pending:
-            _record_results(self._steps[-1], request_context.messages)
-            self._results_pending = False
-        loop = self._detect(self._steps[self._counted_steps :])
+        record = self._record(ctx)
+        record.offered_tool_names.update(ctx.tools)
+        if record.results_pending:
+            _record_results(record.steps[-1], request_context.messages)
+            record.results_pending = False
+        loop = self._detect(record.steps[record.counted_steps :])
         if loop is not None:
-            self._counted_steps = len(self._steps)
+            record.counted_steps = len(record.steps)
             await self._act(ctx, loop)
         return request_context
 
@@ -452,12 +472,13 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
                 response = await self._watch_stream(ctx, check, request_context, handler)
             finally:
                 self._streaming = None
-                self._reported_in_stream = False
+                self._record(ctx).reported_in_stream = False
         else:
             response = await handler(request_context)
         if not check.streamed and (loops := await self._whole_response_loops(ctx, check, response)):
             # `after_model_request` already recorded the response; it isn't counted again across responses.
-            self._counted_steps = len(self._steps)
+            record = self._record(ctx)
+            record.counted_steps = len(record.steps)
             for loop in loops:
                 await self._act(ctx, loop, in_response=True)
         return response
@@ -492,7 +513,7 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
                     errors.append(error)
                     stop.cancel()
                     return
-                self._reported_in_stream = True
+                self._record(ctx).reported_in_stream = True
                 check.release(stopped=False)
 
         response: ModelResponse | None = None
@@ -766,7 +787,7 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
         action = self.action
         # The names come from the model's tool calls, so one the run never offered is model output: the full
         # list is content, and replaces the offered ones when content is recorded.
-        offered = tuple(name for name in loop.tool_names if name in self._offered_tool_names)
+        offered = tuple(name for name in loop.tool_names if name in self._record(ctx).offered_tool_names)
         # Hashes of short arguments, such as a user id, can be reversed by trying candidate values.
         content: dict[str, AttributeValue] = {
             'pydantic_ai.detect_loops.tool_names': loop.tool_names,

@@ -374,9 +374,9 @@ class LiveRuntime:
         """Enter `text` at the session's prompt, with `images` attached."""
         self._host.send_input(text, images=images)
 
-    def interrupt(self) -> bool:
-        """Cancel the session's running turn or command."""
-        return self._host.interrupt()
+    def interrupt(self, *, hold: bool = True) -> bool:
+        """Cancel the session's running turn or command; without `hold`, peer messages then start turns again."""
+        return self._host.interrupt(hold=hold)
 
     async def complete(self, text: str, /) -> list[Completion]:
         """What Tab offers at the session's prompt for `text`."""
