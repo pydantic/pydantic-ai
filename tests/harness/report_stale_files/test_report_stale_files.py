@@ -723,7 +723,10 @@ Changed:
         assert notice in _text(latest)
 
     def test_histories_with_the_old_notice_still_load(self) -> None:
-        with pytest.warns(HarnessDeprecationWarning, match='`StaleFilesPart` is no longer sent'):
+        with pytest.warns(
+            HarnessDeprecationWarning,
+            match=r"`StaleFilesPart` is no longer sent.*`StaleFilesState\.current\(messages, 'stale_files'\)`",
+        ):
             from pydantic_ai_harness.report_stale_files import StaleFilesPart as Deprecated
         assert Deprecated is StaleFilesPart
         with pytest.raises(AttributeError, match="has no attribute 'Missing'"):

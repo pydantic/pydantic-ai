@@ -362,7 +362,7 @@ def coder_capabilities(**settings: JsonValue) -> list[AgentCapability[None]]:
 
 
 def notices(messages: list[ModelMessage]) -> list[list[str | None]]:
-    """The stale-file notices each model request carried, one list per request."""
+    """The stale-file statements each model request carried, one list per request: `None` for a withdrawal."""
     requests: list[list[str | None]] = [[]]
     for message in messages:
         if isinstance(message, ModelResponse):
