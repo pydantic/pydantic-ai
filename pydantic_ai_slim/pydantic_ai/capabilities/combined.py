@@ -2175,12 +2175,13 @@ def _overrides_hook(capability: AbstractCapability[Any], hook: _RunHook) -> bool
 class _ErrorHookEdits:
     """The request's messages and the run's history before a capability below `'operator'` ran `on_model_request_error`.
 
-    The next attempt starts from the messages and parts the request's messages hold, a request-only one included, so
-    what the hook changes in them is sent if it, or a capability that runs after it, raises `RetryModelRequest`.
+    The request's messages are this attempt's copy, merged and rendered for the model, but they share their parts with
+    the messages every attempt starts from, a request-only one included. So a part the hook changes in place is sent
+    again if it, or a capability that runs after it, raises `RetryModelRequest`, and it's held in both.
     """
 
-    request_context: ModelRequestContext
-    snapshot: MessagesSnapshot
+    # The request's messages and the messages every attempt starts from, each with what it said before the hook ran.
+    snapshots: list[tuple[list[ModelMessage], MessagesSnapshot]]
     history: _RunHistory
 
     @classmethod
@@ -2190,13 +2191,18 @@ class _ErrorHookEdits:
         """The request's messages and `cap_ctx`'s history, for a capability `held` below `'operator'`, or `None`."""
         if held is None:
             return None
-        return cls(request_context, snapshot_messages(request_context.messages), _RunHistory.of(cap_ctx, held))
+        messages = request_context.messages
+        # Each message once: one the model's preparation left as it was is in both, and holding it twice re-holds it.
+        sent = {id(message) for message in messages}
+        attempt = request_context._attempt_messages  # pyright: ignore[reportPrivateUsage]
+        lists = [messages, [message for message in attempt if id(message) not in sent]]
+        return cls([(each, snapshot_messages(each)) for each in lists], _RunHistory.of(cap_ctx, held))
 
     def hold_added(self) -> None:
         """Hold what the hook added to the request's messages or the run's history, or changed in them in place."""
-        messages = self.request_context.messages
-        hold_added_messages(messages, self.snapshot, *self.history.held)
-        self.history.hold_added(messages)
+        for messages, snapshot in self.snapshots:
+            hold_added_messages(messages, snapshot, *self.history.held)
+        self.history.hold_added([message for messages, _ in self.snapshots for message in messages])
 
 
 def _hold_added_to(history: _RunHistory | _ErrorHookEdits | None) -> None:
