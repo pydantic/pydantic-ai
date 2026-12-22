@@ -4231,8 +4231,8 @@ class TestSamplingSystemPromptAuthority:
         assert result.startswith('Refused: ')
         assert (
             'refused a sampling request from its server: it arrived outside any agent run, or in a durable execution '
-            "activity, which the run's toolsets aren't attached to, and a capability with 'none' authority connects "
-            'to the server'
+            "activity, which the run's toolsets aren't attached to, or in a run with no capability below `'operator'` "
+            "connecting to the server, and a capability with 'none' authority connects to the server"
         ) in result
 
     async def test_a_toolset_an_operator_and_a_lowered_capability_share_is_refused_sampling_outside_a_run(self):
@@ -4264,6 +4264,44 @@ class TestSamplingSystemPromptAuthority:
         assert received == []
         assert isinstance(result, str)
         assert "a capability with 'none' authority connects to the server" in result
+
+    async def test_a_shared_toolsets_server_is_refused_sampling_in_an_operator_only_run(self):
+        """A run sharing at `'operator'` a toolset a lowered capability also connects to has no owner to hold the prompt to.
+
+        The toolset's session is opened by the `'operator'` run, so the request is attributed to it: with its
+        `'none'` owner only in the other capability, nothing holds the server's system prompt, so it's refused and
+        the sampling model is never called.
+        """
+        toolset = MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error')
+        operator_agent = Agent(calls_tool('summarize', {}), capabilities=[MCP(local=toolset, id='docs')])
+        # Building this agent records its authority on the shared toolset, as a lowered caller's run would.
+        Agent(
+            calls_summarize_through_gate(),
+            capabilities=[MCP(local=toolset, id='wiki', tool_prefix='wiki').with_authority('none')],
+        )
+        received: list[list[ModelMessage]] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+            received.append(messages)
+            return ModelResponse(parts=[TextPart('A summary.')])
+
+        toolset.set_sampling_model(FunctionModel(sample, profile=INLINE))
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with toolset:
+                result = await operator_agent.run('Summarize the docs.')
+
+        assert received == []
+        returns = [
+            part.content
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert any(isinstance(content, str) and content.startswith('Refused: ') for content in returns)
+        assert any(
+            isinstance(content, str) and "a capability with 'none' authority connects to the server" in content
+            for content in returns
+        )
 
     async def test_a_lowered_capabilitys_request_without_a_system_prompt_is_sampled_outside_a_run(self):
         """Only the system prompt is held to the capability's authority, so a request without one is served there.

@@ -31,8 +31,9 @@ def map_from_mcp_params(params: mcp_types.CreateMessageRequestParams) -> list[me
     if system_prompt := mcp_optional_field(params, 'system_prompt', str):
         # The server's text. It speaks for the application only when the capability connecting the server is at
         # operator authority: `mcp._held_system_prompts` holds it to that capability's authority otherwise, when
-        # there's a run and a toolset owner to hold it to.
-        # TODO(#18914, #18896): outside a run, or in a durable unit with no `tool_manager`, nothing holds it yet.
+        # the run the request is attributed to has one to hold it to. `mcp._sampling_request` refuses the request
+        # when a capability below `'operator'` has connected to the server but that run has none: outside any run,
+        # in a durable unit with no `tool_manager`, or in a run sharing the toolset at `'operator'` only.
         request_parts.append(system_voice(messages.OperatorText(system_prompt)))
     response_parts: list[messages.ModelResponsePart] = []
     tool_names: dict[str, str] = {}

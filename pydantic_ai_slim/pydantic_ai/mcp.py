@@ -997,8 +997,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     _calling_run_contexts: list[RunContext[object] | None] | None = None
     _warned_ambiguous_sampling_run: bool = False
     # The lowest authority of a capability below `'operator'` that has contributed this toolset, which only ever
-    # lowers. A sampling request served outside any run, or in a durable execution activity, can't find the capability
-    # to hold its system prompt to, so with this set it's refused (see `_sampling_request`).
+    # lowers. A sampling request attributed to a run with no capability below `'operator'` connecting to this
+    # toolset can't find one to hold its system prompt to, so with this set it's refused (see `_sampling_request`).
     _lowest_owner_authority: messages.Authority | None = None
     _client_options: _ClientOptions | None = None
     _auth_func: MCPAuthFunc[AgentDepsT] | None = None
@@ -2479,28 +2479,33 @@ def _sampling_request(
     run_context = get_current_run_context()
     if run_context is None and toolset is not None:
         run_context = toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
-    # Outside any run, or in a durable execution activity, whose run context has no `tool_manager`, there's no
-    # capability to hold the server's system prompt to, so a request with one from a server that a capability below
-    # `'operator'` connects to isn't served at all. One without a system prompt has nothing to hold: its messages go
-    # out as the server wrote them, as they do in a run. FastMCP sends the error to the server.
+    owner = (
+        toolset._sampling_owner(run_context)  # pyright: ignore[reportPrivateUsage]
+        if toolset is not None and run_context is not None
+        else None
+    )
+    # When the run the request is attributed to has no capability below `'operator'` connecting to the server --
+    # outside any run, in a durable execution activity whose run context has no `tool_manager`, or in a run that
+    # shares the toolset with a lowered capability but connects to it only at `'operator'` -- there's no capability
+    # to hold the server's system prompt to, so a request with one from a server that a capability below `'operator'`
+    # connects to isn't served at all. One without a system prompt has nothing to hold: its messages go out as the
+    # server wrote them, as they do in a run. FastMCP sends the error to the server.
     if (
         toolset is not None
         and mcp_optional_field(params, 'system_prompt', str)
-        and (run_context is None or run_context.tool_manager is None)
+        and owner is None
         and (authority := toolset._lowest_owner_authority) is not None  # pyright: ignore[reportPrivateUsage]
     ):
         raise exceptions.UserError(
             f'{toolset.label} refused a sampling request from its server: it arrived outside any agent run, or in a '
-            "durable execution activity, which the run's toolsets aren't attached to, and a capability with "
-            f"{authority!r} authority connects to the server, so its system prompt can't be held to that authority. "
-            "Call the server's tools from an agent run, without durable execution or under DBOS or Prefect, and don't "
-            "open its connection outside one, as `async with agent:` does, or keep the capability at `'operator'` if "
-            'you trust the server.'
+            "durable execution activity, which the run's toolsets aren't attached to, or in a run with no capability "
+            f"below `'operator'` connecting to the server, and a capability with {authority!r} authority connects to "
+            "the server, so its system prompt can't be held to that authority. Call the server's tools from an agent "
+            "run, without durable execution or under DBOS or Prefect, and don't open its connection outside one, as "
+            "`async with agent:` does, or keep the capability at `'operator'` if you trust the server."
         )
     pai_messages = _mcp.map_from_mcp_params(params)
-    if (
-        run_context is not None and toolset is not None and (owner := toolset._sampling_owner(run_context)) is not None  # pyright: ignore[reportPrivateUsage]
-    ):
+    if owner is not None:
         pai_messages = _held_system_prompts(pai_messages, *owner)
     return run_context, pai_messages
 
