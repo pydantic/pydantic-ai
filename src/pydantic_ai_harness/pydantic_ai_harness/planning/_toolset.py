@@ -369,7 +369,7 @@ class PlanItemUpdate(BaseModel):
 
 @dataclass(frozen=True)
 class PlanStoreOperations(Generic[AgentDepsT]):
-    """The durable operations a `Planning` capability runs each plan store call through, and its run's plan calls."""
+    """The durable operations a `Planning` capability runs each plan store call through."""
 
     get_items: Callable[[RunContext[AgentDepsT]], Awaitable[list[PlanItem]]]
     set_items: Callable[[RunContext[AgentDepsT], list[PlanItem]], Awaitable[None]]
