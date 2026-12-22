@@ -142,7 +142,7 @@ class FishAudioSpeechModel(SpeechModel):
         body = _build_fish_body(text, output_format, sample_rate, settings)
         wants_timestamps = bool(settings.get('timestamps'))
         raw_rate = body.get('sample_rate')
-        body_rate = raw_rate if isinstance(raw_rate, int) and not isinstance(raw_rate, bool) else None
+        body_rate = raw_rate if isinstance(raw_rate, int) and not isinstance(raw_rate, bool) and raw_rate > 0 else None
         effective_rate = body_rate or (_DEFAULT_SAMPLE_RATE if output_format in {'wav', 'pcm'} else None)
         return output_format, effective_rate, headers, body, wants_timestamps
 

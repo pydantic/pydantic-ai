@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import struct
 import wave
 
@@ -99,22 +100,32 @@ async def test_fishaudio_validation_errors():
 
 
 async def test_fishaudio_extra_body_sample_rate_updates_metadata():
+    """Not a VCR test: verifies `extra_body` override precedence and metadata rate without calling the live API."""
     pcm = b'\x00\x00' * 24000  # 1 second at 24 kHz mono 16-bit
+    sent_bodies: list[dict[str, object]] = []
 
     def ok_pcm(request: httpx2.Request) -> httpx2.Response:
+        sent_bodies.append(json.loads(request.content))
         return httpx2.Response(200, content=pcm, headers={'content-type': 'audio/pcm'})
 
     client = httpx2.AsyncClient(transport=httpx2.MockTransport(ok_pcm), timeout=30)
     model = FishAudioSpeechModel('s3-pro', provider=FishAudioProvider(api_key='test-key', http_client=client))
 
-    result = await model.generate('Hi.', settings={'output_format': 'pcm', 'extra_body': {'sample_rate': 24000}})
+    result = await model.generate(
+        'Hi.', settings={'output_format': 'pcm', 'sample_rate': 16000, 'extra_body': {'sample_rate': 24000}}
+    )
 
+    assert sent_bodies[0]['sample_rate'] == 24000
     assert result.sample_rate == 24000
     assert result.duration_seconds == pytest.approx(1.0)
     with wave.open(io.BytesIO(result.to_wav().data), 'rb') as wav:
         assert wav.getframerate() == 24000
 
     async with model.generate_stream(
-        'Hi.', settings={'output_format': 'pcm', 'extra_body': {'sample_rate': 24000}}
+        'Hi.', settings={'output_format': 'pcm', 'sample_rate': 16000, 'extra_body': {'sample_rate': 24000}}
     ) as stream:
         assert stream.sample_rate == 24000
+    assert sent_bodies[1]['sample_rate'] == 24000
+
+    bad_rate = await model.generate('Hi.', settings={'output_format': 'pcm', 'extra_body': {'sample_rate': -1}})
+    assert bad_rate.sample_rate == 44100

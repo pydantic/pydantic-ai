@@ -141,6 +141,8 @@ async def test_google_validation_and_warnings():
 
 
 async def test_google_stream_empty_audio_raises():
+    """Not a VCR test: simulates an empty SSE response with no inline audio to exercise the empty-stream guard."""
+
     def empty_stream(request: httpx2.Request) -> httpx2.Response:
         body: dict[str, object] = {'candidates': [{'content': {'parts': []}}]}
         return httpx2.Response(
