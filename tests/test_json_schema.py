@@ -14,7 +14,12 @@ from pydantic import BaseModel, create_model
 from typing_extensions import TypeAliasType
 
 from pydantic_ai import Agent, ModelMessage, ModelResponse, PromptedOutput, TextPart, Tool, UserError
-from pydantic_ai._json_schema import InlineDefsJsonSchemaTransformer, JsonSchema, JsonSchemaTransformer
+from pydantic_ai._json_schema import (
+    InlineDefsJsonSchemaTransformer,
+    JsonSchema,
+    JsonSchemaTransformer,
+    resolve_json_pointer,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.profiles.google import GoogleJsonSchemaTransformer, GoogleOpenAPISchemaTransformer
@@ -967,6 +972,26 @@ def test_inline_defs_recursive_ref_root_key_collides_with_a_def():
     assert result['$defs']['Node']['properties']['child'] == {'$ref': '#/$defs/Node'}
 
 
+def test_inline_defs_recursive_root_ref_from_title():
+    """A recursive root with no `$ref` of its own goes under `$defs` by its `title`, which the root `$ref` names as is.
+
+    Providers match a `$ref` to a name as written, so a `%` in the title is not escaped, and the `$ref` resolves
+    because a name as written is looked up first.
+    Unit test: the walker writes the `$ref` before any request is built.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'title': '10%Cash',
+        'properties': {'child': {'$ref': '#/$defs/Node'}},
+        '$defs': {'Node': {'type': 'object', 'properties': {'child': {'$ref': '#/$defs/Node'}}}},
+    }
+
+    result = InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk()
+
+    assert (result['$ref'], set(result['$defs'])) == ('#/$defs/10%Cash', {'Node', '10%Cash'})
+    assert resolve_json_pointer(result, result['$ref']) is not None
+
+
 @pytest.mark.parametrize(
     'json_schema, location',
     [
@@ -979,6 +1004,15 @@ def test_inline_defs_recursive_ref_root_key_collides_with_a_def():
             },
             'definitions.A.properties.x',
             id='through-ref',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'a': {'$ref': '#/definitions/A%20B~1C'}},
+                'definitions': {'A B/C': {'type': 'object', 'properties': {'x': 'string'}}},
+            },
+            'definitions.A%20B/C.properties.x',
+            id='through-escaped-ref',
         ),
     ],
 )
@@ -1090,6 +1124,73 @@ MCP_POINTER_REF_SCHEMA: dict[str, Any] = {
             },
             id='escaped-tokens-and-list-index',
         ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'from address': ADDRESS_SCHEMA, 'to': {'$ref': '#/properties/from%20address'}},
+            },
+            {'type': 'object', 'properties': {'from address': ADDRESS_SCHEMA, 'to': ADDRESS_SCHEMA}},
+            id='percent-encoded-token',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {
+                    'from address': ADDRESS_SCHEMA,
+                    'from%20address': {'type': 'integer'},
+                    'to': {'$ref': '#/properties/from%20address'},
+                },
+            },
+            {
+                'type': 'object',
+                'properties': {
+                    'from address': ADDRESS_SCHEMA,
+                    'from%20address': {'type': 'integer'},
+                    'to': {'type': 'integer'},
+                },
+            },
+            id='raw-token-wins-over-percent-decoded',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {
+                    '%20/': ADDRESS_SCHEMA,
+                    ' /': {'type': 'integer'},
+                    '%20~1': {'type': 'boolean'},
+                    'to': {'$ref': '#/properties/%2520%7E1'},
+                },
+            },
+            {
+                'type': 'object',
+                'properties': {
+                    '%20/': ADDRESS_SCHEMA,
+                    ' /': {'type': 'integer'},
+                    '%20~1': {'type': 'boolean'},
+                    'to': ADDRESS_SCHEMA,
+                },
+            },
+            id='percent-decoded-once-before-tilde',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {
+                    'a/b': ADDRESS_SCHEMA,
+                    'a': {'b': {'type': 'integer'}},
+                    'to': {'$ref': '#/properties/a%2Fb'},
+                },
+            },
+            {
+                'type': 'object',
+                'properties': {
+                    'a/b': ADDRESS_SCHEMA,
+                    'a': {'b': {'type': 'integer'}},
+                    'to': ADDRESS_SCHEMA,
+                },
+            },
+            id='percent-encoded-slash-in-token',
+        ),
     ],
 )
 def test_inline_defs_resolves_json_pointer_refs(schema: dict[str, Any], expected: dict[str, Any]):
@@ -1185,6 +1286,141 @@ def test_inline_defs_dangling_ref_raises(ref: str):
         UserError, match=f'^Could not find \\$ref definition for {re.escape(ref.removeprefix("#/$defs/"))}$'
     ):
         InlineDefsJsonSchemaTransformer(schema).walk()
+
+
+@pytest.mark.parametrize('name', ['10%Cash', '50%off', 'a%20b'])
+@pytest.mark.parametrize(
+    'keyword,expected',
+    [
+        ('properties', snapshot({'type': 'object', 'properties': {'a': {'const': 'x'}}, 'required': ['a']})),
+        (
+            'not',
+            snapshot(
+                {'type': 'object', 'properties': {'a': {'type': 'string', 'not': {'const': 'x'}}}, 'required': ['a']}
+            ),
+        ),
+    ],
+)
+def test_inline_defs_resolves_a_name_with_percent_as_written(name: str, keyword: str, expected: JsonSchema):
+    """A `$defs` name that holds a `%` is matched as written, as providers match it, also under a keyword the walk skips.
+
+    `10%Cash` is no valid escape and `a%20b` is one for `a b`: the name as written is looked up first, so both resolve.
+    Unit test: the walker inlines the `$ref` before any request is built.
+    """
+    reference: JsonSchema = {'$ref': f'#/$defs/{name}'}
+    field: JsonSchema = reference if keyword == 'properties' else {'type': 'string', 'not': reference}
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'a': field},
+        'required': ['a'],
+        '$defs': {name: {'const': 'x'}},
+    }
+
+    result = InlineDefsJsonSchemaTransformer(schema).walk()
+
+    assert result == expected
+
+
+def test_inline_defs_unwalked_ref_to_literal_percent_name_beside_recursive_def():
+    """An unwalked `$ref` to a definition named with a literal `%XX` keeps its target beside a recursive definition.
+
+    The output check reads the surviving `$ref` as written: the recursive definition it decodes to is a different
+    definition, so the pass that writes the literal target out must still run, as it did before percent-decoding.
+    Unit test: the walker inlines before any request is built.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {
+            'x': {'$ref': '#/$defs/aAb'},
+            'y': {'not': {'$ref': '#/$defs/a%41b'}},
+        },
+        '$defs': {
+            'a%41b': {'type': 'string'},
+            'aAb': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/aAb'}}},
+        },
+    }
+
+    result = InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk()
+
+    assert result == snapshot(
+        {
+            '$defs': {
+                'aAb': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/aAb'}}},
+                'root': {
+                    'type': 'object',
+                    'properties': {
+                        'x': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/aAb'}}},
+                        'y': {'not': {'type': 'string'}},
+                    },
+                },
+            },
+            '$ref': '#/$defs/root',
+        }
+    )
+
+
+def test_inline_defs_unwalked_nested_pointer_is_not_a_definition_name():
+    """An unwalked multi-token `$ref` is followed as a nested pointer, not decoded whole into a definition name.
+
+    `#/$defs/A/properties/f%41b` (the integer in `A.properties`) must not select the definition literally named
+    `A/properties/fAb`. Unit test: the walker inlines before any request is built.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {
+            'x': {'$ref': '#/$defs/aAb'},
+            'y': {'not': {'$ref': '#/$defs/A/properties/f%41b'}},
+        },
+        '$defs': {
+            'A': {'type': 'object', 'properties': {'f%41b': {'type': 'integer'}}},
+            'A/properties/fAb': {'type': 'string'},
+            'aAb': {'type': 'object'},
+        },
+    }
+
+    assert InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk() == snapshot(
+        {'type': 'object', 'properties': {'x': {'type': 'object'}, 'y': {'not': {'type': 'integer'}}}}
+    )
+
+
+def test_inline_defs_percent_ref_with_invalid_utf8_bytes_names_no_definition():
+    """`%XX` bytes that are not UTF-8 name no member, so the token is read as written and the `$ref` dangles.
+
+    The valid encoding of U+FFFD is `%EF%BF%BD`. Unit test: the walker raises before any request is built.
+    """
+    schema: JsonSchema = {'$ref': '#/$defs/a%FFb', '$defs': {'a\ufffdb': {'const': 'wrong'}}}
+
+    with pytest.raises(UserError, match=r'^Could not find \$ref definition for a%FFb$'):
+        InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk()
+
+    schema['$ref'] = '#/$defs/a%EF%BF%BDb'
+    assert InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk() == {'const': 'wrong'}
+
+
+def test_inline_defs_resolves_percent_encoded_array_index():
+    """A percent-encoded array index token resolves like the index as written; a leading zero still does not.
+
+    Unit test: the walker inlines before any request is built.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'value': {'$ref': '#/x/%30'}},
+        'required': ['value'],
+        'x': [{'const': 'ok'}],
+    }
+
+    assert InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk() == snapshot(
+        {
+            'type': 'object',
+            'properties': {'value': {'const': 'ok'}},
+            'required': ['value'],
+            'x': [{'const': 'ok'}],
+        }
+    )
+
+    schema['properties'] = {'value': {'$ref': '#/x/%30%30'}}
+    with pytest.raises(UserError, match=r'^Could not find \$ref definition for #/x/%30%30$'):
+        InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk()
 
 
 def test_non_inlining_transformer_keeps_json_pointer_refs():

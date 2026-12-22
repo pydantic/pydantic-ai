@@ -1824,6 +1824,13 @@ class Plugin(Generic[SettingsT, DepsT]):
     session, with `host.live.current()` naming that session.
     """
 
+    shapes_context: ClassVar[bool] = True
+    """Whether the plugin changes what the model is sent: instructions, tools, history, requests, or prompts.
+
+    `freehand` holds off every plugin that does. Set `False` only for a plugin that shows, reports, or records,
+    or that guards the run without the model seeing it.
+    """
+
     credentials: ClassVar[Sequence['KeySlot | SignInMethod']] = ()
     """The key choices and sign-ins the plugin keeps: `/plugins remove` forgets them, `/plugins disable` keeps them.
 

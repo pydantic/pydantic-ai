@@ -287,6 +287,8 @@ class TerminalStatusPlugin(Plugin[TerminalStatusSettings]):
     turn, question, approval, and plan rather than from the latest event alone.
     """
 
+    shapes_context = False
+
     requires = {
         'status': [OSC_SETTINGS_FEATURE],
         'title': [OSC_SETTINGS_FEATURE],
