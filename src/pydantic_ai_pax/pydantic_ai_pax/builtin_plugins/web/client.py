@@ -171,7 +171,15 @@ class WebClient:
                         return
                     yield _MESSAGE.validate_json(text)
 
-            yield received()
+            try:
+                yield received()
+            finally:
+                # Here rather than in `connect`'s exit, which a cancelled caller cuts short: every wait in
+                # `close` is cancelled again, so it neither waits for the TCP connection to end nor aborts
+                # it, and the socket is left open. Shielded, `close` finishes the closing handshake, or
+                # aborts the connection after its `close_timeout`.
+                with anyio.CancelScope(shield=True):
+                    await socket.close()
 
 
 def _answer(answer: AskUserAnswer) -> Answer:
