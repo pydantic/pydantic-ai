@@ -143,25 +143,21 @@ def render_plan(items: list[PlanItem]) -> str:
 PLAN_ORIGIN = 'pydantic-ai-harness.planning.plan_reminder.v1'
 """The `origin` in the `metadata` of a plan the planning tools returned.
 
-A plan tool's `ToolReturnPart` carries `{'origin': PLAN_ORIGIN, 'plan': <framed plan>}`. A plan `Planning` records is a
+A plan tool's `ToolReturnPart` carries `{'origin': PLAN_ORIGIN, 'plan': <rendered plan>}`; an earlier version put the plan
+in its `<plan_reminder>` frame there (`frame_plan_text`). A plan `Planning` records is a
 `PlanReminderPart`; an earlier version recorded a `TextContent` with `{'origin': PLAN_ORIGIN}` instead. `Planning`
 finds the latest plan in the conversation by this metadata and that type, never by text.
 """
 
 _PLAN_REMINDER_TAG = register_tag('plan_reminder')
-"""The frame the plan is shown in. Registered, so core's own data frames escape it too."""
-
-
-def framed_plan(items: list[PlanItem]) -> str:
-    """The plan rendered in its `<plan_reminder>` frame, as a plan tool returns it."""
-    return frame_plan_text(render_plan(items))
+"""The frame an earlier version returned the plan in. Registered, so core's own data frames escape it too."""
 
 
 def frame_plan_text(plan: str) -> str:
-    """A rendered plan in its `<plan_reminder>` frame, as a plan tool returns it.
+    """A rendered plan in the `<plan_reminder>` frame an earlier version of the plan tools returned it in.
 
-    The steps are written by the model, so the `<` of every opening or closing `plan_reminder` tag and of every other
-    framing tag is escaped as `&lt;`.
+    Only to recognise those plans in a history saved by that version. The steps are written by the model, so the `<`
+    of every opening or closing `plan_reminder` tag and of every other framing tag was escaped as `&lt;`.
     """
     return wrap(_PLAN_REMINDER_TAG, f'\n{plan}\n')
 
@@ -172,7 +168,7 @@ class _PlanReply(str):
     plan: str
 
     def __new__(cls, message: str, items: list[PlanItem], suffix: str = '') -> _PlanReply:
-        plan = framed_plan(items)
+        plan = render_plan(items)
         reply = super().__new__(cls, f'{message}\n\n{plan}{suffix}')
         reply.plan = plan
         return reply
@@ -568,7 +564,7 @@ class PlanningToolset(FunctionToolset[AgentDepsT]):
                 del self._locks[key]
 
     def _plan_reply(self, message: str, items: list[PlanItem], suffix: str = '', *, bare_plan: bool = False) -> str:
-        """A plan-changing tool's reply: ending with the framed plan when `Planning` shows the model its plan.
+        """A plan-changing tool's reply: ending with the whole plan when `Planning` shows the model its plan.
 
         With `inject=False`, the reply doesn't carry the plan: it's the message, with the bare checklist after it for
         `write_plan` (`bare_plan`).

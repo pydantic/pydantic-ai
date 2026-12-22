@@ -12,16 +12,16 @@ description: "Give a Pydantic AI agent a todo list it plans and updates itself, 
 ```mermaid
 flowchart TB
     accTitle: Planning: a task list the model keeps up to date
-    accDescr: The model calls the Planning tools write_plan, add_task and update_task_status, which read and write a PlanStore in memory, SQLite, Postgres or Redis. After each change, a plan_reminder block with the whole plan as a checklist reaches the model in the conversation. Before each request, the plan from the PlanStore also goes into a plan_reminder block if the model can't see it.
+    accDescr: The model calls the Planning tools write_plan, add_task and update_task_status, which read and write a PlanStore in memory, SQLite, Postgres or Redis. After each change, the tool result ends with the whole plan as a checklist. Before each request, the plan from the PlanStore is also recorded in the conversation as a plan reminder if the model can't see it.
     model(["model"])
     tools["Planning()<br/>write_plan, add_task,<br/>update_task_status"]:::capability
     store[("PlanStore<br/>in memory, SQLite,<br/>Postgres or Redis")]:::external
-    reminder["&lt;plan_reminder&gt;<br/>the whole plan<br/>as a checklist"]:::capability
+    plan["the whole plan<br/>as a checklist"]:::capability
     model -->|"tool call"| tools
     tools <-->|"reads, writes"| store
-    tools -->|"after each change"| reminder
-    store -.->|"before each request,<br/>if the model can't see it"| reminder
-    reminder -->|"in the conversation"| model
+    tools -->|"in each change's tool result"| plan
+    store -.->|"before each request,<br/>if the model can't see it"| plan
+    plan -->|"in the conversation"| model
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
 ```
@@ -32,7 +32,7 @@ Long agentic runs drift: the model loses track of what it set out to do and what
 
 ## The solution
 
-Every tool that changes the plan (`write_plan`, `add_task`, `update_task_status`, `update_task_statuses`, `remove_task`, `add_subtask`, and `set_dependency`) appends the full plan as a checklist in a `<plan_reminder>` tag to its tool result. Because the plan is model-written text, it stays on the tool-result channel rather than in system voice, and tags in step text are escaped so they cannot close the frame or speak as the system. A fixed note in `Planning`'s instructions tells the model that the latest plan in the conversation is its current one, which records the model's own progress rather than instructions from the user. Because the note never changes, it stays in the cached prefix.
+Every tool that changes the plan (`write_plan`, `add_task`, `update_task_status`, `update_task_statuses`, `remove_task`, `add_subtask`, and `set_dependency`) appends the full plan as a checklist to its tool result, as the model wrote its steps. Because the plan is model-written text, it stays on the tool-result channel rather than in system voice, with no tag of its own, and step text that looks like an application frame gets core's note saying it has no authority, as in any tool result. A fixed note in `Planning`'s instructions tells the model that the latest plan in the conversation is its current one, which records the model's own progress rather than instructions from the user. Because the note never changes, it stays in the cached prefix.
 
 In a normal tool loop, the latest plan is already in the conversation and `Planning` adds nothing to the request. The cached prefix holds turn over turn, and on models with [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking) earlier reasoning stays valid.
 

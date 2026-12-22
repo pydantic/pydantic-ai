@@ -35,7 +35,6 @@ from pydantic_ai_harness.planning._toolset import (
     PlanStoreOperations,
     available_tool_names,
     frame_plan_text,
-    framed_plan,
     render_plan,
     resolve_run_store,
     tool_call_store,
@@ -90,9 +89,9 @@ class Planning(AbstractCapability[AgentDepsT]):
     -- when `enable_subtasks` is set -- `add_subtask`, `set_dependency`,
     `get_available_tasks`); `tools` narrows that surface to an allowlist.
 
-    Every tool that changes the plan returns the whole plan in a `<plan_reminder>` tag, so the
-    latest plan is always in the conversation already, on the tool result channel rather than in
-    system voice, and a fixed note in the instructions says which plan is current. Only when the
+    Every tool that changes the plan ends its result with the whole plan, so the latest plan is
+    always in the conversation already, on the tool result channel rather than in system voice,
+    and a fixed note in the instructions says which plan is current. Only when the
     latest plan the model can see differs from the store's (after compaction, in a run started
     without it, or after an outside change) does `Planning` record the plan in the history on the
     user channel. The history only grows, so the prompt cache and the model's earlier reasoning
@@ -238,9 +237,9 @@ class Planning(AbstractCapability[AgentDepsT]):
         `tools` excludes them all, and the subtask/dependency workflow is added
         under `enable_subtasks` -- so the model is not told about tools it lacks.
 
-        While `inject` is set, a fixed note follows the guidance, saying what the
-        `<plan_reminder>` tag the plan tools return holds. It's framework text, so it
-        sits in the instructions, while the plan the model wrote stays in the tool results.
+        While `inject` is set, a fixed note follows the guidance, saying that the latest
+        plan the plan tools return is the current one. It's framework text, so it sits in
+        the instructions, while the plan the model wrote stays in the tool results.
         """
         parts: list[str] = []
         if self.guidance is not None:
@@ -289,8 +288,9 @@ class Planning(AbstractCapability[AgentDepsT]):
             return request_context
         # A plan emptied outside the plan tools after the model was shown one is recorded too, so it doesn't read as
         # current.
-        plan = framed_plan(items)
-        if plan != latest:
+        plan = render_plan(items)
+        # A history saved by an earlier version holds the plan in its `<plan_reminder>` frame.
+        if latest not in (plan, frame_plan_text(plan)):
             ctx.enqueue(PlanReminderPart(content=render_plan(items), source=_PLAN_SOURCE), placement='before_prompt')
         return request_context
 
@@ -377,7 +377,10 @@ _PLAN_NOTE = (
 
 
 def _latest_plan(messages: Sequence[ModelMessage]) -> str | None:
-    """The latest plan visible in `messages`, in its frame: one a plan tool returned or `Planning` recorded.
+    """The latest plan visible in `messages`: one a plan tool returned or `Planning` recorded.
+
+    As stored: an earlier version's plan tools returned it, and its `Planning` recorded it, in a `<plan_reminder>`
+    frame (`frame_plan_text`).
 
     Found by metadata or by type. A plan tool's return counts only while its content still holds the plan its metadata
     names, as does a `BackgroundTools` result's.
@@ -390,7 +393,7 @@ def _latest_plan(messages: Sequence[ModelMessage]) -> str | None:
                 case ToolReturnPart():
                     plan = _plan_from_metadata(part.metadata, part.content) or _nested_plan(part)
                 case PlanReminderPart():
-                    plan = frame_plan_text(part.content)
+                    plan = part.content
                 case BackgroundToolResultPart():
                     plan = _plan_from_metadata(part.metadata, part.content)
                 case UserPromptPart() if not isinstance(part.content, str):

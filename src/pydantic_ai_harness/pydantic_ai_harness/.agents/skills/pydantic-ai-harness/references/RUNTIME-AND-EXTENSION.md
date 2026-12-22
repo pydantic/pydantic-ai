@@ -204,7 +204,7 @@ Gotchas:
 
 - Shapes a test sees: when a streamed model request fails, the saved history (default read included)
   ends with an empty or partial-text `ModelResponse`. With `Planning`, each plan tool's `ToolReturnPart`
-  ends with the plan in a `<plan_reminder>` tag and carries
+  ends with the plan and carries
   `metadata={'origin': 'pydantic-ai-harness.planning.plan_reminder.v1', 'plan': ...}`; a `PlanReminderPart`
   (from `pydantic_ai_harness.planning`) records the plan only when the latest plan isn't visible (after
   compaction, say).
