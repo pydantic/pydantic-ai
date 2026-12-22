@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Any, NoReturn
 
 import pytest
@@ -33,11 +33,12 @@ from pydantic_ai.messages import (
     TextPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
+    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models import AbstractModel, Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings, InstrumentedModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
@@ -60,6 +61,7 @@ from pydantic_ai_harness.compaction import (
 )
 from pydantic_ai_harness.compaction._shared import resolve_token_trigger
 from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, SUMMARY_TIME_METADATA_KEY
+from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
 
 from ._compact import CompactPastMessages, compacted
 
@@ -307,6 +309,70 @@ class TestReportContextUsageInARun:
 
         assert monitor.has_on_event
         assert [reading.used_tokens for reading in seen] == snapshot([1215, 215])
+
+    async def test_recovery_after_a_tool_unit_measures_the_same_readings(self):
+        """A recovery replays the journaled tool call, and the monitor measures each compaction as the first run did.
+
+        `before_model_request` keeps the request's parameters in run state for the reading after the compaction, which
+        counts the schema of the tool the first response revealed from them. The worker crashes on the request after
+        the tool calls, once a compaction ran for it, and the recovered run, taking the first response and the tool call
+        from the journal, reports what a run that never crashed reports.
+        """
+        tool_runs: list[str] = []
+
+        async def readings(journal: dict[tuple[str, int], object], *, crash: bool) -> list[int]:
+            seen: list[ContextUsage] = []
+            workspace = Capability[None](id='workspace', description='Workspace tools.', defer_loading=True)
+
+            @workspace.tool_plain(description='x' * 1_000)
+            def read_workspace(path: str) -> str:
+                return path  # pragma: no cover - only the schema matters
+
+            async def stream(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+                if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                    yield {
+                        0: DeltaToolCall(name='load_capability', json_args='{"id": "workspace"}', tool_call_id='l1'),
+                        1: DeltaToolCall(name='look', json_args='{}', tool_call_id='look-1'),
+                    }
+                    return
+                if crash:
+                    raise RuntimeError('worker crashed')
+                yield 'done'
+
+            agent = Agent(
+                FunctionModel(stream_function=stream),
+                name='report_context_usage_journal',
+                deps_type=type(None),
+                capabilities=[
+                    workspace,
+                    CompactPastMessages(4),
+                    SlidingWindowCompaction(keep_messages=2),
+                    ReportContextUsage(on_usage=seen.append, context_window=20_000, measure_after_compaction=True),
+                    JournalDurability(journal),
+                ],
+            )
+
+            @agent.tool_plain
+            def look() -> str:
+                tool_runs.append('look')
+                return 'seen'
+
+            await agent.run('go', message_history=_history(2))
+            return [reading.used_tokens for reading in seen]
+
+        uninterrupted = await readings({}, crash=False)
+        # The last reading measures the compacted history with the revealed schema counted.
+        assert uninterrupted == snapshot([449, 258, 358, 468])
+        assert tool_runs == ['look']
+
+        journal: dict[tuple[str, int], object] = {}
+        with pytest.raises(RuntimeError, match='worker crashed'):
+            await readings(journal, crash=True)
+        assert tool_runs == ['look', 'look']
+
+        assert await readings(journal, crash=False) == uninterrupted
+        # The tool call came from the journal.
+        assert tool_runs == ['look', 'look']
 
 
 class TestRequestModelIsTheOneResolved:
