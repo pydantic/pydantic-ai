@@ -132,6 +132,8 @@ class FakeClaudeCode:
     """Set once a response waits on its `hold`."""
     missing: bool = False
     """There's no Claude Code executable to start."""
+    skip_post_tool_hooks: bool = False
+    """Skip `PostToolUse` / `PostToolUseFailure` callbacks, as on a hook timeout or an older CLI."""
     transcripts: dict[str, list[str]] = field(default_factory=dict[str, list[str]])
     """The transcript each session has left, as its assistant messages' UUIDs, by session ID."""
     untracked: bool = False
@@ -528,6 +530,8 @@ class FakeSession(Transport):
         result = await self._mcp('tools/call', {'name': name, 'arguments': block['input']})
         tool_result = {'tool_use_id': block['id'], **result['result']}
         self.tool_results.append(tool_result)
+        if self.script.skip_post_tool_hooks:
+            return
         post_event = 'PostToolUseFailure' if tool_result.get('isError') else 'PostToolUse'
         post_input: dict[str, Any] = {
             **hook_input,

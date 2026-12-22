@@ -13,7 +13,6 @@ from typing_extensions import override
 
 from .. import usage
 from .._framing import noting_transport_tags
-from .._instructions import is_lowered_statement
 from ..exceptions import UnsupportedSettingWarning, UserError
 from ..messages import (
     BinaryContent,
@@ -199,12 +198,19 @@ class ClaudeAgentModel(AnthropicModel):
     ) -> list[ModelMessage]:
         # Claude Code adds `<system-reminder>` blocks of its own after the request leaves us, and Claude reads them as
         # the client's. A copy in text from a user, a tool or a file gets the standard lookalike note naming its author.
-        system_only_midturn = _unprepared_trailing_is_tool_returns_and_system(messages)
+        trailing_count = _trailing_request_count(messages)
+        system_only_midturn = 0 < trailing_count < len(messages) and _unprepared_trailing_is_tool_returns_and_system(
+            messages
+        )
         with noting_transport_tags(_CLAUDE_CODE_TAGS):
             prepared = super().prepare_messages(messages, model_request_parameters)
         prepared = [_with_tool_files(message) for message in prepared]
-        if system_only_midturn:
-            prepared = _mark_trailing_system_text(prepared)
+        if (
+            system_only_midturn
+            and _trailing_request_count(prepared) == trailing_count
+            and trailing_count < len(prepared)
+        ):
+            prepared = _mark_trailing_system_text(prepared, trailing_count)
         return prepared
 
     @override
@@ -342,8 +348,11 @@ class ClaudeAgentModel(AnthropicModel):
             prepared.extra_headers = {**prepared.extra_headers, INHERIT_MCP_SERVERS_HEADER: json.dumps(inherit)}
         if claude_agent_settings.get('claude_agent_keep_transcripts'):
             prepared.extra_headers = {**prepared.extra_headers, KEEP_TRANSCRIPTS_HEADER: '1'}
-        if system_text_count := _midturn_system_text_count(messages):
-            prepared.extra_headers = {**prepared.extra_headers, MIDTURN_SYSTEM_TEXT_HEADER: str(system_text_count)}
+        # Always set (even `'0'`) so an `ANTHROPIC_CUSTOM_HEADERS` env var cannot override the trusted count.
+        prepared.extra_headers = {
+            **prepared.extra_headers,
+            MIDTURN_SYSTEM_TEXT_HEADER: str(_midturn_system_text_count(messages)),
+        }
         if betas := claude_agent_settings.get('anthropic_betas'):
             prepared.extra_headers = {**prepared.extra_headers, BETAS_HEADER: ','.join(betas)}
         return prepared
@@ -352,6 +361,16 @@ class ClaudeAgentModel(AnthropicModel):
 @dataclass(repr=False)
 class _SystemTextPart(UserPromptPart):
     """A plain wrapped mid-conversation `SystemPromptPart` beside tool returns (framework notes keep `_FrameworkAdded`)."""
+
+
+def _trailing_request_count(messages: Sequence[ModelMessage]) -> int:
+    """Number of trailing `ModelRequest`s after the last `ModelResponse`."""
+    count = 0
+    for message in reversed(messages):
+        if isinstance(message, ModelResponse):
+            break
+        count += 1
+    return count
 
 
 def _trailing_request_parts(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
@@ -374,20 +393,19 @@ def _unprepared_trailing_is_tool_returns_and_system(messages: Sequence[ModelMess
     return any(isinstance(part, ToolReturnPart) for part in parts) and all(
         (
             isinstance(part, ToolReturnPart | SystemPromptPart)
-            or (isinstance(part, InstructionDeltaPart) and not is_lowered_statement(part))
+            or (isinstance(part, InstructionDeltaPart) and part.authority == 'operator')
             or _is_system_text_part(part)
         )
         for part in parts
     )
 
 
-def _mark_trailing_system_text(messages: list[ModelMessage]) -> list[ModelMessage]:
-    """Tag plain wrapped string `UserPromptPart`s produced by `prepare_messages`, preserving `_FrameworkAdded` parts."""
+def _mark_trailing_system_text(messages: list[ModelMessage], count: int) -> list[ModelMessage]:
+    """Tag plain wrapped string `UserPromptPart`s in the trailing `count` `ModelRequest`s, preserving `_FrameworkAdded`."""
     result = list(messages)
-    for index in range(len(result) - 1, -1, -1):
+    for index in range(len(result) - count, len(result)):
         message = result[index]
-        if isinstance(message, ModelResponse):
-            break
+        assert isinstance(message, ModelRequest)
         result[index] = replace(
             message,
             parts=[

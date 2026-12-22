@@ -136,10 +136,11 @@ _MAX_SESSIONS = 8
 _MAX_FORK_POINTS = 256
 """Finished answers a provider remembers the transcript entry of, so a new session can fork from one."""
 
-# Claude Code's inline cap for hook `additionalContext` (https://code.claude.com/docs/en/hooks, verified on Claude
-# Code 2.1.328: 10,000 characters are sent verbatim; 10,001 are truncated to a `<persisted-output>` preview pointing
+# Claude Code's inline cap for hook `additionalContext` in JS UTF-16 code units
+# (https://code.claude.com/docs/en/hooks, verified on Claude Code 2.1.328: 10,000 UTF-16 code units are sent
+# verbatim; 10,001 — including 5,002-char astral strings — are truncated to a `<persisted-output>` preview pointing
 # to a file that this provider's disabled tools cannot read).
-_MAX_ADDITIONAL_CONTEXT_CHARS = 10_000
+_MAX_ADDITIONAL_CONTEXT_UTF16_UNITS = 10_000
 
 PROMPT_CACHE_TTL_MINUTES = 5
 
@@ -344,8 +345,6 @@ class _MessagesRequest(BaseModel):
     """`claude_agent_config_dir`, from its header."""
     keep_transcripts: bool = False
     """`claude_agent_keep_transcripts`, from its header."""
-    midturn_system_text_count: int = 0
-    """Exact count of wrapped `SystemPromptPart` text blocks allowed beside tool results, from its header."""
     betas: tuple[str, ...] = ()
     """`anthropic_betas`, from its header."""
 
@@ -374,9 +373,7 @@ class _MessagesRequest(BaseModel):
         return self.inherit_mcp_servers if self.calls_tools else False
 
 
-_HEADER_FIELDS = frozenset(
-    {'inherit_mcp_servers', 'keep_transcripts', 'midturn_system_text_count', 'betas', 'config_dir'}
-)
+_HEADER_FIELDS = frozenset({'inherit_mcp_servers', 'keep_transcripts', 'betas', 'config_dir'})
 SERVED_REQUEST_FIELDS = frozenset(_MessagesRequest.model_fields) - _HEADER_FIELDS
 """The request body fields a Claude Code session honors; the others on `_MessagesRequest` come from headers."""
 
@@ -520,6 +517,8 @@ class _Turn:
     pieces: dict[tuple[int, str], list[str]] = field(default_factory=dict[tuple[int, str], list[str]])
     """The streamed text of each block's field, joined once the block stops."""
     stop_reason: str | None = None
+    hookable_tool_use_ids: set[str] = field(default_factory=set[str])
+    """IDs of tool calls whose raw Claude Code tool name starts with `_TOOL_PREFIX` and can trigger our post-tool hook."""
     fork_point: _ForkPoint | None = None
     """The transcript entry of the turn's last message, which Claude Code reports as each message ends."""
     complete: bool = True
@@ -584,6 +583,8 @@ class _Session:
     """The conversation of the request the session last answered."""
     awaiting_results: list[str] = field(default_factory=list[str])
     """The tool calls of the last response, which wait for their results in the next request."""
+    hookable_results: set[str] = field(default_factory=set[str])
+    """Awaiting tool calls whose raw tool name matches `^mcp__pydantic_ai__` and can trigger `post_tool_use`."""
     results: dict[str, asyncio.Future[dict[str, JsonValue]]] = field(
         default_factory=dict[str, 'asyncio.Future[dict[str, JsonValue]]']
     )
@@ -606,6 +607,8 @@ class _Session:
     """Results of Claude Code's own tool calls that came after the response with the call had ended."""
     pending_additional_context: str | None = None
     """`<system>`-framed mid-turn text to attach via the next `PostToolUse` / `PostToolUseFailure` hook."""
+    pending_context_tool_ids: set[str] = field(default_factory=set[str])
+    """Tool call IDs in the current batch eligible to consume `pending_additional_context`."""
     system_prompt_file: str = field(init=False)
     """The file Claude Code reads the system prompt from, which is removed when the session closes."""
 
@@ -637,9 +640,10 @@ class _Session:
         """
         hook_event = input_data['hook_event_name']
         assert hook_event in ('PostToolUse', 'PostToolUseFailure')
-        if (additional := self.pending_additional_context) is None:
+        if (additional := self.pending_additional_context) is None or tool_use_id not in self.pending_context_tool_ids:
             return {}
         self.pending_additional_context = None
+        self.pending_context_tool_ids = set()
         if hook_event == 'PostToolUse':
             return {'hookSpecificOutput': {'hookEventName': 'PostToolUse', 'additionalContext': additional}}
         return {'hookSpecificOutput': {'hookEventName': 'PostToolUseFailure', 'additionalContext': additional}}
@@ -712,35 +716,30 @@ class _Session:
         if self.awaiting_results:
             return await self._send_tool_results(blocks, midturn_system_text_count=midturn_system_text_count)
         # Claude Code reports the end of a turn after its response ends.
+        self.pending_additional_context = None
+        self.pending_context_tool_ids = set()
         await self.read_result()
         await self.client.query(_one_frame(_frame('user', blocks)))
         return True
 
     async def _send_tool_results(self, blocks: list[dict[str, JsonValue]], *, midturn_system_text_count: int) -> bool:
-        results: dict[str, dict[str, JsonValue]] = {}
-        extra: list[dict[str, JsonValue]] = []
-        for block in blocks:
-            match block.get('type'):
-                case 'tool_result':
-                    results[str(block.get('tool_use_id'))] = block
-                case 'text' if midturn_system_text_count:
-                    extra.append(block)
-                case _:
-                    # Only Pydantic AI's own `<system>`-framed text blocks (counted by `MIDTURN_SYSTEM_TEXT_HEADER`)
-                    # may be attached via `PostToolUse` / `PostToolUseFailure` `additionalContext`: Claude Code
-                    # delivers hook `additionalContext` in a `role: "system"` message (verified against Claude Code
-                    # 2.1.328), so user prompts and tool-controlled `ToolReturn.content` text must replay into a new
-                    # session to stay on the user channel and prevent prompt-injection escalation, and non-text blocks
-                    # (`document`, `image`) cannot be carried by `additionalContext`.
-                    return False
+        split = _split_tool_result_blocks(blocks, allow_text=bool(midturn_system_text_count))
+        if split is None:
+            return False
+        results, extra = split
+        hookable = set(results) & self.hookable_results
         if (
             len(results) + len(extra) != len(blocks)
             or set(results) != set(self.awaiting_results)
             or len(extra) != midturn_system_text_count
+            or (extra and not hookable)
         ):
             return False
         additional_context = '\n'.join(str(block.get('text', '')) for block in extra) if extra else None
-        if additional_context is not None and len(additional_context) > _MAX_ADDITIONAL_CONTEXT_CHARS:
+        if (
+            additional_context is not None
+            and len(additional_context.encode('utf-16-le')) > _MAX_ADDITIONAL_CONTEXT_UTF16_UNITS * 2
+        ):
             return False
         mcp_results: dict[str, dict[str, JsonValue]] = {}
         for tool_use_id, block in results.items():
@@ -748,9 +747,11 @@ class _Session:
                 return False
             mcp_results[tool_use_id] = {'content': content, 'is_error': bool(block.get('is_error'))}
         self.pending_additional_context = additional_context
+        self.pending_context_tool_ids = hookable if additional_context is not None else set()
         for tool_use_id, mcp_result in mcp_results.items():
             self.result(tool_use_id).set_result(mcp_result)
         self.awaiting_results = []
+        self.hookable_results = set()
         return True
 
     async def replay(self, messages: list[_Message]) -> None:
@@ -784,6 +785,8 @@ class _Session:
 
     async def close(self) -> None:
         self.broken = True
+        self.pending_additional_context = None
+        self.pending_context_tool_ids = set()
         # Answered rather than cancelled: a tool handler that raises `CancelledError` inside mcp's dispatcher can make
         # the Agent SDK's MCP bridge fail and log a `BrokenResourceError` as the session shuts down.
         for future in self.results.values():
@@ -798,6 +801,29 @@ class _Session:
         # Shielded, so a cancelled scope, like Prefect's task timeout, doesn't leave the prompt on disk.
         with anyio.CancelScope(shield=True):
             await anyio.Path(self.system_prompt_file).unlink(missing_ok=True)
+
+
+def _split_tool_result_blocks(
+    blocks: list[dict[str, JsonValue]], *, allow_text: bool
+) -> tuple[dict[str, dict[str, JsonValue]], list[dict[str, JsonValue]]] | None:
+    """Split a mid-turn user message's blocks into `tool_result`s and vouched `text` blocks, or `None` if ineligible."""
+    results: dict[str, dict[str, JsonValue]] = {}
+    extra: list[dict[str, JsonValue]] = []
+    for block in blocks:
+        match block.get('type'):
+            case 'tool_result':
+                results[str(block.get('tool_use_id'))] = block
+            case 'text' if allow_text:
+                extra.append(block)
+            case _:
+                # Only Pydantic AI's own `<system>`-framed text blocks (counted by `MIDTURN_SYSTEM_TEXT_HEADER`)
+                # may be attached via `PostToolUse` / `PostToolUseFailure` `additionalContext`: Claude Code
+                # delivers hook `additionalContext` in a `role: "system"` message (verified against Claude Code
+                # 2.1.328), so user prompts and tool-controlled `ToolReturn.content` text must replay into a new
+                # session to stay on the user channel and prevent prompt-injection escalation, and non-text blocks
+                # (`document`, `image`) cannot be carried by `additionalContext`.
+                return None
+    return results, extra
 
 
 def _base_env(config_dir: str | None) -> dict[str, str]:
@@ -1060,7 +1086,9 @@ class ClaudeCodeSessions:
             raise
         return session
 
-    async def _reusable(self, conversation_id: str | None, request: _MessagesRequest) -> _Session | None:
+    async def _reusable(
+        self, conversation_id: str | None, request: _MessagesRequest, *, midturn_system_text_count: int
+    ) -> _Session | None:
         if conversation_id is None or (session := self.sessions.get(conversation_id)) is None:
             return None
         if session.busy:
@@ -1074,7 +1102,7 @@ class ClaudeCodeSessions:
                 session.config == _SessionConfig.of(request)
                 and session.loop is asyncio.get_running_loop()
                 and (message := session.continuation(request.messages)) is not None
-                and await session.send(message, midturn_system_text_count=request.midturn_system_text_count)
+                and await session.send(message, midturn_system_text_count=midturn_system_text_count)
             )
         except (ClaudeCodeExited, ClaudeSDKError):
             # The process ended or failed between requests; a new one takes over the conversation.
@@ -1085,9 +1113,11 @@ class ClaudeCodeSessions:
                 await session.close()
         return session if reused else None
 
-    async def open(self, conversation_id: str | None, request: _MessagesRequest) -> tuple[_Session, bool]:
+    async def open(
+        self, conversation_id: str | None, request: _MessagesRequest, *, midturn_system_text_count: int = 0
+    ) -> tuple[_Session, bool]:
         """A session that has just been sent the request. Returns it, and whether it's kept after the response."""
-        session = await self._reusable(conversation_id, request)
+        session = await self._reusable(conversation_id, request, midturn_system_text_count=midturn_system_text_count)
         if session is None:
             session = await self._start(conversation_id, request)
         # Claimed before the session is kept, so a concurrent request of the conversation can't take it.
@@ -1225,6 +1255,8 @@ class _TurnStream(httpx2.AsyncByteStream):
         # Calls are sorted by their full names before the prefix goes, so Claude Code's own `StructuredOutput` and a
         # function tool named like another server's tool (`mcp__foo__bar`) are each told apart from the agent's tools.
         for out in self._events.stream_event(self._structured.as_text(event)):
+            if own_tool_id := _own_tool_use_id(out):
+                self._turn.hookable_tool_use_ids.add(own_tool_id)
             out = _with_pydantic_ai_tool_name(out)
             self._turn.record(out)
             if out.get('type') == 'message_stop':
@@ -1241,6 +1273,7 @@ class _TurnStream(httpx2.AsyncByteStream):
         session, turn = self._session, self._turn
         session.seen = [*session.seen, _Message(role='assistant', content=turn.blocks)]
         session.awaiting_results = turn.tool_use_ids if turn.stop_reason == 'tool_use' else []
+        session.hookable_results = set(turn.hookable_tool_use_ids) if turn.stop_reason == 'tool_use' else set()
         session.broken |= not turn.complete
         if (
             turn.complete
@@ -1296,6 +1329,20 @@ class _StructuredOutput:
         return event
 
 
+def _own_tool_use_id(event: dict[str, JsonValue]) -> str | None:
+    block = event.get('content_block')
+    if (
+        event.get('type') == 'content_block_start'
+        and isinstance(block, dict)
+        and block.get('type') == 'tool_use'
+        and isinstance(name := block.get('name'), str)
+        and name.startswith(_TOOL_PREFIX)
+        and isinstance(tool_id := block.get('id'), str)
+    ):
+        return tool_id
+    return None
+
+
 def _with_pydantic_ai_tool_name(event: dict[str, JsonValue]) -> dict[str, JsonValue]:
     block = event.get('content_block')
     if (
@@ -1332,14 +1379,15 @@ class ClaudeCodeTransport(httpx2.AsyncBaseTransport):
         if (inherit := request.headers.get(INHERIT_MCP_SERVERS_HEADER)) is not None:
             body.inherit_mcp_servers = _inherit_ta.validate_json(inherit)
         body.keep_transcripts = KEEP_TRANSCRIPTS_HEADER in request.headers
-        if midturn_count := request.headers.get(MIDTURN_SYSTEM_TEXT_HEADER):
-            body.midturn_system_text_count = int(midturn_count)
+        midturn_system_text_count = int(request.headers.get(MIDTURN_SYSTEM_TEXT_HEADER, '0'))
         body.config_dir = json.loads(request.headers.get(CONFIG_DIR_HEADER, 'null'))
         if betas := request.headers.get(BETAS_HEADER):
             body.betas = tuple(betas.split(','))
 
         try:
-            session, kept = await self.sessions.open(request.headers.get(CONVERSATION_HEADER), body)
+            started = await self._start_turn(
+                request.headers.get(CONVERSATION_HEADER), body, midturn_system_text_count=midturn_system_text_count
+            )
         except ClaudeCodeExited:
             return _error_response(500, 'api_error', 'Claude Code exited while it was sent the history.')
         except ClaudeCodeMcpServerNotFound as e:
@@ -1347,6 +1395,18 @@ class ClaudeCodeTransport(httpx2.AsyncBaseTransport):
             return _error_response(400, 'invalid_request_error', message, retry=False)
         except ClaudeSDKError as e:
             return _error_response(500, 'api_error', f'Claude Code failed: {e}')
+        if isinstance(started, httpx2.Response):
+            return started
+        session, kept, first = started
+        stream = _TurnStream(self.sessions, session, kept, first)
+        return httpx2.Response(200, headers={'content-type': 'text/event-stream'}, stream=stream)
+
+    async def _start_turn(
+        self, conversation_id: str | None, body: _MessagesRequest, *, midturn_system_text_count: int
+    ) -> tuple[_Session, bool, list[dict[str, JsonValue]]] | httpx2.Response:
+        session, kept = await self.sessions.open(
+            conversation_id, body, midturn_system_text_count=midturn_system_text_count
+        )
         try:
             try:
                 first, error = await _first_events(session)
@@ -1356,12 +1416,18 @@ class ClaudeCodeTransport(httpx2.AsyncBaseTransport):
                 session.broken = True
                 await self.sessions.release(session, kept=kept)
                 return error
+            if session.pending_additional_context is not None:
+                # The post-tool hook never consumed the pending context (for example, a hook timeout or an older
+                # Claude Code binary without `PostToolUseFailure`). Discard this response before streaming it and
+                # replay into a fresh session so the instruction is never silently dropped.
+                session.broken = True
+                await self.sessions.release(session, kept=kept)
+                return await self._start_turn(conversation_id, body, midturn_system_text_count=0)
         except BaseException:
             session.broken = True
             await self.sessions.release(session, kept=kept)
             raise
-        stream = _TurnStream(self.sessions, session, kept, first)
-        return httpx2.Response(200, headers={'content-type': 'text/event-stream'}, stream=stream)
+        return session, kept, first
 
 
 async def _first_events(session: _Session) -> tuple[list[dict[str, JsonValue]], httpx2.Response | None]:

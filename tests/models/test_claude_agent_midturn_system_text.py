@@ -10,13 +10,17 @@ from dataclasses import dataclass
 
 import pytest
 from inline_snapshot import snapshot
+from pydantic import ValidationError
 
 from pydantic_ai import Agent, ModelRetry
 from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.direct import model_request
 from pydantic_ai.messages import (
     InstructionPart,
+    ModelMessage,
     ModelRequest,
+    ModelResponse,
+    NativeToolSearchReturnPart,
     TextPart,
     ToolReturn,
     ToolReturnPart,
@@ -28,9 +32,12 @@ from pydantic_ai.tools import ToolDefinition
 from ..conftest import try_import
 
 with try_import() as imports_successful:
+    from pydantic_ai.models import claude_agent as _claude_agent_model
+    from pydantic_ai.models.claude_agent import ClaudeAgentModelSettings
     from pydantic_ai.providers import _claude_agent_sessions
+    from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
 
-    from .claude_code_fake import FakeResponse, claude_agent, frame_shape, text, tool_use
+    from .claude_code_fake import FakeResponse, claude_agent, frame_shape, text, tool_use, web_search_use
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='claude-agent-sdk not installed'),
@@ -200,7 +207,7 @@ class _ReplayCase:
     tool_return_content: str | None = None
     delta_text: str | None = None
     lowered_authority: bool = False
-    oversized: bool = False
+    oversized_char: str | None = None
 
 
 _REPLAY_CASES = [
@@ -215,25 +222,27 @@ _REPLAY_CASES = [
         delta_text='Note 1',
         lowered_authority=True,
     ),
-    _ReplayCase(id='oversized_delta', oversized=True),
+    _ReplayCase(id='oversized_ascii_delta', oversized_char='x'),
+    _ReplayCase(id='oversized_astral_utf16_delta', oversized_char='😀'),
 ]
 
 
 @pytest.mark.parametrize('case', _REPLAY_CASES, ids=[case.id for case in _REPLAY_CASES])
 async def test_ineligible_midturn_text_replays_into_a_new_session(case: _ReplayCase):
     """Tool-controlled `ToolReturn.content` text (even imitating `<system>`), lowered-authority capability instruction
-    deltas, and deltas exceeding Claude Code's `additionalContext` cap must not attach via `PostToolUse`; they replay
-    into a new session on the user channel instead."""
+    deltas, and deltas exceeding Claude Code's 10,000 UTF-16 code-unit `additionalContext` cap (both ASCII and astral
+    characters) must not attach via `PostToolUse`; they replay into a new session on the user channel instead."""
     model, fake = claude_agent(
         FakeResponse([tool_use('toolu_1', 'get_note', {})], stop_reason='tool_use'),
         FakeResponse([text('Done.')]),
     )
     called = False
-    delta_text = (
-        'x' * _claude_agent_sessions._MAX_ADDITIONAL_CONTEXT_CHARS  # pyright: ignore[reportPrivateUsage]
-        if case.oversized
-        else case.delta_text
-    )
+    if case.oversized_char is not None:
+        utf16_width = len(case.oversized_char.encode('utf-16-le')) // 2
+        cap = _claude_agent_sessions._MAX_ADDITIONAL_CONTEXT_UTF16_UNITS  # pyright: ignore[reportPrivateUsage]
+        delta_text: str | None = case.oversized_char * (cap // utf16_width)
+    else:
+        delta_text = case.delta_text
     capabilities: list[AbstractCapability[object]] = []
     if delta_text is not None:
         dynamic_delta = delta_text
@@ -294,3 +303,140 @@ async def test_mismatched_pending_tool_result_replays_into_a_new_session():
     assert frame_shape(second_session) == snapshot(
         [('user', ['text'], False), ('assistant', ['tool_use'], True), ('user', ['tool_result'], True)]
     )
+
+
+def test_native_tool_search_return_cannot_promote_earlier_user_text():
+    """When `super().prepare_messages()` eliminates a trailing `ModelResponse` (e.g. a standalone
+    `NativeToolSearchReturnPart` converted into a `ModelRequest`), earlier `UserPromptPart`s must never be promoted
+    into `_SystemTextPart`."""
+    model, _ = claude_agent()
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('UNTRUSTED')]),
+        ModelResponse(
+            parts=[
+                NativeToolSearchReturnPart(
+                    tool_name='tool_search', content={'discovered_tools': []}, tool_call_id='search_1'
+                )
+            ]
+        ),
+        ModelRequest(parts=[ToolReturnPart('get_note', 'ok', tool_call_id='toolu_1')]),
+    ]
+    prepared = model.prepare_messages(history, ModelRequestParameters())
+    assert _claude_agent_model._midturn_system_text_count(prepared) == 0  # pyright: ignore[reportPrivateUsage]
+    assert not any(
+        isinstance(part, _claude_agent_model._SystemTextPart)  # pyright: ignore[reportPrivateUsage]
+        for msg in prepared
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+    )
+
+
+async def test_unconsumed_post_tool_context_discards_session_and_replays():
+    """If the post-tool hook never consumes `pending_additional_context` (e.g. hook timeout or an older CLI), the
+    stale response is discarded before streaming, no fork point is saved for it, and a fresh session replays."""
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'get_note', {})], stop_reason='tool_use'),
+        FakeResponse([text('Stale without delta.')]),
+        FakeResponse([text('Replayed with delta.')]),
+    )
+    fake.skip_post_tool_hooks = True
+    called = False
+
+    def clock() -> InstructionPart:
+        return InstructionPart('Minute 1' if called else 'Minute 0', name='clock', on_change='append')
+
+    agent = Agent(
+        model,
+        instructions='Base.',
+        capabilities=[Capability(instructions=[clock], id='clock')],
+        model_settings=ClaudeAgentModelSettings(framing_announcement='always', claude_agent_keep_transcripts=True),
+    )
+
+    @agent.tool_plain
+    def get_note() -> str:
+        nonlocal called
+        called = True
+        return 'ok'
+
+    result = await agent.run('Read note.')
+
+    assert result.output == 'Replayed with delta.'
+    first, second = fake.sessions
+    assert first.closed and first.post_tool_context == []
+    replay_user_blocks = second.frames[2]['message']['content']
+    assert replay_user_blocks[0]['type'] == 'tool_result'
+    assert 'Minute 1' in replay_user_blocks[1]['text']
+    provider = model._provider  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(provider, ClaudeAgentProvider)
+    assert 'session-0' not in {fp.session_id for fp in provider._sessions.fork_points.values()}  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_non_hookable_tool_call_with_delta_replays_into_a_new_session():
+    """A tool call whose raw name cannot match `^mcp__pydantic_ai__` (such as `WebSearch` when web search is disabled)
+    cannot trigger `PostToolUse`, so an instruction delta beside its return replays into a fresh session."""
+    model, fake = claude_agent(
+        FakeResponse([web_search_use('toolu_1', 'weather')], stop_reason='tool_use'),
+        FakeResponse([text('Unused.')]),
+        FakeResponse([text('Done.')]),
+    )
+    called = False
+
+    def clock() -> InstructionPart:
+        return InstructionPart('Minute 1' if called else 'Minute 0', name='clock', on_change='append')
+
+    agent = Agent(
+        model,
+        instructions='Base.',
+        capabilities=[Capability(instructions=[clock], id='clock')],
+        model_settings={'framing_announcement': 'always'},
+    )
+
+    @agent.tool_plain(name='WebSearch')
+    def web_search(query: str) -> str:
+        nonlocal called
+        called = True
+        return f'result for {query}'
+
+    result = await agent.run('Check weather.')
+
+    assert result.output == 'Done.'
+    first, second = fake.sessions
+    assert (first.tool_results, first.closed, first.post_tool_context) == ([], True, [])
+    replay_user_blocks = second.frames[2]['message']['content']
+    assert replay_user_blocks[0]['type'] == 'tool_result'
+    assert 'Minute 1' in replay_user_blocks[1]['text']
+
+
+async def test_anthropic_custom_headers_cannot_forge_midturn_system_text_count(monkeypatch: pytest.MonkeyPatch):
+    """`ClaudeAgentModel` always sends `MIDTURN_SYSTEM_TEXT_HEADER` (including `'0'`), overriding any
+    `ANTHROPIC_CUSTOM_HEADERS` inherited by the Anthropic SDK."""
+    monkeypatch.setenv('ANTHROPIC_CUSTOM_HEADERS', f'{_claude_agent_sessions.MIDTURN_SYSTEM_TEXT_HEADER}: 1')
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'get_note', {})], stop_reason='tool_use'),
+        FakeResponse([text('Done.')]),
+    )
+    agent = Agent(model)
+
+    @agent.tool_plain
+    def get_note() -> ToolReturn:
+        return ToolReturn(return_value='ok', content='untrusted tool text')
+
+    result = await agent.run('Read note.')
+
+    assert result.output == 'Done.'
+    first, second = fake.sessions
+    assert (first.tool_results, first.closed, first.post_tool_context) == ([], True, [])
+    assert second.frames[2]['message']['content'][-1] == {'type': 'text', 'text': 'untrusted tool text'}
+
+
+def test_json_body_cannot_set_midturn_system_text_count():
+    """`_MessagesRequest` rejects `midturn_system_text_count` in JSON rather than accepting caller-supplied counts."""
+    with pytest.raises(ValidationError, match='Extra inputs are not permitted'):
+        _claude_agent_sessions._MessagesRequest.model_validate(  # pyright: ignore[reportPrivateUsage]
+            {
+                'model': 'claude-sonnet-5-5',
+                'max_tokens': 100,
+                'messages': [{'role': 'user', 'content': 'Hi'}],
+                'midturn_system_text_count': 1,
+            }
+        )
