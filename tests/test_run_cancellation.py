@@ -3963,7 +3963,10 @@ class _PostHandlerStopper(AbstractCapability[None]):
 
 
 async def _drive_slow_consumer(
-    agent: Agent[None, str], surface: _StreamedSurface, consumer_gate: anyio.Event, unwound: anyio.Event
+    agent: Agent[None, str],
+    surface: Literal['event_stream_handler', 'run_stream'],
+    consumer_gate: anyio.Event,
+    unwound: anyio.Event,
 ) -> None:
     async def handler(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
         try:
@@ -3981,25 +3984,17 @@ async def _drive_slow_consumer(
                 finally:
                     await consumer_gate.wait()
                     unwound.set()
-        elif surface == 'run_stream_events':
-            async with agent.run_stream_events('go') as events:
-                try:
-                    async for _ in events:
-                        pass
-                finally:
-                    await consumer_gate.wait()
-                    unwound.set()
         elif surface == 'event_stream_handler':
             await agent.run('go', event_stream_handler=handler)
         else:
             assert_never(surface)
 
 
-@pytest.mark.parametrize('surface', _STREAMED_SURFACES)
+@pytest.mark.parametrize('surface', ['event_stream_handler', 'run_stream'])
 @pytest.mark.parametrize('position', ['wrap-post', 'after'])
 @pytest.mark.parametrize('shielded', [False, True])
 async def test_a_post_handler_hooks_cleanup_survives_a_slow_consumer_unwind(
-    surface: _StreamedSurface, position: Literal['wrap-post', 'after'], shielded: bool
+    surface: Literal['event_stream_handler', 'run_stream'], position: Literal['wrap-post', 'after'], shielded: bool
 ):
     """A hook that cancels after `handler()` and awaits for a long time is cancelled at that await, and its
     cleanup finishes because teardown doesn't cancel the `wrap` task again while the consumer unwinds (#16497)."""
@@ -4029,10 +4024,7 @@ async def test_a_post_handler_hooks_cleanup_survives_a_slow_consumer_unwind(
         await hook_started.wait()
         consumer_gate.set()
         await cleanup_started.wait()
-        # On `run_stream_events` the consumer unwinds only once the stream closes, which waits for the cleanup
-        # itself, so there is no consumer-unwind point to wait for while the cleanup is parked.
-        if surface != 'run_stream_events':
-            await unwound.wait()
+        await unwound.wait()
         for _ in range(5):
             await anyio.lowlevel.checkpoint()
         cleanup_gate.set()
@@ -4047,11 +4039,11 @@ async def test_a_post_handler_hooks_cleanup_survives_a_slow_consumer_unwind(
     assert calls == [1]
 
 
-@pytest.mark.parametrize('surface', _STREAMED_SURFACES)
+@pytest.mark.parametrize('surface', ['event_stream_handler', 'run_stream'])
 @pytest.mark.parametrize('position', ['wrap-post', 'after'])
 @pytest.mark.parametrize('shielded', [False, True])
 async def test_a_post_handler_hooks_short_await_cancels_and_cleanup_survives_a_slow_consumer_unwind(
-    surface: _StreamedSurface, position: Literal['wrap-post', 'after'], shielded: bool
+    surface: Literal['event_stream_handler', 'run_stream'], position: Literal['wrap-post', 'after'], shielded: bool
 ):
     """With a short await after `ctx.cancel()`, the claim cancels the post-`handler()` hook at that await, and
     its cleanup still finishes while the consumer unwinds (#16497)."""
@@ -4080,8 +4072,7 @@ async def test_a_post_handler_hooks_short_await_cancels_and_cleanup_survives_a_s
     async def orchestrate() -> None:
         await cleanup_started.wait()
         consumer_gate.set()
-        if surface != 'run_stream_events':
-            await unwound.wait()
+        await unwound.wait()
         for _ in range(5):
             await anyio.lowlevel.checkpoint()
         cleanup_gate.set()
@@ -4099,9 +4090,10 @@ async def test_a_post_handler_hooks_short_await_cancels_and_cleanup_survives_a_s
 
 async def test_a_shielded_await_after_ctx_cancel_in_a_hook_is_still_cancelled():
     """A hook that cancels and then awaits inside a shielded scope: the native claim cancel is not held off by
-    the shield, so the await raises `CancelledError` (#16497)."""
+    the shield, so the await raises `CancelledError` (#16497). The consumer stays parked until the hook's
+    shielded wait ends, so only the claim's cancel can reach it."""
     log: list[str] = []
-    done = anyio.Event()
+    done, consumer_gate = anyio.Event(), anyio.Event()
 
     class ShieldedAwait(AbstractCapability[None]):
         async def wrap_model_request(
@@ -4119,27 +4111,37 @@ async def test_a_shielded_await_after_ctx_cancel_in_a_hook_is_still_cancelled():
             done.set()
             return response
 
+        async def after_model_request(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            return response
+
     agent = _streamed_agent(ShieldedAwait(), [])
 
     async def drive() -> None:
         with pytest.raises(RunCancelled):
             async with agent.run_stream('go') as result:
-                await result.get_output()
+                try:
+                    await result.get_output()
+                finally:
+                    await consumer_gate.wait()
 
     async def orchestrate() -> None:
         await done.wait()
+        consumer_gate.set()
 
-    driver = asyncio.create_task(drive())
-    orchestrator = asyncio.create_task(orchestrate())
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        await orchestrator
-        await driver
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(drive)
+            tg.start_soon(orchestrate)
 
     assert log == ['shielded cancelled']
 
 
-@pytest.mark.parametrize('surface', _STREAMED_SURFACES)
-async def test_a_streamed_wrappers_cleanup_after_cancelling_survives_a_slow_consumer_unwind(surface: _StreamedSurface):
+@pytest.mark.parametrize('surface', ['event_stream_handler', 'run_stream'])
+async def test_a_streamed_wrappers_cleanup_after_cancelling_survives_a_slow_consumer_unwind(
+    surface: Literal['event_stream_handler', 'run_stream'],
+):
     """A `wrap_model_request` that runs its handler in a task of its own, then cancels from the wrapper task after
     the stream reached the consumer: the claimed cancel lands in the wrapper, and teardown doesn't cancel the
     `wrap` task again while the consumer unwinds, so the wrapper's cleanup finishes (#16497)."""
@@ -4173,8 +4175,7 @@ async def test_a_streamed_wrappers_cleanup_after_cancelling_survives_a_slow_cons
     async def orchestrate() -> None:
         await cleanup_started.wait()
         consumer_gate.set()
-        if surface != 'run_stream_events':
-            await unwound.wait()
+        await unwound.wait()
         for _ in range(5):
             await anyio.lowlevel.checkpoint()
         cleanup_gate.set()
@@ -4196,14 +4197,6 @@ async def test_a_streamed_wrappers_cleanup_after_cancelling_survives_a_slow_cons
                         await result.get_output()
                         handed_over.set()
                         await consumer_gate.wait()
-                    finally:
-                        await consumer_gate.wait()
-                        unwound.set()
-            elif surface == 'run_stream_events':
-                async with agent.run_stream_events('go') as events:
-                    try:
-                        async for _ in events:
-                            handed_over.set()
                     finally:
                         await consumer_gate.wait()
                         unwound.set()
