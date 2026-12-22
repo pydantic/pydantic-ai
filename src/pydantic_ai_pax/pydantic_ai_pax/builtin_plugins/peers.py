@@ -277,7 +277,7 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
         if not self.host.can_wake:
             return ()
         return (
-            _RunPeers[DepsT](self),
+            _RunPeers[DepsT](self._bind_run),
             ToolHoldGuard[DepsT].for_host(
                 self.host,
                 capability_id='peers',
@@ -849,7 +849,7 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
             return f'Refused by {terminal_text(chosen.handle, keep="")}{reason}.'
         return f'Sent to {terminal_text(chosen.handle, keep="")} ({delivery.status}, id {delivery.message_id[:8]}).'
 
-    def run_peers(self, ctx: RunContext[DepsT]) -> Peers[DepsT] | None:
+    def _run_peers(self, ctx: RunContext[DepsT]) -> Peers[DepsT] | None:
         """`Peers` capability bound to this session's active network and conversation address."""
         if (
             not self.host.can_wake
@@ -868,7 +868,7 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
             max_received_per_request=self.settings.max_received_per_request,
         )
 
-    async def track_run(
+    async def _track_run(
         self, address: str, handler: Callable[[], Awaitable[AgentRunResult[Any]]]
     ) -> AgentRunResult[Any]:
         """Track a foreground run's lifecycle so status, polling, and wakes ignore forks and commands."""
@@ -882,7 +882,7 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
             with anyio.CancelScope(shield=True):
                 await self._on_run_end(address, succeeded=succeeded)
 
-    async def bind_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT] | None:
+    async def _bind_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT] | None:
         """Bind `Peers` plus foreground run lifecycle tracking for `ctx`, or `None` when inactive/sandboxed."""
         if self._is_sandboxed(ctx.messages):
             if self._address is not None:
@@ -890,19 +890,19 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
                 self._clear_conversation_state()
             return None
         await self._ensure_registered(ctx.conversation_id)
-        peers = self.run_peers(ctx)
+        peers = self._run_peers(ctx)
         if peers is None:
             return None
         assert self._address is not None
         bound = await peers.for_run(ctx)
-        return CombinedCapability([_RunLifecycle[DepsT](self, self._address), bound])
+        return CombinedCapability([_RunLifecycle[DepsT](self._track_run, self._address), bound])
 
 
 @dataclass
 class _RunLifecycle(AbstractCapability[DepsT]):
     """Track foreground runs for one peer address so status, polling, and wakes ignore forks and commands."""
 
-    plugin: PeersPlugin[DepsT]
+    track: Callable[[str, Callable[[], Awaitable[AgentRunResult[Any]]]], Awaitable[AgentRunResult[Any]]]
     address: str
     id: str | None = field(default='pax_peers_lifecycle', kw_only=True)
 
@@ -912,20 +912,20 @@ class _RunLifecycle(AbstractCapability[DepsT]):
         *,
         handler: Callable[[], Awaitable[AgentRunResult[Any]]],
     ) -> AgentRunResult[Any]:
-        return await self.plugin.track_run(self.address, handler)
+        return await self.track(self.address, handler)
 
 
 @dataclass
 class _RunPeers(AbstractCapability[DepsT]):
-    """`PeersPlugin.run_peers` for each run.
+    """Per-run `Peers` binding for `PeersPlugin`.
 
     Code mode can't see what this builds before the run and trusts it, so it must bind no `FileSystem`,
     `Permissions` or tool guard.
     """
 
-    plugin: PeersPlugin[DepsT]
+    bind: Callable[[RunContext[DepsT]], Awaitable[AbstractCapability[DepsT] | None]]
     id: str | None = field(default='pax_peers', kw_only=True)
 
     async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
-        bound = await self.plugin.bind_run(ctx)
+        bound = await self.bind(ctx)
         return self if bound is None else bound

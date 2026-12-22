@@ -1379,11 +1379,11 @@ async def test_consecutive_wake_cap_run_depth_and_late_socket_messages(tmp_path:
             return None  # type: ignore[return-value]
 
         async def outer_run() -> AgentRunResult[str]:
-            await receiver.track_run('receiver', inner_run)
+            await receiver._track_run('receiver', inner_run)  # pyright: ignore[reportPrivateUsage]
             assert wakes == []
             return None  # type: ignore[return-value]
 
-        await receiver.track_run('receiver', outer_run)
+        await receiver._track_run('receiver', outer_run)  # pyright: ignore[reportPrivateUsage]
         assert len(wakes) == 1
 
         # Burst of messages before the woken turn starts only consumes 1 wake credit, not 2!
