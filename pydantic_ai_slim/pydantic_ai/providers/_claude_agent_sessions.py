@@ -136,6 +136,11 @@ _MAX_SESSIONS = 8
 _MAX_FORK_POINTS = 256
 """Finished answers a provider remembers the transcript entry of, so a new session can fork from one."""
 
+# Claude Code's inline cap for hook `additionalContext` (https://code.claude.com/docs/en/hooks, verified on Claude
+# Code 2.1.328: 10,000 characters are sent verbatim; 10,001 are truncated to a `<persisted-output>` preview pointing
+# to a file that this provider's disabled tools cannot read).
+_MAX_ADDITIONAL_CONTEXT_CHARS = 10_000
+
 PROMPT_CACHE_TTL_MINUTES = 5
 
 _ENV = {
@@ -734,12 +739,15 @@ class _Session:
             or len(extra) != midturn_system_text_count
         ):
             return False
+        additional_context = '\n'.join(str(block.get('text', '')) for block in extra) if extra else None
+        if additional_context is not None and len(additional_context) > _MAX_ADDITIONAL_CONTEXT_CHARS:
+            return False
         mcp_results: dict[str, dict[str, JsonValue]] = {}
         for tool_use_id, block in results.items():
             if (content := _mcp_content(block.get('content', ''))) is None:  # pragma: no cover
                 return False
             mcp_results[tool_use_id] = {'content': content, 'is_error': bool(block.get('is_error'))}
-        self.pending_additional_context = '\n'.join(str(block.get('text', '')) for block in extra) if extra else None
+        self.pending_additional_context = additional_context
         for tool_use_id, mcp_result in mcp_results.items():
             self.result(tool_use_id).set_result(mcp_result)
         self.awaiting_results = []

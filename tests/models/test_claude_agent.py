@@ -1213,6 +1213,42 @@ async def test_instruction_delta_on_multi_tool_batch_attaches_once():
     assert replay_session.frames[2]['message']['content'][2]['text'] == session.post_tool_context[0][1]
 
 
+async def test_oversized_instruction_delta_replays_into_a_new_session():
+    """An `on_change='append'` delta exceeding Claude Code's `additionalContext` cap replays into a new session
+    instead of being silently truncated to a `<persisted-output>` preview pointing at an unreadable file."""
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'get_note', {})], stop_reason='tool_use'),
+        FakeResponse([text('Done.')]),
+    )
+    large_delta = 'x' * _claude_agent_sessions._MAX_ADDITIONAL_CONTEXT_CHARS  # pyright: ignore[reportPrivateUsage]
+    called = False
+
+    def digest() -> InstructionPart:
+        return InstructionPart(large_delta if called else 'Initial', name='digest', on_change='append')
+
+    agent = Agent(
+        model,
+        instructions='Base.',
+        capabilities=[Capability(instructions=[digest], id='digest')],
+        model_settings={'framing_announcement': 'always'},
+    )
+
+    @agent.tool_plain
+    def get_note() -> str:
+        nonlocal called
+        called = True
+        return 'ok'
+
+    result = await agent.run('Read note.')
+
+    assert result.output == 'Done.'
+    first, second = fake.sessions
+    assert (first.tool_results, first.closed, first.post_tool_context) == ([], True, [])
+    replay_user_blocks = second.frames[2]['message']['content']
+    assert replay_user_blocks[0]['type'] == 'tool_result'
+    assert large_delta in replay_user_blocks[1]['text']
+
+
 @dataclass
 class City:
     city: str
