@@ -910,7 +910,7 @@ the model is sent that result with field names: the text of an earlier message c
 cache misses from there on. Set `serialize_by_alias=True` in the model's `model_config` to keep the
 aliases:
 
-```python {title="keep a tool result's aliases in stored history"}
+```python {title="aliased_tool_results.py"}
 from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
 
@@ -927,7 +927,9 @@ class Order(BaseModel):
 part = ToolReturnPart(tool_name='get_order', content=Order(order_id=7), tool_call_id='call-1')
 messages: list[ModelMessage] = [ModelRequest(parts=[part])]
 loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
-assert part.model_response_str() == '{"orderId":7}'
+loaded_part = loaded[0].parts[0]
+assert isinstance(loaded_part, ToolReturnPart)
+assert loaded_part.model_response_str() == '{"orderId":7}'
 assert ModelMessagesTypeAdapter.dump_json(loaded) == ModelMessagesTypeAdapter.dump_json(messages)
 ```
 
