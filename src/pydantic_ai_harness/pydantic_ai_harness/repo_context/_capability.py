@@ -1258,7 +1258,7 @@ def _config_value(raw: str) -> str:
 
 
 _CONFIG_ESCAPES = {'n': '\n', 't': '\t', 'b': '\b'}
-"""The escapes Git decodes in a config value besides an escaped backslash or double quote, which stand for themselves."""
+"""The escapes Git decodes in a config value besides `\\\\` and `\\"`, which stand for themselves."""
 _SECTION_NAME = re.compile(r'\[\s*([A-Za-z0-9.-]*?)(?=[\s".\]]|$)')
 """A Git config section header's name, before a subsection in quotes or after a `.`."""
 
