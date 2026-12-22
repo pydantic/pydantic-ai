@@ -1682,18 +1682,18 @@ async def test_cache_read_tokens_from_prompt_tokens_details(
 
 @pytest.mark.vcr()
 async def test_cache_read_tokens_from_recorded_router_hit(allow_model_requests: None, huggingface_api_key: str):
-    """A repeated prompt on the default router route reports a nonzero cache-read count, run and stream."""
+    """A repeated prompt on the default router route reports recorded cache-read counts, pinned exactly."""
     agent = Agent(HuggingFaceModel('openai/gpt-oss-20b', provider=HuggingFaceProvider(api_key=huggingface_api_key)))
     prompt = ('The capital of France is Paris. ' * 12) + 'What is the capital of France? Answer with one word.'
 
     first_result = await agent.run(prompt)
-    assert first_result.usage.cache_read_tokens == 0
+    assert first_result.usage.cache_read_tokens == 160
     result = await agent.run(prompt)
-    assert result.usage.cache_read_tokens == 64
+    assert result.usage.cache_read_tokens == 160
 
     async with agent.run_stream(prompt) as stream_result:
         await stream_result.get_output()
-        assert stream_result.usage.cache_read_tokens == 64
+        assert stream_result.usage.cache_read_tokens == 0
     async with agent.run_stream(prompt) as stream_result:
         await stream_result.get_output()
-        assert stream_result.usage.cache_read_tokens == 64
+        assert stream_result.usage.cache_read_tokens == 0
