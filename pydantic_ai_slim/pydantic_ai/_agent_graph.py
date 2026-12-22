@@ -8203,6 +8203,24 @@ def _record_capability_unloads(
     ctx.state.event_stream_buffer.append(_messages.CapabilityLoadDeltaEvent(part=part))
 
 
+def _split_client_loads(
+    added: list[_messages.ModelMessage],
+) -> tuple[list[_messages.ModelMessage], list[_enqueue.CapabilityLoadRecord]]:
+    """The requests `keep_loaded_state` added that hold a client's loads, and the records the others hold.
+
+    A client's loads keep the request marked as `sanitize_messages` marks one, so they stay a client's loads.
+    """
+    from_client = [message for message in added if _holds_client_loads(message)]
+    records = [
+        part
+        for message in added
+        if not _holds_client_loads(message)
+        for part in message.parts
+        if isinstance(part, _enqueue.CapabilityLoadRecord)
+    ]
+    return from_client, records
+
+
 def _keep_loaded_state_across_response_compaction(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
     request: _messages.ModelRequest,
@@ -8237,16 +8255,7 @@ def _keep_loaded_state_across_response_compaction(
         host_only=host_only_capability_ids(ctx.deps.capabilities),
     )
     existing = {id(message) for message in history}
-    added = [message for message in restored if id(message) not in existing]
-    # A client's loads keep the request marked as `sanitize_messages` marks one, so they stay a client's loads.
-    from_client = [message for message in added if _holds_client_loads(message)]
-    records = [
-        part
-        for message in added
-        if not _holds_client_loads(message)
-        for part in message.parts
-        if isinstance(part, _enqueue.CapabilityLoadRecord)
-    ]
+    from_client, records = _split_client_loads([message for message in restored if id(message) not in existing])
     surviving = [
         part
         for message in keep_surviving_parts(

@@ -44,7 +44,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from .conftest import try_import
-from .function_model_prefix import COMPACTION_REWRITES_HISTORY
+from .function_model_prefix import COMPACTION_REWRITES_HISTORY, TOOLS_CHANGE_MID_RUN
 
 with try_import() as starlette_import_successful:
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter
@@ -399,6 +399,7 @@ async def test_a_clients_load_of_a_host_only_capability_is_dropped() -> None:
     )
 
 
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 async def test_a_clients_load_of_a_host_only_capability_a_later_step_registers_is_dropped() -> None:
     """A per-step `DynamicCapability` can register the capability only after the run started, past its first check.
 

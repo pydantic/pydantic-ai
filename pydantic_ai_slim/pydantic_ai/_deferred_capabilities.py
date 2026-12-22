@@ -646,12 +646,17 @@ def filter_revoked_loads(
             result.append(message)
         elif parts:
             result.append(replace(message, parts=parts))
-        elif client_start is None and isinstance(message, ModelRequest):
-            # After sanitization, dropping a request could expose an earlier tool call to promptless resume.
-            result.append(replace(message, parts=[CapabilityLoadDeltaPart(loaded=[])]))
-        elif client_start is None and keep_emptied_responses:
-            result.append(replace(message, parts=[]))
+        elif client_start is None and (emptied := _emptied(message, keep_emptied_responses)) is not None:
+            result.append(emptied)
     return result
+
+
+def _emptied(message: ModelMessage, keep_emptied_responses: bool) -> ModelMessage | None:
+    """What stands in for a sanitized message `filter_revoked_loads` left with no parts, if anything."""
+    if isinstance(message, ModelRequest):
+        # After sanitization, dropping a request could expose an earlier tool call to promptless resume.
+        return replace(message, parts=[CapabilityLoadDeltaPart(loaded=[])])
+    return replace(message, parts=[]) if keep_emptied_responses else None
 
 
 def _without_load_of(
