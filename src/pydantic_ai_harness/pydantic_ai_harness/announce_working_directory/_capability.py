@@ -29,8 +29,8 @@ class LoadedWorkingDirectory:
 
     It's resolved when the capability loads, which is when the workspace starts, and once per run like
     `AnnounceWorkingDirectory`'s line: the capability keeps one as per-run `CapabilityState`, so each run starts from a
-    fresh one. An active `AnnounceWorkingDirectory`
-    (one of yours, or one an always-on `FileSystem` or `Shell` brought) already states the line, so there's none here.
+    fresh one. An active `AnnounceWorkingDirectory` (one of yours, or one an always-on `FileSystem` or `Shell` brought)
+    already states the line, so there's none here.
 
     Nor is there one below `'operator'` workspace authority: the workspace reports the path, and these are the
     capability's own instructions, which can't be stated at the workspace's lower authority as
