@@ -100,8 +100,7 @@ ALLOWED_HEADERS = {
 SCRUBBED_JSON_FIELDS = ('access_token', 'id_token', 'refresh_token', 'safety_identifier')
 # OpenRouter error responses echo the id of the account whose key made the request. Requests keep `user_id`: Z.AI
 # takes the caller's own end-user id there.
-# `system_fingerprint` identifies the serving backend build behind a routed provider, so responses blank it too.
-SCRUBBED_RESPONSE_JSON_FIELDS = ('user_id', 'system_fingerprint')
+SCRUBBED_RESPONSE_JSON_FIELDS = ('user_id',)
 # ElevenLabs `GET /v1/convai/agents/{id}` carries the workspace owner's identity in `access_info`, and Fish Audio
 # agent/tool responses carry the recording account's `workspace_id` at top level and inside `tools[]`.
 SCRUBBED_NESTED_JSON_FIELDS = ('creator_email', 'creator_name', 'workspace_id')
@@ -372,34 +371,9 @@ def scrub_body(
     if content_type == 'text/xml':
         return scrub_xml_credentials(body)
     # Codex SSE responses can omit the content-type header.
-    if content_type.startswith('text/event-stream') or body.startswith((b'event:', b'data:')):
-        scrubbed = _SAFETY_IDENTIFIER.sub(r'\1"scrubbed"', body.decode('utf-8')).encode('utf-8')
-        return _scrub_event_stream_fields(scrubbed, json_fields)
+    if body.startswith((b'event:', b'data:')):
+        return _SAFETY_IDENTIFIER.sub(r'\1"scrubbed"', body.decode('utf-8')).encode('utf-8')
     return body
-
-
-def _scrub_event_stream_fields(body: bytes, json_fields: tuple[str, ...]) -> bytes:
-    """Blank the named response fields in each `data:` JSON line of an event stream."""
-    lines: list[bytes] = []
-    for line in body.split(b'\n'):
-        if not line.startswith(b'data:'):
-            lines.append(line)
-            continue
-        try:
-            parsed: Any = json.loads(line[5:])
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            lines.append(line)
-            continue
-        if not is_str_dict(parsed):
-            lines.append(line)
-            continue
-        changed = False
-        for field in json_fields:
-            if parsed.get(field) is not None:
-                parsed[field] = 'scrubbed'
-                changed = True
-        lines.append(b'data: ' + json.dumps(parsed).encode('utf-8') if changed else line)
-    return b'\n'.join(lines)
 
 
 def before_record_request(request: RawRequest) -> RawRequest:

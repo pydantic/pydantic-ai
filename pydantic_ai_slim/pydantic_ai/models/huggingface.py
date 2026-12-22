@@ -768,7 +768,7 @@ def _map_usage(response: ChatCompletionOutput | ChatCompletionStreamOutput) -> u
     )
     # `prompt_tokens_details` isn't declared by the `huggingface_hub` types, so a backend that reports it leaves
     # it as an extra attribute: recorded router responses carry it (see
-    # `tests/models/cassettes/test_huggingface/test_default_route_reports_the_router[stream].yaml`), in the
+    # `tests/models/cassettes/test_huggingface/test_cache_read_tokens_from_recorded_router_hit.yaml`), in the
     # OpenAI-standard shape documented at
     # https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/retrieve
     # Set the field only when it's a real count: `UsageBase.__eq__` compares `__dict__` keys, so assigning `None`
