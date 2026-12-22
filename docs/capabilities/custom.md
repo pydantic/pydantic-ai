@@ -600,6 +600,8 @@ print(HandoffNotePart.kind)
 
 This example keeps the latest part for each `agent_id`. To keep just one latest part across all sub-agents, pass `compaction_survival=CompactionSurvival(keep_latest_by=())`.
 
+By default the latest part survives for the rest of the conversation, in later runs too. For a part that only describes the run that recorded it, such as the files a capability loaded for the task at hand, pass `lifetime='run'`: a compaction in that run still restores the part, but a compaction in a later run drops it like any other part, and the capability records it again if that run needs it. A part restored by a compaction stores the run that recorded it as its [`origin_run_id`][pydantic_ai.messages.CapabilityPart.origin_run_id], so it keeps that run wherever it ends up.
+
 After any compaction, including provider-native compaction, Pydantic AI checks the latest part for each key since the previous compaction. If compaction dropped it, Pydantic AI restores it as stored, [alongside any restored capability loads](compaction.md#the-compaction-hook), right after the summary or the provider's compaction response.
 
 A part with the same key that's at least as new supersedes the dropped part. For example, if a tool enqueues a newer note from the same sub-agent for the request after provider-native compaction, Pydantic AI doesn't restore the old note alongside it.

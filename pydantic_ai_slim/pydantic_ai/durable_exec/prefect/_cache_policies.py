@@ -24,6 +24,7 @@ from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CapabilitySource,
+    CompactionSurvival,
     FileUrl,
     InstructionDeltaPart,
     ModelRequestAttempt,
@@ -253,7 +254,7 @@ def _sorted_sets(value: Any) -> Any:
 _CACHE_EXCLUDED_FIELDS = frozenset({'timestamp', 'run_id', 'conversation_id'})
 """Message dataclass fields excluded from cache key computation as they vary per-run."""
 
-_CAPABILITY_PART_EXCLUDED_FIELDS = frozenset({'timestamp', 'record_id'})
+_CAPABILITY_PART_EXCLUDED_FIELDS = frozenset({'timestamp', 'record_id', 'origin_run_id'})
 """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]'s per-record fields, which never reach the model.
 
 Excluded on every kind, which is usually defined outside `pydantic_ai`; the kind's own fields stay in the key.
@@ -397,6 +398,8 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
     if isinstance(obj, CapabilityPart) and obj.compaction_survival is None:
         # A set policy stays in the key: it decides which parts later requests carry after a compaction.
         unset.add('compaction_survival')
+    if isinstance(obj, CompactionSurvival) and obj.lifetime == 'conversation':
+        unset.add('lifetime')
     return frozenset(unset)
 
 

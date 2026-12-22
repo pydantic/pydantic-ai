@@ -1565,7 +1565,7 @@ def _keep_capability_loads(
         original, compacted, kept_from=kept_from, deferred_ids=deferred_capability_ids(run_context)
     )
     messages = keep_lowered_instructions(original, messages, kept_from=kept_from)
-    messages = keep_surviving_parts(original, messages, kept_from=kept_from)
+    messages = keep_surviving_parts(original, messages, kept_from=kept_from, run_id=run_context.run_id)
     if messages is not compacted:
         inserted = len(messages) - len(compacted)
         index = next(
@@ -8207,6 +8207,7 @@ def _keep_loaded_state_across_response_compaction(
             history[:index],
             history,
             kept_from=len(history),
+            run_id=ctx.state.run_id,
             upcoming=[
                 message
                 for pending in list(ctx.state.pending_messages)

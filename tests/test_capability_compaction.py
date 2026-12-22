@@ -4203,6 +4203,88 @@ async def test_a_loaded_history_keeps_the_policy_of_a_kind_this_process_does_not
     assert _capability_contents(result.all_messages()) == ['a v2', 'b v2']
 
 
+@dataclass(kw_only=True)
+class _LoadedFilesPart(
+    DataCapabilityPart[str],
+    namespace='test_capability_compaction',
+    name='loaded_files',
+    tag='loaded_files',
+    compaction_survival=CompactionSurvival(keep_latest_by=(), lifetime='run'),
+):
+    pass
+
+
+def _run_scoped_history(run_id: str | None) -> list[ModelMessage]:
+    """A board state, which is kept for the conversation, and loaded files, which are kept for their run."""
+    return [
+        ModelRequest(
+            parts=[
+                UserPromptPart('one'),
+                _board('a', 'a v1'),
+                _LoadedFilesPart(content='files v1', source=OperatorSource()),
+            ],
+            run_id=run_id,
+        ),
+        ModelResponse(parts=[TextPart('ok')], run_id=run_id),
+    ]
+
+
+async def test_a_run_scoped_part_survives_a_compaction_in_its_own_run():
+    """Added again like any surviving part, carrying its run, so a compaction in a later run still drops it."""
+    calls = iter([ToolCallPart('load_files', {}), ToolCallPart('compact_now', {})])
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[next(calls, TextPart('done'))])
+
+    agent = Agent(FunctionModel(model), capabilities=[Summarize()])
+
+    @agent.tool
+    def load_files(ctx: RunContext[Any]) -> str:
+        ctx.enqueue(_LoadedFilesPart(content='files v1', source=OperatorSource()))
+        return 'loaded'
+
+    @agent.tool
+    def compact_now(ctx: RunContext[Any]) -> str:
+        ctx.request_compaction()
+        return 'compacting'
+
+    result = await agent.run('one', run_id='first')
+
+    messages = result.all_messages()
+    assert _capability_contents(messages) == ['files v1']
+    [restored] = [part for message in messages for part in message.parts if isinstance(part, _LoadedFilesPart)]
+    assert restored.origin_run_id == 'first'
+
+    later = await Agent(seen_by([]), capabilities=[RequestOnce(), Summarize()]).run(
+        'two', message_history=messages, run_id='second'
+    )
+
+    assert _capability_contents(later.all_messages()) == []
+
+
+@pytest.mark.parametrize('run_id', ['earlier', None], ids=['earlier-run', 'no-run-id'])
+async def test_a_run_scoped_part_from_another_run_does_not_survive_a_compaction(run_id: str | None):
+    """Only the conversation-scoped part is added again, also when the stored history lost its `run_id`."""
+    agent = Agent(seen_by([]), capabilities=[RequestOnce(), Summarize()])
+    result = await agent.run('two', message_history=_run_scoped_history(run_id))
+
+    assert _capability_contents(result.all_messages()) == ['a v1']
+
+
+def test_the_lifetime_and_origin_run_are_stored_only_when_set():
+    """Parts of a conversation-scoped kind, never added again, serialize as before both fields existed."""
+    restored = replace(_LoadedFilesPart(content='files', source=OperatorSource()), origin_run_id='first')
+    dumped = ModelMessagesTypeAdapter.dump_python(
+        [ModelRequest(parts=[_board('a', 'a v1'), restored])], mode='json'
+    )
+    board, files = dumped[0]['parts']
+    assert 'origin_run_id' not in board and 'lifetime' not in board['compaction_survival']
+    assert files['origin_run_id'] == 'first' and files['compaction_survival']['lifetime'] == 'run'
+
+    [loaded] = ModelMessagesTypeAdapter.validate_python(dumped)
+    assert loaded.parts[1] == restored
+
+
 async def test_the_latest_part_survives_an_in_request_provider_compaction():
     """Added again once, on the request after the compaction response, where the load records go."""
     provider = _InRequestCompaction(then_calls=2)
