@@ -1563,9 +1563,7 @@ class TestReminder:
                 [
                     ModelRequest(parts=[UserPromptPart('hi')]),
                     ModelResponse(parts=[ToolCallPart('write_plan', {}, tool_call_id='c1')]),
-                    ModelRequest(
-                        parts=[_plan_return('1. [ ] Do X\n(0/1 completed)')]
-                    ),
+                    ModelRequest(parts=[_plan_return('1. [ ] Do X\n(0/1 completed)')]),
                 ],
                 id='returned',
             ),
@@ -1860,6 +1858,7 @@ class TestEndToEnd:
         else:
             assert write_plan_result['role'] == 'tool'
         assert '1. [~] read the report' in json.dumps(write_plan_result)
+        assert '<plan_reminder>' not in json.dumps(write_plan_result)
         for body, later in zip(bodies, bodies[1:]):
             assert later.get('tools') == body.get('tools') and later.get('system') == body.get('system')
             assert sent(later)[: len(sent(body))] == sent(body)
