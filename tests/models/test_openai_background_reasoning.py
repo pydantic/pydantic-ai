@@ -1147,7 +1147,7 @@ async def test_background_expired_web_search_and_code_interpreter_vcr(
     input_items = _input_dicts(follow_up_input)
     types = [item.get('type') for item in input_items]
     assert 'code_interpreter_call' not in types
-    assert all(not str(item.get('id') or '').startswith(('ws_', 'ci_')) for item in input_items)
+    assert all(item.get('id') is None for item in input_items)
     code_calls = [
         item for item in input_items if item.get('type') == 'function_call' and item.get('name') == 'code_execution'
     ]
