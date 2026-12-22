@@ -23,6 +23,7 @@ from copy import copy as shallow_copy
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path, PurePath
+from time import monotonic
 from typing import Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
@@ -2033,6 +2034,7 @@ class Session(Generic[DepsT, OutputT]):
         self._pending_steering: list[ModelRequest] = []
         self._steering_ids: set[str] = set()
         self._delivered_steering = 0
+        self._steering_delivered_at = 0.0
         self.on_unread_steering: Callable[[Sequence[str]], bool] | None = None
         """Called when a turn ends with steering its model never read, with that steering's text; returns whether it was reported."""
         self.steering_reported = False
@@ -3045,16 +3047,16 @@ class Session(Generic[DepsT, OutputT]):
             await self._close_retired_models(all_of_them=True)
 
     def steering_status(self) -> str:
-        """The footer divider's steering label: pending, not delivered after the turn, or delivered this turn.
+        """The footer divider's steering label: pending, not delivered after the turn, or recently delivered.
 
         Empty when there's none. Delivered means included in history, not acknowledged by the provider. The delivered
-        count stays after the turn ends, until the next prompt starts.
+        count covers the whole turn; it clears a few seconds after the last delivery, or when the turn ends.
         """
         if count := len(self._pending_steering) + len(self._steering_ids):
             return f'Steering at next checkpoint: {count}'
         if self.unread_steering and not self.running:
             return f'Not delivered: {len(self.unread_steering)}. Recall and retry.'
-        if self._delivered_steering:
+        if self._delivered_steering and monotonic() - self._steering_delivered_at < 5:
             return f'Steering delivered: {self._delivered_steering}'
         return ''
 
@@ -3474,7 +3476,6 @@ class Session(Generic[DepsT, OutputT]):
             deferred_results = (
                 unanswered_deferred_results(pending) if pending is not None and content is not None else None
             )
-            self._delivered_steering = 0
             self._accepting_steering = True
             self.unknown_outcome_calls = ()
             with session_context(self.summary.id), self._folder_authority():
@@ -3502,6 +3503,7 @@ class Session(Generic[DepsT, OutputT]):
             self._run_context = self._last_context = None
             self._pending_steering.clear()
             self._steering_ids.clear()
+            self._delivered_steering = 0
             self._running = False
             self.typed_prompt = None
             if cancelled and self.on_cancel_stage is not None:
@@ -3863,6 +3865,7 @@ class Session(Generic[DepsT, OutputT]):
             if isinstance(event, EnqueuedMessagesEvent) and event.enqueue_id in self._steering_ids:
                 self._steering_ids.remove(event.enqueue_id)
                 self._delivered_steering += 1
+                self._steering_delivered_at = monotonic()
             reported = self._report_new_response(ctx.messages, reported)
             await self._checkpoint.observe(ctx.run_id, ctx.messages, event)
             self._record_write_diff(event)
