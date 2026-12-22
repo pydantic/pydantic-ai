@@ -236,7 +236,7 @@ This installs `pydantic-ai-slim` at the matching version, so no separate Pydanti
 The `anthropic` and `cli` extras pass through to Pydantic AI; for another provider add its
 `pydantic-ai-slim` extra, for example `uv add "pydantic-ai-slim[openai]"`. Capabilities
 with optional dependencies declare their own extra, for example `[coder]`, `[codemode]`, `[modal]`,
-`[ipython]`, `[e2b]`, `[sprites]`, `[daytona]`, `[boxd]`, `[bedrock-agentcore]`, `[azure-container-apps-sandbox]`, `[smol]`, `[boxlite]`, `[dynamic-workflow]`, `[skills]`, `[researcher]`, `[exa]`, `[playwright]`, `[cdp-browser]`, or `[github]`.
+`[ipython]`, `[e2b]`, `[sprites]`, `[daytona]`, `[boxd]`, `[bedrock-agentcore]`, `[azure-container-apps]`, `[smol]`, `[boxlite]`, `[dynamic-workflow]`, `[skills]`, `[researcher]`, `[exa]`, `[playwright]`, `[cdp-browser]`, or `[github]`.
 Each reference gives the exact install line.
 
 ## Imports

@@ -5,11 +5,9 @@ description: "Run a Pydantic AI agent's commands and file edits in an Azure Cont
 
 # Azure Container Apps Sandbox
 
-Run your agent's commands and file edits in an isolated [Azure Container Apps sandbox](https://learn.microsoft.com/azure/container-apps/sandboxes-overview), a microVM in a sandbox group in your Azure subscription, instead of on your machine. Use it when the agent's work has to stay inside Azure, under your tenant's identity, network and data-residency rules.
+Run your agent's commands and file edits in an isolated [Azure Container Apps sandbox](https://learn.microsoft.com/azure/container-apps/sandboxes-overview), a microVM in a sandbox group in your Azure subscription, instead of on your machine. Use it when command execution and workspace files need to run inside Azure under your tenant's identity, network and data-residency rules (model calls and telemetry still follow your application's configuration, and sandboxes have outbound internet access unless you configure an egress policy on the sandbox group).
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/azure_container_apps_sandbox/)
-
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
 ```mermaid
 flowchart LR
@@ -29,10 +27,10 @@ flowchart LR
 ## Install
 
 ```bash
-pip/uv-add "pydantic-ai-harness[coder,azure-container-apps-sandbox,anthropic]"
+pip/uv-add "pydantic-ai-harness[coder,azure-container-apps,anthropic]"
 ```
 
-The `azure-container-apps-sandbox` extra installs [`azure-containerapps-sandbox`](https://pypi.org/project/azure-containerapps-sandbox/) and `azure-identity`. That SDK is a community preview and needs Python 3.13 or later, so the extra installs nothing on older Pythons. The `coder` extra is there because the examples use `Coder`; the sandbox itself doesn't need it. The `anthropic` extra is there because the examples use an Anthropic model; swap it for your model provider's extra, and set `ANTHROPIC_API_KEY` for the examples.
+The `azure-container-apps` extra installs [`azure-containerapps-sandbox`](https://pypi.org/project/azure-containerapps-sandbox/) and `azure-identity`. That SDK is a community preview and needs Python 3.13 or later, so the extra installs nothing on older Pythons. The `coder` extra is there because the examples use `Coder`; the sandbox itself doesn't need it. The `anthropic` extra is there because the examples use an Anthropic model; swap it for your model provider's extra, and set `ANTHROPIC_API_KEY` for the examples.
 
 You need a [sandbox group](https://learn.microsoft.com/azure/container-apps/sandboxes-overview), and a credential with the **Container Apps SandboxGroup Data Owner** role on it. Name the group in the environment:
 
@@ -84,9 +82,9 @@ To come back without the message history, store `result.workspace.ref` and pass 
 
 The service runs a command as one request that answers when it exits, and takes no timeout and no way to stop it. So each command runs detached: it starts in a session of its own, with stdin at EOF and its output in files under `/tmp`, and the backend asks every 10 seconds or less whether it has exited, then reads its output. On a timeout or cancellation, another command stops the command's process group, and the timeout error carries up to the last 4 KiB of each stream. A command whose combined output passes 10 MiB raises `WorkspaceOutputLimitError`, with the first 64 KiB of each stream; redirect large output to a file instead. A background process the command starts doesn't hold up its result.
 
-The image needs `/bin/sh` with the usual tools (`env`, `base64`, `head`, `tail`, `wc`, `dirname`, `mkdir`, `rm` and others), plus `setsid` and GNU `readlink`, which `ubuntu` has. Stopping a command on timeout or cancellation needs `setsid`, so on an image without it every command raises `WorkspaceError` before it starts.
+The image needs `/bin/sh` with the usual tools (`env`, `base64`, `head`, `tail`, `wc`, `dirname`, `mkdir`, `rm` and others) and `setsid`, which `ubuntu` has. Stopping a command on timeout or cancellation needs `setsid`, so on an image without it every command raises `WorkspaceError` before it starts.
 
-File reads, writes, stats and listings use the sandbox group's file API, and follow symlinks. The file API refuses a write whose last component is a symlink, dangling or not, so such a write is repeated on the path the shell resolves the link to. It also can't tell an empty file from a FIFO or a device, so reading an empty file takes one more short command, and reading or writing a FIFO or a device raises `OSError`. A write to one takes a while to fail, because the service only drops the connection. Making a directory, removing a path and checking that one exists run as short shell commands. On the `ubuntu` image, commands run as `root`, and file operations have root's access.
+File reads, writes, stats and listings use the sandbox group's file API, and follow symlinks. The file API refuses a write whose last component is a symlink, dangling or not, so such a write resolves the target through `stat_file` and retries once on the resolved path. It also can't tell an empty file from a FIFO or a device, so reading an empty file takes one more short command, and reading a FIFO or a device raises `OSError`. Writing to a FIFO ends with the service dropping the connection and raises `OSError`. Making a directory, removing a path and checking that one exists run as short shell commands. On the `ubuntu` image, commands run as `root`, and file operations have root's access.
 
 See [Workspaces](../workspace.md) for more.
 
@@ -113,10 +111,11 @@ async def main() -> None:
         result = await agent.run('Fix the bug in calc.py and show that it works.', workspace=backend)
         print(result.output)
     finally:
-        ref = backend.ref  # set once the sandbox exists
-        if ref is not None:
-            await AzureContainerAppsSandbox().destroy(ref)
-        await backend.aclose()
+        try:
+            if (ref := backend.ref) is not None:
+                await AzureContainerAppsSandbox().destroy(ref)
+        finally:
+            await backend.aclose()
 
 
 if __name__ == '__main__':
@@ -172,7 +171,7 @@ async def delete_sandbox(ref: WorkspaceRef) -> None:
     await AzureContainerAppsSandbox().destroy(ref)
 ```
 
-`destroy(ref)` deletes the sandbox by its id without resuming it; deleting one that is already gone returns quietly. `AzureContainerAppsSandbox.backend(ref)` constructs an attached backend without I/O.
+`destroy(ref)` requests deletion of the sandbox by its id without resuming it (returning once Azure accepts the delete); deleting one that is already gone returns quietly. `AzureContainerAppsSandbox.backend(ref)` constructs an attached backend without I/O.
 
 ## Configuration
 
@@ -181,15 +180,14 @@ async def delete_sandbox(ref: WorkspaceRef) -> None:
 | `client` | A `SandboxGroupClient` for the sandbox group, which you close. Default: `None`, a client per run from the environment, authenticated with `DefaultAzureCredential`. Code only: an agent spec cannot set it. |
 | `disk` | Public image a new sandbox starts from. Default: `None`, `'ubuntu'` unless `disk_id` or `snapshot_id` is given. |
 | `disk_id` | Private image a new sandbox starts from, instead of `disk`. Default: `None`. |
-| `snapshot_id` | Snapshot a new sandbox starts from, instead of `disk`. Default: `None`. |
-| `cpu` | CPU of a new sandbox. Default: `'1000m'`, one core. |
-| `memory` | Memory of a new sandbox. Default: `'2048Mi'`. |
-| `auto_suspend_seconds` | Seconds without use after which Azure suspends a new sandbox. Default: `300`. An operation after this long resumes the sandbox first. |
-| `auto_suspend_mode` | What a suspended sandbox keeps: `'Memory'` (disk and memory, so background processes carry on) or `'Disk'`. Default: `'Memory'`. |
+| `snapshot_id` | Snapshot a new sandbox starts from, instead of `disk`. Cannot be combined with `cpu`, `memory`, `auto_suspend_seconds`, or `auto_suspend_mode`: a restored sandbox keeps the snapshot's size and suspend policy. Default: `None`. |
+| `cpu` | CPU of a new sandbox, in Kubernetes quantity form. Default: `None` (`'1000m'`, one core, when not restoring from a snapshot). |
+| `memory` | Memory of a new sandbox, in Kubernetes quantity form. Default: `None` (`'2048Mi'` when not restoring from a snapshot). |
+| `auto_suspend_seconds` | Seconds without use after which Azure suspends a new sandbox. Default: `None` (`300` when not restoring from a snapshot). An operation after this long resumes the sandbox first. |
+| `auto_suspend_mode` | What a suspended sandbox keeps: `'Memory'` (disk and memory, so background processes carry on) or `'Disk'`. Default: `None` (`'Memory'` when not restoring from a snapshot). |
 | `working_dir` | Absolute directory commands start in and relative paths resolve against. Default: `None`, the image's own. Created in a new sandbox; in an attached one it must already exist. |
 | `env` | Environment variables every command gets. Default: `None`. Nothing from your machine's environment reaches the sandbox. The agent's commands can read these values, so leave out secrets the agent should not see. |
-| `authority` | Who wrote the sandbox's files. A capability that puts a file's text in the prompt gives it no more [authority](../workspace-custom.md#workspace-authority) than this. Default: `'operator'`, your own files. Use `'user'` for the user's files, and `'none'` for files nobody on your side wrote, such as a cloned third-party repository. |
-| `path_authority` | Levels for some directories and files, overriding `authority` under them. The longest matching path wins. Paths are in the sandbox, relative to the working directory or absolute, and `~` isn't expanded. Default: `None`. |
+| `authority` | Who wrote the sandbox's files. A capability that puts a file's text in the prompt gives it no more [authority](../workspace-custom.md#workspace-authority) than this. Default: `'operator'`, your own files. Use `'user'` for the user's files, and `'none'` for files nobody on your side wrote, such as a cloned third-party repository. It can also map paths to levels, such as `{'vendor': 'none'}` (`'.'` is the working directory, the longest matching path wins, and `~` isn't expanded). |
 
 Pass at most one of `disk`, `disk_id` and `snapshot_id`. The image and size options only shape a new sandbox; `auto_suspend_seconds`, `working_dir` and `env` also apply when you reattach.
 
@@ -197,7 +195,7 @@ Pass at most one of `disk`, `disk_id` and `snapshot_id`. The image and size opti
 
 ## Telemetry
 
-`AzureContainerAppsSandbox` emits no spans of its own. Core's [instrumentation](../capabilities/instrumentation.md) records the sandbox on the agent run span as `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`, and each command or file operation a tool makes runs inside that tool call's span. The Azure SDK traces its own requests through `azure-core`'s tracing when you enable it. Creating a sandbox also logs `Created Azure Container Apps sandbox <id>` at INFO on the `pydantic_ai_harness.azure_container_apps_sandbox._backend` logger, so the id is on record even if the run ends before it is stored.
+`AzureContainerAppsSandbox` records creating its sandbox, or attaching to the one `ref` names, as a `workspace create` or `workspace attach` span, under the call that needed it ([workspace spans](../logfire.md#workspace-spans)), with `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`. A failure sets `error.type` and an error status. Core's [instrumentation](../capabilities/instrumentation.md) records `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation is a [`workspace {operation}` span](../logfire.md#workspace-spans) under its tool call's span. The Azure SDK traces its own requests through `azure-core`'s tracing when you enable it. Creating a sandbox also logs `Created Azure Container Apps sandbox <id>` at INFO on the `pydantic_ai_harness.azure_container_apps_sandbox._backend` logger, so the id is on record even if the run ends before it is stored.
 
 ## API reference
 

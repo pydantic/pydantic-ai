@@ -1,23 +1,24 @@
-"""A host-backed fake of the Azure Container Apps Sandbox SDK for `AzureContainerAppsSandbox` tests.
+"""A simple host-backed fake of the Azure Container Apps Sandbox SDK for `AzureContainerAppsSandbox` tests.
 
 Tests never reach Azure: `FakeAzure` stands in for the sandbox group, and its clients subclass the SDK's own
-`SandboxGroupClient` and `SandboxClient`, so the backend is type-checked and tested against the real classes. They
-answer with the SDK's own models (`ExecResult`, `FileInfo`, `DirListing`) and raise `azure-core`'s own exceptions,
-as the SDK's error map does: 404 is `ResourceNotFoundError`, and another refusal an `HttpResponseError` with a
-status code and a message in the style of a Go file server (`open /x: is a directory`).
+`SandboxGroupClient` and `SandboxClient`, answering with the SDK's own models (`ExecResult`, `FileInfo`, `DirListing`,
+`Sandbox`) and raising `azure-core`'s own exceptions.
 
-A command runs on the host under `/bin/sh -c`, in `root`, as one blocking call that returns once the shell exits,
-like the service's `exec`. File calls act on host paths. What the real service does that this fake cannot tell is in
-the backend's module docstring, to be checked against a live sandbox group.
+A command runs on the host under `/bin/sh -c` in `root`, as one blocking call like the service's `exec`. On hosts
+without `setsid` (such as macOS), a tiny Python `setsid` shim is prepended to `PATH` so session isolation and
+process-group stops work identically to Linux.
 """
 
 from __future__ import annotations
 
 import errno
 import os
+import shutil
 import signal
 import stat
 import subprocess
+import sys
+import tempfile
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,13 +34,43 @@ from azure.core.exceptions import (
     ServiceRequestError,
 )
 
-__all__ = ('FakeAzure', 'FakeCredential', 'FakeGroupClient', 'FakeSandboxClient', 'FakeSandboxState')
+__all__ = (
+    'FakeAzure',
+    'FakeCredential',
+    'FakeGroupClient',
+    'FakeSandboxClient',
+    'FakeSandboxState',
+    'authentication_error',
+    'http_error',
+)
+
+_setsid_shim_cache: Path | None = None
+
+
+def _setsid_shim_dir() -> Path | None:  # pragma: no cover - platform-specific test helper (macOS vs Linux)
+    """Return a directory containing a real Python `setsid` shim on POSIX hosts that lack `setsid` (e.g. macOS)."""
+    global _setsid_shim_cache
+    if shutil.which('setsid') is not None:
+        return None
+    if _setsid_shim_cache is None or not (_setsid_shim_cache / 'setsid').exists():
+        directory = Path(tempfile.mkdtemp(prefix='pydantic-ai-setsid-'))
+        shim = directory / 'setsid'
+        shim.write_text(f'#!{sys.executable}\nimport os, sys\nos.setsid()\nos.execvp(sys.argv[1], sys.argv[1:])\n')
+        shim.chmod(0o755)
+        _setsid_shim_cache = directory
+    return _setsid_shim_cache
 
 
 def http_error(status: int, message: str) -> HttpResponseError:
     """An `HttpResponseError` with a status code, as the SDK raises for a refusal it does not map to its own type."""
     error = HttpResponseError(message=message)
     error.status_code = status
+    return error
+
+
+def authentication_error() -> ClientAuthenticationError:
+    error = ClientAuthenticationError(message='Operation returned an invalid status code (Forbidden)')
+    error.status_code = 403
     return error
 
 
@@ -57,16 +88,18 @@ class FakeSandboxState:
     id: str
     create_kwargs: dict[str, Any]
     state: str = 'Running'
+    # Optional sequence of states yielded on successive `get()` calls before settling on `state`.
+    pending_states: list[str] = field(default_factory=list[str])
     resumes: int = 0
     running: set[anyio.CancelScope] = field(default_factory=set[anyio.CancelScope])
     """The `exec` calls in flight, which deleting the sandbox ends."""
 
 
 _MARKER = 'PYDANTIC_AI_FAKE_AZURE_SANDBOX'
-"""Set in every process a fake sandbox starts, so deleting the sandbox can find and kill them, as a real VM's end does."""
+"""Set in every process a fake sandbox starts, so deleting the sandbox can kill them on Linux."""
 
 
-def _kill_processes(sandbox_id: str) -> None:
+def _kill_processes(sandbox_id: str) -> None:  # pragma: no cover - Linux-only /proc cleanup in fake
     marker = f'{_MARKER}={sandbox_id}'.encode()
     proc = Path('/proc')
     for entry in proc.iterdir() if proc.is_dir() else ():
@@ -90,7 +123,9 @@ class FakeAzure:
     errors: dict[str, list[BaseException]] = field(default_factory=dict[str, list[BaseException]])
     """Exceptions a call raises before it does anything, by method name, first in first out."""
     path: str | None = None
-    """`PATH` for commands, standing in for an image's own tools; `None` keeps the host's."""
+    """`PATH` for commands, standing in for an image's own tools; `None` keeps the host's (plus setsid shim)."""
+    initial_states: list[str] = field(default_factory=list[str])
+    """Optional transient states (e.g. `['Creating']`) a newly created sandbox passes through before `Running`."""
 
     def fail(self, method: str, *errors: BaseException) -> None:
         self.errors.setdefault(method, []).extend(errors)
@@ -99,10 +134,10 @@ class FakeAzure:
         if queued := self.errors.get(method):
             raise queued.pop(0)
 
-    def add(self, state: str = 'Running') -> str:
+    def add(self, state: str = 'Running', *, pending_states: list[str] | None = None) -> str:
         """Add a sandbox created elsewhere, and return its id."""
         sandbox_id = f'sbx-{uuid.uuid4().hex[:12]}'
-        self.sandboxes[sandbox_id] = FakeSandboxState(sandbox_id, {}, state)
+        self.sandboxes[sandbox_id] = FakeSandboxState(sandbox_id, {}, state, pending_states=list(pending_states or ()))
         return sandbox_id
 
     def group(self) -> FakeGroupClient:
@@ -123,8 +158,10 @@ class FakeAzure:
 class FakeCredential:
     def __init__(self) -> None:
         self.closed = False
+        self.close_calls = 0
 
     async def close(self) -> None:
+        self.close_calls += 1
         self.closed = True
 
 
@@ -137,23 +174,25 @@ class FakeGroupClient(SandboxGroupClient):
         credential: object = None,
         settings: dict[str, Any] | None = None,
     ) -> None:
-        # The real `__init__` builds an HTTP pipeline; the fake has none.
         self._fake = fake
         self.endpoint = endpoint
         self.credential = credential
         self.settings = settings or {}
         self.closed = False
+        self.close_calls = 0
         fake.groups.append(self)
 
     async def create_sandbox(self, **kwargs: Any) -> SandboxClient:
         await anyio.lowlevel.checkpoint()
         self._fake.raise_queued('create_sandbox')
         sandbox_id = f'sbx-{uuid.uuid4().hex[:12]}'
-        self._fake.sandboxes[sandbox_id] = FakeSandboxState(sandbox_id, kwargs)
+        self._fake.sandboxes[sandbox_id] = FakeSandboxState(
+            sandbox_id, kwargs, pending_states=list(self._fake.initial_states)
+        )
         return self.get_sandbox_client(sandbox_id)
 
     def get_sandbox_client(self, sandbox_id: str, **kwargs: Any) -> FakeSandboxClient:
-        return FakeSandboxClient(self._fake, sandbox_id)
+        return FakeSandboxClient(self._fake, sandbox_id, group=self)
 
     async def delete_sandbox(self, sandbox_id: str, **kwargs: Any) -> None:
         await anyio.lowlevel.checkpoint()
@@ -167,16 +206,20 @@ class FakeGroupClient(SandboxGroupClient):
         self._fake.deleted.append(sandbox_id)
 
     async def close(self) -> None:
+        self.close_calls += 1
         self._fake.raise_queued('close')
         self.closed = True
 
 
 class FakeSandboxClient(SandboxClient):
-    def __init__(self, fake: FakeAzure, sandbox_id: str) -> None:
+    def __init__(self, fake: FakeAzure, sandbox_id: str, *, group: FakeGroupClient | None = None) -> None:
         self._fake = fake
         self._sandbox_id = sandbox_id
+        self._group = group
 
     def _state(self) -> FakeSandboxState:
+        if self._group is not None and self._group.closed:  # pragma: no cover - guards against closed-client races
+            raise RuntimeError('transport is closed')
         state = self._fake.sandboxes.get(self._sandbox_id)
         if state is None:
             raise ResourceNotFoundError(message=f'sandbox {self._sandbox_id} not found')
@@ -191,15 +234,14 @@ class FakeSandboxClient(SandboxClient):
         await anyio.lowlevel.checkpoint()
         self._fake.raise_queued('get')
         state = self._state()
-        return Sandbox({'id': state.id, 'state': state.state})
+        reported = state.pending_states.pop(0) if state.pending_states else state.state
+        return Sandbox({'id': state.id, 'state': reported})
 
     async def ensure_running(self, *, timeout: int = 300, **kwargs: Any) -> None:
         await anyio.lowlevel.checkpoint()
         self._fake.raise_queued('ensure_running')
         state = self._state()
-        if state.state == 'Failed':
-            raise RuntimeError(f"Sandbox {state.id} entered terminal state '{state.state}'")
-        if state.state == 'Suspended':
+        if state.state in ('Suspended', 'Stopped', 'Idle'):  # pragma: no branch
             state.state = 'Running'
             state.resumes += 1
 
@@ -207,6 +249,11 @@ class FakeSandboxClient(SandboxClient):
         self._running('exec')
         self._fake.exec_lines.append(command)
         state = self._state()
+        env = {**os.environ, _MARKER: self._sandbox_id}
+        if self._fake.path is not None:
+            env['PATH'] = self._fake.path
+        elif (shim_dir := _setsid_shim_dir()) is not None:  # pragma: no branch - Linux vs macOS
+            env['PATH'] = f'{shim_dir}:{env.get("PATH", "")}'
         with anyio.CancelScope() as scope:
             state.running.add(scope)
             try:
@@ -214,11 +261,7 @@ class FakeSandboxClient(SandboxClient):
                     ['/bin/sh', '-c', command],
                     cwd=working_directory or self._fake.root,
                     stdin=subprocess.DEVNULL,
-                    env={
-                        **os.environ,
-                        _MARKER: self._sandbox_id,
-                        **({'PATH': path} if (path := self._fake.path) else {}),
-                    },
+                    env=env,
                     check=False,
                 )
                 return ExecResult(
@@ -229,7 +272,6 @@ class FakeSandboxClient(SandboxClient):
                 )
             finally:
                 state.running.discard(scope)
-        # Only a delete cancels the scope, ending the sandbox and the command with it.
         raise ResourceNotFoundError(message=f'sandbox {self._sandbox_id} not found')
 
     async def read_file(self, path: str, *, container_name: str | None = None, **kwargs: Any) -> bytes:
@@ -256,17 +298,15 @@ class FakeSandboxClient(SandboxClient):
             content.encode() if isinstance(content, str) else content if isinstance(content, bytes) else content.read()
         )
         if Path(path).is_symlink():
-            # The service refuses a write whose last component is a symlink, dangling or not.
             raise http_error(
                 400,
                 f'gRPC error writing file {path}: invalid path: failed to create file {path}: '
                 'too many levels of symbolic links',
             )
         if Path(path).exists() and not Path(path).is_file() and not Path(path).is_dir():
-            # A FIFO or a device: the service drops the connection instead of answering.
             raise ServiceRequestError('Server disconnected')
         try:
-            if create_dirs:
+            if create_dirs:  # pragma: no branch - backend always passes create_dirs=True
                 Path(path).parent.mkdir(parents=True, exist_ok=True)
             Path(path).write_bytes(data)
         except OSError as error:
@@ -285,7 +325,7 @@ class FakeSandboxClient(SandboxClient):
         self._running('list_files')
         try:
             entries = [_info(child) for child in sorted(Path(path).iterdir())]
-        except OSError as error:
+        except OSError as error:  # pragma: no cover - backend stats dir before listing
             raise _os_error(error, 'readdir', path) from None
         return DirListing(path=path, entries=entries)
 
@@ -298,16 +338,10 @@ def _info(path: Path) -> FileInfo:
         name=path.name,
         path=str(path),
         size=status.st_size,
-        # The permission bits only, as the service reports them: a FIFO or a device reads as a regular file.
+        # Permission bits only, as the service reports them: a FIFO or device reads as an empty regular file.
         mode=stat.S_IMODE(status.st_mode),
         is_directory=not link and path.is_dir(),
         is_symbolic_link=link,
         symbolic_link_target=os.readlink(path) if link else None,
         modified_at=int(status.st_mtime),
     )
-
-
-def authentication_error() -> ClientAuthenticationError:
-    error = ClientAuthenticationError(message='Operation returned an invalid status code (Forbidden)')
-    error.status_code = 403
-    return error

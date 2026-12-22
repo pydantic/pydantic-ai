@@ -11,22 +11,20 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness._workspace import innermost_backend, with_authority
+from pydantic_ai_harness._workspace import authority_workspace, innermost_backend
 from pydantic_ai_harness._workspace_provider import (
     check_env,
     check_integer,
-    check_path_authority,
     check_provider,
     check_working_dir,
     reject_defer_loading,
+    workspace_authority,
 )
 from pydantic_ai_harness.azure_container_apps_sandbox._backend import (
-    DEFAULT_AUTO_SUSPEND_SECONDS,
-    DEFAULT_CPU,
-    DEFAULT_MEMORY,
     PROVIDER,
     AutoSuspendMode,
     AzureContainerAppsSandboxBackend,
+    check_create_options,
     destroy_sandbox,
 )
 
@@ -34,8 +32,6 @@ if TYPE_CHECKING:
     from azure.containerapps.sandbox.aio import SandboxGroupClient
 
     from pydantic_ai.agent import AgentRunResult
-
-_AUTO_SUSPEND_MODES = ('Memory', 'Disk')
 
 
 class _SuppliedBackend(AzureContainerAppsSandboxBackend):
@@ -80,21 +76,24 @@ class AzureContainerAppsSandbox(AbstractCapability[AgentDepsT]):
     """Private image a new sandbox starts from, instead of `disk`."""
 
     snapshot_id: str | None = None
-    """Snapshot a new sandbox starts from, instead of `disk`."""
+    """Snapshot a new sandbox starts from, instead of `disk`. Cannot be combined with `cpu`, `memory`,
+    `auto_suspend_seconds`, or `auto_suspend_mode`: a restored sandbox keeps the snapshot's size and suspend policy."""
 
-    cpu: str = DEFAULT_CPU
-    """CPU of a new sandbox, in Kubernetes quantity form such as `'1000m'` (one core)."""
+    cpu: str | None = None
+    """CPU of a new sandbox, in Kubernetes quantity form such as `'1000m'` (one core, the default). Leave `None` when
+    using `snapshot_id`."""
 
-    memory: str = DEFAULT_MEMORY
-    """Memory of a new sandbox, in Kubernetes quantity form such as `'2048Mi'`."""
+    memory: str | None = None
+    """Memory of a new sandbox, in Kubernetes quantity form such as `'2048Mi'` (the default). Leave `None` when using
+    `snapshot_id`."""
 
-    auto_suspend_seconds: int = DEFAULT_AUTO_SUSPEND_SECONDS
-    """Seconds without use after which Azure suspends a new sandbox. An operation after a sandbox has been unused this
-    long resumes it first, which takes a few seconds."""
+    auto_suspend_seconds: int | None = None
+    """Seconds without use after which Azure suspends a new sandbox (`300` by default). Leave `None` when using
+    `snapshot_id`. An operation after a sandbox has been unused this long resumes it first."""
 
-    auto_suspend_mode: AutoSuspendMode = 'Memory'
-    """What a suspended sandbox keeps: `'Memory'` keeps its disk and memory, so background processes carry on after
-    it resumes; `'Disk'` keeps its disk only."""
+    auto_suspend_mode: AutoSuspendMode | None = None
+    """What a suspended sandbox keeps: `'Memory'` (the default) keeps its disk and memory, so background processes
+    carry on after it resumes; `'Disk'` keeps its disk only. Leave `None` when using `snapshot_id`."""
 
     working_dir: str | None = None
     """Absolute directory commands start in and relative paths resolve against; `None` uses the sandbox's own.
@@ -104,32 +103,39 @@ class AzureContainerAppsSandbox(AbstractCapability[AgentDepsT]):
     """Environment variables every command gets, also on an attached sandbox; a command's `env` is layered on top.
     Nothing is read from the host."""
 
-    authority: Authority = 'operator'
+    authority: Authority | Mapping[str, Authority] = 'operator'
     """The [authority][pydantic_ai.messages.Authority] of the sandbox's files: `'none'` for files nobody on the
     application's side wrote, such as a cloned third-party repository, and `'user'` for the user's own files.
-    Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace]."""
+    Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace].
+
+    It can also map paths to levels, such as `{'vendor': 'none'}`: `'.'` is the working directory (`'operator'`
+    when left out), and the most specific path wins, so a file beats its directory. Paths are sandbox paths: relative
+    ones resolve against the working directory, and `~` isn't expanded. See
+    [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of]."""
 
     path_authority: Mapping[str, Authority] | None = None
-    """Levels for some directories and files, overriding `authority` for the paths under them; the longest matching
-    path wins. Paths are sandbox paths: relative ones resolve against the working directory, and `~` isn't expanded.
-    See [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of]."""
+    """Deprecated: put these paths in the `authority` mapping instead."""
 
     def __post_init__(self) -> None:
         reject_defer_loading('AzureContainerAppsSandbox', self.defer_loading)
         # Checked here rather than at the first workspace operation, so a bad value fails where it is written.
         check_working_dir(self.working_dir)
-        check_path_authority(self.path_authority)
-        check_integer('auto_suspend_seconds', self.auto_suspend_seconds)
-        if self.auto_suspend_mode not in _AUTO_SUSPEND_MODES:
-            raise UserError(f"auto_suspend_mode must be 'Memory' or 'Disk', got {self.auto_suspend_mode!r}.")
-        if sum(source is not None for source in (self.disk, self.disk_id, self.snapshot_id)) > 1:
-            raise UserError(
-                'Pass at most one of `disk`, `disk_id` and `snapshot_id`: a sandbox starts from one source.'
-            )
+        self.authority = workspace_authority('AzureContainerAppsSandbox', self.authority, self.path_authority)  # pyright: ignore[reportIncompatibleVariableOverride]
+        self.path_authority = None
+        check_integer('auto_suspend_seconds', self.auto_suspend_seconds, optional=True)
         try:
+            check_create_options(
+                disk=self.disk,
+                disk_id=self.disk_id,
+                snapshot_id=self.snapshot_id,
+                cpu=self.cpu,
+                memory=self.memory,
+                auto_suspend_seconds=self.auto_suspend_seconds,
+                auto_suspend_mode=self.auto_suspend_mode,
+            )
             check_env(self.env)
         except (TypeError, ValueError) as error:
-            raise UserError(f'`env`: {error}.') from None
+            raise UserError(str(error)) from None
 
     @classmethod
     def from_spec(
@@ -141,13 +147,13 @@ class AzureContainerAppsSandbox(AbstractCapability[AgentDepsT]):
         disk: str | None = None,
         disk_id: str | None = None,
         snapshot_id: str | None = None,
-        cpu: str = DEFAULT_CPU,
-        memory: str = DEFAULT_MEMORY,
-        auto_suspend_seconds: int = DEFAULT_AUTO_SUSPEND_SECONDS,
-        auto_suspend_mode: AutoSuspendMode = 'Memory',
+        cpu: str | None = None,
+        memory: str | None = None,
+        auto_suspend_seconds: int | None = None,
+        auto_suspend_mode: AutoSuspendMode | None = None,
         working_dir: str | None = None,
         env: Mapping[str, str] | None = None,
-        authority: Authority = 'operator',
+        authority: Authority | Mapping[str, Authority] = 'operator',
         path_authority: Mapping[str, Authority] | None = None,
     ) -> AzureContainerAppsSandbox[Any]:
         """Build from an agent spec, naming the fields a spec can express.
@@ -189,8 +195,8 @@ class AzureContainerAppsSandbox(AbstractCapability[AgentDepsT]):
         await destroy_sandbox(self.client, ref.id)
 
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
-        """The backend for this run, in an `AuthorityWorkspace` when `authority` or `path_authority` asks for one."""
-        return with_authority(self._run_backend(ctx, ref=ref), self.authority, self.path_authority)
+        """The backend for this run, in an `AuthorityWorkspace` when `authority` asks for one."""
+        return authority_workspace(self._run_backend(ctx, ref=ref), self.authority)
 
     def _run_backend(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         """Build the backend for this run. No I/O here: it creates or attaches on first use."""

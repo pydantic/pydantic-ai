@@ -1,36 +1,31 @@
 """Pydantic AI's workspace backend conformance suite, run against `AzureContainerAppsSandboxBackend`.
 
-`TestFakeAzureContainerAppsSandboxBackend` runs on POSIX hosts, over the fake SDK in `fake_azure.py`, where commands
-and file calls act on the host. `TestLiveAzureContainerAppsSandboxBackend` runs the same rules against a real sandbox
-group and is gated in `conftest.py`.
+`TestFakeAzureContainerAppsSandboxBackend` runs on POSIX hosts, over the fake SDK in `fake_azure.py`.
+`TestLiveAzureContainerAppsSandboxBackend` runs the same rules against a real sandbox group and is gated in
+`conftest.py`.
 """
 
 from __future__ import annotations
 
 import os
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack
 
 import pytest
+from azure.containerapps.sandbox import endpoint_for_region
+from azure.containerapps.sandbox.aio import SandboxGroupClient
+from azure.identity.aio import DefaultAzureCredential
 
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from pydantic_ai_harness.azure_container_apps_sandbox import AzureContainerAppsSandbox, AzureContainerAppsSandboxBackend
 
+from .._startup_spans import StartupSpanCases
 from .fake_azure import FakeAzure
-from .signin_live import use_shared_live_credential
 
 
 def _attach(ref: WorkspaceRef) -> WorkspaceBackend:
     return AzureContainerAppsSandboxBackend(ref=ref)
-
-
-async def _delete_and_close(backend: AzureContainerAppsSandboxBackend) -> None:  # pragma: no cover - live tier
-    try:
-        if backend.ref is not None:
-            await AzureContainerAppsSandbox[None]().destroy(backend.ref)
-    finally:
-        await backend.aclose()
 
 
 async def _destroy(backend: WorkspaceBackend) -> None:
@@ -39,7 +34,7 @@ async def _destroy(backend: WorkspaceBackend) -> None:
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
-class TestFakeAzureContainerAppsSandboxBackend(WorkspaceBackendSuite):
+class TestFakeAzureContainerAppsSandboxBackend(WorkspaceBackendSuite, StartupSpanCases):
     @pytest.fixture
     async def backend(self, fake_azure: FakeAzure) -> AsyncIterator[AzureContainerAppsSandboxBackend]:
         backend = AzureContainerAppsSandboxBackend(working_dir=str(fake_azure.root))
@@ -62,52 +57,60 @@ class TestFakeAzureContainerAppsSandboxBackend(WorkspaceBackendSuite):
 # The live tier runs without coverage; in CI only its gate runs, to skip it.
 @pytest.mark.azure_container_apps_live
 class TestLiveAzureContainerAppsSandboxBackend(WorkspaceBackendSuite):  # pragma: lax no cover
-    # One sign-in for the class: each backend without `client=` builds its own credential, and on a developer machine
-    # each would start the Azure CLI again.
-    @pytest.fixture(scope='class', autouse=True)
-    @classmethod
-    def signed_in(cls) -> Iterator[None]:
-        with pytest.MonkeyPatch.context() as monkeypatch:
-            use_shared_live_credential(monkeypatch)
-            yield
-
-    # Class-scoped so the rules share one sandbox instead of creating one each; the suite runs its destroy rule last.
+    # One shared async client + credential for the class avoids signing in per rule.
     @pytest.fixture(scope='class')
     @classmethod
-    async def backend(cls, signed_in: None) -> AsyncIterator[AzureContainerAppsSandboxBackend]:
-        backend = AzureContainerAppsSandboxBackend()
+    async def live_client(cls) -> AsyncIterator[SandboxGroupClient]:
+        endpoint = os.environ.get('AZURE_CONTAINERAPPS_SANDBOX_ENDPOINT') or endpoint_for_region(
+            os.environ['AZURE_CONTAINERAPPS_SANDBOX_REGION']
+        )
+        async with (
+            DefaultAzureCredential(process_timeout=60) as credential,
+            SandboxGroupClient(
+                endpoint,
+                credential,
+                subscription_id=os.environ['AZURE_SUBSCRIPTION_ID'],
+                resource_group=os.environ['AZURE_RESOURCE_GROUP'],
+                sandbox_group=os.environ['AZURE_CONTAINERAPPS_SANDBOX_GROUP'],
+            ) as client,
+        ):
+            yield client
+
+    @pytest.fixture(scope='class')
+    @classmethod
+    async def backend(cls, live_client: SandboxGroupClient) -> AsyncIterator[AzureContainerAppsSandboxBackend]:
+        backend = AzureContainerAppsSandboxBackend(client=live_client)
         try:
             await backend.get_sandbox()
             yield backend
         finally:
-            await _delete_and_close(backend)
+            if backend.ref is not None:
+                await AzureContainerAppsSandbox[None](client=live_client).destroy(backend.ref)
 
-    # The suite never deletes what `fresh_backend` creates, and uses it for its destructive rules too, so each sandbox
-    # is deleted here.
     @pytest.fixture
-    async def fresh_backend(self) -> AsyncIterator[Callable[[], WorkspaceBackend]]:
-        # Every sandbox gets its cleanup even if deleting another one fails.
+    async def fresh_backend(self, live_client: SandboxGroupClient) -> AsyncIterator[Callable[[], WorkspaceBackend]]:
         async with AsyncExitStack() as cleanups:
 
             def create() -> WorkspaceBackend:
-                backend = AzureContainerAppsSandboxBackend()
-                cleanups.push_async_callback(_delete_and_close, backend)
+                backend = AzureContainerAppsSandboxBackend(client=live_client)
+
+                async def cleanup() -> None:
+                    if backend.ref is not None:
+                        await AzureContainerAppsSandbox[None](client=live_client).destroy(backend.ref)
+
+                cleanups.push_async_callback(cleanup)
                 return backend
 
             yield create
 
-    # The suite drops the backends it attaches; each opened its own client, which is closed here.
     @pytest.fixture
-    async def attach_backend(self) -> AsyncIterator[Callable[[WorkspaceRef], WorkspaceBackend]]:
-        async with AsyncExitStack() as closes:
-
-            def attach(ref: WorkspaceRef) -> WorkspaceBackend:
-                backend = AzureContainerAppsSandboxBackend(ref=ref)
-                closes.push_async_callback(backend.aclose)
-                return backend
-
-            yield attach
+    def attach_backend(self, live_client: SandboxGroupClient) -> Callable[[WorkspaceRef], WorkspaceBackend]:
+        return lambda ref: AzureContainerAppsSandboxBackend(client=live_client, ref=ref)
 
     @pytest.fixture
-    def destroy_environment(self) -> Callable[[WorkspaceBackend], Awaitable[None]]:
-        return _destroy
+    def destroy_environment(self, live_client: SandboxGroupClient) -> Callable[[WorkspaceBackend], Awaitable[None]]:
+        async def destroy(backend: WorkspaceBackend) -> None:
+            assert isinstance(backend, AzureContainerAppsSandboxBackend) and backend.ref is not None
+            await AzureContainerAppsSandbox[None](client=live_client).destroy(backend.ref)
+
+        return destroy

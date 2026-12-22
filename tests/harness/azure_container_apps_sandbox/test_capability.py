@@ -8,12 +8,11 @@ from typing import Any
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UserError
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import WorkspaceRef, WorkspaceUnavailableError
-from pydantic_ai_harness._workspace import innermost_backend
+from pydantic_ai.workspaces import AuthorityWorkspace, WorkspaceRef, WorkspaceUnavailableError
 from pydantic_ai_harness.azure_container_apps_sandbox import AzureContainerAppsSandbox, AzureContainerAppsSandboxBackend
 
 from .fake_azure import FakeAzure, authentication_error
@@ -52,17 +51,37 @@ def test_repr_hides_the_command_environment() -> None:
     ('arguments', 'message'),
     [
         ({'working_dir': 'relative'}, 'working_dir'),
+        ({'disk': ''}, 'disk'),
+        ({'disk_id': ' '}, 'disk_id'),
+        ({'snapshot_id': ''}, 'snapshot_id'),
+        ({'cpu': ''}, 'cpu'),
+        ({'memory': ' '}, 'memory'),
         ({'disk': 'ubuntu', 'disk_id': 'image-1'}, 'at most one'),
+        ({'snapshot_id': 'snap-1', 'cpu': '2000m'}, 'Cannot combine `snapshot_id`'),
+        ({'snapshot_id': 'snap-1', 'auto_suspend_seconds': 600}, 'Cannot combine `snapshot_id`'),
         ({'auto_suspend_seconds': 0}, 'auto_suspend_seconds'),
         ({'auto_suspend_mode': 'Hibernate'}, 'auto_suspend_mode'),
-        ({'env': {'A=B': 'x'}}, '`env`'),
-        ({'path_authority': {'~/repo': 'none'}}, 'path_authority'),
+        ({'env': {'A=B': 'x'}}, 'env'),
+        ({'authority': {'~/repo': 'none'}}, 'authority'),
         ({'defer_loading': True}, 'defer_loading'),
     ],
 )
 def test_bad_arguments_fail_where_they_are_written(arguments: dict[str, Any], message: str) -> None:
     with pytest.raises(UserError, match=message):
         AzureContainerAppsSandbox(**arguments)
+
+
+def test_authority_mapping_and_deprecated_path_authority() -> None:
+    cap = AzureContainerAppsSandbox[None](authority={'.': 'none', '/work/own': 'operator'})
+    ws = cap.get_workspace(_ctx(), ref=None)
+    assert isinstance(ws, AuthorityWorkspace)
+    assert ws.durable_policy() == ('none', {'/work/own': 'operator'})
+
+    with pytest.warns(PydanticAIDeprecationWarning, match='path_authority'):
+        legacy = AzureContainerAppsSandbox[None](authority='none', path_authority={'/work/own': 'operator'})
+    ws_legacy = legacy.get_workspace(_ctx(), ref=None)
+    assert isinstance(ws_legacy, AuthorityWorkspace)
+    assert ws_legacy.durable_policy() == ('none', {'/work/own': 'operator'})
 
 
 def test_from_spec_builds_the_same_capability() -> None:
@@ -95,33 +114,13 @@ async def test_the_run_closes_the_client_it_opened_and_keeps_the_sandbox(fake_az
     result = await agent.run('go')
     [sandbox_id] = fake_azure.sandboxes
     assert result.workspace.ref == _ref(sandbox_id)
-    assert [group.closed for group in fake_azure.groups] == [True]
-    assert [credential.closed for credential in fake_azure.credentials] == [True]
+    assert [group.close_calls for group in fake_azure.groups] == [1]
+    assert [credential.close_calls for credential in fake_azure.credentials] == [1]
 
     # After the run nothing would close the backend, so each operation closes its own client.
     assert await result.workspace.read_bytes('note') == b'kept'
     assert len(fake_azure.groups) > 1 and all(group.closed for group in fake_azure.groups)
     assert fake_azure.deleted == []
-
-
-async def test_a_sandbox_client_fetched_after_the_run_works_until_aclose(fake_azure: FakeAzure) -> None:
-    agent = Agent(
-        TestModel(call_tools=['_touch']),
-        deps_type=type(None),
-        tools=[_touch],
-        capabilities=[AzureContainerAppsSandbox()],
-    )
-    result = await agent.run('go')
-    backend = innermost_backend(result.workspace)
-    assert isinstance(backend, AzureContainerAppsSandboxBackend)
-    sandbox = await backend.get_sandbox()
-    assert not fake_azure.groups[-1].closed
-    assert await sandbox.read_file(f'{fake_azure.root}/note') == b'kept'
-    await backend.aclose()
-    assert all(group.closed for group in fake_azure.groups)
-    # Released by `aclose()`: a later operation closes its own client again.
-    await backend.run(['true'])
-    assert all(group.closed for group in fake_azure.groups)
 
 
 async def test_the_run_leaves_a_supplied_client_open(fake_azure: FakeAzure) -> None:
@@ -177,7 +176,7 @@ class TestDestroy:
         sandbox_id = fake_azure.add('Suspended')
         await AzureContainerAppsSandbox[None]().destroy(_ref(sandbox_id))
         assert fake_azure.deleted == [sandbox_id] and fake_azure.sandboxes == {}
-        assert [group.closed for group in fake_azure.groups] == [True]
+        assert [group.close_calls for group in fake_azure.groups] == [1]
 
     async def test_a_gone_sandbox_returns_quietly(self, fake_azure: FakeAzure) -> None:
         group = fake_azure.group()

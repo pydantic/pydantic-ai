@@ -13,7 +13,15 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-_HAS_SDK = importlib.util.find_spec('azure.containerapps.sandbox') is not None
+
+def _sdk_installed() -> bool:
+    try:
+        return importlib.util.find_spec('azure.containerapps.sandbox') is not None
+    except ModuleNotFoundError:  # pragma: no cover - slim / Python <3.13 jobs without `azure` namespace
+        return False
+
+
+_HAS_SDK = _sdk_installed()
 collect_ignore = (
     []
     if _HAS_SDK
