@@ -75,6 +75,7 @@ from pydantic_ai_pax.config import PERMISSIONS_SETTING, PermissionMode, Settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.claude_code import sdk_dir
 from pydantic_ai_pax.plugins import PluginHost, bare_screen
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime.capability_guard import PluginGuard
@@ -1381,12 +1382,22 @@ def state_home(tmp_path: Path, config_home: Path, monkeypatch: pytest.MonkeyPatc
     return tmp_path / 'state' / 'pydantic-ai-pax'
 
 
+SDK_FILE = 'claude-agent/site-packages/claude_agent_sdk/__init__.py'
+
+
+def test_the_claude_agent_sdk_pax_installs_is_protected_under_both_folder_names(state_home: Path) -> None:
+    folder = sdk_dir().parent
+    assert folder.parent == state_home
+    assert {str(folder), str(state_home.parent / 'pydantic-clai2' / folder.name)} <= set(protected_paths())
+
+
 @pytest.mark.parametrize(
     'path',
     [
         pytest.param(f'state/pydantic-ai-pax/{HISTORY}', id='orchestrator-chat'),
         pytest.param('state/pydantic-ai-pax/workspaces/registry/ws/workspace.json', id='workspace-record'),
         pytest.param('state/pydantic-ai-pax/hooks/0123/scripts/guard.sh', id='pinned-hook-copy'),
+        pytest.param(f'state/pydantic-ai-pax/{SDK_FILE}', id='claude-agent-sdk'),
     ],
 )
 async def test_auto_asks_before_a_write_to_protected_state(tmp_path: Path, state_home: Path, path: str) -> None:
@@ -1402,6 +1413,7 @@ async def test_auto_asks_before_a_write_to_protected_state(tmp_path: Path, state
     [
         pytest.param(HISTORY, ORCHESTRATOR_PROTECTED, id='orchestrator-chat'),
         pytest.param('hooks/0123/scripts/guard.sh', PROTECTED, id='pinned-hook-copy'),
+        pytest.param(SDK_FILE, PROTECTED, id='claude-agent-sdk'),
     ],
 )
 async def test_auto_asks_before_a_command_that_writes_protected_state(
