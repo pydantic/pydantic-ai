@@ -4922,7 +4922,10 @@ async def test_interrupted_closeout_carries_the_output_tool_kind():
 
 def test_enqueued_system_prompt_below_operator_stays_on_the_server():
     """A system prompt a capability below `'operator'` built isn't streamed even when the client owns the system
-    prompt: sent back, it would come back as the application's."""
+    prompt: sent back, it would come back as the application's.
+
+    Not a VCR test: the claim is what the adapter streams to the client, which no provider response affects.
+    """
     lowered = SystemPromptPart('Planner notes.', source=CapabilitySource('planner', authority='none'))
     own = SystemPromptPart('You are terse.')
     messages: list[ModelMessage] = [ModelRequest(parts=[own, lowered]), ModelRequest(parts=[lowered])]

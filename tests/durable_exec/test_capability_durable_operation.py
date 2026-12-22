@@ -2672,6 +2672,8 @@ async def test_a_lowered_durable_process_history_leaves_the_agents_system_prompt
     """The journal's codec rebuilds the history the unit returns while the lowered hook runs: loading isn't building.
 
     So the agent's own system prompt in it keeps its `OperatorSource()`, and is still sent as a system message.
+
+    Not a VCR test: it inspects what the durable unit hands back in-process, with no model API involved.
     """
     received: list[list[ModelMessage]] = []
 
