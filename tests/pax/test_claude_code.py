@@ -99,9 +99,7 @@ class FakeLogin:
         self._exited.set()
 
     def write(self, text: str) -> None:
-        if text.strip() != 'good-code':
-            self._exit(1, 'Invalid code')
-            return
+        assert text.strip() == 'good-code'
         self._state.parent.mkdir(parents=True, exist_ok=True)
         self._state.write_text(STATE)
         self._exit(0, 'Login successful.')
@@ -287,6 +285,25 @@ async def test_the_first_login_uses_the_claude_code_login_already_there(
     )
     message = await login_command(['claude-agent'], codex=auth, store=store)
     assert message.startswith('Claude Code connected (user@example.com max).')
+
+
+async def test_the_first_login_signs_in_when_the_login_already_there_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude(tmp_path, monkeypatch, login='browser')
+    monkeypatch.setattr(claude_code.line_input, 'read_line', pasted([]))
+    status = claude_code.status
+    failures = [UserError('unreadable')]
+
+    def unreadable_once(profile: str | None = None) -> claude_code.AuthStatus:
+        if failures:
+            raise failures.pop()
+        return status(profile)
+
+    monkeypatch.setattr(claude_code, 'status', unreadable_once)
+    message = await claude_code.login(console=Console(file=io.StringIO()), reuse=True)
+    assert message == 'Claude Code connected (user@example.com max). Use claude-agent:MODEL.'
+    assert failures == []
 
 
 def test_claude_agent_offers_cores_anthropic_models() -> None:
@@ -621,6 +638,21 @@ def test_authorization_url_gives_up_when_the_process_exited() -> None:
     closed = claude_code.RunningLogin(process=cast(subprocess.Popen[str], SimpleNamespace(poll=lambda: 0)))
     closed.output.put(None)
     assert claude_code.authorization_url(closed) is None
+
+
+def test_authorization_url_waits_for_a_link_that_is_not_printed_yet() -> None:
+    class SlowOutput(queue.Queue[str | None]):
+        waited = False
+
+        def get(self, block: bool = True, timeout: float | None = None) -> str | None:
+            if not self.waited:
+                self.waited = True
+                raise queue.Empty
+            return LINK
+
+    running = claude_code.RunningLogin(process=cast(subprocess.Popen[str], SimpleNamespace(poll=lambda: None)))
+    running.output = SlowOutput()
+    assert claude_code.authorization_url(running) == LINK
 
 
 def test_authorization_url_times_out_when_no_link_is_printed() -> None:

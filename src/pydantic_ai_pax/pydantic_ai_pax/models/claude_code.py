@@ -445,8 +445,10 @@ async def login(
     _, profile = split_profile(account)
     who = _account_label(profile)
     await ensure_sdk(console)
-    if reuse and (info := await to_thread.run_sync(partial(status, profile))).logged_in:
-        return f'{_connected(info, profile)} Run /login {_model_prefix(profile)} again to switch accounts.'
+    if reuse:
+        with suppress(UserError):  # Signing in settles a status that can't be read.
+            if (info := await to_thread.run_sync(partial(status, profile))).logged_in:
+                return f'{_connected(info, profile)} Run /login {_model_prefix(profile)} again to switch accounts.'
     running = await to_thread.run_sync(partial(start_login, profile))
     try:
         if dialogs is not None:
