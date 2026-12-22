@@ -23,9 +23,8 @@ Run with:
 from __future__ import annotations as _annotations
 
 import asyncio
-import re
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 import httpx
 import logfire
@@ -40,12 +39,14 @@ logfire.instrument_pydantic_ai()
 
 API_BASE = 'https://api.timotheia.com'
 
-Chain = Literal['robinhood', 'base', 'arc', 'elysium', 'solana']
+Chain = Literal['robinhood', 'base', 'arc', 'elysium']
 
 # Wallet addresses are 0x followed by 40 hex characters. Validating the shape keeps a
 # mistyped address from being sent to the API as part of a path or a request body.
 _WALLET_PATTERN = r'^0x[0-9a-fA-F]{40}$'
-_WALLET = re.compile(_WALLET_PATTERN)
+
+# A list of wallet addresses, each validated the same way as a single wallet.
+WalletList = list[Annotated[str, Field(pattern=_WALLET_PATTERN)]]
 
 # Timotheia plans amounts in USD; the API bounds a single request to $1–$10,000.
 MAX_AMOUNT_USD = 10_000
@@ -113,6 +114,16 @@ class ReputationRecord(BaseModel):
     first_seen: str | None = None
 
 
+def _format_api_error(error: Any) -> str:
+    """Render an API error object as one readable line for the model."""
+    if isinstance(error, dict):
+        err = cast(dict[str, Any], error)
+        detail = err.get('message') or err.get('code') or str(err)
+        fix = err.get('fix')
+        return f'Timotheia API error: {detail}' + (f' Fix: {fix}' if fix else '')
+    return f'Timotheia API error: {error}'
+
+
 async def _request_json(
     client: AsyncClient, method: str, path: str, **kwargs: Any
 ) -> dict[str, Any]:
@@ -136,7 +147,7 @@ async def _request_json(
         raise ModelRetry(f'Could not reach the Timotheia API: {e}') from e
     data: dict[str, Any] = r.json()
     if isinstance(data, dict) and 'error' in data:
-        raise ModelRetry(f'Timotheia API error: {data["error"]}') from None
+        raise ModelRetry(_format_api_error(data['error'])) from None
     if not isinstance(data, dict):
         raise ModelRetry(
             f'Timotheia API returned an unexpected response: {str(data)[:200]}'
@@ -218,8 +229,9 @@ async def check_spend_policy(
     asset: str = 'usdc',
     amount_usd: Annotated[float, Field(ge=1, le=MAX_AMOUNT_USD)] = 25,
     require_evaluator: bool = False,
-    max_usd: Annotated[float | None, Field(gt=0)] = None,
-    allowed_evaluators: list[str] | None = None,
+    per_deal_max_usd: Annotated[float | None, Field(gt=0)] = None,
+    allowed_evaluators: WalletList | None = None,
+    evaluators: WalletList | None = None,
 ) -> PolicyDecision:
     """Check whether a spend policy allows a request, before anything is signed.
 
@@ -232,28 +244,26 @@ async def check_spend_policy(
         asset: Asset symbol the request would spend.
         amount_usd: Request amount in US dollars, $1–$10,000.
         require_evaluator: Require an independent evaluator for the deal.
-        max_usd: Maximum the policy allows for one request.
+        per_deal_max_usd: Maximum the policy allows for one deal.
         allowed_evaluators: Wallets allowed to evaluate the deal, if any.
+        evaluators: Wallets named as evaluators for this request; the request must name
+            one when the policy requires an evaluator.
     """
-    if allowed_evaluators is not None:
-        for wallet in allowed_evaluators:
-            if not _WALLET.match(wallet):
-                raise ModelRetry(f'Not a wallet address: {wallet!r}.')
     policy: dict[str, Any] = {'version': 1}
     if require_evaluator:
         policy['requireEvaluator'] = True
-    if max_usd is not None:
-        policy['maxUsd'] = max_usd
+    if per_deal_max_usd is not None:
+        policy['perDealMaxUsd'] = per_deal_max_usd
     if allowed_evaluators is not None:
         policy['allowedEvaluators'] = allowed_evaluators
+    request: dict[str, Any] = {'chain': chain, 'asset': asset, 'amountUsd': amount_usd}
+    if evaluators is not None:
+        request['evaluators'] = evaluators
     data = await _request_json(
         ctx.deps.client,
         'POST',
         '/api/v1/policy/check',
-        json={
-            'policy': policy,
-            'request': {'chain': chain, 'asset': asset, 'amountUsd': amount_usd},
-        },
+        json={'policy': policy, 'request': request},
     )
     decision = data['decision']
     return PolicyDecision(
@@ -307,7 +317,8 @@ async def main():
             'Plan a $25 arbiter_escrow deal where 0x1111111111111111111111111111111111111111 '
             'buys a report from 0x2222222222222222222222222222222222222222 with '
             '0x3333333333333333333333333333333333333333 as arbiter, check whether a policy '
-            'requiring an evaluator allows it on base, and check the seller reputation. '
+            'requiring an evaluator allows it on base when 0x3333333333333333333333333333333333333333 '
+            'is named as the evaluator, and check the seller reputation. '
             'Summarise whether it is safe to proceed.',
             deps=deps,
         )

@@ -22,9 +22,9 @@ proceed and what would block it.
     The plan is advisory: it describes the steps and risks, but it does not enforce the spend
     policy — always run the policy check before signing, and treat a denial as a blocker.
 
-The [Timotheia Agent example](./timotheia-agent.md) covers the other side of the same API:
-listing open Drachme tasks and checking agreement status. This example covers the deal itself:
-planning it and verifying it before signing.
+A sibling example covers the other side of the same API: listing open Drachme tasks and
+checking agreement status. This example covers the deal itself: planning it and verifying it
+before signing.
 
 ## Running the Example
 
@@ -38,4 +38,4 @@ python/uv-run -m pydantic_ai_examples.timotheia_settlement
 ```
 
 ## Example Code
-```snippet {path="/examples/pydantic_ai_examples/timotheia_settlement.py" run_agent="timotheia_settle_agent"}```
+```snippet {path="/examples/pydantic_ai_examples/timotheia_settlement.py"}```
