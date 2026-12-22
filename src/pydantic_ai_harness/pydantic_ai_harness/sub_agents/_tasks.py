@@ -73,6 +73,7 @@ def _parent_task(parent_id: str | None | _Bound) -> str | None:
     """The task a delegation's `parent_id` names: the one `DelegationTasks.child_id` returns when it was left out."""
     return _CHILD.get() if isinstance(parent_id, _Bound) else parent_id
 
+
 NOT_BACKGROUNDABLE = 'This workspace is owned by the parent run and cannot run background children'
 """Why a delegation can't run in the background."""
 

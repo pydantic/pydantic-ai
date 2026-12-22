@@ -5414,7 +5414,7 @@ class TestLoadedMidRun:
             tasks.append(_task_reports(ctx))
             return await gate.pause()
 
-        slow = Agent(scripted(call('pause'), text('slow result')), tools=[pause])
+        slow = Agent(scripted(call('pause'), text('slow result')), deps_type=type(None), tools=[pause])
         recorder = Recorder()
 
         def end_turn(messages: list[ModelMessage]) -> ModelResponse:
@@ -5429,6 +5429,7 @@ class TestLoadedMidRun:
                 end_turn,
                 text('Done.'),
             ),
+            deps_type=type(None),
             capabilities=[_deferred(researcher(slow)), recorder],
         )
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
@@ -5458,7 +5459,7 @@ class TestLoadedMidRun:
             tasks.append(_task_reports(ctx))
             return await gate.pause()
 
-        slow = Agent(scripted(call('pause'), text('never')), tools=[pause])
+        slow = Agent(scripted(call('pause'), text('never')), deps_type=type(None), tools=[pause])
 
         async def stop_once_started(messages: list[ModelMessage]) -> ModelResponse:
             await gate.entered.wait()
@@ -5471,6 +5472,7 @@ class TestLoadedMidRun:
                 stop_once_started,
                 text('Done.'),
             ),
+            deps_type=type(None),
             capabilities=[_deferred(researcher(slow))],
         )
 
@@ -5505,6 +5507,7 @@ class TestLoadedMidRun:
                 call('delegate_task', agent_name='middle', task='Go deep.'),
                 echo_last_return,
             ),
+            deps_type=type(None),
             capabilities=[_deferred(SubAgent(middle)), outer_recorder],
         )
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
@@ -5515,3 +5518,23 @@ class TestLoadedMidRun:
         [inner_assigned] = inner_recorder.of(TaskAssignedEvent)
         assert (outer_assigned.depth, outer_assigned.parent_task_id) == (2, None)
         assert (inner_assigned.depth, inner_assigned.parent_task_id) == (3, outer_assigned.task_id)
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_under_durable_execution_it_delegates_without_an_owner(self) -> None:
+        recorder = Recorder()
+        parent = Agent(
+            scripted(
+                call('load_capability', id='sub_agents'),
+                call('delegate_task', agent_name='researcher', task='Find x.'),
+                echo_last_return,
+            ),
+            name='durable',
+            deps_type=type(None),
+            capabilities=[_deferred(researcher(child('durable output'))), recorder, RecordingDurability()],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+
+        # As before a copy loaded mid-run could be set up: it opens no owner, so the delegation runs in the foreground.
+        assert result.output.endswith('(ok):\ndurable output')
+        assert not recorder.of(TaskAssignedEvent)
