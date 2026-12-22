@@ -4313,6 +4313,27 @@ class TestSamplingSystemPromptAuthority:
             assert isinstance(result, str)
             assert "a capability with 'none' authority connects to the server" in result
 
+    async def test_a_dynamic_toolset_two_lowered_capabilities_share_tells_the_lowest_authority(
+        self, run_context: RunContext[None]
+    ):
+        """A higher authority noted on a `DynamicToolset` after a lower one doesn't replace it: the refusal names the
+        lowest."""
+        toolset = MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error')
+        dynamic = DynamicToolset[None](lambda _ctx: toolset, per_run_step=False)
+        Agent(
+            TestModel(),
+            deps_type=type(None),
+            capabilities=[
+                Toolset(dynamic, id='wiki').with_authority('none'),
+                Toolset(dynamic, id='docs').with_authority('user'),
+            ],
+        )
+        await dynamic.for_run(run_context)
+        result, received = await sampled_outside_a_run(toolset)
+        assert received == []
+        assert isinstance(result, str)
+        assert "a capability with 'none' authority connects to the server" in result
+
     async def test_a_toolset_an_operator_capability_builds_in_the_run_is_sampled_outside_a_run(self):
         """At `'operator'`, the toolset a `DynamicToolset` builds is told nothing, so its server is sampled as before."""
         toolset = MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error')
