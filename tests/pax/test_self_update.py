@@ -1,6 +1,7 @@
 """`/update`: release lookup, install commands, the footer notice, and the shell exit after an install."""
 
 import argparse
+import atexit
 import json
 import os
 import re
@@ -23,6 +24,7 @@ import httpx
 import pytest
 from packaging.requirements import Requirement
 from rich.console import Console
+from termflow.tui import MenuItem
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, _display as display, _version_check as version_check
@@ -55,7 +57,6 @@ from pydantic_ai_pax.cli.self_update import (
     installed,
     latest,
     powershell,
-    required_extras,
     running,
     tool_build,
     tool_executable,
@@ -227,30 +228,10 @@ def test_install_commands_keep_extras(tmp_path: Path, monkeypatch: pytest.Monkey
     # An override replaces every requirement on its package, extras included, so each names what the extras need.
     assert update.overrides() == (
         f'pydantic-ai-pax[e2b,groq,local] @ {release}/pydantic_ai_pax-{NEWER}.tar.gz\n'
-        f'pydantic-clai2 @ {release}/pydantic_clai2-{NEWER}.tar.gz\n'
         f'pydantic-ai-harness[boxlite,coder,e2b,skills,smol] @ {release}/pydantic_ai_harness-{NEWER}.tar.gz\n'
         f'pydantic-ai-slim[anthropic,google,groq,mcp,openai] @ {release}/pydantic_ai_slim-{NEWER}.tar.gz\n'
         f'pydantic-graph @ {release}/pydantic_graph-{NEWER}.tar.gz\n'
     )
-
-
-def test_overrides_skip_packages_not_installed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Outside its own environment the `pydantic-clai2` shim is not installed, so its requirements add nothing."""
-    requires = metadata.requires
-
-    def installed_only(name: str) -> list[str] | None:
-        if name == 'pydantic-clai2':
-            raise metadata.PackageNotFoundError(name)
-        return requires(name)
-
-    monkeypatch.setattr(self_update.metadata, 'requires', installed_only)
-    assert required_extras({'pydantic-ai-pax': {'groq'}})['pydantic-ai-slim'] == {
-        'anthropic',
-        'google',
-        'groq',
-        'mcp',
-        'openai',
-    }
 
 
 def test_labels() -> None:
@@ -314,8 +295,9 @@ def test_checked_latest_asks_the_version_check_once_a_day(announced: Path, monke
     assert str(request.url) == VERSION_CHECK_URL
     pax = f'pydantic-ai-pax/{running().version}'
     assert request.headers['user-agent'].startswith('pydantic-ai/')
-    # Pax is named because it's installed, last of the products, and the coding agent always ends the header.
-    assert request.headers['user-agent'].split()[-2:] == [pax, 'agent/codex']
+    # Pax itself makes this request, even when launched from Codex.
+    assert request.headers['user-agent'].split()[-2:] == [pax, 'agent/pax']
+    assert 'agent/codex' not in request.headers['user-agent']
     # The banner reads what Pax found, and counts Pax's request as the day's check.
     cache = json.loads(announced.read_text(encoding='utf-8'))
     assert cache['latest'] == {'pydantic-ai': '99.0.0', 'pydantic-ai-harness': '98.0.0'}
@@ -432,7 +414,6 @@ def test_install_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     ]
     assert update.overrides() == (
         f'pydantic-ai-pax @ {release}/pydantic_ai_pax-{NEWER}.tar.gz\n'
-        f'pydantic-clai2 @ {release}/pydantic_clai2-{NEWER}.tar.gz\n'
         f'pydantic-ai-harness[coder,skills] @ {release}/pydantic_ai_harness-{NEWER}.tar.gz\n'
         f'pydantic-ai-slim[anthropic,google,mcp,openai] @ {release}/pydantic_ai_slim-{NEWER}.tar.gz\n'
         f'pydantic-graph @ {release}/pydantic_graph-{NEWER}.tar.gz\n'
@@ -457,8 +438,6 @@ def test_archive_overrides_preserve_declared_extras() -> None:
         for requirement in map(Requirement, Update(channel='main', target=NEWER).overrides().splitlines())
     }
     # Graph is a transitive dependency, so read each overridden package's requirements.
-    # The `pydantic-clai2` shim, which only pins `pydantic-ai-pax`, is not installed in every test cell.
-    del overrides['pydantic-clai2']
     declared_extras: dict[str, set[str]] = {}
     for name in overrides:
         for requirement in map(Requirement, metadata.requires(name) or []):
@@ -1297,7 +1276,7 @@ async def test_shell_relaunches_after_an_install(tmp_path: Path, monkeypatch: py
         return factory()
 
     # `/reload` rebuilds the shell, which keeps the conversation the launch options chose.
-    monkeypatch.setattr(app, 'reload_clai', rebuild)
+    monkeypatch.setattr(app, 'reload_pax', rebuild)
     reloaded = await _relaunch_after(
         monkeypatch, tmp_path, ['/reload'], session_id='0b4f5d8e-3c1a-4e6b-9f2d-7a8c9b0d1e2f'
     )
@@ -1438,6 +1417,32 @@ def test_relaunch_argv(tmp_path: Path) -> None:
         str(tmp_path / 'c.db'),
         '--resume',
         'abc',
+    ]
+    # Passing `model=` replaces a launch `--model` with the switched model, and omits `--model` when launch had none.
+    assert relaunch_argv(full, executable='/b/pax', session_id='abc', model='anthropic:claude-opus-5-5') == [
+        '/b/pax',
+        '--agent',
+        'm:a',
+        '--model',
+        'anthropic:claude-opus-5-5',
+        '--request-limit',
+        '5',
+        '--database',
+        str(tmp_path / 'c.db'),
+        '--resume',
+        'abc',
+    ]
+    assert relaunch_argv(bare, executable='/b/pax', session_id='abc', model='anthropic:claude-opus-5-5') == [
+        '/b/pax',
+        '--resume',
+        'abc',
+    ]
+    # `--database` stays the resolved path: the as-typed one travels in the environment and only keeps it protected.
+    linked = _args(database=tmp_path / 'real' / 'c.db', database_as_typed=(tmp_path / 'link' / 'c.db',))
+    assert relaunch_argv(linked, executable='/b/pax', session_id=None) == [
+        '/b/pax',
+        '--database',
+        str(tmp_path / 'real' / 'c.db'),
     ]
     # A `--minimal` launch keeps its plugin restriction, in the terminal and with `--web`.
     assert relaunch_argv(_args(minimal=True), executable='/b/pax', session_id='s') == [
@@ -1986,6 +1991,30 @@ def test_update_flag_reports_a_failed_check(
     assert capsys.readouterr().err == 'Could not check for a newer Pax: offline\n'
 
 
+def test_update_flag_ignores_the_project_file_here(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`updates.channel` is user-only, so a broken `.pax/settings.json` where `pax --update` runs does not stop it.
+
+    Not a VCR test: what's pinned is which settings pick the channel; the install itself is stubbed.
+    """
+    context, _ = make_context(tmp_path)
+    context.set_setting(['updates.channel', 'main'])
+    (tmp_path / '.pax').mkdir()
+    (tmp_path / '.pax' / 'settings.json').write_text('{"updates": ')
+    channels: list[UpdateChannel] = []
+
+    def build(*, channel: Callable[[], UpdateChannel], locate: Callable[[str], Awaitable[str | None]]) -> Updates:
+        channels.append(channel())
+        return _updates([channel()], codes=[0])[0]
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(self_update, 'Updates', build)
+    monkeypatch.setattr(self_update, 'hold_environment', Mock(return_value=None))
+    monkeypatch.setattr('sys.argv', ['pax', '--update', '--database', str(context.store.path)])
+    with pytest.raises(SystemExit) as exited:
+        cli_module.run()
+    assert (exited.value.code, channels) == (0, ['main'])
+
+
 @pytest.mark.parametrize(
     ('argv', 'error'),
     [
@@ -2126,3 +2155,71 @@ def test_announcement_shows_even_when_it_cannot_be_remembered(
     # Nor does a later launch: with nothing remembered, no banner has announced the check.
     monkeypatch.setattr(version_check, '_announced_here', threading.Event())
     assert checked_latest(transport=transport) is None
+
+
+def test_hold_environment_removes_its_lock_at_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A clean exit leaves no `.lock` behind for `/update` to sweep."""
+    hooks: list[tuple[Callable[..., None], tuple[object, ...]]] = []
+
+    def register(hook: Callable[..., None], *args: object) -> None:
+        hooks.append((hook, args))
+
+    monkeypatch.setattr(atexit, 'register', register)
+    (tmp_path / 'uv-receipt.toml').write_text('')
+    held = self_update.hold_environment(tmp_path)
+    assert held is not None
+    [lock] = (tmp_path / self_update.RUNNING).iterdir()
+    assert lock.suffix == '.lock'
+    for hook, args in hooks:
+        hook(*args)
+    assert held.closed and not lock.exists()
+
+
+def test_running_elsewhere_sweeps_pending_files_a_crash_left(tmp_path: Path) -> None:
+    running = tmp_path / self_update.RUNNING
+    running.mkdir()
+    crashed, starting = running / '4242-0-a.pending', running / '4343-0-b.pending'
+    crashed.write_text('')
+    starting.write_text('')
+    crashed_at = time.time() - 3600
+    os.utime(crashed, (crashed_at, crashed_at))
+    assert self_update.running_elsewhere(tmp_path) == []
+    assert not crashed.exists() and starting.exists(), 'a process still starting keeps its file'
+
+
+async def test_a_failed_windows_hand_off_removes_the_overrides_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    write = self_update._write_overrides  # pyright: ignore[reportPrivateUsage]
+    written: list[Path] = []
+
+    def recording(text: str) -> Path:
+        written.append(write(text))
+        return written[-1]
+
+    monkeypatch.setattr(self_update, '_write_overrides', recording)
+    updates, _ = _updates(['main'])
+    updates.windows = True
+    updates.hand_off = Mock(side_effect=OSError('no PowerShell'))
+    with pytest.raises(OSError, match='no PowerShell'):
+        await updates.command([])
+    [overrides] = written
+    assert not overrides.exists()
+
+
+def test_the_about_menu_waits_for_the_check_only_when_it_opens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cycling the channel starts a new check; the menu must not stall on it again."""
+    context, _ = make_context(tmp_path)
+    updates = Updates(channel=lambda: context.settings.update_channel, current=TOOL, spawn=lambda check: None)
+    waits: list[float] = []
+    check = updates.check
+
+    def recorded(*, wait: float = 0.0, max_age: float = ABOUT_MAX_AGE) -> UpdateCheck | None:
+        waits.append(wait)
+        return check(wait=0.0, max_age=max_age)
+
+    monkeypatch.setattr(updates, 'check', recorded)
+    menu = FieldMenu(AboutSource(context, updates))
+    built = menu.build()
+    for _ in range(2):
+        menu.cycle(built, MenuItem('Update channel', value=menu.rows[1].key))
+    assert context.settings.update_channel == 'stable'
+    assert waits == [update_menu_module.CHECK_WAIT, 0.0, 0.0, 0.0]

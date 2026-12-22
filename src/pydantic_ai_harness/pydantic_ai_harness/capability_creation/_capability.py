@@ -16,6 +16,7 @@ from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest
+from pydantic_ai_harness._workspace import confines_commands
 from pydantic_ai_harness.capability_creation._store import AuthoredCapability, CapabilityStore
 from pydantic_ai_harness.capability_creation._toolset import (
     AUTHORING_TOOL_METADATA_KEY,
@@ -36,6 +37,14 @@ _DEFAULT_GUIDANCE = (
     'capability). Authored capabilities are validated and saved immediately, but they do not take effect '
     'in this run; whether a later run loads them depends on how this agent is set up. Use '
     '`list_authored_capabilities` and `disable_authored_capability` to manage them.'
+)
+
+_DIRECTORY_FIX = (
+    "Point `directory` at a location that holds only operator-written code and give it `'operator'` in the "
+    "workspace's `authority` mapping, which a directory outside the workspace's working directory needs too."
+)
+_MODULE_FIX = (
+    "Give the file, and any path it links to, `'operator'` authority, or replace the link with the file itself."
 )
 
 
@@ -92,7 +101,7 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
     A path on the machine running the agent, relative to the process's current directory, not a workspace path.
     It must hold only code the operator wrote or this capability authored; a run is refused unless the workspace's
     [`authority_of`][pydantic_ai.workspaces.Workspace.authority_of] gives it `'operator'`, which a directory outside
-    the workspace's working directory only gets when `path_authority` names it.
+    the workspace's working directory only gets when the workspace's `authority` mapping names it.
     """
 
     guidance: str | None = None
@@ -116,10 +125,14 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
     async def load_active(self, workspace: WorkspaceBackend) -> list[AbstractCapability[object]]:
         """Construct every active authored capability for the next run in `workspace`, as `store.load_active()` does.
 
-        Raises `UserError`, before running any authored code, when `workspace` would refuse a run. Only `workspace` is
-        checked, so pass the one the run uses, as `agent.run(..., workspace=...)`.
+        Raises `UserError`, before running any authored code, when `workspace` would refuse a run, or gives an active
+        module file, or where it links, less than `'operator'` authority. Only `workspace` is checked, so pass the one
+        the run uses, as `agent.run(..., workspace=...)`.
         """
-        await self._check_workspace(workspace if isinstance(workspace, Workspace) else Workspace(workspace))
+        ws = workspace if isinstance(workspace, Workspace) else Workspace(workspace)
+        await self._check_workspace(ws)
+        for module in await anyio.to_thread.run_sync(self._active_module_files, abandon_on_cancel=True):
+            await self._check_operator_path(ws, module, label='module file', fix=_MODULE_FIX)
         return await anyio.to_thread.run_sync(self.store.load_active, abandon_on_cancel=True)
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
@@ -135,24 +148,36 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
         return args
 
     async def _check_workspace(self, workspace: Workspace) -> None:
-        """Raise unless the workspace is this machine and writable, and holds `directory` at `'operator'`."""
-        if workspace.ref is None or workspace.ref.provider != 'local' or workspace.read_only:
+        """Raise unless the workspace is this machine, unsandboxed, writable, and holds `directory` at `'operator'`."""
+        if (
+            workspace.ref is None
+            or workspace.ref.provider != 'local'
+            or workspace.read_only
+            or confines_commands(workspace)
+        ):
             raise UserError(
                 '`CapabilityCreation` imports model-written Python into the agent process, so it only runs when '
                 "the workspace is this machine and writable. Use a writable `LocalWorkspaceBackend('.')` as the run's "
                 "`workspace=` and in `load_active`, or a `LocalWorkspace('.')` capability, not a sandbox or a "
                 'read-only workspace.'
             )
-        written = await self._absolute_directory()
+        await self._check_operator_path(
+            workspace, await self._absolute_directory(), label='`directory`', fix=_DIRECTORY_FIX
+        )
+
+    def _active_module_files(self) -> list[str]:
+        # Absolute like `_absolute_directory`: `directory` is relative to the process's current directory.
+        return [str(path.absolute()) for path in self.store.active_module_files()]
+
+    async def _check_operator_path(self, workspace: Workspace, written: str, *, label: str, fix: str) -> None:
+        """Raise unless `written`, and where it leads, has `'operator'` authority in `workspace`."""
         # `authority_of` collapses `..` as text, while the store's file operations climb from a link's target.
-        for directory in dict.fromkeys((written, await workspace.realpath(written))):
-            authority = await workspace.authority_of(directory)
+        for path in dict.fromkeys((written, await workspace.realpath(written))):
+            authority = await workspace.authority_of(path)
             if authority != 'operator':
                 raise UserError(
-                    f"`CapabilityCreation` runs the code in its `directory` as the operator's, but {directory!r} has "
-                    f"`'{authority}'` authority in the workspace. Point `directory` at a location that holds "
-                    "only operator-written code and give it `'operator'` authority with `path_authority`, which a "
-                    "directory outside the workspace's working directory needs too."
+                    f"`CapabilityCreation` runs the code in its {label} as the operator's, but {path!r} has "
+                    f"`'{authority}'` authority in the workspace. {fix}"
                 )
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:

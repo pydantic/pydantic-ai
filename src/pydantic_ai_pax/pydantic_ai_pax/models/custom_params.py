@@ -6,6 +6,7 @@ from typing import cast
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
+from pydantic_ai_pax.models import hosted
 from pydantic_ai_pax.models.profiles import provider_of
 
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
@@ -46,7 +47,7 @@ BODY_PATHS: dict[str, tuple[str, ...]] = {
 Every unified setting sent in the body, and the provider-specific ones Pax users save or set most.
 """
 
-_CHAT_EFFORT_PROVIDERS = ('openai-chat', 'openrouter', 'vllm', 'azure')
+CHAT_COMPLETIONS_PROVIDERS = ('openai-chat', 'openrouter', 'openai-compatible', 'vllm', 'azure', *hosted.ENDPOINTS)
 """Providers whose GPT routes take Chat Completions' flat `reasoning_effort`, not Responses' `reasoning.effort`."""
 
 
@@ -116,6 +117,6 @@ def custom_effort_override(
 ) -> tuple[str, JsonValue] | None:
     """The custom body path and value replacing native effort, including scalar ancestors."""
     responses, *chat = BODY_PATHS.get(key, BODY_PATHS['openai_reasoning_effort'])
-    path = chat[0] if chat and provider_of(settings_as) in _CHAT_EFFORT_PROVIDERS else responses
+    path = chat[0] if chat and provider_of(settings_as) in CHAT_COMPLETIONS_PROVIDERS else responses
     found = body_field(expand_params(pairs=custom_params), path)
     return None if found is None else (found[0], cast(JsonValue, found[1]))

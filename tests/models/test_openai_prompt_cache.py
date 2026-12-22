@@ -470,9 +470,9 @@ async def test_openrouter_unified_cache_adds_cache_control(allow_model_requests:
     }
 
 
-async def test_openrouter_chat_cache_point_dropped_for_openai_models(allow_model_requests: None):
-    """`OpenRouterModel` translates `CachePoint` into `cache_control`, which is dropped for
-    providers without `cache_control` support; the OpenAI breakpoint mapping never applies."""
+async def test_openrouter_chat_cache_point_sends_cache_control_for_openai_models(allow_model_requests: None):
+    """`OpenRouterModel` translates `CachePoint` into `cache_control` on GPT-5.6+, which OpenRouter turns into the
+    OpenAI breakpoint; the native `prompt_cache_breakpoint` mapping never applies."""
     c = chat.ChatCompletion.model_validate({**chat_completion().model_dump(), 'provider': 'OpenAI'})
     mock_client = AsyncOpenAI(api_key='test-key')
     create = AsyncMock(return_value=c)
@@ -483,7 +483,13 @@ async def test_openrouter_chat_cache_point_dropped_for_openai_models(allow_model
 
     request = create.call_args.kwargs
     assert request['messages'] == [
-        {'role': 'user', 'content': [{'type': 'text', 'text': 'Stable context.'}, {'type': 'text', 'text': 'Use it.'}]}
+        {
+            'role': 'user',
+            'content': [
+                {'type': 'text', 'text': 'Stable context.', 'cache_control': {'type': 'ephemeral'}},
+                {'type': 'text', 'text': 'Use it.'},
+            ],
+        }
     ]
 
 
@@ -2515,7 +2521,7 @@ async def test_openai_chat_stream_maps_cache_write_usage(allow_model_requests: N
         cache_write_tokens=30,
         cache_read_tokens=20,
         output_tokens=10,
-        cost=Decimal('0.000558'),
+        cost=Decimal('0.0007475'),
     )
 
 
@@ -2610,7 +2616,7 @@ async def test_openai_responses_stream_maps_cache_write_usage(allow_model_reques
         output_tokens=300,
         output_reasoning_tokens=10,
         details={'reasoning_tokens': 10},
-        cost=Decimal('0.007176'),
+        cost=Decimal('0.01047'),
     )
 
 
@@ -3788,7 +3794,7 @@ async def test_openai_responses_unified_cache_e2e(allow_model_requests: None, op
                 output_reasoning_tokens=0,
                 cache_write_tokens=4026,
                 input_tokens=4029,
-                cost=Decimal('0.020242'),
+                cost=Decimal('0.0253275'),
                 requests=1,
             ),
             RunUsage(
@@ -3797,7 +3803,7 @@ async def test_openai_responses_unified_cache_e2e(allow_model_requests: None, op
                 cache_read_tokens=4026,
                 output_reasoning_tokens=0,
                 input_tokens=4029,
-                cost=Decimal('0.0017224'),
+                cost=Decimal('0.002178'),
                 requests=1,
             ),
         )

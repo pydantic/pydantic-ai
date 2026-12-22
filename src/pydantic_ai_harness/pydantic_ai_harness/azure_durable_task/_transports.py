@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Generic, Protocol, TypeVar, cast, runtime_checkable
 
 from pydantic import ConfigDict, JsonValue, TypeAdapter, with_config
@@ -27,6 +27,7 @@ from pydantic_ai.durable_exec import (
     WorkspaceCallParams,
     revalidate_function_call,
 )
+from pydantic_ai.durable_exec._capability_operation import without_history_processed
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
@@ -399,7 +400,11 @@ def capability_transport(restore: RestoreContext) -> _Transport[CapabilityOperat
             context=ContextSnapshot.capture(params.run_context),
             model_id=params.model_id,
         ),
-        lambda wire: CapabilityOperationParams(restore(wire.context), arguments=wire.arguments, model_id=wire.model_id),
+        lambda wire: CapabilityOperationParams(
+            restore(replace(wire.context, context=without_history_processed(wire.context.context))),
+            arguments=wire.arguments,
+            model_id=wire.model_id,
+        ),
     )
 
 

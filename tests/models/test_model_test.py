@@ -167,7 +167,7 @@ async def test_delta_part_without_native_profile_still_raises() -> None:
     messages: list[Any] = [
         ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['hidden'])]),
     ]
-    with pytest.raises(UserError, match=r'Call `model.prepare_messages\(messages\)` first'):
+    with pytest.raises(UserError, match=r'call `model.prepare_messages\(messages\)` first'):
         await model.request(messages, None, ModelRequestParameters())
 
 

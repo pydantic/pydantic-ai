@@ -163,6 +163,11 @@ class PromptQuestions:
             return True
         if not (self.focused or self.routing):
             return False
+        if self.routing and key == 'paste' and data:
+            # Text another tool types in while the choice is shown queues the draft and starts a new one.
+            self.routing = False
+            queue()
+            return False
         if not self._armed:
             if key == 'paste':
                 draft.insert(data, paste=True)
@@ -198,7 +203,13 @@ class PromptQuestions:
         return True
 
     def route_key(self, key: str, *, draft: PromptBuffer, queue: Callable[[], None]) -> bool:
-        """Explicit answer/follow-up choice. Enter has no default action here."""
+        """Explicit answer/follow-up choice. Enter has no default action here.
+
+        A paste with no text, such as an image, closes the choice and reaches the composer.
+        """
+        if key == 'paste':
+            self.routing = False
+            return False
         if key in ('escape', 'ctrl-c'):
             self.routing = False
         elif key == 'r':
@@ -250,7 +261,7 @@ class PromptQuestions:
             decline = '' if self.menu.editing_custom else ' - Ctrl+C decline'
             return (
                 *frame[:-1],
-                frame[-1].replace('Enter', send_label).replace('Esc decline', 'Esc composer'),
+                truncate(frame[-1].replace('Enter', send_label).replace('Esc decline', 'Esc composer'), width),
                 truncate(f'{question_label} composer - {newline_label} newline{decline}', width),
             )
         if self.routing:

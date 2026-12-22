@@ -29,8 +29,10 @@ the app the saved entries' ids without adding them to its messages, and its retr
 `test_conversation_store_regenerate_after_reload` retries from a client hydrated with `dump_messages()`, as after a
 page reload, and checks that the retry still replaces the stored turn.
 
-Properties 1 and 2 compare histories after the adapter's `sanitize_messages()`, so parts the server owns and
-never trusts from a client (its system prompt, by default) count as kept. The projection drops only part fields
+Properties 1 and 2 compare histories after the adapter's `sanitize_messages()`. A server-owned system prompt that a
+client sends back is lowered to framed user-level data there, and a stream doesn't return it to the client at all, so
+those two cases are listed as known gaps (`_SERVER_OWN_SYSTEM_PROMPT`, `_SERVER_ENQUEUED_PROMPT_LOWERED`) rather than
+counted as kept. The projection drops only part fields
 that never reach the model, `timestamp` and `metadata`, and the message-level ids and timestamps a reload re-mints.
 
 Python ports of the client reducers are no substitute: one ignored an event the real AG-UI client handles,
@@ -141,9 +143,10 @@ with try_import() as imports_successful:
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='UI, OpenAI or Anthropic extras not installed'),
     pytest.mark.ui_roundtrip,
-    # A hydrated client sends back the system prompt `dump_messages()` wrote; the adapter strips it, says so,
-    # and reinjects the agent's own.
+    # A hydrated client sends back the system prompt `dump_messages()` wrote; the adapter lowers it, says so,
+    # and the reinjector replaces it with the agent's own.
     pytest.mark.filterwarnings('ignore:Parts carrying the system voice were stripped:UserWarning'),
+    pytest.mark.filterwarnings('ignore:System prompts in the client-submitted messages were lowered:UserWarning'),
 ]
 
 Protocol = Literal['vercel', 'agui']
@@ -155,8 +158,10 @@ PATHS: tuple[Path, ...] = ('dump', 'stream')
 
 # --- Projection: what the model can see ---------------------------------------------------------------------------
 
-# Never sent to the model: `metadata` is application data, and timestamps are re-minted on load.
-_INVISIBLE_PART_FIELDS = frozenset({'timestamp', 'metadata', 'part_kind'})
+# Never sent to the model: `metadata` is application data, timestamps are re-minted on load, and a capability
+# part's `record_id` only names it, which the id of a lowered system prompt, derived from its timestamp, follows.
+# A tool reveal's `_private_tools` only decides what a client is sent.
+_INVISIBLE_PART_FIELDS = frozenset({'timestamp', 'metadata', 'part_kind', 'record_id', '_private_tools'})
 
 
 def _project_part(part: ModelRequestPart | ModelResponsePart) -> dict[str, Any]:
@@ -399,8 +404,6 @@ class Scenario:
     prompts: tuple[str, ...] = ('Question 1', 'Question 2')
     canonical_system: str | None = None
     """The `canonical_system` the script's streamed responses carry, as a provider model's do."""
-    server_held_warnings: tuple[str, ...] = ()
-    """`filterwarnings` specs for warnings a server-held run of the scenario emits, each with its reason beside it."""
     gaps: dict[GapKey, str] = field(default_factory=dict[GapKey, str])
     """Known round-trip losses, as `(property, path, protocol)` -> a reason naming the issue or PR.
 
@@ -799,9 +802,19 @@ _NO_OUTPUT_DEMOTED = (
     'user-voice feedback and renders differently; no issue yet'
 )
 _SERVER_SYSTEM_PROMPT = (
-    "in `manage_system_prompt='server'` a system prompt enqueued in an earlier run doesn't come back with "
-    'client-held history: the stream never sends it to the client, and a dumped copy is stripped with the '
-    "client's other system prompts; server-held history keeps it"
+    "in `manage_system_prompt='server'` a system prompt enqueued in an earlier run doesn't come back as one with "
+    'client-held history: the stream never sends it to the client, and a dumped copy is lowered to framed '
+    "user-level data with the client's other system prompts; server-held history keeps it"
+)
+_SERVER_ENQUEUED_PROMPT_LOWERED = (
+    "in `manage_system_prompt='server'` the stream never sends the enqueued system prompt to the client, so "
+    'client-held history lacks the copy of it that sanitizing the server-held history lowers; this scenario has no '
+    "agent prompt, so the reinjector doesn't add it back and the enqueued text is lost from client-held history"
+)
+_SERVER_OWN_SYSTEM_PROMPT = (
+    "in `manage_system_prompt='server'` the stream never sends the server's own system prompt to the client, so "
+    'client-held history lacks the copy of it that sanitizing the server-held history lowers; the reinjector adds the '
+    "agent's prompt on the next turn either way"
 )
 
 
@@ -826,6 +839,7 @@ SCENARIOS = [
         id='system_prompt_and_text_deltas',
         script=_text_script,
         agent_kwargs={'system_prompt': 'You are terse.', 'instructions': 'Answer in English.'},
+        gaps=_gaps(_SERVER_OWN_SYSTEM_PROMPT, ('load', 'stream', 'vercel'), ('load', 'stream', 'agui')),
     ),
     Scenario(
         id='client_owned_system_prompt',
@@ -847,6 +861,7 @@ SCENARIOS = [
         setup=_enqueue_system_prompt,
         gaps={
             **_gaps(_SERVER_SYSTEM_PROMPT, *_ALL_WIRE),
+            **_gaps(_SERVER_ENQUEUED_PROMPT_LOWERED, ('load', 'stream', 'vercel'), ('load', 'stream', 'agui')),
         },
     ),
     Scenario(id='tool_call', script=_tool_call_script, setup=_get_weather),
@@ -858,6 +873,33 @@ SCENARIOS = [
         id='interleaved_signature_only_thinking',
         script=_interleaved_signature_only_thinking_script,
         setup=_get_weather,
+    ),
+    Scenario(
+        id='part_provider_details',
+        script=_tool_call_script,
+        setup=_get_weather,
+        # Gemini's thought signatures, which only provider models put on text and tool calls.
+        seed=[
+            ModelRequest(parts=[UserPromptPart('Question 0')]),
+            ModelResponse(
+                parts=[
+                    TextPart(
+                        'Let me check.', provider_name='google', provider_details={'thought_signature': 'dGV4dA=='}
+                    ),
+                    ToolCallPart(
+                        'get_weather',
+                        {'city': 'Paris'},
+                        tool_call_id='call-0',
+                        provider_name='google',
+                        provider_details={'thought_signature': 'Y2FsbA=='},
+                    ),
+                ],
+                provider_name='google',
+                canonical_system='google',
+            ),
+            ModelRequest(parts=[ToolReturnPart('get_weather', 'Sunny in Paris', tool_call_id='call-0')]),
+            ModelResponse(parts=[TextPart('It is sunny in Paris.')]),
+        ],
     ),
     Scenario(
         id='canonical_system',
@@ -935,9 +977,6 @@ SCENARIOS = [
         script=_skipped_calls_script,
         setup=_get_weather,
         agent_kwargs={'output_type': ToolOutput(str), 'end_strategy': 'early'},
-        # The stored history ends with the output tool's returns, which the client sends back too, and the
-        # server-held turn warns that it dropped them, though the provider requests match: #14738.
-        server_held_warnings=('ignore:3 client-submitted tool result:UserWarning',),
     ),
     Scenario(
         id='output_validation_feedback',
@@ -1182,6 +1221,9 @@ class Client(ABC):
     def sanitize(self, adapter: UIAdapter[Any, Any, Any, Any, Any], messages: list[ModelMessage]) -> list[ModelMessage]:
         with warnings.catch_warnings():
             warnings.filterwarnings('ignore', 'Parts carrying the system voice were stripped', UserWarning)
+            warnings.filterwarnings(
+                'ignore', 'System prompts in the client-submitted messages were lowered', UserWarning
+            )
             # The server's own history has capability parts, which `dump_messages()` never sends to a client.
             warnings.filterwarnings('ignore', 'Capability parts were dropped', UserWarning)
             return adapter.sanitize_messages(messages)
@@ -1334,12 +1376,7 @@ def _params(prop: Property) -> list[Any]:
                         gap = scenario.gaps.get((prop, path, protocol, provider), gap)
                     key = '-'.join([scenario.id, path, protocol, *([provider] if provider else [])])
                     values = (scenario, path, protocol) if provider is None else (scenario, path, protocol, provider)
-                    marks = (
-                        [pytest.mark.filterwarnings(spec) for spec in scenario.server_held_warnings]
-                        if prop == 'server_wire'
-                        else []
-                    )
-                    params.append(pytest.param(*values, Gap(f'{prop}-{key}', gap), id=key, marks=marks))
+                    params.append(pytest.param(*values, Gap(f'{prop}-{key}', gap), id=key))
     return params
 
 
@@ -1890,7 +1927,8 @@ async def test_vercel_interrupted_output_call_reloads_with_its_metadata(js_drive
     The AI SDK keeps the `providerMetadata` of the `tool-input-error` chunk that closes the call as the part's
     `resultProviderMetadata`, so the request has to accept it and loading has to read the outcome claim from it. A
     unit test of the stream: no model in the test suite streams a tool call with an `id`, so the events are built by
-    hand, as the base class sends them for an output tool call the cancellation cut off before its call event.
+    hand, as the base class sends them for an output tool call the cancellation cut off before its call event. The
+    adapter's sanitizing drops the call's provider `id` before the model is sent the history.
     """
     call = ToolCallPart('final_result', {'response': 'done'}, tool_call_id='out_1', id='fc_1', provider_name='openai')
 
@@ -1918,7 +1956,6 @@ async def test_vercel_interrupted_output_call_reloads_with_its_metadata(js_drive
                     tool_name='final_result',
                     args={'response': 'done'},
                     tool_call_id='out_1',
-                    id='fc_1',
                     provider_name='openai',
                 ),
                 ToolReturnPart(

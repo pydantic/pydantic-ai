@@ -7,8 +7,6 @@ description: "Cap how many times a Pydantic AI agent can call each tool, or any 
 
 Cap how many times the model can call each tool, or any tool, in one run, and refuse a call that repeats an earlier one exactly. An over-budget or repeated call is answered with a tool result that tells the model what it hit, and the run continues. Use it to keep an agent from spending a run on one expensive tool, such as web search.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Tool Budgets: cap tool calls and refuse exact repeats
@@ -67,16 +65,18 @@ The refusal is a [`ToolReturn`][pydantic_ai.messages.ToolReturn] whose `metadata
 - Repeats are opt-in per tool, because a polling tool repeats its call on purpose. Two calls are the same when the tool name matches and the arguments, as the model sent them before defaults are filled in, are equal as JSON with sorted keys. A call that failed isn't remembered, so it can be made again.
 - Parallel calls in one response are counted in the order they start, so they can't overshoot a budget, and an identical parallel call is refused as a repeat. A call is checked against calls that started but haven't finished, so if another capability then skips one of those or holds it for approval, a parallel call refused because of it still doesn't run.
 - Every [function tool](../tools.md) call counts, including MCP tools and tools other capabilities add. Calls the provider runs itself ([native tools](../native-tools.md)) and output tools don't. `per_tool` and `refuse_repeats` use the tool's name as the model sees it, after any prefix.
-- Counts live in the instance `for_run` creates for each run, not in message history, so [compaction](compaction.md) that summarizes earlier calls away doesn't hand a budget back, and a repeat stays refused after its earlier result has been summarized.
+- Counts live on the run, not in message history, so [compaction](compaction.md) that summarizes earlier calls away doesn't hand a budget back, and a repeat stays refused after its earlier result has been summarized.
 - A run that continues an earlier conversation through `message_history` starts at zero. So does a run resumed after a [tool approval](../deferred-tools.md#human-in-the-loop-tool-approval) or other deferred call resolved outside the run, rather than by a [handler](../deferred-tools.md#resolving-deferred-calls-with-a-handler) inside it: with approval rounds, `per_tool={'web_search': 3}` allows three calls per round, not per task.
 
 ## Durable execution
 
-The checks run in `wrap_tool_execute`, in workflow code, under [durable execution](../durable_execution/overview.md). When Temporal, DBOS, or Prefect replays a run, they run again in the same order over the journaled responses and reach the same refusals, so a replay doesn't double-count.
+The checks run in `wrap_tool_execute`, in workflow code, under [durable execution](../durable_execution/overview.md). If only direct model calls use a budget, Temporal, DBOS, and Prefect replay the checks in the same order over the recorded responses and reach the same refusals.
+
+A call that a tool makes itself through `ctx.tool_manager`, as [Tool Bridge](tool-bridge.md) does, is checked in the tool's own durable unit when that unit runs in the run's process, such as a Prefect task, and counts against the run's budgets. When replay returns the outer unit's recorded result without running it, the nested call is missing from the count. A later direct call that shares the budget may then run instead of being refused. If you need the same refusals on replay, reserve the budget for tools the model calls directly.
 
 ## Telemetry
 
-Each refusal emits a zero-duration `tool call refused` span through `ctx.tracer`, with `tool_budgets.reason` and `tool_budgets.tool_name`. It's a no-op unless the agent is [instrumented](../logfire.md). Calls that run emit nothing beyond core's tool span.
+Each refusal emits a zero-duration `tool call refused` span, with `pydantic_ai.tool_budgets.reason` (`per_tool`, `total` or `repeat`), `gen_ai.tool.name` and `gen_ai.tool.call.id`. It's a no-op unless the agent is [instrumented](../logfire.md). Calls that run emit nothing beyond core's tool span.
 
 ## Composition
 

@@ -20,6 +20,7 @@ from ._warnings import (
 if TYPE_CHECKING:
     from .conversation import Conversation
     from .messages import (
+        Authority,
         ModelMessage,
         ModelRequestAttempt,
         ModelResponse,
@@ -104,6 +105,9 @@ class ModelRetry(Exception):
 
     message: str
     """The message to return to the model."""
+
+    _pydantic_ai_held_to: tuple[str, Authority] | None = None
+    """The capability below `'operator'` that raised or changed this from a model request hook, and its authority."""
 
     def __init__(self, message: str):
         self.message = message
@@ -1030,7 +1034,17 @@ class ModelSchemaTooComplexError(ModelRequestRejectedError):
 
 
 ModelFeature: TypeAlias = Literal[
-    'function_tools', 'tool_output', 'native_output', 'text_output', 'image_output', 'tool_choice'
+    'function_tools',
+    'tool_output',
+    'native_output',
+    'text_output',
+    'image_output',
+    'tool_choice',
+    'image_input',
+    'audio_input',
+    'video_input',
+    'document_input',
+    'uploaded_file_input',
 ]
 """A feature a request can ask of a model, which the model may not support; see
 [`ModelFeatureUnsupportedError.feature`][pydantic_ai.exceptions.ModelFeatureUnsupportedError.feature].
@@ -1041,15 +1055,22 @@ ModelFeature: TypeAlias = Literal[
 - `'text_output'`: plain text output.
 - `'image_output'`: image output.
 - `'tool_choice'`: a `tool_choice` setting that forces tool use.
+- `'image_input'`: [`ImageUrl`][pydantic_ai.messages.ImageUrl] or image [`BinaryContent`][pydantic_ai.messages.BinaryContent] in a user prompt or tool return.
+- `'audio_input'`: [`AudioUrl`][pydantic_ai.messages.AudioUrl] or audio [`BinaryContent`][pydantic_ai.messages.BinaryContent] in a user prompt or tool return.
+- `'video_input'`: [`VideoUrl`][pydantic_ai.messages.VideoUrl] or video [`BinaryContent`][pydantic_ai.messages.BinaryContent] in a user prompt or tool return.
+- `'document_input'`: [`DocumentUrl`][pydantic_ai.messages.DocumentUrl] or document [`BinaryContent`][pydantic_ai.messages.BinaryContent] in a user prompt or tool return.
+- `'uploaded_file_input'`: an [`UploadedFile`][pydantic_ai.messages.UploadedFile], a file the provider holds by ID, that the API can't take.
 """
 
 
 class ModelFeatureUnsupportedError(ModelRequestRejectedError, UserError):
-    """Raised by Pydantic AI before sending a request that asks for something this model can't do, but another model might.
+    """Raised when a request asks for something this model can't do, but another model might.
 
-    The model's profile or class says it doesn't support the
-    [`feature`][pydantic_ai.exceptions.ModelFeatureUnsupportedError.feature] the request asks for, like Native
-    Output on a model without JSON schema output, so the request is never sent. As a
+    Pydantic AI usually raises it before sending the request, when the model's profile or class says it doesn't
+    support the [`feature`][pydantic_ai.exceptions.ModelFeatureUnsupportedError.feature] the request asks for, like
+    Native Output on a model without JSON schema output, so the request is never sent. A model class can also raise
+    it for an API's rejection of a feature, like `OpenAIChatModel` for a 400 that rejects a forced `tool_choice`: that
+    error is also a [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError], with the status and body. As a
     [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError],
     [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] and
     [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] fall back on it by default, to a model that may
@@ -1060,7 +1081,7 @@ class ModelFeatureUnsupportedError(ModelRequestRejectedError, UserError):
     """
 
     feature: ModelFeature | str
-    """The feature the request asks for that this model doesn't support.
+    """The feature the request asks for that this model, or its API, doesn't support.
 
     One of the [`ModelFeature`][pydantic_ai.exceptions.ModelFeature] values, or one specific to a model class.
     """
@@ -1400,6 +1421,13 @@ def _categorized_http_error(
     return _HTTP_CATEGORY_CLASSES[category](status_code, model_name, body)
 
 
+# Only the model adapters raise it, so nothing in this module reads it.
+class _FeatureUnsupportedNotImplementedError(  # pyright: ignore[reportUnusedClass]
+    ModelFeatureUnsupportedError, NotImplementedError
+):
+    """A `ModelFeatureUnsupportedError` that's also a `NotImplementedError`, for sites that raised one before."""
+
+
 class _HTTPModelRateLimitError(_CategorizedHTTPError, ModelRateLimitError):
     pass
 
@@ -1442,6 +1470,62 @@ class _HTTPModelNotFoundError(_CategorizedHTTPError, ModelNotFoundError):
 
 class _HTTPModelSchemaTooComplexError(_CategorizedHTTPError, ModelSchemaTooComplexError):
     pass
+
+
+class _HTTPModelFeatureUnsupportedError(ModelFeatureUnsupportedError, _CategorizedHTTPError):
+    """An API's rejection of a feature the request asked for, like the forced `tool_choice` `OpenAIChatModel` classifies.
+
+    It isn't one of `ModelHTTPError.for_category`'s categories, as that has no `feature` to give it: it's built
+    directly. `feature` defaults to `'tool_choice'`, the one rejection classified this way, so a durable engine that
+    rebuilds the error from its status, model and body, then restores its state, gets the feature it recorded.
+    """
+
+    def __init__(
+        self,
+        status_code: int,
+        model_name: str,
+        body: object | None = None,
+        *,
+        feature: ModelFeature | str = 'tool_choice',
+        headers: Mapping[str, str] | None = None,
+        suggested_model_id: str | None = None,
+        hint: str | None = None,
+        provider_error_code: str | None = None,
+        provider_error_type: str | None = None,
+        retry_after: float | None = None,
+        in_stream: bool = False,
+    ):
+        # `ModelFeatureUnsupportedError` comes first so the MRO reads as the category, but its `__init__` takes no
+        # status, so `ModelHTTPError`'s runs directly.
+        self.feature = feature
+        ModelHTTPError.__init__(
+            self,
+            status_code,
+            model_name,
+            body,
+            headers=headers,
+            suggested_model_id=suggested_model_id,
+            hint=hint,
+            provider_error_code=provider_error_code,
+            provider_error_type=provider_error_type,
+            retry_after=retry_after,
+            in_stream=in_stream,
+        )
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # Pickle finds a class by its name, which is the category's, so rebuild the error with its feature.
+        return (
+            _http_feature_unsupported_error,
+            (self.feature, self.status_code, self.model_name, self.body),
+            self.__getstate__(),
+        )
+
+
+def _http_feature_unsupported_error(
+    feature: ModelFeature | str, status_code: int, model_name: str, body: object | None
+) -> ModelHTTPError:
+    """Rebuild a pickled `_HTTPModelFeatureUnsupportedError`; its state is restored afterwards."""
+    return _HTTPModelFeatureUnsupportedError(status_code, model_name, body, feature=feature)
 
 
 _HTTP_CATEGORY_CLASSES: dict[type[ModelAPIError], type[_CategorizedHTTPError]] = {

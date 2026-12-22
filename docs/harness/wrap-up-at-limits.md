@@ -7,8 +7,6 @@ description: "End a Pydantic AI agent run with a final answer, instead of `Usage
 
 End a run with a final answer when a [usage limit](../agent.md#usage-limits) would otherwise stop it with [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded], or when the run's `timeout=` would stop it with [`RunTimedOut`][pydantic_ai.exceptions.RunTimedOut]. Use it where the work done before the limit is worth returning, such as a research or coding agent running on a request, tool-call, token, cost or time budget.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Wrap Up At Limits: turn the last allowed request into a final answer
@@ -104,7 +102,7 @@ def report(result: AgentRunResult[str]) -> str:
 
 | Span | Attribute | Meaning |
 |---|---|---|
-| `run wrapped up` | `wrap_up_at_limits.limit` | The `LimitName` that made the request the last |
+| `run wrapped up` | `pydantic_ai.wrap_up_at_limits.limit` | The `LimitName` that made the request the last |
 
 The span carries no prompt text. The final request itself shows as an ordinary model request.
 

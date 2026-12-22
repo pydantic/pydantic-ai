@@ -11,10 +11,9 @@ between requests.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
 
 import anyio
 import pytest
@@ -29,14 +28,19 @@ from pydantic_ai.capabilities import (
     Toolset,
 )
 from pydantic_ai.capabilities.abstract import leaf_capabilities
-from pydantic_ai.messages import ModelMessage, ToolReturnPart
+from pydantic_ai.messages import (
+    CapabilityInstructionSource,
+    InstructionDeltaPart,
+    InstructionId,
+    ModelMessage,
+    ToolReturnPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness import (
     CodeMode,
     CompactOnRequest,
-    FallbackCompaction,
     FileSystem,
     Peers,
     ReportStaleFiles,
@@ -46,6 +50,7 @@ from pydantic_ai_harness import (
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, LocalPeerInbox, read_peer_message
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.report_stale_files import StaleFilesPart
+from pydantic_ai_harness.shell import Shell, ShellJobFinishedPart, ShellJobWatcher
 from pydantic_ai_harness.sub_agents import (
     DelegationReports,
     DelegationTaskEvent,
@@ -56,6 +61,7 @@ from pydantic_ai_harness.sub_agents import (
 )
 from pydantic_ai_harness.system_reminders import LLMReminder, Reminder
 
+from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..append_only import (
     PROVIDERS,
     Allowed,
@@ -74,9 +80,10 @@ from ..append_only import (
 )
 from ..capability_cases import Unbuildable
 from .capability_cases import CASES, HARNESS_CAPABILITY_PACKAGES
+from .shell._context import fake_job
 
 
-def _run_look_up(topic: str) -> tuple[str, dict[str, Any]]:
+def _run_look_up(topic: str) -> tuple[str, dict[str, object]]:
     return 'run_code', {'code': f'await look_up(topic={topic!r})'}
 
 
@@ -94,7 +101,7 @@ def _tides(port: str) -> str:
     return f'High tide at noon in {port}.'
 
 
-def _deferred_forecast_and_tides() -> AbstractCapability[Any]:
+def _deferred_forecast_and_tides() -> AbstractCapability[object]:
     return Toolset(
         FunctionToolset(
             [Tool(_forecast, name='forecast', defer_loading=True), Tool(_tides, name='tides', defer_loading=True)]
@@ -102,21 +109,21 @@ def _deferred_forecast_and_tides() -> AbstractCapability[Any]:
     )
 
 
-def _forecasting() -> AbstractCapability[Any]:
+def _forecasting() -> AbstractCapability[object]:
     return Capability(
         id='forecasting', description='Weather forecasts.', tools=[Tool(_forecast, name='forecast')], defer_loading=True
     )
 
 
-def _open_forecasting(ctx: RunContext[Any]) -> str:
+def _open_forecasting(ctx: RunContext[object]) -> str:
     """Open the forecasting capability."""
     ctx.load_capability('forecasting')
     return 'Opened.'
 
 
 def _summarized_load(
-    load: tuple[str, dict[str, Any]], *extra: AbstractCapability[Any]
-) -> Callable[[Path], tuple[list[AbstractCapability[Any]], Scenario, Callable[[ConversationResult], None]]]:
+    load: tuple[str, dict[str, object]], *extra: AbstractCapability[object]
+) -> Callable[[Path], tuple[list[AbstractCapability[object]], Scenario, Callable[[ConversationResult], None]]]:
     """Load `forecasting` and call `forecast` in the first run; the continued run compacts, then calls it again.
 
     A load the summary replaced is recorded again right after it as a `CapabilityLoadDeltaPart` and the reveal of its
@@ -146,7 +153,7 @@ def _summarized_load(
 
     def conversation(
         tmp_path: Path,
-    ) -> tuple[list[AbstractCapability[Any]], Scenario, Callable[[ConversationResult], None]]:
+    ) -> tuple[list[AbstractCapability[object]], Scenario, Callable[[ConversationResult], None]]:
         compaction = SummarizingCompaction(TestModel(), keep_messages=2)
         return (
             [CompactionThreshold(tokens=_SECOND_RUN_TOKENS), compaction, _forecasting(), *extra],
@@ -164,18 +171,18 @@ _SEARCHED_SECOND_RUN_TOKENS = 25
 """The same for the Tool Search conversation, whose turns are shorter."""
 
 
-def _tidal() -> AbstractCapability[Any]:
+def _tidal() -> AbstractCapability[object]:
     return Capability(id='tidal', description='Tide times.', tools=[Tool(_tides, name='tides')], defer_loading=True)
 
 
-def _run_code(code: str) -> tuple[str, dict[str, Any]]:
+def _run_code(code: str) -> tuple[str, dict[str, object]]:
     return 'run_code', {'code': code}
 
 
 def _code_mode_discoveries(
-    tides_discovery: tuple[str, dict[str, Any]],
-    tides_call: tuple[str, dict[str, Any]],
-    forecast_discovery: tuple[str, dict[str, Any]] = ('search_tools', {'queries': ['forecast']}),
+    tides_discovery: tuple[str, Mapping[str, object]],
+    tides_call: tuple[str, Mapping[str, object]],
+    forecast_discovery: tuple[str, Mapping[str, object]] = ('search_tools', {'queries': ['forecast']}),
 ) -> Scenario:
     """Reveal `forecast` and call it from code in the first run, then reveal and call `tides` in the continued one.
 
@@ -183,11 +190,11 @@ def _code_mode_discoveries(
     """
     return Scenario(
         turns=(
-            Turn(calls=(forecast_discovery,)),
+            Turn(calls=((forecast_discovery[0], dict(forecast_discovery[1])),)),
             Turn(calls=(_run_code("await forecast(city='Paris')"),)),
             Turn(text='Sunny in Paris.'),
-            Turn(calls=(tides_discovery,)),
-            Turn(calls=(tides_call,)),
+            Turn(calls=((tides_discovery[0], dict(tides_discovery[1])),)),
+            Turn(calls=((tides_call[0], dict(tides_call[1])),)),
             Turn(text='High tide at noon.'),
         ),
         serialize_history=True,
@@ -213,16 +220,6 @@ VARIANTS: dict[str, tuple[Fixture, Scenario]] = {
     'SystemReminders(LLMReminder)': (
         lambda _: SystemReminders(
             dynamic_reminders=[LLMReminder(TestModel(custom_output_text='Refocus.'), interval=2)]
-        ),
-        Scenario(),
-    ),
-    # Starts a background summary on almost every request but never reaches its trigger: a held summary
-    # must not move the history before compaction is due.
-    'FallbackCompaction(background_start=...)': (
-        lambda _: FallbackCompaction(
-            fallback_chain=[SummarizingCompaction(TestModel(), keep_messages=1)],
-            max_tokens=100_000,
-            background_start=0.0001,
         ),
         Scenario(),
     ),
@@ -417,6 +414,25 @@ ALLOWED: dict[str, Allowed] = {
         'Compaction rewrites history by design, once per accepted `compact_context` request from the model',
         _HISTORY,
     ),
+    # Chat Completions has no deferred-tool channel, so a loaded capability's tools join `tools` (docs/tools-advanced.md).
+    # The working directory it names moves nothing: Anthropic and OpenAI Responses keep the prefix.
+    'FileSystem(defer_loading=True)': Allowed(
+        "On Chat Completions a load adds the capability's tools to `tools`, as documented",
+        tuple(
+            ('tools', f'tool:{name}')
+            for name in (
+                'read_file',
+                'write_file',
+                'edit_file',
+                'list_directory',
+                'search_files',
+                'find_files',
+                'create_directory',
+                'file_info',
+            )
+        ),
+        providers=('openai-chat',),
+    ),
     # A compaction: it clears the superseded read and puts its note of what it cleared ahead of the history.
     'DeduplicateFileReads': Allowed(
         f'{_COMPACTION}: it clears superseded file reads, as documented, once the model reads a file again',
@@ -462,6 +478,14 @@ ALLOWED: dict[str, Allowed] = {
     'ReportRemainingBudget': Allowed(
         f'Request-scoped system prompt ({_ISSUES}9019): sent for one request, then left out. Anthropic clears it '
         'natively with `clear_at`; elsewhere it is a request-only tail',
+        (('messages', 'system-prompt'),),
+        tail=True,
+        records=('request-scoped system prompt',),
+        providers=('openai-responses', 'openai-chat'),
+    ),
+    'Freehand': Allowed(
+        'Request-scoped per-turn status meter (`FreehandMeterPart`): sent for one request, then left out. Anthropic '
+        'clears it natively with `clear_at`; elsewhere it is a request-only tail',
         (('messages', 'system-prompt'),),
         tail=True,
         records=('request-scoped system prompt',),
@@ -535,7 +559,7 @@ _REPORT = 'The logs show one error.'
 
 def _delegation_reports(
     tmp_path: Path,
-) -> tuple[list[AbstractCapability[Any]], Scenario, Callable[[ConversationResult], None]]:
+) -> tuple[list[AbstractCapability[object]], Scenario, Callable[[ConversationResult], None]]:
     """A background delegation that settles between the runs, and its report delivered in the second.
 
     The parent delegates in the background and answers; the child finishes; the second run, continued from
@@ -585,7 +609,7 @@ def _delegation_reports(
         around=owning,
         between_runs=settle,
     )
-    capabilities: list[AbstractCapability[Any]] = [
+    capabilities: list[AbstractCapability[object]] = [
         SubAgents(agents=[SubAgent(child)], agent_folders=None),
         DelegationReports(owner, conversation_id='parent'),
     ]
@@ -597,7 +621,7 @@ _PEER_NOTE = 'The deploy finished.'
 
 def _peer_message(
     tmp_path: Path,
-) -> tuple[list[AbstractCapability[Any]], Scenario, Callable[[ConversationResult], None]]:
+) -> tuple[list[AbstractCapability[object]], Scenario, Callable[[ConversationResult], None]]:
     """A peer message that arrives between the runs enters the second run's history once, as peer data."""
     network = InMemoryPeerNetwork()
     inbox = LocalPeerInbox(path=tmp_path / 'inbox.json')
@@ -647,10 +671,118 @@ def _stale_files(
     return [ReportStaleFiles(), FileSystem(), LocalWorkspace(tmp_path)], scenario, notified
 
 
+def _deferred_workspace(
+    tmp_path: Path,
+) -> tuple[list[AbstractCapability[None]], Scenario, Callable[[ConversationResult], None]]:
+    """A deferred `FileSystem` names the working directory in its loaded block; the second run restates it unchanged."""
+    (tmp_path / 'notes.md').write_text('Sunny.\n')
+    line = f'The working directory is "{tmp_path.resolve()}".'
+
+    def stated_once(result: ConversationResult) -> None:
+        # The load in the first run records the block with the line; the second run doesn't record it again.
+        block_id = InstructionId(CapabilityInstructionSource('file_system'))
+        # Every delta of the block counts, so a later withdrawal or a restatement without the line fails too.
+        statements = [
+            part.content
+            for message in result.history
+            for part in getattr(message, 'parts', ())
+            if isinstance(part, InstructionDeltaPart) and part.id == block_id
+        ]
+        assert len(statements) == 1, f'expected the block stated once, found {statements!r}'
+        assert line in (statements[0] or ''), f'expected the working directory in the block, found {statements!r}'
+        # Only the second run reads the file, so this fails if the loaded capability's tools were refused there.
+        reads = [
+            part.content
+            for message in result.history
+            for part in getattr(message, 'parts', ())
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'read_file'
+        ]
+        assert len(reads) == 1 and 'Sunny.' in str(reads[0]), f'the second run could not read the file: {reads!r}'
+
+    scenario = Scenario(state_calls=(('load_capability', {'id': 'file_system'}), ('read_file', {'path': 'notes.md'})))
+    return [FileSystem(id='file_system', defer_loading=True), LocalWorkspace(tmp_path)], scenario, stated_once
+
+
+def _shell_job_reports(
+    tmp_path: Path,
+) -> tuple[list[AbstractCapability[object]], Scenario, Callable[[ConversationResult], None]]:
+    """A background shell job that finishes between runs enters the second run's history once as `ShellJobFinishedPart`."""
+    woken = anyio.Event()
+    finished = anyio.Event()
+
+    def wake() -> None:
+        woken.set()
+
+    watcher = ShellJobWatcher(
+        conversation_id=lambda: 'parent',
+        can_wake=lambda: True,
+        wake=wake,
+        poll_min=0.01,
+        poll_max=0.01,
+    )
+
+    async def job_status() -> tuple[bool, int | None]:
+        return (not finished.is_set(), 0 if finished.is_set() else None)
+
+    async def job_alive() -> bool:
+        return not finished.is_set()  # pragma: no cover
+
+    job = fake_job(
+        status=job_status,
+        is_alive=job_alive,
+        launch_tool='start_command',
+        conversation_id='parent',
+        tool_call_id='call_1',
+        output_path=str(tmp_path / 'output.log'),
+    )
+
+    @asynccontextmanager
+    async def watching() -> AsyncGenerator[None]:
+        async with watcher.opened():
+            watcher.on_job_started(job)
+            yield
+
+    async def settle() -> None:
+        finished.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await woken.wait()
+
+    def delivered_once(result: ConversationResult) -> None:
+        parts = [
+            part
+            for message in result.history
+            for part in getattr(message, 'parts', ())
+            if isinstance(part, ShellJobFinishedPart)
+        ]
+        assert len(parts) == 1, f'expected one shell job notice in history, found {len(parts)}'
+        assert parts[0].launch_tool == 'start_command'
+        assert parts[0].exit_code == 0
+
+    scenario = Scenario(
+        turns=(
+            Turn(text='First turn.'),
+            Turn(calls=(('look_up', {'topic': 'sports'}),)),
+            Turn(text='Noted the finished job.'),
+        ),
+        serialize_history=True,
+        run_kwargs={'conversation_id': 'parent'},
+        around=watching,
+        between_runs=settle,
+    )
+    capabilities: list[AbstractCapability[object]] = [
+        LocalWorkspace(tmp_path),
+        Shell(denied_commands=[]),
+        watcher.reports(),
+    ]
+    return capabilities, scenario, delivered_once
+
+
 CONVERSATIONS = {
+    'FileSystem(defer_loading=True)': _deferred_workspace,
     'Peers': _peer_message,
     'ReportStaleFiles': _stale_files,
     'DelegationReports': _delegation_reports,
+    'ShellJobWatcher.reports()': _shell_job_reports,
     'SummarizingCompaction+Capability(defer_loading=True)': _summarized_load(
         ('load_capability', {'id': 'forecasting'})
     ),
@@ -690,7 +822,8 @@ def test_only_coder_repairs_tool_arguments_by_default(name: str, tmp_path: Path,
 @pytest.mark.parametrize('provider', PROVIDERS)
 @pytest.mark.parametrize(
     'name',
-    sorted(CAPABILITIES.keys() - UNBUILDABLE) + sorted(VARIANTS.keys() | CONVERSATIONS.keys() - CAPABILITIES.keys()),
+    sorted(CAPABILITIES.keys() - UNBUILDABLE)
+    + sorted(VARIANTS.keys() | CONVERSATIONS.keys() - CAPABILITIES.keys() | (CONVERSATIONS.keys() & UNBUILDABLE)),
 )
 async def test_conversation_only_appends(
     name: str, provider: Provider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_model_requests: None

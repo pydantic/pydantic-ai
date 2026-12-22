@@ -2,6 +2,7 @@ from __future__ import annotations as _annotations
 
 import asyncio
 from collections.abc import Awaitable, Generator, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -22,7 +23,14 @@ with try_import() as imports_successful:
     )
     from pydantic_evals.otel._errors import SpanTreeRecordingError
 
+with try_import() as logfire_import_successful:
+    import logfire
+    from logfire.testing import CaptureLogfire
+    from opentelemetry.trace import INVALID_SPAN_CONTEXT, NonRecordingSpan, StatusCode
+
 pytestmark = [pytest.mark.skipif(not imports_successful(), reason='pydantic-evals not installed')]
+
+needs_logfire = pytest.mark.skipif(not logfire_import_successful(), reason='logfire not installed')
 
 
 def test_evaluation_reason():
@@ -427,3 +435,47 @@ async def test_run_evaluator():
             }
         ]
     )
+
+
+@needs_logfire
+async def test_run_evaluator_without_an_evaluator_span_leaves_the_current_span_alone(
+    capfire: CaptureLogfire, monkeypatch: pytest.MonkeyPatch
+):
+    """Without `logfire`, `logfire-api` opens no evaluator span, so the span that is current belongs to someone else.
+
+    An exception whose message is withheld is then recorded nowhere, rather than on that span.
+
+    A unit test, not a VCR one: it exercises the branch that records spans when no evaluator span exists, and there is
+    no provider request for a cassette to capture.
+    """
+
+    def no_span(*args: object, **kwargs: object) -> nullcontext[NonRecordingSpan]:
+        return nullcontext(NonRecordingSpan(INVALID_SPAN_CONTEXT))
+
+    monkeypatch.setattr('pydantic_evals.evaluators._run_evaluator.logfire_span', no_span)
+
+    class Raising(Evaluator):
+        def evaluate(self, ctx: EvaluatorContext) -> bool:
+            raise ValueError('could not judge')
+
+    ctx = EvaluatorContext(
+        name='test',
+        inputs=None,
+        metadata=None,
+        expected_output=None,
+        output=None,
+        duration=0.0,
+        _span_tree=SpanTreeRecordingError('did not record spans'),
+        attributes={},
+        metrics={},
+    )
+    with logfire.span('request'):
+        failure = await run_evaluator(Raising(), ctx, include_content=False)
+
+    assert isinstance(failure, EvaluatorFailure)
+    assert failure.error_type == 'ValueError'
+    assert [
+        (span.name, span.status.status_code, len(span.events))
+        for span in capfire.exporter.exported_spans
+        if (span.attributes or {}).get('logfire.span_type') != 'pending_span'
+    ] == [('request', StatusCode.UNSET, 0)]

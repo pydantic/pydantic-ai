@@ -25,6 +25,9 @@ SUPPORT: Mapping[str, Support] = {
     'BackgroundTools.survives_approval_wait': Support(
         'limited', f'{_NO_IN_FLIGHT}, so no call is in flight across the wait', check=ran_in_foreground, issue=16537
     ),
+    'BackgroundTools.reports_in_call_order': Support(
+        'limited', f'{_NO_IN_FLIGHT}, so the results arrive in call order', check=ran_in_foreground, issue=16537
+    ),
     'BrowserUse': Support(
         'broken',
         "its browser agent's model requests don't run in DBOS steps, so recovery sends them again",
@@ -40,13 +43,6 @@ SUPPORT: Mapping[str, Support] = {
         "it refuses durable execution, as an engine can't replay a kernel's state",
         match='`IPythonCodeMode` does not support durable execution with',
         issue=14494,
-    ),
-    'SubAgents': Support(
-        'broken',
-        "a plain delegation runs inline in the workflow, so recovery sends the delegate's model requests again",
-        # Recovery repeats exactly the delegate's one request.
-        match=r"recovery made a request again: \{(.*)'sub_agents\.helper': 1(.*)\} became \{\1'sub_agents\.helper': 2\2\}$",
-        issue=16919,
     ),
     'Timers': Support(
         'refused',

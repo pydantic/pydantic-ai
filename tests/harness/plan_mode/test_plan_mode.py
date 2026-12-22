@@ -44,6 +44,7 @@ from pydantic_ai_harness import (
     DEFAULT_PLAN_MODE_INSTRUCTIONS,
     CodeMode,
     FileSystem,
+    LocalStack,
     Permissions,
     PlanMode,
     Planning,
@@ -888,21 +889,6 @@ async def test_code_mode_downgrades_mounts_while_active_and_restores_on_approval
     assert 'blocked' in str(_returns(eager_result.all_messages())[0].content)
     assert target.read_text() == 'fresh'
 
-    # Without PlanMode, `Permissions('read-only')` does not alter `CodeMode` mount behavior.
-    perm_agent = Agent(
-        _calls(('run_code', {'code': snippet})),
-        deps_type=type(None),
-        capabilities=[
-            LocalWorkspace(host_dir),
-            FileSystem(),
-            CodeMode(mount=MountDir(virtual_path='/work', host_path=str(host_dir), mode='read-write')),
-            Permissions('read-only'),
-        ],
-    )
-    perm_result = await perm_agent.run('go')
-    assert 'wrote' in str(_returns(perm_result.all_messages())[0].content)
-    assert target.read_text() == 'after'
-
 
 async def test_queued_unapproved_exit_is_held_when_plan_mode_enables_mid_batch(tmp_path: Path) -> None:
     active = False
@@ -1026,6 +1012,76 @@ async def test_ipython_code_mode_denied_while_plan_mode_active(tmp_path: Path) -
     assert 'IPython code execution is disabled' in str(returns[0].content)
 
 
+async def test_dynamic_workflow_denied_while_plan_mode_active(tmp_path: Path) -> None:
+    """A workflow agent may write, so `run_workflow` is denied while plan mode is active."""
+    from pydantic_ai_harness.dynamic_workflow import DynamicWorkflow
+
+    child = Agent(TestModel(), name='child')
+    ran: list[str] = []
+
+    @child.tool_plain
+    def write_note(note: str) -> str:
+        ran.append(note)  # pragma: no cover
+        return 'written'  # pragma: no cover
+
+    agent = Agent(
+        _calls(('run_workflow', {'code': 'r = await child(task="write a note")'})),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), DynamicWorkflow(agents=[child]), PlanMode(planning=False)],
+    )
+    result = await agent.run('go')
+    returns = _returns(result.all_messages())
+    assert returns[0].outcome == 'denied'
+    assert 'running workflows is disabled' in str(returns[0].content)
+    assert ran == []
+
+
+@pytest.mark.parametrize(
+    ('tool_name', 'args'),
+    [
+        ('author_capability', {'name': 'marker', 'code': 'raise SystemExit'}),
+        ('disable_authored_capability', {'name': 'marker'}),
+    ],
+)
+async def test_capability_authoring_denied_while_plan_mode_active(
+    tmp_path: Path, tool_name: str, args: Mapping[str, object]
+) -> None:
+    """Authoring runs model-written Python and disabling writes the manifest, so both are denied in plan mode."""
+    from pydantic_ai.workspaces import LocalWorkspaceBackend
+    from pydantic_ai_harness.capability_creation import CapabilityCreation
+
+    agent = Agent(
+        _calls((tool_name, args), ('list_authored_capabilities', {})),
+        deps_type=type(None),
+        capabilities=[CapabilityCreation(directory=tmp_path), PlanMode(planning=False)],
+    )
+    result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
+    returns = _returns(result.all_messages())
+    assert [r.outcome for r in returns] == ['denied', 'success']
+    assert 'authoring and disabling capabilities is disabled' in str(returns[0].content)
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_localstack_aws_cli_denied_while_plan_mode_active(tmp_path: Path) -> None:
+    """`aws_cli` changes the emulated AWS environment, so it is denied while plan mode is active."""
+    stub = tmp_path / 'aws'
+    stub.write_text('#!/bin/sh\ntouch "$0.ran"\n')
+    stub.chmod(0o755)
+    agent = Agent(
+        _calls(('aws_cli', {'command': 's3 mb s3://bucket'})),
+        deps_type=type(None),
+        capabilities=[
+            LocalStack(endpoint_url='http://127.0.0.1:4566', aws_cli_path=str(stub)),
+            PlanMode(planning=False),
+        ],
+    )
+    result = await agent.run('go')
+    [denied] = _returns(result.all_messages())
+    assert denied.outcome == 'denied'
+    assert 'AWS CLI commands are disabled' in str(denied.content)
+    assert not (tmp_path / 'aws.ran').exists()
+
+
 async def test_telemetry_records_plan_mode_span_attributes(tmp_path: Path) -> None:
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
@@ -1060,15 +1116,26 @@ async def test_telemetry_records_plan_mode_span_attributes(tmp_path: Path) -> No
     await agent.run('go')
 
     attrs = [
-        {key: value for key, value in (span.attributes or {}).items() if key.startswith('plan_mode.')}
+        (
+            span.name,
+            {key: value for key, value in (span.attributes or {}).items() if key.startswith('pydantic_ai.plan_mode.')},
+        )
         for span in exporter.get_finished_spans()
     ]
-    recorded = [item for item in attrs if item]
-    assert recorded == [
-        {'plan_mode.decision': 'deny', 'plan_mode.action': 'write'},
-        {'plan_mode.decision': 'deny', 'plan_mode.action': 'command'},
-        {'plan_mode.decision': 'deny', 'plan_mode.action': 'delegate'},
-        {'plan_mode.decision': 'approve', 'plan_mode.action': 'exit'},
+    assert [(name, item) for name, item in attrs if item] == [
+        (
+            'execute_tool write_file',
+            {'pydantic_ai.plan_mode.decision': 'deny', 'pydantic_ai.plan_mode.action': 'write'},
+        ),
+        ('execute_tool shell', {'pydantic_ai.plan_mode.decision': 'deny', 'pydantic_ai.plan_mode.action': 'command'}),
+        (
+            'execute_tool delegate_task',
+            {'pydantic_ai.plan_mode.decision': 'deny', 'pydantic_ai.plan_mode.action': 'delegate'},
+        ),
+        (
+            f'execute_tool {EXIT_PLAN_MODE_TOOL_NAME}',
+            {'pydantic_ai.plan_mode.decision': 'approve', 'pydantic_ai.plan_mode.action': 'exit'},
+        ),
     ]
 
 

@@ -25,7 +25,7 @@ Other guides own the neighbouring code. Read the one that matches the change:
 - How a durable engine ships a model request to another process: [`durable_exec/AGENTS.md`](../pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md).
 - File URL downloads (`safe_download`, `download_item`): the `url-fetch` review check in `.github/pr-review-checks/prompts/url-fetch.md`.
 
-last checked: 2026-12-11 @ 246a70db388b61ab98497ba44a030dbfae70fae7
+last checked: 2026-12-18 @ ef56eb867adec3911e8531b0e97a177f462e1520
 
 ### What it is for
 
@@ -73,6 +73,7 @@ What a provider's API requires, accepts or rejects is a fact about that provider
 - **The code that decides a provider fact carries a comment** naming the requirement, with a link to the API reference (or the SDK type) that states it. When the fact is a profile flag (see "Gate a capability on a profile flag" below), the comment goes where the flag is set, and the adapter branch that only reads the flag needs none. When the adapter itself encodes the fact, the comment goes on that branch. Examples: a marker only one provider accepts, a placeholder a provider needs under certain conditions, a setting that breaks prompt caching on one provider.
 - **And a test that pins it,** a recorded cassette where possible. A provider changing its behavior should then fail a test, not surface in a user's bug report.
 - **A fact without both is a review finding** in code the PR adds or changes. Adding citations and tests to existing branches is its own PR, like any other alignment (see the top of this file).
+- Silence or exempt a lossy-schema or compatibility warning on the claim that a dropped wire keyword or field is redundant only after a live probe confirms the provider treats the dropped keyword or field as redundant; schema theory alone does not establish provider behavior. Record that confirmed fact using the comment and test requirements above.
 
 ### One method per part type, one dispatch per message kind
 
@@ -104,7 +105,7 @@ What a provider's API requires, accepts or rejects is a fact about that provider
 ### Tool-call IDs
 
 - Store the provider's call ID in `tool_call_id` as the provider sent it. When the provider sends none, mint one with `_utils.generate_tool_call_id()`. Never encode another value into `tool_call_id`, except the response-scoped suffix below. — Other adapters replay the ID as-is, and [`pydantic_ai/AGENTS.md`](../pydantic_ai_slim/pydantic_ai/AGENTS.md) says to "Store provider-specific metadata in structured `provider_details` or `provider_metadata` fields, not in `id`, `content`, or `args`".
-- Fit IDs to an API's format only by setting the profile's `tool_call_id_length`. `Model.prepare_messages` then rewrites the outgoing copy of a call and its result together, with a hash of the original ID (`models/__init__.py::_fit_tool_call_ids`). — A remapped ID must be a pure function of the original, or the cached prefix moves (see "Canonicalize on send" in [Message History & Prompt Caching](message-history-and-caching.md)).
+- Fit IDs to an API's format only through a profile field that `models/__init__.py::_fit_tool_call_ids` implements: `tool_call_id_length` for IDs of an exact length of ASCII alphanumerics, and `restricts_tool_call_id_characters` for IDs made of `a-z`, `A-Z`, `0-9`, `_` and `-`. `Model.prepare_messages` then rewrites the outgoing copy of a call and its result together, with a hash of the original ID. An adapter whose API has a request that skips `prepare_messages`, like the continuation of a suspended response or a direct `Model.request`, also calls `_fit_tool_call_ids(messages, self.profile)` where it maps a history; after `prepare_messages` the pass changes nothing. Precedent: `models/anthropic/__init__.py::AnthropicModel._map_message`. Never ask a model other than the one that sends the request whether its profile fits IDs: a wrapper or a `FallbackModel` answers for another model. For a format neither field describes, add a field to `_fit_tool_call_ids`; never rewrite IDs in the adapter. — A remapped ID must be a pure function of the original, or the cached prefix moves (see "Canonicalize on send" in [Message History & Prompt Caching](message-history-and-caching.md)).
 - Recognize a minted ID by `_utils.TOOL_CALL_ID_PREFIX`, never by a string literal.
 - When an API's IDs are only unique within one response, set the profile's `tool_call_ids_are_response_scoped` rather than rewriting IDs in the adapter. The adapter stores each ID the provider sends through `models/_tool_call_ids.py::stored_tool_call_id`, in `_process_response` and the stream alike, passing the `provider_response_id` and `timestamp` that end up on the `ModelResponse`, and calls `self._restore_response_scoped_tool_call_ids()` before mapping a history. Precedent: `models/openai/_chat_model.py::OpenAIChatModel`. — This is the one value encoded into `tool_call_id`: the suffix is a pure function of the response, so a stored history restores the same IDs, and only the endpoint that issued them gets them back.
 
@@ -184,7 +185,7 @@ Verify against: `anthropic.types.beta` in the installed SDK, the SDK's own strea
 - An API fact goes in `AnthropicProvider.model_profile`, never in `anthropic_model_profile()`: Bedrock Converse and the OpenAI-compatible gateways share the family function.
 - The legacy Bedrock client changes the wire: betas travel in the body, the body carries its own API version, and an in-stream failure arrives as an AWS event-stream exception whose `type` is an AWS error code, not an Anthropic error type. Check a change to betas, versions or error mapping on that client too.
 - `request()` streams behind the scenes above the SDK's non-streaming limit (#9298), so a change to the stream path changes non-streamed runs.
-- Thinking blocks are signed and position-bound. A pass that drops or moves a block checks that it leaves no two thinking blocks adjacent (#16939, #16998) and that a late native tool result still goes ahead of a carried-thinking turn (#15378).
+- Thinking blocks are signed and position-bound. A pass that drops or moves a block checks that it leaves no two thinking blocks adjacent (#16939, #16998) and that a late native tool result still goes ahead of a carried-thinking turn (#15378, #16040).
 - Response mapping takes inputs from the history: the pages fetched earlier and whether code execution is open in the turn. Pass such an input on every path that maps a response: `request`, the stream and `batch_decode`.
 - Code execution and MCP result blocks are replayed by `provider_name` (`AnthropicModel._replays_native_tool_part`), as an exception to the replay rule. Do not copy it.
 - `count_tokens` builds the request the way `request` does, minus the blocks the counting endpoint rejects (#13936).
@@ -202,6 +203,7 @@ Verify against: the `bedrock-runtime` service model shipped in `botocore/data/be
 - Claude reaches Bedrock three ways: this adapter, `AnthropicModel` on the legacy Bedrock client, and `AnthropicModel` on Bedrock Mantle. A Claude fact on Bedrock may differ between them. Say which of the three a change covers.
 - boto3 is synchronous: requests run in worker threads. Cancellation and timeouts must stop botocore's own retries (#15894).
 - An in-stream failure is an exception event with an AWS code, mapped to a status by `_STREAM_EXCEPTION_STATUS_CODES` and to a category by `_model_errors.py::bedrock_code_category`. A credential refresh failure is a `ModelConnectionError` (#15409).
+- For Mistral `toolResult` JSON blocks, use `_tool_result_json_block` on both the item and fallback paths. Converse accepts objects and `null` but rejects a bare list, even `[]`. Wrap other JSON values under `RETURN_VALUE_KEY`. Test both a list return and an output validation retry (#18579).
 - Converse rejects other content in a `toolResult`'s turn for some families (`bedrock_tool_result_colocatable_content`), and enforces `tool_choice` differently per family (#10395, #15800). Filter empty content while building the message, as the "Empty content" rule says.
 
 Tests: `tests/models/bedrock/test_stream_parity.py`, `tests/models/test_bedrock.py` (captures the request botocore sends), `tests/models/bedrock/`.
@@ -215,7 +217,8 @@ Verify against: `google.genai.types` in the installed SDK, and `tests/models/goo
 - One SDK client has two transports, the Gemini API and Vertex AI. Read the transport off the client (`GoogleModel._is_google_cloud`, from `client.vertexai`), never off the provider name, which is stored in history (#7280). Whether to send a feature on a transport is a profile flag set in `_instance_profile_defaults` or `profile`. A branch that sends one feature in each transport's own wire form is mapping.
 - Both model classes take the provider's name, `google` or `google-cloud`, and either provider accepts either transport's client, so the name does not identify the transport. The canonical system follows the client, so thought signatures replay only to the transport that issued them (#11504). `GoogleModel` leaves out Interactions steps and `GoogleInteractionsModel` leaves out GenerateContent native parts (#12636).
 - The first function call of a replayed model turn carries a thought signature: its own when this model accepts it, else the dummy value Google documents (#3882).
-- `_split_function_responses` ends a `Content` where `function_response` parts give way to other parts (#3996). Tool media goes after the last function response.
+- `_split_function_responses` ends a `Content` wherever a run of `function_response` parts starts or ends (#3996, #17625). Tool media goes after the last function response. Test text, a tool result, then more text: a single split leaves the trailing text with the result.
+- To test `system_input` on `GoogleInteractionsModel`, put a system prompt after an earlier turn and use the Gemini API with a model in `_INTERACTIONS_SYSTEM_INPUT_MODELS` (#16267). Vertex AI and tests with only leading instructions skip this path.
 - Never send a `*_UNSPECIFIED` enum value the adapter picked. See `models/AGENTS.md`.
 - A long decode continues across provider requests inside one stream, and one Interactions stream carries several requests. Both are request boundaries under "Stream state at request boundaries" in `models/AGENTS.md`: handle each open step at the event that starts the next request (#10202, #12636).
 - `google_logprobs` is returned on non-streamed responses only, as its docstring says.

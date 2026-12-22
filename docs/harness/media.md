@@ -20,8 +20,6 @@ Content-addressed media stores and walker helpers that move large binary and tex
     )
     ```
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Media Externalization: store large payloads once, keep a URI in the history
@@ -55,8 +53,8 @@ Every store implements the `MediaStore` protocol (`put`, `get`, `exists`, `publi
 
 | Store | Backed by | Use when |
 |---|---|---|
-| `FileMediaStore(directory=...)` | A directory on disk | Local runs and tests |
-| `SqliteMediaStore(database=...)` | A SQLite database | A single-file store that travels with the data |
+| `FileMediaStore(directory=...)` | A directory on the machine running the agent, not in the workspace | Local runs and tests |
+| `SqliteMediaStore(database=...)` | A SQLite database on the machine running the agent, not in the workspace | A single-file store that travels with the data |
 | `S3MediaStore(bucket=, endpoint=, region=, ...)` | S3 or an S3-compatible bucket | Shared or production storage |
 | `MongoMediaStore(client= or db_url=, database=, ...)` | MongoDB (SHA-256-addressed chunking) | A MongoDB deployment; blobs larger than one BSON document |
 | `PostgresMediaStore(pool, table=...)` | PostgreSQL (one `BYTEA` row per blob) | A PostgreSQL deployment; blobs up to 1 GB |

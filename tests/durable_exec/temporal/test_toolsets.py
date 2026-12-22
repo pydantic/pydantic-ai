@@ -15,13 +15,14 @@ from typing import Annotated, Any, cast
 from unittest.mock import patch
 
 import pytest
-from pydantic import BaseModel, Field, Json, SecretStr, TypeAdapter, computed_field
+from pydantic import BaseModel, ConfigDict, Field, Json, SecretStr, TypeAdapter, computed_field
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import (
     AbstractToolset,
     Agent,
     AgentStreamEvent,
+    BinaryContent,
     BinaryImage,
     CombinedToolset,
     DocumentUrl,
@@ -44,6 +45,7 @@ from pydantic_ai import (
     ToolReturn,
     ToolReturnPart,
     ToolsetTool,
+    UploadedFile,
     UserPromptPart,
 )
 from pydantic_ai._run_context import get_current_run_context
@@ -186,6 +188,7 @@ with workflow.unsafe.imports_passed_through():
         dynamic_toolset_temporal_agent,
         model,
         payload_limit_detail,
+        scheduled_activity_types,
         simple_temporal_agent,
         workflow_activity_raises,
         workflow_raises,
@@ -397,6 +400,84 @@ async def test_mcp_app_tool_input_crosses_into_its_activity(client: Client):
             task_queue=TASK_QUEUE,
         )
     assert output == "{'city': 'a'}"
+
+
+gated_mcp_server = FastMCP('gated')
+
+
+@gated_mcp_server.tool
+def add(a: int, b: int) -> int:
+    return a + b
+
+
+def _call_gate_then_finish(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Call the server's `add` through the gate tool of the `MCP` capability `docs`, then answer with its result."""
+    returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart(f'sum: {returns[-1].content}')])
+    return ModelResponse(
+        parts=[ToolCallPart('call_mcp_46b42b42_tool', {'tool_name': 'add', 'args_json': '{"a": 1, "b": 2}'})]
+    )
+
+
+mcp_gate_agent = Agent(
+    FunctionModel(_call_gate_then_finish),
+    name='mcp_gate',
+    capabilities=[
+        MCP(local=gated_mcp_server, id='docs').with_authority('none'),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class McpGateWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await mcp_gate_agent.run(prompt)).output
+
+
+async def test_mcp_gate_call_runs_the_server_tool_in_its_activity_and_replays(client: Client):
+    """A gate call of an `MCP` capability lowered to `'none'` runs the server's tool in the server's activity.
+
+    The gate itself runs in the workflow: it parses the model's arguments and calls the server's tool through a nested
+    tool manager over the durable toolset, as a native call would, so the activities are those of a native call, with
+    none for the gate tool, and the history replays.
+    Not a VCR test: the model is a `FunctionModel` and the server is in-process, so the activities are what's pinned.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[McpGateWorkflow],
+        plugins=[AgentPlugin(mcp_gate_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        wf = await client.start_workflow(
+            McpGateWorkflow.run,
+            args=['Add 1 and 2.'],
+            id=f'{McpGateWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await wf.result() == 'sum: 3'
+        history = await wf.fetch_history()
+
+    assert scheduled_activity_types(history) == snapshot(
+        [
+            'agent__mcp_gate__mcp_server__docs__get_tools',
+            'agent__mcp_gate__mcp_server__docs__get_instructions',
+            'agent__mcp_gate__model_request',
+            'agent__mcp_gate__mcp_server__docs__call_tool',
+            'agent__mcp_gate__mcp_server__docs__get_instructions',
+            'agent__mcp_gate__model_request',
+        ]
+    )
+
+    replay = await Replayer(
+        workflows=[McpGateWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
 
 
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
@@ -1433,7 +1514,7 @@ async def test_oversized_tool_return_payload(client: Client):
     ):
         with workflow_raises(
             UserError,
-            f"Tool 'get_oversized_image' returned a result too large for Temporal. {payload_limit_detail(2133520)}. Binary content like an image is base64-encoded into the activity payload, so if that is the cause, the raw-byte budget is about three quarters of the limit — roughly 1.5MB at the 2MB default. Return a reference instead of the value itself, like a URL or a key your application resolves later. To keep large payloads out of the workflow history without changing what your tools or models return, configure Temporal external storage (or a claim-check `payload_codec`) on your `DataConverter` — `PydanticAIPlugin` preserves it, and it covers every payload in both directions. See https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#large-payloads",
+            f"Tool 'get_oversized_image' returned a result too large for Temporal. {payload_limit_detail(2133520)}. Binary content like an image is base64-encoded into the activity payload, so if that is the cause, the raw-byte budget is about three quarters of the limit — roughly 1.5MB at the 2MB default. Return a reference instead of the value itself, like a URL or a key your application resolves later. To keep large payloads out of the workflow history without changing what your tools or models return, configure Temporal external storage (or a claim-check `payload_codec`) on your `DataConverter` — `PydanticAIPlugin` preserves it, and it covers every payload in both directions. See https://pydantic.dev/docs/ai/harness/temporal/#large-payloads",
         ):
             await client.execute_workflow(
                 OversizedToolReturnWorkflow.run,
@@ -1689,7 +1770,7 @@ def sum_batch(batch: Batch) -> int:
 
 def tally(lines: list[Line], label: str) -> int:
     """Tally lines."""
-    _received_json_args.append(('tally', ([(line.image.media_type, line.nums) for line in lines], label)))
+    _received_json_args.append(('tally', ([(line.image.media_type, line.nums, line.count) for line in lines], label)))
     return len(lines)
 
 
@@ -1742,8 +1823,8 @@ async def test_json_args_reach_the_activity(client: Client, path: str):
 
     A validated `Json` value is the parsed list, which the tool's schema rejects with `json_type` when the
     activity validates it again, so the workflow ships it as a JSON string again, at the top level and nested in
-    a model. The rest of the argument ships as before, so the `ImageUrl` media types, computed fields that
-    `round_trip=True` would leave out, still reach the tool.
+    a model. The `ImageUrl` media types the model set, which `round_trip=True` leaves out with the computed fields,
+    still reach the tool.
     """
     _received_json_args.clear()
     async with Worker(
@@ -1763,7 +1844,112 @@ async def test_json_args_reach_the_activity(client: Client, path: str):
     assert sorted(_received_json_args, key=lambda call: call[0]) == [
         ('sum_batch', [3, 4]),
         ('sum_nums', [1, 2]),
-        ('tally', ([('image/png', [7]), ('image/gif', None)], 'images')),
+        ('tally', ([('image/png', [7], 1), ('image/gif', None, 0)], 'images')),
+    ]
+
+
+class StrictOrder(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    qty: int
+
+    @computed_field
+    @property
+    def doubled(self) -> int:
+        return self.qty * 2
+
+
+_received_computed_args: list[tuple[str, object]] = []
+"""The arguments `place_order` and `show_file` ran with, recorded in the activity."""
+
+
+def place_order(order: StrictOrder) -> str:
+    """Place an order."""
+    _received_computed_args.append(('place_order', (order, order.doubled)))
+    return 'Placed.'
+
+
+def show_file(image: ImageUrl, note: BinaryContent, derived: BinaryContent, upload: UploadedFile) -> str:
+    """Show a file."""
+    _received_computed_args.append(
+        ('show_file', (image.media_type, note.identifier, derived.identifier, upload.media_type, upload.identifier))
+    )
+    return 'Shown.'
+
+
+def _computed_args_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('place_order', {'qty': 2}, tool_call_id='c1'),
+                ToolCallPart(
+                    'show_file',
+                    {
+                        'image': {'url': 'https://example.com/a', 'media_type': 'image/png'},
+                        'note': {'data': 'aGk=', 'media_type': 'text/plain', 'identifier': 'note-1'},
+                        'derived': {'data': 'aGk=', 'media_type': 'text/plain'},
+                        'upload': {
+                            'file_id': 'file-abc',
+                            'provider_name': 'openai',
+                            'media_type': 'image/png',
+                            'identifier': 'upload-1',
+                        },
+                    },
+                    tool_call_id='c2',
+                ),
+            ]
+        )
+    return ModelResponse(parts=[TextPart('Done.')])
+
+
+_computed_args_durable_agent = Agent(
+    FunctionModel(_computed_args_model),
+    name='computed_args_durable',
+    tools=[place_order, show_file],
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+_computed_args_wrapped_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
+    Agent(FunctionModel(_computed_args_model), name='computed_args_wrapped', tools=[place_order, show_file]),
+    activity_config=BASE_ACTIVITY_CONFIG,
+)
+
+
+@workflow.defn
+class ComputedArgsWorkflow:
+    @workflow.run
+    async def run(self, path: str) -> str:
+        agent = _computed_args_durable_agent if path == 'durability' else _computed_args_wrapped_agent
+        result = await agent.run('Place the order.')
+        return result.output
+
+
+@pytest.mark.parametrize('path', ['durability', 'temporal_agent'])
+async def test_computed_field_args_reach_the_activity(client: Client, path: str):
+    """Arguments with computed fields run in the activity with the values the workflow validated.
+
+    The computed field of a model with `extra='forbid'` is left out, which the activity's validation would reject
+    with `extra_forbidden`, and computed again there. The `ImageUrl` media type, `BinaryContent` identifier and
+    `UploadedFile` media type and identifier the model set are kept, so the URL with no extension has a media type
+    and the identifiers aren't derived from the data or file ID instead.
+    """
+    _received_computed_args.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ComputedArgsWorkflow],
+        plugins=[AgentPlugin(_computed_args_durable_agent if path == 'durability' else _computed_args_wrapped_agent)],
+    ):
+        output = await client.execute_workflow(
+            ComputedArgsWorkflow.run,
+            args=[path],
+            id=f'{ComputedArgsWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+
+    assert output == 'Done.'
+    assert sorted(_received_computed_args, key=lambda call: call[0]) == [
+        ('place_order', (StrictOrder(qty=2), 4)),
+        ('show_file', ('image/png', 'note-1', 'c22b5f', 'image/png', 'upload-1')),
     ]
 
 

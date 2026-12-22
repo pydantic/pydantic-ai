@@ -20,8 +20,8 @@ from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ModelMessage
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.messages import ModelMessage, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax import chat
 from pydantic_ai_pax.app import create_stock_agent
@@ -107,6 +107,45 @@ async def test_chat_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
         assert 'Interrupted. Type what to do instead.' in output.getvalue()
     elif mode == 'interrupt':
         assert 'Input cleared' in output.getvalue()
+
+
+@pytest.mark.parametrize('mode', ['error', 'cancel'])
+async def test_a_turn_that_stops_while_a_tool_runs_names_it_as_unknown_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    calls: list[str] = []
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            yield 'done'
+        else:
+            yield {0: DeltaToolCall(name='send', json_args='{}', tool_call_id='send-1')}
+
+    agent = Agent(FunctionModel(stream_function=model), deps_type=type(None))
+
+    @agent.tool_plain
+    async def send() -> str:
+        calls.append('send')
+        if mode == 'error':
+            raise ConnectionError('connection dropped')
+        signal.raise_signal(signal.SIGINT)
+        await asyncio.Event().wait()
+        # The turn is interrupted while `send` waits.
+        return 'sent'  # pragma: no cover
+
+    inputs(monkeypatch, ['send it', 'continue', '/exit'])
+    output = io.StringIO()
+    await chat(
+        agent,
+        deps=None,
+        console=Console(file=output, width=120),
+        settings=Settings(model=None, code_mode=False, session_namer=False),
+        store=SettingsStore(tmp_path / 'config.db'),
+    )
+    assert 'Outcome unknown, not run again: send. Check their effects before continuing.' in output.getvalue()
+    # The next prompt continues from the unknown-outcome result instead of running `send` again.
+    assert calls == ['send']
+    assert 'done' in output.getvalue()
 
 
 def stock_shell(tmp_path: Path, output: io.StringIO, model: FunctionModel | None = None):
@@ -196,7 +235,9 @@ async def test_model_string_and_non_command_plugin(tmp_path: Path, monkeypatch: 
     )
 
 
-@pytest.mark.parametrize('provider', ['openrouter', 'vllm', 'github-copilot'])
+@pytest.mark.parametrize(
+    'provider', ['openrouter', 'openai-compatible', 'anthropic-compatible', 'vllm', 'github-copilot']
+)
 async def test_connected_provider_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
     inputs(monkeypatch, ['hello', '/exit'])
     loop_thread = threading.get_ident()
@@ -206,7 +247,8 @@ async def test_connected_provider_resolution(tmp_path: Path, monkeypatch: pytest
         assert name == f'{provider}:test'
         return TestModel(custom_output_text='Connected response')
 
-    monkeypatch.setattr(f'pydantic_ai_pax.models.{provider.replace("-", "_")}.model', model)
+    module = {'openrouter': 'openrouter', 'github-copilot': 'github_copilot'}.get(provider, 'compatible')
+    monkeypatch.setattr(f'pydantic_ai_pax.models.{module}.model', model)
     output = io.StringIO()
     await chat(
         Agent(TestModel()),
@@ -226,13 +268,17 @@ async def test_keys_command_in_shell(tmp_path: Path, monkeypatch: pytest.MonkeyP
         texts=[typed('shell_key'), typed('private-value')],
     )
     original = key_menu.run_keys_flow
+    stores: list[SettingsStore] = []
 
-    async def scripted(*, runners: Runners = script.runners) -> None:
-        await original(runners=runners)
+    async def scripted(*, store: SettingsStore, runners: Runners = script.runners) -> None:
+        stores.append(store)
+        await original(store=store, runners=runners)
 
     monkeypatch.setattr(key_menu, 'run_keys_flow', scripted)
     output = io.StringIO()
-    await chat(Agent(TestModel()), deps=None, console=Console(file=output), store=SettingsStore(tmp_path / 'config.db'))
+    session_store = SettingsStore(tmp_path / 'other.db')
+    await chat(Agent(TestModel()), deps=None, console=Console(file=output), store=session_store)
+    assert stores == [session_store]
     assert api_keys.load_keys()['SHELL_KEY'].get_secret_value() == 'private-value'
     assert '/keys' in output.getvalue()
     assert 'private-value' not in output.getvalue()
