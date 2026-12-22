@@ -42,33 +42,36 @@ def import_file(name: str, path: Path, source: bytes | None = None) -> ModuleTyp
     raise a duplicate-kind `UserError` (#19094). `__spec__` and `__package__` keep the per-import private name,
     so relative imports and submodules stay isolated to this import (#17952, #18013).
 
-    Known limitation: a class defined in a submodule of a drop-in *package* still gets a per-import `__module__`,
-    as only the top-level file runs under the stable name and the submodule keeps the private name. Such a module
-    defines no capability part, event, or typed message part kind in practice, so the narrow fix leaves it as is.
+    Known limitation: a drop-in *package* keeps the per-import name, for its `__init__.py` and its submodules alike.
+    A package's `__name__` is how `from . import helper` finds a submodule (Python imports `<__name__>.helper`), so a
+    stable one would import submodules outside this import's private package.
     """
-    root = path.parent.parent if path.name == '__init__.py' else path.parent
+    is_package = path.name == '__init__.py'
+    root = path.parent.parent if is_package else path.parent
     folder = hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:16]
     namespace = f'{_FOLDER_PACKAGE}_{folder}_{next(_imports)}'
     qualified = f'{namespace}.{name}'
-    stable = f'{_FOLDER_PACKAGE}_{folder}.{name}'
+    stable = qualified if is_package else f'{_FOLDER_PACKAGE}_{folder}.{name}'
     package = ModuleType(namespace)
     package.__path__ = [str(root)]
     sys.modules[namespace] = package
-    search = [str(path.parent)] if path.name == '__init__.py' else None
+    search = [str(path.parent)] if is_package else None
     spec = importlib.util.spec_from_file_location(qualified, path, submodule_search_locations=search)
     if spec is None or spec.loader is None:  # pragma: no cover -- importlib always builds a loader for a .py path.
         raise ImportError(f'Cannot load plugin from {path}')
     module = importlib.util.module_from_spec(spec)
     sys.modules[qualified] = module
-    # `__spec__` and `__package__` stay private so relative imports and submodules resolve under this import's
-    # package; only the name the code runs under, which a class reads off as its `__module__`, is made stable.
-    module.__name__ = stable
-    # The latest import of a drop-in takes the stable name, so anything resolving `sys.modules[cls.__module__]` finds
-    # it, matching the kind registry, which also keeps the latest. It takes it before the file runs, as code run at
-    # import resolves it too: `dataclasses` reads a postponed `ClassVar` annotation that way, and pydantic a forward
-    # reference. A failed import hands the name back to the import that held it.
-    previous = sys.modules.get(stable)
-    sys.modules[stable] = module
+    previous: ModuleType | None = None
+    if stable != qualified:
+        # `__spec__` and `__package__` stay private so relative imports resolve under this import's package; only the
+        # name the code runs under, which a class reads off as its `__module__`, is made stable.
+        module.__name__ = stable
+        # The latest import of a drop-in takes the stable name, so anything resolving `sys.modules[cls.__module__]`
+        # finds it, matching the kind registry, which also keeps the latest. It takes it before the file runs, as code
+        # run at import resolves it too: `dataclasses` reads a postponed `ClassVar` annotation that way, and pydantic a
+        # forward reference. A failed import hands the name back to the import that held it.
+        previous = sys.modules.get(stable)
+        sys.modules[stable] = module
     try:
         code = path.read_bytes() if source is None else source
         exec(compile(code, str(path), 'exec'), module.__dict__)  # Explicitly trusted plugin source.
