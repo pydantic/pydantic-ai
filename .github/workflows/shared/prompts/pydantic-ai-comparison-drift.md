@@ -59,10 +59,37 @@ first-party documentation and changelogs. Never use search snippets, third-party
 comparisons, generated summaries, or this comparison page itself as evidence
 for a competitor claim.
 
+## Budget
+
+Re-checking every `vs-*.md` page is a lot of research for one run, and a run
+that reaches its request or time limit before filing loses everything it
+found. Work so that never happens:
+
+- Spend at most about 20 tool calls on any one page, then move on. Leave out a
+  cell you could not settle rather than chasing it.
+- Keep a running findings file at
+  `$GITHUB_WORKSPACE/.comparison-drift-findings.md`, a scratch file that is
+  never committed. Before your first page, run the query under
+  `## Deduplication` and write each open comparison-drift issue's number and
+  the current text of every row it proposes at the top of the file. After each
+  page, append every confirmed row (page, current text, proposed text, source
+  links) and a line saying the page is done.
+- Before starting each new page, re-read the findings file. Earlier context
+  may be compacted away, and this keeps every confirmed row in your recent
+  context, so you never re-verify a quote you already confirmed.
+- When a "budget nearly spent" notice appears, only the safe-output tools are
+  left, so you cannot read the file any more. Stop researching at once and file
+  the issue from the confirmed rows already in your context (the last re-read
+  of the findings file plus anything confirmed since). Drop any row an open
+  drift issue at the top of the file already proposes. List the pages you did
+  not finish under `## Not re-checked this run`, and give `Last checked` rows
+  only for the pages you finished. If no new factual rows remain, call
+  `mcp__safeoutputs__noop` instead.
+
 ## Deduplication
 
 Open issues were prefetched before the sandbox started. Check existing
-comparison-drift issues first:
+comparison-drift issues first, before your first page (see `## Budget`):
 
 ```bash
 jq '.[] | select(any(.labels[]; .name == "comparison-drift")) | {number, title, body, url}' \
