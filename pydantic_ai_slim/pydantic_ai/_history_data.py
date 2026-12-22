@@ -396,8 +396,23 @@ def _finished(
         else None
     )
     if cap is not None:
-        # Escape only a prefix: `_capped_prefix_end` makes its escaping agree with escaping the whole text.
-        text = text[: _capped_prefix_end(text, cap)]
+        # Escape only a prefix, because escaping never shrinks text: the kept `cap` characters of the escaped text
+        # come from its first `cap` raw characters, and every `<` among them must still see the lookahead its
+        # pattern consults. Past the base slack (the longest tag name and the bounded lookaheads), the slice runs
+        # through the whitespace, backslash and slash runs after the last such `<` and the tag-name window after
+        # them; an earlier `<`'s lookahead stops at that `<` or before it, so its decision is already made inside
+        # the prefix. A long run after that `<` is scanned to its end, because the lookaheads are unbounded too:
+        # in that case the cost falls back to escaping the whole text, never worse than before.
+        slack = _escape_prefix_slack()
+        end = min(len(text), cap + slack)
+        last_lt = text.rfind('<', 0, cap)
+        if last_lt != -1 and end < len(text):
+            i = _after_run(_WHITESPACE_RUN, text, last_lt + 1)
+            i = _after_run(_BACKSLASH_RUN, text, i)
+            if i < len(text) and text[i] == '/':
+                i = _after_run(_WHITESPACE_RUN, text, i + 1)
+            end = min(len(text), max(end, i + slack))
+        text = text[:end]
     # Every framing tag, not only `tag`: a JSON spelling of another frame in the reader's prompt is no less one.
     text = neutralize_json_tags(_MARKUP_OPENER.sub('&lt;', text))
     if cap is not None:
@@ -415,27 +430,6 @@ def _after_run(pattern: re.Pattern[str], text: str, start: int) -> int:
     match = pattern.match(text, start)
     assert match is not None
     return match.end()
-
-
-def _capped_prefix_end(text: str, cap: int) -> int:
-    """The end of the prefix of `text` to escape for a cut at `cap`, such that escaping it keeps the kept prefix unchanged.
-
-    Escaping never shrinks text, so the kept `cap` characters of the escaped text come from its first `cap` raw
-    characters. Every `<` among them must still see the lookahead its pattern consults: past the base slack (the
-    longest tag name and the bounded lookaheads), the slice runs through the whitespace, backslash and slash runs
-    after the last such `<` and the tag-name window after them. An earlier `<`'s lookahead stops at that `<` or
-    before it, so its decision is already made inside the prefix.
-    """
-    slack = _escape_prefix_slack()
-    end = min(len(text), cap + slack)
-    last_lt = text.rfind('<', 0, cap)
-    if last_lt == -1 or end == len(text):
-        return end
-    i = _after_run(_WHITESPACE_RUN, text, last_lt + 1)
-    i = _after_run(_BACKSLASH_RUN, text, i)
-    if i < len(text) and text[i] == '/':
-        i = _after_run(_WHITESPACE_RUN, text, i + 1)
-    return min(len(text), max(end, i + slack))
 
 
 def _clamped(groups: Sequence[_Group], elision: str, max_chars: int, *, keep: _PublicKeep) -> str:
