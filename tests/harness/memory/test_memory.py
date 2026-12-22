@@ -2948,7 +2948,7 @@ class TestInjection:
         memory = Memory(store=FileMemoryStore('.memory'), description='Long-term memory.', defer_loading=True)
         agent = Agent(FunctionModel(model), capabilities=[memory])
 
-        with pytest.raises(UserError, match='keeps memory files in the run.s workspace, but none is attached'):
+        with pytest.raises(UserError, match="keeps memory files in the run's workspace, but none is attached"):
             await agent.run('remember this')
 
     async def test_snapshot_without_user_prompt_goes_to_last_request(self) -> None:
