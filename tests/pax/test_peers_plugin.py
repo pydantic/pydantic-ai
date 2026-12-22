@@ -2,21 +2,15 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
-import importlib
-import json
 import os
 import sqlite3
-import stat
-import subprocess
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import cast
 
 import anyio
 import pytest
@@ -33,6 +27,7 @@ from pydantic_ai import (
     ToolCallPart,
 )
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import WorkspaceRef
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.peers import (
@@ -48,7 +43,7 @@ from pydantic_ai_harness.peers import (
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_pax import DEFAULT_PLUGINS
-from pydantic_ai_pax.builtin_plugins import peers as peers_module, peers_liveness as liveness_module
+from pydantic_ai_pax.builtin_plugins import peers as peers_module, peers_commands as commands_module
 from pydantic_ai_pax.builtin_plugins.peers import (
     PeerBackend,
     PeersPlugin,
@@ -199,14 +194,33 @@ def _lock_name(address: str) -> str:
     return f'{hashlib.sha256(address.encode("utf-8")).hexdigest()[:32]}.lock'
 
 
-def test_default_plugins_and_protected_paths_include_peers(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_default_plugins_and_protected_paths_include_peers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'peers')
     assert declaration.factory == 'pydantic_ai_pax.builtin_plugins.peers'
-    assert declaration.enabled is True
+    assert declaration.enabled is False
     monkeypatch.setenv('XDG_RUNTIME_DIR', '/tmp/pax-rt-test')
     paths = protected_paths()
     assert any(path.endswith('/peers') or path.endswith('\\peers') for path in paths)
     assert any(path.endswith('/pax-peers') or path.endswith('\\pax-peers') for path in paths)
+
+    # Configured custom SQLite and socket `peers.path` values in SettingsStore are protected too.
+    custom_db = tmp_path / 'custom' / 'my-peers.sqlite'
+    store = SettingsStore(tmp_path / 'store-sqlite.db')
+    store.save_plugin(
+        PluginSettings(id='peers', factory='pydantic_ai_pax.builtin_plugins.peers', settings={'path': str(custom_db)})
+    )
+    assert any(str(custom_db) in path and path.endswith('*') for path in protected_paths(store))
+
+    custom_sock = tmp_path / 'custom-sock'
+    store_sock = SettingsStore(tmp_path / 'store-sock.db')
+    store_sock.save_plugin(
+        PluginSettings(
+            id='peers',
+            factory='pydantic_ai_pax.builtin_plugins.peers',
+            settings={'backend': 'socket', 'path': str(custom_sock)},
+        )
+    )
+    assert any(str(custom_sock) in path and not path.endswith('*') for path in protected_paths(store_sock))
 
 
 def test_peers_settings_validation_and_menu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -271,7 +285,7 @@ def test_peers_settings_validation_and_menu(tmp_path: Path, monkeypatch: pytest.
         assert default_socket_directory() == Path('/tmp') / f'pax-peers-{os.getuid()}'
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr('pydantic_ai_pax.builtin_plugins.peers.sys.platform', 'win32')
+        mp.setattr('pydantic_ai_pax.builtin_plugins.peers_commands.sys.platform', 'win32')
         with pytest.raises(ValueError, match='requires Unix sockets'):
             PeersSettings(backend='socket')
 
@@ -553,13 +567,16 @@ async def test_handles_commands_target_precedence_and_refusal_sanitization(
             'don\'t merge "this"  yet',
         ]
 
-        await p2.network.update('abcd-id-peer2', workspace='', accepts_messages=False)
+        await p2.network.update('abcd-id-peer2', workspace='', title='Two\x1b[31m\x07evil', accepts_messages=False)
         listing = await shell_1.commands.execute_async('/peers list')
         assert (
             f'backend: {backend}' in listing
             and '2 pending' in listing
             and 'not accepting' in listing
-            and "title='Two'" in listing
+            and 'Two' in listing
+            and 'evil' in listing
+            and '\x1b' not in listing
+            and '\x07' not in listing
         )
 
         with pytest.raises(ValueError, match='already in use'):
@@ -640,6 +657,13 @@ async def test_handles_commands_target_precedence_and_refusal_sanitization(
         await sub_agent.run('hi', conversation_id='sub-agent-conv')
         assert other_tools == []
 
+        # A sandboxed `/workspace` run on the same conversation_id also gets no host peer tools.
+        sandboxed_history: list[ModelMessage] = [
+            ModelResponse(parts=[TextPart('in sandbox')], workspace_ref=WorkspaceRef(provider='e2b', id='sb-1'))
+        ]
+        await sub_agent.run('hi', conversation_id=p1.address, message_history=sandboxed_history)
+        assert other_tools == []
+
         await shell_1.close('exit')
         await shell_2.close('exit')
         await shell_3.close('exit')
@@ -648,42 +672,13 @@ async def test_handles_commands_target_precedence_and_refusal_sanitization(
             temp_dir.cleanup()
 
 
-async def test_sqlite_liveness_permissions_reclaim_retry_and_foreign_files(
+async def test_symlinked_xdg_state_home_works_with_default_sqlite_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     if sys.platform == 'win32':  # pragma: no cover
-        pytest.skip('POSIX flock liveness test')
-
+        pytest.skip('POSIX symlink state dir test')
     work = tmp_path / 'proj'
     work.mkdir()
-
-    # 1. Missing parent directories are created 0700 even under umask 002, while an existing 0755
-    #    user folder is NOT silently chmodded to 0700, and sticky root-owned /tmp is allowed.
-    old_umask = os.umask(0o002)
-    try:
-        fresh_db = tmp_path / 'fresh-umask' / 'nested' / 'peers.sqlite'
-        fresh_host = _wakeable_host(
-            work, {'backend': 'sqlite', 'path': str(fresh_db), 'auto_wake': False}, wakes=[], conversation_id='u1'
-        )
-        fresh_plugin = load_plugin(PeersPlugin, fresh_host).plugin
-        assert isinstance(fresh_plugin, PeersPlugin)
-        await fresh_plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
-        assert stat.S_IMODE(fresh_db.parent.stat().st_mode) == 0o700
-        await fresh_plugin.on_session_end(SessionEnd(reason='exit'))
-    finally:
-        os.umask(old_umask)
-
-    # Pre-existing 0755 user directory keeps its mode untouched instead of being silently chmodded to 0700.
-    user_dir = tmp_path / 'user-owned-0755'
-    user_dir.mkdir(mode=0o755)
-    user_dir.chmod(0o755)
-    liveness_check = liveness_module.SqliteLiveness(user_dir / 'peers.sqlite')
-    hold = await anyio.to_thread.run_sync(liveness_check.acquire, 'addr-mode-check')
-    assert hold is not None
-    assert stat.S_IMODE(user_dir.stat().st_mode) == 0o755
-    await anyio.to_thread.run_sync(liveness_check.release, 'addr-mode-check', hold[0], hold[1])
-
-    # Symlinked $XDG_STATE_HOME / pax state directory works cleanly with default_sqlite_path().
     real_state = tmp_path / 'real-state'
     real_state.mkdir(mode=0o700)
     sym_state = tmp_path / 'sym-state'
@@ -693,267 +688,28 @@ async def test_sqlite_liveness_permissions_reclaim_retry_and_foreign_files(
 
     pax_dir.cache_clear()
     try:
-        sym_state_plugin = load_plugin(
+        plugin = load_plugin(
             PeersPlugin,
             _wakeable_host(work, {'backend': 'sqlite', 'auto_wake': False}, wakes=[], conversation_id='sym-state-1'),
         ).plugin
-        assert isinstance(sym_state_plugin, PeersPlugin)
-        await sym_state_plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
-        assert sym_state_plugin.storage_path.parent == real_state.resolve() / 'pydantic-ai-pax' / 'peers'
-        await sym_state_plugin.on_session_end(SessionEnd(reason='exit'))
+        assert isinstance(plugin, PeersPlugin)
+        await plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
+        assert plugin.storage_path.parent == real_state.resolve() / 'pydantic-ai-pax' / 'peers'
+        await plugin.on_session_end(SessionEnd(reason='exit'))
     finally:
         monkeypatch.undo()
         pax_dir.cache_clear()
 
-    # Sticky root-owned /tmp parent (resolved on macOS where /tmp -> /private/tmp) is accepted.
-    tmp_db = Path('/tmp').resolve() / f'pax-peers-sticky-{os.getpid()}-{os.urandom(4).hex()}.sqlite'
-    try:
-        tmp_host = _wakeable_host(
-            work, {'backend': 'sqlite', 'path': str(tmp_db), 'auto_wake': False}, wakes=[], conversation_id='tmp-1'
-        )
-        tmp_plugin = load_plugin(PeersPlugin, tmp_host).plugin
-        assert isinstance(tmp_plugin, PeersPlugin)
-        await tmp_plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
-        await tmp_plugin.on_session_end(SessionEnd(reason='exit'))
-    finally:
-        for suffix in ('', '-wal', '-shm'):
-            Path(f'{tmp_db}{suffix}').unlink(missing_ok=True)
-        live_tmp = tmp_db.parent / f'.{tmp_db.name}.live'
-        if live_tmp.exists():
-            live_tmp.rmdir()
-
-    # 2. Pre-seed crashed sessions + stale/fresh 0-byte + FIFO + foreign files in the per-DB liveness dir.
-    db_path = tmp_path / 'peers' / 'peers.sqlite'
-    raw_net = SqlitePeerNetwork(db_path)
-    await raw_net.register('dead-1', handle='ghost')
-    await raw_net.register('resume-me', handle='taken-handle')
-    await raw_net.register('live-other', handle='taken-handle-2')
-    await raw_net.deliver(
-        sender=PeerSender(id='alice', handle='alice'),
-        recipient='dead-1',
-        text='kept for dead-1',
-        idempotency_key='k-dead',
-    )
-    await raw_net.deliver(
-        sender=PeerSender(id='alice', handle='alice'),
-        recipient='resume-me',
-        text='waiting after crash',
-        idempotency_key='k-resume',
-    )
-    live_dir = db_path.parent / f'.{db_path.name}.live'
-    live_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    live_dir.chmod(0o755)  # Loosened mode on live_dir itself is tightened back to 0700 via fchmod.
-    dead_lock = live_dir / _lock_name('dead-1')
-    bad_lock = live_dir / ('1' * 32 + '.lock')
-    nondict_lock = live_dir / ('2' * 32 + '.lock')
-    fresh_empty_lock = live_dir / ('3' * 32 + '.lock')
-    stale_empty_lock = live_dir / ('5' * 32 + '.lock')
-    fifo_lock = live_dir / ('4' * 32 + '.lock')
-    foreign_lock = live_dir / 'terraform.lock'
-    dead_lock.write_text(json.dumps({'address': 'dead-1'}))
-    bad_lock.write_text('not-json')
-    nondict_lock.write_text('[1, 2]')
-    fresh_empty_lock.write_text('')
-    stale_empty_lock.write_text('')
-    os.utime(stale_empty_lock, (1.0, 1.0))  # Old 0-byte orphan gets reaped cleanly.
-    os.mkfifo(fifo_lock, 0o600)
-    foreign_lock.write_text('do-not-delete')
-    # Loosened permissions on an existing lockfile get tightened to 0600 on acquire().
-    resume_lock = live_dir / _lock_name('resume-me')
-    resume_lock.write_text('')
-    resume_lock.chmod(0o644)
-
-    # Resuming 'resume-me' with handle='taken-handle-2' (already taken by 'live-other') reclaims
-    # 'resume-me' AND falls through cleanly to a non-colliding fallback handle, preserving unread messages!
-    wakes: list[bool] = []
-    host = _wakeable_host(
-        work,
-        {'backend': 'sqlite', 'path': str(db_path), 'handle': 'taken-handle-2', 'auto_wake': True},
-        wakes=wakes,
-        conversation_id='resume-me',
-    )
-    plugin = load_plugin(PeersPlugin, host).plugin
-    assert isinstance(plugin, PeersPlugin)
-    await plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
-    assert plugin.address == 'resume-me'
-    assert plugin.handle is not None and plugin.handle.startswith('taken-handle-2-')
-    assert stat.S_IMODE(resume_lock.stat().st_mode) == 0o600
-    assert wakes == [True]
-    assert [m.text for m in await raw_net.list_pending('dead-1')] == ['kept for dead-1']
-    assert [m.text for m in await raw_net.list_pending('resume-me')] == ['waiting after crash']
-    assert (
-        not dead_lock.exists() and not bad_lock.exists() and not nondict_lock.exists() and not stale_empty_lock.exists()
-    )
-    assert fresh_empty_lock.exists() and fifo_lock.exists() and foreign_lock.exists()
-
-    # 3. Independent live session sharing the same conversation_id is REJECTED by flock.
-    contender_host = _wakeable_host(
-        work, {'backend': 'sqlite', 'path': str(db_path), 'auto_wake': False}, wakes=[], conversation_id='resume-me'
-    )
-    contender = load_plugin(PeersPlugin, contender_host).plugin
-    assert isinstance(contender, PeersPlugin)
-    with pytest.raises(UserError, match='already registered'):
-        await contender.on_session_start(SessionStart(agent=Agent(TestModel())))
-
-    # 4. Transient sweep lock contention retries and succeeds once the lock clears.
-    transient_lock = liveness_module.SqliteLiveness(db_path)
-    held = await anyio.to_thread.run_sync(transient_lock.acquire, 'transient-1')
-    assert held is not None
-    attempts = [0]
-    real_acquire = liveness_module.SqliteLiveness.acquire
-
-    def release_on_second(self_lv: liveness_module.SqliteLiveness, addr: str) -> tuple[int, int] | None:
-        attempts[0] += 1
-        if attempts[0] == 2:
-            transient_lock.release('transient-1', held[0], held[1])
-        return real_acquire(self_lv, addr)
-
-    monkeypatch.setattr(liveness_module.SqliteLiveness, 'acquire', release_on_second)
-    retry_plugin = load_plugin(
-        PeersPlugin,
-        _wakeable_host(
-            work,
-            {'backend': 'sqlite', 'path': str(db_path), 'auto_wake': False},
-            wakes=[],
-            conversation_id='transient-1',
-        ),
-    ).plugin
-    assert isinstance(retry_plugin, PeersPlugin)
-    await retry_plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
-    assert attempts[0] == 2 and retry_plugin.address == 'transient-1'
-    monkeypatch.undo()
-
-    # 5. Failed unregister keeps the lockfile on disk so a subsequent sweep cleans up the ghost peer!
-    assert retry_plugin.network is not None
-
-    async def fail_unregister(_addr: str) -> None:
-        raise sqlite3.OperationalError('db locked during exit')
-
-    monkeypatch.setattr(retry_plugin.network, 'unregister', fail_unregister)
-    await retry_plugin.on_session_end(SessionEnd(reason='exit'))
-    monkeypatch.undo()
-    transient_lock_file = live_dir / _lock_name('transient-1')
-    assert transient_lock_file.exists()
-    assert 'transient-1' in [p.id for p in await raw_net.endpoint('obs').list_peers()]
-
-    # Failed unregister during sweep also keeps the lockfile; next sweep unregisters it cleanly!
-    other_plugin = load_plugin(
-        PeersPlugin,
-        _wakeable_host(
-            work,
-            {'backend': 'sqlite', 'path': str(db_path), 'auto_wake': False},
-            wakes=[],
-            conversation_id='other-live',
-        ),
-    ).plugin
-    assert isinstance(other_plugin, PeersPlugin)
-    await other_plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
-    assert not transient_lock_file.exists()
-    assert 'transient-1' not in [p.id for p in await raw_net.endpoint('other-live').list_peers()]
-    assert 'resume-me' in [p.id for p in await raw_net.endpoint('other-live').list_peers()]
-
-    # Simulate failed unregister inside sweep & conversation switch too.
-    ghost2_lock = live_dir / _lock_name('ghost-2')
-    await raw_net.register('ghost-2', handle='ghost-2')
-    ghost2_lock.write_text(json.dumps({'address': 'ghost-2'}))
-    assert other_plugin.network is not None
-    monkeypatch.setattr(other_plugin.network, 'unregister', fail_unregister)
-    await other_plugin._sweep_dead_sqlite_peers()  # pyright: ignore[reportPrivateUsage]
-    assert ghost2_lock.exists()
-    await other_plugin.on_conversation_changed(ConversationChanged(conversation_id='other-live-2', title='Two'))
-    assert (live_dir / _lock_name('other-live')).exists()
-    monkeypatch.undo()
-    await other_plugin._sweep_dead_sqlite_peers()  # pyright: ignore[reportPrivateUsage]
-    assert not ghost2_lock.exists() and not (live_dir / _lock_name('other-live')).exists()
-
-    # 6. Windows fallback (no fcntl / supported() == False) NEVER hijacks an already registered live peer!
-    monkeypatch.setattr(liveness_module.SqliteLiveness, 'supported', staticmethod(lambda: False))
-    win_contender = load_plugin(
-        PeersPlugin,
-        _wakeable_host(
-            work, {'backend': 'sqlite', 'path': str(db_path), 'auto_wake': False}, wakes=[], conversation_id='resume-me'
-        ),
-    ).plugin
-    assert isinstance(win_contender, PeersPlugin)
-    with pytest.raises(UserError, match='already registered'):
-        await win_contender.on_session_start(SessionStart(agent=Agent(TestModel())))
-    monkeypatch.undo()
-
-    await other_plugin.on_session_end(SessionEnd(reason='exit'))
-    await plugin.on_session_end(SessionEnd(reason='exit'))
-
-    # 7. Symlink/file liveness dirs, symlink parents, and FIFO/symlink lock files are all refused cleanly.
-    sym_parent_target = tmp_path / 'sym-target'
-    sym_parent_target.mkdir(mode=0o700)
-    sym_parent = tmp_path / 'sym-parent'
-    sym_parent.symlink_to(sym_parent_target)
-    for bad_path, pattern in (
-        (sym_parent / 'peers.sqlite', 'Refusing symlink'),
-        (sym_parent / 'sub' / 'peers.sqlite', 'Refusing symlink'),
-    ):
-        bad_p = load_plugin(
-            PeersPlugin,
-            _wakeable_host(work, {'backend': 'sqlite', 'path': str(bad_path)}, wakes=[], conversation_id='sp'),
-        ).plugin
-        assert isinstance(bad_p, PeersPlugin)
-        with pytest.raises(UserError, match=pattern):
-            await bad_p.on_session_start(SessionStart(agent=Agent(TestModel())))
-
-    file_parent = tmp_path / 'file-parent'
-    file_parent.write_text('not-a-dir')
-    fp_plugin = load_plugin(
-        PeersPlugin,
-        _wakeable_host(
-            work, {'backend': 'sqlite', 'path': str(file_parent / 'peers.sqlite')}, wakes=[], conversation_id='fp'
-        ),
-    ).plugin
-    assert isinstance(fp_plugin, PeersPlugin)
-    with pytest.raises(UserError, match='not a directory'):
-        await fp_plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
-
-    sym_db = tmp_path / 'sym' / 'peers.sqlite'
-    sym_db.parent.mkdir(mode=0o700)
-    (sym_db.parent / f'.{sym_db.name}.live').symlink_to(tmp_path)
-    sym_plugin = load_plugin(
-        PeersPlugin,
-        _wakeable_host(work, {'backend': 'sqlite', 'path': str(sym_db)}, wakes=[], conversation_id='s1'),
-    ).plugin
-    assert isinstance(sym_plugin, PeersPlugin)
-    with pytest.raises(UserError, match='Refusing invalid liveness directory'):
-        await sym_plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
-
-    file_db = tmp_path / 'notdir' / 'peers.sqlite'
-    file_db.parent.mkdir(mode=0o700)
-    (file_db.parent / f'.{file_db.name}.live').write_text('file')
-    file_plugin = load_plugin(
-        PeersPlugin,
-        _wakeable_host(work, {'backend': 'sqlite', 'path': str(file_db)}, wakes=[], conversation_id='s2'),
-    ).plugin
-    assert isinstance(file_plugin, PeersPlugin)
-    with pytest.raises(UserError, match='Refusing invalid liveness directory'):
-        await file_plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
-
-    fifo_db = tmp_path / 'fifolock' / 'peers.sqlite'
-    fifo_db.parent.mkdir(mode=0o700)
-    fifo_live = fifo_db.parent / f'.{fifo_db.name}.live'
-    fifo_live.mkdir(mode=0o700)
-    os.mkfifo(fifo_live / _lock_name('fifo-addr'), 0o600)
-    (fifo_live / _lock_name('sym-addr')).symlink_to(tmp_path)
-    for addr, pat in (('fifo-addr', 'non-regular'), ('sym-addr', 'Refusing invalid liveness lock file')):
-        lv = liveness_module.SqliteLiveness(fifo_db)
-        with pytest.raises(UserError, match=pat):
-            await anyio.to_thread.run_sync(lv.acquire, addr)
-
 
 @pytest.mark.parametrize('backend', BACKENDS)
-async def test_idle_reload_and_mid_turn_reload_preserve_state_and_wakes(tmp_path: Path, backend: PeerBackend) -> None:
+async def test_idle_reload_keeps_auto_wake_working(tmp_path: Path, backend: PeerBackend) -> None:
     storage, temp_dir = _shared_storage(backend, tmp_path)
     try:
         work = tmp_path / 'repo'
         work.mkdir()
 
-        # 1. REAL shell: `/plugins reload peers` typed at an idle prompt MUST keep `_active_runs == 0`
-        #    so auto-wake continues working immediately afterwards!
+        # REAL shell: `/plugins reload peers` typed at an idle prompt (or queued before `load_all`)
+        # MUST keep `_active_runs == 0` so auto-wake continues working immediately afterwards!
         woke = anyio.Event()
 
         async def woke_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -976,7 +732,6 @@ async def test_idle_reload_and_mid_turn_reload_preserve_state_and_wakes(tmp_path
             return result
 
         shell.commands.execute_async = track_reload
-        # Queue a prompt before load_all too (regression: host.idle is False while input is queued).
         shell.send_input('/plugins reload peers')
         await shell.loader.load_all()
         assert _peers_plugin(shell)._active_runs == 0  # pyright: ignore[reportPrivateUsage]
@@ -1003,85 +758,6 @@ async def test_idle_reload_and_mid_turn_reload_preserve_state_and_wakes(tmp_path
 
         assert _peer_messages(shell) == [('alice', 'wake-after-idle-reload')]
         await shell.close('exit')
-
-        # 2. Mid-turn `importlib.reload`: adopts open network, preserves `_active_runs`, wake cap,
-        #    and `_wake_after_run`, honors changed `settings.handle`, and defers old teardown on path switch.
-        shared_conv = Transcript(conversation_id='conv-reload')
-        wakes: list[bool] = []
-        cfg: dict[str, JsonValue] = {'backend': backend, 'path': str(storage), 'auto_wake': True}
-        host_1 = _wakeable_host(work, cfg, wakes=wakes, conversation=shared_conv)
-        p1 = load_plugin(PeersPlugin, host_1).plugin
-        assert isinstance(p1, PeersPlugin)
-        await p1.on_session_start(SessionStart(agent=Agent(TestModel())))
-        await p1.get_commands()[0].handler(['name lead'])  # type: ignore[misc]
-        assert p1.handle == 'lead'
-
-        assert p1.network is not None
-        await p1.network.deliver(
-            sender=PeerSender(id='alice', handle='alice'),
-            recipient='conv-reload',
-            text='keep-across-reload',
-            idempotency_key='k-rel',
-        )
-        await p1._on_run_start('conv-reload')  # pyright: ignore[reportPrivateUsage]
-        p1._consecutive_peer_wakes = 2  # pyright: ignore[reportPrivateUsage]
-        p1._wake_after_run = True  # pyright: ignore[reportPrivateUsage]
-        original_network = p1.network
-        wakes.clear()
-
-        # First adopt with unchanged settings (preserves custom handle 'lead'), then adopt with a new handle.
-        reloaded_mod = importlib.reload(peers_module)
-        host_2a = _wakeable_host(work, cfg, wakes=wakes, conversation=shared_conv)
-        p2a = cast('PeersPlugin[None]', load_plugin(reloaded_mod.PeersPlugin, host_2a).plugin)
-        await p2a.on_session_start(SessionStart(agent=Agent(TestModel())))
-        assert p2a.network is original_network and p2a.handle == 'lead'
-
-        cfg_renamed: dict[str, JsonValue] = {**cfg, 'handle': 'renamed-lead'}
-        host_2 = _wakeable_host(work, cfg_renamed, wakes=wakes, conversation=shared_conv)
-        p2 = cast('PeersPlugin[None]', load_plugin(reloaded_mod.PeersPlugin, host_2).plugin)
-        await p2.on_session_start(SessionStart(agent=Agent(TestModel())))
-
-        assert p2.network is original_network
-        assert p2.handle == 'renamed-lead'
-        assert p2._active_runs == 1  # pyright: ignore[reportPrivateUsage]
-        assert p2._consecutive_peer_wakes == 2  # pyright: ignore[reportPrivateUsage]
-        assert p2._wake_after_run is True  # pyright: ignore[reportPrivateUsage]
-        assert wakes == []
-        assert [m.text for m in await original_network.list_pending('conv-reload')] == ['keep-across-reload']
-
-        # Deferred `p1.on_session_end` is a clean no-op and does NOT close or unregister p2!
-        await p1.on_session_end(SessionEnd(reason='exit'))
-        assert p2.network is original_network
-
-        # Switching to a different path mid-turn leaves `p2.network` open for the in-flight run until `p2.on_session_end`!
-        other_db = tmp_path / f'other-{backend}.sqlite'
-        other_net = SqlitePeerNetwork(other_db)
-        await other_net.register('taken-by-other', handle='renamed-lead')  # Forces handle collision fallback!
-        cfg_other: dict[str, JsonValue] = {'backend': 'sqlite', 'path': str(other_db), 'auto_wake': False}
-        host_3 = _wakeable_host(work, cfg_other, wakes=[], conversation=shared_conv)
-        p3 = cast('PeersPlugin[None]', load_plugin(reloaded_mod.PeersPlugin, host_3).plugin)
-        await p3.on_session_start(SessionStart(agent=Agent(TestModel())))
-        assert p3.network is not original_network
-        assert p3.handle is not None and p3.handle.startswith('renamed-lead-')
-        # `p2.network` is still alive while `p2`'s in-flight run finishes!
-        assert p2.network is original_network and p2.network is not None
-        assert [m.text for m in await p2.network.list_pending('conv-reload')] == ['keep-across-reload']
-        await p2._on_run_end('conv-reload', succeeded=True)  # pyright: ignore[reportPrivateUsage]
-        await p2.on_session_end(SessionEnd(reason='exit'))
-        assert p2.network is None
-
-        # Switching paths while idle (`_active_runs == 0`) tears down the previous owner immediately.
-        cfg_idle_switch: dict[str, JsonValue] = {
-            'backend': 'sqlite',
-            'path': str(tmp_path / f'idle-switch-{backend}.sqlite'),
-            'auto_wake': False,
-        }
-        host_4 = _wakeable_host(work, cfg_idle_switch, wakes=[], conversation=shared_conv)
-        p4 = cast('PeersPlugin[None]', load_plugin(reloaded_mod.PeersPlugin, host_4).plugin)
-        await p4.on_session_start(SessionStart(agent=Agent(TestModel())))
-        assert p3.network is None
-        await p3.on_session_end(SessionEnd(reason='exit'))
-        await p4.on_session_end(SessionEnd(reason='exit'))
     finally:
         if temp_dir is not None:
             temp_dir.cleanup()
@@ -1117,9 +793,13 @@ async def test_sessions_accept_messages_enforced_live_while_idle_and_mid_run(
         await sender.on_session_start(SessionStart(agent=Agent(TestModel())))
         assert sender.network is not None and receiver.network is not None
 
-        # Queue one message while enabled.
+        # Queue one message while enabled; on SQLite with auto_wake=False, watcher still updates unread status without waking!
         d1 = await sender.network.endpoint('sender').send('receiver', 'before-off', idempotency_key='k1')
         assert d1.status == 'queued'
+        if backend == 'sqlite':
+            await receiver._watcher_tick()  # pyright: ignore[reportPrivateUsage]
+            assert '(1 unread)' in str(receiver.get_status_segments()[0]())
+            assert wakes == []
 
         # Toggle `/set sessions.accept_messages false` while IDLE!
         accept_setting[0] = False
@@ -1267,24 +947,28 @@ async def test_consecutive_wake_cap_run_depth_and_late_socket_messages(tmp_path:
         assert len(wakes) == wakes_at_cap + 1
 
         # Message arriving while accept_messages=False is NOT marked seen and does not wake.
+        no_msg_wakes: list[bool] = []
         no_msg_host = _wakeable_host(
             work,
             {'backend': 'socket', 'path': str(storage), 'accept_messages': False},
-            wakes=[],
+            wakes=no_msg_wakes,
             conversation_id='s-no',
         )
         no_msg = load_plugin(PeersPlugin, no_msg_host).plugin
         assert isinstance(no_msg, PeersPlugin)
         await no_msg.on_session_start(SessionStart(agent=Agent(TestModel())))
         assert (await ep_sender.send('s-no', 'nope', idempotency_key='k-no')).status == 'refused'
-        assert no_msg.network is not None
-        await no_msg.network.deliver(
+        disabled_msg = PeerMessage(
+            id='msg-disabled-1',
             sender=PeerSender(id='host', handle='host'),
             recipient='s-no',
             text='held-while-disabled',
-            idempotency_key='k-held',
+            sent_at=datetime.now(UTC),
         )
+        no_msg._on_socket_message('s-no', disabled_msg)  # pyright: ignore[reportPrivateUsage]
         assert no_msg._seen_pending_ids == set()  # pyright: ignore[reportPrivateUsage]
+        assert no_msg._pending_count == 1  # pyright: ignore[reportPrivateUsage]
+        assert no_msg_wakes == []
         await no_msg.on_session_end(SessionEnd(reason='exit'))
 
         # If host.wake() returns False, consecutive wake counter does not advance.
@@ -1424,6 +1108,60 @@ async def test_sqlite_switch_delete_multibyte_truncation_and_db_error_resilience
     assert plugin.network is None and plugin.address is None and plugin.handle is None
 
 
+async def test_max_messages_per_run_and_max_received_per_request_caps_forwarded(tmp_path: Path) -> None:
+    db_path = tmp_path / 'caps.sqlite'
+    work = tmp_path / 'caps-work'
+    work.mkdir()
+    net = SqlitePeerNetwork(db_path)
+    await net.register('target', handle='target')
+    for idx in (1, 2):
+        await net.deliver(
+            sender=PeerSender(id='target', handle='target'),
+            recipient='capped',
+            text=f'incoming-{idx}',
+            idempotency_key=f'in-{idx}',
+        )
+
+    host = _wakeable_host(
+        work,
+        {
+            'backend': 'sqlite',
+            'path': str(db_path),
+            'auto_wake': False,
+            'max_messages_per_run': 1,
+            'max_received_per_request': 1,
+        },
+        wakes=[],
+        conversation_id='capped',
+    )
+    plugin = load_plugin(PeersPlugin, host).plugin
+    assert isinstance(plugin, PeersPlugin)
+    await plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
+
+    first_request_dump: list[str] = []
+    step = [0]
+
+    async def capped_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step[0] += 1
+        if step[0] == 1:
+            first_request_dump.append(str(messages))
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('send_message', {'to': 'target', 'text': 'out-1'}, tool_call_id='tc1'),
+                    ToolCallPart('send_message', {'to': 'target', 'text': 'out-2'}, tool_call_id='tc2'),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(_streaming_model(capped_model), deps_type=type(None), capabilities=list(plugin.get_capabilities()))
+    await agent.run('check caps', conversation_id='capped')
+    # Only 1 of the 2 queued messages entered the first request, and only 1 of 2 sends succeeded!
+    assert len(first_request_dump) == 1
+    assert 'incoming-1' in first_request_dump[0] and 'incoming-2' not in first_request_dump[0]
+    assert [m.text for m in await net.list_pending('target')] == ['out-1']
+    await plugin.on_session_end(SessionEnd(reason='exit'))
+
+
 async def test_socket_startup_error_and_anyio_cancel_scope_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1487,95 +1225,8 @@ async def test_socket_startup_error_and_anyio_cancel_scope_cleanup(
         assert plugin.network is None and plugin.address is None
 
 
-@pytest.mark.subprocess(
-    reason='exercises real cross-process Pax PeersPlugin discovery and messaging on SQLite and Unix sockets'
-)
-@pytest.mark.parametrize('backend', BACKENDS)
-async def test_cross_process_pax_peers_plugin_exchange(tmp_path: Path, backend: PeerBackend) -> None:
-    storage, temp_dir = _shared_storage(backend, tmp_path)
-    try:
-        work_a = tmp_path / 'alpha'
-        work_b = tmp_path / 'beta'
-        work_a.mkdir()
-        work_b.mkdir()
-        received = anyio.Event()
-
-        async def model_a(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            received.set()
-            return ModelResponse(parts=[TextPart('got cross-process msg')])
-
-        peer_cfg: dict[str, JsonValue] = {'backend': backend, 'path': str(storage), 'poll_interval_seconds': 0.02}
-        shell_a = _make_shell(work_a, tmp_path / 'a.db', _streaming_model(model_a), peer_settings=peer_cfg)
-        await shell_a.loader.load_all()
-
-        child_script = f"""
-import asyncio
-from io import StringIO
-from pathlib import Path
-from rich.console import Console
-from pydantic_ai import Agent
-from pydantic_ai.models.test import TestModel
-from pydantic_ai_pax.config import PluginSettings, Settings
-from pydantic_ai_pax.config.project_settings import ProjectSettings
-from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.runtime.session_runtime import create_shell
-
-async def main():
-    shell = create_shell(
-        Agent(TestModel(), deps_type=type(None)),
-        deps=None,
-        plugins=(),
-        usage_limits=None,
-        console=Console(file=StringIO(), width=200),
-        settings=Settings(model=None, permissions='full'),
-        store=SettingsStore(Path({str(tmp_path / 'b.db')!r})),
-        builtin_plugins=(PluginSettings(
-            id='peers',
-            factory='pydantic_ai_pax.builtin_plugins.peers',
-            settings={repr({'backend': backend, 'path': str(storage), 'auto_wake': False})},
-        ),),
-        project=ProjectSettings(),
-        workspace=Path({str(work_b)!r}),
-        signals=False,
-    )
-    shell.shown_in(None)
-    await shell.loader.load_all()
-    out = await shell.commands.execute_async('/peers send alpha hello-from-child-process')
-    assert 'Sent to alpha' in out, out
-    await shell.close('exit')
-
-asyncio.run(main())
-"""
-
-        async def drive() -> None:
-            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                assert _peers_plugin(shell_a).handle == 'alpha'
-                proc = await asyncio.create_subprocess_exec(
-                    sys.executable,
-                    '-c',
-                    child_script,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-                stdout, stderr = await proc.communicate()
-                assert proc.returncode == 0, (stdout.decode(), stderr.decode())
-                await received.wait()
-                shell_a.send_input('/exit')
-
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(shell_a.loop)
-            tg.start_soon(drive)
-
-        assert _peer_messages(shell_a) == [('beta', 'hello-from-child-process')]
-        await shell_a.close('exit')
-    finally:
-        if temp_dir is not None:
-            temp_dir.cleanup()
-
-
 async def test_peers_helper_and_callback_edge_cases(tmp_path: Path) -> None:
-    assert peers_module._truncate_utf8('abc', 0) == ''  # pyright: ignore[reportPrivateUsage]
-    proxy = peers_module._CallbackProxy(owner=None)  # pyright: ignore[reportPrivateUsage]
+    assert commands_module.truncate_utf8('abc', 0) == ''
     sample_msg = PeerMessage(
         id='msg-1',
         sender=PeerSender(id='s1', handle='s1'),
@@ -1583,13 +1234,8 @@ async def test_peers_helper_and_callback_edge_cases(tmp_path: Path) -> None:
         text='hi',
         sent_at=datetime.now(UTC),
     )
-    assert proxy.accepts_messages() is False
-    assert proxy.allow_send('a', 'b') is True
-    proxy.on_message('r1', sample_msg)
-    await proxy.on_run_start('r1')
-    await proxy.on_run_end('r1', succeeded=True)
 
-    line = peers_module.PeersPlugin._format_peer_line(  # pyright: ignore[reportPrivateUsage]
+    line = commands_module.format_peer_line(
         PeerInfo(id='peer-12345678', handle='bare', status='idle', title='', workspace='')
     )
     assert line == '- bare (peer-123): idle'

@@ -611,36 +611,36 @@ promise an automatic wake-up. Settings: `max_timers` (default `10`), `max_recurr
 
 ## Peer sessions
 
-The default-enabled `peers` plugin (`pydantic_ai_pax.builtin_plugins.peers`) binds harness
-[`Peers`](../../docs/harness/peers.md) so multiple interactive Pax sessions of the same OS user can
-discover and message each other with `list_peers` and `send_message`, or from the prompt with
-`/peers [list | name <handle> | send <target> <text>]`. When enabled, each interactive session
-publishes its handle, conversation title, and workspace path to the shared local peer network, and
-`send_message` asks for approval outside `/permissions full` or while plan mode is on (matching
-`pax sessions send`, since messaging another session can start work under its permissions). If you
-pass `--agent` with your own `Peers` capability, the built-in `peers` plugin stands down. Unlike
-`pax sessions` / `pax sessions send` (which is a one-way CLI control channel over Pax's live
-registry), `peers` gives agents bidirectional discovery and messaging over harness `Peers`.
+The opt-in `peers` plugin (`pydantic_ai_pax.builtin_plugins.peers`, enable with `/plugins enable peers`)
+binds harness [`Peers`](../../docs/harness/peers.md) so multiple interactive Pax sessions of the
+same OS user can discover and message each other with `list_peers` and `send_message`, or from the
+prompt with `/peers [list | name <handle> | send <target> <text>]`. When enabled, each interactive
+session publishes its handle, conversation title, and workspace path to the shared local peer
+network, and `send_message` asks for approval outside `/permissions full` or while plan mode is on
+(matching `pax sessions send`, since messaging another session can start work under its
+permissions). If you pass `--agent` with your own `Peers` capability, the built-in `peers` plugin
+stands down. Unlike `pax sessions` / `pax sessions send` (which is a one-way CLI control channel
+over Pax's live registry), `peers` gives agents bidirectional discovery and messaging over harness
+`Peers`.
 
 Two transports are configurable via `/plugins configure peers` (which exposes `backend`, `handle`,
 `path`, `auto_wake`, and `accept_messages`):
 
 - `sqlite` (default): `SqlitePeerNetwork` under Pax's state folder (`peers/peers.sqlite`). Works on
   macOS, Linux, and Windows, preserves unread messages across restarts and conversation switches, and
-  uses kernel-locked liveness files (`peers/.peers.sqlite.live/`) on POSIX to clean up crashed
-  sessions without losing their unread messages (on Windows, where POSIX file locks are absent, a
-  hard crash leaves that conversation's registration row until started with a different conversation).
+  reaps stale run claims after `claim_ttl_seconds`.
 - `socket`: `LocalSocketPeerNetwork` over private per-user Unix sockets on Linux and macOS. Live
-  presence only (unread messages stay in memory) with instant push wake-up.
+  presence only (unread messages stay in memory, crashed peers disappear at the next listing) with
+  instant push wake-up.
 
 Inbound delivery, model reads of queued peer messages (including live mid-run toggles), and
 automatic idle wake-ups respect both the plugin's `accept_messages` / `auto_wake` settings and
 Pax's `sessions.accept_messages` setting, and cap consecutive automated peer wake-ups
 (`max_consecutive_peer_wakes`, default `5`, reset on the next user prompt) to stop ping-pong loops.
-In headless `-p` runs and non-TTY line-mode sessions (`host.can_wake` is `False`), the plugin stays
-inactive and exposes no peer tools. Settings: `backend` (`'sqlite'` or `'socket'`), `handle`,
-`path`, `auto_wake`, `accept_messages`, `poll_interval_seconds` (default `1.0`),
-`max_consecutive_peer_wakes` (default `5`), `max_messages_per_run` (default `10`), and
+In headless `-p` runs, non-TTY line-mode sessions (`host.can_wake` is `False`), and sandboxed
+`/workspace` conversations, the plugin exposes no peer tools. Settings: `backend` (`'sqlite'` or
+`'socket'`), `handle`, `path`, `auto_wake`, `accept_messages`, `poll_interval_seconds` (default
+`1.0`), `max_consecutive_peer_wakes` (default `5`), `max_messages_per_run` (default `10`), and
 `max_received_per_request` (default `10`).
 
 ## Desktop notifications

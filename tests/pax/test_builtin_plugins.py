@@ -108,6 +108,7 @@ OPT_IN = {
     'memory',
     'notion',
     'ordinal',
+    'peers',
     'planning',
     'posthog',
     'pydantic_ai_docs',

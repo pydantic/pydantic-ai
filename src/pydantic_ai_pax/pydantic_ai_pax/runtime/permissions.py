@@ -14,10 +14,11 @@ import difflib
 import glob
 import inspect
 import json
+import sqlite3
 import sys
 import unicodedata
 from collections.abc import Awaitable, Callable, Collection, Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Self, TypeGuard
@@ -266,6 +267,8 @@ def _reasons_by_glob(store: SettingsStore | None = None, managed: LoadedManaged 
         reasons.update(dict.fromkeys(_spellings(named / 'peers'), LIVE_PROTECTED))
     # Default peer Unix socket directory may live under `$XDG_RUNTIME_DIR` or `$TMPDIR` outside `state_dir()/peers`.
     reasons.update(dict.fromkeys(_spellings(peer_socket_dir()), LIVE_PROTECTED))
+    if store is not None:
+        reasons.update(dict.fromkeys(_configured_peer_paths(store), LIVE_PROTECTED))
     # So an agent can't hide its own process from `pax sessions` with a plain `rm`.
     for directory in discovery_directories() or ():
         reasons.update(dict.fromkeys(_spellings(directory), LIVE_PROTECTED))
@@ -288,6 +291,26 @@ def _reasons_by_glob(store: SettingsStore | None = None, managed: LoadedManaged 
     ]
     reasons.update(dict.fromkeys(patterns, GIT_PROTECTED))
     return reasons
+
+
+def _configured_peer_paths(store: SettingsStore) -> list[str]:
+    """Configured custom `peers` plugin storage paths (SQLite DB plus sidecars, or Unix socket dir)."""
+    patterns: list[str] = []
+    with suppress(OSError, sqlite3.Error):
+        for declaration in store.plugins():
+            if declaration.id != 'peers':
+                continue
+            raw_path = declaration.settings.get('path')
+            if not isinstance(raw_path, str) or not raw_path:
+                continue
+            resolved = Path(raw_path).expanduser()
+            if not resolved.is_absolute():
+                continue
+            if declaration.settings.get('backend', 'sqlite') == 'sqlite':
+                patterns.extend(f'{form}*' for form in _spellings(resolved))
+            else:
+                patterns.extend(_spellings(resolved))
+    return patterns
 
 
 def _store_patterns(store: SettingsStore) -> list[str]:

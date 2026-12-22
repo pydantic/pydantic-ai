@@ -1,38 +1,27 @@
 """Let multiple Pax sessions discover and message each other over a local `PeerNetwork`.
 
-The built-in `peers` plugin wraps harness `Peers` over either `SqlitePeerNetwork` (default: works on
-macOS, Linux, and Windows and keeps unread messages across restarts and conversation switches) or
-`LocalSocketPeerNetwork` (Linux and macOS Unix sockets: live-only presence with instant push wake-up).
-Disabled in headless `-p` runs and non-TTY line-mode sessions (`host.can_wake` is `False`).
+The opt-in built-in `peers` plugin wraps harness `Peers` over either `SqlitePeerNetwork` (default:
+works on macOS, Linux, and Windows and keeps unread messages across restarts and conversation
+switches) or `LocalSocketPeerNetwork` (Linux and macOS Unix sockets: live-only presence with
+instant push wake-up). Inactive in headless `-p` runs and non-TTY line-mode sessions (`host.can_wake`
+is `False`).
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
-import re
 import secrets
 import sqlite3
-import sys
-import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Self, TypeAlias, cast
+from typing import Any, Literal, TypeAlias
 from uuid import uuid4
-from weakref import WeakKeyDictionary
 
 import anyio
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    JsonValue,
-    SerializerFunctionWrapHandler,
-    model_serializer,
-    model_validator,
-)
+from typing_extensions import TypedDict
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CombinedCapability
 from pydantic_ai.exceptions import UserError
@@ -49,14 +38,24 @@ from pydantic_ai_harness.peers import (
     Peers,
     SqlitePeerNetwork,
 )
-from pydantic_ai_pax.builtin_plugins.peers_liveness import (
-    SqliteLiveness,
-    SqliteStamp,
-    lock_filename,
-    sqlite_stamp,
+from pydantic_ai_pax.builtin_plugins.peers_commands import (
+    MAX_HANDLE_BYTES,
+    SLUG_UNSAFE,
+    PeerBackend,
+    PeersSettings,
+    bounded_metadata,
+    default_handle_base,
+    default_socket_directory,
+    default_sqlite_path,
+    format_peers_list,
+    parse_peers_command,
+    resolve_peer_target,
+    settings_source,
+    truncate_utf8,
+    validate_handle,
 )
 from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.paths import MAX_SUN_PATH_BYTES, SOCKET_FILE_RESERVE, peer_socket_dir, state_dir
+from pydantic_ai_pax.paths import state_dir
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
     ConversationDeleted,
@@ -67,98 +66,44 @@ from pydantic_ai_pax.plugins import (
     SessionStart,
     TurnStart,
 )
-from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
+from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.runtime.permissions import ToolHoldGuard
+from pydantic_ai_pax.runtime.session import latest_workspace_ref, local_workspace_provider
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
-PeerBackend: TypeAlias = Literal['sqlite', 'socket']
-_LocalPeerNetwork: TypeAlias = SqlitePeerNetwork | LocalSocketPeerNetwork
+__all__ = (
+    'PeerBackend',
+    'PeersPlugin',
+    'PeersSettings',
+    'default_socket_directory',
+    'default_sqlite_path',
+    'settings_source',
+)
 
-_SLUG_UNSAFE = re.compile(r'[^a-z0-9_.-]+')
-_MAX_HANDLE_BYTES = 64
-_MAX_IDENTITY_BYTES = 512
-_MAX_WORKSPACE_BYTES = 200
-_MAX_TITLE_BYTES = 160
-_MIN_ID_PREFIX = 4
+_LocalPeerNetwork: TypeAlias = SqlitePeerNetwork | LocalSocketPeerNetwork
+_SqliteStamp: TypeAlias = tuple[tuple[int, int] | None, tuple[int, int] | None]
+
 _STORAGE_ERRORS = (UserError, LookupError, OSError, sqlite3.Error)
-_LIVENESS_RETRIES = 4
-_LIVENESS_RETRY_DELAY = 0.05
 _SEND_MESSAGE_HOLD_REASON = "Messaging another peer session can start a turn there with that session's permissions."
 
 
-def _conversation_owners() -> WeakKeyDictionary[object, PeersPlugin[Any]]:
-    """Non-reloaded per-conversation owner table so mid-turn `/plugins reload peers` hands off cleanly.
-
-    Stored on the parent `builtin_plugins` package rather than this module so `importlib.reload`
-    does not wipe active owners, and keyed by `host.conversation` identity so independent live
-    sessions in the same process never steal ownership from one another.
-    """
-    pkg = sys.modules['pydantic_ai_pax.builtin_plugins']
-    raw: object = pkg.__dict__.get('_PEERS_CONVERSATION_OWNERS')
-    if not isinstance(raw, WeakKeyDictionary):
-        owners: WeakKeyDictionary[object, PeersPlugin[Any]] = WeakKeyDictionary()
-        pkg.__dict__['_PEERS_CONVERSATION_OWNERS'] = owners
-        return owners
-    return cast('WeakKeyDictionary[object, PeersPlugin[Any]]', raw)
+class _UpdateFields(TypedDict, total=False):
+    status: Literal['idle', 'running']
+    title: str
+    accepts_messages: bool
 
 
-def default_sqlite_path() -> Path:
-    """Default SQLite peer network path under Pax's private state directory."""
-    return state_dir() / 'peers' / 'peers.sqlite'
+def _stat_pair(path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size
 
 
-def default_socket_directory() -> Path:
-    """Default private per-user Unix socket directory, guaranteed short enough for macOS `sun_path`."""
-    return peer_socket_dir()
-
-
-def _default_handle_base(directory: Path) -> str:
-    slug = _SLUG_UNSAFE.sub('-', directory.name.lower()).strip('.-')
-    return (slug or 'pax')[:40]
-
-
-def _truncate_utf8(value: str, max_bytes: int) -> str:
-    if max_bytes <= 0:
-        return ''
-    encoded = value.encode('utf-8')
-    if len(encoded) <= max_bytes:
-        return value
-    return encoded[:max_bytes].decode('utf-8', errors='ignore')
-
-
-def _bounded_metadata(address: str, handle: str, workspace: str, title: str) -> tuple[str, str]:
-    """Fit workspace and title inside `LocalSocketPeerNetwork`'s 512-byte total identity cap."""
-    budget = max(0, _MAX_IDENTITY_BYTES - len(address.encode('utf-8')) - len(handle.encode('utf-8')))
-    safe_workspace = _truncate_utf8(workspace, min(_MAX_WORKSPACE_BYTES, budget))
-    remaining = max(0, budget - len(safe_workspace.encode('utf-8')))
-    safe_title = _truncate_utf8(title, min(_MAX_TITLE_BYTES, remaining))
-    return safe_workspace, safe_title
-
-
-def _validate_handle(value: str) -> str:
-    cleaned = value.strip()
-    if not cleaned:
-        raise ValueError('`handle` must not be empty.')
-    if any(ch.isspace() or not ch.isprintable() or unicodedata.category(ch)[0] in ('C', 'Z') for ch in cleaned):
-        raise ValueError('`handle` must not contain whitespace or control characters.')
-    if len(cleaned.encode('utf-8')) > _MAX_HANDLE_BYTES:
-        raise ValueError(f'`handle` must be at most {_MAX_HANDLE_BYTES} UTF-8 bytes.')
-    return cleaned
-
-
-def _resolve_peer_target(peers: Sequence[PeerInfo], target: str) -> PeerInfo:
-    """Resolve `/peers send <target>` matching `send_message`: exact ID -> exact handle -> unique ID prefix."""
-    for matches in (
-        [peer for peer in peers if peer.id == target],
-        [peer for peer in peers if peer.handle == target],
-        [peer for peer in peers if len(target) >= _MIN_ID_PREFIX and peer.id.startswith(target)],
-    ):
-        if len(matches) == 1:
-            return matches[0]
-        if len(matches) > 1:
-            raise ValueError(f'Several peers match {target!r}. Run `/peers` to list active peers.')
-    raise ValueError(f'No peer matches {target!r}. Run `/peers` to list active peers.')
+def _sqlite_stamp(db_path: Path) -> _SqliteStamp:
+    return _stat_pair(db_path), _stat_pair(Path(f'{db_path}-wal'))
 
 
 @dataclass(kw_only=True)
@@ -190,163 +135,13 @@ class _GatedEndpoint:
 
 @dataclass(kw_only=True)
 class _GatedPeerNetwork:
-    """Wraps a `PeerNetwork` so inbound reads respect live `accept_messages` changes even mid-run."""
+    """Wraps a `PeerNetwork` so inbound reads respect live `sessions.accept_messages` changes even mid-run."""
 
     inner: PeerNetwork
     accepts: Callable[[], bool]
 
     def endpoint(self, address: str) -> PeerEndpoint:
         return _GatedEndpoint(inner=self.inner.endpoint(address), accepts=self.accepts)
-
-
-class PeersSettings(BaseModel):
-    """Settings for the built-in `peers` plugin."""
-
-    model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
-    backend: PeerBackend = Field(
-        default='sqlite',
-        description=(
-            "Cross-process transport: 'sqlite' (default; cross-platform and keeps unread messages across "
-            "restarts and conversation switches) or 'socket' (Linux/macOS Unix sockets; live-only with "
-            'instant push wake-up).'
-        ),
-    )
-    handle: str | None = Field(
-        default=None,
-        description='Optional preferred peer handle base for this session (defaults to the workspace folder name).',
-    )
-    path: str | None = Field(
-        default=None,
-        description=(
-            "Optional absolute path: SQLite database file for backend='sqlite', or Unix socket directory "
-            "for backend='socket'."
-        ),
-    )
-    auto_wake: bool = Field(
-        default=True,
-        description='Wake an idle interactive Pax prompt automatically when a peer message arrives.',
-    )
-    accept_messages: bool = Field(
-        default=True,
-        description='Whether other peer sessions can send messages to this session (also gated by sessions.accept_messages).',
-    )
-    poll_interval_seconds: float = Field(
-        default=1.0,
-        gt=0.0,
-        le=60.0,
-        allow_inf_nan=False,
-        description='How often the background watcher syncs settings and checks SQLite for newly arrived messages.',
-    )
-    max_consecutive_peer_wakes: int = Field(
-        default=5,
-        ge=0,
-        description='Maximum consecutive automated peer wake-ups before waiting for user input (0 disables auto-wake).',
-    )
-    max_messages_per_run: int = Field(default=10, ge=1, description='Maximum peer messages one run may send.')
-    max_received_per_request: int = Field(
-        default=10, ge=1, description='Maximum pending peer messages delivered per model request.'
-    )
-
-    @model_validator(mode='after')
-    def _check(self) -> Self:
-        if self.handle is not None:
-            _validate_handle(self.handle)
-        if self.backend == 'socket' and sys.platform == 'win32':
-            raise ValueError("`backend='socket'` requires Unix sockets on Linux or macOS; use `backend='sqlite'`.")
-        if self.path is not None:
-            resolved = Path(self.path).expanduser()
-            if not resolved.is_absolute():
-                raise ValueError('`path` must be an absolute path.')
-            if self.backend == 'socket' and len(os.fsencode(resolved)) + SOCKET_FILE_RESERVE > MAX_SUN_PATH_BYTES:
-                raise ValueError(
-                    f'Socket directory {resolved} is too long for Unix sockets '
-                    f'(max {MAX_SUN_PATH_BYTES - SOCKET_FILE_RESERVE} bytes).'
-                )
-        return self
-
-    @model_serializer(mode='wrap')
-    def _only_chosen(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
-        dumped: dict[str, JsonValue] = handler(self)
-        return {key: value for key, value in dumped.items() if key in self.model_fields_set}
-
-    def resolved_path(self) -> Path:
-        """Resolved storage path for the configured backend."""
-        if self.path is not None:
-            return Path(self.path).expanduser()
-        return default_sqlite_path() if self.backend == 'sqlite' else default_socket_directory()
-
-
-def settings_source(host: PluginHost[DepsT]) -> ModelFieldSource[PeersSettings]:
-    """Configuration rows shown by `/plugins configure peers`."""
-    fields = PeersSettings.model_fields
-    return ModelFieldSource(
-        host,
-        PeersSettings,
-        title='Peers settings',
-        rows=(
-            FieldRow(
-                key='backend',
-                label='Backend',
-                description=fields['backend'].description or '',
-                default='sqlite',
-                choices=('sqlite', 'socket'),
-                allow_custom=False,
-            ),
-            FieldRow(
-                key='handle',
-                label='Handle',
-                description=fields['handle'].description or '',
-                default='(auto from folder)',
-            ),
-            FieldRow(
-                key='path',
-                label='Path',
-                description=fields['path'].description or '',
-                default='(default)',
-            ),
-            FieldRow(
-                key='auto_wake',
-                label='Auto wake',
-                description=fields['auto_wake'].description or '',
-                default='true',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
-            FieldRow(
-                key='accept_messages',
-                label='Accept messages',
-                description=fields['accept_messages'].description or '',
-                default='true',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
-        ),
-    )
-
-
-@dataclass
-class _CallbackProxy:
-    """Mutable callback indirection so mid-turn reload can adopt an open network without mutating it."""
-
-    owner: PeersPlugin[Any] | None = None
-
-    def accepts_messages(self) -> bool:
-        return False if self.owner is None else self.owner._effective_accepts_messages()  # pyright: ignore[reportPrivateUsage]
-
-    def allow_send(self, sender: str, recipient: str) -> bool:
-        return True if self.owner is None else self.owner._allow_inbound_send(sender, recipient)  # pyright: ignore[reportPrivateUsage]
-
-    def on_message(self, recipient: str, message: PeerMessage) -> None:
-        if self.owner is not None:
-            self.owner._on_socket_message(recipient, message)  # pyright: ignore[reportPrivateUsage]
-
-    async def on_run_start(self, address: str) -> None:
-        if self.owner is not None:
-            await self.owner._on_run_start(address)  # pyright: ignore[reportPrivateUsage]
-
-    async def on_run_end(self, address: str, *, succeeded: bool) -> None:
-        if self.owner is not None:
-            await self.owner._on_run_end(address, succeeded=succeeded)  # pyright: ignore[reportPrivateUsage]
 
 
 class PeersPlugin(Plugin[PeersSettings, DepsT]):
@@ -356,9 +151,6 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
         super().__init__(host, settings)
         self.network: _LocalPeerNetwork | None = None
         self.storage_path: Path = settings.resolved_path()
-        self._callbacks: _CallbackProxy = _CallbackProxy(owner=self)
-        self._liveness: SqliteLiveness | None = None
-        self._liveness_hold: tuple[str, int, int] | None = None
         self._address: str | None = None
         self._handle: str | None = None
         self._custom_handle: bool = False
@@ -367,7 +159,7 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
         self._wake_pending: bool = False
         self._wake_after_run: bool = False
         self._last_accepts: bool = True
-        self._last_sqlite_stamp: SqliteStamp | None = None
+        self._last_sqlite_stamp: _SqliteStamp | None = None
         self._seen_pending_ids: set[str] = set()
         self._known_pending_ids: set[str] = set()
         self._pending_count: int = 0
@@ -444,113 +236,24 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
         else:
             self.storage_path = self.settings.resolved_path()
         conv_id = self.host.conversation.conversation_id
-        if await self._adopt_same_transport(conv_id):
-            return
-        inherited_handle = await self._take_over_previous_owner()
         if self.settings.backend == 'sqlite':
-            self.network = SqlitePeerNetwork(self.storage_path, allow_send=self._callbacks.allow_send)
-            self._liveness = SqliteLiveness(self.storage_path)
-            await self._sweep_dead_sqlite_peers()
+            self.network = SqlitePeerNetwork(self.storage_path, allow_send=self._allow_inbound_send)
         else:
-            self._liveness = None
             await self._start_socket_network(self.storage_path)
         try:
-            if inherited_handle is not None and self.settings.handle is None:
-                self._handle = inherited_handle
-                self._custom_handle = True
-            # Sample DB stamp BEFORE registering/reading so any message written concurrently during
-            # startup is detected on the very next watcher tick rather than baked into the stamp.
+            # Sample DB stamp before registering so any message arriving during startup is caught on the next tick.
             stamp_before = (
-                await anyio.to_thread.run_sync(sqlite_stamp, self.storage_path)
+                await anyio.to_thread.run_sync(_sqlite_stamp, self.storage_path)
                 if self.settings.backend == 'sqlite'
                 else None
             )
-            await self._register_conversation(
-                conv_id,
-                self.host.conversation.title or '',
-                wake_if_new=True,
-            )
+            await self._register_conversation(conv_id, self.host.conversation.title or '', wake_if_new=True)
             self._last_sqlite_stamp = stamp_before
             self._start_watcher()
         except BaseException:
             with anyio.CancelScope(shield=True):
                 await self._teardown_network()
             raise
-
-    async def _adopt_same_transport(self, conversation_id: str) -> bool:
-        """During a reload on the same transport, transfer live ownership without closing the open network."""
-        prev = _conversation_owners().get(self.host.conversation)
-        if (
-            prev is None
-            or prev is self
-            or prev.network is None
-            or prev._address != conversation_id
-            or prev.settings.backend != self.settings.backend
-            or not await anyio.to_thread.run_sync(lambda: prev.storage_path.resolve() == self.storage_path.resolve())
-        ):
-            return False
-        await prev._stop_watcher()
-        self.network = prev.network
-        self._callbacks = prev._callbacks
-        self._callbacks.owner = self
-        self._liveness = prev._liveness
-        self._liveness_hold = prev._liveness_hold
-        self._socket_runner = prev._socket_runner
-        self._socket_stop = prev._socket_stop
-        self._address = prev._address
-        self._handle = prev._handle
-        self._custom_handle = prev._custom_handle
-        self._active_runs = prev._active_runs
-        self._consecutive_peer_wakes = prev._consecutive_peer_wakes
-        self._wake_pending = prev._wake_pending
-        self._wake_after_run = prev._wake_after_run
-        self._seen_pending_ids = set(prev._seen_pending_ids)
-        self._known_pending_ids = set(prev._known_pending_ids)
-        self._pending_count = prev._pending_count
-        self._other_peers_count = prev._other_peers_count
-        self._last_accepts = prev._last_accepts
-        prev_settings_handle = prev.settings.handle
-        # Detach prev so its deferred on_session_end() becomes a clean no-op.
-        prev.network = None
-        prev._liveness = None
-        prev._liveness_hold = None
-        prev._socket_runner = None
-        prev._socket_stop = None
-        prev._reset_state()
-        _conversation_owners()[self.host.conversation] = self
-        try:
-            stamp_before = (
-                await anyio.to_thread.run_sync(sqlite_stamp, self.storage_path)
-                if self.settings.backend == 'sqlite'
-                else None
-            )
-            if self.settings.handle is not None and self.settings.handle != prev_settings_handle:
-                new_handle = _validate_handle(self.settings.handle)
-                with suppress(*_STORAGE_ERRORS):
-                    assert self.network is not None and self._address is not None
-                    await self.network.update(self._address, handle=new_handle)
-                    self._handle = new_handle
-                    self._custom_handle = True
-            await self._safe_update(accepts_messages=self._effective_accepts_messages())
-            self._last_sqlite_stamp = stamp_before
-            self._start_watcher()
-        except BaseException:  # pragma: no cover
-            with anyio.CancelScope(shield=True):
-                await self._teardown_network()
-            raise
-        return True
-
-    async def _take_over_previous_owner(self) -> str | None:
-        prev = _conversation_owners().get(self.host.conversation)
-        if prev is None or prev is self:
-            return None
-        inherited = prev._handle if prev._custom_handle else None
-        _conversation_owners().pop(self.host.conversation, None)
-        if prev._active_runs == 0:
-            await prev._teardown_network()
-        # When prev still has an in-flight turn on the old backend/path, leave its network open so
-        # the running turn finishes cleanly; Pax's `loader.hold()` calls `prev.on_session_end()` after.
-        return inherited
 
     async def on_session_end(self, event: SessionEnd) -> None:
         with anyio.CancelScope(shield=True):
@@ -563,23 +266,15 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
             finally:
                 try:
                     address = self._address
-                    owners = _conversation_owners()
-                    if owners.get(self.host.conversation) is self:
-                        owners.pop(self.host.conversation, None)
-                    unregistered = True
                     if address is not None and self.network is not None:  # pragma: no branch
-                        try:
+                        with suppress(*_STORAGE_ERRORS):
                             await self.network.unregister(address)
-                        except _STORAGE_ERRORS:
-                            unregistered = False
-                    await self._release_liveness(unlink=unregistered)
                 finally:
                     self._reset_state()
                     try:
                         await self._stop_socket_network()
                     finally:
                         self.network = None
-                        self._liveness = None
 
     def _reset_state(self) -> None:
         self._address = None
@@ -631,6 +326,7 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
         self._seen_pending_ids.clear()
         self._known_pending_ids.clear()
         self._pending_count = 0
+        self._wake_pending = False
         self._wake_after_run = False
         self._consecutive_peer_wakes = 0
         await self._register_conversation(event.conversation_id, event.title or '', wake_if_new=True)
@@ -640,13 +336,9 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
         self._address = None
         if not self._custom_handle:
             self._handle = None
-        unregistered = True
         if old_address is not None and self.network is not None:
-            try:
+            with suppress(*_STORAGE_ERRORS):
                 await self.network.unregister(old_address)
-            except _STORAGE_ERRORS:
-                unregistered = False
-        await self._release_liveness(unlink=unregistered)
 
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
         if self.network is None:
@@ -664,8 +356,8 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
         self._socket_stop = stop
         socket_network = LocalSocketPeerNetwork(
             directory,
-            allow_send=self._callbacks.allow_send,
-            on_message=self._callbacks.on_message,
+            allow_send=self._allow_inbound_send,
+            on_message=self._on_socket_message,
         )
 
         async def _run() -> None:
@@ -724,9 +416,9 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
             return
         if re_enabled and self.settings.auto_wake:
             await self._refresh_counts(wake_if_new=True, wake_if_pending=True)
-        if self.settings.backend != 'sqlite' or not self.settings.auto_wake:
+        if self.settings.backend != 'sqlite':
             return
-        stamp = await anyio.to_thread.run_sync(sqlite_stamp, self.storage_path)
+        stamp = await anyio.to_thread.run_sync(_sqlite_stamp, self.storage_path)
         if self._active_runs > 0 or stamp == self._last_sqlite_stamp:
             return
         if await self._refresh_counts(wake_if_new=True):
@@ -756,142 +448,49 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
             else:
                 task.result()
 
-    async def _acquire_liveness(self, conversation_id: str) -> None:
-        if self._liveness is None or not SqliteLiveness.supported():
-            return
-        for attempt in range(_LIVENESS_RETRIES):
-            with anyio.CancelScope(shield=True):
-                hold = await anyio.to_thread.run_sync(self._liveness.acquire, conversation_id)
-                if hold is not None:
-                    self._liveness_hold = (conversation_id, hold[0], hold[1])
-                    return
-            if attempt + 1 < _LIVENESS_RETRIES:
-                await anyio.sleep(_LIVENESS_RETRY_DELAY)
-        raise UserError(f'Peer address {conversation_id!r} is already registered.')
-
-    async def _release_liveness(self, *, unlink: bool = True) -> None:
-        hold, self._liveness_hold = self._liveness_hold, None
-        if hold is not None and self._liveness is not None:
-            with anyio.CancelScope(shield=True):
-                await anyio.to_thread.run_sync(
-                    lambda: self._liveness.release(hold[0], hold[1], hold[2], unlink=unlink)  # type: ignore[union-attr]
-                )
-
-    async def _sweep_dead_sqlite_peers(self) -> None:
-        if self._liveness is None or self.network is None:
-            return
-        skip = lock_filename(self._liveness_hold[0]) if self._liveness_hold is not None else None
-        liveness = self._liveness
-        with anyio.CancelScope(shield=True):
-            reaped = await anyio.to_thread.run_sync(liveness.lock_dead, skip)
-            unregistered: dict[int, bool] = {}
-            try:
-                for dead_address, fd, _name, _inode in reaped:
-                    if dead_address is None:
-                        unregistered[fd] = True
-                        continue
-                    try:
-                        await self.network.unregister(dead_address)
-                    except _STORAGE_ERRORS:
-                        unregistered[fd] = False
-                    else:
-                        unregistered[fd] = True
-            finally:
-                for _dead, fd, name, inode in reaped:
-                    should_unlink = unregistered.get(fd, False)
-                    await anyio.to_thread.run_sync(
-                        lambda n=name, f=fd, i=inode, u=should_unlink: liveness.release_reaped(n, f, i, unlink=u)
-                    )
-
     def _handle_candidates(self, conversation_id: str) -> list[str]:
         if self._custom_handle and self._handle is not None:
-            base = _validate_handle(self._handle)
+            base = validate_handle(self._handle)
         elif self.settings.handle is not None:
-            base = _validate_handle(self.settings.handle)
+            base = validate_handle(self.settings.handle)
         else:
-            base = _default_handle_base(self.host.directory)
-        prefix = _truncate_utf8(base, _MAX_HANDLE_BYTES - 7)
-        short = _SLUG_UNSAFE.sub('', conversation_id.lower()).strip('.-')[:6] or secrets.token_hex(3)
+            base = default_handle_base(self.host.directory)
+        prefix = truncate_utf8(base, MAX_HANDLE_BYTES - 7)
+        short = SLUG_UNSAFE.sub('', conversation_id.lower()).strip('.-')[:6] or secrets.token_hex(3)
         return [base, f'{prefix}-{short}', f'{prefix}-{secrets.token_hex(3)}']
 
-    async def _register_with_reclaim(
-        self,
-        conversation_id: str,
-        candidate: str,
-        *,
-        title: str,
-        status: Literal['idle', 'running'],
-        accepts: bool,
-        can_reclaim: bool,
-    ) -> bool:
-        """Attempt one `register()` call; returns `True` if a stale SQLite registration was reclaimed."""
+    async def _register_conversation(self, conversation_id: str, title: str, *, wake_if_new: bool) -> None:
         assert self.network is not None
-        workspace, safe_title = _bounded_metadata(conversation_id, candidate, str(self.host.directory), title)
-        try:
-            await self.network.register(
-                conversation_id,
-                handle=candidate,
-                workspace=workspace,
-                title=safe_title,
-                status=status,
-                accepts_messages=accepts,
-            )
-            return False
-        except UserError as exc:
-            # Only reclaim a stale SQLite row when we actually hold its exclusive kernel flock.
-            if can_reclaim and self._liveness_hold is not None and 'already registered' in str(exc):
-                with suppress(*_STORAGE_ERRORS):
-                    await self.network.unregister(conversation_id)
-                return True
-            raise
-
-    async def _register_conversation(
-        self,
-        conversation_id: str,
-        title: str,
-        *,
-        wake_if_new: bool,
-    ) -> None:
-        assert self.network is not None
-        await self._acquire_liveness(conversation_id)
         accepts = self._effective_accepts_messages()
         status: Literal['idle', 'running'] = 'running' if self._active_runs > 0 else 'idle'
         candidates = self._handle_candidates(conversation_id)
-        reclaimed = False
-        idx = 0
         try:
-            while idx < len(candidates):
-                candidate = candidates[idx]
+            for candidate in candidates:
+                workspace, safe_title = bounded_metadata(conversation_id, candidate, str(self.host.directory), title)
                 try:
-                    did_reclaim = await self._register_with_reclaim(
+                    await self.network.register(
                         conversation_id,
-                        candidate,
-                        title=title,
+                        handle=candidate,
+                        workspace=workspace,
+                        title=safe_title,
                         status=status,
-                        accepts=accepts,
-                        can_reclaim=not reclaimed,
+                        accepts_messages=accepts,
                     )
                 except UserError as exc:
                     if 'already in use' in str(exc):
-                        idx += 1
                         continue
                     raise
-                if did_reclaim:
-                    reclaimed = True
-                    continue
                 self._address = conversation_id
                 self._handle = candidate
                 if candidate != candidates[0]:
                     self._custom_handle = False
                 self._last_accepts = accepts
-                _conversation_owners()[self.host.conversation] = self
                 await self._refresh_counts(wake_if_new=wake_if_new)
                 return
             raise UserError(f'Could not claim an unused peer handle for {conversation_id!r}.')  # pragma: no cover
         except BaseException:
             self._handle = None
             self._custom_handle = False
-            await self._release_liveness()
             raise
 
     async def _safe_update(
@@ -903,18 +502,18 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
     ) -> None:
         if self.network is None or self._address is None:  # pragma: no cover
             return
-        kwargs: dict[str, Any] = {}
+        fields: _UpdateFields = {}
         if status is not None:
-            kwargs['status'] = status
+            fields['status'] = status
         if title is not None:
-            _, safe_title = _bounded_metadata(self._address, self._handle or '', str(self.host.directory), title)
-            kwargs['title'] = safe_title
+            _, safe_title = bounded_metadata(self._address, self._handle or '', str(self.host.directory), title)
+            fields['title'] = safe_title
         if accepts_messages is not None and accepts_messages != self._last_accepts:
-            kwargs['accepts_messages'] = accepts_messages
-        if not kwargs:  # pragma: no cover
+            fields['accepts_messages'] = accepts_messages
+        if not fields:  # pragma: no cover
             return
         with suppress(*_STORAGE_ERRORS):
-            await self.network.update(self._address, **kwargs)
+            await self.network.update(self._address, **fields)
             if accepts_messages is not None:
                 self._last_accepts = accepts_messages
 
@@ -977,66 +576,45 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
     async def _peers_command(self, args: list[str]) -> str:
         if self.network is None or self._address is None or self._handle is None:
             return 'Peers plugin is not active in this session.'
-        raw = args[0].strip() if args else ''
-        if not raw or raw == 'list':
-            return await self._format_peers_list()
-        parts = raw.split(None, 2)
-        if parts[0] == 'name' and len(parts) == 2:
-            new_handle = _validate_handle(parts[1])
+        action, arg1, arg2 = parse_peers_command(args)
+        if action == 'list':
+            return await self._list_command()
+        if action == 'name':
+            assert arg1 is not None
             try:
-                await self.network.update(self._address, handle=new_handle)
+                await self.network.update(self._address, handle=arg1)
             except _STORAGE_ERRORS as exc:
                 raise ValueError(str(exc)) from exc
-            self._handle = new_handle
+            self._handle = arg1
             self._custom_handle = True
-            return f'Peer handle set to {terminal_text(new_handle, keep="")!r}.'
-        if parts[0] == 'send' and len(parts) == 3 and parts[2].strip():
-            return await self._send_command(parts[1], parts[2])
-        raise ValueError('Usage: /peers [list | name <handle> | send <target> <text>]')
+            return f'Peer handle set to {terminal_text(arg1, keep="")!r}.'
+        assert arg1 is not None and arg2 is not None
+        return await self._send_command(arg1, arg2)
 
-    async def _format_peers_list(self) -> str:
+    async def _list_command(self) -> str:
         assert self.network is not None and self._address is not None and self._handle is not None
-        await self._sweep_dead_sqlite_peers()
         try:
             peers = list(await self.network.endpoint(self._address).list_peers())
         except _STORAGE_ERRORS as exc:
             raise ValueError(str(exc)) from exc
         self._other_peers_count = len(peers)
-        header = (
-            f'This session: {terminal_text(self._handle, keep="")} '
-            f'({terminal_text(self._address[:8], keep="")}) | backend: {self.settings.backend} '
-            f'({terminal_text(str(self.storage_path), keep="")})'
+        return format_peers_list(
+            handle=self._handle,
+            address=self._address,
+            backend=self.settings.backend,
+            storage_path=self.storage_path,
+            peers=peers,
         )
-        if not peers:
-            return f'{header}\nNo other peer sessions online.'
-        lines = [header, 'Other peers:']
-        for peer in peers:
-            lines.append(self._format_peer_line(peer))
-        return '\n'.join(lines)
-
-    @staticmethod
-    def _format_peer_line(peer: PeerInfo) -> str:
-        parts = [f'- {terminal_text(peer.handle, keep="")} ({terminal_text(peer.id[:8], keep="")}): {peer.status}']
-        if not peer.accepts_messages:
-            parts.append('not accepting')
-        if peer.pending:
-            parts.append(f'{peer.pending} pending')
-        if peer.title:
-            parts.append(f'title={terminal_text(peer.title, keep="")!r}')
-        if peer.workspace:
-            parts.append(f'workspace={terminal_text(peer.workspace, keep="")}')
-        return ', '.join(parts)
 
     async def _send_command(self, target: str, text: str) -> str:
         assert self.network is not None and self._address is not None
-        await self._sweep_dead_sqlite_peers()
         ep = self.network.endpoint(self._address)
         try:
             peers = list(await ep.list_peers())
         except _STORAGE_ERRORS as exc:
             raise ValueError(str(exc)) from exc
         self._other_peers_count = len(peers)
-        chosen = _resolve_peer_target(peers, target)
+        chosen = resolve_peer_target(peers, target)
         try:
             delivery = await ep.send(chosen.id, text, idempotency_key=uuid4().hex)
         except _STORAGE_ERRORS as exc:
@@ -1055,7 +633,11 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
             or ctx.conversation_id != self._address
         ):
             return None
-        network = _GatedPeerNetwork(inner=self.network, accepts=self._callbacks.accepts_messages)
+        # Sandboxed `/workspace` runs must not discover or message host sessions across the sandbox boundary.
+        ref = latest_workspace_ref(ctx.messages)
+        if ref is not None and ref.provider != local_workspace_provider():
+            return None
+        network = _GatedPeerNetwork(inner=self.network, accepts=self._effective_accepts_messages)
         return Peers[DepsT](
             network,
             address=self._address,
@@ -1068,7 +650,7 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
 class _RunLifecycle(AbstractCapability[DepsT]):
     """Track foreground runs for one peer address so status, polling, and wakes ignore forks and commands."""
 
-    callbacks: _CallbackProxy
+    plugin: PeersPlugin[DepsT]
     address: str
     id: str | None = field(default='pax_peers_lifecycle', kw_only=True)
 
@@ -1080,13 +662,13 @@ class _RunLifecycle(AbstractCapability[DepsT]):
     ) -> AgentRunResult[Any]:
         succeeded = False
         try:
-            await self.callbacks.on_run_start(self.address)
+            await self.plugin._on_run_start(self.address)  # pyright: ignore[reportPrivateUsage]
             result = await handler()
             succeeded = True
             return result
         finally:
             with anyio.CancelScope(shield=True):
-                await self.callbacks.on_run_end(self.address, succeeded=succeeded)
+                await self.plugin._on_run_end(self.address, succeeded=succeeded)  # pyright: ignore[reportPrivateUsage]
 
 
 @dataclass
@@ -1106,4 +688,4 @@ class _RunPeers(AbstractCapability[DepsT]):
             return self
         assert self.plugin._address is not None  # pyright: ignore[reportPrivateUsage]
         bound = await peers.for_run(ctx)
-        return CombinedCapability([_RunLifecycle[DepsT](self.plugin._callbacks, self.plugin._address), bound])  # pyright: ignore[reportPrivateUsage]
+        return CombinedCapability([_RunLifecycle[DepsT](self.plugin, self.plugin._address), bound])  # pyright: ignore[reportPrivateUsage]
