@@ -18,6 +18,7 @@ fails it declares its support on upgrade, or sets `unlisted = 'pending'`.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -27,6 +28,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapp
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Protocol
+from weakref import WeakKeyDictionary
 
 import anyio.lowlevel
 import anyio.to_thread
@@ -190,8 +192,12 @@ CONCURRENT_UNITS = 'DurableEngineSuite.concurrent_units'
 _CONCURRENT_CALLS = ('first', 'second')
 _second_unit_started = threading.Event()
 """Set when the second call's unit runs, which the first call's first unit waits for when it runs."""
-_first_unit_returned: list[anyio.Event] = []
-"""Set once the first call's first unit returned, which the second call waits for, for at most half a second."""
+_first_unit_returned: WeakKeyDictionary[asyncio.AbstractEventLoop, anyio.Event] = WeakKeyDictionary()
+"""Set once the first call's first unit returned, which the second call waits for, for at most half a second.
+
+One per event loop: an engine may run the agent on a new loop each time it replays the run, as Durable Task does on each
+orchestration turn, and an event can't be awaited on a loop other than the one it was first awaited on.
+"""
 _swapped: list[str] = []
 """Each unit that returned another unit's recorded result."""
 
@@ -225,15 +231,14 @@ class _EchoAfterToolCall(AbstractCapability[None]):
         args: ValidatedToolArgs,
         result: Any,
     ) -> Any:
-        if not _first_unit_returned:
-            _first_unit_returned.append(anyio.Event())
+        first_unit_returned = _first_unit_returned.setdefault(asyncio.get_running_loop(), anyio.Event())
         if call.tool_name == _CONCURRENT_CALLS[0]:
             await self._check_echo(f'{call.tool_name}:1')
-            _first_unit_returned[0].set()
+            first_unit_returned.set()
             await self._check_echo(f'{call.tool_name}:2')
         else:
             with anyio.move_on_after(0.5):
-                await _first_unit_returned[0].wait()
+                await first_unit_returned.wait()
             # Lets the first call start its second unit first, once its first returned.
             for _ in range(20):
                 await anyio.lowlevel.checkpoint()
