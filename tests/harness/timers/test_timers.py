@@ -42,6 +42,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness import Timers
 from pydantic_ai_harness.timers import TimerFiredPart, TimerRegistry
 from pydantic_graph import End
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._recording_durability import RecordingDurability
 from tests.harness.conftest import IsStr
 
@@ -909,6 +910,47 @@ async def test_a_copy_loaded_mid_run_binds_the_run_and_wakes_it() -> None:
     ]
     assert [part.content for part in fired] == ['check']
     assert result.output == 'request 4'
+
+
+@pytest.mark.parametrize('external', [False, True], ids=['run-local', 'external'])
+async def test_unloading_a_copy_loaded_mid_run_stops_waiting_for_its_timers(external: bool) -> None:
+    """Unloaded mid-run, `Timers` stops keeping the run alive: its pending timer would otherwise never settle."""
+    clock = FakeClock()
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep)
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        requests = [message for message in messages if isinstance(message, ModelRequest)]
+        calls = [
+            ToolCallPart('load_capability', {'id': 'timers'}, tool_call_id='load'),
+            ToolCallPart('schedule_timer', {'prompt': 'check', 'delay_seconds': 60}, tool_call_id='schedule'),
+            ToolCallPart('stop_timers', {}, tool_call_id='stop'),
+        ]
+        if len(requests) <= len(calls):
+            return ModelResponse(parts=[calls[len(requests) - 1]])
+        return ModelResponse(parts=[TextPart('done')])
+
+    timers = Timers(
+        registry=registry if external else None,
+        keep_run_alive=True,
+        clock=clock,
+        sleep=clock.sleep,
+        defer_loading=True,
+        description='Wake-up timers.',
+    )
+    agent = Agent(_streaming_model(respond), capabilities=[timers])
+
+    @agent.tool
+    def stop_timers(ctx: RunContext[object]) -> str:
+        ctx.unload_capability('timers')
+        return 'unloaded'
+
+    async with registry.opened():
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await agent.run('go')
+        # An external registry's timer is the host's, so it stays; a run-local one went with the binding.
+        assert [record.prompt for record in registry.list_timers()] == (['check'] if external else [])
+
+    assert result.output == 'done'
 
 
 async def test_a_wakeup_a_bound_run_no_longer_takes_waits_for_the_next_run() -> None:

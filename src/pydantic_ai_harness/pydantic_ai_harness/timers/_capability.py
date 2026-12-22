@@ -149,6 +149,10 @@ class Timers(AbstractCapability[AgentDepsT]):
             start = start_local
 
         with ExitStack() as stack:
+            if self.registry is None:
+                # Nothing else holds the run-local registry, so a timer it still has once this binding ends could
+                # never be listed or cancelled again. After the run there are none; an unload mid-run can leave one.
+                stack.callback(registry.cancel_all, all_conversations=True)
             self._binding = stack.enter_context(
                 bind_timer_run(
                     registry,
@@ -166,15 +170,22 @@ class Timers(AbstractCapability[AgentDepsT]):
             self._bound = stack.pop_all()
 
     async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Unbind the run, returning its unacknowledged wake-ups to the registry's pending queue."""
+        """Unbind the run, returning its unacknowledged wake-ups to the registry's pending queue.
+
+        That's at the run's end, or earlier when the capability is unloaded: then the run stops waiting for this
+        binding's timers, and a run-local registry's timers are cancelled.
+        """
         bound, self._bound = self._bound, None
         assert bound is not None, '`on_deactivate` only follows an `on_activate` that returned'
         bound.close()
 
     def _unbind(self) -> None:
+        # At the run's end its in-flight timer work has already settled. An unload mid-run stops waiting for what's
+        # left, as a pause does: unsubscribed, external timer work would never settle and keep the run waiting.
         self._binding = None
-        for unsubscribe in self._draining.values():
+        for work, unsubscribe in self._draining.items():
             unsubscribe()
+            work.cancel()
         self._draining.clear()
 
     async def after_node_run(
