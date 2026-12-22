@@ -20,6 +20,7 @@ import anyio.lowlevel
 import pytest
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
+from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityState,
@@ -28,7 +29,6 @@ from pydantic_ai.capabilities import (
     ValidatedToolArgs,
     WrapperCapability,
 )
-from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
