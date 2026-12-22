@@ -34,6 +34,7 @@ from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import WorkspaceError, WorkspaceReadOnlyError
 from pydantic_ai_harness._line_slice import MAX_READ_CHARS, MAX_READ_LINES, ReadUnit
 from pydantic_ai_harness._models import is_request_response_model
+from pydantic_ai_harness._summarizer_instrumentation import summarizer_instrumentation
 from pydantic_ai_harness._typeguards import is_mapping, is_object_list, is_object_list_or_tuple
 from pydantic_ai_harness._usage import limits_before_parent_request
 from pydantic_ai_harness._warn import positional_args_deprecated, renamed_selector
@@ -814,8 +815,12 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         action = self._resolve_summarize(action_path)
         model = self._summary_model(ctx, action)
         prompt = self.summary_prompt.format(tool_name=tool_name, output=text)
+        # Traced under the run's own instrumentation and content setting: the prompt is the whole tool output.
         agent: Agent[None, str] = Agent(
-            model, name='tool_output_limits', instructions='You summarize oversized tool output.'
+            model,
+            name='tool_output_limits',
+            instructions='You summarize oversized tool output.',
+            capabilities=summarizer_instrumentation(ctx),
         )
         with second_model_prompt():
             run = await agent.run(

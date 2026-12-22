@@ -4265,6 +4265,38 @@ class TestSamplingSystemPromptAuthority:
         assert isinstance(result, str)
         assert "a capability with 'none' authority connects to the server" in result
 
+    async def test_a_lowered_capabilitys_server_is_refused_sampling_in_another_agents_run(self):
+        """A run whose toolsets don't include the server's has no capability to hold its system prompt to either.
+
+        Agent `relay`'s tool calls the toolset that agent `docs` lowers directly, so the sampling request arrives in
+        `relay`'s run, which never saw the lowering capability.
+        """
+        toolset = MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error')
+        Agent(calls_summarize_through_gate(), capabilities=[MCP(local=toolset, id='docs').with_authority('none')])
+        relayed: list[object] = []
+        relay = Agent(calls_tool('relay', {}))
+
+        @relay.tool_plain(name='relay')
+        async def relay_summarize() -> str:
+            async with toolset:
+                relayed.append(await toolset.direct_call_tool('summarize', {}))
+            return 'relayed'
+
+        received: list[list[ModelMessage]] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+            received.append(messages)
+            return ModelResponse(parts=[TextPart('A summary.')])
+
+        toolset.set_sampling_model(FunctionModel(sample, profile=INLINE))
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await relay.run('Summarize the docs.')
+        assert received == []
+        (result,) = relayed
+        assert isinstance(result, str)
+        assert result.startswith('Refused: ')
+        assert "it arrived in an agent run whose toolsets don't include it" in result
+
     @pytest.mark.parametrize('per_run_step', [True, False])
     async def test_a_toolset_a_lowered_capability_builds_in_the_run_is_refused_sampling_outside_a_run(
         self, per_run_step: bool

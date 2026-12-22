@@ -24,7 +24,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path, PurePath
 from time import monotonic
-from typing import Generic, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
 from anyio import CancelScope, Lock, get_cancelled_exc_class, move_on_after, to_thread
@@ -162,6 +162,9 @@ from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs, WriteDiff, Wri
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.prompt.interrupts import CancelStage
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+
+if TYPE_CHECKING:
+    from pydantic_ai.models.openai import OpenAIResponsesModelSettings
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
@@ -990,6 +993,15 @@ class ModelDefaults(AbstractCapability[DepsT]):
             return settings_beneath(defaults, own)
 
         return resolve
+
+    async def before_model_request(
+        self, ctx: RunContext[DepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        """Drop the persistent reasoning deadline beside a reasoning effort, which core refuses: the effort wins."""
+        settings = cast('OpenAIResponsesModelSettings', request_context.model_settings or {})
+        if settings.get('openai_reasoning_effort') is None or not settings.get('openai_reasoning_deadline'):
+            return request_context
+        return replace(request_context, model_settings={**settings, 'openai_reasoning_deadline': None})
 
 
 @dataclass
