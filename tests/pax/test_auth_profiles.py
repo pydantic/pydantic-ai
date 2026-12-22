@@ -110,6 +110,7 @@ def test_model_names_split_into_provider_profile_and_name() -> None:
     ],
 )
 def test_same_account_matches_the_written_prefix_compare(left: str, right: str, expected: bool) -> None:
+    """Not a VCR test: it tests local model-identity parsing/matching and makes no provider request."""
     assert same_account(left, right) is expected
 
 

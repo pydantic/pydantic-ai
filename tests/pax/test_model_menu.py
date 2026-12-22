@@ -1,4 +1,7 @@
-"""The `/model` commands and menus, the catalog behind it, and per-model settings."""
+"""The `/model` commands and menus, the catalog behind it, and per-model settings.
+
+Not a VCR test: the menu and store tests in this file drive scripted runners and local storage and make no model request.
+"""
 
 import sqlite3
 import sys
@@ -9,6 +12,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock
 
+import httpx
 import pytest
 from genai_prices.data_snapshot import get_snapshot
 from genai_prices.types import Provider
@@ -23,18 +27,19 @@ from termflow.tui.textinput import TextInputResult
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
 from pydantic_ai.capabilities import Hooks
-from pydantic_ai.models import infer_model
+from pydantic_ai.models import Model, infer_model
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PluginSettings, Settings
+from pydantic_ai_pax.config.credential_store import save_credentials
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import model_catalog
 from pydantic_ai_pax.models.model_catalog import catalog, genai_prices_models, runnable_providers
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm, model_settings_from_json
-from pydantic_ai_pax.models.resolver import _saved_base_url  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus import model_menu
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, Runners
@@ -631,7 +636,7 @@ async def test_delete_model_through_picker_keys(
 def test_model_picker_search_still_accepts_d(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     context, _ = make_context(tmp_path)
     context.store.add_model(name='unused:model')
-    pressed = iter(['/', *'unused:', 'enter', 'enter'])
+    pressed = iter(['/', *'used:', 'enter', 'enter'])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
     result = build_model_picker(context).run()
     assert result.item is not None and result.item.value == 'unused:model'
@@ -738,7 +743,10 @@ async def test_picker_settings_action_opens_the_editor(tmp_path: Path) -> None:
     assert context.store.model_settings('openai:source') == {'max_tokens': 128}
 
 
-def test_duplicate_refuses_a_pooled_copy_and_keeps_the_plain_models_endpoint(tmp_path: Path) -> None:
+async def test_duplicate_refuses_a_pooled_copy_and_keeps_the_plain_models_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: duplicating and resolving against local storage make no model request."""
     context, _ = make_context(tmp_path)
     store = context.store
     store.add_model(name='openai:x', settings={'base_url': 'https://endpoint-a.example/v1'})
@@ -751,8 +759,14 @@ def test_duplicate_refuses_a_pooled_copy_and_keeps_the_plain_models_endpoint(tmp
     assert 'openai@*:x' not in store.models()
     assert store.model_settings('openai@*:x') == {}
     # Every pooled account still resolves the plain model's own endpoint.
-    assert _saved_base_url(store, 'openai@work:x') == 'https://endpoint-a.example/v1'
-    assert _saved_base_url(store, 'openai@side:x') == 'https://endpoint-a.example/v1'
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-test')
+    for account in ('work', 'side'):
+        save_credentials(account=f'openai@{account}', value='{"token": "sk-test"}')
+    resolver = ModelResolver(console=Console(file=StringIO()), plugins=lambda: {}, store=store)
+    for account in ('work', 'side'):
+        built = await resolver.resolve(f'openai@{account}:x')
+        assert isinstance(built, Model)
+        assert httpx.URL(built.base_url or '').host == 'endpoint-a.example'
 
 
 @pytest.mark.parametrize(

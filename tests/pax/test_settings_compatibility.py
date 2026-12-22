@@ -3040,6 +3040,7 @@ async def test_saved_report_stale_files_loads_in_builds_with_and_without_the_fea
 
 
 def test_legacy_model_label_edits_preserve_saved_overrides(tmp_path: Path) -> None:
+    """Not a VCR test: settings persistence and validation make no model request."""
     path = tmp_path / 'config.db'
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute('CREATE TABLE models (name TEXT PRIMARY KEY)')
@@ -3086,6 +3087,7 @@ def test_legacy_model_label_edits_preserve_saved_overrides(tmp_path: Path) -> No
 def test_settings_store_creates_owner_only_directory_and_database(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Not a VCR test: settings persistence and validation make no model request."""
     path = tmp_path / 'nested' / 'pax' / 'config.db'
     real_connect = sqlite3.connect
     checked = False

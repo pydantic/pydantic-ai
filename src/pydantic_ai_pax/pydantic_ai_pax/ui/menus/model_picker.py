@@ -249,12 +249,12 @@ def _picker_details(
             lines += ['Ctrl+E changes its models, Ctrl+R renames it.', '', deletion]
             return '\n'.join(lines) + cooldown_note
         copy_hint = '' if is_pooled(item.value) else '\nCtrl+Y copies its settings to a new model.'
-        return f'{item.label}{cooldown_note}\n\nEnter selects this model\nfor the next prompt.\n\nCtrl+E opens /model settings.\nCtrl+R changes its display label.{copy_hint}\n\n{deletion}'
+        return f'{item.label}{cooldown_note}\n\nEnter selects this model for the next prompt.\n\nCtrl+E opens /model settings.\nCtrl+R changes its display label.{copy_hint}\n\n{deletion}'
     if item.value is ModelPickerAction.NEW_CHAIN:
         return 'Create a fallback chain: models tried in order, each taking over when the one before it fails.'
     if item.value is ModelPickerAction.DECISION:
         return 'Pick the decision model that smart_search, relevance compaction, and system_one use, or turn it off.'
-    return 'Browse providers or add a custom\nmodel by its provider model ID.'
+    return 'Browse providers or add a custom model by its provider model ID.'
 
 
 def _chain_action(context: CommandContext, value: object, runners: Runners) -> ChainChange | None:

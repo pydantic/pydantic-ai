@@ -959,7 +959,10 @@ async def test_a_task_prompt_runs_as_its_session(tmp_path: Path, monkeypatch: py
 
 async def test_live_runtimes_wire_each_contexts_model_contexts_to_the_others(tmp_path: Path) -> None:
     """`LiveRuntimes.add` is the only production wiring of `model_contexts`: alone it is empty,
-    with a second shell each context sees only the other's."""
+    with a second shell each context sees only the other's.
+
+    Not a VCR test: it drives in-process `LiveRuntimes` wiring with no model request.
+    """
     fleet = Fleet(tmp_path, builtin=())
     first = fleet.build(fleet.folder('first'))
     fleet.live.add(first)
