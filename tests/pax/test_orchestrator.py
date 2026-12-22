@@ -123,20 +123,25 @@ def repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def prompt_of(messages: Sequence[ModelMessage]) -> str:
-    """The last prompt part, past any note Pax sends before it, such as the one after an interrupt."""
+    """The last prompt part, past any note Pax sends before it, such as the one after an interrupt.
+
+    Framework frames after it, such as the ones loading plan mode adds, are skipped.
+    """
     return next(
         part.content
         for message in reversed(messages)
         if isinstance(message, ModelRequest)
         for part in reversed(message.parts)
-        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str) and not part.content.startswith('<system>')
     )
 
 
 def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     """The workspace's model: answers, asks a question, blocks in a tool, or fails, as the prompt says."""
     last = messages[-1]
-    if isinstance(last, ModelRequest) and not any(isinstance(part, UserPromptPart) for part in last.parts):
+    if isinstance(last, ModelRequest) and not any(
+        isinstance(part, UserPromptPart) and not str(part.content).startswith('<system>') for part in last.parts
+    ):
         return ModelResponse(parts=[TextPart('Done after the tool.')])
     prompt = prompt_of(messages)
     if 'ask' in prompt:
