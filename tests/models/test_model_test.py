@@ -49,7 +49,6 @@ from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ToolAvailabilityDeltaPart
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.test import (
-    _RECURSIVE_REF,  # pyright: ignore[reportPrivateUsage]
     TestModel,
     _chars,  # pyright: ignore[reportPrivateUsage]
     _JsonSchemaTestData,  # pyright: ignore[reportPrivateUsage]
@@ -1667,12 +1666,57 @@ def test_recursive_schema_union():
     assert result.output == _RecursiveSchemaBranch(name='a', child=_RecursiveSchemaLeaf(name='a'))
 
 
+class _RecursiveDiscriminatedLeaf(BaseModel):
+    kind: Literal['leaf'] = 'leaf'
+    name: str
+
+
+class _RecursiveDiscriminatedBranch(BaseModel):
+    kind: Literal['branch'] = 'branch'
+    child: Annotated[_RecursiveDiscriminatedBranch | _RecursiveDiscriminatedLeaf, Field(discriminator='kind')]
+
+
+class _RecursiveDiscriminatedRoot(BaseModel):
+    node: Annotated[_RecursiveDiscriminatedBranch | _RecursiveDiscriminatedLeaf, Field(discriminator='kind')]
+
+
+def test_recursive_discriminated_union_schema():
+    result = Agent(TestModel(), output_type=_RecursiveDiscriminatedRoot).run_sync('hello')
+
+    assert result.output == _RecursiveDiscriminatedRoot(
+        node=_RecursiveDiscriminatedBranch(
+            child=_RecursiveDiscriminatedLeaf(name='a'),
+        )
+    )
+
+
+class _RecursiveRequiredSelf(BaseModel):
+    a: _RecursiveRequiredSelf
+
+
+class _RecursiveAnyOfFallback(BaseModel):
+    x: _RecursiveRequiredSelf | str
+
+
+def test_recursive_schema_any_of_fallback_when_required_key_is_unproductive():
+    result = Agent(TestModel(), output_type=_RecursiveAnyOfFallback).run_sync('hello')
+
+    assert result.output == _RecursiveAnyOfFallback(x='a')
+
+
+def test_recursive_schema_generation_step_budget():
+    defs = {f'D{i}': {'anyOf': [{'$ref': f'#/$defs/D{(i + 1) % 14}'} for _ in range(3)]} for i in range(14)}
+    with pytest.raises(UserError, match='within 10000 steps'):
+        _JsonSchemaTestData({'$defs': defs, '$ref': '#/$defs/D0'}).generate()
+
+
 def test_recursive_schema_generation_stops_at_unproductive_branches():
     recursive_any_of: JsonSchema = {
         '$defs': {'Node': {'anyOf': [{'$ref': '#/$defs/Node'}]}},
         '$ref': '#/$defs/Node',
     }
-    assert _JsonSchemaTestData(recursive_any_of).generate() is _RECURSIVE_REF
+    with pytest.raises(UserError, match='no finite instance'):
+        _JsonSchemaTestData(recursive_any_of).generate()
 
     recursive_min_properties: JsonSchema = {
         '$defs': {
