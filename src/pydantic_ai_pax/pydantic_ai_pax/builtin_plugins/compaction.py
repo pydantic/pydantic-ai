@@ -73,7 +73,7 @@ from pydantic_ai_harness.compaction._fallback_window import (
 )
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotStore
 from pydantic_ai_harness.work_log import FileWorkLogStore, InMemoryWorkLogStore, WorkLog
-from pydantic_ai_pax.builtin_plugins.coder_recall import conversation_source, search_index
+from pydantic_ai_pax.builtin_plugins.coder_recall import conversation_source
 from pydantic_ai_pax.builtin_plugins.work_logs import WORK_LOGS, SessionWorkLogStore, tasks_folder
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.models.decision_model import decision_model
@@ -726,10 +726,6 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             # Owner-only before a task's folder is made inside it, as `mkdir` leaves the parents it makes open.
             await anyio.to_thread.run_sync(partial(folder.mkdir, mode=0o700, parents=True, exist_ok=True))
         await self._inherit_work_log()
-        if self.settings.search_history and (index := search_index(self.host.conversation.step_store)) is not None:
-            # `search_history` scans the conversation's steps until the index is built, which `coder` builds only
-            # with its own `conversation_search` on; the session's plugins share one build, stopped by the last.
-            index.start(self)
 
     def _tasks_folder(self, conversation_id: str) -> Path | None:
         """The folder of the work logs of the tasks a conversation started, beside its own log."""
@@ -759,8 +755,6 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         self.host.status.context_window = None
         self.host.status.context_alert = False
         await self._models.aclose()
-        if (index := search_index(self.host.conversation.step_store)) is not None:
-            await index.stop(self)
 
     async def _compact_natively(self, before: list[ModelMessage], model: Model | str) -> str | None:
         """`/compact` with the provider's compaction, or `None` to leave it to the chain.
