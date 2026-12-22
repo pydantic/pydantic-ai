@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Awaitable, Callable
-from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
-from pydantic_ai.capabilities import AbstractCapability, on_event
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, on_event
 from pydantic_ai.messages import AgentStreamEvent, CompactionEndEvent, ModelMessage
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._warn import HarnessDeprecationWarning, positional_args_deprecated
@@ -52,10 +51,12 @@ class ContextUsage:
         return self.used_tokens / self.window_tokens
 
 
-_parameters: ContextVar[ModelRequestParameters | None] = ContextVar(
-    'pydantic_ai_harness.compaction.report_context_usage.parameters', default=None
-)
-"""The parameters of the request last measured, for the reading after it's compacted: its tool definitions count."""
+@dataclass
+class _LastMeasured:
+    """What a run's last reading measured, for the reading after the history is compacted."""
+
+    parameters: ModelRequestParameters | None = None
+    """The parameters of the request last measured: its tool definitions count."""
 
 
 @positional_args_deprecated('on_usage', 'context_window', 'fallback_context_window', 'tokenizer')
@@ -117,6 +118,11 @@ class ReportContextUsage(AbstractCapability[AgentDepsT]):
     reading taken when a compaction runs is the size that triggered it, until the next request.
     """
 
+    # Only `before_model_request` and the `CompactionEndEvent` listener read and change it, in the run's own
+    # code, which a durable engine replays, so the default `tool_access='refuse'` keeps it out of every durable
+    # unit's payload.
+    _last_measured: ClassVar[CapabilityState[_LastMeasured]] = CapabilityState(_LastMeasured)
+
     def __post_init__(self) -> None:
         if self.on_usage is not None:
             warnings.warn(
@@ -175,7 +181,7 @@ class ReportContextUsage(AbstractCapability[AgentDepsT]):
     ) -> ModelRequestContext:
         """Measure the pending history, emit it, and invoke the compatibility callback."""
         if self.measure_after_compaction:
-            _parameters.set(request_context.model_request_parameters)
+            self._last_measured(ctx).parameters = request_context.model_request_parameters
         await self._report(ctx, self._measure(ctx, request_context))
         return request_context
 
@@ -191,4 +197,5 @@ class ReportContextUsage(AbstractCapability[AgentDepsT]):
     @on_event(CompactionEndEvent)
     async def _after_compaction(self, ctx: RunContext[AgentDepsT], event: CompactionEndEvent) -> None:
         """Measure the compacted history, which replaces the reading taken before it was compacted."""
-        await self._report(ctx, self._reading(list(ctx.messages), ctx.model, _parameters.get()))
+        parameters = self._last_measured(ctx).parameters
+        await self._report(ctx, self._reading(list(ctx.messages), ctx.model, parameters))
