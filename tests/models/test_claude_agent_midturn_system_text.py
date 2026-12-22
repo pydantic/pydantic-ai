@@ -12,7 +12,7 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import ValidationError
 
-from pydantic_ai import Agent, ModelRetry
+from pydantic_ai import Agent, ModelHTTPError, ModelRetry
 from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.direct import model_request
 from pydantic_ai.messages import (
@@ -405,6 +405,81 @@ async def test_non_hookable_tool_call_with_delta_replays_into_a_new_session():
     replay_user_blocks = second.frames[2]['message']['content']
     assert replay_user_blocks[0]['type'] == 'tool_result'
     assert 'Minute 1' in replay_user_blocks[1]['text']
+
+
+async def test_mixed_hookable_and_non_hookable_tool_batch_replays_into_a_new_session():
+    """A mixed batch with both a Pydantic AI tool and a non-hookable tool call (e.g. disabled `WebSearch`) must not
+    attach `additionalContext` to the hookable call while dropping the other tool's return; it replays instead."""
+    model, fake = claude_agent(
+        FakeResponse(
+            [tool_use('toolu_1', 'get_note', {}), web_search_use('toolu_2', 'weather')],
+            stop_reason='tool_use',
+        ),
+        FakeResponse([text('Done.')]),
+    )
+    called = False
+
+    def clock() -> InstructionPart:
+        return InstructionPart('Minute 1' if called else 'Minute 0', name='clock', on_change='append')
+
+    agent = Agent(
+        model,
+        instructions='Base.',
+        capabilities=[Capability(instructions=[clock], id='clock')],
+        model_settings={'framing_announcement': 'always'},
+    )
+
+    @agent.tool_plain
+    def get_note() -> str:
+        nonlocal called
+        called = True
+        return 'ok'
+
+    @agent.tool_plain(name='WebSearch')
+    def web_search(query: str) -> str:
+        return f'result for {query}'
+
+    result = await agent.run('Check note and weather.')
+
+    assert result.output == 'Done.'
+    first, second = fake.sessions
+    assert (first.tool_results, first.closed, first.post_tool_context) == ([], True, [])
+    replay_user_blocks = second.frames[2]['message']['content']
+    assert [block['type'] for block in replay_user_blocks] == ['tool_result', 'tool_result', 'text']
+    assert 'Minute 1' in replay_user_blocks[2]['text']
+
+
+async def test_unconsumed_post_tool_context_replay_error_surfaces_cleanly():
+    """If the recovery replay itself fails, the discarded session is not released twice and the error surfaces."""
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'get_note', {})], stop_reason='tool_use'),
+        FakeResponse([text('Stale without delta.')]),
+        FakeResponse(error='server_error', error_text='Overloaded', api_error_status=529),
+    )
+    fake.skip_post_tool_hooks = True
+    called = False
+
+    def clock() -> InstructionPart:
+        return InstructionPart('Minute 1' if called else 'Minute 0', name='clock', on_change='append')
+
+    agent = Agent(
+        model,
+        instructions='Base.',
+        capabilities=[Capability(instructions=[clock], id='clock')],
+        model_settings={'framing_announcement': 'always'},
+    )
+
+    @agent.tool_plain
+    def get_note() -> str:
+        nonlocal called
+        called = True
+        return 'ok'
+
+    with pytest.raises(ModelHTTPError, match='Overloaded') as exc_info:
+        await agent.run('Read note.')
+
+    assert exc_info.value.status_code == 529
+    assert all(session.closed for session in fake.sessions)
 
 
 async def test_anthropic_custom_headers_cannot_forge_midturn_system_text_count(monkeypatch: pytest.MonkeyPatch):

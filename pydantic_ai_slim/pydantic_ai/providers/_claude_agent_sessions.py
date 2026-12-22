@@ -732,7 +732,7 @@ class _Session:
             len(results) + len(extra) != len(blocks)
             or set(results) != set(self.awaiting_results)
             or len(extra) != midturn_system_text_count
-            or (extra and not hookable)
+            or (extra and set(results) != hookable)
         ):
             return False
         additional_context = '\n'.join(str(block.get('text', '')) for block in extra) if extra else None
@@ -1114,7 +1114,7 @@ class ClaudeCodeSessions:
         return session if reused else None
 
     async def open(
-        self, conversation_id: str | None, request: _MessagesRequest, *, midturn_system_text_count: int = 0
+        self, conversation_id: str | None, request: _MessagesRequest, *, midturn_system_text_count: int
     ) -> tuple[_Session, bool]:
         """A session that has just been sent the request. Returns it, and whether it's kept after the response."""
         session = await self._reusable(conversation_id, request, midturn_system_text_count=midturn_system_text_count)
@@ -1407,6 +1407,7 @@ class ClaudeCodeTransport(httpx2.AsyncBaseTransport):
         session, kept = await self.sessions.open(
             conversation_id, body, midturn_system_text_count=midturn_system_text_count
         )
+        needs_replay = False
         try:
             try:
                 first, error = await _first_events(session)
@@ -1419,14 +1420,18 @@ class ClaudeCodeTransport(httpx2.AsyncBaseTransport):
             if session.pending_additional_context is not None:
                 # The post-tool hook never consumed the pending context (for example, a hook timeout or an older
                 # Claude Code binary without `PostToolUseFailure`). Discard this response before streaming it and
-                # replay into a fresh session so the instruction is never silently dropped.
+                # replay into a fresh session outside this `try` block so a replay failure cannot double-release.
+                # (`drop_unpaired_native_tool_calls` strips unpaired external/web-search calls whenever text accompanies
+                # `tool_result`, so `session.pending_results` is empty here.)
+                needs_replay = True
                 session.broken = True
                 await self.sessions.release(session, kept=kept)
-                return await self._start_turn(conversation_id, body, midturn_system_text_count=0)
         except BaseException:
             session.broken = True
             await self.sessions.release(session, kept=kept)
             raise
+        if needs_replay:
+            return await self._start_turn(conversation_id, body, midturn_system_text_count=0)
         return session, kept, first
 
 
