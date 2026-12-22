@@ -86,7 +86,7 @@ def validate_model_response(response: _messages.ModelResponse | None) -> _messag
     """Return `response`, raising `UserError` when a model-request hook returned `None` instead of one."""
     if response is None:
         raise UserError(
-            'A `wrap_model_request` or `after_model_request` hook returned None instead of a `ModelResponse`. '
+            'A `wrap_model_request` or `after_model_request` hook returned `None` instead of a `ModelResponse`. '
             'Return a `ModelResponse`.'
         )
     return response
@@ -96,7 +96,7 @@ def validate_before_model_request_context(request_context: ModelRequestContext |
     """Return `request_context`, raising `UserError` when a `before_model_request` hook returned `None`."""
     if request_context is None:
         raise UserError(
-            'A `before_model_request` hook returned None instead of a `ModelRequestContext`. '
+            'A `before_model_request` hook returned `None` instead of a `ModelRequestContext`. '
             'Return a `ModelRequestContext`.'
         )
     return request_context

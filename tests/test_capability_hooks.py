@@ -456,7 +456,7 @@ class TestModelRequestHooks:
         with pytest.raises(UserError) as exc_info:
             await agent.run('hello')
         assert str(exc_info.value) == (
-            'A `before_model_request` hook returned None instead of a `ModelRequestContext`. '
+            'A `before_model_request` hook returned `None` instead of a `ModelRequestContext`. '
             'Return a `ModelRequestContext`.'
         )
 
@@ -495,7 +495,7 @@ class TestModelRequestHooks:
         with pytest.raises(UserError) as exc_info:
             await agent.run('hello')
         assert str(exc_info.value) == (
-            'A `wrap_model_request` or `after_model_request` hook returned None instead of a `ModelResponse`. '
+            'A `wrap_model_request` or `after_model_request` hook returned `None` instead of a `ModelResponse`. '
             'Return a `ModelResponse`.'
         )
 
@@ -528,6 +528,36 @@ class TestModelRequestHooks:
         assert seen == [None]
         assert result.output == 'replaced'
 
+    @pytest.mark.parametrize('instrumented', [False, True])
+    async def test_outer_wrap_replacing_after_model_request_none_still_completes(self, instrumented: bool):
+        class OuterWrapReplacesCap(AbstractCapability[Any]):
+            async def wrap_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                handler: Any,
+            ) -> ModelResponse:
+                await handler(request_context)
+                return make_text_response('outer')
+
+        class ReturnNoneCap(AbstractCapability[Any]):
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                return None  # pyright: ignore[reportReturnType]
+
+        agent = Agent(
+            FunctionModel(simple_model_function),
+            capabilities=[OuterWrapReplacesCap(), ReturnNoneCap(), *([Instrumentation()] if instrumented else [])],
+        )
+        result = await agent.run('hello')
+        assert result.output == 'outer'
+
     async def test_after_model_request_returning_none_raises_user_error_in_run_stream(self):
         class ReturnNoneCap(AbstractCapability[Any]):
             async def after_model_request(
@@ -547,7 +577,7 @@ class TestModelRequestHooks:
             async with agent.run_stream('hello') as stream:
                 await stream.get_output()
         assert str(exc_info.value) == (
-            'A `wrap_model_request` or `after_model_request` hook returned None instead of a `ModelResponse`. '
+            'A `wrap_model_request` or `after_model_request` hook returned `None` instead of a `ModelResponse`. '
             'Return a `ModelResponse`.'
         )
 
@@ -580,7 +610,7 @@ class TestModelRequestHooks:
             else:
                 await agent.run('hello')
         assert str(exc_info.value) == (
-            'A `wrap_model_request` or `after_model_request` hook returned None instead of a `ModelResponse`. '
+            'A `wrap_model_request` or `after_model_request` hook returned `None` instead of a `ModelResponse`. '
             'Return a `ModelResponse`.'
         )
 
