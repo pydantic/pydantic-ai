@@ -204,6 +204,39 @@ async def test_anthropic_schema_enforcement_failed_output_is_retried(allow_model
     assert first.parts == []
 
 
+async def test_anthropic_schema_enforcement_failed_retries_when_output_allows_none(allow_model_requests: None):
+    """A discarded `schema_enforcement_failed` response is retried even when the output type allows `None`.
+
+    The model tried to produce the output and failed the schema, so the empty discarded response is an
+    error to retry, not a valid `None` result.
+    """
+
+    class Answer(BaseModel):
+        x: int
+
+    failed = BetaMessage.model_construct(
+        id='msg_schema_failed',
+        content=[BetaTextBlock(text='{"x": }', type='text')],
+        model='claude-opus-5-6',
+        role='assistant',
+        stop_reason='schema_enforcement_failed',
+        stop_sequence=None,
+        type='message',
+        usage=BetaUsage(input_tokens=8, output_tokens=0),
+    )
+    valid = completion_message(
+        [BetaTextBlock(text='{"result": {"kind": "Answer", "data": {"x": 1}}}', type='text')],
+        BetaUsage(input_tokens=8, output_tokens=10),
+    )
+    mock_client = MockAnthropic.create_mock([failed, valid])
+    m = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(anthropic_client=mock_client))
+    agent = Agent(m, output_type=Answer | None)
+
+    result = await agent.run('give me an x')
+
+    assert result.output == Answer(x=1)
+
+
 async def test_anthropic_schema_enforcement_failed_tool_call_is_not_executed(allow_model_requests: None):
     """A non-structured run never runs the failed response's tool calls: the discarded response retries.
 

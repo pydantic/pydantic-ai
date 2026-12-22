@@ -7552,6 +7552,11 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             message = _content_filter.content_filter_message(self.model_response.provider_details)
             raise exceptions.ContentFilterError(message, body=body)
 
+        # An error finish is not a nothing-to-say response: the model tried and failed, so the
+        # empty response is retried even when the output type allows `None`.
+        if self.model_response.finish_reason == 'error':
+            return None
+
         # If the output type allows `None`, a response with no text output is a valid result:
         # it signals that the model has nothing to say. Some models emit only thinking after
         # completing the task via a tool call, and forcing a retry just makes them produce
