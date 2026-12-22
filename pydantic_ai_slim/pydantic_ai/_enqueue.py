@@ -1276,8 +1276,13 @@ def _deliver_into_request(
 def hold_feedback(error: ModelRetry, held: tuple[str, Authority]) -> None:
     """Mark retry feedback a capability below `'operator'` wrote, so it reaches the model with that authority.
 
-    Only for one it raised or changed: one that hands on an inner capability's unchanged keeps that one's mark.
+    Only for one it raised or changed: one that hands on an inner capability's unchanged keeps that one's mark. A mark
+    with less authority is kept too, such as a lowered child's inside a wrapper lowered less, which holds what passes
+    through it: holding never raises a retry's authority.
     """
+    marked = error._pydantic_ai_held_to  # pyright: ignore[reportPrivateUsage]
+    if marked is not None and _lower_authority(marked[1], held[1]) != held[1]:
+        return
     error._pydantic_ai_held_to = held  # pyright: ignore[reportPrivateUsage]
 
 
