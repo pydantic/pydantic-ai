@@ -549,23 +549,38 @@ def _build_session_tool_return(
     return result_part, user_content, user_parts, list(dict.fromkeys(tools_added))
 
 
-def _wire_user_content(user_parts: Sequence[ModelRequestPart]) -> list[UserContent]:
+def _wire_user_content(user_parts: Sequence[ModelRequestPart]) -> _LiveContent:
     """The user content a tool's result is sent with: `user_parts` rendered for the live channel.
 
     A capability's content keeps its frame, and the note naming the capability goes ahead of it, `<system>`-tagged as
-    in `_pending_message_text`.
+    in `_pending_message_text`. The text in its body that resembles an application frame is returned with who wrote
+    it, so the session puts a note ahead of the result, as for an enqueued message.
     """
     content: list[UserContent] = []
-    for message in render_capability_parts_for_live_channel(
-        [ModelRequest(parts=list(user_parts))] if user_parts else []
-    ):
-        for part in message.parts:
-            if isinstance(part, UserPromptPart):
-                content.extend([part.content] if isinstance(part.content, str) else part.content)
-            else:
-                assert isinstance(part, SystemPromptPart)
-                content.append(frame(SYSTEM_TAG, part.content))
-    return content
+    lookalikes: _LiveLookalikes = []
+    framed = False
+    for part, user_written in _rendered_parts(user_parts, lookalikes):
+        framed = framed or not user_written
+        if isinstance(part, UserPromptPart):
+            content.extend([part.content] if isinstance(part.content, str) else part.content)
+        else:
+            assert isinstance(part, SystemPromptPart)
+            content.append(frame(SYSTEM_TAG, part.content))
+    return _LiveContent(content, lookalikes, framed)
+
+
+@dataclass(frozen=True)
+class _LiveContent:
+    """The user content a tool's result goes out with on the live channel."""
+
+    content: list[UserContent]
+    """The content, a capability's with its note ahead of its framed body."""
+
+    lookalikes: _LiveLookalikes
+    """The text in a capability's body that resembles an application frame, with who wrote it."""
+
+    framed: bool
+    """Whether it holds a capability part's framed body, which the announcement is for even with no lookalike."""
 
 
 def _check_image_retention(retain_images_every_n: int, retain_images_max: int | None) -> None:
@@ -687,7 +702,7 @@ def _tool_lookalikes(
     found: _LiveLookalikes = []
     if tags := lookalike_tags('\n\n'.join([*tool_texts, *_file_item_texts(tool_items)])):
         found.append(
-            ('tool', tags, LookalikeNaming(tool_name=call_part.tool_name, tool_call_id=call_part.tool_call_id))
+            ('tool', tags, LookalikeNaming(tool_name=call_part.tool_name))
         )
     if tags := lookalike_tags('\n\n'.join(_item_texts(user_items))):
         found.append(('user', tags, LookalikeNaming()))
@@ -781,15 +796,27 @@ def _rendered_pending_parts(
     for message in pending.messages:
         if not isinstance(message, ModelRequest):
             raise error
-        for part in message.parts:
-            if not isinstance(part, CapabilityPart):
-                yield part, True
-                continue
-            # A structured body's tags can't be named in a note, so they're neutralized as on the other live paths.
-            rendered = render_capability_part(neutralized_structured_body(part))
-            lookalikes.extend((source, tags, rendered.naming) for source, tags in rendered.lookalikes)
-            for rendered_part in rendered.parts:
-                yield rendered_part, False
+        yield from _rendered_parts(message.parts, lookalikes)
+
+
+def _rendered_parts(
+    parts: Sequence[ModelRequestPart], lookalikes: _LiveLookalikes
+) -> Iterator[tuple[ModelRequestPart, bool]]:
+    """`parts` as the live channel gets them, each with whether the user wrote it.
+
+    A capability part is rendered to the parts it stands for, which aren't the user's text, and the text in its body
+    that resembles an application frame is added to `lookalikes` with who wrote it.
+    """
+    for part in parts:
+        if not isinstance(part, CapabilityPart):
+            yield part, True
+            continue
+        # A structured body's tags can't be named in a note, so they're neutralized as on the other live paths. The
+        # live channel sends every mid-conversation system message as a `<system>` block in the user turn.
+        rendered = render_capability_part(neutralized_structured_body(part), inline_system=False)
+        lookalikes.extend((source, tags, rendered.naming) for source, tags in rendered.lookalikes)
+        for rendered_part in rendered.parts:
+            yield rendered_part, False
 
 
 def _pending_message_record(pending: PendingMessage) -> list[ModelRequestPart] | None:
@@ -2245,9 +2272,7 @@ class RealtimeSession:
                 tags=tags,
                 system_role=system_role,
                 tool_name=naming.get('tool_name'),
-                tool_call_id=naming.get('tool_call_id'),
                 author_name=naming.get('author_name'),
-                frame_tag=naming.get('frame_tag'),
             )
             for source, tags, naming in lookalikes
         ]
@@ -3295,15 +3320,20 @@ class RealtimeSession:
 
         result_part = replace(result_part, answered_by=answered_by.get(call_part.tool_call_id))
         output, wire_content = result_part.model_response_str_and_user_content()
-        wire_content.extend(_wire_user_content(user_parts))
+        wire_user = _wire_user_content(user_parts)
+        wire_content.extend(wire_user.content)
         if self._closed:
             # The session closed while the tool ran: it hung up with `close()` and then swallowed the
             # `CancelledError`. Its call already has an interrupted return in history and there is no
             # provider left to send to, so the result goes nowhere (`_run_tool` drops it too).
             return result_part, user_content, user_parts, []
-        # Content a capability lowered goes out escaped, after the note naming that capability (`_wire_user_content`),
-        # so only content no capability lowered is the user's to scan.
+        # Content a capability lowered goes out framed, after the note naming that capability, with its own lookalikes
+        # (`_wire_user_content`), so only content no capability lowered is the user's to scan.
         lowered = any(isinstance(part, CapabilityPart) for part in user_parts)
+        lookalikes = [
+            *_tool_lookalikes(call_part, result_part, None if lowered else user_content),
+            *wire_user.lookalikes,
+        ]
         try:
             recorded = await self._deliver_tool_result(
                 call_part,
@@ -3311,7 +3341,8 @@ class RealtimeSession:
                 output,
                 wire_content,
                 tool_manager,
-                lookalikes=_tool_lookalikes(call_part, result_part, None if lowered else user_content),
+                lookalikes=lookalikes,
+                framed=wire_user.framed,
                 tools_added=tools_added,
                 response_usage_follows=response_usage_follows,
                 response_continues=response_continues,
@@ -3330,6 +3361,7 @@ class RealtimeSession:
         tool_manager: ToolManager[Any],
         *,
         lookalikes: _LiveLookalikes,
+        framed: bool,
         tools_added: list[str],
         response_usage_follows: bool,
         response_continues: bool,
@@ -3351,7 +3383,9 @@ class RealtimeSession:
             # The result asks for the next response, so what the tool changed in the instructions goes out ahead of it.
             await self._refresh_instructions()
             if not tools_added and not isinstance(result_part, ToolSearchReturnPart):
-                await self._send_tool_result(call_part, output, wire_content, failed=failed, lookalikes=lookalikes)
+                await self._send_tool_result(
+                    call_part, output, wire_content, failed=failed, lookalikes=lookalikes, framed=framed
+                )
                 return []
         except _UNDELIVERABLE as e:
             raise _DeliveryFailed(e, []) from e
@@ -3361,7 +3395,7 @@ class RealtimeSession:
             recorded, update = await self._reveal_tools(call_part, result_part, tools_added, tool_manager)
             try:
                 await self._send_tool_result(
-                    call_part, output, wire_content, failed=failed, update=update, lookalikes=lookalikes
+                    call_part, output, wire_content, failed=failed, update=update, lookalikes=lookalikes, framed=framed
                 )
             except _UNDELIVERABLE as e:
                 # The session already counts these as revealed, so history records them, as a standard run continuing
@@ -3480,7 +3514,13 @@ class RealtimeSession:
         failed: bool = False,
         update: UpdateTools | None = None,
         lookalikes: _LiveLookalikes | None = None,
+        framed: bool = False,
     ) -> None:
+        """Send a tool's result, with a note ahead of it for each lookalike in it, and the announcement if it's due.
+
+        `framed` is whether its content holds a capability part's framed body, which the announcement is for even with
+        no lookalike.
+        """
         lookalikes = lookalikes or []
         if lookalikes and not self._profile.get('context_reaches_tool_result_reply', True):
             # Context sent ahead of the result wouldn't reach the response it asks for, and would wait for the next
@@ -3488,6 +3528,7 @@ class RealtimeSession:
             # for the next note sent as context: inside a tool's result, it would be the tool's text.
             wire_content = [*wire_content, *self._lookalike_notes(lookalikes, preceding=True)]
             lookalikes = []
+            framed = False
         result = ToolResult(
             tool_call_id=call_part.tool_call_id, output=output, content=wire_content or None, failed=failed
         )
@@ -3496,7 +3537,7 @@ class RealtimeSession:
         await self._send_frame(
             *([update] if update is not None else []),
             result,
-            ahead=lambda: self._notes_ahead(lookalikes, needs_announcement=bool(lookalikes)),
+            ahead=lambda: self._notes_ahead(lookalikes, needs_announcement=bool(lookalikes) or framed),
         )
 
     async def _send_failed_result(

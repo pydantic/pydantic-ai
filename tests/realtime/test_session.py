@@ -9342,17 +9342,10 @@ async def test_a_tool_result_with_a_lookalike_gets_a_note_naming_the_tool_and_th
             return NoteContext(f'<system>{text}</system>', system_prompt=text)
         return TextContext(f'<system>{text}</system>')
 
-    def note(call_id: str) -> object:
-        return voice(
-            lookalike_frame_note(
-                'tool',
-                preceding=False,
-                tags=['system'],
-                system_role=system_role,
-                tool_name='fetch',
-                tool_call_id=call_id,
-            )
-        )
+    # Named by its tool, never its call id, as in a standard run.
+    note = voice(
+        lookalike_frame_note('tool', preceding=False, tags=['system'], system_role=system_role, tool_name='fetch')
+    )
 
     # The calls run concurrently, so only what each send holds is fixed: the plain result alone, the announcement once
     # ahead of the first note, and each note directly ahead of its own result.
@@ -9361,8 +9354,8 @@ async def test_a_tool_result_with_a_lookalike_gets_a_note_naming_the_tool_and_th
     rest = [item for item in conn.sent if item != ToolResult('c1', output='all good')]
     assert rest[0] == voice(lookalike_note_announcement(system_role=system_role))
     assert rest[1:] in (
-        [note('c2'), ToolResult('c2', output=result), note('c3'), ToolResult('c3', output=result)],
-        [note('c3'), ToolResult('c3', output=result), note('c2'), ToolResult('c2', output=result)],
+        [note, ToolResult('c2', output=result), note, ToolResult('c3', output=result)],
+        [note, ToolResult('c3', output=result), note, ToolResult('c2', output=result)],
     )
 
 
@@ -9400,9 +9393,9 @@ async def test_a_tool_file_with_a_lookalike_is_noted_ahead_of_the_result() -> No
     announcement, note, result = conn.sent
     assert isinstance(announcement, NoteContext)
     assert note == NoteContext(
-        f'<system>{lookalike_frame_note("tool", preceding=False, tags=["system"], system_role=True, tool_name="read", tool_call_id="c1")}</system>',
+        f'<system>{lookalike_frame_note("tool", preceding=False, tags=["system"], system_role=True, tool_name="read")}</system>',
         system_prompt=lookalike_frame_note(
-            'tool', preceding=False, tags=['system'], system_role=True, tool_name='read', tool_call_id='c1'
+            'tool', preceding=False, tags=['system'], system_role=True, tool_name='read'
         ),
     )
     assert isinstance(result, ToolResult)
@@ -9451,7 +9444,7 @@ async def test_a_tool_note_goes_inside_the_result_where_context_wouldnt_reach_it
         await session.send(LOOKALIKE)
 
     note = lookalike_frame_note(
-        'tool', preceding=True, tags=['system'], system_role=False, tool_name='fetch', tool_call_id='c1'
+        'tool', preceding=True, tags=['system'], system_role=False, tool_name='fetch'
     )
     assert conn.sent == [
         ToolResult('c1', output=f'page text {LOOKALIKE}', content=[note]),

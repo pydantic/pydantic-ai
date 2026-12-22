@@ -213,7 +213,6 @@ async def test_a_tool_result_that_looks_like_a_frame_is_noted_where_its_reply_se
             tags=['system'],
             system_role=case.system_role,
             tool_name='get_weather',
-            tool_call_id=call.tool_call_id,
         )
         assert case.sent(cassette) == [question, ('tool_result', f'{result}\n\n{note}')]
     else:
@@ -223,7 +222,6 @@ async def test_a_tool_result_that_looks_like_a_frame_is_noted_where_its_reply_se
             tags=['system'],
             system_role=case.system_role,
             tool_name='get_weather',
-            tool_call_id=call.tool_call_id,
         )
         assert case.sent(cassette) == [
             question,
