@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Not a compatibility impact: `ReportStaleFiles` drops its `before_run` override, which only refused durable execution, and refuses it through `durable_unsupported_reason` instead (#19408). `ReportStaleFiles.before_run` still resolves to the inherited `AbstractCapability.before_run`, with the same signature.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19433"
+}
