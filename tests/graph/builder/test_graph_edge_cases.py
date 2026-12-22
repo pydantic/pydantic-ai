@@ -463,7 +463,7 @@ async def test_decision_branch_invalid_source_raises():
     g = GraphBuilder(state_type=MyState, output_type=str)
 
     @g.step
-    async def choose_option(ctx: StepContext[MyState, None, None]) -> object:
+    async def choose_option(ctx: StepContext[MyState, None, None]) -> list[int]:
         return [1]
 
     @g.step
