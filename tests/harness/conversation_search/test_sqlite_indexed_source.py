@@ -70,6 +70,10 @@ def _reply(content: str) -> ModelResponse:
     return ModelResponse(parts=[TextPart(content=content)])
 
 
+def _secret(value: str) -> StatePart:
+    return StatePart(key='secret', content=value, on_change='rewrite', source=UserSource())
+
+
 def _started(minute: int) -> datetime:
     """Distinct start times, so both stores list runs in the same order."""
     return datetime(2026, 1, 1, 0, minute, tzinfo=UTC)
@@ -285,18 +289,15 @@ class TestSqliteIndexedHistorySource:
     async def test_a_value_a_later_run_replaced_is_not_found(self, tmp_path: Path) -> None:
         """A statement `on_change='rewrite'` replaced in a later run was indexed before that, but isn't shown."""
 
-        def secret(value: str) -> StatePart:
-            return StatePart(key='secret', content=value, on_change='rewrite', source=UserSource())
-
         store = SqliteStepStore(database=tmp_path / 'sessions.db')
-        first = [ModelRequest(parts=[UserPromptPart('the OLD start'), secret('OLDSECRET token')]), _reply('x')]
+        first = [ModelRequest(parts=[UserPromptPart('the OLD start'), _secret('OLDSECRET token')]), _reply('x')]
         await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
         toolset = _toolset(store, context_lines=0)
         # Indexed while it was the current value.
         assert 'OLDSECRET token' in await _search(toolset, 'OLDSECRET')
         later = [
             *first,
-            ModelRequest(parts=[secret('NEWSECRET token'), UserPromptPart('go')]),
+            ModelRequest(parts=[_secret('NEWSECRET token'), UserPromptPart('go')]),
             _reply('y'),
             _user('the token jar'),
         ]
@@ -314,6 +315,49 @@ class TestSqliteIndexedHistorySource:
         # A later run that inherits the current value unchanged repeats it, and the copy doesn't replace it.
         await _seed_run(store, 'r3', [*later, _reply('z')], conversation_id='c1', minute=3)
         assert 'NEWSECRET token' in await _search(toolset, 'NEWSECRET')
+
+    async def test_another_conversations_statement_does_not_replace_a_value(self, tmp_path: Path) -> None:
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        first = [ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')])]
+        other = [ModelRequest(parts=[UserPromptPart('other'), _secret('NEWSECRET token')])]
+        await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
+        await _seed_run(store, 'r2', other, conversation_id='c2', minute=2)
+
+        assert 'OLDSECRET token' in await _search(_toolset(store, context_lines=0), 'OLDSECRET')
+
+    async def test_a_match_left_out_makes_room_for_the_next(self, tmp_path: Path) -> None:
+        """The best match holding only a replaced value doesn't take the place of one `limit` would still return."""
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        first = [ModelRequest(parts=[UserPromptPart('hi'), _secret('token')])]
+        added = ModelRequest(parts=[_secret('other'), UserPromptPart('a token among many more words than that')])
+        later = [*first, added]
+        await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
+        await _seed_run(store, 'r2', later, conversation_id='c1', minute=2)
+
+        [found] = await SqliteIndexedHistorySource(store).search(
+            'token', conversation_id=None, run_id=None, limit=1, context_lines=0
+        )
+        assert found.run_id == 'r2'
+
+    async def test_a_conversation_that_does_not_decode_leaves_out_matches_that_may_hold_state(
+        self, tmp_path: Path
+    ) -> None:
+        """Which values were replaced can't be told, so a match that may show one is left out; others are found."""
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        first = [_user('hello there'), _reply('x'), ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET')])]
+        later = [*first, ModelRequest(parts=[_secret('NEWSECRET'), UserPromptPart('go')])]
+        await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
+        await _seed_run(store, 'r2', later, conversation_id='c1', minute=2)
+        toolset = _toolset(store, context_lines=0)
+        assert 'NEWSECRET' in await _search(toolset, 'NEWSECRET')
+        await _write(
+            tmp_path / 'sessions.db',
+            'UPDATE snapshot_messages SET message = ? WHERE message LIKE ?',
+            ('{"kind": "request"}', '%NEWSECRET%'),
+        )
+
+        assert 'No matches' in await _search(toolset, 'start', run_id='r1')
+        assert 'hello there' in await _search(toolset, 'hello', run_id='r1')
 
     async def test_a_match_holds_the_original_messages(self, tmp_path: Path) -> None:
         store = SqliteStepStore(database=tmp_path / 'sessions.db')

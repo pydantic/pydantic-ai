@@ -2339,7 +2339,7 @@ class TestRewrittenStateIsNotRecalled:
 
         assert (await _search(source, 'OLDSECRET', context_lines=0)).startswith('No matches')
         # The rest of the request that held it is still found.
-        assert 'start' in await _search(source, 'start', context_lines=0, run_id='r1')
+        assert (await _search(source, 'start', context_lines=0, run_id='r1')).startswith('Found 1 match')
         # Narrowed to the run that holds it, the replacement in the later run still leaves it out.
         assert (await _search(source, 'OLDSECRET', context_lines=0, run_id='r1')).startswith('No matches')
         assert 'NEWSECRET token' in await _search(source, 'NEWSECRET', context_lines=0)

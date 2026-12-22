@@ -419,7 +419,9 @@ async def _scan(
     """What `ConversationSearch` finds over `source` itself: BM25 over the newest in-scope messages.
 
     Loading stops after `_SCAN_SECONDS`, newest runs first, and what it loaded is ranked: the result then says
-    older messages were not searched, rather than the search running for as long as a large store takes to read.
+    older messages were not searched, rather than the search running for as long as a large store takes to read. The
+    limit bounds what is ranked, not what tells a state value a later statement replaced: when a loaded run may hold
+    one, the other runs of its conversation are read afterwards however long that takes, keeping only their statements.
     """
     fetched: list[tuple[RunRecord, list[ModelMessage]]] = []
     scoped: list[RunRecord] = []

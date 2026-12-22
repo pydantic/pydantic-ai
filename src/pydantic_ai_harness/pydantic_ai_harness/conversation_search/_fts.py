@@ -90,7 +90,6 @@ from pydantic_ai_harness.compaction._reset_compaction import CurrentStatePart, R
 from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search._source import (
     HistoryMatch,
-    SnapshotHistorySource,
     delta_keys,
     inherited_count,
     is_bookkeeping,
@@ -103,7 +102,7 @@ from pydantic_ai_harness.conversation_search._source import (
 from pydantic_ai_harness.conversation_search._toolset import (
     DEFAULT_BM25_B,
     DEFAULT_BM25_K1,
-    conversation_statements,
+    ConversationStatements,
     format_message,
     may_hold_state,
 )
@@ -1289,6 +1288,31 @@ class _SqliteSearchIndex:
         """The keys and the decoded messages of each `(start, end)` span of the run's record, on a worker thread."""
         return await self._in_worker(self._sync_windows, run_id, list(spans))
 
+    async def statements(self, run_ids: Sequence[str]) -> ConversationStatements | None:
+        """The statements in the records of `run_ids`, oldest first, on a worker thread; `None` if one doesn't decode.
+
+        Each record repeats the messages of the runs it continues, so a stored message is decoded only the first time.
+        """
+        return await self._in_worker(self._sync_statements, list(run_ids))
+
+    def _sync_statements(self, run_ids: list[str]) -> ConversationStatements | None:
+        records = _StoredRecords(self._store)
+        statements = ConversationStatements()
+        decoded: set[str | None] = set()
+        with self._connect() as conn, _transaction(conn, 'BEGIN'):
+            materialize = records.materializer(conn, full=True)
+            for run_id in run_ids:
+                for item in _rebuild(records.items(conn, run_id, full=True), materialize):
+                    # An edited copy has no `sha256`, and is read every time.
+                    if item.sha256 is not None and item.sha256 in decoded:
+                        continue
+                    decoded.add(item.sha256)
+                    try:
+                        statements.add([materialize(item)])
+                    except _Undecodable:
+                        return None
+        return statements
+
     def _sync_windows(
         self, run_id: str, spans: list[tuple[int, int]]
     ) -> list[tuple[list[tuple[str, str]], list[ModelMessage]]]:
@@ -1419,8 +1443,19 @@ class SqliteIndexedHistorySource:
             return []
         every_run = conversation_id is None and run_id is None and conversation_ids is None
         await self._index.refresh([run.run_id for run in runs], every_run=every_run)
-        windows = await self._index.read(lambda reader: _matches(reader, runs, terms, limit, context_lines))
-        return await self._without_rewritten_state(await self._reload(windows), terms)
+        return await self._best(runs, terms, limit, context_lines)
+
+    async def _best(
+        self, runs: list[RunRecord], terms: list[str], limit: int, context_lines: int
+    ) -> list[HistoryMatch]:
+        """The `limit` best matches still shown once reloaded, asking for more when some are left out."""
+        wanted = limit
+        while True:
+            windows = await self._index.read(lambda reader: _matches(reader, runs, terms, wanted, context_lines))
+            kept = await self._without_rewritten_state(await self._reload(windows), terms)
+            if len(kept) >= limit or len(windows) < wanted:
+                return kept[:limit]
+            wanted *= 2
 
     async def _without_rewritten_state(
         self, found: list[tuple[_Window, HistoryMatch]], terms: list[str]
@@ -1435,7 +1470,7 @@ class SqliteIndexedHistorySource:
         """
         if not any(may_hold_state(match.messages) for _, match in found):
             return [match for _, match in found]
-        histories: dict[str | None, list[ModelMessage]] = {}
+        histories: dict[str | None, list[ModelMessage] | None] = {}
         kept: list[HistoryMatch] = []
         for window, match in found:
             if not may_hold_state(match.messages):
@@ -1444,16 +1479,27 @@ class SqliteIndexedHistorySource:
             conversation = window.run.conversation_id
             if conversation not in histories:
                 histories[conversation] = await self._conversation_statements(conversation)
-            messages = drop_rewritten_state(list(match.messages), history=histories[conversation])
+            if (history := histories[conversation]) is None:
+                continue
+            messages = drop_rewritten_state(list(match.messages), history=history)
             if not set(terms).isdisjoint(_words(messages[window.position - window.start])):
                 kept.append(replace(match, messages=messages))
         return kept
 
-    async def _conversation_statements(self, conversation_id: str | None) -> list[ModelMessage]:
-        """The statements in the durable records of every run of `conversation_id`, oldest run first."""
-        source = SnapshotHistorySource(self._store)
-        runs = [run for run in await self._store.list_runs() if run.conversation_id == conversation_id]
-        return conversation_statements([await source.run_history(run_id=run.run_id) for run in runs])
+    async def _conversation_statements(self, conversation_id: str | None) -> list[ModelMessage] | None:
+        """The statements in the records of every run of `conversation_id`, oldest run first.
+
+        `None` when a stored message of one doesn't decode: which values were replaced can't be told, so the matches
+        that may hold one are left out rather than risk showing a replaced value.
+        """
+        runs = await self._store.list_runs(conversation_id=conversation_id)
+        run_ids = [run.run_id for run in runs if run.conversation_id == conversation_id]
+        if (statements := await self._index.statements(run_ids)) is None:
+            _logger.warning(
+                'Matches in conversation %s left out: one of its stored messages does not decode', conversation_id
+            )
+            return None
+        return statements.history()
 
     async def _reload(self, windows: list[_Window]) -> list[tuple[_Window, HistoryMatch]]:
         """Load each window's messages from the store, dropping a window whose run changed since it was ranked."""
