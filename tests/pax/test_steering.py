@@ -16,8 +16,17 @@ import pytest
 from rich.console import Console
 from rich.text import Text
 
-from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent, FinalResultEvent, ModelRetry, RunContext
-from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
+from pydantic_ai import (
+    Agent,
+    AgentRunResult,
+    AgentStreamEvent,
+    FinalResultEvent,
+    ModelRequestNode,
+    ModelRetry,
+    PartStartEvent,
+    RunContext,
+)
+from pydantic_ai.capabilities import AbstractCapability, AgentNode, ProcessHistory
 from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -1368,6 +1377,59 @@ async def test_the_next_prompt_sends_the_steering_an_interrupted_turn_never_read
     await shell.close('exit')
     assert 'Steering not delivered' not in transcript.getvalue()
     assert 'unread (steering)' not in transcript.getvalue()
+
+
+@pytest.mark.parametrize('gate', ['before_node_run', 'history_processor'])
+async def test_steering_a_cancelled_run_took_off_its_queue_reaches_the_next_prompt_once(gate: str) -> None:
+    """Steering sent during the final response is taken off the queue as the run ends, for the request that answers
+    it. A cancel before that request is saved holds it, whether or not its delivery was seen, so the next prompt
+    sends it exactly once, before the prompt."""
+    requests: list[list[ModelMessage]] = []
+    gated = anyio.Event()
+    model_requests = 0
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        requests.append(list(messages))
+        yield 'answer'
+
+    async def block_second(messages: list[ModelMessage]) -> list[ModelMessage]:
+        nonlocal model_requests
+        model_requests += 1
+        if model_requests == 2:
+            gated.set()
+            await anyio.sleep_forever()
+        return messages
+
+    class GateRedirect(AbstractCapability[None]):
+        nodes = 0
+
+        async def before_node_run(self, ctx: RunContext[None], *, node: AgentNode[None]) -> AgentNode[None]:
+            if isinstance(node, ModelRequestNode):
+                self.nodes += 1
+                if self.nodes == 2:
+                    gated.set()
+                    await anyio.sleep_forever()
+            return node
+
+    capability = GateRedirect() if gate == 'before_node_run' else ProcessHistory(block_second)
+    agent = Agent(FunctionModel(stream_function=respond), capabilities=[capability])
+    steered: list[bool] = []
+
+    async def observe(event: AgentStreamEvent) -> None:
+        if not steered and isinstance(event, PartStartEvent):
+            steered.append(session.steer('late'))
+
+    session = Session(agent, deps=None, on_stream_event=observe)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(session.prompt, 'start')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await gated.wait()
+        tasks.cancel_scope.cancel()
+    assert steered == [True]
+    await session.prompt('next')
+    sent = [part.content for message in requests[-1] for part in message.parts if isinstance(part, UserPromptPart)]
+    assert sent.count('late') == 1 and sent.index('late') < sent.index('next')
+    assert session.unread_steering == []
 
 
 async def test_a_prompt_that_fails_outright_keeps_the_steering_it_carried() -> None:

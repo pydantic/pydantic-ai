@@ -2057,6 +2057,8 @@ class Session(Generic[DepsT, OutputT]):
         """The steering enqueued in the running turn's run that it has not delivered yet, by enqueue ID."""
         self._accepted_steering: list[ModelRequest] = []
         """Every steering request the running turn accepted, in order."""
+        self._delivered_steering_parts: dict[int, tuple[ModelRequestPart, ...]] = {}
+        """The parts each accepted steering request put in the running turn's history when delivered, by request id."""
         self._delivered_steering = 0
         self._steering_delivered_at = 0.0
         self._held_steering: list[ModelRequest] = []
@@ -3838,18 +3840,22 @@ class Session(Generic[DepsT, OutputT]):
     ) -> None:
         """Hold for the next prompt each steering request the turn carried or accepted that its saved history lacks.
 
-        The history holds the turn when it holds a message of its run, or the prompt saved before the run began.
-        Steering the run never delivered, still queued or never enqueued, is held either way.
+        Carried steering opens the turn's prompt, so the history holds it when it holds a message of the run, or the
+        prompt saved before the run began. Accepted steering is held unless every part its delivery put in the run's
+        history is in the saved one: a run cancelled after taking it off its queue, or a turn not kept, loses it.
         """
-        sent = {id(part) for request in submitted for part in request.parts}
-        kept = any(
-            message.run_id == run_id or any(id(part) in sent for part in message.parts) for message in self._messages
-        )
-        waiting = {id(request) for request in (*self._pending_steering, *self._steering_requests.values())}
+        saved = {id(part) for message in self._messages for part in message.parts}
+        sent = [part for request in submitted for part in request.parts]
+        kept = any(message.run_id == run_id for message in self._messages) or any(id(part) in saved for part in sent)
+        delivered = self._delivered_steering_parts
+        self._held_steering.extend([] if kept else carried)
         self._held_steering.extend(
-            request for request in (*carried, *self._accepted_steering) if not kept or id(request) in waiting
+            request
+            for request in self._accepted_steering
+            if id(request) not in delivered or not all(id(part) in saved for part in delivered[id(request)])
         )
         self._accepted_steering.clear()
+        delivered.clear()
         self.unread_steering = _steering_texts(self._held_steering)
 
     def _drop_held_steering(self) -> None:
@@ -3914,7 +3920,10 @@ class Session(Generic[DepsT, OutputT]):
         reported: ModelResponse | None = None
         async for event in events:
             if isinstance(event, EnqueuedMessagesEvent) and event.enqueue_id in self._steering_requests:
-                del self._steering_requests[event.enqueue_id]
+                request = self._steering_requests.pop(event.enqueue_id)
+                self._delivered_steering_parts[id(request)] = event.parts or tuple(
+                    part for message in event.messages for part in message.parts
+                )
                 self._delivered_steering += 1
                 self._steering_delivered_at = monotonic()
             reported = self._report_new_response(ctx.messages, reported)
