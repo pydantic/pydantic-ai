@@ -287,7 +287,9 @@ async def test_a_connection_profiles_typed_key_is_saved_under_its_own_name(
         method = iter(['down', 'enter'])
         monkeypatch.setattr(openrouter, 'menu_key', lambda: next(method))
     else:
-        script_command_dialogs(monkeypatch, [Type(text='http://lab:8000/v1'), Type(text='lab-key')])
+        script_command_dialogs(
+            monkeypatch, [Type(text='http://lab:8000/v1'), Pick(value='enter'), Type(text='lab-key')]
+        )
     message = await login_command([f'{provider}@lab'], codex=CodexAuth(Console(file=io.StringIO())))
     assert message.startswith(f'{provider}@lab connected')
     name = f'{provider.replace("-", "_").upper()}_LAB'

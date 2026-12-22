@@ -10,8 +10,6 @@ description: "Make Pydantic AI agents durable with Prefect, running model reques
 
 Import [`PrefectDurability`][pydantic_ai.durable_exec.prefect.PrefectDurability] and its supporting types from `pydantic_ai_harness.prefect`, and install the `pydantic-ai-harness[prefect]` extra. The code lives in `pydantic_ai.durable_exec.prefect` until Pydantic AI v3, when it moves to the harness. Both paths give the same objects, so imports from `pydantic_ai.durable_exec.prefect` keep working until v3, and switching between them doesn't change any recorded flow or task name. The deprecated `PrefectAgent`, `PrefectFunctionToolset`, and `PrefectMCPToolset` are not re-exported here; they stay importable from the core path until v3.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ## Durable Execution
 
 Prefect 3.0 brings [transactional semantics](https://www.prefect.io/blog/transactional-ml-pipelines-with-prefect-3-0) to your Python workflows: every task runs within a transaction that governs when and where its result record is persisted.
@@ -162,7 +160,7 @@ A [custom toolset](../toolsets.md#building-a-custom-toolset) subclassing [`Abstr
 
 Unlike Temporal and DBOS, Prefect creates a task per call rather than registering its durable units up front, so [capabilities](../capabilities/overview.md) passed to `agent.run(capabilities=[...])` inside a flow are accepted. A capability that contributes an executing toolset is still rejected, by the same guard that rejects `run(toolsets=...)`: the toolset arrives after the agent's toolsets were wrapped. So is one with [`@durable_operation`][pydantic_ai.capabilities.durable_operation] methods the agent didn't bind, because operations are bound when the agent is constructed: a capability that replaces the agent's own under the same `id`, with the same operation implementations, dispatches through its tasks, and any other raises a `UserError`. Attach those at agent construction time.
 
-Inside a flow, the deprecated `PrefectAgent` refuses a per-run capability that can't run durably at all, such as [`PlaywrightBrowser`](playwright.md), [`CDPBrowser`](cdp-browser.md), [`Peers`](peers.md) or [`IPythonCodeMode`](ipython-code-mode.md): passing one to `agent.run(capabilities=[...])` raises a `UserError`, as wrapping an agent that uses one does.
+Inside a flow, the deprecated `PrefectAgent` refuses a per-run capability that can't run durably at all, such as [`PlaywrightBrowser`](playwright.md), [`CDPBrowser`](cdp-browser.md) or [`IPythonCodeMode`](ipython-code-mode.md): passing one to `agent.run(capabilities=[...])` raises a `UserError`, as wrapping an agent that uses one does.
 
 [`agent.override(capabilities=...)`][pydantic_ai.agent.AbstractAgent.override] replaces the agent's capabilities, so build its list from `agent.effective_root_capability.capabilities` to keep the bound [`PrefectDurability`][pydantic_ai.durable_exec.prefect.PrefectDurability]: a list without it raises a [`UserError`][pydantic_ai.exceptions.UserError]. Inside a flow, the capabilities the list adds are treated like those passed to `agent.run(capabilities=[...])`.
 
