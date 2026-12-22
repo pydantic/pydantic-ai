@@ -1622,6 +1622,17 @@ class TestDeferredLoading:
         assert [part.tool_name for part in loaded] == ['load_capability']
         assert not (tmp_path / 'ran').exists()
 
+    async def test_refuses_at_the_load_before_any_authoring_tool_is_offered(self, tmp_path: Path) -> None:
+        # `on_activate` refuses inside the `load_capability` call, so no load result or authoring call follows it.
+        agent = Agent(
+            _loading_model(tmp_path),
+            capabilities=[LocalWorkspace(tmp_path, authority='none'), _deferred(tmp_path / 'store')],
+        )
+        with capture_run_messages() as messages, pytest.raises(UserError, match="has `'none'` authority"):
+            await agent.run('go')
+        assert [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)] == []
+        assert not (tmp_path / 'ran').exists()
+
     async def test_authors_at_operator_authority(self, tmp_path: Path) -> None:
         agent = Agent(
             _loading_model(tmp_path),
