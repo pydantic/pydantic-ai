@@ -1386,6 +1386,30 @@ async def test_on_deactivate_sees_how_the_run_ended(fails: bool) -> None:
         assert capability.seen == [None]
 
 
+async def test_on_deactivate_sees_the_node_error_not_what_the_caller_raised_instead() -> None:
+    """Iterating the run, `on_deactivate` sees the node's own error, as `on_run_error` does, not the one it exits with."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('boom', {}, tool_call_id='boom')])
+
+    capability = _SeesRunError()
+    agent = Agent(FunctionModel(respond), capabilities=[capability], deps_type=type(None))
+
+    @agent.tool_plain
+    def boom() -> str:
+        raise LookupError('boom')
+
+    with pytest.raises(RuntimeError, match='the caller gave up'):
+        async with agent.iter('hi') as agent_run:
+            try:
+                async for _ in agent_run:
+                    pass
+            except LookupError:
+                raise RuntimeError('the caller gave up')
+    [error] = capability.seen
+    assert isinstance(error, LookupError) and str(error) == 'boom'
+
+
 async def test_on_deactivate_for_an_unload_mid_run_sees_no_run_error() -> None:
     """Unloaded mid-run, the capability is deactivated then, before the run fails, so it sees `None`."""
     calls = [
