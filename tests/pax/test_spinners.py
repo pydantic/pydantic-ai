@@ -393,6 +393,10 @@ class Busy(Interrupts):
     def active(self) -> bool:
         return True
 
+    @property
+    def visible(self) -> bool:
+        return True
+
 
 @pytest.mark.parametrize('width', [80, 10])
 async def test_prompt_title_follows_the_selection(width: int) -> None:

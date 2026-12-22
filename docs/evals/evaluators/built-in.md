@@ -309,7 +309,7 @@ By default, returns a **boolean assertion** with reason:
 - `LLMJudge(rubric='Response is polite')`
   - Returns: `{'LLMJudge_pass': EvaluationReason(value=True, reason='...')}`
 
-Return a **score** (0.0 to 1.0) instead:
+Return a **score** (0.0 to 1.0) instead. A score outside that range makes the whole evaluator fail, so it is recorded as an [`EvaluatorFailure`][pydantic_evals.evaluators.EvaluatorFailure] and the pass/fail verdict is dropped too:
 
 - `LLMJudge(rubric='Response quality', score={'include_reason': True}, assertion=False)`
   - Returns: `{'LLMJudge_score': EvaluationReason(value=0.85, reason='...')}`

@@ -16,7 +16,7 @@ from .._instructions import (
     resolve_instruction_function,
     validate_instruction_name,
 )
-from .._run_context import AgentDepsT, RunContext, ToolNamePath
+from .._run_context import AgentDepsT, RunContext, ToolNamePath, tool_function_scope
 from ..exceptions import ModelRetry, UserError
 from ..messages import InstructionChangePolicy, InstructionPart, ToolKind, ToolKindLike, ToolPartKind, ToolUIVisibility
 from ..tools import (
@@ -953,14 +953,16 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
         # Per-tool timeout takes precedence over toolset timeout. Read it off the tool definition, which a
         # `prepare` function may have changed since `_tool_for` built the tool.
         timeout = tool.tool_def.timeout if tool.tool_def.timeout is not None else self.timeout
-        if timeout is not None:
-            try:
-                with anyio.fail_after(timeout), _utils.abandon_threads_on_cancel():
-                    return await tool.call_func(tool_args, ctx)
-            except TimeoutError:
-                raise ModelRetry(f'Timed out after {timeout} seconds.') from None
-        else:
-            return await tool.call_func(tool_args, ctx)
+        # A run the function starts, such as a sub-agent, isn't asked about by this run's `resolve_model_settings`.
+        with tool_function_scope():
+            if timeout is not None:
+                try:
+                    with anyio.fail_after(timeout), _utils.abandon_threads_on_cancel():
+                        return await tool.call_func(tool_args, ctx)
+                except TimeoutError:
+                    raise ModelRetry(f'Timed out after {timeout} seconds.') from None
+            else:
+                return await tool.call_func(tool_args, ctx)
 
 
 def _exposed_tool_name(original_name: str, tool_name_path: ToolNamePath) -> str:

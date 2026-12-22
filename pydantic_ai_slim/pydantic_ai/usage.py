@@ -445,7 +445,11 @@ class RunUsage(UsageBase):
     tool_calls: int = 0
     """Number of successful tool calls executed during the run."""
 
-    input_tokens: int = 0
+    input_tokens: Annotated[
+        int,
+        # `request_tokens` is deprecated, but run usage stored before the rename still carries it
+        Field(validation_alias=AliasChoices('input_tokens', 'request_tokens')),
+    ] = 0
     """Total number of input/prompt tokens."""
 
     cache_write_tokens: int = 0
@@ -460,7 +464,11 @@ class RunUsage(UsageBase):
     cache_audio_read_tokens: int = 0
     """Total number of audio tokens read from the cache."""
 
-    output_tokens: int = 0
+    output_tokens: Annotated[
+        int,
+        # `response_tokens` is deprecated, but run usage stored before the rename still carries it
+        Field(validation_alias=AliasChoices('output_tokens', 'response_tokens')),
+    ] = 0
     """Total number of output/completion tokens."""
 
     details: dict[str, int] = dataclasses.field(default_factory=dict[str, int])

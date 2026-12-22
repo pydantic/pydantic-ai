@@ -1,11 +1,9 @@
-import { useCallback, useContext, useEffect, useRef, useState } from 'react'
-import { SessionContext, type MenuTarget } from '../api'
-import type { MenuField, MenuInfo } from '../protocol'
+import { useEffect, useState } from 'react'
+import type { MenuTarget } from '../api'
+import { useMenu } from '../hooks'
+import type { MenuField } from '../protocol'
 import { PlusIcon } from './icons'
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
+import { errorMessage } from '../format'
 
 const TARGET: MenuTarget = { kind: 'commands', name: 'mcp' }
 const SERVER = 'server.'
@@ -40,25 +38,8 @@ export function McpSection({
   onError: (message: string) => void
   onNotice: (message: string) => void
 }) {
-  const [menu, setMenu] = useState<MenuInfo | null>(null)
+  const { session, menu, load, apply } = useMenu(TARGET, onError)
   const [busy, setBusy] = useState<string | null>(null)
-  const request = useRef(0)
-
-  // A command's menu acts on the shown session, so `/model` picks its model, not another session's.
-  const session = useContext(SessionContext)
-  // The session shown now: an action answered after a switch must not show the last session's servers.
-  const shown = useRef(session)
-  shown.current = session
-
-  const load = useCallback(async () => {
-    const id = ++request.current
-    try {
-      const found = await session.menu(TARGET)
-      if (id === request.current) setMenu(found)
-    } catch (error) {
-      onError(message(error))
-    }
-  }, [session, onError])
 
   useEffect(() => {
     void load()
@@ -69,14 +50,11 @@ export function McpSection({
     const owner = session
     try {
       const result = await owner.runAction(TARGET, key)
-      if (owner === shown.current) {
-        ++request.current
-        setMenu(result.menu)
-      }
+      apply(result, owner)
       const text = result.messages.filter(Boolean).join('\n')
       if (text) onNotice(text)
     } catch (error) {
-      onError(message(error))
+      onError(errorMessage(error))
     } finally {
       setBusy(null)
     }

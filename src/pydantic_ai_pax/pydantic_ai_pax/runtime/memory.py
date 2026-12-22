@@ -22,5 +22,6 @@ def release_freed_memory() -> None:
 
 
 def release_freed_memory_soon() -> None:
-    """`release_freed_memory` on a background thread, as trimming a large heap can take tens of milliseconds."""
-    threading.Thread(target=release_freed_memory, name='release-freed-memory', daemon=True).start()
+    """`release_freed_memory` on a background thread on Linux, as trimming a large heap can take tens of milliseconds."""
+    if sys.platform == 'linux':
+        threading.Thread(target=release_freed_memory, name='release-freed-memory', daemon=True).start()

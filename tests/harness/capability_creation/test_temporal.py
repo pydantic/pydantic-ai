@@ -74,7 +74,7 @@ lower_agent = Agent(
     name='lower_agent',
     deps_type=type(None),
     capabilities=[
-        LocalWorkspace[None]('.', path_authority={str(_DIRECTORY): 'none'}),
+        LocalWorkspace[None]('.', authority={str(_DIRECTORY): 'none'}),
         CapabilityCreation[None](_DIRECTORY),
         TemporalDurability[None](activity_config=BASE_ACTIVITY_CONFIG),
     ],

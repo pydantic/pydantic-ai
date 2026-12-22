@@ -3,6 +3,7 @@ import { SessionContext } from '../api'
 import type { AnswerBody, Questions } from '../protocol'
 import { ApprovalCard } from './ApprovalCard'
 import { CheckIcon, QuestionIcon } from './icons'
+import { errorMessage } from '../format'
 
 interface Props {
   request: Questions
@@ -47,7 +48,7 @@ export function QuestionCard({ request, asker = 'Pax', onAnswer, onError }: Prop
     try {
       await answer(request.id, answers)
     } catch (error) {
-      onError(String(error instanceof Error ? error.message : error))
+      onError(errorMessage(error))
       setBusy(false)
     }
   }

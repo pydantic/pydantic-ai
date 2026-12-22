@@ -69,6 +69,7 @@ from pydantic_ai.messages import (
     OperatorText,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
+    StatePart,
     ToolAvailabilityDeltaPart,
     ToolSearchCallPart,
     ToolSearchReturnPart,
@@ -537,6 +538,25 @@ def test_input_messages_json_refreshes_when_message_parts_are_replaced():
     after = settings._input_messages_json([message], cache)  # pyright: ignore[reportPrivateUsage]
     assert b'new' in after and b'old' not in after
     assert len(cache) == 1
+
+
+def test_input_messages_json_withholds_ids_with_and_without_cache():
+    """`withheld_ids` mask a state statement's `capability_id`, including in a fragment cached before they were given.
+
+    Unit test: the agent run that passes a cache never withholds state ids, as the messages it records have the
+    statements rendered as text, so a cached fragment the ids reach later isn't observable through the public API.
+    """
+    settings = InstrumentationSettings()
+    cache: MessageJsonCache = {}
+    message = ModelRequest(
+        parts=[StatePart(key='status', content='ok', source=OperatorSource(), capability_id='tenant.example')]
+    )
+
+    assert b'tenant.example' in settings._input_messages_json([message], cache)  # pyright: ignore[reportPrivateUsage]
+    withheld = frozenset({'tenant.example'})
+    for json_cache in (cache, None):
+        serialized = settings._input_messages_json([message], json_cache, withheld)  # pyright: ignore[reportPrivateUsage]
+        assert b'tenant.example' not in serialized and b'[REDACTED]' in serialized
 
 
 def test_input_messages_json_evicts_entries_for_dropped_messages():

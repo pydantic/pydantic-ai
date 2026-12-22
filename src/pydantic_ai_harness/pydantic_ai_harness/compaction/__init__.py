@@ -17,7 +17,7 @@ from pydantic_ai_harness.compaction._events import REPORT_CONTEXT_USAGE_EVENTS, 
 from pydantic_ai_harness.compaction._fallback_compaction import FallbackCompaction
 from pydantic_ai_harness.compaction._in_context_compaction import InContextCompaction
 from pydantic_ai_harness.compaction._manual import compact_now
-from pydantic_ai_harness.compaction._pinning import PinSource, is_pinned, pin, reinject_pinned
+from pydantic_ai_harness.compaction._pinning import PinnedPart, PinSource, is_pinned, pin, reinject_pinned
 from pydantic_ai_harness.compaction._prune_tool_results import PruneToolResults
 from pydantic_ai_harness.compaction._receipts import CompactionReceiptPart, TranscriptHandleProvider
 from pydantic_ai_harness.compaction._relevance_compaction import RelevanceCompaction
@@ -60,6 +60,7 @@ __all__ = [
     'InContextCompaction',
     'LimitWarningPart',
     'PinSource',
+    'PinnedPart',
     'PruneToolResults',
     'SlidingWindowCompaction',
     'SummarizingCompaction',

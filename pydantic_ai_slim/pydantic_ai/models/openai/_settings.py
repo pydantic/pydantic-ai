@@ -255,6 +255,13 @@ class OpenAIResponsesModelSettings(OpenAIChatModelSettings, total=False):
     `ComputerToolParam` here, or the request declares the tool twice.
     """
 
+    openai_reasoning_deadline: Literal['24h'] | None
+    """The deadline of a [persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning) turn on GPT-6.3 Astra.
+
+    Experimental on OpenAI's side. Adds the hosted clock tool and replaces the reasoning effort, overriding unified
+    `thinking`; combining it with `openai_reasoning_effort` raises a `UserError`. Set `None` to disable.
+    """
+
     openai_reasoning_mode: Literal['standard', 'pro']
     """The reasoning mode to use, for models that support it (the GPT-5.6 and GPT-6 families, except `gpt-6.3-astra`).
 

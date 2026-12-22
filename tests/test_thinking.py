@@ -81,7 +81,7 @@ with try_import() as openai_imports:
 
 with try_import() as google_imports:
     from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
-    from pydantic_ai.models.google_interactions import GoogleInteractionsModel
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModel, GoogleInteractionsModelSettings
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
 
@@ -1055,6 +1055,41 @@ async def test_google_interactions_thinking(allow_model_requests: None, request_
             },
             "'xhigh'": {'generation_config': {'thinking_level': 'high', 'thinking_summaries': 'auto'}, 'store': False},
             "'max'": {'generation_config': {'thinking_level': 'high', 'thinking_summaries': 'auto'}, 'store': False},
+        }
+    )
+
+
+@pytest.mark.skipif(not google_imports(), reason='google-genai not installed')
+async def test_google_interactions_thinking_summary(allow_model_requests: None, request_capture: RequestCapture):
+    """The unified `thinking_summary` on the wire, and the native setting that beats it when `thinking` is set.
+
+    Not a VCR test for the reason `_rejecting_client` gives. The cross-scope cases leave `thinking` unset, so
+    the native-precedence case here is what pins which value wins on the wire.
+    """
+    provider = GoogleProvider(api_key='key', http_client=_rejecting_client(request_capture))
+    model = GoogleInteractionsModel('gemini-3.8-flash', provider=provider)
+    cases: dict[str, GoogleInteractionsModelSettings] = {
+        "'medium', summary=False": {'thinking': 'medium', 'thinking_summary': False},
+        "'medium', summary=True": {'thinking': 'medium', 'thinking_summary': True},
+        "'medium', summary unset": {'thinking': 'medium'},
+        # `thinking=False` still thinks at the lowest level here, so an explicit `True` asks for summaries.
+        'False, summary=True': {'thinking': False, 'thinking_summary': True},
+        'native summaries': {
+            'thinking': 'medium',
+            'thinking_summary': True,
+            'google_interactions_thinking_summaries': 'none',
+        },
+    }
+    sent: dict[str, JsonValue] = {}
+    for label, settings in cases.items():
+        sent[label] = (await _sent(request_capture, model, settings))['generation_config']
+    assert sent == snapshot(
+        {
+            "'medium', summary=False": {'thinking_summaries': 'none', 'thinking_level': 'medium'},
+            "'medium', summary=True": {'thinking_summaries': 'auto', 'thinking_level': 'medium'},
+            "'medium', summary unset": {'thinking_summaries': 'auto', 'thinking_level': 'medium'},
+            'False, summary=True': {'thinking_summaries': 'auto', 'thinking_level': 'low'},
+            'native summaries': {'thinking_summaries': 'none', 'thinking_level': 'medium'},
         }
     )
 
@@ -2051,6 +2086,46 @@ _CROSS_SCOPE_SUMMARY_CASES = [
         lambda p: json.loads(p['body']).get('additionalModelRequestFields', {}).get('reasoning', {}).get('summary'),
         overrides=False,
         marks=_SKIP_WITHOUT_BEDROCK,
+    ),
+    _CrossScopeCase(
+        'google-interactions-thinking-summaries',
+        lambda s: http_probe(
+            lambda c: GoogleInteractionsModel(
+                'gemini-3.8-flash', provider=GoogleProvider(api_key=PROBE_KEY, http_client=c), settings=s
+            )
+        ),
+        lambda: GoogleInteractionsModelSettings(google_interactions_thinking_summaries='none'),
+        True,
+        lambda p: p['body'].get('generation_config', {}).get('thinking_summaries'),
+        overrides=True,
+        marks=_SKIP_WITHOUT_GOOGLE,
+    ),
+    _CrossScopeCase(
+        'google-interactions-generation-config-thinking-summaries',
+        lambda s: http_probe(
+            lambda c: GoogleInteractionsModel(
+                'gemini-3.8-flash', provider=GoogleProvider(api_key=PROBE_KEY, http_client=c), settings=s
+            )
+        ),
+        lambda: GoogleInteractionsModelSettings(google_interactions_generation_config={'thinking_summaries': 'none'}),
+        True,
+        lambda p: p['body'].get('generation_config', {}).get('thinking_summaries'),
+        overrides=True,
+        marks=_SKIP_WITHOUT_GOOGLE,
+    ),
+    _CrossScopeCase(
+        # A generation config without `thinking_summaries` leaves `thinking_summary` alone, so nothing warns.
+        'google-interactions-generation-config-without-summaries',
+        lambda s: http_probe(
+            lambda c: GoogleInteractionsModel(
+                'gemini-3.8-flash', provider=GoogleProvider(api_key=PROBE_KEY, http_client=c), settings=s
+            )
+        ),
+        lambda: GoogleInteractionsModelSettings(google_interactions_generation_config={'temperature': 0.4}),
+        True,
+        lambda p: p['body'].get('generation_config', {}).get('thinking_summaries'),
+        overrides=False,
+        marks=_SKIP_WITHOUT_GOOGLE,
     ),
 ]
 

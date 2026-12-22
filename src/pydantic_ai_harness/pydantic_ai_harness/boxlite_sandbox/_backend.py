@@ -58,6 +58,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_provider,
     check_timeout,
     command_argv,
+    lifecycle_span,
     require_asyncio,
 )
 from pydantic_ai_harness.computer_use import Display, SupportsDisplay
@@ -503,13 +504,16 @@ class BoxLiteSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay)
         async with self._lock:
             if self._box is not None:
                 return self._box
-            boxes = runtime()
-            if (ref := self._ref) is not None:
-                return await self._acquire(boxes, ref.id, create=False)
-            # Named and recorded before the creation starts, so cleanup has the ref whatever ends the run.
-            ref = self._ref = WorkspaceRef(provider='boxlite', id=f'{_NAME_PREFIX}{uuid.uuid4().hex}')
-            logger.info('Creating BoxLite box %s', ref.id)
-            return await self._acquire(boxes, ref.id, create=True)
+            with lifecycle_span(self, 'boxlite', attach=self._ref is not None):
+                # Opened before a new box is named, so a runtime that fails to open, such as one whose home is
+                # locked, leaves no ref to a box that was never created.
+                boxes = runtime()
+                if (ref := self._ref) is not None:
+                    return await self._acquire(boxes, ref.id, create=False)
+                # Named and recorded before the creation starts, so cleanup has the ref whatever ends the run.
+                ref = self._ref = WorkspaceRef(provider='boxlite', id=f'{_NAME_PREFIX}{uuid.uuid4().hex}')
+                logger.info('Creating BoxLite box %s', ref.id)
+                return await self._acquire(boxes, ref.id, create=True)
 
     async def _acquire(self, boxes: _Runtime, name: str, *, create: bool) -> _Box:
         with _marking(_acquiring, name):

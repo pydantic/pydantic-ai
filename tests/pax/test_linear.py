@@ -179,7 +179,7 @@ def test_declared_as_a_disabled_built_in_not_the_raw_capability() -> None:
 
 
 async def test_each_run_resolves_the_named_key(tmp_path: Path, vault: Vault) -> None:
-    loader, _, output = make(tmp_path)
+    loader, commands, output = make(tmp_path)
     await loader.load_all()
     assert loader.capabilities() == [], 'disabled until the user enables it'
     save_key(name=KEY_NAME, value='lin_1')
@@ -191,6 +191,9 @@ async def test_each_run_resolves_the_named_key(tmp_path: Path, vault: Vault) -> 
     assert capability.read_only and capability.include_instructions
     assert token(loader) == 'lin_1'
 
+    assert await run(commands, '/linear') == f'Linear uses {KEY_NAME} from /keys.'
+    with pytest.raises(ValueError, match='Usage: /linear'):
+        await run(commands, '/linear login')
     save_key(name=KEY_NAME, value='lin_2')
     assert token(loader) == 'lin_2', 'replacing the key in /keys reaches the next run without a reload'
     delete_key(name=KEY_NAME)
@@ -198,6 +201,7 @@ async def test_each_run_resolves_the_named_key(tmp_path: Path, vault: Vault) -> 
         UserError, match=f'{KEY_NAME} is missing. Restore it in /keys or reconfigure through /plugins configure linear'
     ):
         token(loader)
+    assert f'{KEY_NAME} is missing' in await run(commands, '/linear status')
     await loader.close('exit')
 
 

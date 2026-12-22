@@ -11,13 +11,11 @@ one, while the harness backend resolves Modal's own client on first use.
 
 import os
 from dataclasses import dataclass
-from importlib.util import find_spec
 from pathlib import Path
 
 from pydantic_ai.workspaces import WorkspaceRef
-from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import SANDBOX_ENV, GitHubCredential
+from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import SANDBOX_ENV, GitHubCredential, not_installed
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import SandboxBackend
-from pydantic_ai_pax.cli.install import install_hint
 
 
 @dataclass(frozen=True)
@@ -32,8 +30,8 @@ class ModalProvider:
 
     def missing(self, *, desktop: bool = False) -> str | None:
         del desktop
-        if find_spec('modal') is None:
-            return f'Modal support is not installed. Install Pax with it: {install_hint("modal")}.'
+        if (missing := not_installed(title=self.title, extra='modal')) is not None:
+            return missing
         # Checked without importing Modal, which reads its config file as it loads; a file without a token
         # fails at create with Modal's own message.
         config = os.environ.get('MODAL_CONFIG_PATH') or '~/.modal.toml'

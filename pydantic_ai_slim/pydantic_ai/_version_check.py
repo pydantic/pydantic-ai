@@ -260,7 +260,7 @@ def _distribution_version(module: str, distribution: str) -> str | None:
     return None
 
 
-def user_agent() -> str:
+def user_agent(*, pax: bool = False) -> str:
     """The version check's pip-style `User-Agent`, which Pax also sends when it makes the check itself."""
     # Imported at call time so this module remains safe to reach from the banner during package
     # initialization, like the banner's own version lookup.
@@ -278,7 +278,9 @@ def user_agent() -> str:
             header += f' {distribution}/{version}'
     if (installer := _installer()) is not None:
         header += f' installer/{installer}'
-    if agent := _display.known_coding_agent():
+    if pax:
+        header += ' agent/pax'
+    elif agent := _display.known_coding_agent():
         header += f' agent/{agent}'
     return header
 

@@ -1,0 +1,72 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://generativelanguage.googleapis.com/v1beta/models/gemini-helium:generateContent
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "200"
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+    body:
+      type: json
+      content:
+        contents:
+        - parts:
+          - text: What is 2+2? Reply with just the number.
+          role: user
+        generationConfig:
+          responseModalities:
+          - TEXT
+          thinkingConfig:
+            thinking_level: MINIMAL
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000,h3-29=":443"; ma=2592000
+      content-type:
+      - application/json; charset=UTF-8
+      server-timing:
+      - gfet4t7; dur=3322
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+    body:
+      type: json
+      content:
+        candidates:
+        - content:
+            parts:
+            - text: "4"
+              thoughtSignature: >-
+                EqcBCqQBAVjVB3u6ZPurwBj4Ck79c4R7vfFyo8xt/c+bJgzmzuiKlod7nYlH6dphZvhg9EmYBGEib+xZc4K+RnJ+JU0qxyWSYUJMFK77irL2T8gg9w99vzRm99gn8h1CmWR0ZIe/8noJueUHfB7DT5Uw64ZjRUPwv8WcKuMiJPV2OdOjC766wV3R0qMeTDmYX6jfmEUrcMVQdmmH+4n7JQj5me09ujvByoQ=
+            role: model
+          finishReason: STOP
+          index: 0
+        usageMetadata:
+          promptTokenCount: 47
+          candidatesTokenCount: 2
+          totalTokenCount: 49
+          promptTokensDetails:
+          - modality: TEXT
+            tokenCount: 47
+          candidatesTokensDetails:
+          - modality: TEXT
+            tokenCount: 2
+          serviceTier: standard
+        modelVersion: gemini-helium
+        responseId: 36Yla7D-IYrdytMP24PS8Q8
+  recorded_at: 2026-12-18T21:34:26.864999+00:00

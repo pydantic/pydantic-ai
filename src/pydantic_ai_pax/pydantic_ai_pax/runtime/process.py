@@ -15,6 +15,8 @@ from pydantic_ai_pax.models.resolver import CodexProviderHold
 from pydantic_ai_pax.plugins import DepsT
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
+from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
+from pydantic_ai_pax.runtime.search_index import SearchIndex, open_search_index
 from pydantic_ai_pax.runtime.session import step_store
 from pydantic_ai_pax.runtime.session_naming import SessionNamer
 from pydantic_ai_pax.runtime.tasks import TaskRouter
@@ -46,13 +48,18 @@ class PaxProcess(Generic[DepsT]):
     codex_providers: 'dict[str, OpenAICodexProvider]' = field(default_factory=dict[str, 'OpenAICodexProvider'])
     """The native Codex provider per account, shared by every session's `ModelResolver`, so each refreshes once."""
     _codex_hold: CodexProviderHold = field(init=False, repr=False, compare=False)
+    search_index: SearchIndex | None = None
+    """The conversation search index over `conversations`, which every session's step store carries; `None` without FTS5."""
     trusts: dict[Path, WorkspaceTrust] = field(default_factory=dict[Path, WorkspaceTrust])
     """Shared folder trust per `TrustScope.key`, accessed on the event loop so every live session in scope shares it."""
+    model_cooldowns: ModelCooldowns = field(default_factory=ModelCooldowns)
+    """Persisted quota cooldowns by model ID, shared across sessions, `/model`, and sub-agent delegation."""
     _trust_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
     """Serializes async store reads and writes across `resolve_trust`, `decide_trust`, and `run_trust_command`."""
 
     def __post_init__(self) -> None:
         self._codex_hold = CodexProviderHold(self.codex_providers)
+        self.model_cooldowns.bind_store(self.store)
 
     async def hold_codex_provider(self, provider: 'OpenAICodexProvider') -> 'OpenAICodexProvider':
         """Hold one entry on `provider` until it is released or this process closes, so turns exiting a model leave it open."""
@@ -151,4 +158,5 @@ class PaxProcess(Generic[DepsT]):
             namer=SessionNamer(store=conversations),
             plugins=plugins,
             live=live,
+            search_index=open_search_index(conversations.database),
         )

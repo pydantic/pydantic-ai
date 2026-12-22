@@ -208,7 +208,7 @@ def _spec_budgets(*entries: Any) -> list[Any]:
 
 
 async def _gate(guard: SpendLimits[Any], *, ctx: RunContext[Any] | None = None) -> None:
-    await guard.before_model_request(ctx if ctx is not None else _run_ctx(), _request_context())
+    await guard.before_model_request(_guard_ctx(guard, ctx), _request_context())
 
 
 def _recording_tracer() -> tuple[Tracer, InMemorySpanExporter]:
@@ -1388,6 +1388,66 @@ class TestPricing:
         assert seen[0].priced is False
         assert seen[0].usage.input_tokens == 1000
 
+    async def test_a_refused_response_is_still_reported(self):
+        """A `SpendRecordedEvent` listener receives the refused unpriced response before the run fails."""
+        events: list[SpendRecordedEvent] = []
+        guard = SpendLimits[None](budgets=[Budget(window='total')], on_unpriced='raise')
+
+        with pytest.raises(UnpricedModelError):
+            await _agent(guard, spend_events=events).run('go')
+
+        assert len(events) == 1
+        assert events[0].priced is False
+        assert events[0].usage.input_tokens == 1000
+
+    async def test_raising_event_listener_does_not_suppress_on_spend(self):
+        """A raising `SpendRecordedEvent` listener does not prevent `on_spend` from running on a priced response."""
+        seen: list[SpendSnapshot] = []
+        hooks = Hooks[None]()
+
+        @hooks.on.event(SpendRecordedEvent)
+        async def fail_listener(ctx: RunContext[None], event: SpendRecordedEvent) -> None:
+            raise RuntimeError('listener failed')
+
+        guard = SpendLimits[None](
+            budgets=[Budget(window='total')],
+            price=lambda response: Decimal('1'),
+            on_spend=seen.append,
+        )
+        agent = Agent(TestModel(), deps_type=type(None), capabilities=[guard, hooks])
+
+        with pytest.raises(RuntimeError, match='listener failed'):
+            await agent.run('go')
+
+        assert len(seen) == 1
+        assert seen[0].usd == Decimal('1')
+
+    async def test_raising_event_listener_and_on_spend_preserves_first_error(self):
+        """When both a `SpendRecordedEvent` listener and `on_spend` raise, the listener error propagates."""
+        on_spend_called = False
+        hooks = Hooks[None]()
+
+        @hooks.on.event(SpendRecordedEvent)
+        async def fail_listener(ctx: RunContext[None], event: SpendRecordedEvent) -> None:
+            raise RuntimeError('listener failed')
+
+        def fail_on_spend(snapshot: SpendSnapshot) -> None:
+            nonlocal on_spend_called
+            on_spend_called = True
+            raise RuntimeError('on_spend failed')
+
+        guard = SpendLimits[None](
+            budgets=[Budget(window='total')],
+            price=lambda response: Decimal('1'),
+            on_spend=fail_on_spend,
+        )
+        agent = Agent(TestModel(), deps_type=type(None), capabilities=[guard, hooks])
+
+        with pytest.raises(RuntimeError, match='listener failed'):
+            await agent.run('go')
+
+        assert on_spend_called is True
+
     async def test_raising_on_an_unpriceable_response(self):
         guard = SpendLimits(budgets=[Budget(window='total')], on_unpriced='raise')
 
@@ -1488,9 +1548,24 @@ class TestObservability:
 class TestTracing:
     """Only a refusal is worth a span."""
 
-    async def test_a_refusal_records_a_span(self):
+    @pytest.mark.parametrize(
+        ('budget', 'expected'),
+        [
+            pytest.param(
+                Budget(usd=Decimal('0.001')),
+                {'pydantic_ai.spend.limit_usd': 0.001, 'pydantic_ai.spend.spent_usd': 1.0},
+                id='usd',
+            ),
+            pytest.param(
+                Budget(tokens=1000),
+                {'pydantic_ai.spend.limit_tokens': 1000, 'pydantic_ai.spend.spent_tokens': 1100},
+                id='tokens',
+            ),
+        ],
+    )
+    async def test_a_refusal_records_a_span(self, budget: Budget, expected: dict[str, object]):
         tracer, exporter = _recording_tracer()
-        guard = SpendLimits(budgets=[Budget(usd=Decimal('0.001'), window='day')], price=lambda r: Decimal('1'))
+        guard = SpendLimits(budgets=[budget], price=lambda r: Decimal('1'))
         await _record(guard)
 
         with pytest.raises(SpendLimitExceeded):
@@ -1498,7 +1573,13 @@ class TestTracing:
 
         span = _only_span(exporter)
         assert span.name == 'spend budget exhausted'
-        assert dict(span.attributes or {}) == {'spend.budget': 'default', 'spend.window': 'day'}
+        assert dict(span.attributes or {}) == {
+            'pydantic_ai.capability.id': 'spend_limits',
+            'pydantic_ai.capability.namespace': 'spend',
+            'pydantic_ai.spend.budget': 'default',
+            'pydantic_ai.spend.window': 'day',
+            **expected,
+        }
 
     async def test_the_scope_key_is_content(self):
         tracer, exporter = _recording_tracer()
@@ -1511,7 +1592,7 @@ class TestTracing:
         with pytest.raises(SpendLimitExceeded):
             await _gate(guard, ctx=_run_ctx(deps='acme', tracer=tracer, trace_include_content=True))
 
-        assert dict(_only_span(exporter).attributes or {})['spend.scope'] == 'acme'
+        assert dict(_only_span(exporter).attributes or {})['pydantic_ai.spend.scope'] == 'acme'
 
     async def test_accrual_records_nothing(self):
         tracer, exporter = _recording_tracer()
@@ -3780,7 +3861,7 @@ class TestNegativeCells:
         with pytest.raises(SpendLimitExceeded):
             await _gate(guard, ctx=_run_ctx(deps='acme', tracer=tracer))
 
-        assert 'spend.scope' not in dict(_only_span(exporter).attributes or {})
+        assert 'pydantic_ai.spend.scope' not in dict(_only_span(exporter).attributes or {})
 
     async def test_a_budget_below_its_warning_fraction_does_not_warn(self):
         """Only the crossed case was asserted, so `warning=True` for every budget also passed."""

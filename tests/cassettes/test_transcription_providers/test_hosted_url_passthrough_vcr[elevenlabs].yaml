@@ -1,0 +1,298 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.elevenlabs.io/v1/speech-to-text
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "281"
+      content-type:
+      - multipart/form-data; boundary=a70e2ab0980036f9bef8a73c54c430f2
+      host:
+      - api.elevenlabs.io
+    body:
+      type: text
+      content: "--a70e2ab0980036f9bef8a73c54c430f2\r\nContent-Disposition: form-data; name=\"model_id\"\r\n\r\nscribe_v2\r\n--a70e2ab0980036f9bef8a73c54c430f2\r\nContent-Disposition: form-data; name=\"cloud_storage_url\"\r\n\r\nhttps://cdn.openai.com/API/docs/audio/alloy.wav\r\n--a70e2ab0980036f9bef8a73c54c430f2--\r\n"
+  response:
+    status: 200
+    headers:
+      access-control-allow-headers:
+      - "*"
+      access-control-allow-methods:
+      - POST, PATCH, OPTIONS, DELETE, GET, PUT
+      access-control-allow-origin:
+      - "*"
+      access-control-expose-headers:
+      - >-
+        current-concurrent-requests, maximum-concurrent-requests,
+        workspace-concurrent-requests, character-cost, fiat-cost-before-overages, fiat-currency,
+        transcription-id
+      access-control-max-age:
+      - "600"
+      alt-svc:
+      - h3=":443"; ma=2592000
+      character-cost:
+      - "2"
+      content-type:
+      - application/json
+      current-concurrent-requests:
+      - "1"
+      fiat-cost-before-overages:
+      - "0.00036364"
+      fiat-currency:
+      - usd
+      maximum-concurrent-requests:
+      - "20"
+      strict-transport-security:
+      - max-age=1800;
+      transcription-id:
+      - IVmNJUGsdML9NBMZf3Dx
+      transfer-encoding:
+      - chunked
+      vary:
+      - Accept-Language
+      workspace-concurrent-requests:
+      - "1"
+    body:
+      type: json
+      content:
+        language_code: eng
+        language_probability: 0.9866735935211182
+        text: >-
+          The sun rises in the east and sets in the west. This simple fact has been
+          observed by humans for thousands of years.
+        words:
+        - text: The
+          start: 0.08
+          end: 0.16
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 0.16
+          end: 0.22
+          type: spacing
+          logprob: 0.0
+        - text: sun
+          start: 0.22
+          end: 0.4
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 0.4
+          end: 0.48
+          type: spacing
+          logprob: 0.0
+        - text: rises
+          start: 0.48
+          end: 0.8
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 0.8
+          end: 0.84
+          type: spacing
+          logprob: 0.0
+        - text: in
+          start: 0.84
+          end: 0.9
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 0.9
+          end: 0.94
+          type: spacing
+          logprob: 0.0
+        - text: the
+          start: 0.94
+          end: 1.06
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 1.06
+          end: 1.12
+          type: spacing
+          logprob: 0.0
+        - text: east
+          start: 1.14
+          end: 1.44
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 1.44
+          end: 1.58
+          type: spacing
+          logprob: 0.0
+        - text: and
+          start: 1.58
+          end: 1.68
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 1.68
+          end: 1.76
+          type: spacing
+          logprob: 0.0
+        - text: sets
+          start: 1.76
+          end: 2.0
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 2.0
+          end: 2.04
+          type: spacing
+          logprob: 0.0
+        - text: in
+          start: 2.04
+          end: 2.1
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 2.1
+          end: 2.14
+          type: spacing
+          logprob: 0.0
+        - text: the
+          start: 2.14
+          end: 2.22
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 2.22
+          end: 2.28
+          type: spacing
+          logprob: 0.0
+        - text: west.
+          start: 2.28
+          end: 2.68
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 2.68
+          end: 3.1
+          type: spacing
+          logprob: 0.0
+        - text: This
+          start: 3.1
+          end: 3.24
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 3.24
+          end: 3.3
+          type: spacing
+          logprob: 0.0
+        - text: simple
+          start: 3.3
+          end: 3.54
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 3.54
+          end: 3.64
+          type: spacing
+          logprob: 0.0
+        - text: fact
+          start: 3.64
+          end: 3.96
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 3.96
+          end: 4.0
+          type: spacing
+          logprob: 0.0
+        - text: has
+          start: 4.0
+          end: 4.14
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 4.14
+          end: 4.18
+          type: spacing
+          logprob: 0.0
+        - text: been
+          start: 4.18
+          end: 4.28
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 4.28
+          end: 4.34
+          type: spacing
+          logprob: 0.0
+        - text: observed
+          start: 4.34
+          end: 4.76
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 4.76
+          end: 4.82
+          type: spacing
+          logprob: 0.0
+        - text: by
+          start: 4.82
+          end: 4.94
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 4.94
+          end: 5.0
+          type: spacing
+          logprob: 0.0
+        - text: humans
+          start: 5.0
+          end: 5.34
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 5.34
+          end: 5.38
+          type: spacing
+          logprob: 0.0
+        - text: for
+          start: 5.38
+          end: 5.52
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 5.52
+          end: 5.58
+          type: spacing
+          logprob: 0.0
+        - text: thousands
+          start: 5.58
+          end: 6.04
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 6.04
+          end: 6.08
+          type: spacing
+          logprob: 0.0
+        - text: of
+          start: 6.08
+          end: 6.18
+          type: word
+          logprob: 0.0
+        - text: " "
+          start: 6.18
+          end: 6.24
+          type: spacing
+          logprob: 0.0
+        - text: years.
+          start: 6.26
+          end: 6.68
+          type: word
+          logprob: 0.0
+        transcription_id: IVmNJUGsdML9NBMZf3Dx
+        audio_duration_secs: 6.96
+  recorded_at: 2026-12-16T02:47:45.712228+00:00

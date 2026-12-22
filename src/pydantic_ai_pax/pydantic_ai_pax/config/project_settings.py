@@ -17,6 +17,7 @@ from pydantic_ai_pax.config import (
     resolve_settings,
 )
 from pydantic_ai_pax.config.hooks import HOOKS_FACTORY, PROJECT_HOOKS, HookTable
+from pydantic_ai_pax.config.managed import layer_settings, load_managed_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore, setting_json
 
 PROJECT_FILE = Path('.pax') / 'settings.json'
@@ -163,6 +164,8 @@ def with_current_approvals(project: ProjectSettings, *, store: SettingsStore | N
     """`project` with its keys split again by what `store` approves now; the file is not read again.
 
     Without a `store`, nothing is approved. Without a file, there is nothing to approve, so `project` stays as it is.
+    A key applies unapproved only if it doesn't widen what the user has now: the managed `defaults` with the saved
+    settings over them.
     """
     root = project.root
     if root is None:
@@ -170,7 +173,9 @@ def with_current_approvals(project: ProjectSettings, *, store: SettingsStore | N
     rows = {} if store is None else store.approved_project_settings(root)
     declared = {**project.overrides, **project.pending}
     approved = frozenset(key for key, value in declared.items() if rows.get(key) == setting_json(value))
-    saved = None if store is None else store.load()
+    saved = (
+        None if store is None else layer_settings(store=store.overrides(), project={}, managed=load_managed_settings())
+    )
     applied = {
         key: value
         for key, value in declared.items()
@@ -184,16 +189,32 @@ def with_current_approvals(project: ProjectSettings, *, store: SettingsStore | N
     )
 
 
+def opened_project(
+    directory: Path | None, *, launched_in: Path, launch_project: ProjectSettings, store: SettingsStore | None
+) -> tuple[Path, ProjectSettings]:
+    """Where a session opened beside the launch's works, by default `launched_in`, and its project settings.
+
+    In `launched_in`, `launch_project` with what `store` approves now; elsewhere, the project file there.
+    """
+    if directory is None or directory == launched_in:
+        project = with_current_approvals(launch_project, store=store)
+    else:
+        project = load_project_settings(directory, store=store)
+    return directory or launched_in, project
+
+
 def load_project_settings(workspace: Path, *, store: SettingsStore | None = None) -> ProjectSettings:
     """Read and validate the project file for `workspace`.
 
     An unreadable file or a bad value fails startup with the path in the message; an unknown key does not.
+    So does a key the managed settings file locks.
     A key outside `SAFE_PROJECT_KEYS` applies only with the value `store` approved for the project's
     root, or as a `run.permissions` no wider than `store` holds; without a `store`, none does.
     """
     path = find_project_file(workspace)
     if path is None:
         return ProjectSettings()
+    managed = load_managed_settings()
     try:
         raw = _FILE.validate_json(path.read_bytes())
         plugins = _PLUGINS.validate_python(raw.pop('plugins', []))
@@ -207,6 +228,11 @@ def load_project_settings(workspace: Path, *, store: SettingsStore | None = None
                 raise ValueError(f'`{name}` is user-only and cannot be set in a project file')
         overrides = {SETTING_KEYS[name]: value for name, value in raw.items() if name in SETTING_KEYS}
         resolve_settings(overrides, stored=True)
+        if managed is not None and (locked := sorted(managed.locked & overrides.keys())):
+            raise ValueError(
+                f"`{SETTING_FIELDS[locked[0]]}` is locked by your organization's managed settings ({managed.path}) "
+                'and cannot be set in a project file'
+            )
     except (OSError, ValueError) as exc:
         raise ValueError(f'{path}: {exc}') from exc
     root = path.parent.parent

@@ -1,6 +1,7 @@
 """Keep terminal ownership until a cancelled menu worker has restored its screen."""
 
 import asyncio
+import sys
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -9,11 +10,12 @@ from threading import Event
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
 import anyio
-from termflow.tui.keys import read_key
+from termflow.tui.keys import read_key as _termflow_read_key
 from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
 from pydantic_ai_pax.ui import telemetry
+from pydantic_ai_pax.ui.menus.windows_keys import read_windows_key
 
 if TYPE_CHECKING:
     from pydantic_ai_pax.plugins.menus import Dialogs
@@ -109,6 +111,15 @@ def worker_stopping() -> bool:
     """Whether the owner has requested that this menu worker release its resources."""
     stop = _STOP.get()
     return stop is not None and stop.is_set()
+
+
+def read_key(*, timeout: float = 0.05) -> str:
+    """Read one terminal key, decoding VT escape sequences alongside scan codes on Windows consoles."""
+    if sys.platform == 'win32' and sys.stdin.isatty():
+        import msvcrt
+
+        return read_windows_key(timeout=timeout, stopping=worker_stopping, kbhit=msvcrt.kbhit, getwch=msvcrt.getwch)
+    return _termflow_read_key(timeout=timeout)
 
 
 def menu_key() -> str:

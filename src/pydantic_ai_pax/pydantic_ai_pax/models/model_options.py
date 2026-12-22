@@ -5,27 +5,26 @@ import re
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.profiles.anthropic import anthropic_model_profile
 from pydantic_ai.profiles.openai import openai_model_profile
-from pydantic_ai_pax.models import hosted
+from pydantic_ai_pax.models.custom_params import CHAT_COMPLETIONS_PROVIDERS
 from pydantic_ai_pax.models.model_settings import (
     GLM_REASONING_EFFORTS,
     ModelSettingsForm,
     claude_defaults,
     gpt_defaults,
 )
-from pydantic_ai_pax.models.profiles import base_model, provider_of
+from pydantic_ai_pax.models.profiles import base_model
 
 
 def model_options(*, model: str) -> dict[str, tuple[str, ...]]:
     """Offer native controls only for the provider that will consume them, whichever profile runs it."""
     from pydantic_ai_pax.models.key_profiles import takes_endpoint, takes_key
 
-    provider, _, name = base_model(model).partition(':')
-    name = name.rsplit('/', 1)[-1]
+    provider, name = _provider_and_name(model)
     family_defaults = bool(gpt_defaults(model=model))
     options: dict[str, tuple[str, ...]] = {key: () for key in ('max_tokens', 'temperature', 'seed', 'custom_params')}
     if provider in ('openai', 'openai-chat', 'openai-responses', 'openai-codex'):
         options = _openai_options(provider=provider, name=name, family_defaults=family_defaults)
-    elif provider in ('anthropic', 'anthropic-compatible', 'gateway/anthropic', 'claude-code'):
+    elif provider in _ANTHROPIC_PROVIDERS:
         options = _anthropic_options(name=name, thinking_default=bool(claude_defaults(model=model)))
     elif provider in ('google', 'google-gla', 'google-vertex'):
         options['top_p'] = ()
@@ -36,9 +35,7 @@ def model_options(*, model: str) -> dict[str, tuple[str, ...]]:
         options.pop('seed')
         options['thinking'] = ()
         # Azure runs on Chat Completions, so it gets rows for the family defaults it sends.
-        if provider in ('openrouter', 'openai-compatible', 'vllm', *hosted.ENDPOINTS) or (
-            provider == 'azure' and family_defaults
-        ):
+        if provider in CHAT_COMPLETIONS_PROVIDERS and (provider != 'azure' or family_defaults):
             options = _openai_options(provider='openai-chat', name=name, family_defaults=family_defaults)
     options['cache'] = ()
     options['context_window'] = ()
@@ -48,6 +45,15 @@ def model_options(*, model: str) -> dict[str, tuple[str, ...]]:
         options['api_key'] = ()
     options.update(_glm_options(name=name))
     return options
+
+
+_ANTHROPIC_PROVIDERS = ('anthropic', 'anthropic-compatible', 'gateway/anthropic', 'claude-code')
+
+
+def _provider_and_name(model: str) -> tuple[str, str]:
+    """The provider without its profile, and the model name without any vendor path."""
+    provider, _, name = base_model(model).partition(':')
+    return provider, name.rsplit('/', 1)[-1]
 
 
 def _glm_options(*, name: str) -> dict[str, tuple[str, ...]]:
@@ -150,8 +156,9 @@ def validate_model_options(*, model: str, form: ModelSettingsForm) -> None:
         raise ValueError('Set anthropic_thinking_mode to enabled before setting its budget.')
     if form.anthropic_thinking_mode == 'enabled':
         _validate_classic_thinking(form=form)
-    if provider_of(model) in ('anthropic', 'anthropic-compatible'):
-        profile = anthropic_model_profile(model.partition(':')[2]) or {}
+    provider, name = _provider_and_name(model)
+    if provider in _ANTHROPIC_PROVIDERS:
+        profile = anthropic_model_profile(name) or {}
         if (
             profile.get('anthropic_disallows_top_effort_when_thinking_disabled', False)
             and form.anthropic_thinking_mode in ('disabled', 'between_tools')

@@ -30,6 +30,7 @@ from pydantic_ai_harness.conversation_search import (
     ConversationSearch,
     ConversationSearchToolset,
     HistoryMatch,
+    HistoryMatches,
     SearchScope,
 )
 from pydantic_ai_harness.step_persistence import RunRecord
@@ -292,3 +293,23 @@ User: unlabeled\
         assert str(exc_info.value) == (
             f'{options} cannot be set with a `SearchableHistorySource`, which ranks its own matches.'
         )
+
+
+async def test_a_search_stopped_before_it_counted_every_message_says_older_ones_were_not_searched() -> None:
+    """`total_messages=None`, from a source that stopped early such as one with a time limit, still reports the cut."""
+    found = HistoryMatch(messages=[ModelRequest(parts=[UserPromptPart('the zebra')])], conversation_id='chat-1')
+    capability = ConversationSearch[None](
+        _IndexedSource(HistoryMatches([found], searched_messages=3, total_messages=None)), scope='conversation'
+    )
+    assert await _search(capability, {'query': 'zebra'}) == snapshot("""\
+Found 1 match(es) for 'zebra' in the newest 3 persisted messages the search reached; older messages were not searched:
+
+[conversation: chat-1]
+User: the zebra\
+""")
+    nothing = ConversationSearch[None](
+        _IndexedSource(HistoryMatches([], searched_messages=0, total_messages=None)), scope='conversation'
+    )
+    assert await _search(nothing, {'query': 'zebra'}) == snapshot(
+        "No matches for 'zebra' in the newest 0 persisted messages the search reached; older messages were not searched."
+    )

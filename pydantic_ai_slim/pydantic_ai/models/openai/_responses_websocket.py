@@ -18,6 +18,9 @@ from openai.types.responses import (
     ResponseIncompleteEvent,
     ResponseStreamEvent,
 )
+from openai.types.responses.response_content_part_buffer_appended_event import ResponseContentPartBufferAppendedEvent
+from openai.types.responses.response_content_part_buffer_created_event import ResponseContentPartBufferCreatedEvent
+from openai.types.responses.response_content_part_buffer_deleted_event import ResponseContentPartBufferDeletedEvent
 from openai.types.responses.response_steer_accepted_event import ResponseSteerAcceptedEvent
 from openai.types.responses.response_steer_failed_event import ResponseSteerFailedEvent
 from openai.types.responses.response_steer_pending_event import ResponseSteerPendingEvent
@@ -386,7 +389,18 @@ class ResponsesWebSocketStream:
             )
         # Steering isn't supported: a lane serves one response at a time, so its cancellation and cleanup have
         # one owner, and steering would need its own event routing.
-        if isinstance(event, (ResponseSteerAcceptedEvent, ResponseSteerPendingEvent, ResponseSteerFailedEvent)):
+        # Content part buffers acknowledge buffer commands that Pydantic AI never sends.
+        if isinstance(
+            event,
+            (
+                ResponseSteerAcceptedEvent,
+                ResponseSteerPendingEvent,
+                ResponseSteerFailedEvent,
+                ResponseContentPartBufferCreatedEvent,
+                ResponseContentPartBufferAppendedEvent,
+                ResponseContentPartBufferDeletedEvent,
+            ),
+        ):
             raise UnexpectedModelBehavior(f'Unexpected Responses WebSocket event: {event.type!r}')
 
         if is_terminal(event):

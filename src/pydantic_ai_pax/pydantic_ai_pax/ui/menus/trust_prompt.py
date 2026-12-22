@@ -7,10 +7,9 @@ from functools import partial
 from rich.cells import cell_len
 from rich.console import Console
 from termflow.tui.layout import truncate
-from termflow.tui.terminal import raw_mode
 
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
-from pydantic_ai_pax.ui.menus.question_menu import answer_keys
+from pydantic_ai_pax.ui.menus.question_menu import run_inline_picker
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptOutput
 from pydantic_ai_pax.ui.prompt.question_input import Paste, QuestionKey, question_input
@@ -29,12 +28,12 @@ def _choice(label: str, *, selected: bool) -> str:
 
 @dataclass(kw_only=True)
 class TrustPrompt:
-    """Two-line inline trust prompt: one question with Yes / No, and one dim detail line."""
+    """Inline trust prompt: one question with Yes / No, and a dim row for each line of detail."""
 
     target: str
     """Folder path shown in the question, abbreviated and sanitized for the terminal."""
     detail: str
-    """Single dim line below the question summarizing what answering No leaves untrusted."""
+    """Dim lines below the question summarizing what answering No leaves untrusted, one row each."""
     trusted: bool = False
     """Highlighted choice; defaults to `No`."""
 
@@ -56,8 +55,11 @@ class TrustPrompt:
             return False
         return None
 
-    def frame(self, *, width: int) -> tuple[str, str]:
-        """Render the question row and single dim detail row, each clipped to `width` cells."""
+    def frame(self, *, width: int) -> tuple[str, ...]:
+        """Render the question row and a dim row for each line of the detail, each clipped to `width` cells.
+
+        A line of its own is never clipped by the one before it, so a notice such as the `.env` warning stays visible.
+        """
         shown = self.target
         budget = max(1, width - len('Trust ? Yes / No'))
         if cell_len(shown) > budget:
@@ -71,28 +73,28 @@ class TrustPrompt:
         yes = _choice('Yes', selected=self.trusted)
         no = _choice('No', selected=not self.trusted)
         question = truncate(f'\x1b[1mTrust {shown}?\x1b[0m {yes}{theme.sgr(theme.MUTED)} / \x1b[0m{no}', width)
-        detail = truncate(f'{theme.sgr(theme.MUTED)}{self.detail}\x1b[0m', width)
-        return (question, detail)
+        details = tuple(truncate(f'{theme.sgr(theme.MUTED)}{line}\x1b[0m', width) for line in self.detail.splitlines())
+        return (question, *details)
 
     def run(self, *, console: Console, key_source: Callable[[], QuestionKey]) -> bool | None:
         """Paint the inline prompt on a temporary `PromptSurface` and erase it cleanly once answered."""
         output = console.file.output if isinstance(console.file, TranscriptOutput) else console.file
         surface = PromptSurface(output=output, size=lambda: console.size)
         try:
-            with raw_mode():
-                for key in answer_keys(
-                    surface, console, lambda: self.frame(width=console.width), key_source
-                ):  # pragma: no branch
-                    if key in ('escape', 'ctrl-c'):
-                        return None
-                    if (result := self.choose(key)) is not None:
-                        return result
+            return run_inline_picker(
+                surface=surface,
+                console=console,
+                rows=lambda: self.frame(width=console.width),
+                key_source=key_source,
+                choose=self.choose,
+                cancels=lambda key: key in ('escape', 'ctrl-c'),
+            )
         finally:
             surface.restore()
 
 
 async def ask_trust(details: str, *, console: Console, target: str = 'this folder') -> bool | None:
-    """Ask whether you trust `target` with one dim `details` line; `None` when dismissed with Esc or Ctrl+C."""
+    """Ask whether you trust `target`, with a dim row for each line of `details`; `None` when dismissed with Esc or Ctrl+C."""
     prompt = TrustPrompt(target=target, detail=details)
     with question_input() as key_source:
         return await run_worker(partial(prompt.run, console=console, key_source=key_source), inline=True)

@@ -1,5 +1,5 @@
+import { useEscape } from '../hooks'
 import { MenuForm } from './MenuForm'
-import { useEscape } from './SettingsWindow'
 import { CloseIcon } from './icons'
 
 /** The menu a bare `/COMMAND` typed here opens, in the page instead of the terminal: its rows, saved as they change. */
@@ -16,7 +16,7 @@ export function CommandMenu({
   onError: (message: string) => void
   onNotice: (message: string) => void
 }) {
-  useEscape(onClose)
+  useEscape(onClose, { underDialogs: true, underFields: true })
   return (
     <div className="overlay" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
       <div className="command-menu" role="dialog" aria-modal="true" aria-label={`/${command}`}>

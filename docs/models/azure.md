@@ -79,6 +79,28 @@ agent = Agent(model)
 ...
 ```
 
+## Custom deployment names
+
+Pydantic AI detects a model's capabilities from the deployment name, the way it does from a model name on other providers. A deployment whose name doesn't identify a known model, such as `prod-chat`, gets the OpenAI profile, which assumes an OpenAI model is behind it. Among other things, that profile sends a [system message inside the conversation](../message-history.md) as a native `system` or `developer` message, with the operator authority that implies.
+
+If your deployment serves a different model, pass that model's profile to the model with `profile=`. [`AzureProvider.model_profile`][pydantic_ai.providers.azure.AzureProvider.model_profile] gives you the profile Pydantic AI would use if the deployment were named after the model it serves, so requests keep your deployment name while capabilities are detected from the model:
+
+```python {gateway_toggle="skip"}
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.azure import AzureProvider
+
+model = OpenAIChatModel(
+    'prod-chat',
+    provider=AzureProvider(
+        azure_endpoint='https://your-resource.openai.azure.com/openai/v1/',
+        api_key='your-api-key',
+    ),
+    profile=AzureProvider.model_profile('grok-4-1-fast-reasoning'),
+)
+agent = Agent(model)
+```
+
 ## Using Azure with the Responses API
 
 Microsoft Foundry also supports the OpenAI Responses API through [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel]. This is particularly recommended when working with document inputs ([`DocumentUrl`][pydantic_ai.DocumentUrl] and [`BinaryContent`][pydantic_ai.BinaryContent]), as Azure's Chat Completions API does not support these input types.
@@ -184,7 +206,7 @@ Native structured output using [`NativeOutput`][pydantic_ai.output.NativeOutput]
 
 ### Custom profile with `OpenAIProvider`
 
-The generic `openai:` prefix and [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] select OpenAI profiles even when `OPENAI_BASE_URL` or `base_url` points to Azure. To keep that provider, explicitly pass the profile returned by [`AzureProvider.model_profile`][pydantic_ai.providers.azure.AzureProvider]. This reuses the Azure Grok tool-schema conversion and preserves native structured-output schemas.
+The generic `openai:` prefix and [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] select OpenAI profiles even when `OPENAI_BASE_URL` or `base_url` points to Azure. To keep that provider, explicitly pass the profile returned by [`AzureProvider.model_profile`][pydantic_ai.providers.azure.AzureProvider.model_profile]. This reuses the Azure Grok tool-schema conversion and preserves native structured-output schemas.
 
 ```python {gateway_toggle="skip"}
 from pydantic_ai import Agent

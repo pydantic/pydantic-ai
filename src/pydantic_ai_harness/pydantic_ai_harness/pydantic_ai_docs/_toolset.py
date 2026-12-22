@@ -48,8 +48,8 @@ def _installed_docs_ref() -> str:
 class PydanticAIDocsTopic(str, Enum):  # noqa: UP042
     """A Pydantic AI documentation page that `read_pyai_docs` can return.
 
-    The value is the topic name the model passes. `_PAGES` maps it to the page's
-    path relative to the pydantic-ai `docs/` directory, used for both a local
+    The value is the topic name the model passes; `page` is the page's path
+    relative to the pydantic-ai `docs/` directory, used for both a local
     checkout file and a raw-markdown URL.
     """
 
@@ -59,6 +59,11 @@ class PydanticAIDocsTopic(str, Enum):  # noqa: UP042
     tools_advanced = 'tools-advanced'
     toolsets = 'toolsets'
     agent = 'agent'
+
+    @property
+    def page(self) -> str:
+        """This topic's page, relative to pydantic-ai's `docs/` directory, such as `capabilities/overview.md`."""
+        return _PAGES[self]
 
 
 _PAGES: dict[PydanticAIDocsTopic, str] = {

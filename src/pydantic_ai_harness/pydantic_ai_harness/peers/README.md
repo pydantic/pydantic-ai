@@ -4,8 +4,6 @@ Let an agent discover and message other agent sessions without controlling their
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/peers/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Peers: discover and message another agent session
@@ -83,7 +81,7 @@ For sessions across processes or machines, implement `PeerConnection` in the hos
 - `send()` builds a `PeerMessage` whose `sender` is a `PeerSender` taken from the host's authenticated identity, never from the model's tool arguments. It delivers the message, returns a `PeerDelivery` (`delivered`, `queued`, or `refused`), and raises `LookupError` for a peer that disappeared.
 - `send()` also receives an idempotency `key` for the sending tool call; a retried send with the same key must not deliver a second message. `InMemoryPeerNetwork` derives the message ID from `key`, so `LocalPeerInbox` drops a repeat that is still pending or among its last `max_pending` acknowledged messages; custom transports pairing with `LocalPeerInbox` should derive the message ID from `key` the same way.
 
-`LocalPeerInbox(path=...)` saves pending messages to an atomically replaced JSON file at a host-chosen per-recipient path. Use a private directory for that path. An inbox without `path` keeps messages only in memory. Use `LocalPeerInbox(accepting=False)` to refuse new messages, or change its `accepting` flag later; pending messages are retained. A file-backed inbox does not provide a network or coordinate simultaneous writers across processes. Pass the same inbox to the recipient's transport endpoint and `Peers(connection, inbox=...)`; without an inbox bound to `Peers`, the capability provides sending tools but does not read a recipient inbox.
+`LocalPeerInbox(path=...)` saves pending messages to an atomically replaced JSON file at a host-chosen per-recipient path, on the machine running the agent, not in the workspace. Use a private directory for that path. An inbox without `path` keeps messages only in memory. Use `LocalPeerInbox(accepting=False)` to refuse new messages, or change its `accepting` flag later; pending messages are retained. A file-backed inbox does not provide a network or coordinate simultaneous writers across processes. Pass the same inbox to the recipient's transport endpoint and `Peers(connection, inbox=...)`; without an inbox bound to `Peers`, the capability provides sending tools but does not read a recipient inbox.
 
 To hold messages in host storage instead, implement `PeerInbox`. `Peers` calls `take(run_id)` before and after each model request: the first call claims the inbox for that run, and each call returns the messages the run has not taken yet. It calls `acknowledge(message_id)` once a message has entered conversation history, and `release(run_id)` when the run ends; messages taken but not acknowledged stay held for the next run. While one run holds the inbox, `take` returns nothing to another. `LocalPeerInbox` is the in-process implementation.
 
@@ -104,7 +102,7 @@ To hold messages in host storage instead, implement `PeerInbox`. `Peers` calls `
 
 `text` is limited to `MAX_MESSAGE_BYTES` UTF-8 bytes. The inbox file of `LocalPeerInbox` is not a cross-process contract: other processes reach a recipient through the host's transport, which admits each message into the recipient's inbox.
 
-Incoming text arrives as a `PeerMessagePart`, a [capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) with no authority. The model sees it on the user channel as `<peer_message sender="alice" id="msg-1">...</peer_message>`, with the host-supplied sender handle and a note that the peer wrote it rather than the user or the application. Text that imitates a frame gets a note naming the peer instead of being escaped.
+Incoming text arrives as a `PeerMessagePart`, a [capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) with no authority. The model sees it on the user channel as `<pyai:data kind="peers.message" sender="alice" id="msg-1">...</pyai:data>`, with the host-supplied sender handle and a note that the peer wrote it rather than the user or the application. Text that imitates a frame gets a note naming the peer instead of being escaped.
 
 A peer message cannot grant approval, but it can still steer a running agent into any tool that does not require approval. If peers can reach the agent, require approval for tools with side effects.
 

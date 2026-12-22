@@ -196,6 +196,34 @@ class SpillingWorkflow:
         return (await spilling_agent.run(prompt)).output
 
 
+def _done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('done')])
+
+
+def _skills_agent(skills: bool) -> Agent[None, str]:
+    return Agent(
+        FunctionModel(_done),
+        name='skills_coder_agent',
+        deps_type=type(None),
+        capabilities=[
+            LocalWorkspace[None](WORK),
+            Coder[None](repo_context=False, sub_agents=False, skills=skills),
+            TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+        ],
+    )
+
+
+_skills_agents = [_skills_agent(skills=True)]
+"""The agent `SkillsWorkflow` runs, swapped to record a history as a release before bundled skills did."""
+
+
+@workflow.defn
+class SkillsWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _skills_agents[0].run(prompt)).output
+
+
 @pytest.fixture(scope='module')
 def anyio_backend() -> str:
     """Temporal's Python SDK runs on asyncio."""
@@ -373,3 +401,35 @@ def test_workspace_capabilities_register_their_toolsets() -> None:
     for toolset in agent.toolsets:
         toolset.apply(lambda leaf: ids.add(leaf.id))
     assert {'file_system', 'shell', 'background_shell', 'repo_context', 'tool_output_limits'} <= ids
+
+
+async def test_a_run_recorded_before_bundled_skills_replays_without_them(client: Client, workspace: Path) -> None:
+    """A history without `Coder`'s bundled skills replays on the code that bundles them, skipping their discovery."""
+    current = _skills_agents[0]
+    _skills_agents[0] = recorded = _skills_agent(skills=False)
+    workflow_id = f'test_coder_temporal_skills_{uuid.uuid4()}'
+    try:
+        async with Worker(
+            client,
+            task_queue=TASK_QUEUE,
+            workflows=[SkillsWorkflow],
+            plugins=[AgentPlugin(recorded)],
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ):
+            await client.execute_workflow(
+                SkillsWorkflow.run,
+                'hi',
+                id=workflow_id,
+                task_queue=TASK_QUEUE,
+                execution_timeout=timedelta(seconds=60),
+            )
+            history = await client.get_workflow_handle(workflow_id).fetch_history()
+    finally:
+        _skills_agents[0] = current
+
+    replay = await Replayer(
+        workflows=[SkillsWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None

@@ -87,6 +87,7 @@ def test_derived_kinds_are_unchanged() -> None:
         file_system.FilesSearchedEvent: 'file_system.files_searched',
         shell.CommandFinishedEvent: 'shell.command_finished',
         shell.CommandOutputEvent: 'shell.command_output',
+        shell.CommandProgressEvent: 'shell.command_progress',
         shell.CommandStartedEvent: 'shell.command_started',
         sub_agents.AgentCreatedEvent: 'sub_agents.agent_created',
         sub_agents.TaskAssignedEvent: 'sub_agents.task_assigned',

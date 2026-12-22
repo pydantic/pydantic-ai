@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from . import _run_user, _utils, exceptions, messages as _messages, models
 from ._context_size import context_input_tokens
+from ._deferred_capabilities import context_code_unloaded_capability_ids
 from ._genai_prices import best_effort_price
 from ._output import (
     BaseObjectOutputProcessor,
@@ -32,7 +33,14 @@ from ._output import (
     run_output_with_hooks,
     truncated_output_message,
 )
-from ._run_context import AgentDepsT, RunContext, dispatch_event_stream, recorded_workspace_ref
+from ._run_context import (
+    AgentDepsT,
+    ContextValues,
+    RunContext,
+    dispatch_event_stream,
+    recorded_workspace_ref,
+    run_step_scope,
+)
 from ._sync_stream import SyncStreamBridge
 from .messages import AgentStreamEvent, ModelResponseStreamEvent
 from .output import (
@@ -46,7 +54,7 @@ from .usage import RunUsage, UsageLimits
 from .workspaces import Workspace, WorkspaceRef
 
 if TYPE_CHECKING:
-    from ._agent_graph import GraphAgentState, ResponseRejection
+    from ._agent_graph import GraphAgentState, NextOpenedStream, OpenedStream, ResponseRejection
     from ._appended_messages import AppendedMessages
     from .capabilities.abstract import AbstractCapability
     from .run import AgentRunResult
@@ -82,6 +90,8 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
     """The `max_tokens` the request was made with, for the error raised when the token limit cut off the output."""
     _attempt: int = field(default=1, repr=False)
     """The attempt at the request step that the stream came from, which its events' `origin` records."""
+    _step_context_values: ContextValues = field(default=(), repr=False)
+    """What the run's `wrap_run` and `before_run` set, current while the consumer drives the stream."""
     _origin: _messages.ModelResponseOrigin | None = field(default=None, init=False, repr=False)
     """The origin the events of the current attempt are stamped with, built on its first event."""
 
@@ -97,6 +107,12 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
     _rejection: ResponseRejection | None = field(default=None, repr=False)
     """Awaited once the model stream has finished or been abandoned, with what it streamed and whether it was cut
     short, for the event reporting that its response was rejected, if it was."""
+    _reattempts: bool = field(default=True, repr=False)
+    """Whether the consumer takes another attempt's stream after a rejected response. `run_stream()` doesn't: it hands
+    out its result at the first attempt's final result."""
+    _next_stream: NextOpenedStream | None = field(default=None, repr=False)
+    """Awaited once a rejection of the finished model stream's response was reported, for the stream of the attempt
+    the request step makes instead, which this stream then reads."""
 
     # Set by `_abandon_model_stream()`: awaited for the response that replaces the abandoned model stream.
     _replacement_response: Callable[[], Awaitable[_messages.ModelResponse | None]] | None = field(
@@ -207,7 +223,8 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 yield text
         else:
             async for text in self._stream_response_text(delta=False, debounce_by=debounce_by):
-                with output_pipeline_scope():
+                # Validation is a step of the run the consumer drives, as in `validate_response_output`.
+                with output_pipeline_scope(), run_step_scope(self._run_ctx, self._step_context_values):
                     for validator in self._output_validators:
                         text = await validator.validate(text, replace(self._run_ctx, partial_output=True))
                 yield text
@@ -339,8 +356,9 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         self, message: _messages.ModelResponse, *, allow_partial: bool = False
     ) -> OutputDataT:
         """Validate a structured result message."""
-        # The consumer drives validation, so bind the run's user for the output validators and functions it runs.
-        with _run_user.bind_user_id(self._run_ctx.user_id):
+        # The consumer drives validation, so bind the run's user, and make the run's context current, for the output
+        # validators and functions it runs.
+        with _run_user.bind_user_id(self._run_ctx.user_id), run_step_scope(self._run_ctx, self._step_context_values):
             return await self._validate_response_output(message, allow_partial=allow_partial)
 
     async def _validate_response_output(self, message: _messages.ModelResponse, *, allow_partial: bool) -> OutputDataT:
@@ -529,6 +547,9 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 # Text parts that are interrupted by a built-in tool call should not be joined together directly
                 yield '\n\n', event.index
                 last_text_index = None
+            elif isinstance(event, _messages.ModelResponseRejectedEvent):
+                # The next attempt's response is another one: its tool call doesn't interrupt the rejected response's text.
+                last_text_index = None
 
     def __aiter__(self) -> AsyncIterator[AgentStreamEvent]:
         """Stream [`AgentStreamEvent`][pydantic_ai.messages.AgentStreamEvent]s, interleaving events emitted into the run's event buffer."""
@@ -567,7 +588,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         if events_iterator is not None:
             for scope in self._pull_scopes:
                 scope.cancel()
-            with anyio.CancelScope(shield=True):
+            with anyio.CancelScope(shield=True), run_step_scope(self._run_ctx, self._step_context_values):
                 async with self._anext_lock:
                     await _utils.aclose_if_supported(events_iterator)
 
@@ -599,7 +620,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         """The event reporting that `streamed` was rejected, if it was."""
         if self._rejection is None:
             return None
-        return await self._rejection(streamed, cut_short, self._attempt)
+        return await self._rejection(streamed, cut_short, self._attempt, self._reattempts)
 
     def _with_origin(self, event: ModelResponseStreamEvent) -> ModelResponseStreamEvent:
         """The event, stamped with the origin of the response it came from."""
@@ -611,11 +632,29 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             )
         return replace(event, origin=origin)
 
+    async def _read_attempt(self, opened: OpenedStream) -> None:
+        """Read `opened`, the stream of the attempt made after a rejected response, as the step's response from now on."""
+        # A `cancel()` that landed between the rejection and this attempt's stream was meant for the response being
+        # read, which is this one now.
+        cancel_requested = self._raw_stream_response.cancelled
+        # The rejected response's usage is already in the run's, so the usage snapshot is taken again.
+        self._raw_stream_response = opened.stream
+        self._model_request_parameters = opened.model_request_parameters
+        self._model_id = opened.model_id
+        self._attempt = opened.attempt
+        self._origin = None
+        self._model_stream_finished = False
+        self._response_usage_recorded = False
+        self._refresh_initial_run_ctx_usage()
+        if cancel_requested:
+            await self._raw_stream_response.cancel()
+
     async def _model_events(self) -> AsyncIterator[_ModelOrRejectionEvent]:
         """The model stream's events, followed by its replacement's if the stream was abandoned, stamped with their origin.
 
         A rejection of the streamed response is reported between the two, or after the model stream's events
-        when nothing replaces them.
+        when nothing replaces them. When the request step makes another attempt instead of a rejected response, that
+        attempt's stream is read next, the same way.
         """
         events = aiter(self._raw_stream_response)
         while self._replacement_response is None:
@@ -626,14 +665,21 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                         event = await anext(events)
                     except StopAsyncIteration:
                         pass
+            if event is not None:
+                yield self._with_origin(event)
+                continue
             if self._replacement_response is not None:
                 break
-            if event is None:
-                self._model_stream_finished = True
-                if rejected := await self._rejected(self.response, cut_short=False):
-                    yield rejected
+            self._model_stream_finished = True
+            if not (rejected := await self._rejected(self.response, cut_short=False)):
                 return
-            yield self._with_origin(event)
+            yield rejected
+            # Set along with `_rejection`, which reported the rejection this follows.
+            assert self._next_stream is not None
+            if (opened := await self._next_stream()) is None:
+                return
+            await self._read_attempt(opened)
+            events = aiter(self._raw_stream_response)
 
         streamed = self.response
         response = await self._replacement_response()
@@ -656,7 +702,9 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         while True:
             async with self._anext_lock:
                 event: AgentStreamEvent | None = None
-                with anyio.CancelScope() as scope:
+                # The consumer drives the stream, so each pull is a step of the run (see `run_step_scope`) for the
+                # capability chain it advances, and nothing stays bound across the yield to the consumer.
+                with anyio.CancelScope() as scope, run_step_scope(self._run_ctx, self._step_context_values):
                     self._pull_scopes.add(scope)
                     try:
                         try:
@@ -1474,10 +1522,16 @@ def _get_deferred_tool_requests(
     """Get the deferred tool requests from the model response tool calls."""
     approvals: list[_messages.ToolCallPart] = []
     calls: list[_messages.ToolCallPart] = []
+    # A call to a tool of a capability the application unloaded, and nothing has loaded again, is refused when tool
+    # calls are processed, as `ToolManager` does, so it isn't a request for the application to carry out.
+    ctx = tool_manager.ctx
+    unloaded = (
+        context_code_unloaded_capability_ids(ctx).keys() - ctx.active_capability_ids if ctx is not None else set[str]()
+    )
 
     for tool_call in tool_calls:
         tool_def = tool_manager.get_tool_def(tool_call.tool_name)
-        if tool_def is not None:  # pragma: no branch
+        if tool_def is not None and tool_def.capability_id not in unloaded:
             if tool_def.kind == 'unapproved':
                 approvals.append(tool_call)
             elif tool_def.kind == 'external':

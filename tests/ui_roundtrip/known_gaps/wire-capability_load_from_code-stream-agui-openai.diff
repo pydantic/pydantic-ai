@@ -9,7 +9,12 @@
 -   "content": "<pyai:context id=\"capability:refunds\">\nQuote the refund policy.\n</pyai:context>"
 -  },
 -  {
-@@ -343,12 +334,0 @@
+@@ -306,0 +299,4 @@
++  },
++  {
++   "role": "system",
++   "content": "The following tool(s) are no longer available: `refund_status`"
+@@ -343,12 +338,0 @@
 -  },
 -  {
 -   "type": "function",
@@ -22,7 +27,7 @@
 -     "type": "object"
 -    }
 -   }
-@@ -388,8 +367,0 @@
+@@ -388,8 +371,0 @@
 -   "role": "system",
 -   "content": "The following tool(s) are now available: `refund_status`"
 -  },
@@ -31,7 +36,12 @@
 -   "content": "<pyai:context id=\"capability:refunds\">\nQuote the refund policy.\n</pyai:context>"
 -  },
 -  {
-@@ -439,0 +412,8 @@
+@@ -422,0 +399,4 @@
++   "role": "system",
++   "content": "The following tool(s) are no longer available: `refund_status`"
++  },
++  {
+@@ -439,0 +420,8 @@
 +  },
 +  {
 +   "role": "system",
@@ -40,7 +50,7 @@
 +  {
 +   "role": "system",
 +   "content": "<pyai:context id=\"capability:refunds\">\nQuote the refund policy.\n</pyai:context>"
-@@ -521,8 +500,0 @@
+@@ -521,8 +508,0 @@
 -   "role": "system",
 -   "content": "The following tool(s) are now available: `refund_status`"
 -  },
@@ -49,7 +59,12 @@
 -   "content": "<pyai:context id=\"capability:refunds\">\nQuote the refund policy.\n</pyai:context>"
 -  },
 -  {
-@@ -572,0 +545,8 @@
+@@ -555,0 +536,4 @@
++   "role": "system",
++   "content": "The following tool(s) are no longer available: `refund_status`"
++  },
++  {
+@@ -572,0 +557,8 @@
 +  },
 +  {
 +   "role": "system",

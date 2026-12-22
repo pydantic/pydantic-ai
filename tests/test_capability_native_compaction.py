@@ -21,6 +21,7 @@ from pydantic_ai import (
     CompactionPart,
     CompactionRecord,
     CompactionStartEvent,
+    CompactionSurvival,
     FunctionToolCallEvent,
     ModelMessage,
     ModelRequest,
@@ -43,7 +44,15 @@ from pydantic_ai.capabilities import (
     on_event,
 )
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UserError
-from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.messages import (
+    CapabilityInstructionSource,
+    DataCapabilityPart,
+    InstructionBaselinePart,
+    InstructionDeltaPart,
+    InstructionId,
+    OperatorSource,
+)
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.profiles import CompactionInstructionsMode, ModelProfile
@@ -90,6 +99,13 @@ class CompactingModel(FunctionModel):
     async def compact_messages(
         self, request_context: ModelRequestContext, *, instructions: str | None = None
     ) -> ModelResponse:
+        if any(
+            isinstance(part, InstructionDeltaPart | InstructionBaselinePart)
+            for message in request_context.messages
+            for part in message.parts
+        ):
+            # Like the provider adapters, which can only send a history `prepare_messages` rendered.
+            raise UserError('Instruction state must be rendered by `prepare_messages` before compacting.')
         self.compacted.append((list(request_context.messages), instructions))
         if self.fails:
             raise ModelAPIError(model_name=self.model_name, message='compaction rate limited')
@@ -290,6 +306,50 @@ async def test_native_compaction_keeps_the_system_prompt_when_a_tool_compacts_th
     assert isinstance(messages[1].parts[0], CompactionPart)
     assert messages[2].parts == [ToolCallPart('compact_now', {}, tool_call_id='call')]
     assert result.compactions[0].kept_from == 2
+
+
+async def test_native_compaction_sends_the_history_as_prepare_messages_renders_it():
+    """Instruction state in the stored history is rendered before the model compacts it, as for any request.
+
+    Sent as stored, the adapter rejected it with a `UserError`, failing every request once compaction triggered.
+    Not a VCR test: what's under test is the history handed to `compact_messages`, which a stand-in records exactly.
+    """
+    model = CompactingModel('primary')
+    delta = InstructionDeltaPart(id=InstructionId(CapabilityInstructionSource('clock')), content='It is noon.')
+    stored = [
+        ModelRequest(parts=[UserPromptPart('My name is Bob.', timestamp=TIMESTAMP), delta], timestamp=TIMESTAMP),
+        ModelResponse(parts=[TextPart('Hi Bob!')], timestamp=TIMESTAMP),
+    ]
+    # Sent as stored, the model rejects it, as the adapters do.
+    unrendered = ModelRequestContext(
+        model=model, messages=stored, model_settings=None, model_request_parameters=ModelRequestParameters()
+    )
+    with pytest.raises(UserError):
+        await model.compact_messages(unrendered)
+    agent = Agent(model, capabilities=[RequestOnce(), NativeCompaction()])
+    result = await agent.run('What is my name?', message_history=stored)
+
+    [(compacted, _)] = model.compacted
+    assert compacted == snapshot(
+        [
+            ModelRequest(
+                parts=[
+                    UserPromptPart(content='My name is Bob.', timestamp=IsDatetime()),
+                    UserPromptPart(
+                        content="""\
+<system><pyai:context id="capability:clock">
+It is noon.
+</pyai:context></system>\
+""",
+                        timestamp=IsDatetime(),
+                    ),
+                ],
+                timestamp=IsDatetime(),
+            ),
+            ModelResponse(parts=[TextPart(content='Hi Bob!')], timestamp=IsDatetime()),
+        ]
+    )
+    assert result.output == 'answered by primary'
 
 
 async def test_native_compaction_leaves_an_unsupported_model_to_the_next_capability():
@@ -620,3 +680,39 @@ async def test_run_stream_events_request_compaction():
     assert [focus for _, focus in model.compacted] == ['the name']
     assert events.result is not None
     assert len(events.result.compactions) == 1
+
+
+@dataclass(kw_only=True)
+class SessionPart(
+    DataCapabilityPart[str],
+    namespace='test_native_compaction',
+    tag='session',
+    compaction_survival=CompactionSurvival(keep_latest_by=()),
+):
+    pass
+
+
+async def test_native_compaction_keeps_the_latest_part_that_must_survive():
+    """A provider's compaction drops the whole history it was given; the latest surviving part is added after it."""
+    model = CompactingModel('primary')
+    agent = Agent(model, capabilities=[RequestOnce(), NativeCompaction()])
+    earlier = SessionPart(content='state v1', source=OperatorSource())
+    latest = SessionPart(content='state v2', source=OperatorSource())
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('My name is Bob.', timestamp=TIMESTAMP), earlier], timestamp=TIMESTAMP),
+        ModelResponse(parts=[TextPart('Hi Bob!')], timestamp=TIMESTAMP),
+        ModelRequest(parts=[latest], timestamp=TIMESTAMP),
+        ModelResponse(parts=[TextPart('Noted.')], timestamp=TIMESTAMP),
+    ]
+    result = await agent.run('What is my name?', message_history=history)
+
+    messages = result.all_messages()
+    assert [[type(part).__name__ for part in message.parts] for message in messages] == snapshot(
+        [['CompactionPart'], ['SessionPart'], ['UserPromptPart'], ['TextPart']]
+    )
+    assert messages[1].parts[0] is latest
+    # Sent to the model after the compaction response, rendered.
+    [seen] = model.seen
+    assert 'state v2' in repr(seen) and 'state v1' not in repr(seen)
+    [record] = result.compactions
+    assert (record.messages_before, record.messages_after, record.kept_from) == (5, 3, 2)

@@ -1,11 +1,54 @@
 """Function-models shared by the Pax plugin tests."""
 
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
+from dataclasses import replace
 from types import TracebackType
 from typing import Self
 
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelRequestPart,
+    ModelResponse,
+    TextContent,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+
+
+def _states_working_directory(part: ModelRequestPart) -> bool:
+    if not isinstance(part, UserPromptPart) or isinstance(part.content, str):
+        return False
+    text = ''.join(item.content for item in part.content if isinstance(item, TextContent))
+    return text.startswith(
+        '<pyai:data kind="pydantic_ai.capability_instructions" capability="announce_working_directory">'
+        'The working directory is '
+    )
+
+
+def without_working_directory(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+    """`messages` as a model was sent them, without the working directory stated as data, and the note before it.
+
+    Pax runs in an untrusted folder, such as `tmp_path`, have a workspace below `'operator'`, so
+    `AnnounceWorkingDirectory` states the path as a framed block on the user channel rather than in the instructions.
+    A scripted model that reads the user's prompt from that channel leaves it out.
+    """
+    kept: list[ModelMessage] = []
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            kept.append(message)
+            continue
+        parts: list[ModelRequestPart] = []
+        for part in message.parts:
+            if _states_working_directory(part):
+                parts.pop()  # The note about the block, which comes right before it.
+                continue
+            parts.append(part)
+        kept.append(replace(message, parts=parts))
+    return kept
 
 
 def streamed(respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse]) -> FunctionModel:

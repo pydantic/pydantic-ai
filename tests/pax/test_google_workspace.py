@@ -1,4 +1,4 @@
-"""The `google_workspace` built-in: named-key auth, `/google_workspace`, settings, and its declaration."""
+"""The `google_workspace` built-in: named-key auth, `/google-workspace`, settings, and its declaration."""
 
 import asyncio
 import io
@@ -140,9 +140,17 @@ async def activate_quietly(plugin: PluginHost[None]) -> str:
 async def test_activate_without_a_key_warns_and_fails_closed_on_use() -> None:
     plugin = host()
     warning = await activate_quietly(plugin)
-    assert 'Run /google_workspace' in warning
+    assert 'Run /google-workspace' in warning
     commands = load_plugin(google_workspace.GoogleWorkspacePlugin, plugin).commands
-    assert [command.name for command in commands] == ['google_workspace']
+    assert [command.name for command in commands] == ['google-workspace', 'google_workspace']
+    assert await commands.execute_async('/google-workspace status') == (
+        f'{google_workspace.missing("GOOGLE_ACCESS_TOKEN")} Products: gmail, calendar, drive; read-only tools true.'
+    )
+    api_keys.save_key(name='GOOGLE_ACCESS_TOKEN', value='token')
+    assert await commands.execute_async('/google-workspace status') == (
+        'Google Workspace uses GOOGLE_ACCESS_TOKEN from /keys. Products: gmail, calendar, drive; read-only tools true.'
+    )
+    api_keys.delete_key(name='GOOGLE_ACCESS_TOKEN')
     with pytest.raises(UserError) as error:
         await run_token(loaded(plugin))
     assert str(error.value) == google_workspace.missing('GOOGLE_ACCESS_TOKEN')
@@ -237,10 +245,10 @@ async def test_key_cancel_and_empty_entry_leave_no_key(answer: Back | Type) -> N
     assert script.asked == [TOKEN_DIALOG]
     assert api_keys.load_keys() == {}
     assert load_credentials(account='google-workspace') is None
-    with pytest.raises(ValueError, match='Usage'):
-        await load_plugin(google_workspace.GoogleWorkspacePlugin, plugin).commands.execute_async(
-            '/google_workspace secret'
-        )
+    commands = load_plugin(google_workspace.GoogleWorkspacePlugin, plugin).commands
+    for name in ('/google-workspace', '/google_workspace'):  # the second, deprecated, still works
+        with pytest.raises(ValueError, match='Usage'):
+            await commands.execute_async(f'{name} secret')
 
 
 class DeletingDialogs(ScriptedDialogs):
@@ -258,7 +266,7 @@ class DeletingDialogs(ScriptedDialogs):
 async def test_a_key_deleted_while_picking_is_reported() -> None:
     api_keys.save_key(name='WORK_GOOGLE', value='shared-token')
     [message] = await google_workspace.pick_key(DeletingDialogs([Pick(value='WORK_GOOGLE')]))
-    assert 'through /google_workspace' in message
+    assert 'through /google-workspace' in message
     assert load_credentials(account='google-workspace') is None
 
 
@@ -307,8 +315,10 @@ async def test_menu_edits_options_and_saves_each_one_immediately(
     settings = source(plugin)
     rows = {row.key: row for row in settings.rows()}
     assert settings.current(rows['services']) == 'drive, docs, calendar'
-    assert settings.problem(rows['read_only'], 'maybe') == 'Choose true or false.'
+    assert settings.problem(rows['read_only'], 'maybe') == 'Input should be a valid boolean'
     assert settings.problem(rows['read_only'], 'true') is None
+    assert settings.problem(rows['token'], 'WORK_GOOGLE') is None, 'chosen through its action'
+    assert settings.problem(rows['services'], 'drive, docs') is None, 'chosen through its action'
     settings.reset(rows['read_only'])
     settings.reset(rows['include_instructions'])
     settings.reset(rows['services'])
@@ -344,7 +354,7 @@ async def test_the_last_product_cannot_be_removed(monkeypatch: pytest.MonkeyPatc
 
 
 def test_a_key_deleted_before_saving_the_choice_points_to_google_workspace() -> None:
-    with pytest.raises(UserError, match='through /google_workspace'):
+    with pytest.raises(UserError, match='through /google-workspace'):
         api_keys.save_key_connection(account='google-workspace', token=KeyReference(name='GONE'), value='{}')
     assert load_credentials(account='google-workspace') is None
 
@@ -352,14 +362,14 @@ def test_a_key_deleted_before_saving_the_choice_points_to_google_workspace() -> 
 async def test_an_invalid_saved_choice_fails_closed(store: SettingsStore) -> None:
     save_credentials(account='google-workspace', value='{"token": ["inline-secret"]}')
     plugin = host()
-    assert 'Run /google_workspace again' in await activate_quietly(plugin)
+    assert 'Run /google-workspace again' in await activate_quietly(plugin)
     with pytest.raises(UserError) as error:
         await run_token(loaded(plugin))
     assert 'inline-secret' not in str(error.value)
     settings = source(plugin)
     assert settings.current(settings.rows()[0]) == '(invalid; Enter to choose again)'
     api_keys.save_key(name='ANY', value='unrelated')
-    with pytest.raises(UserError, match='through /google_workspace'):
+    with pytest.raises(UserError, match='through /google-workspace'):
         api_keys.rename_key(name='ANY', new_name='OTHER', store=store)
 
 
@@ -405,8 +415,8 @@ def test_declared_as_a_disabled_builtin_that_enables_from_the_menu(tmp_path: Pat
 async def test_plugins_configure_opens_the_google_workspace_menu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`/plugins configure google_workspace` and `/google_workspace` open the same declared menu."""
-    script = Script(lists=[MenuResult(cancelled=True)] * 2, choices=[], texts=[])
+    """`/plugins configure google_workspace`, `/google-workspace` and its deprecated `/google_workspace` open the same menu."""
+    script = Script(lists=[MenuResult(cancelled=True)] * 3, choices=[], texts=[])
     monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
     [declaration] = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'google_workspace']
     store = SettingsStore(tmp_path / 'settings.db')
@@ -424,8 +434,9 @@ async def test_plugins_configure_opens_the_google_workspace_menu(
         assert await plugins.command(['configure', 'google_workspace']) == 'Google Workspace: nothing changed.'
         [entry] = plugins.entries()
         assert entry.loaded is not None
-        assert await entry.loaded.commands.execute_async('/google_workspace') == 'Google Workspace: nothing changed.'
-        assert script.opened == ['list', 'list']
+        for name in ('/google-workspace', '/google_workspace'):  # the second, deprecated, still works
+            assert await entry.loaded.commands.execute_async(name) == 'Google Workspace: nothing changed.'
+        assert script.opened == ['list', 'list', 'list']
     finally:
         await plugins.close('exit')
 

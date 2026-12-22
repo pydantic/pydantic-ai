@@ -50,7 +50,9 @@ async def compact_with_model(
     model = conversation.model
     compact_context = ModelRequestContext(
         model=model,
-        messages=request.messages[:kept_from],
+        # The history is stored as the run keeps it; the model is sent it as `prepare_messages` renders it, like the
+        # conversation's own request, or an adapter rejects the instruction state it records.
+        messages=model.prepare_messages(list(request.messages[:kept_from]), conversation.parameters),
         model_settings=conversation.settings,
         model_request_parameters=conversation.parameters,
     )

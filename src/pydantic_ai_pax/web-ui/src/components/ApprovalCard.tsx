@@ -2,6 +2,7 @@ import { useState } from 'react'
 import type { AnswerBody, ApprovalInfo, Questions } from '../protocol'
 import { DiffView } from './DiffView'
 import { ShieldIcon } from './icons'
+import { errorMessage } from '../format'
 
 interface Props {
   request: Questions
@@ -12,7 +13,7 @@ interface Props {
 }
 
 /** A tool call the session's permission mode holds: approve it once or for the session, or deny it with a reason.
- * A change to Pax's own settings offers no approval for the session. */
+ * A change to Pax's own settings or the web orchestrator's state offers no approval for the session. */
 export function ApprovalCard({ request, approval, asker, answer, onError }: Props) {
   const [reason, setReason] = useState('')
   const [busy, setBusy] = useState(false)
@@ -30,7 +31,7 @@ export function ApprovalCard({ request, approval, asker, answer, onError }: Prop
     try {
       await answer(request.id, [body])
     } catch (error) {
-      onError(String(error instanceof Error ? error.message : error))
+      onError(errorMessage(error))
       setBusy(false)
     }
   }

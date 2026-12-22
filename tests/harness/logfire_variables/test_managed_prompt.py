@@ -293,6 +293,33 @@ async def test_new_version_between_runs_is_appended() -> None:
     ]
 
 
+async def test_new_rendered_version_between_runs_is_appended() -> None:
+    @dataclass
+    class Deps:
+        name: str
+
+    capability: ManagedPrompt[Deps] = ManagedPrompt(
+        'appended_rendered', default='Hello {{name}}!', render_template=True
+    )
+    agent = Agent(TestModel(), deps_type=Deps, capabilities=[capability])
+    first = await agent.run('hello', deps=Deps(name='Alice'))
+
+    second = await agent.run('hello again', deps=Deps(name='Bob'), message_history=first.all_messages())
+
+    # The conversation keeps the instructions it started with, and the newly rendered text follows as a change.
+    assert instructions_seen(second.new_messages()) == ['Hello Alice!']
+    changes = [
+        part
+        for message in second.new_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart)
+    ]
+    assert [(str(part.id), part.content) for part in changes] == [
+        ('capability:managed-prompt-appended_rendered', 'Hello Bob!')
+    ]
+
+
 async def test_resolves_default_into_instructions() -> None:
     agent = Agent(TestModel(), capabilities=[ManagedPrompt('default_slug', default=DEFAULT)])
 
@@ -390,6 +417,11 @@ async def test_baggage_propagates_to_run_and_child_spans(capfire: CaptureLogfire
                     'logfire.span_type': 'span',
                     'logfire.msg': 'chat test',
                     'logfire.variables.prompt__baggage_slug': '<code_default>',
+                    'pydantic_ai.active_capabilities': (
+                        'managed-prompt-baggage_slug',
+                        'tool_search',
+                        'instrumentation',
+                    ),
                     'gen_ai.input.messages': '[{"role":"user","parts":[{"type":"text","content":"hello"}]}]',
                     'gen_ai.output.messages': '[{"role":"assistant","parts":[{"type":"tool_call","id":"pyd_ai_tool_call_id__noop","name":"noop","arguments":{}}]}]',
                     'gen_ai.system_instructions': '[{"type":"text","content":"<pyai:context id=\\"capability:managed-prompt-baggage_slug\\">\\nYou are a helpful assistant.\\n</pyai:context>\\nA later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again."}]',
@@ -427,6 +459,11 @@ async def test_baggage_propagates_to_run_and_child_spans(capfire: CaptureLogfire
                     'logfire.span_type': 'span',
                     'logfire.msg': 'chat test',
                     'logfire.variables.prompt__baggage_slug': '<code_default>',
+                    'pydantic_ai.active_capabilities': (
+                        'managed-prompt-baggage_slug',
+                        'tool_search',
+                        'instrumentation',
+                    ),
                     'gen_ai.input.messages': '[{"role":"user","parts":[{"type":"text","content":"hello"}]},{"role":"assistant","parts":[{"type":"tool_call","id":"pyd_ai_tool_call_id__noop","name":"noop","arguments":{}}]},{"role":"user","parts":[{"type":"tool_call_response","id":"pyd_ai_tool_call_id__noop","name":"noop","result":"ok"}]}]',
                     'gen_ai.output.messages': '[{"role":"assistant","parts":[{"type":"text","content":"{\\"noop\\":\\"ok\\"}"}]}]',
                     'gen_ai.system_instructions': '[{"type":"text","content":"<pyai:context id=\\"capability:managed-prompt-baggage_slug\\">\\nYou are a helpful assistant.\\n</pyai:context>\\nA later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again."}]',
@@ -453,7 +490,9 @@ async def test_baggage_propagates_to_run_and_child_spans(capfire: CaptureLogfire
                     'pydantic_ai.all_messages': '[{"role":"user","parts":[{"type":"text","content":"hello"}]},{"role":"assistant","parts":[{"type":"tool_call","id":"pyd_ai_tool_call_id__noop","name":"noop","arguments":{}}]},{"role":"user","parts":[{"type":"tool_call_response","id":"pyd_ai_tool_call_id__noop","name":"noop","result":"ok"}]},{"role":"assistant","parts":[{"type":"text","content":"{\\"noop\\":\\"ok\\"}"}]}]',
                     'gen_ai.system_instructions': '[{"type":"text","content":"<pyai:context id=\\"capability:managed-prompt-baggage_slug\\">\\nYou are a helpful assistant.\\n</pyai:context>\\nA later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again."}]',
                     'pydantic_ai.instructions': '[{"source":{"kind":"capability","id":"managed-prompt-baggage_slug"},"name":null,"dynamic":true}]',
-                    'logfire.json_schema': '{"type":"object","properties":{"pydantic_ai.all_messages":{"type":"array"},"gen_ai.system_instructions":{"type":"array"},"pydantic_ai.instructions":{"type":"array"},"final_result":{"type":"object"}}}',
+                    'pydantic_ai.capabilities': '{"pydantic_ai_harness.logfire.ManagedPrompt":[{"id":"managed-prompt-baggage_slug","defer_loading":false,"active":true}],"pydantic_ai.capabilities.ToolSearch":[{"id":"tool_search","defer_loading":false,"active":true}],"pydantic_ai.capabilities.Instrumentation":[{"id":"instrumentation","defer_loading":false,"active":true}]}',
+                    'pydantic_ai.toolsets': '{}',
+                    'logfire.json_schema': '{"type":"object","properties":{"pydantic_ai.all_messages":{"type":"array"},"gen_ai.system_instructions":{"type":"array"},"pydantic_ai.instructions":{"type":"array"},"pydantic_ai.capabilities":{"type":"object"},"pydantic_ai.toolsets":{"type":"object"},"final_result":{"type":"object"}}}',
                 },
             },
         ]

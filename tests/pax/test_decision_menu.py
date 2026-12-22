@@ -133,7 +133,7 @@ async def test_a_saved_name_is_shown_inert(tmp_path: Path, monkeypatch: pytest.M
 
 async def test_model_picker_opens_the_decision_menu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     context, _ = make_context(tmp_path)
-    output = feed(monkeypatch, 'model_picker', *'Decision')
+    output = feed(monkeypatch, 'model_picker', '/', *'Decision')
     build_model_picker(context).run()
     assert 'Decision model (none)...' in output.getvalue()
     assert 'compaction, and system_one' in output.getvalue()

@@ -238,7 +238,7 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
     text a user or a tool supplied."""
 
     restate: Callable[[RunContext[AgentDepsT]], Awaitable[str | CurrentStatePart | None]] | None = None
-    """Return the task's current state to put after the notice, in a `<current_state>` frame.
+    """Return the task's current state to put after the notice, in a `<pyai:data kind="reset_compaction.state">` frame.
 
     A string is recorded as the output of the `restate` callable (a `ToolResultSource` named after it), so text in
     it that looks like a frame gets a note. Return a `CurrentStatePart` to give it another source, such as

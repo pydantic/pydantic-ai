@@ -6,7 +6,7 @@ import logging
 import math
 import weakref
 from collections.abc import AsyncGenerator, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AbstractContextManager, AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field
 from functools import cached_property
@@ -47,7 +47,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, AgentNativeTool, RunContext, Tool, ToolAnnotations, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.workspaces import WorkspaceError, WorkspaceUnavailableError
-from pydantic_ai_harness.computer_use._display import SupportsRestartReporting
+from pydantic_ai_harness.computer_use._display import SupportsRestartReporting, tracing_display_start
 from pydantic_ai_harness.computer_use._events import ActionsPerformedEvent, DisplayRestartedEvent
 from pydantic_ai_harness.computer_use._png import latest_screenshot_size, png_size
 from pydantic_ai_harness.computer_use._protocol import (
@@ -402,6 +402,14 @@ def _required_display(ctx: RunContext[Any]) -> Display:
     return display
 
 
+def _tracing_display_start(ctx: RunContext[Any]) -> AbstractContextManager[None]:
+    """Trace a display start or restart in this block as `computer_use display start`, on `ctx`'s run.
+
+    Starting runs Xvfb and may install packages, which can take minutes, often before the first model request.
+    """
+    return tracing_display_start(lambda: ctx.instrumentation.open_span('computer_use display start'))
+
+
 async def _read_display_size(display: Display) -> tuple[int, int]:
     try:
         return await display.display_size()
@@ -465,6 +473,8 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
     [`SupportsDisplay`][pydantic_ai_harness.computer_use.SupportsDisplay], as a sandbox started with a desktop does.
     The model has to accept images to see the screen. One that can't gets a note in place of each screenshot.
     """
+
+    telemetry_namespace = 'computer_use'
 
     _: KW_ONLY
 
@@ -607,37 +617,40 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
     async def _perform_call_on_display(
         self, ctx: RunContext[AgentDepsT], actions: list[ComputerToolAction], call_inputs: _CallInputs
     ) -> tuple[ToolReturn, list[MouseButton]] | _FailedCall:
-        display = _required_display(ctx)
-        if ctx.workspace.ref is None:
-            # Reading the size creates a new environment, so this call also takes the lock for that environment's ref.
-            await _read_display_size(display)
-        # Read the size while this call holds the screen, so a call that waited sees the size the previous call left.
-        async with _holding_screen(ctx, display):
-            runner = _ActionRunner(display, list(call_inputs.pressed_at_start), self.settle_seconds)
-            try:
-                # Also starts a display that stopped, before anything acts.
-                width, height = await _read_display_size(display)
-                seen = call_inputs.screenshot_size
-                if seen is not None and seen != (width, height) and any(map(_action_positions, actions)):
-                    # The model's positions are on a screenshot of another size, so they'd land in the wrong place.
-                    raise ToolFailed(
-                        f'The screen is now {width}x{height}, but the latest screenshot is {seen[0]}x{seen[1]}, so '
-                        'no action ran. Take a screenshot before giving positions.'
-                    )
-                # A backend would move a position outside the screen to the screen's edge and act there.
-                if refused := _off_screen_refusal(actions, width, height):
-                    raise ModelRetry(refused)
-                _record_presses_for_run_end(ctx, actions)
-                return await self._act_and_look(runner, actions, call_inputs)
-            except (ToolFailed, ModelRetry) as e:
-                # A failed call releases every button that may be pressed, so only a successful call reports any.
-                released, stuck = await _release_buttons_after_failure(runner)
-                message = f'{e.message.rstrip(".")}. {released}' if released else e.message
-                return _FailedCall(message, 'retry' if isinstance(e, ModelRetry) else 'tool', maybe_pressed=stuck)
-            except BaseException:
-                # Cancelled, such as by the tool's timeout, or the workspace was lost.
-                await _release_buttons(display, runner.pressed)
-                raise
+        with _tracing_display_start(ctx):
+            display = _required_display(ctx)
+            if ctx.workspace.ref is None:
+                # Reading the size creates a new environment, so this call also takes the lock for that
+                # environment's ref.
+                await _read_display_size(display)
+            # Read the size while this call holds the screen, so a call that waited sees the size the previous call
+            # left.
+            async with _holding_screen(ctx, display):
+                runner = _ActionRunner(display, list(call_inputs.pressed_at_start), self.settle_seconds)
+                try:
+                    # Also starts a display that stopped, before anything acts.
+                    width, height = await _read_display_size(display)
+                    seen = call_inputs.screenshot_size
+                    if seen is not None and seen != (width, height) and any(map(_action_positions, actions)):
+                        # The model's positions are on a screenshot of another size, so they'd land in the wrong place.
+                        raise ToolFailed(
+                            f'The screen is now {width}x{height}, but the latest screenshot is {seen[0]}x{seen[1]}, so '
+                            'no action ran. Take a screenshot before giving positions.'
+                        )
+                    # A backend would move a position outside the screen to the screen's edge and act there.
+                    if refused := _off_screen_refusal(actions, width, height):
+                        raise ModelRetry(refused)
+                    _record_presses_for_run_end(ctx, actions)
+                    return await self._act_and_look(runner, actions, call_inputs)
+                except (ToolFailed, ModelRetry) as e:
+                    # A failed call releases every button that may be pressed, so only a successful call reports any.
+                    released, stuck = await _release_buttons_after_failure(runner)
+                    message = f'{e.message.rstrip(".")}. {released}' if released else e.message
+                    return _FailedCall(message, 'retry' if isinstance(e, ModelRetry) else 'tool', maybe_pressed=stuck)
+                except BaseException:
+                    # Cancelled, such as by the tool's timeout, or the workspace was lost.
+                    await _release_buttons(display, runner.pressed)
+                    raise
 
     async def _act_and_look(
         self, runner: _ActionRunner, actions: list[ComputerToolAction], call_inputs: _CallInputs
@@ -711,7 +724,8 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
             # Once there's a screenshot, the display isn't read, so a reply that doesn't use the screen doesn't start
             # it. Whether it's read depends only on the messages, so a durable run reads it at the same steps on replay.
             return ComputerTool(display_size=latest_size, optional=True)
-        size = await self._read_display_size_durably(ctx)
+        # A native tool function gets the run's context, not this capability's, which tracing the display start needs.
+        size = await self._read_display_size_durably(ctx._attributed_to(self))  # pyright: ignore[reportPrivateUsage]
         if isinstance(size, _FailedCall):
             if size.error_type == 'tool':
                 return None  # the call itself will report the display's error
@@ -722,7 +736,8 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
     async def _read_display_size_durably(self, ctx: RunContext[AgentDepsT]) -> tuple[int, int] | _FailedCall:
         """The display's size, as its own durable step, because the request's tools are prepared in workflow code."""
         try:
-            width, height = await _read_display_size(_required_display(ctx))
+            with _tracing_display_start(ctx):
+                width, height = await _read_display_size(_required_display(ctx))
         except (ToolFailed, WorkspaceUnavailableError, UserError) as e:
             return _FailedCall.carry(e)
         return width, height
@@ -750,7 +765,7 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
     async def _release_buttons_at_run_end(self, ctx: RunContext[AgentDepsT], pressed: list[MouseButton]) -> None:
         display = _required_display(ctx)
         try:
-            with anyio.move_on_after(_RELEASE_TIMEOUT_SECONDS):
+            with anyio.move_on_after(_RELEASE_TIMEOUT_SECONDS), _tracing_display_start(ctx):
                 async with _holding_screen(ctx, display):
                     await _release_buttons(display, pressed)
         except WorkspaceUnavailableError:

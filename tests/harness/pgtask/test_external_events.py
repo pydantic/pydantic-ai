@@ -270,8 +270,8 @@ async def test_background_work_across_the_wait_is_refused(pgtask_db: PGTaskDatab
         [
             '`ctx.in_flight` is not supported in pgtask runs yet: pgtask identifies each recorded step by the order it '
             'starts in, so on recovery work running alongside the run could start its steps in a different order and '
-            'read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the '
-            'work in the tool call itself instead.'
+            'read the recorded result of another step (see https://github.com/pydantic/pydantic-ai/issues/16537). Run '
+            'the work in the tool call itself instead.'
         ]
     )
     assert records.tokens == []

@@ -1,0 +1,5 @@
+{
+  "against": "v2.81.0",
+  "reason": "Harness 0.x: `FallbackCompaction`'s `max_tokens`, `max_fraction`, `context_window` and `fallback_context_window` only sized the removed background compaction; without `background_start` they already raised `TypeError`, and they still do. `CompactionThreshold` triggers compaction.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15401"
+}

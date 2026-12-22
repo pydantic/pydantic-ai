@@ -17,6 +17,11 @@ from pydantic_ai_harness.capability_creation._store import AuthoredCapability, C
 AUTHORING_TOOL_METADATA_KEY = 'capability_creation_tool'
 """Marks this toolset's tools, under whatever name a wrapper gives them, for `CapabilityCreation` to check."""
 
+AUTHOR_CAPABILITY_TOOL_NAME = 'author_capability'
+DISABLE_AUTHORED_CAPABILITY_TOOL_NAME = 'disable_authored_capability'
+WRITING_AUTHORING_TOOL_NAMES = (AUTHOR_CAPABILITY_TOOL_NAME, DISABLE_AUTHORED_CAPABILITY_TOOL_NAME)
+"""The authoring tools that write to the capability directory: `list_authored_capabilities` only reads it."""
+
 
 @dataclass(frozen=True)
 class CapabilityCreationOperations:
@@ -51,7 +56,7 @@ class CapabilityCreationToolset(FunctionToolset[AgentDepsT]):
         self._operations = operations
         self.add_function(
             self.author_capability,
-            name='author_capability',
+            name=AUTHOR_CAPABILITY_TOOL_NAME,
             metadata={
                 'code_arg_name': 'code',
                 'code_arg_language': 'python',
@@ -66,7 +71,7 @@ class CapabilityCreationToolset(FunctionToolset[AgentDepsT]):
         )
         self.add_function(
             self.disable_authored_capability,
-            name='disable_authored_capability',
+            name=DISABLE_AUTHORED_CAPABILITY_TOOL_NAME,
             metadata={AUTHORING_TOOL_METADATA_KEY: True},
         )
 

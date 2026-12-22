@@ -1,0 +1,154 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.anthropic.com/v1/messages?beta=true
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "1558"
+      content-type:
+      - application/json
+      host:
+      - api.anthropic.com
+    body:
+      type: json
+      content:
+        max_tokens: 128000
+        messages:
+        - role: user
+          content:
+          - text: Find the weather tool, and also call get_time.
+            type: text
+        - role: assistant
+          content:
+          - id: srvtoolu_01
+            type: server_tool_use
+            name: tool_search_tool_regex
+            input:
+              pattern: weather
+          - id: toolu_01
+            type: tool_use
+            name: get_time
+            input: {}
+        - role: user
+          content:
+          - tool_use_id: toolu_01
+            type: tool_result
+            content:
+            - text: 12:00
+              type: text
+            is_error: false
+        - role: assistant
+          content:
+          - text: Checking.
+            type: text
+          - tool_use_id: srvtoolu_01
+            type: tool_search_tool_result
+            content:
+              type: tool_search_tool_search_result
+              tool_references:
+              - tool_name: get_weather
+                type: tool_reference
+        - role: user
+          content:
+          - text: |-
+              <assistant_thinking>
+              The search found get_weather, and get_time said 12:00.
+              </assistant_thinking>
+            type: text
+        - role: assistant
+          content:
+          - text: It is 12:00, and I found get_weather.
+            type: text
+        - role: user
+          content:
+          - text: Thanks. Just say done.
+            type: text
+        model: claude-sonnet-5-5
+        stream: true
+        tool_choice:
+          type: auto
+        tools:
+        - name: get_time
+          description: The current time.
+          input_schema:
+            additionalProperties: false
+            properties: {}
+            type: object
+        - name: get_weather
+          description: The current weather in a city.
+          input_schema:
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            required:
+            - city
+            type: object
+          defer_loading: true
+        - type: tool_search_tool_regex_20251119
+          name: tool_search_tool_regex
+  response:
+    status: 200
+    headers:
+      accept-encoding:
+      - gzip, identity
+      cache-control:
+      - no-cache
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - text/event-stream; charset=utf-8
+      server-timing:
+      - x-originResponse;dur=204
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      traceresponse:
+      - 00-3e055fe65cef707b99c1c9fe08d53b85-a14b3090d07be029-01
+      transfer-encoding:
+      - chunked
+      vary:
+      - Accept-Encoding
+    body:
+      type: text
+      content: |+
+        event: message_start
+        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011CiF7ECyUGN8mVGwnQ1Da4","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":1056,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":2,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}}
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}               }
+
+        event: ping
+        data: {"type": "ping"}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}      }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"CAQSxQYKEAgkGAI4AUIIdGhpbmtpbmcSDJSbQEU0yvTCfKB8XRoMctUAsyagPAgrrJ1KIjC/hOtoURZLLzU+Fg4vMXh4E5EkrYCmmFg2+TcPu5WbuHCD8dUS2Mxh6SkDTqSDxnkq4gUfK1zJjwK9HEShaXuQ+Iwl7pleHkjfxKTB87zmIqfgRHXK0vc4z0gmGFHM543y2VdI2U6hKXqOiZQCM7a4FIeF/QzEBdMdxUcEz6vx9re9cnBCtKqVYUf/KeRM/cML20xvmb5aFrBjIHX+6S868kABCWsy23AqGcmtQlA40NSFCtw3N/xTnFVcx4DsyvgjdFfPx9aIFiv4Wj7rD/p1ygANImjcOeA3eZ+2BygKQnS36iaFVAAb82dOlaUfMgpaMNRd/62zc77OJL7+mmLMuv95KFRt6ZJLgy2gz2Jzefj0sOOLP1/ZeEFOhH9TMiKSG6lwp1gI/AyZ9s+0fhl4sA2glnmvxXJZYkCyCvGLBc2PScM5Bhg6TgDgP1DBYmPQPYxCHzZSW2x9xaX8Cnlmu9EAJC4CGV5RgYFHT9tWSy2j6dXjzXH4PukjmAeHcD7wabBuP3PfjRk+7n6yxy1CTU6rsK/7FkConLF5/oqFPGamTAOiQhGdinsyZyU8krMSLVO0a2ypIHvms1vq55d7s/KbNyFzoPUHV3diseVQSluOA5NvnzheAePVVOaGU3bPfjpkAdUBGSxWcBjOEcfJnz+azL8Zcn6IYhs9yhxE1YxK46yHQ3Ydc2NKaWxxhv0eph1WgIPV3oG0kzx9+8iZd5xRgWtOnREkDEOFWYXaHQnbQ20eedxgUl5vpITTcfn8xarC22o47C6ImfpOTbL7znctN9hWXtYQOzPcVgdiUrVZJBBFT5Lg5aS0SjNWQuG6aKdxrRlQplmpVRX3e7rrmM/S821i2lxTm4r7oa+sqSUIbOAZs5IaIfCNKmIORf40p/m8lmCcP0oX2tuNPX3GVVgvIxxRPg2YyqNMO5h5SlNhTsPNIEupCgFwqNC7MKIjdzP7y1o6HE2DxffSOEmYAyXDOcbkD6TzDecsB+v0cQlv4ebGXy/xh7i1a/JSDko1aJSZTxHi9IJsxsg6saLyPAAVPBMYAQ=="}              }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":0   }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}        }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Done."}               }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":1     }
+
+        event: message_delta
+        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":1056,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":54,"output_tokens_details":{"thinking_tokens":49}}     }
+
+        event: message_stop
+        data: {"type":"message_stop"     }
+
+  recorded_at: 2026-12-21T15:28:48.767401+00:00

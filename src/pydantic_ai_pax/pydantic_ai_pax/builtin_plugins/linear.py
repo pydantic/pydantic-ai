@@ -25,12 +25,13 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.linear import Linear
 from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
+from pydantic_ai_pax.builtin_plugins.settings_rows import choose_sign_in, read_only_row, server_instructions_row
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_command, sign_in_now, warn_if_signed_out
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
+from pydantic_ai_pax.plugins.sign_in import sign_in_command, warn_if_signed_out
 
 KEY_NAME = 'LINEAR_API_KEY'
 """The `/keys` label a new Linear key is saved under, and the one used until the menu picks another."""
@@ -69,6 +70,12 @@ class LinearSettings(BaseModel):
     include_instructions: bool = Field(default=True, description="Pass the server's own instructions to the agent.")
 
 
+_READ_ONLY = read_only_row(
+    LinearSettings.model_fields['read_only'].description or '', label='Access', labels=('Read-only', 'Read and write')
+)
+_INSTRUCTIONS = server_instructions_row(
+    LinearSettings.model_fields['include_instructions'].description or '', labels=('Include', 'Leave out')
+)
 _KEY_SLOT = builtin_key_slot(
     ACCOUNT, default_name=KEY_NAME, service='Linear', setup=f'Choose again with {_RECONFIGURE}.'
 )
@@ -77,9 +84,12 @@ _KEY_SLOT = builtin_key_slot(
 class LinearPlugin(Plugin[LinearSettings, DepsT]):
     """`Linear` and its settings menu; a missing key is reported on load and fails each run until one is chosen."""
 
+    credentials = (_KEY_SLOT, sign_in(read_only=True))
+
     def __init__(self, host: PluginHost[DepsT], settings: LinearSettings) -> None:
         super().__init__(host, settings)
-        self._oauth_for_run = sign_in(settings.read_only).for_run(
+        # The browser sign-in's `Linear`, or nothing until one is stored. Checked per run, so no reload is needed.
+        self.for_run = sign_in(settings.read_only).for_run(
             lambda client: Linear[DepsT](
                 defer_loading=True, client=client, include_instructions=self.settings.include_instructions
             )
@@ -103,13 +113,18 @@ class LinearPlugin(Plugin[LinearSettings, DepsT]):
         )
 
     def get_commands(self) -> Sequence[Command]:
-        if self.settings.auth != 'oauth':
-            return ()
-        return (sign_in_command('linear', sign_in(self.settings.read_only)),)
-
-    async def for_run(self, ctx: RunContext[DepsT]) -> Linear[DepsT] | None:
-        """The browser sign-in's `Linear`, or nothing until one is stored. Checked per run, so no reload is needed."""
-        return await self._oauth_for_run(ctx)
+        settings = self.settings
+        if settings.auth == 'oauth':
+            return (sign_in_command('linear', sign_in(settings.read_only)),)
+        return (
+            Command.subcommands(
+                'linear',
+                f'Show which /keys entry Linear uses (/linear status); sign-in and key: {_RECONFIGURE}.',
+                {'status': lambda: to_thread.run_sync(_key_status, abandon_on_cancel=True)},
+                default='status',
+                during_turn=True,
+            ),
+        )
 
     def settings_menu(self) -> SettingsMenu:
         source = _Settings(self.host)
@@ -165,34 +180,11 @@ class _Settings(ModelFieldSource[LinearSettings], Generic[DepsT]):
                     note=self._key_note(),
                 )
             )
-        rows += [
-            FieldRow(
-                key='read_only',
-                label='Access',
-                description=LinearSettings.model_fields['read_only'].description or '',
-                default='true',
-                choices=('true', 'false'),
-                choice_labels={'true': 'Read-only', 'false': 'Read and write'},
-                allow_custom=False,
-            ),
-            FieldRow(
-                key='include_instructions',
-                label='Server instructions',
-                description=LinearSettings.model_fields['include_instructions'].description or '',
-                default='true',
-                choices=('true', 'false'),
-                choice_labels={'true': 'Include', 'false': 'Leave out'},
-                allow_custom=False,
-            ),
-        ]
-        return rows
+        return [*rows, _READ_ONLY, _INSTRUCTIONS]
 
     def current(self, row: FieldRow) -> str:
         if row.key == 'api_key':
-            try:
-                return reference().name
-            except UserError:
-                return '(invalid choice)'
+            return _KEY_SLOT.display(unset=KEY_NAME, invalid='(invalid choice)')
         return super().current(row)
 
     def apply(self, row: FieldRow, raw: str) -> str:
@@ -212,21 +204,11 @@ class _Settings(ModelFieldSource[LinearSettings], Generic[DepsT]):
         Both rows are actions, not plain choices, because the endpoint, and so the sign-in, follows both.
         """
         [row] = [row for row in await to_thread.run_sync(self.rows) if row.key == key]
-        picked = await dialogs.choose(
-            title=f'Choose {row.label}',
-            options=[Option(value=choice, label=row.display(choice)) for choice in row.choices],
-            current=await to_thread.run_sync(self.current, row),
-            description=row.description,
-        )
-        if picked is None:
-            return []
-        messages = [await to_thread.run_sync(self.apply, row, picked)]
-        settings = await to_thread.run_sync(lambda: self.settings)
-        if settings.auth == 'oauth':
-            method = sign_in(settings.read_only)
-            if not await is_signed_in(method):
-                messages.append(await sign_in_now(method, dialogs))
-        return messages
+        return await choose_sign_in(dialogs, self, row, lambda _: self._sign_in(), description=row.description)
+
+    def _sign_in(self) -> OAuthSignIn | None:
+        settings = self.settings
+        return sign_in(settings.read_only) if settings.auth == 'oauth' else None
 
     def _key_note(self) -> str:
         try:
@@ -241,17 +223,23 @@ def reference() -> KeyReference:
     return _KEY_SLOT.load() or KeyReference(name=KEY_NAME)
 
 
+def _key_status() -> str:
+    key = saved_key()
+    try:
+        key(None)
+    except UserError as exc:
+        return str(exc)
+    return f'Linear uses {key.name} from /keys.'
+
+
 def saved_key() -> SavedKey:
     """The chosen key, read again on each call so a new choice in the menu reaches the next run."""
     return SavedKey(name=reference().name, setup=f'Restore it in /keys or reconfigure through {_RECONFIGURE}.')
 
 
-async def pick_key(dialogs: Dialogs) -> list[str]:
-    """Pick a `/keys` entry or enter a new key masked; save the name, and the value only in `/keys`."""
-    try:
-        key = await _KEY_SLOT.choose(dialogs, label='Linear API key')
-    except UserError as exc:  # Deleted from `/keys` since it was picked.
-        return [str(exc)]
-    if key is None:
-        return ['Linear key unchanged.']
-    return [f'Linear uses {key.name} from /keys from the next run.']
+pick_key = _KEY_SLOT.pick_action(
+    label='Linear API key',
+    chosen=lambda key: f'Linear uses {key.name} from /keys from the next run.',
+    unchanged=['Linear key unchanged.'],
+)
+"""Pick a `/keys` entry or enter a new key masked; save the name, and the value only in `/keys`."""

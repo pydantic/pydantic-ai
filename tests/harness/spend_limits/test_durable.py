@@ -16,10 +16,11 @@ except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.spend_limits import Budget, InMemorySpendStore, SpendEntry, SpendLimits, Spent
+from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
 
 pytestmark = [pytest.mark.xdist_group(name='harness-dbos')]
 
@@ -158,3 +159,29 @@ async def test_store_token_deduplicates_without_consulting_the_journal() -> None
 
     assert first == second
     assert second[entry.key].requests == 1
+
+
+async def test_a_durable_delegate_of_a_plain_run_keeps_only_its_own_budgets(dbos: DBOS) -> None:
+    """A durable delegate binds its durable operations when it is built, so the parent's `SpendLimits` isn't passed on."""
+
+    def delegating(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'durable_helper', 'task': 'go'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    helper: Agent[None, str] = Agent(
+        FunctionModel(_respond), name='durable_helper', deps_type=type(None), capabilities=[DBOSDurability[None]()]
+    )
+    store = InMemorySpendStore()
+    parent = Agent(
+        FunctionModel(delegating),
+        deps_type=type(None),
+        capabilities=[
+            SpendLimits[None](budgets=[Budget(window='run')], store=store),
+            SubAgents[None](agents=[SubAgent(helper)], agent_folders=None),
+        ],
+    )
+
+    assert (await parent.run('go', run_id='parent-run')).output == 'done'
+    # The parent's two requests only: the durable delegate's is not charged to the parent.
+    assert (await store.get_many(['default|run|*|parent-run']))['default|run|*|parent-run'].requests == 2

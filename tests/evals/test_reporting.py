@@ -247,16 +247,16 @@ async def test_evaluation_renderer_with_baseline(sample_report: EvaluationReport
 
     table = renderer.build_diff_table(sample_report, baseline_report)
     assert render_table(table) == snapshot("""\
-                                                                                                Evaluation Diff: baseline_report → test_report
-┏━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
-┃ Case ID   ┃ Inputs                    ┃ Metadata               ┃ Expected Output ┃ Outputs         ┃ Scores       ┃ Labels                 ┃ Metrics                                 ┃ Assertions   ┃                             Durations ┃
-┡━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
-│ test_case │ {'query': 'What is 2+2?'} │ {'difficulty': 'easy'} │ {'answer': '4'} │ {'answer': '4'} │ score1: 2.50 │ label1: hello          │ accuracy: 0.900 → 0.950 (+0.05 / +5.6%) │  → ✔         │  task: 0.150 → 0.100 (-0.05 / -33.3%) │
-│           │                           │                        │                 │                 │              │                        │                                         │              │ total: 0.250 → 0.200 (-0.05 / -20.0%) │
-├───────────┼───────────────────────────┼────────────────────────┼─────────────────┼─────────────────┼──────────────┼────────────────────────┼─────────────────────────────────────────┼──────────────┼───────────────────────────────────────┤
-│ Averages  │                           │                        │                 │                 │ score1: 2.50 │ label1: {'hello': 1.0} │ accuracy: 0.900 → 0.950 (+0.05 / +5.6%) │ - → 100.0% ✔ │  task: 0.150 → 0.100 (-0.05 / -33.3%) │
-│           │                           │                        │                 │                 │              │                        │                                         │              │ total: 0.250 → 0.200 (-0.05 / -20.0%) │
-└───────────┴───────────────────────────┴────────────────────────┴─────────────────┴─────────────────┴──────────────┴────────────────────────┴─────────────────────────────────────────┴──────────────┴───────────────────────────────────────┘
+                                                                                                    Evaluation Diff: baseline_report → test_report
+┏━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ Case ID   ┃ Inputs                    ┃ Metadata               ┃ Expected Output ┃ Outputs         ┃ Scores       ┃ Labels                 ┃ Metrics                                 ┃ Assertions           ┃                             Durations ┃
+┡━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
+│ test_case │ {'query': 'What is 2+2?'} │ {'difficulty': 'easy'} │ {'answer': '4'} │ {'answer': '4'} │ score1: 2.50 │ label1: hello          │ accuracy: 0.900 → 0.950 (+0.05 / +5.6%) │ MockEvaluator: - → ✔ │  task: 0.150 → 0.100 (-0.05 / -33.3%) │
+│           │                           │                        │                 │                 │              │                        │                                         │                      │ total: 0.250 → 0.200 (-0.05 / -20.0%) │
+├───────────┼───────────────────────────┼────────────────────────┼─────────────────┼─────────────────┼──────────────┼────────────────────────┼─────────────────────────────────────────┼──────────────────────┼───────────────────────────────────────┤
+│ Averages  │                           │                        │                 │                 │ score1: 2.50 │ label1: {'hello': 1.0} │ accuracy: 0.900 → 0.950 (+0.05 / +5.6%) │ - → 100.0% ✔         │  task: 0.150 → 0.100 (-0.05 / -33.3%) │
+│           │                           │                        │                 │                 │              │                        │                                         │                      │ total: 0.250 → 0.200 (-0.05 / -20.0%) │
+└───────────┴───────────────────────────┴────────────────────────┴─────────────────┴─────────────────┴──────────────┴────────────────────────┴─────────────────────────────────────────┴──────────────────────┴───────────────────────────────────────┘
 """)
 
 
@@ -1714,3 +1714,206 @@ async def test_console_table_keeps_custom_duration_formatters_on_ascii_only(samp
     )
 
     assert 'custom µs' in render_table(table)
+
+
+def _assertion_case(base: ReportCase, **outcomes: bool) -> ReportCase:
+    source = base.assertions['MockEvaluator'].source
+    return replace(
+        base,
+        assertions={n: EvaluationResult(name=n, value=v, reason=None, source=source) for n, v in outcomes.items()},
+    )
+
+
+def _render_assertions_only(baseline_case: ReportCase, new_case: ReportCase) -> str:
+    baseline_report = EvaluationReport(cases=[baseline_case], name='baseline_report')
+    new_report = EvaluationReport(cases=[new_case], name='new_report')
+    output = new_report.render(baseline=baseline_report, width=200, include_durations=False, include_averages=False)
+    return trim_trailing_whitespace(output)
+
+
+async def test_assertions_diff_pairs_reordered_assertions_by_name(sample_report_case: ReportCase):
+    """Reordering evaluators between runs must not hide a flipped assertion behind identical marks."""
+    baseline_case = _assertion_case(sample_report_case, NoSecretLeak=True, Polite=False)
+    new_case = _assertion_case(sample_report_case, Polite=True, NoSecretLeak=False)
+    assert _render_assertions_only(baseline_case, new_case) == snapshot("""\
+                   Evaluation Diff: baseline_report → new_report
+┏━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━┓
+┃ Case ID   ┃ Scores       ┃ Labels        ┃ Metrics         ┃ Assertions          ┃
+┡━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━┩
+│ test_case │ score1: 2.50 │ label1: hello │ accuracy: 0.950 │ NoSecretLeak: ✔ → ✗ │
+│           │              │               │                 │ Polite: ✗ → ✔       │
+└───────────┴──────────────┴───────────────┴─────────────────┴─────────────────────┘
+""")
+
+
+async def test_assertions_diff_marks_added_and_removed_assertions(sample_report_case: ReportCase):
+    """An assertion present on one side only is shown by name, so unchanged marks are not misattributed."""
+    baseline_case = _assertion_case(sample_report_case, Removed=True, Kept=True)
+    new_case = _assertion_case(sample_report_case, Kept=True, Added=False)
+    assert _render_assertions_only(baseline_case, new_case) == snapshot("""\
+                 Evaluation Diff: baseline_report → new_report
+┏━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━┓
+┃ Case ID   ┃ Scores       ┃ Labels        ┃ Metrics         ┃ Assertions     ┃
+┡━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━┩
+│ test_case │ score1: 2.50 │ label1: hello │ accuracy: 0.950 │ Added: - → ✗   │
+│           │              │               │                 │ Kept: ✔        │
+│           │              │               │                 │ Removed: ✔ → - │
+└───────────┴──────────────┴───────────────┴─────────────────┴────────────────┘
+""")
+
+
+async def test_assertions_diff_keeps_compact_marks_for_same_order(sample_report_case: ReportCase):
+    """With the same assertion names in the same order, the compact mark string is unchanged."""
+    baseline_case = _assertion_case(sample_report_case, NoSecretLeak=True, Polite=False)
+    new_case = _assertion_case(sample_report_case, NoSecretLeak=False, Polite=True)
+    assert _render_assertions_only(baseline_case, new_case) == snapshot("""\
+               Evaluation Diff: baseline_report → new_report
+┏━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┓
+┃ Case ID   ┃ Scores       ┃ Labels        ┃ Metrics         ┃ Assertions ┃
+┡━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━┩
+│ test_case │ score1: 2.50 │ label1: hello │ accuracy: 0.950 │ ✔✗ → ✗✔    │
+└───────────┴──────────────┴───────────────┴─────────────────┴────────────┘
+""")
+
+
+def _repeated_case(
+    base: ReportCase,
+    name: str,
+    source_case_name: str,
+    *,
+    assertions: dict[str, bool],
+    score: float | None = None,
+    label: str | None = None,
+    metric: float | None = None,
+    task_duration: float | None = None,
+    total_duration: float | None = None,
+) -> ReportCase:
+    score_source = base.scores['score1'].source
+    label_source = base.labels['label1'].source
+    return replace(
+        _assertion_case(base, **assertions),
+        name=name,
+        source_case_name=source_case_name,
+        scores={'score1': EvaluationResult(name='score1', value=score, reason=None, source=score_source)}
+        if score is not None
+        else {},
+        labels={'label1': EvaluationResult(name='label1', value=label, reason=None, source=label_source)}
+        if label is not None
+        else {},
+        metrics={'accuracy': metric} if metric is not None else {},
+        task_duration=base.task_duration if task_duration is None else task_duration,
+        total_duration=base.total_duration if total_duration is None else total_duration,
+    )
+
+
+def _averages_rows(output: str) -> str:
+    lines = output.splitlines()
+    start = next(i for i, line in enumerate(lines) if 'Averages' in line)
+    return '\n'.join(lines[start : start + 2])
+
+
+async def test_diff_averages_match_summary_for_repeated_cases(sample_report_case: ReportCase):
+    """A report compared with itself shows the summary's assertion average, whatever each case's assertion count."""
+    passing_one = [_repeated_case(sample_report_case, f'A [{i}/2]', 'A', assertions={'one': True}) for i in (1, 2)]
+    failing_three = [
+        _repeated_case(sample_report_case, f'B [{i}/2]', 'B', assertions={'one': False, 'two': False, 'three': False})
+        for i in (1, 2)
+    ]
+    passing_three = [
+        _repeated_case(sample_report_case, f'A [{i}/2]', 'A', assertions={'one': True, 'two': True, 'three': True})
+        for i in (1, 2)
+    ]
+    failing_one = [_repeated_case(sample_report_case, f'B [{i}/2]', 'B', assertions={'one': False}) for i in (1, 2)]
+    for cases in ([*passing_one, *failing_three], [*passing_three, *failing_one]):
+        report = EvaluationReport(cases=cases, name='test_report')
+        averages = report.averages()
+        assert averages is not None and averages.assertions == 0.5
+        assert _averages_rows(report.render(width=200, include_durations=False, baseline=report)) == snapshot("""\
+│ Averages │ 50.0% ✔    │
+└──────────┴────────────┘\
+""")
+
+
+async def test_diff_averages_weight_filtered_baseline_by_original_case(sample_report_case: ReportCase):
+    """The baseline side is filtered to the new report's cases first, then weighted by original case like the new side."""
+    passing = [_repeated_case(sample_report_case, f'A [{i}/2]', 'A', assertions={'one': True}) for i in (1, 2)]
+    failing = [
+        _repeated_case(sample_report_case, f'B [{i}/2]', 'B', assertions={'one': False, 'two': False, 'three': False})
+        for i in (1, 2)
+    ]
+    removed = [_repeated_case(sample_report_case, f'C [{i}/2]', 'C', assertions={'one': True}) for i in (1, 2)]
+    baseline = EvaluationReport(cases=[*passing, *failing, *removed], name='baseline_report')
+    report = EvaluationReport(cases=[*passing, *failing], name='test_report')
+
+    # Filtered to A and B on both sides: each original case weighs the same, so both sides show 50%.
+    # Flat counting over the filtered cases would show 25%; including the removed case C would show 66.7% on the baseline side.
+    assert _averages_rows(report.render(width=200, include_durations=False, baseline=baseline)) == snapshot("""\
+│ Averages │ 50.0% ✔    │
+└──────────┴────────────┘\
+""")
+
+
+async def test_diff_averages_match_summary_for_scores_labels_metrics_and_durations(sample_report_case: ReportCase):
+    """With unequal group sizes, the diff's score, label, metric and duration averages match the summary's."""
+    cases = [
+        *(
+            _repeated_case(
+                sample_report_case,
+                f'A [{i}/2]',
+                'A',
+                assertions={'one': True},
+                score=0.0,
+                label='x',
+                metric=0.0,
+                task_duration=0.0,
+                total_duration=0.0,
+            )
+            for i in (1, 2)
+        ),
+        _repeated_case(
+            sample_report_case,
+            'B [1/1]',
+            'B',
+            assertions={'one': True},
+            score=9.0,
+            label='y',
+            metric=9.0,
+            task_duration=9.0,
+            total_duration=9.0,
+        ),
+    ]
+    report = EvaluationReport(cases=cases, name='test_report')
+    averages = report.averages()
+    assert averages is not None
+    assert averages.scores == {'score1': 4.5}
+    assert averages.labels == {'label1': {'x': 0.5, 'y': 0.5}}
+    assert averages.metrics == {'accuracy': 4.5}
+    assert averages.task_duration == 4.5
+
+    assert _averages_rows(report.render(width=200, baseline=report)) == snapshot("""\
+│ Averages │ score1: 4.50  │ label1: {'x': 0.5, 'y': 0.5} │ accuracy: 4.50  │ 100.0% ✔   │     4.5s │
+└──────────┴───────────────┴──────────────────────────────┴─────────────────┴────────────┴──────────┘\
+""")
+
+
+async def test_diff_table_has_no_averages_row_when_the_baseline_side_is_empty(sample_report_case: ReportCase):
+    """A diff with no matching baseline cases renders no Averages row (the helper returns `None` for an empty list)."""
+    report = EvaluationReport(cases=[sample_report_case], name='test_report')
+    baseline = EvaluationReport(cases=[replace(sample_report_case, name='other_case')], name='baseline_report')
+
+    assert 'Averages' not in report.render(width=200, baseline=baseline)
+
+
+async def test_assertions_diff_names_assertions_dropped_by_the_new_run(sample_report_case: ReportCase):
+    """A run that loses all its assertions still names each lost assertion, like any other membership change."""
+    baseline_case = _assertion_case(sample_report_case, NoSecretLeak=True, Polite=False)
+    new_case = _assertion_case(sample_report_case)
+    assert _render_assertions_only(baseline_case, new_case) == snapshot("""\
+                   Evaluation Diff: baseline_report → new_report
+┏━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━┓
+┃ Case ID   ┃ Scores       ┃ Labels        ┃ Metrics         ┃ Assertions          ┃
+┡━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━┩
+│ test_case │ score1: 2.50 │ label1: hello │ accuracy: 0.950 │ NoSecretLeak: ✔ → - │
+│           │              │               │                 │ Polite: ✗ → -       │
+└───────────┴──────────────┴───────────────┴─────────────────┴─────────────────────┘
+""")

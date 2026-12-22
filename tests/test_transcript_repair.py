@@ -239,6 +239,10 @@ async def test_partially_answered_parallel_tool_calls():
                         timestamp=TS,
                         outcome='interrupted',
                     ),
+                    UserPromptPart(
+                        content='<system>The following tool(s) are no longer available: `get_volume`</system>',
+                        timestamp=IsDatetime(),
+                    ),
                 ],
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
@@ -1792,6 +1796,10 @@ async def test_tool_return_answering_call_across_intervening_response():
                 parts=[
                     ToolReturnPart(tool_name='get_weather', content='Sunny', tool_call_id='call_1', timestamp=TS),
                     UserPromptPart(content='Thanks.', timestamp=IsDatetime()),
+                    UserPromptPart(
+                        content='<system>The following tool(s) are no longer available: `get_weather`</system>',
+                        timestamp=IsDatetime(),
+                    ),
                 ],
                 timestamp=IsDatetime(),
             ),

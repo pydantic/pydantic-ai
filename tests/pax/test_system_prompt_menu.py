@@ -1,4 +1,4 @@
-"""`/system_prompt`: your instructions persist, follow the built-in and plugin ones, and reach the next request."""
+"""`/system-prompt`: your instructions persist, follow the built-in and plugin ones, and reach the next request."""
 
 import shlex
 import sys
@@ -85,6 +85,33 @@ def reset(menu: FieldMenu, key: str) -> MenuResult:
     return menu.reset_marker(None, MenuItem(key, value=key))
 
 
+async def test_set_interrupt_note_takes_raw_text_and_a_fork_keeps_it(tmp_path: Path) -> None:
+    """`/set run.interrupt_note` saves the wording as typed, the running session uses it, and a `/fork` keeps it.
+
+    Not a VCR test: settings and a fork make no model request.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('model', None)
+    shell = create_shell(
+        Agent(recording([])),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=store.load(),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.loader.load_all()
+    assert shell.context.set_setting(['run.interrupt_note', 'Stopped on purpose.']).startswith(
+        'Saved run.interrupt_note.'
+    )
+    assert store.load().interrupt_note == shell.session.interrupt_note == 'Stopped on purpose.'
+    assert (await shell.fork_session(None, [])).interrupt_note == 'Stopped on purpose.'
+
+
 @pytest.mark.parametrize('stock', [True, False], ids=['stock-agent', 'supplied-agent'])
 @pytest.mark.moves_cache_prefix(reason=INSTRUCTIONS_CHANGE_MID_RUN)
 async def test_saved_instructions_follow_plugin_instructions_and_reach_the_next_request(
@@ -106,11 +133,15 @@ async def test_saved_instructions_follow_plugin_instructions_and_reach_the_next_
         project=ProjectSettings(),
         headless=True,
     )
-    assert shell.commands.runs_during_turn('/system_prompt')
-    assert '/system_prompt: View the system prompt' in shell.commands.help([])
+    assert shell.commands.runs_during_turn('/system-prompt') and shell.commands.runs_during_turn('/system_prompt')
+    assert '/system-prompt: View the system prompt' in shell.commands.help([])
+    assert '/system_prompt: Deprecated: use /system-prompt' in shell.commands.help([])
     declared = shell.commands.get('system_prompt')
     assert declared is not None and declared.menu is not None
     assert declared.menu().source.title == 'System prompt', 'the web UI shows the same menu'
+    for name in ('/system-prompt', '/system_prompt'):
+        with pytest.raises(ValueError, match='Usage: /system-prompt'):
+            await shell.commands.execute_async(f'{name} show')
 
     async def turn(text: str) -> str:
         ended = await shell.run_turn(TurnStart(text=text), headless=True)
@@ -159,7 +190,7 @@ async def test_a_stock_agent_without_plugins_sends_them_from_its_first_request()
 
 async def test_arguments_are_refused(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
-    with pytest.raises(ValueError, match='Usage: /system_prompt'):
+    with pytest.raises(ValueError, match='Usage: /system-prompt'):
         await system_prompt_command(context, ['show'], history=lambda: ())
 
 

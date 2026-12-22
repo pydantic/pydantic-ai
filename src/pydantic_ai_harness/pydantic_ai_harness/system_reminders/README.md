@@ -8,8 +8,6 @@
 > from pydantic_ai_harness.system_reminders import Reminder
 > ```
 >
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 Re-state targeted behavioral guidance partway through a run, on a fixed cadence or reactively from a condition. Use it to counter instruction fade, where the model drifts from its initial guidance over many tool-use turns. Reminders don't move the cached prompt prefix.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/system_reminders/)
@@ -197,6 +195,18 @@ Without a durability engine, generation runs directly in all three cases, with t
 - `TrajectoryJudge` asks whether the run is on track and adds nothing to the history when it is. Outside durable execution it runs alongside the agent, so it adds no latency, and it reads the opening request and the most recent activity within `window` tokens, tool calls and results included. An evaluation error is raised on the run, so give it an `agent` with a fallback model if it should degrade instead.
 
 Use `LLMReminder` for a regular, model-written refresher of the goal, and `TrajectoryJudge` to correct a run only when it goes off course. For plain goal re-anchoring with no model call, use `GoalReanchor`.
+
+## Authority by kind of text
+
+Each kind of text this capability sends the model has a default authority, set by who wrote it:
+
+| Text | Written by | Reaches the model as |
+|---|---|---|
+| Static `Reminder` content, a `str` a dynamic reminder returns, and `GoalReanchor` text | You, or the library's fixed wording | In the application's voice, as operator text |
+| An `LLMReminder`'s generated text | The reminder model | Data on the user channel, framed as written by the reminder model (authority `'none'`) |
+| The note ahead of an `LLMReminder`'s generated text | The library's fixed wording | In the application's voice, as operator text |
+
+There's no option to raise a kind's authority. A capability's own `authority` (set with `with_authority()`) lowers its operator-voice text, so it reaches the model as data instead. [Trajectory Judge](../trajectory_judge/#authority-by-kind-of-text) covers the judge's text.
 
 ## Restating changed instructions
 

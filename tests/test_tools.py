@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import importlib.util
 import inspect
 import json
@@ -20,7 +21,7 @@ from typing import Annotated, Any, Literal, cast
 import anyio
 import pydantic_core
 import pytest
-from griffe import Docstring
+from griffe import Docstring, load
 from pydantic import (
     AfterValidator,
     AliasChoices,
@@ -48,6 +49,7 @@ from pydantic_ai import (
     EndStrategy,
     ExternalToolset,
     FunctionToolset,
+    ImageUrl,
     InstructionBaselinePart,
     ModelMessage,
     ModelRequest,
@@ -83,6 +85,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     AgentStreamEvent,
     DeferredToolResultsEvent,
+    ForceDownloadMode,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     ModelMessagesTypeAdapter,
@@ -466,6 +469,7 @@ def test_docstring_google(docstring_format: Literal['google', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -513,6 +517,7 @@ def test_docstring_sphinx(docstring_format: Literal['sphinx', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -568,6 +573,7 @@ def test_docstring_numpy(docstring_format: Literal['numpy', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -671,6 +677,7 @@ def test_google_style_with_returns():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -724,6 +731,7 @@ def test_sphinx_style_with_returns():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -783,6 +791,7 @@ def test_numpy_style_with_returns():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -829,6 +838,7 @@ def test_only_returns_type():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -867,6 +877,7 @@ def test_docstring_unknown():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -923,6 +934,7 @@ def test_docstring_google_no_body(docstring_format: Literal['google', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1003,6 +1015,7 @@ def test_takes_just_model():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1061,6 +1074,7 @@ def test_takes_model_and_int():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1406,7 +1420,7 @@ def test_dynamic_tool_use_messages():
             ('response', ['tool-call']),
             ('request', ['tool-return']),
             ('response', ['tool-call']),
-            ('request', ['tool-return']),
+            ('request', ['tool-return', 'tool-availability-delta']),
             ('response', ['text']),
         ]
     )
@@ -1464,6 +1478,7 @@ def test_suppress_griffe_logging(caplog: LogCaptureFixture):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1560,6 +1575,17 @@ def test_parsing_a_tool_docstring_leaves_logging_alone(caplog: LogCaptureFixture
     assert logging.root.level == root_level
 
 
+@pytest.mark.parametrize(
+    ('alias', 'usage'),
+    [('ToolFuncContext', 'ToolFuncContext[AgentDepsT, ToolParams]'), ('ToolFuncPlain', 'ToolFuncPlain[ToolParams]')],
+)
+def test_tool_func_alias_docstring_usage_names_real_alias(alias: str, usage: str) -> None:
+    # Not a VCR test: these alias docstrings live in the module source, not on runtime objects, so griffe reads them.
+    docstring = load('pydantic_ai.tools').members[alias].docstring
+    assert docstring is not None
+    assert f'Usage `{usage}`.' in docstring.value
+
+
 async def missing_parameter_descriptions_docstring(foo: int, bar: str) -> str:  # pragma: no cover
     """Describes function ops, but missing parameter descriptions."""
     return f'{foo} {bar}'
@@ -1637,6 +1663,7 @@ def test_json_schema_required_parameters():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
             {
                 'description': None,
@@ -1665,6 +1692,7 @@ def test_json_schema_required_parameters():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
         ]
     )
@@ -1717,6 +1745,95 @@ def test_call_tool_without_unrequired_parameters():
     assert tool_returns == snapshot([15, 17, 51, 68, None])
 
 
+class _ImageAlbum(BaseModel):
+    images: list[ImageUrl]
+
+
+@pytest.mark.parametrize('force_download', [True, 'allow-local'])
+@pytest.mark.parametrize('args_as_json', [False, True], ids=['dict-args', 'json-args'])
+def test_tool_args_file_url_force_download_is_reset(force_download: ForceDownloadMode, args_as_json: bool):
+    """The model chooses a tool's arguments, so a `FileUrl` in them gets `force_download=False`, at any depth.
+
+    `sanitize_messages` resets it the same way on client-submitted files. A file the tool itself builds keeps its own.
+    Not a VCR test: it needs model-chosen `force_download` values, as dict and JSON arguments, that a recorded
+    provider response wouldn't reliably produce.
+    """
+    file = {'url': 'https://example.com/image.png', 'force_download': force_download}
+    calls = {
+        'show': {'image': file, 'album': {'images': [file]}},
+        'show_album': {'images': [file]},
+    }
+
+    def call_tools(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(name, json.dumps(args) if args_as_json else args, tool_call_id=name)
+                    for name, args in calls.items()
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(call_tools))
+    received: dict[str, list[ImageUrl]] = {}
+
+    @agent.tool_plain
+    def show(image: ImageUrl, album: _ImageAlbum) -> str:
+        own = ImageUrl('https://example.com/own.png', force_download=force_download)
+        received['show'] = [image, *album.images, own]
+        return 'shown'
+
+    @agent.tool_plain
+    def show_album(album: _ImageAlbum) -> str:
+        received['show_album'] = album.images
+        return 'shown'
+
+    agent.run_sync('Hello')
+    assert received == {
+        'show': [
+            ImageUrl('https://example.com/image.png'),
+            ImageUrl('https://example.com/image.png'),
+            ImageUrl('https://example.com/own.png', force_download=force_download),
+        ],
+        'show_album': [ImageUrl('https://example.com/image.png')],
+    }
+
+
+def test_tool_args_file_url_force_download_is_reset_on_revalidation():
+    """Durable engines revalidate a tool's arguments after they cross a boundary, by alias or by name.
+
+    A unit test, as no engine sends arguments the first validation didn't produce.
+    """
+
+    def show(image: Annotated[ImageUrl, Field(alias='picture')], caption: str) -> str:
+        return 'shown'  # pragma: no cover
+
+    function_schema = Tool(show).function_schema
+    file = {'url': 'https://example.com/image.png', 'force_download': 'allow-local'}
+    assert function_schema.revalidator is not None
+    assert function_schema.revalidate({'image': file, 'caption': 'A'}) == {
+        'image': ImageUrl('https://example.com/image.png'),
+        'caption': 'A',
+    }
+
+
+def test_tool_json_args_keep_json_validation_rules():
+    """JSON arguments are validated as JSON, so a strict field takes the string JSON spells its value as.
+
+    A unit test, pinning that resetting `force_download` doesn't validate them as Python objects.
+    """
+
+    def schedule(when: Annotated[datetime.datetime, Field(strict=True)], image: ImageUrl) -> str:
+        return 'scheduled'  # pragma: no cover
+
+    validator = Tool(schedule).function_schema.validator
+    args = '{"when": "2024-01-01T00:00:00", "image": {"url": "https://example.com/image.png", "force_download": true}}'
+    assert validator.validate_json(args) == {
+        'when': datetime.datetime(2024, 1, 1),
+        'image': ImageUrl('https://example.com/image.png'),
+    }
+
+
 def test_schema_generator():
     class MyGenerateJsonSchema(GenerateJsonSchema):
         def typed_dict_schema(self, schema: core_schema.TypedDictSchema) -> JsonSchemaValue:
@@ -1764,6 +1881,7 @@ def test_schema_generator():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
             {
                 'description': None,
@@ -1791,6 +1909,7 @@ def test_schema_generator():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
         ]
     )
@@ -1841,6 +1960,7 @@ def test_tool_parameters_with_attribute_docstrings():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -6147,6 +6267,29 @@ def test_tool_annotations_serialization_round_trip():
     dumped_unannotated = ta.dump_python(unannotated)
     assert dumped_unannotated['annotations'] is None
     assert ta.validate_python(dumped_unannotated) == unannotated
+
+
+def test_tool_definition_description_authority_is_dumped_only_below_operator():
+    """A `ToolDefinition` at the default `'operator'` authority dumps without `description_authority`, so stored runs and
+    durable payloads keep their shape; a lowered one keeps it.
+
+    Not a VCR test: no request is made; this pins the serialized shape. `pydantic_core.to_json` on the dataclass skips
+    the field's `exclude_if`, which is why the docstring snapshots above, built with it, show `'operator'`.
+    """
+    ta = TypeAdapter(ToolDefinition)
+
+    operator = ToolDefinition(name='t')
+    assert 'description_authority' not in ta.dump_python(operator)
+    assert 'description_authority' not in ta.dump_python(operator, mode='json')
+    assert 'description_authority' not in json.loads(ta.dump_json(operator))
+    assert ta.validate_json(ta.dump_json(operator)) == operator
+
+    lowered = ToolDefinition(name='t', description_authority='none')
+    assert ta.dump_python(lowered)['description_authority'] == 'none'
+    assert json.loads(ta.dump_json(lowered))['description_authority'] == 'none'
+    assert ta.validate_json(ta.dump_json(lowered)) == lowered
+
+    assert json.loads(pydantic_core.to_json(operator))['description_authority'] == 'operator'
 
 
 def test_tool_annotations_do_not_leak_to_wire():

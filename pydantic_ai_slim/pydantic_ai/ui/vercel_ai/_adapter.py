@@ -90,6 +90,7 @@ from .._adapter import (
 from .._event_stream import DEFAULT_KEEPALIVE_INTERVAL
 from .._utils import (
     client_error_text,
+    client_file_error,
     client_view,
     custom_file_identifier,
     get_ui_message_id,
@@ -428,6 +429,14 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         """Conversation ID from the top-level `id` field of the Vercel AI request body (the chat ID)."""
         return self.run_input.id
 
+    @cached_property
+    def conversation_entry_id(self) -> str | None:
+        """The `pydanticAiEntryId` field of the request body: the last stored entry the client was told about.
+
+        See [`UIAdapter.conversation_entry_id`][pydantic_ai.ui.UIAdapter.conversation_entry_id].
+        """
+        return self.run_input.pydantic_ai_entry_id
+
     def _regenerates(self) -> bool:
         return isinstance(self.run_input, RegenerateMessage)
 
@@ -526,10 +535,11 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             case FileUIPart():
                 try:
                     file = BinaryContent.from_data_uri(part.url)
-                except ValueError as e:  # pragma: no cover
+                except ValueError as e:
                     # We don't yet handle non-data-URI file URLs returned by assistants, as no Pydantic AI models do this.
-                    raise ValueError(
-                        'Vercel AI integration can currently only handle assistant file parts with data URIs.'
+                    raise client_file_error(
+                        f'Vercel AI integration can currently only handle assistant file parts with base64 data URIs: {e}',
+                        part.url,
                     ) from e
                 provider_meta = load_provider_metadata(part.provider_metadata)
                 vendor_metadata = provider_meta.get('vendor_metadata')
@@ -1590,12 +1600,15 @@ def _load_user_file(part: FileUIPart) -> MultiModalContent:
 def _load_user_data_part(builder: MessagesBuilder, part: DataUIPart, content: list[UserContent]) -> None:
     """Load a data part of a user `UIMessage`, closing off the user content before a record that follows it."""
     if part.type == TOOL_AVAILABILITY_DELTA_DATA_TYPE and _is_str_dict(part.data):
+        # After the prompt it was recorded behind, as a load restored after a compaction is (#17183).
+        _flush_user_prompt(builder, content)
         builder.add(tool_availability_delta_from_payload(part.data))
     elif (
         part.type == CAPABILITY_LOAD_DELTA_DATA_TYPE
         and _is_str_dict(part.data)
         and (load_part := capability_load_delta_from_payload(part.data)) is not None
     ):
+        _flush_user_prompt(builder, content)
         builder.add(load_part)
     elif (
         part.type == COMPACTION_DATA_TYPE

@@ -129,7 +129,7 @@ async def test_claude_sees_an_image_a_result_holds_beside_its_screenshot(
 
 @needs_anthropic
 @pytest.mark.vcr
-@pytest.mark.moves_cache_prefix(reason='loading the capability swaps the deferred `computer` tool for the toolset')
+@pytest.mark.moves_cache_prefix(reason="the load adds Claude's computer toolset to the tools block")
 async def test_claude_drives_the_screen_after_loading_a_deferred_computer(
     allow_model_requests: None, anthropic_api_key: str, request_capture: RequestCapture
 ) -> None:
@@ -139,9 +139,9 @@ async def test_claude_drives_the_screen_after_loading_a_deferred_computer(
 
     assert provider.actions == [Click(x=100, y=200), TypeText(text='hello')]
     first, second, *_ = bodies = request_capture.bodies('/v1/messages')
-    # Before it is loaded, `computer` is a deferred function tool. After, it is Claude's toolset, which the history
-    # can't name.
-    assert {'name': 'computer', 'defer_loading': True}.items() <= _tools(first)[-1].items()
+    # Before it is loaded, `computer` isn't declared: the capability's toolset is entered at the load. After, it is
+    # Claude's toolset, which the history can't name.
+    assert 'computer' not in [tool.get('name') for tool in _tools(first)]
     assert {'type': 'computer_toolset_20260801'} in _tools(second)
     for body in bodies:
         assert content_blocks(body, 'tool_addition') == []

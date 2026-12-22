@@ -41,6 +41,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import BaseModel, ConfigDict, Field
 
 from pydantic_ai import Agent, ModelMessage, NativeToolCallPart, NativeToolReturnPart, RunContext, ToolReturnPart
+from pydantic_ai.mcp import MCPToolset, MCPToolsetClient
 from pydantic_ai.messages import (
     AgentStreamEvent,
     FunctionToolResultEvent,
@@ -54,6 +55,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaThinkingPart, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 if shutil.which('node') is None:  # pragma: no cover
     pytest.skip('the gh-aw harness script is JavaScript and needs node', allow_module_level=True)
@@ -1560,8 +1562,18 @@ async def test_imported_tools_and_gateway_mcp_tools_both_execute(
     )
     monkeypatch.setenv('GH_AW_MCP_CONFIG', invocation.env['GH_AW_MCP_CONFIG'])
     monkeypatch.delitem(sys.modules, 'custom_agent', raising=False)
-    # Off the event loop, as the launcher imports it: a first import of `pydantic_ai.mcp` scans package files.
-    module = await asyncio.to_thread(import_generated_agent, invocation, monkeypatch)
+
+    # The wrapper builds its gateway toolsets with `load_mcp_toolsets`, which leaves
+    # `init_timeout` at the 5-second default. A cold `tests/mcp_server.py` start on a stalled
+    # runner can outlast that and fail the handshake. The construction happens inside the
+    # generated module, so stretch the budget here.
+    # A subclass, because the library passes the `MCPToolset` module global to `isinstance`.
+    class PatientMCPToolset(MCPToolset[None]):
+        def __init__(self, client: MCPToolsetClient, *, id: str | None = None):
+            super().__init__(client, id=id, init_timeout=READINESS_WAIT_TIMEOUT)
+
+    monkeypatch.setattr('pydantic_ai.mcp.MCPToolset', PatientMCPToolset)
+    module = import_generated_agent(invocation, monkeypatch)
     agent: Agent[None, str] = module.agent
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:

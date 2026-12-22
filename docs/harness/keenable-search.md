@@ -11,8 +11,6 @@ of each hit, and full-page retrieval for digging into a specific URL.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/keenable/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Keenable Search: survey with excerpts, then read chosen pages
@@ -173,15 +171,15 @@ have two tools with the same name, so adding one of them next to
 capability, or wrap the extra one in [`PrefixTools`][pydantic_ai.capabilities.PrefixTools] to rename its tools.
 
 To use the provider's native search where there is one and Keenable's
-elsewhere, pass its tool to core `WebSearch` instead of adding the capability.
-This adds only `web_search`, not `get_page`, so the agent needs another tool to
-read the pages it finds.
+elsewhere, pass its tools to core `WebSearch` and `WebFetch` instead of adding the capability;
+the model then sees `web_search` and `web_fetch` on every model:
 
 ```python {title="keenable_fallback.py" lint="skip"}
-from pydantic_ai.capabilities import WebSearch
+from pydantic_ai.capabilities import WebFetch, WebSearch
 from pydantic_ai_harness import KeenableSearch
 
-WebSearch(local=KeenableSearch().web_search_tool())
+search = KeenableSearch()
+capabilities = [WebSearch(local=search.web_search_tool()), WebFetch(local=search.web_fetch_tool())]
 ```
 
 ## Durable execution

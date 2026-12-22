@@ -1,7 +1,6 @@
 """`scripts/durable_exec_contract.py --touched` names the manifest entries a pull request's changed lines touch.
 
-CI labels a pull request `needs-durable-exec-review` when the set is not empty, and
-`--signed-off` keeps the label off while a reviewer's sign-off marker carries the pull request's current fingerprint.
+`--signed-off` accepts a reviewer's sign-off marker while it carries the pull request's current fingerprint.
 The classifier reads the pull request through `gh api`; these tests pass the files listing, the comments, the
 permissions and the sources it would fetch, so they are not VCR tests.
 """
@@ -510,7 +509,7 @@ def test_signed_off_fails_without_a_writers_signoff_on_the_current_fingerprint(
 def test_signed_off_fails_when_a_touched_core_file_cannot_be_fingerprinted(
     manifest_root: Path, capsys: pytest.CaptureFixture[str]
 ):
-    """Without the patch of a touched core file no sign-off can cover it, so the label job adds the label."""
+    """Without the patch of a touched core file no sign-off can cover it, so `--signed-off` fails."""
     gh = _fake_gh()
     pages = json.loads(gh.responses[f'repos/{REPO}/pulls/42/files?per_page=100'])
     del pages[0][0]['patch']

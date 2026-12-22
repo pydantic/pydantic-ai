@@ -8,6 +8,8 @@ from termflow.tui.keys import Key
 from termflow.tui.menu import Menu, MenuResult
 
 KeyHandler = Callable[[Menu, MenuItem], MenuResult | None]
+SEARCH_HINT = '/ search - '
+"""What `slash_search` puts before a menu's footer."""
 _HOTKEY = 'slash-search:'
 """Hotkeys are bound under this prefix, so a typed character reaches them only outside a search."""
 
@@ -110,4 +112,4 @@ def slash_search(
     query text changes or a nonempty query is cleared.
     """
     search = _SlashSearch(key_source=key_source, hotkeys=dict(hotkeys or {}), on_query_change=on_query_change)
-    return search.build(builder.footer_hint(f'/ search - {footer}'))
+    return search.build(builder.footer_hint(SEARCH_HINT + footer))

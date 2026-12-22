@@ -34,9 +34,11 @@ from pydantic_ai.capabilities import (
     NativeTool,
     PrepareTools,
     ProcessHistory,
+    Toolset,
     WrapModelRequestHandler,
 )
 from pydantic_ai.messages import (
+    Authority,
     CapabilityInstructionSource,
     InstructionCapabilityPart,
     InstructionId,
@@ -51,6 +53,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import FunctionToolset
 
 from ._inline_snapshot import snapshot
 from .append_only import (
@@ -134,6 +137,13 @@ ALLOWED: dict[str, Allowed] = {
         'docs/capabilities/on-demand.md: Chat Completions has no deferred-tool channel, so a load adds the '
         "capability's tools to `tools`, like #9405's mid-run newcomers",
         tuple(('tools', f'tool:{name}') for name in ('write_note', 'read_note', 'delete_note')),
+        providers=('openai-chat',),
+    ),
+    'Capability(defer_loading=True)+second-run': Allowed(
+        'docs/capabilities/on-demand.md: Chat Completions has no deferred-tool channel, so a load adds the '
+        "capability's tools to `tools`, like #9405's mid-run newcomers",
+        tuple(('tools', f'tool:{name}') for name in ('write_note', 'read_note', 'delete_note', 'look_up_archive')),
+        max_moves=2,
         providers=('openai-chat',),
     ),
     'deferred:loaded_from_code': Allowed(
@@ -244,10 +254,54 @@ def delete_note() -> str:
 
 def look_up_archive(topic: str) -> str:
     """Look a topic up in the archive."""
-    return 'Nothing archived.'  # pragma: no cover
+    return 'Nothing archived.'
 
+
+def _changing_cart(authority: Authority, *, items: int = 15) -> Fixture:
+    """`@capability.state` over a cart the conversation's tool calls add to, big enough that a change is a patch.
+
+    With `items=0` the cart is empty, so there's no state until the first tool call adds to it.
+    """
+
+    def build(_: Path) -> list[AbstractCapability[Any]]:
+        cart: dict[str, list[str]] = {'items': [f'item {i}' for i in range(items)]}
+
+        def add_to_cart(item: str) -> str:
+            """Add an item to the cart."""
+            cart['items'].append(item)
+            return 'Added.'
+
+        state = Capability[Any]()
+
+        @state.state(authority=authority, key='cart')
+        def cart_state() -> dict[str, list[str]] | None:
+            return cart if cart['items'] else None
+
+        return [
+            state,
+            Toolset(FunctionToolset([add_to_cart], id='cart_tools')),
+        ]
+
+    return build
+
+
+_CART_SCENARIO = Scenario(
+    state_calls=(('add_to_cart', {'item': 'eggs'}), ('add_to_cart', {'item': 'bread'})), serialize_history=True
+)
 
 VARIANTS: dict[str, tuple[Fixture, Scenario]] = {
+    # State that changes mid-conversation is stated after the tool result that changed it, as a change when that's
+    # shorter: at every authority, the earlier requests are repeated exactly.
+    **{
+        f'@capability.state(authority={authority!r})': (_changing_cart(authority), _CART_SCENARIO)
+        for authority in ('operator', 'user', 'none')
+    },
+    # Operator state first stated mid-run, after a tool result: its `<system>` block in the user turn brings the
+    # announcement of what those blocks mean, on every model, and the earlier requests are still repeated.
+    "@capability.state(authority='operator', first stated mid-run)": (
+        _changing_cart('operator', items=0),
+        _CART_SCENARIO,
+    ),
     # Two deferred capabilities, the first loaded, with tools declared out of name order: the loaded tools
     # must keep the order their deferred entries were sent in, ahead of the other capability's.
     'Capability(defer_loading=True)': (
@@ -258,6 +312,28 @@ VARIANTS: dict[str, tuple[Fixture, Scenario]] = {
             Capability(id='archive', description='The archive.', tools=[look_up_archive], defer_loading=True),
         ],
         Scenario(state_calls=(('load_capability', {'id': 'notes'}), ('write_note', {'content': 'Sports too.'}))),
+    ),
+    # The second run starts from a history that loaded `notes`, so its toolsets are entered at the first step and
+    # listed from the first request, with the tools a second capability reveals mid-run after them.
+    'Capability(defer_loading=True)+second-run': (
+        lambda _: [
+            Capability(
+                id='notes', description='Notes.', tools=[write_note, read_note, delete_note], defer_loading=True
+            ),
+            Capability(id='archive', description='The archive.', tools=[look_up_archive], defer_loading=True),
+        ],
+        Scenario(
+            turns=(
+                Turn(calls=(('load_capability', {'id': 'notes'}),)),
+                Turn(calls=(('write_note', {'content': 'Weather is sunny.'}),)),
+                Turn(text='Noted.'),
+                Turn(calls=(('write_note', {'content': 'Sports too.'}),)),
+                Turn(calls=(('load_capability', {'id': 'archive'}),)),
+                Turn(calls=(('look_up_archive', {'topic': 'sports'}),)),
+                Turn(text='Here is more.'),
+            ),
+            serialize_history=True,
+        ),
     ),
 }
 """Capabilities in a configuration their defaults don't reach, with a scenario that exercises it."""

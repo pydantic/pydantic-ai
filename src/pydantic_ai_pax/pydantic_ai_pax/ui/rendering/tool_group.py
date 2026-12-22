@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 from collections.abc import Sequence
 
 from rich.console import Console
@@ -11,7 +10,7 @@ from rich.text import Text
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.rendering.tool_output import ColorSystemName, terminal_text
+from pydantic_ai_pax.ui.rendering.tool_output import ColorSystemName, render_to_ansi, terminal_text
 
 _Streak = tuple[str, int]
 """A tool name and how many consecutive calls it received."""
@@ -102,8 +101,6 @@ class ToolCallGroup:
 
     def _ansi(self, row: list[_Streak], *, width: int, end: str = '\n') -> str:
         """Style on a console of our own: a replay can run while the stream's console is mid-print."""
-        output = io.StringIO()
-        console = Console(file=output, force_terminal=True, color_system=self.colors, width=width)
         line = _line(row)
         if line.cell_len > width:
             # Only the last streak can outgrow the row; cut its name, never its count.
@@ -113,8 +110,11 @@ class ToolCallGroup:
             short.truncate(room, overflow='ellipsis')
             # Rich cuts from the end for a width below one, so a name with no room goes whole.
             line = _line([*rest, (short.plain if room > 0 else '', count)])
-        console.print(line, end=end, overflow='ellipsis', no_wrap=True)
-        return output.getvalue()
+        return render_to_ansi(
+            lambda console: console.print(line, end=end, overflow='ellipsis', no_wrap=True),
+            width=width,
+            colors=self.colors,
+        )
 
     def _render(self, *, source: str, width: int) -> str:
         """The whole group again, for a width or theme it was not drawn at; `source` holds one `+name` line per call."""

@@ -10,6 +10,7 @@ from anyio import to_thread
 
 from pydantic_ai_harness.skills import SkillDefinition
 from pydantic_ai_pax.builtin_plugins.coder_folders import prose
+from pydantic_ai_pax.builtin_plugins.settings_rows import checkbox
 from pydantic_ai_pax.plugins import DepsT
 from pydantic_ai_pax.plugins.menus import Dialogs, Option
 from pydantic_ai_pax.ui.menus.field_menu import SAVE_AND_CLOSE
@@ -34,7 +35,7 @@ def _skill_options(skills: Sequence[SkillDefinition], disabled: Sequence[str]) -
         # Skill files come from the repository, so control characters must not reach the terminal.
         Option(
             value=skill.name,
-            label=f'{"[ ]" if skill.name in disabled else "[x]"} {terminal_text(skill.name)}',
+            label=checkbox(skill.name not in disabled, terminal_text(skill.name)),
             description=f'{prose(terminal_text(skill.description))}\n\n{terminal_text(str(skill.path))}',
         )
         for skill in skills
@@ -42,7 +43,7 @@ def _skill_options(skills: Sequence[SkillDefinition], disabled: Sequence[str]) -
     options += [
         Option(
             value=name,
-            label=f'[ ] {terminal_text(name)} (not found here)',
+            label=checkbox(False, f'{terminal_text(name)} (not found here)'),
             description=prose('Turned off, but no skill folder here has it. Turning it on forgets it.'),
         )
         for name in disabled

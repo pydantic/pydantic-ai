@@ -3,7 +3,6 @@
 import io
 import json
 import re
-import webbrowser
 from collections.abc import Awaitable, Callable, Generator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -94,8 +93,8 @@ def refuse(request: httpx.Request) -> httpx.Response:
 class Harness:
     server: FakeLogfire = field(default_factory=FakeLogfire)
     opened: list[str] = field(default_factory=list[str])
-    browser: bool | None = True
-    """What opening the browser does: `True` opens, `False` finds none, `None` raises."""
+    browser: bool = True
+    """Whether opening the browser works."""
 
     def setup(self) -> Setup:
         async def no_wait(seconds: float) -> None:
@@ -103,8 +102,6 @@ class Harness:
 
         def open_browser(url: str) -> bool:
             self.opened.append(url)
-            if self.browser is None:
-                raise webbrowser.Error('no runnable browser')
             return self.browser
 
         return Setup(http=self.server.client, open_browser=open_browser, sleep=no_wait)
@@ -310,9 +307,9 @@ async def test_the_current_destination_is_preselected(set_up: SetUp) -> None:
 
 @pytest.mark.parametrize(
     ('browser', 'note'),
-    [(False, True), (None, True), (True, False)],
+    [(False, True), (True, False)],
 )
-async def test_a_missing_browser_says_to_open_the_link(browser: bool | None, note: bool, set_up: SetUp) -> None:
+async def test_a_missing_browser_says_to_open_the_link(browser: bool, note: bool, set_up: SetUp) -> None:
     ran = await set_up(make_host(), Harness(browser=browser), [Pick(value='Logfire US'), Finish(), Back()])
     missing = f'{SIGN_IN_LINK}\n\nNo browser opened; open the link yourself, on any device.'
     assert (missing in ran.shown()) == note

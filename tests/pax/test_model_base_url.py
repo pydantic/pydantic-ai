@@ -23,6 +23,7 @@ from pydantic_ai.providers.github_copilot import GitHubCopilotCredentials
 from pydantic_ai_pax.config.credential_store import save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import compatible, github_copilot, key_profiles, openrouter
+from pydantic_ai_pax.models.connections import save_token_connection
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider
@@ -232,8 +233,10 @@ async def test_every_account_of_a_model_uses_its_base_url(tmp_path: Path, enviro
     codex = json.dumps({'access_token': 'a', 'refresh_token': 'r', 'account_id': 'x'})
     save_credentials(account='openai-codex@work', value=codex)
     save_credentials(account='openai@work', value=json.dumps({'token': 'sk-work'}))
-    openrouter.save_connection(openrouter.Connection(token=SecretStr('or-key')))
-    compatible.save_connection(compatible.Connection(url='http://localhost:8000', token=SecretStr('lab-key')))
+    save_token_connection(openrouter.Connection(token=SecretStr('or-key')), account='openrouter')
+    save_token_connection(
+        compatible.Connection(url='http://localhost:8000', token=SecretStr('lab-key')), account='openai-compatible'
+    )
     store = SettingsStore(tmp_path / 'config.db')
     models = resolver(store, {'single': ModelProvider(prefix='single', resolve=lambda name: TestModel())})
     for name in (

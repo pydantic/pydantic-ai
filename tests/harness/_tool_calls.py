@@ -2,10 +2,13 @@
 
 from collections.abc import AsyncIterator, Sequence
 
-from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability
+import anyio
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs, WrapToolExecuteHandler
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.workspaces import WorkspaceBackend
 
 WORKSPACE_TOOL_CALLS: list[tuple[str, dict[str, object]]] = [
@@ -66,3 +69,27 @@ async def call_tool(
 ) -> str:
     """Call `name` with `arguments` once, then finish; return the tool result or retry prompt text."""
     return '\n'.join(await call_tools(capabilities, [(name, arguments)], workspace=workspace))
+
+
+class StartSecondCallFirst(AbstractCapability[object]):
+    """Starts call `r1` once `r2` returned while `delay` is set, so their steps start in the other order."""
+
+    def __init__(self) -> None:
+        self.delay = True
+        self.second_returned = anyio.Event()
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[object],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> object:
+        if self.delay and call.tool_call_id == 'r1':
+            await self.second_returned.wait()
+        result = await handler(args)
+        if call.tool_call_id == 'r2':
+            self.second_returned.set()
+        return result

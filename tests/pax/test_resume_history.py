@@ -35,6 +35,7 @@ from pydantic_ai_pax import chat
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.monty_cells import MontyCell, MontyCellPart
+from pydantic_ai_pax.runtime.peer_input import peer_message
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.prompt.prompt_surface import LEAVE, PromptSurface
@@ -381,3 +382,16 @@ async def test_saved_user_output_follows_the_tool_call_group_before_it(saved: Sh
     await render_history(messages, console=console, renderer=renderer)
     text = Text.from_ansi(output.getvalue()).plain
     assert text.index('● shell 2') < text.index('Exit code 0')
+
+
+async def test_resumed_peer_messages_show_with_their_sender() -> None:
+    """Not a VCR test: renders synthetic saved history and makes no model request."""
+    messages: list[ModelMessage] = [
+        *turn(0),
+        ModelRequest(parts=[peer_message('look at\nthis', sender='reviewer', recipient='x')], run_id='peer'),
+        ModelResponse(parts=[TextPart('looked')], run_id='peer'),
+        ModelRequest(parts=[peer_message('and this', sender='bob', recipient='x')], run_id='peer'),
+    ]
+    text = await rendered(messages)
+    assert 'message from reviewer: look at this\n\nlooked' in text
+    assert text.count('message from bob: and this') == 1, 'a steer into a shown run still shows'

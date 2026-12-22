@@ -7,7 +7,7 @@ Settings hold `DayAI`'s non-secret options and at most the name of a `/keys` ent
 way `/mcp` does for an OAuth server: FastMCP's flow, with tokens kept in the keyring under `mcp-day_ai`. `/mcp` server
 names cannot contain underscores, so that credential never belongs to one of your servers. The environment is not read.
 
-The sign-in runs only from that menu or `/day_ai login`, never while loading or in a prompt; see
+The sign-in runs only from that menu or `/day-ai login`, never while loading or in a prompt; see
 `pydantic_ai_pax.plugins.sign_in`.
 """
 
@@ -20,15 +20,15 @@ from anyio import to_thread
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from pydantic_ai.capabilities import AgentCapability
-from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.day_ai import DayAI
+from pydantic_ai_pax.builtin_plugins.settings_rows import choose_value, server_instructions_row, sign_in_if_needed
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_command, sign_in_now, warn_if_signed_out
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
+from pydantic_ai_pax.plugins.sign_in import sign_in_command, status as sign_in_status, warn_if_signed_out
 
 DAY_AI_MCP_URL = 'https://day.ai/api/mcp'
 """The hosted MCP endpoint harness `DayAI` connects to; Day AI has no other."""
@@ -40,7 +40,7 @@ TOKEN_ACCOUNT = 'day_ai'
 """The `/mcp` token store name, so the keyring credential is `mcp-day_ai`."""
 
 SETUP = 'Run /plugins configure day_ai to choose a token in /keys or browser sign-in.'
-SIGN_IN = OAuthSignIn(name=TOKEN_ACCOUNT, service='Day AI', setup='/day_ai login', url=DAY_AI_MCP_URL)
+SIGN_IN = OAuthSignIn(name=TOKEN_ACCOUNT, service='Day AI', setup='/day-ai login', url=DAY_AI_MCP_URL)
 """The browser sign-in; its tokens are the keyring credential `mcp-day_ai`."""
 
 Auth = KeyReference | Literal['oauth']
@@ -63,11 +63,13 @@ class DayAISettings(BaseModel):
 
 
 class DayAIPlugin(Plugin[DayAISettings, DepsT]):
-    """`DayAI` with a browser sign-in made from the menu or `/day_ai login`, or a `/keys` token resolved per run."""
+    """`DayAI` with a browser sign-in made from the menu or `/day-ai login`, or a `/keys` token resolved per run."""
+
+    credentials = (SIGN_IN,)
 
     def __init__(self, host: PluginHost[DepsT], settings: DayAISettings) -> None:
         super().__init__(host, settings)
-        self._oauth_for_run = SIGN_IN.for_run(
+        self.for_run = SIGN_IN.for_run(
             lambda client: DayAI[DepsT](
                 defer_loading=True, client=client, include_instructions=self.settings.include_instructions
             )
@@ -86,10 +88,11 @@ class DayAIPlugin(Plugin[DayAISettings, DepsT]):
         return (self.for_run,)
 
     def get_commands(self) -> Sequence[Command]:
-        return (sign_in_command('day_ai', SIGN_IN),)
+        command = sign_in_command('day-ai', SIGN_IN, status=self._status_command)
+        return (command, replace(command, name='day_ai', description='Deprecated: use /day-ai'))
 
-    async def for_run(self, ctx: RunContext[DepsT]) -> DayAI[DepsT] | None:
-        return await self._oauth_for_run(ctx)
+    async def _status_command(self) -> str:
+        return await to_thread.run_sync(_status, self.current_settings(), abandon_on_cancel=True)
 
     def settings_menu(self) -> SettingsMenu:
         source = DayAISource(self.host)
@@ -111,7 +114,7 @@ _AUTH = FieldRow(
     label='Sign-in',
     description=(
         'How Day AI connects. Browser sign-in, the default, keeps its tokens in the keyring; choosing it signs in '
-        'now if needed, and /day_ai login signs in again later. A key lives in /keys and plugin settings keep only '
+        'now if needed, and /day-ai login signs in again later. A key lives in /keys and plugin settings keep only '
         'its name, so any plugin naming the same key shares it.'
     ),
     default='oauth',
@@ -119,15 +122,7 @@ _AUTH = FieldRow(
     choice_labels={'oauth': 'browser sign-in', _KEY: 'choose or enter a key in /keys...'},
     allow_custom=False,
 )
-_INSTRUCTIONS = FieldRow(
-    key='include_instructions',
-    label='Server instructions',
-    description="Whether the Day AI server's own instructions reach the agent.",
-    default='true',
-    choices=('true', 'false'),
-    choice_labels={'true': 'forwarded', 'false': 'left out'},
-    allow_custom=False,
-)
+_INSTRUCTIONS = server_instructions_row("Whether the Day AI server's own instructions reach the agent.")
 
 
 class DayAISource(ModelFieldSource[DayAISettings], Generic[DepsT]):
@@ -158,20 +153,24 @@ class DayAISource(ModelFieldSource[DayAISettings], Generic[DepsT]):
         return super().parse(row, raw)
 
 
+def _status(settings: DayAISettings) -> str:
+    """How the next run connects, reading `/keys` or the keyring; call it off the loop."""
+    auth = settings.auth
+    if not isinstance(auth, KeyReference):
+        return sign_in_status(SIGN_IN)
+    if auth.name in load_keys():
+        return f'Day AI uses {auth.name} from /keys.'
+    return f'Day AI uses {auth.name}, which is missing from /keys, so runs fail. {SETUP}'
+
+
 async def _choose_auth(source: DayAISource[DepsT], dialogs: Dialogs) -> list[str]:
     """The Sign-in row: browser sign-in, signing in now if needed, or a key picked or entered in `/keys`."""
-    picked = await dialogs.choose(
-        title=f'Choose {_AUTH.label}',
-        options=[Option(value=choice, label=_AUTH.display(choice)) for choice in _AUTH.choices],
-        current=await to_thread.run_sync(source.current, _AUTH),
-    )
+    current = 'oauth' if source.settings.auth == 'oauth' else _KEY
+    picked = await choose_value(dialogs, source, _AUTH, current=current)
     if picked is None:
         return []
     if picked == 'oauth':
-        saved = await to_thread.run_sync(source.apply, _AUTH, 'oauth')
-        if await is_signed_in(SIGN_IN):
-            return [saved]
-        return [saved, await sign_in_now(SIGN_IN, dialogs)]
+        return [await to_thread.run_sync(source.apply, _AUTH, 'oauth'), *await sign_in_if_needed(SIGN_IN, dialogs)]
     label = f'Day AI access token (saved in /keys as {KEY_NAME})'
     reference = await choose_key(name=KEY_NAME, label=label, dialogs=dialogs)
     if reference is None:

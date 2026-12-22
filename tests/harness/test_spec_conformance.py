@@ -22,7 +22,7 @@ from functools import cache
 from pathlib import Path
 
 import pytest
-from pydantic import PydanticUserError
+from pydantic import PydanticInvalidForJsonSchema
 from pydantic_core import SchemaError
 
 from pydantic_ai.agent.spec import AgentSpec
@@ -48,6 +48,7 @@ CLASSES = {
 _RUNTIME_ONLY = 'An SDK object, which a spec has no form for.'
 _NO_DEFERRED_WORKSPACE = 'A workspace capability rejects `defer_loading=True`: its workspace is selected first.'
 OPT_OUT: dict[str, dict[str, str]] = {
+    'Agent37Sandbox': {'api_key': 'A credential, which `from_spec` reads from the environment instead.'},
     'BedrockAgentCoreSandbox': {'session': _RUNTIME_ONLY},
     'BoxdSandbox': {'client': _RUNTIME_ONLY},
     'BrowserUse': dict.fromkeys(
@@ -91,7 +92,7 @@ KNOWN_REJECTED: dict[str, str] = {
 _SCHEMA_FAILURE = 'https://github.com/pydantic/pydantic-ai/issues/13978'
 _HOSTED_MCP = 'The spec surface for `client` and `auth` is pending a decision.'
 _SCHEMA_ERRORS: dict[str, tuple[type[Exception], str]] = {
-    _SCHEMA_FAILURE: (PydanticUserError, 'is not fully defined'),
+    _SCHEMA_FAILURE: (PydanticInvalidForJsonSchema, 'Cannot generate a JsonSchema for core_schema.CallableSchema'),
     _HOSTED_MCP: (SchemaError, "'cls' must be valid as the first argument to 'isinstance'"),
 }
 KNOWN_SCHEMA_FAILURES: dict[str, str] = {

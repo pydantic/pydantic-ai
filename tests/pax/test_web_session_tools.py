@@ -112,8 +112,8 @@ def test_the_orchestrator_archives_sessions_older_than_three_days(make_web: Make
         '|---|---|---|---|---|---|---|',
     ]
     rows = {line.split(' | ')[1]: line for line in found.splitlines()[3:]}
-    assert list(rows) == ['Feature old', 'Alpha old', 'New session (current session)', 'Beta old']
-    assert '| idle | no |' in rows['New session (current session)']
+    assert list(rows) == ['Feature old', 'Alpha old', 'New session (kept open)', 'Beta old']
+    assert '| idle | no |' in rows['New session (kept open)']
     assert rows['Feature old'].split(' | ')[2:4] == ['alpha', 'feature']
     assert rows['Alpha old'].split(' | ')[2:4] == ['alpha', 'main']
     assert '(5 days ago) | no | no |' in rows['Alpha old']

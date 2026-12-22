@@ -41,6 +41,7 @@ from pydantic_ai.exceptions import UnsupportedSettingWarning
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.usage import UsageLimits
 
 from ..conftest import gave_up_on, retrying_client, try_import
 
@@ -59,8 +60,14 @@ with try_import() as imports_successful:
         ReadTimeoutError,
     )
     from cohere import AsyncClientV2
+    from google.auth.exceptions import (
+        ReauthFailError as GoogleAuthReauthFailError,
+        RefreshError as GoogleAuthRefreshError,
+        TransportError as GoogleAuthTransportError,
+    )
     from google.genai import Client as GoogleClient
     from google.genai.types import HttpOptions, HttpRetryOptions
+    from google.oauth2.credentials import Credentials as GoogleCredentials
     from groq import AsyncGroq
     from huggingface_hub import AsyncInferenceClient
     from huggingface_hub.errors import HfHubHTTPError
@@ -82,6 +89,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.cohere import CohereProvider
     from pydantic_ai.providers.google import GoogleProvider
+    from pydantic_ai.providers.google_cloud import GoogleCloudProvider
     from pydantic_ai.providers.groq import GroqProvider
     from pydantic_ai.providers.huggingface import HuggingFaceProvider
     from pydantic_ai.providers.mistral import MistralProvider
@@ -3308,6 +3316,96 @@ def test_aws_credential_retrieval_errors_does_not_import_botocore(monkeypatch: p
 
     assert aws_credential_retrieval_errors() == ()
     assert 'botocore.exceptions' not in sys.modules
+
+
+_GOOGLE_PERMANENT_REFRESH: set[type[ModelAPIError]] = {ModelRequestRejectedError, ModelAuthenticationError}
+"""A permanent credential failure is a rejected authentication, with no HTTP status."""
+
+
+def _google_refresh_from_transport() -> GoogleAuthRefreshError:
+    """A `RefreshError` wrapping a transport failure as its cause, as Compute Engine credentials raise it."""
+    try:
+        raise GoogleAuthTransportError('metadata server unreachable')
+    except GoogleAuthTransportError as transport_error:
+        try:
+            raise GoogleAuthRefreshError(transport_error) from transport_error
+        except GoogleAuthRefreshError as refresh_error:
+            return refresh_error
+
+
+@pytest.mark.parametrize(
+    ('make_error', 'categories'),
+    [
+        pytest.param(
+            lambda: GoogleAuthTransportError('token endpoint unreachable'),
+            {ModelConnectionError},
+            id='transport',
+        ),
+        pytest.param(
+            lambda: GoogleAuthRefreshError('token endpoint unreachable', retryable=True),
+            {ModelConnectionError},
+            id='refresh-retryable',
+        ),
+        pytest.param(
+            _google_refresh_from_transport,
+            {ModelConnectionError},
+            id='refresh-from-transport',
+        ),
+        pytest.param(
+            lambda: GoogleAuthRefreshError('missing token file'),
+            _GOOGLE_PERMANENT_REFRESH,
+            id='refresh-permanent',
+        ),
+        pytest.param(
+            lambda: GoogleAuthReauthFailError('run `gcloud auth application-default login`'),
+            _GOOGLE_PERMANENT_REFRESH,
+            id='reauth-permanent',
+        ),
+    ],
+)
+@pytest.mark.parametrize('mode', ['request', 'stream', 'count_tokens'])
+async def test_google_credential_refresh_error_category(
+    allow_model_requests: None,
+    make_error: Callable[[], GoogleAuthTransportError | GoogleAuthRefreshError],
+    categories: set[type[ModelAPIError]],
+    mode: str,
+):
+    """A failed Google credential refresh raises its `ModelAPIError` category, not google-auth's own error (#17379).
+
+    The errors are built in the test, not at collection, so the module can be collected without `google-auth`.
+    `google.genai` refreshes credentials before sending, so no request is made.
+    """
+    error = make_error()
+
+    class FailingCredentials(GoogleCredentials):
+        def refresh(self, request: object) -> None:
+            raise error
+
+    credentials = FailingCredentials(
+        token=None,
+        refresh_token='refresh-token',
+        token_uri='http://127.0.0.1:9/token',
+        client_id='client-id',
+        client_secret='client-secret',
+    )
+    provider = GoogleCloudProvider(credentials=credentials, project='test-project', location='us-central1')
+    model = GoogleModel('gemini-2.5-flash', provider=provider)
+
+    with pytest.raises(ModelAPIError) as exc_info:
+        if mode == 'stream':
+            async with Agent(model).run_stream('hello'):
+                pass  # pragma: no cover
+        elif mode == 'count_tokens':
+            await Agent(model).run(
+                'hello', usage_limits=UsageLimits(input_tokens_limit=100, count_tokens_before_request=True)
+            )
+        else:
+            await Agent(model).run('hello')
+
+    exc = exc_info.value
+    assert {cls for cls in _CATEGORIES if isinstance(exc, cls)} == categories
+    assert exc.message == f'Failed to retrieve Google credentials (`{type(error).__name__}`)'
+    assert exc.__cause__ is error
 
 
 def _rpc_error(status: str, details: str) -> grpc.RpcError:

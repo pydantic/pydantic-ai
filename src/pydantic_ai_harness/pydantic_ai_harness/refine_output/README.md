@@ -4,8 +4,6 @@ Have an agent review and revise its answer before the run ends. Use it where a s
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/refine_output/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Refine Output: review and revise the answer before the run ends
@@ -75,7 +73,7 @@ Four kinds of run end without a review:
 
 ## Durable execution
 
-The rounds a run has used live in memory, in the instance `for_run` creates for that run. Under [durable execution](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/) the hook that counts them (`after_node_run`) runs in workflow code, so when Temporal, DBOS, or Prefect replays a run, it runs again in the same order over the journaled responses and counts the same rounds.
+The rounds a run has used live on the run, in a run-scoped [`CapabilityState`](https://pydantic.dev/docs/ai/capabilities/custom/#per-run-state-isolation). Under [durable execution](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/) the hook that counts them (`after_node_run`) runs in workflow code, so when Temporal, DBOS, or Prefect replays a run, it runs again in the same order over the journaled responses and counts the same rounds.
 
 ## Telemetry
 

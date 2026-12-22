@@ -170,6 +170,7 @@ from ..workspace_fakes import FakeWorkspace
 def test_public_engine_builder_exports() -> None:
     assert durable_exec.__all__ == [
         'BaseDurabilityCapability',
+        'UnitRunner',
         'conversation_id_from_run_id',
         'ToolsetCallToolId',
         'CallableOperationBackend',
@@ -842,6 +843,7 @@ def test_call_tool_result_carries_every_tool_manager_control_flow_exception() ->
         'ToolRetryError',  # core's own wrapper, raised once an unwrapped `ModelRetry` or `ValidationError` is handled
         'ToolFailedError',  # core's own wrapper, raised once an unwrapped `ToolFailed` is handled
         '_ValidationDeferral',  # core's own wrapper for a deferral its argument validator raised
+        '_ToolWithdrawn',  # raised and handled while resolving the called tool, before any durable unit runs
     }
     core_handled = _caught_exception_names(_source_tree(ToolManager)) | _caught_exception_names(
         _source_tree(_ToolCallProcessor[Any, Any]._call_tool)  # pyright: ignore[reportPrivateUsage]
@@ -1067,6 +1069,9 @@ def test_model_request_context_projection_is_exhaustive() -> None:
         # The request's messages as the hooks left them, set caller-side after every hook has run, for readers of
         # the request (such as `TrajectoryJudge`) in `after_model_request`; a durable hook never sees it.
         '_hooked_messages',
+        # Whether the consumer read a streamed response to its end, set caller-side just before `after_model_request`
+        # judges it, for `ModelFallback` and the agent's own re-attempt check; a durable hook never sees it.
+        '_stream_reattemptable',
         # Set by `ModelFallback.prepare_model_request` for the first attempt of a new pass and read by
         # `RetryOnModelErrors.prepare_model_request` right after it, both caller-side; a durable hook never sees it.
         '_new_fallback_pass',
@@ -1424,7 +1429,7 @@ class _StartOrderJournalDurability(JournalDurability):
         durable_unit_noun='unit',
         durable_container_noun='journal',
         codec=JSON_CODEC,
-        _steps_identified_by_start_order=True,
+        steps_identified_by_start_order=True,
     )
 
 
@@ -1456,7 +1461,7 @@ async def test_in_flight_under_user_chosen_sequential_mode_follows_the_engine(st
         '`ctx.in_flight` is not supported in Start-order journal stub runs yet: Start-order journal stub identifies '
         'each recorded unit by the order it starts in, so on recovery work running alongside the run could start its '
         'units in a different order and read the recorded result of another unit '
-        '(https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+        '(see https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.'
         if start_order
         else 'live work: 0'
     ]
@@ -1486,7 +1491,7 @@ async def test_in_flight_follows_an_engine_passed_per_run() -> None:
         '`ctx.in_flight` is not supported in Start-order journal stub runs yet: Start-order journal stub identifies '
         'each recorded unit by the order it starts in, so on recovery work running alongside the run could start its '
         'units in a different order and read the recorded result of another unit '
-        '(https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+        '(see https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.'
     ]
 
 

@@ -9,9 +9,18 @@ from pydantic import TypeAdapter
 from typing_extensions import TypeVar
 
 from pydantic_ai import messages as _messages
+from pydantic_ai._deferred_capabilities import CodeUnloadedCache, context_code_unloaded_capability_ids
 from pydantic_ai._enqueue import EnqueueGuard
 from pydantic_ai._mcp_apps import app_resource_uri
-from pydantic_ai._run_context import AnchoredEvidence, CapabilityEventT, CustomEventT, ToolNamePath
+from pydantic_ai._run_context import (
+    AnchoredEvidence,
+    CapabilityEventT,
+    CustomEventT,
+    ToolNamePath,
+    _PermissionLayers,  # pyright: ignore[reportPrivateUsage]
+    permission_layers,
+)
+from pydantic_ai._usage_reservations import reserved_usage_limits
 from pydantic_ai.capabilities.abstract import select_workspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent, CustomEvent, ToolKindLike
@@ -23,6 +32,7 @@ from pydantic_ai.workspaces.unavailable import NO_WORKSPACE, UnavailableWorkspac
 from ._toolset import (
     CompactionRequestGuard,
     DispatchSnapshots,
+    UnitCapabilityState,
     compaction_request_not_supported_message,
     validation_context_from_agent,
 )
@@ -77,7 +87,8 @@ _REHYDRATORS: tuple[tuple[str, type[Any], TypeAdapter[Any]], ...] = (
 # in another process, so it enters its own toolset instead of reusing the one the run holds.
 # `_dispatched_tool_name` names a tool in `tool_manager`, so it has nothing to name inside a unit, and
 # `_dispatched_capability` is the live capability that owned it, which a unit doesn't carry either.
-# `_answered_by` is read only by the `Instrumentation` capability's workflow-side `wrap_tool_execute` span.
+# `_answered_by` is read only by the `Instrumentation` capability's workflow-side `wrap_tool_execute` span, and
+# `_tool_call` only by the engine where the call is dispatched, as `args_as_sent`.
 _NONE_UNLESS_ATTACHED = (
     'agent',
     'root_capability',
@@ -91,6 +102,7 @@ _NONE_UNLESS_ATTACHED = (
     '_dispatched_tool_name',
     '_dispatched_capability',
     '_answered_by',
+    '_tool_call',
 )
 
 # Reading any other omitted field raises instead of returning the `RunContext` dataclass default,
@@ -111,9 +123,14 @@ _GUARDED_FIELDS = frozenset(RunContext.__dataclass_fields__) - {'deps', *_NONE_U
 # `user_id` is likewise serialized only when set, and `None` is what a run without one carries.
 # `trace_include_content` is defaulted to `False` so a payload without it records no content and a
 # capability that reads it doesn't raise.
+# `_permission_layers` is carried only when the harness set a managed layer for the call, so other payloads are
+# unchanged; `__init__` wraps what arrives, `None` included, in a fresh holder.
 # `_run_span` and `_tool_call_span` are carried only in a traced run, and `None` is what an untraced run
 # has: a payload without them, also from a worker that predates them, opens its spans as before.
+# `_enclosing_runs` holds live contexts and is never carried: a run started inside a unit is started in the
+# unit's context, and the unit's own requests are asked about by the run's capabilities alone.
 _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
+    ('_enclosing_runs', ()),
     ('_anchored_evidence', AnchoredEvidence()),
     ('deadline', None),
     ('_tool_name_path', ()),
@@ -121,6 +138,8 @@ _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
     ('trace_include_content', False),
     ('_run_span', None),
     ('_tool_call_span', None),
+    ('_tool_refusal', None),
+    ('_permission_layers', None),
 )
 
 # Payloads written by a worker running an older version, or by a custom `serialize_run_context` that
@@ -178,9 +197,18 @@ class DurableRunContext(RunContext[AgentDepsT]):
             self.__dict__.setdefault(name, None)
         for name, default in _DEFAULTED_UNLESS_CARRIED:
             self.__dict__.setdefault(name, default)
+        # A memo of what `messages` records, not run state: each context gets its own. The unit doesn't get `messages`,
+        # so what it records of unloads from code arrives as a snapshot, carried only when there are any. Without one,
+        # a context that carries `messages` reads them as in-process, and any other has none to read.
+        carried: dict[str, bool] | None = self.__dict__.pop('_code_unloaded_capability_ids', None)
+        if carried is None and 'messages' not in self.__dict__:
+            carried = {}
+        self.__dict__['_code_unloaded_cache'] = CodeUnloadedCache(carried=carried)
         for name, wire_type, adapter in _REHYDRATORS:
             if isinstance(value := self.__dict__.get(name), wire_type):
                 self.__dict__[name] = adapter.validate_python(value)
+        if not isinstance(layers := self.__dict__['_permission_layers'], _PermissionLayers):
+            self.__dict__['_permission_layers'] = _PermissionLayers(layers)
         # `dataclasses.replace` rebuilds a context from its instance fields, so only the carried
         # fields (plus the dispatch snapshots) are listed: a copy made inside the unit keeps them.
         setattr(
@@ -236,6 +264,14 @@ class DurableRunContext(RunContext[AgentDepsT]):
         """Mark a framework-attached field as readable after deserialization."""
         instance_fields = object.__getattribute__(self, '__dataclass_fields__')
         instance_fields[name] = RunContext.__dataclass_fields__[name]
+
+    @property
+    def attributed_capability_id(self) -> str | None:
+        """Not supported inside a durable unit: reading it raises a `UserError`."""
+        raise UserError(
+            f'`attributed_capability_id` is not supported on {self.__class__.__name__!r} inside a durable unit. '
+            'Read it outside the unit, such as in a capability hook.'
+        )
 
     @property
     def _model_call_args(self) -> dict[str, Any]:
@@ -349,7 +385,7 @@ class DurableRunContext(RunContext[AgentDepsT]):
             'trace_include_content': ctx.trace_include_content,
             'instrumentation_version': ctx.instrumentation_version,
             'usage': ctx.usage,
-            'usage_limits': ctx.usage_limits,
+            'usage_limits': reserved_usage_limits(ctx.usage, ctx.usage_limits),
             'deadline': ctx.deadline,
             'loaded_capability_ids': ctx.loaded_capability_ids,
             'discovered_tool_names': ctx.discovered_tool_names,
@@ -374,6 +410,11 @@ class DurableRunContext(RunContext[AgentDepsT]):
             '_deferred_capability_ids': ctx._deferred_capability_ids,
             'capability_active': ctx.capability_active,
         }
+        # The capabilities unloaded from code, read from history, which the unit doesn't get: a deferred capability's
+        # toolset listed there offers an unloaded capability's tools as the model was last given them. Only when there
+        # are any, so a payload for a run without one is unchanged.
+        if code_unloaded := context_code_unloaded_capability_ids(ctx):
+            serialized['_code_unloaded_capability_ids'] = code_unloaded
         # Only the reference crosses into the unit; the live handle stays in the container, and
         # `__init__` supplies the inert default when no reference was serialized.
         if (workspace_ref := ctx.workspace.ref) is not None:
@@ -385,12 +426,22 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # runs in the unit reads its tool's own retry count.
         if tool_name_path := ctx._tool_name_path:
             serialized['_tool_name_path'] = tool_name_path
+        # The serialized `tool_access='copy'` capability state, which the unit works on a copy of. Left out when there
+        # is none, so payloads of runs that don't use it are unchanged.
+        if (run_state := ctx._run_state) is not None and (capability_state := run_state.snapshot()):
+            serialized['_capability_state'] = capability_state
         # Carried only in a traced run, so an untraced run's payload doesn't change: span creation in the unit reads
         # them, and nothing else may, as their ids differ on every attempt and replay.
         if (run_span := ctx.instrumentation.run_span) is not None:
             serialized['_run_span'] = run_span
         if (tool_call_span := ctx.instrumentation.tool_call_span) is not None:
             serialized['_tool_call_span'] = tool_call_span
+        # New dispatches on legacy runs can reach a worker that saw none of the preceding calls.
+        if (refusal := ctx._tool_refusal) is not None:
+            serialized['_tool_refusal'] = refusal
+        # Only when the harness set a managed layer for this call, so every other payload is unchanged.
+        if (layers := permission_layers(ctx)) is not None:
+            serialized['_permission_layers'] = layers
         if (tool_def := _dispatched_tool_def(ctx)) is not None:
             # The capability the dispatched tool belongs to, `None` for the application's, which `attributed_to`
             # reads as it would from the tool manager in-process. Carried only when the tool is known, so a unit
@@ -424,7 +475,8 @@ class DurableRunContext(RunContext[AgentDepsT]):
         model stream inside the unit. The workspace is rebuilt from its serialized
         [`WorkspaceRef`][pydantic_ai.workspaces.WorkspaceRef], and `pending_messages` and `_compaction_requests` get
         guards so `ctx.enqueue()` and `ctx.request_compaction()` raise the shared explanations worded with
-        `engine_spec`'s nouns.
+        `engine_spec`'s nouns. A [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] declared with
+        `tool_access='copy'` reads a copy of the value serialized at dispatch, and any other raises the same way.
         `ctx.validation_context` is rebuilt from the agent's `validation_context` setting the first
         time it's read.
         """
@@ -443,6 +495,15 @@ class DurableRunContext(RunContext[AgentDepsT]):
         ctx.__dict__['_compaction_requests'] = CompactionRequestGuard(
             compaction_request_not_supported_message(engine_spec.durable_unit_noun, engine_spec.durable_container_noun)
         )
+        # Capability state stays in the container's memory: the unit works on copies of the `tool_access='copy'`
+        # state serialized at dispatch, and reading any other state explains why it can't, rather than the field
+        # guard's advice to carry the field.
+        ctx.__dict__['_run_state'] = UnitCapabilityState(
+            ctx.__dict__.pop('_capability_state', None) or {},
+            engine_spec.durable_unit_noun,
+            engine_spec.durable_container_noun,
+        )
+        ctx._expose_field('_run_state')
         return ctx
 
 

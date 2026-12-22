@@ -15,9 +15,10 @@ from logfire.testing import CaptureLogfire
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
 
 from pydantic_ai import Agent, RunContext, UsageLimits
-from pydantic_ai.capabilities import Instrumentation
+from pydantic_ai.capabilities import Instrumentation, Toolset
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models import AbstractModel
@@ -630,12 +631,63 @@ class TestDriveTelemetry:
         await agent.run('go')
         [span] = [s for s in exporter.get_finished_spans() if s.name == 'cdp_browser.drive']
         attributes = dict(span.attributes or {})
-        assert attributes.pop('cdp_browser.drive.goal', None) == ('Click Go' if include_content else None)
+        assert attributes.pop('pydantic_ai.cdp_browser.drive.goal', None) == ('Click Go' if include_content else None)
         assert attributes == {
-            'cdp_browser.drive.status': 'done',
-            'cdp_browser.drive.steps': 1,
-            'cdp_browser.drive.max_steps': 15,
+            'pydantic_ai.capability.id': 'cdp_browser',
+            'pydantic_ai.capability.namespace': 'cdp_browser',
+            'pydantic_ai.cdp_browser.drive.status': 'done',
+            'pydantic_ai.cdp_browser.drive.steps': 1,
+            'pydantic_ai.cdp_browser.drive.max_steps': 15,
         }
+
+    @pytest.mark.parametrize('include_content', [False, True])
+    async def test_a_drive_that_raises_records_its_message_only_with_content(
+        self, chrome: FakeChrome, include_content: bool
+    ) -> None:
+        chrome.driver_op_handler = _page()
+
+        def misconfigured(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise UserError('decision model misconfigured')
+
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        agent = Agent(
+            outer_agent_model('Click Go'),
+            capabilities=[CDPBrowser(driver=CDPDriver(FunctionModel(misconfigured)))],
+        )
+        agent.instrument = InstrumentationSettings(tracer_provider=provider, include_content=include_content)
+        with pytest.raises(UserError, match='decision model misconfigured'):
+            await agent.run('go')
+        [span] = [s for s in exporter.get_finished_spans() if s.name == 'cdp_browser.drive']
+        assert span.status.status_code == StatusCode.ERROR
+        assert (span.attributes or {})['error.type'] == 'pydantic_ai.exceptions.UserError'
+        recorded = [str(value) for event in span.events for value in (event.attributes or {}).values()]
+        recorded.append(span.status.description or '')
+        assert any('decision model misconfigured' in value for value in recorded) == include_content
+
+    @pytest.mark.parametrize('through_toolset_capability', [False, True])
+    async def test_a_toolset_registered_on_its_own_records_its_span(
+        self, chrome: FakeChrome, through_toolset_capability: bool
+    ) -> None:
+        chrome.driver_op_handler = _page()
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        toolset = CDPBrowserToolset[None](driver=CDPDriver(choice_model(['done'])))
+        agent = Agent(
+            outer_agent_model('Look'),
+            deps_type=type(None),
+            capabilities=[Toolset[None](toolset)] if through_toolset_capability else [],
+            toolsets=[] if through_toolset_capability else [toolset],
+        )
+        agent.instrument = InstrumentationSettings(tracer_provider=provider)
+        await agent.run('go')
+        [span] = [s for s in exporter.get_finished_spans() if s.name == 'cdp_browser.drive']
+        attributes = span.attributes or {}
+        assert attributes['pydantic_ai.cdp_browser.drive.status'] == 'done'
+        assert attributes['pydantic_ai.capability.namespace'] == 'cdp_browser'
+        assert 'pydantic_ai.capability.id' not in attributes
 
     @pytest.mark.usefixtures('instrument_all_agents')
     async def test_nested_runs_go_to_the_runs_own_tracer_provider(

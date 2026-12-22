@@ -19,7 +19,7 @@ from pydantic_ai.workspaces import (
     WorkspaceCommand,
     WorkspacePlatform,
     WorkspaceRef,
-    _host as host_module,
+    _host as host_module,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_harness.coder import FILE_TOOL_NAMES
 from pydantic_ai_harness.file_system import FileSystem

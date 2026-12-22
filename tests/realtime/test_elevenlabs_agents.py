@@ -79,14 +79,14 @@ from pydantic_ai.settings import ToolOrOutput
 from pydantic_ai.tools import ToolAnnotations, ToolDefinition
 
 from ..conftest import IsDatetime, IsStr, try_import
-from .ws_helpers import collect_codec_events
+from .ws_helpers import collect_codec_events, parameters_with_hidden_tools
 
 with try_import() as imports_successful:
     import websockets
     from websockets.frames import Close
 
     from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
-    from pydantic_ai.realtime import elevenlabs_agents as rt_elevenlabs
+    from pydantic_ai.realtime import _websocket, elevenlabs_agents as rt_elevenlabs
     from pydantic_ai.realtime.elevenlabs_agents import (
         ElevenLabsAgentsRealtimeConnection,
         ElevenLabsAgentsRealtimeModel,
@@ -311,7 +311,7 @@ def patched_connect(ws: FakeWebSocket) -> Generator[None]:
         ws.url = url
         return FakeOpening(ws)
 
-    with mock.patch.object(rt_elevenlabs.websockets, 'connect', connect):
+    with mock.patch.object(_websocket, 'RealtimeConnect', connect):
         yield
 
 
@@ -322,7 +322,7 @@ def failing_connect(exc: Exception) -> Generator[None]:
     def connect(url: str, **kwargs: Any) -> FakeOpening:
         return FakeOpening(exc=exc)
 
-    with mock.patch.object(rt_elevenlabs.websockets, 'connect', connect):
+    with mock.patch.object(_websocket, 'RealtimeConnect', connect):
         yield
 
 
@@ -718,6 +718,19 @@ async def test_matching_tools_pass_the_default_check() -> None:
         f'GET /v1/convai/agents/{AGENT_ID}',
         'GET /v1/convai/conversation/get-signed-url',
     ]
+
+
+async def test_hidden_tools_are_left_out_of_the_default_check() -> None:
+    """Tools the request parameters hide from the model aren't the agent's client tools, so they can't mismatch."""
+    ws = FakeWebSocket([HANDSHAKE_FRAME])
+    model = _model(RestRecorder(agent_json(tools=[WEATHER_TOOL_REMOTE])))
+    with patched_connect(ws):
+        async with model.connect(
+            messages=[ModelRequest(parts=[])],
+            model_settings=None,
+            model_request_parameters=parameters_with_hidden_tools(WEATHER_TOOL),
+        ):
+            pass
 
 
 async def test_error_mode_matches_nested_and_optional_parameters() -> None:

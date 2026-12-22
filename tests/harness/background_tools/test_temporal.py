@@ -56,13 +56,14 @@ _tool_calls = 0
 def _result_seen(
     messages: list[ModelRequest | ModelResponse], tool_name: str = 'research', tool_call_id: str = 'research-call'
 ) -> bool:
-    # The model sees the result framed in its `<tool_result>` tag naming the call.
+    # The model sees the result framed in its `<pyai:data kind="background_tools.tool_result">` tag naming the call.
     return any(
         isinstance(part, UserPromptPart)
         and not isinstance(part.content, str)
         and any(
             isinstance(item, TextContent)
-            and item.content == f'<tool_result tool_name="{tool_name}" tool_call_id="{tool_call_id}">'
+            and item.content
+            == f'<pyai:data kind="background_tools.tool_result" tool_name="{tool_name}" tool_call_id="{tool_call_id}">'
             for item in part.content
         )
         for message in messages

@@ -55,6 +55,7 @@ from pydantic_ai_pax.runtime.prompt_overrides import (
 )
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from tests.harness.sub_agents._sent import sent_texts
 
 
 class _TrackedFunctionModel(FunctionModel):
@@ -74,13 +75,8 @@ class _TrackedFunctionModel(FunctionModel):
 
 
 def _last_prompt_text(messages: Sequence[ModelMessage]) -> str:
-    for message in reversed(messages):
-        if not isinstance(message, ModelRequest):
-            continue
-        for part in reversed(message.parts):
-            if isinstance(part, UserPromptPart) and isinstance(part.content, str):
-                return part.content
-    return ''
+    # A delegated task reaches the sub-agent as the delegating agent's framed message, which `sent_texts` unwraps.
+    return (sent_texts(messages) or [''])[-1]
 
 
 def _recording_shell(

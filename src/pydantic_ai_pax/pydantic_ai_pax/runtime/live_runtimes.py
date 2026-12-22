@@ -251,9 +251,9 @@ class LiveRuntimes(JoinedSessions):
             opened.set()
         return await self.open(continuing.conversation_id)
 
-    async def new(self, *, workspace: Path | None = None) -> LiveSession:
-        directory = None if workspace is None else await to_thread.run_sync(workspace_directory, str(workspace))
-        return await self._start(directory, resume=None)
+    async def new(self, *, directory: Path | None = None) -> LiveSession:
+        start = None if directory is None else await to_thread.run_sync(workspace_directory, str(directory))
+        return await self._start(start, resume=None)
 
     @contextmanager
     def claim(self, conversation_id: str, *, holder: LiveSession) -> Generator[None]:
@@ -309,7 +309,7 @@ class LiveRuntimes(JoinedSessions):
 
     async def _start(self, workspace: Path | None, *, resume: str | None) -> LiveSession:
         if self._group is None or self.build is None:
-            return await super().new(workspace=workspace)
+            return await super().new(directory=workspace)
         # What `build` adds is not listed until it has loaded.
         self._building = True
         try:
@@ -350,7 +350,7 @@ class LiveRuntimes(JoinedSessions):
         for live in list(self._live.values()):
             if live.runtime is not origin:
                 try:
-                    live.runtime.context.adopt(key, origin.context.settings)
+                    live.runtime.context.adopt(key)
                 except Exception:
                     # Saved and applied where it was set; one session failing to follow must not undo that.
                     _LOGGER.exception('Live session %s did not follow %s', live.runtime.live_session.id, key)

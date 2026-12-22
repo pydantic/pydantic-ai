@@ -11,17 +11,20 @@ import ipaddress
 import re
 import socket
 import zlib
-from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from dataclasses import KW_ONLY, dataclass
+from types import MappingProxyType
+from typing import TypeAlias
 from urllib.parse import unquote, urljoin, urlparse, urlunparse
 
 import httpx2
 import idna
 
 from ._http import create_async_httpx2_client, legacy_httpx as _legacy_httpx
-from ._utils import run_in_executor
+from ._utils import await_maybe, run_in_executor
+from .exceptions import UserError
 
-__all__ = ['safe_download']
+__all__ = ['OutgoingRequest', 'PerRequestHeadersFunc', 'safe_download']
 
 _DOWNLOAD_EXCEEDS_TEMPLATE = 'Download exceeds the maximum size of {max_bytes} bytes.'
 # Bounded downloads only negotiate encodings we can size-limit while streaming.
@@ -146,6 +149,12 @@ _CLOUD_METADATA_IPV6: frozenset[ipaddress.IPv6Address] = frozenset(
         'fd00:ec2::23',  # AWS EKS Pod Identity Agent IPv6
         'fd20:ce::254',  # GCP IPv6 (IPv6-only instances)
         'fd00:42::42',  # Scaleway IPv6
+        # Oracle Cloud, IPv6-only VNICs: https://docs.oracle.com/en-us/iaas/Content/Compute/Tasks/gettingmetadata.htm
+        'fd00:c1::a9fe:a9fe',
+        # Akamai (Linode): https://techdocs.akamai.com/cloud-computing/docs/access-the-metadata-service-api
+        'fd00:a9fe:a9fe::1',
+        # OpenStack Nova: https://docs.openstack.org/nova/latest/user/metadata.html
+        'fe80::a9fe:a9fe',
     )
 )
 
@@ -213,6 +222,36 @@ async def _read_body(response: httpx2.Response) -> None:
         await response.aread()
     except httpx2.RequestError as e:
         raise _compatible_request_error(e) from e
+
+
+@dataclass(frozen=True)
+class OutgoingRequest:
+    """A request that `safe_download` is about to send, as passed to a `per_request_headers` function."""
+
+    _: KW_ONLY
+
+    method: str
+    """The request method."""
+
+    url: str
+    """The URL of the request, without its fragment.
+
+    It names the host the request is for, as `Host` and certificate validation do, not the IP address the
+    request connects to.
+    """
+
+    headers: Mapping[str, str]
+    """The headers the request carries before the function adds its own, `Host` included.
+
+    Names are matched case-sensitively as sent: `Host` and `Accept-Encoding` are spelled as the tool
+    sets them, and a header you passed in keeps the case you gave it.
+    """
+
+
+PerRequestHeadersFunc: TypeAlias = Callable[
+    [OutgoingRequest], Mapping[str, str] | None | Awaitable[Mapping[str, str] | None]
+]
+"""A sync or async function that returns headers to add to one request `safe_download` sends."""
 
 
 @dataclass
@@ -627,8 +666,36 @@ def _idna_ascii(host: str) -> str:
     return idna.encode(host.rstrip('.'), uts46=True, transitional=False).decode('ascii')
 
 
-def _domain_key(host: str) -> str:
+_INET_ATON_PART = r'(?:0[xX][0-9a-fA-F]*|[0-9]+)'
+_INET_ATON_HOST = re.compile(rf'{_INET_ATON_PART}(?:\.{_INET_ATON_PART}){{0,3}}')
+"""The shapes of an IPv4 address that `inet_aton` reads: one to four decimal, octal or hexadecimal parts."""
+
+
+def _ip_literal_key(address: str) -> str | None:
+    """The canonical spelling of an IP address literal, or `None` when `address` is not one.
+
+    An IPv4 address is spelled as the resolver reads it, so `127.1`, `2130706433` and `0x7f.0.0.1` all give
+    `127.0.0.1`. An IPv6 address is written in its compressed form, and an IPv4-mapped one as the IPv4 address it wraps.
+    """
+    if ':' in address:
+        try:
+            ip = ipaddress.IPv6Address(address)
+        except ValueError:
+            return None
+        return str(ip.ipv4_mapped or ip)
+    if _INET_ATON_HOST.fullmatch(address):
+        try:
+            return socket.inet_ntoa(socket.inet_aton(address))
+        except OSError:
+            return None
+    return None
+
+
+def _domain_key(host: str, *, canonical_ip: bool = False) -> str:
     """The form a hostname and a domain-list entry are compared in.
+
+    With `canonical_ip`, a host that is an IP address literal is keyed by its address alone, whatever its
+    spelling or IPv6 zone (see `_ip_literal_key`), so one entry covers every spelling of that address.
 
     `extract_host_and_port` encodes a non-ASCII hostname before it is resolved, and that encoding
     folds spellings that a comparison on the raw string reads as different domains:
@@ -659,17 +726,22 @@ def _domain_key(host: str) -> str:
     # and must not collapse to one key -- an `allowed_domains` entry for one would
     # otherwise authorize the other.
     host = address.lower() + separator + zone
+    # An IP literal is keyed even where the encoder below gives up on its length.
+    unencodable_key = (_ip_literal_key(address.lower()) if canonical_ip else None) or host
     try:
         key = _idna_ascii(host)
     except UnicodeError:
         if len(host) > _MAX_HOST_LENGTH:
-            return host
+            return unencodable_key
         try:
             key = host.encode('idna').decode('ascii')
         except UnicodeError:
-            return host
+            return unencodable_key
     # A zone identifier may itself end in `.`, and `_normalized_host` already stripped the address's root label.
-    return key if separator else key.rstrip('.')
+    key = key if separator else key.rstrip('.')
+    if canonical_ip and (ip_key := _ip_literal_key(key.partition('%')[0])) is not None:
+        return ip_key
+    return key
 
 
 def _check_domain(hostname: str, *, allowed_domains: list[str] | None, blocked_domains: list[str] | None) -> None:
@@ -681,8 +753,18 @@ def _check_domain(hostname: str, *, allowed_domains: list[str] | None, blocked_d
     key = _domain_key(hostname)
     if allowed_domains is not None and key not in {_domain_key(d) for d in allowed_domains}:
         raise ValueError(f'Domain {hostname!r} is not in the allowed domains list. Allowed: {allowed_domains}')
-    if blocked_domains is not None and key in {_domain_key(d) for d in blocked_domains}:
-        raise ValueError(f'Domain {hostname!r} is blocked.')
+    if blocked_domains is not None:
+        blocked_key = _domain_key(hostname, canonical_ip=True)
+        host_keys = {blocked_key}
+        try:
+            ip = ipaddress.IPv6Address(blocked_key)
+        except ValueError:
+            pass
+        else:
+            # An IPv6 literal that embeds an IPv4 address also names that address, as `_embedded_ipv4s` explains.
+            host_keys.update(str(ipv4) for ipv4 in _embedded_ipv4s(ip, exhaustive=False))
+        if not host_keys.isdisjoint(_domain_key(d, canonical_ip=True) for d in blocked_domains):
+            raise ValueError(f'Domain {hostname!r} is blocked.')
 
 
 def _origin(url: str) -> tuple[str, str, int]:
@@ -749,6 +831,7 @@ async def safe_download(
     allowed_domains: list[str] | None = None,
     blocked_domains: list[str] | None = None,
     max_bytes: int | None = DEFAULT_MAX_DOWNLOAD_BYTES,
+    per_request_headers: PerRequestHeadersFunc | None = None,
 ) -> httpx2.Response:
     """Download content from a URL with SSRF protection.
 
@@ -793,7 +876,20 @@ async def safe_download(
                 `fass.de`). Checked on every hop including redirects.
         blocked_domains: If set, these hostnames are rejected (exact match, ignoring case,
                 a trailing dot, and IDNA spelling as browsers encode it, so `fa\u00df.de` matches `xn--fa-hia.de` but not
-                `fass.de`). Checked on every hop including redirects.
+                `fass.de`). An IP address matches in any spelling of it, such as `127.1` or `[::ffff:127.0.0.1]`
+                for `127.0.0.1`. Checked on every hop including redirects.
+        per_request_headers: A sync or async function that returns headers to add to one request,
+                for headers that must be computed per request, such as an HTTP message signature.
+                It is called before each request, redirects included, once the request's host has
+                passed the checks above, with an
+                [`OutgoingRequest`][pydantic_ai.models.OutgoingRequest] whose URL names that host.
+                The headers it returns are added to that request only, replacing any of the same name.
+                It cannot set `Host`: returning one raises `UserError`, `request.headers | {...}`
+                included, so return only the headers to add. From the first redirect that
+                leaves the origin on, other than an `http` to `https` upgrade on the same host and
+                default ports, the `Authorization`, `Cookie` and `Proxy-Authorization` headers it
+                returns are dropped, as they are from `headers`. Other headers it returns are sent
+                to whatever host the request names. Exceptions it raises propagate.
 
     Returns:
         The `httpx2.Response`, with its body already read.
@@ -802,6 +898,7 @@ async def safe_download(
         ValueError: If the URL fails SSRF validation or domain validation, too many
                 redirects occur, the body exceeds `max_bytes`, or `max_bytes` is set and the body
                 has a content encoding other than `gzip` or `x-gzip`.
+        UserError: If `per_request_headers` returns a `Host` header, or anything other than a mapping or `None`.
         httpx2.HTTPStatusError: If the response has an error status code. When legacy
             `httpx` is installed, this also matches `httpx.HTTPStatusError` handlers.
         httpx2.RequestError: If the request fails or the response body cannot be read.
@@ -818,6 +915,7 @@ async def safe_download(
     current_url = url
     redirects_followed = 0
     effective_headers: dict[str, str] = dict(headers) if headers else {}
+    sensitive_headers_dropped = False
     cookie_jars: dict[str, httpx2.Cookies] = {}
 
     async with create_async_httpx2_client(timeout=httpx2.Timeout(timeout, connect=5)) as client:
@@ -851,6 +949,12 @@ async def safe_download(
             cookie_scope_request = _cookie_scope_request(resolved)
             cookies = cookie_jars.setdefault(cookie_scope_request.url.host, httpx2.Cookies())
             _apply_cookie_header(cookies, cookie_scope_request, request_headers)
+            request_headers = await _add_per_request_headers(
+                per_request_headers,
+                cookie_scope_request.url,
+                request_headers,
+                sensitive_headers_dropped=sensitive_headers_dropped,
+            )
 
             request = client.build_request('GET', request_url, headers=request_headers, extensions=extensions)
             response = await _send_request(client, request)
@@ -871,6 +975,7 @@ async def safe_download(
                 # RFC 9110 section 15.4 advises for headers added by the calling context.
                 if not _keeps_credentials(previous_url, current_url):
                     effective_headers = _without_sensitive_headers(effective_headers)
+                    sensitive_headers_dropped = True
 
                 continue
 
@@ -897,6 +1002,43 @@ def _cookie_scope_request(resolved: ResolvedUrl) -> httpx2.Request:
         raise ValueError(
             f'Invalid URL: the zone-scoped host "{resolved.hostname}" cannot be used as a request host.'
         ) from e
+
+
+async def _add_per_request_headers(
+    per_request_headers: PerRequestHeadersFunc | None,
+    url: httpx2.URL,
+    headers: dict[str, str],
+    *,
+    sensitive_headers_dropped: bool,
+) -> dict[str, str]:
+    """Return one request's `headers` with the ones `per_request_headers` returns for it, if it is set.
+
+    Raises:
+        UserError: If `per_request_headers` returns a `Host` header, or anything other than a mapping or `None`.
+    """
+    if per_request_headers is None:
+        return headers
+    # The function gets a copy: `request.headers | obj` hands `obj.__ror__` the mapping behind the view.
+    request = OutgoingRequest(
+        method='GET', url=str(url.copy_with(fragment=None)), headers=MappingProxyType(dict(headers))
+    )
+    # Read what it returns once, so the `Host` check covers what is sent.
+    returned = await await_maybe(per_request_headers(request))
+    if returned is None:
+        return headers
+    if not isinstance(returned, Mapping):
+        raise UserError(
+            f'`per_request_headers` must return a mapping of headers or `None`, not {type(returned).__name__}.'
+        )
+    added = dict(returned)
+    if not added:
+        return headers
+    if any(name.lower() == 'host' for name in added):
+        raise UserError('`per_request_headers` cannot set `Host`: `safe_download` sets it to the host the URL names.')
+    if sensitive_headers_dropped:
+        added = _without_sensitive_headers(added)
+    replaced = {name.lower() for name in added}
+    return {**{name: value for name, value in headers.items() if name.lower() not in replaced}, **added}
 
 
 def _hop_request_headers(
@@ -939,7 +1081,7 @@ def _redirect_target(response: httpx2.Response, current_url: str, redirects_foll
     return resolve_redirect_url(current_url, location)
 
 
-def _without_sensitive_headers(headers: dict[str, str]) -> dict[str, str]:
+def _without_sensitive_headers(headers: Mapping[str, str]) -> dict[str, str]:
     """Return `headers` without the ones in `_SENSITIVE_HEADERS`, matching names case-insensitively."""
     return {k: v for k, v in headers.items() if k.lower() not in _SENSITIVE_HEADERS}
 

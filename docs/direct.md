@@ -110,6 +110,8 @@ The direct API is ideal when:
 
 For most application use cases, the higher-level [`Agent`][pydantic_ai.Agent] API provides a more convenient interface with additional features such as native tool execution, retrying, structured output parsing, and more.
 
+You can pass the direct API a message history an agent run stored. When it holds parts that only an agent run's message preparation can render for a model, such as instruction changes, capability parts, retry feedback, tool-availability changes or realtime speech, [`model_request`][pydantic_ai.direct.model_request], [`model_request_stream`][pydantic_ai.direct.model_request_stream] and their sync variants run that preparation first, with [`Model.prepare_messages`][pydantic_ai.models.Model.prepare_messages]. They still skip everything else an agent run does around a request, such as capability hooks, history processors and usage limits. [`model_request_batch`][pydantic_ai.direct.model_request_batch] doesn't prepare a history yet, so pass it histories without those parts.
+
 ## OpenTelemetry or Logfire Instrumentation
 
 As with [agents][pydantic_ai.Agent], you can enable OpenTelemetry/Logfire instrumentation with just a few extra lines

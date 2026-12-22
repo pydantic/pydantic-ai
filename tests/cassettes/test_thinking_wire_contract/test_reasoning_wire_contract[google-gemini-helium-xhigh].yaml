@@ -1,0 +1,80 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://generativelanguage.googleapis.com/v1beta/models/gemini-helium:generateContent
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "224"
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+    body:
+      type: json
+      content:
+        contents:
+        - parts:
+          - text: What is 2+2? Reply with just the number.
+          role: user
+        generationConfig:
+          responseModalities:
+          - TEXT
+          thinkingConfig:
+            include_thoughts: true
+            thinking_level: XHIGH
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000,h3-29=":443"; ma=2592000
+      content-type:
+      - application/json; charset=UTF-8
+      server-timing:
+      - gfet4t7; dur=7200
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+    body:
+      type: json
+      content:
+        candidates:
+        - content:
+            parts:
+            - text: |+
+                **Arithmetic Processing and Constraint Adherence**
+
+                I recognize that the user is seeking the sum of 2 and 2, and I note the specific constraint to provide exclusively the numerical result. Having calculated that 2 plus 2 equals 4, I will formulate my output to strictly mirror this directive, returning only the single digit.
+
+              thought: true
+            - text: "4"
+              thoughtSignature: >-
+                EooCCocCAVjVB3soC7tDTPgU7tB2gQnLPS7jSOjIpGf83kJeuXz1xHfV/sAM5qlVtmlQQyl0yIU0uQnXFNkj/8pOtDzKzozB+eLrITFG6L09xHOwJTZcbuvMfMEYHLCuz0TLMabv/l9IURSxoh9fu1seMpvdfHrgfftHrfjLW8icGpihtuqGrLnzWTSK6CJ9j9betYpKozDXzD+ysLMfMW4HrEpkLsNaDlbb4GQAQ/ojpR0W0bXoRyav6KQ1RSBGBoYe2uwS9Kl1N05Qc7/qiWmm87i8dXiDxtUHrWpwlYoIPqqMJa1b4YQw2gGh4A/m7BI+N5V3KnmIiY1ayLsPw6QPCG09dHxtthQovV0=
+            role: model
+          finishReason: STOP
+          index: 0
+        usageMetadata:
+          promptTokenCount: 47
+          candidatesTokenCount: 2
+          totalTokenCount: 84
+          promptTokensDetails:
+          - modality: TEXT
+            tokenCount: 47
+          candidatesTokensDetails:
+          - modality: TEXT
+            tokenCount: 2
+          thoughtsTokenCount: 35
+          serviceTier: standard
+        modelVersion: gemini-helium
+        responseId: sqYla4_KCcOjo_UPj-SOkAQ
+  recorded_at: 2026-12-18T21:33:45.314409+00:00

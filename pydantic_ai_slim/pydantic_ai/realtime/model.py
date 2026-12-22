@@ -323,7 +323,7 @@ class RealtimeModel(AbstractModel):
             self.model_id,
             model_settings,
             unsupported,
-            has_function_tools=bool(model_request_parameters.function_tools),
+            has_function_tools=bool(model_request_parameters.declared_function_tools),
             guarantees=_GUARANTEE_SETTINGS,
         )
 

@@ -1231,7 +1231,7 @@ async def test_an_unrendered_feedback_part_reaching_a_model_directly_raises():
         ModelRequest(parts=[RetryFeedbackPart(content='no good', retry=RetryInfo(cause='model_retry'))])
     ]
 
-    with pytest.raises(UserError, match=r'Call `model.prepare_messages\(messages\)` first'):
+    with pytest.raises(UserError, match=r'call `model.prepare_messages\(messages\)` first'):
         await model.request(messages, None, ModelRequestParameters())
 
 

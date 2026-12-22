@@ -4,6 +4,7 @@ import asyncio
 import ctypes
 import os
 import socket
+import stat
 import struct
 import sys
 from collections.abc import Callable
@@ -201,7 +202,12 @@ async def test_large_hello_is_bounded_and_oversize_is_visible(private_runtime: P
         (b'', ValueError, 'Invalid control frame'),
         (b'{}', ValueError, 'Invalid control frame'),
         (b'{}\n', ControlProtocolError, 'Invalid control frame'),
-        (b'{"op":"hello","protocol":1}\n', ControlProtocolError, 'Unexpected hello request reply'),
+        (b'{"op":"hello","protocol":1}\n', ControlProtocolError, 'Unexpected hello reply'),
+        (
+            b'{"op":"send_reply","delivered":"started","status":"idle"}\n',
+            ControlProtocolError,
+            'Unexpected send_reply reply',
+        ),
         (b'{"op":"error","error":"unsupported","message":"no"}\n', ControlProtocolError, 'no'),
     ],
 )
@@ -548,11 +554,18 @@ async def test_records_pax_did_not_write_are_skipped_and_kept(private_runtime: P
 
 
 async def test_a_live_process_refusing_its_socket_loses_its_record(private_runtime: Path) -> None:
+    """A Pax that reused a dead one's PID and has not started listening keeps the socket it just bound."""
     pid = os.getpid()
     path = await socket_folder(private_runtime) / f'{pid}.sock'
+    record = await save_record(private_runtime, LiveRecord(pid=pid, instance='a', socket=str(path)))
+
+    def predate(path: Path) -> None:
+        earlier = path.stat().st_mtime - 60
+        os.utime(path, (earlier, earlier))
+
+    await to_thread.run_sync(predate, record)
     with socket.socket(socket.AF_UNIX) as sock:
         bound(sock, path)
-        record = await save_record(private_runtime, LiveRecord(pid=pid, instance='a', socket=str(path)))
         assert await listing(directory=private_runtime) == []
         assert not record.exists() and path.exists()
 
@@ -643,3 +656,35 @@ async def test_a_failed_bind_closes_the_listener(private_runtime: Path, monkeypa
         async with registry.serving(subscribe):
             pass
     assert registry.socket_path is not None and not registry.socket_path.exists()
+
+
+async def test_a_reused_pid_removes_the_refused_socket_with_its_record(private_runtime: Path) -> None:
+    """A live process that reused a dead Pax's PID leaves neither its record nor its socket behind."""
+    pid = os.getppid()
+    path = await socket_folder(private_runtime) / f'{pid}.sock'
+    with socket.socket(socket.AF_UNIX) as sock:
+        bound(sock, path)
+        record_path = await save_record(private_runtime, LiveRecord(pid=pid, instance='dead', socket=str(path)))
+        assert await listing(directory=private_runtime) == []
+        assert not record_path.exists() and not path.exists()
+
+
+async def test_a_failed_lstat_after_bind_leaves_no_socket(
+    private_runtime: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: local Unix socket lifecycle, with no model request."""
+    folder = await socket_folder(private_runtime)
+    lstat = Path.lstat
+
+    def fails_on_a_socket(path: Path) -> os.stat_result:
+        info = lstat(path)
+        if stat.S_ISSOCK(info.st_mode):
+            raise OSError('lstat failed')
+        return info
+
+    monkeypatch.setattr(live_registry.Path, 'lstat', fails_on_a_socket)
+    registry = LiveRegistry(lambda: [], directory=private_runtime)
+    with pytest.raises(OSError, match='lstat failed'):
+        async with registry.serving(subscribe):
+            pass
+    assert not [path for path in folder.iterdir() if path.name.startswith(f'{registry.pid}.')]

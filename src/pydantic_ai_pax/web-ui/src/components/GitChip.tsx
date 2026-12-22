@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { gitApi, gitCounts, type GitApi, type GitStatus } from '../git'
 import { BranchIcon, ExternalIcon } from './icons'
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
+import { useEscape } from '../hooks'
+import { errorMessage } from '../format'
 
 /** The header's git chip for the live session `session`: its branch and counts, opening the Commit, Push, and PR dialog.
 
@@ -111,20 +109,8 @@ function GitDialog({
   const [done, setDone] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
-  // Registered once, so a re-render during the key press cannot drop it.
-  const closeRef = useRef(onClose)
-  closeRef.current = onClose
-  useEffect(() => {
-    const cancel = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      // Esc is the dialog's alone, not the page's, which would interrupt a turn.
-      event.preventDefault()
-      event.stopImmediatePropagation()
-      closeRef.current()
-    }
-    window.addEventListener('keydown', cancel, true)
-    return () => window.removeEventListener('keydown', cancel, true)
-  }, [])
+  // Esc is the dialog's alone, not the page's, which would interrupt a turn.
+  useEscape(onClose, { alone: true })
 
   const act = async (action: () => Promise<void>) => {
     setBusy(true)
@@ -133,7 +119,7 @@ function GitDialog({
     try {
       await action()
     } catch (error) {
-      setProblem(message(error))
+      setProblem(errorMessage(error))
     } finally {
       setBusy(false)
     }
@@ -237,7 +223,7 @@ function Changes({
           setDraftedFor(new Set(shown))
         }
       } catch (error) {
-        if (mine === drafts.current) setDraftProblem(message(error))
+        if (mine === drafts.current) setDraftProblem(errorMessage(error))
       } finally {
         if (mine === drafts.current) setDrafting(false)
       }
@@ -421,7 +407,7 @@ function PullRequest({
         if (!typedTitle.current) setTitle(draft.title)
         if (!typedBody.current) setBody(draft.body)
       })
-      .catch((error: unknown) => current && setDraftProblem(message(error)))
+      .catch((error: unknown) => current && setDraftProblem(errorMessage(error)))
       .finally(() => current && setDrafting(false))
     return () => {
       current = false

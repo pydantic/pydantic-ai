@@ -23,6 +23,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
 
 from .._tool_calls import call_tool
+from ._context import bounded_until
 
 with try_import() as imports_successful:
     from temporalio.activity import ActivityCancellationDetails
@@ -35,6 +36,9 @@ pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='temporalio not installed'),
     pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands and process groups'),
 ]
+
+
+_HELD = f'echo launch >> launches.txt; {bounded_until("[ -e release ]", sleep="0.05")}; echo finished'
 
 
 class LaunchWatch(LocalWorkspaceBackend):
@@ -207,7 +211,7 @@ async def test_an_abandoned_attempt_leaves_the_command_for_the_retry(
     toolset = _toolset()
     backend = LaunchWatch(tmp_path)
     env = None if started_ago is None else _activity(timedelta(minutes=5), started_ago=started_ago)
-    command = 'echo launch >> launches.txt; while [ ! -e release ]; do sleep 0.05; done; echo finished'
+    command = _HELD
     await _cancel_while_waiting(backend, toolset, command, details, env)
     jobs = list((tmp_path / '.pydantic-ai-harness' / 'shell').iterdir())
     assert len(jobs) == 1
@@ -295,9 +299,6 @@ async def test_foreground_wait_makes_the_same_calls_however_slow_the_workspace(t
         assert returned.metadata == {'exit_code': None}
         calls.append(workspace.calls)
     assert calls[0] == calls[1]
-
-
-_HELD = 'echo launch >> launches.txt; while [ ! -e release ]; do sleep 0.05; done; echo finished'
 
 
 async def test_a_retry_in_an_activity_with_no_timeout_counts_its_wait(tmp_path: Path) -> None:

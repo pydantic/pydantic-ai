@@ -136,6 +136,12 @@ class Speculation:
         if kernel is not None:
             await kernel.close()
 
+    async def close_unused(self) -> None:
+        """Shut down the IPython kernel once code mode is off or runs on another backend."""
+        settings = self.context.settings
+        if not (settings.code_mode and settings.code_mode_backend == 'ipython'):
+            await self.close()
+
     def capabilities(
         self, granted: Sequence[AgentCapability[AgentDepsT]] | None
     ) -> 'list[AbstractCapability[AgentDepsT]]':

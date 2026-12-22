@@ -8,12 +8,17 @@ from collections.abc import Sequence
 from itertools import count
 from pathlib import Path
 from types import ModuleType
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin, PluginHost, PluginScope
+
+if TYPE_CHECKING:
+    from pydantic_ai_pax.plugins.keys import KeySlot
+    from pydantic_ai_pax.plugins.sign_in import SignInMethod
 
 _FOLDER_PACKAGE = 'pax_plugins'
 _imports = count()
@@ -86,6 +91,12 @@ def scope(module: ModuleType, declaration: PluginSettings) -> PluginScope:
     """The declared plugin's `Plugin.scope`, read before building it; a capability class is per session."""
     target = _target(module, declaration)
     return target.scope if isinstance(target, type) and issubclass(target, Plugin) else 'session'
+
+
+def credentials(module: ModuleType, declaration: PluginSettings) -> Sequence['KeySlot | SignInMethod']:
+    """The declared `Plugin.credentials`, read without building it; a capability class keeps none."""
+    target = _target(module, declaration)
+    return target.credentials if isinstance(target, type) and issubclass(target, Plugin) else ()
 
 
 def build(module: ModuleType, declaration: PluginSettings, host: PluginHost[DepsT]) -> Plugin[BaseModel, DepsT]:

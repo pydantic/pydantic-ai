@@ -15,9 +15,10 @@ exiting or reloading Pax cancels them too.
 
 import asyncio
 import copy
+import logging
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Generic, TypeVar
 
@@ -41,7 +42,7 @@ DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
 
 USAGE = (
-    'Usage: /fork [@model] PROMPT   run a copy of this conversation in the background\n'
+    'Usage: /fork [$model] PROMPT   run a copy of this conversation in the background\n'
     '       /fork cancel ID         stop a running fork\n'
     '       /forks                  list forks'
 )
@@ -54,8 +55,8 @@ _STATUS_STYLES: dict[ForkStatus, str] = {
 _PROMPT_PREVIEW = 60
 _HOOK_TIMEOUT = 5
 """Seconds a cancelled fork gives each of its `turn_end` and `fork_end` hooks."""
-_CLOSE_TIMEOUT = 3 * _HOOK_TIMEOUT
-"""Seconds `Forks.close` waits for forks to unwind: both hooks, with room to spare."""
+_CLOSE_TIMEOUT = 4 * _HOOK_TIMEOUT
+"""Seconds `Forks.close` waits for forks to unwind: the model close and both hooks, with room to spare."""
 
 
 @dataclass(kw_only=True)
@@ -106,6 +107,20 @@ def _activity_style(activity: str) -> str:
     return theme.sgr(theme.MUTED)
 
 
+def _forget_cancellation(task: 'asyncio.Task[None]') -> None:
+    """Let a cancelled fork's task drop the `CancelledError` it keeps, whose traceback holds the fork's session.
+
+    Deferred until its waiters have read it: reading it first loses the message anyio recognizes its cancel scope by.
+    """
+    if task.cancelled():
+        task.get_loop().call_soon(_read_cancellation, task)
+
+
+def _read_cancellation(task: 'asyncio.Task[None]') -> None:
+    with suppress(asyncio.CancelledError):
+        task.exception()
+
+
 def failure_line(error: BaseException) -> str:
     """How a failed fork reports `error`: its type and the first line of its message."""
     first_line = (error_message(error).strip().splitlines() or [''])[0]
@@ -113,8 +128,8 @@ def failure_line(error: BaseException) -> str:
 
 
 def parse_fork_args(text: str) -> tuple[str | None, str]:
-    """Split `[@model] prompt`; no `@model` means the foreground model."""
-    if not text.startswith('@'):
+    """Split `[$model] prompt`, also taking the deprecated `@model`; no model means the foreground one."""
+    if not text.startswith(('$', '@')):
         return None, text
     model, *rest = text.split(maxsplit=1)
     return model[1:] or None, ''.join(rest).strip()
@@ -133,11 +148,13 @@ class Forks(Generic[DepsT, OutputT]):
         fire: Callable[[HostEvent], Awaitable[None]] | None = None,
         clock: Callable[[], float] = time.monotonic,
         branch: Callable[[], Awaitable[str]] | None = None,
+        model_word: Callable[[str], Awaitable[str | None]] | None = None,
     ) -> None:
         """Bind the foreground history, child-session factory, and the shell's plugin hooks.
 
         `fire` receives each fork's `TurnStart` and `TurnEnd`, like a foreground turn, then its `ForkEnd`.
         `branch`, when given, runs for bare `/fork` to fork the current session at a chosen point.
+        `model_word` resolves a leading `$MODEL` as a prompt does, `None` when it names no model and stays prompt text.
         """
         self.console = console
         self._history = history
@@ -146,6 +163,7 @@ class Forks(Generic[DepsT, OutputT]):
         self._fire = fire or _ignore
         self._clock = clock
         self._branch = branch
+        self._model_word = model_word
         self._store_ready = False
         self._records: dict[int, ForkRecord] = {}
         self._busy = 0
@@ -223,14 +241,16 @@ class Forks(Generic[DepsT, OutputT]):
         if head == 'cancel':
             return self.cancel(''.join(rest).strip())
         model, prompt = parse_fork_args(text)
+        if text.startswith('$') and self._model_word is not None and (model := await self._model_word(head)) is None:
+            prompt = text
         if not prompt:
-            raise ValueError('Fork what, exactly? Usage: /fork [@model] PROMPT')
+            raise ValueError('Fork what, exactly? Usage: /fork [$model] PROMPT')
         return await self.start(prompt, model=model)
 
     def complete(self, args: list[str]) -> Iterable[str]:
-        """Suggest `cancel` and saved models as `@model` for the first argument."""
+        """Suggest `cancel` and saved models as `$model` for the first argument."""
         if len(args) <= 1:
-            return ('cancel', *(f'@{name}' for name in self._models()))
+            return ('cancel', *(f'${name}' for name in self._models()))
         return ()
 
     async def start(self, prompt: str, *, model: str | None = None) -> str:
@@ -269,6 +289,7 @@ class Forks(Generic[DepsT, OutputT]):
             task=asyncio.create_task(self._run(fork_id, session, prompt), name=f'fork-{fork_id}'),
             progress=progress,
         )
+        record.task.add_done_callback(_forget_cancellation)
         self._records[fork_id] = record
         return (
             f'fork #{fork_id} ({record.model}) started in the background. '
@@ -296,11 +317,21 @@ class Forks(Generic[DepsT, OutputT]):
             return []
 
     async def _run(self, fork_id: int, session: Session[DepsT, OutputT], prompt: str) -> None:
+        # Nothing awaits a fork, and its task would keep a failure's traceback, and so its session, alive.
+        try:
+            await self._run_and_report(fork_id, session, prompt)
+        except Exception:
+            logging.getLogger(__name__).exception('fork #%d failed reporting its end', fork_id)
+
+    async def _run_and_report(self, fork_id: int, session: Session[DepsT, OutputT], prompt: str) -> None:
         with session_context(session.summary.id):
             try:
-                result = await session.prompt(prompt)
-                # A fork gets no next prompt or runtime close, so retry a locked end-of-turn save now.
-                await session.save_unsaved_turn()
+                try:
+                    result = await session.prompt(prompt)
+                    # A fork gets no next prompt or runtime close, so retry a locked end-of-turn save now.
+                    await session.save_unsaved_turn()
+                finally:
+                    await session.close_models()
             except asyncio.CancelledError:
                 record = self._finish(fork_id, 'cancelled', session)
                 self._notify(f'{record.tag} cancelled after {record.elapsed:.1f}s', theme.MUTED)
@@ -410,6 +441,9 @@ class Forks(Generic[DepsT, OutputT]):
         so a fork that swallows its cancellation cannot hang shutdown.
         """
         tasks = [record.task for record in self._records.values() if not record.task.done()]
+        if not tasks:
+            # No timer then: a cancelled one keeps its context, and so this session, until it would have fired.
+            return
         for task in tasks:
             task.cancel()
         with move_on_after(_CLOSE_TIMEOUT, shield=True):
@@ -420,7 +454,7 @@ class Forks(Generic[DepsT, OutputT]):
         if args:
             raise ValueError('Usage: /forks')
         if not self._records:
-            return 'No forks yet. Start one with /fork [@model] PROMPT.'
+            return 'No forks yet. Start one with /fork [$model] PROMPT.'
         table = Table(title='Forks', header_style=theme.color(theme.ACCENT), border_style=theme.color(theme.MUTED))
         table.add_column('ID', justify='right')
         table.add_column('Model', style=theme.color(theme.INFO))
