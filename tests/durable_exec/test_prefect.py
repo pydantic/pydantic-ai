@@ -3180,8 +3180,10 @@ def test_cache_policy_keys_a_lowered_system_prompts_newer_fields_only_when_set()
     A unit test, because the claim is what the cache key is made of.
     """
 
-    def projected_part(**overrides: Any) -> dict[str, Any]:
-        part = _CapabilityInstructionPart(content=OperatorText('Be brief.'), source=UserSource(), **overrides)
+    def projected_part(*, dynamic_ref: str | None = None, forwarded: bool = False) -> dict[str, Any]:
+        part = _CapabilityInstructionPart(
+            content=OperatorText('Be brief.'), source=UserSource(), dynamic_ref=dynamic_ref, forwarded=forwarded
+        )
         [projected] = projected_cache_inputs({'messages': [ModelRequest(parts=[part])]})['messages']
         return projected['parts'][0]
 
