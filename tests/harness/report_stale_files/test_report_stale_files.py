@@ -36,6 +36,7 @@ from pydantic_ai.workspaces import FileEntry, LocalWorkspaceBackend, Workspace, 
 from pydantic_ai_harness import FileSystem, HarnessDeprecationWarning, ReportStaleFiles
 from pydantic_ai_harness.report_stale_files import StaleFilesState
 from pydantic_ai_harness.report_stale_files._capability import StaleFilesPart
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._recording_durability import RecordingDurability
 from tests.harness.file_system.test_windows_paths import DriveBackend
 
@@ -685,6 +686,7 @@ Changed:
         result = await restarted.run('back again', message_history=third.all_messages())
         assert _notices(result.all_messages()) == [[], [], [f'{CHANGED}\n- `config.py`'], [], []]
 
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_stale_files_are_stated_again_after_a_compaction(self, tmp_path: Path) -> None:
         @dataclass
         class CompactOnce(AbstractCapability[None]):

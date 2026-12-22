@@ -79,8 +79,9 @@ flowchart TB
   in the application's voice by default, and framed as data for a workspace with less, such as
   `LocalWorkspace('.', authority='none')`. A path that looks like a framework frame, such as one holding `<system>`,
   is counted rather than named. Read the current set with `StaleFilesState.current(messages, 'stale_files')`: its
-  `content.value` holds every changed and deleted path, as `{'changed': [...], 'deleted': [...]}`. Histories from
-  before this change hold `StaleFilesPart` notices, which still load; the class is deprecated.
+  `content.value` holds every changed and deleted path, as `{'changed': [...], 'deleted': [...]}`. Histories stored
+  by releases before `ReportStaleFiles` stated a `StaleFilesState` hold `StaleFilesPart` notices, which still load;
+  the class is deprecated.
 
 ## Options
 
