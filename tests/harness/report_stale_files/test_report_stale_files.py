@@ -13,7 +13,6 @@ from inline_snapshot import snapshot
 
 import pydantic_ai_harness.report_stale_files as report_stale_files
 from pydantic_ai import Agent, RunContext, StructuredContent
-from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, LocalWorkspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -34,7 +33,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import FileEntry, LocalWorkspaceBackend, Workspace, WorkspaceError
-from pydantic_ai_harness import FileSystem, ReportStaleFiles
+from pydantic_ai_harness import FileSystem, HarnessDeprecationWarning, ReportStaleFiles
 from pydantic_ai_harness.report_stale_files import StaleFilesState
 from pydantic_ai_harness.report_stale_files._capability import StaleFilesPart
 from tests.harness._recording_durability import RecordingDurability
@@ -631,6 +630,46 @@ Changed:
         result = await restarted.run('read it', message_history=third.all_messages())
         assert _notices(result.all_messages()) == [[], [], [f'{CHANGED}\n- `config.py`'], [], [], [None]]
 
+    async def test_a_stated_file_that_is_dropped_is_withdrawn(self, tmp_path: Path) -> None:
+        """A file this instance stopped checking, as a link out of the root, isn't kept stated from history."""
+        project = tmp_path / 'project'
+        project.mkdir()
+        target = project / 'data.txt'
+        target.write_text('one\n')
+        (tmp_path / 'outside.txt').write_text('two\n')
+
+        def link_out() -> None:
+            target.unlink()
+            target.symlink_to(tmp_path / 'outside.txt')
+
+        agent = _agent(
+            project,
+            (None, _read('data.txt')),
+            (lambda: target.write_text('changed\n'), _LIST),
+            (link_out, _LIST),
+            (None, 'done'),
+        )
+        result = await agent.run('go')
+        assert _notices(result.all_messages()) == [[], [], [f'{CHANGED}\n- `data.txt`'], [None]]
+
+    @pytest.mark.moves_cache_prefix(
+        reason='the conversation moves to another workspace, so the working-directory line names a new directory'
+    )
+    async def test_stated_files_are_not_kept_in_another_workspace(self, tmp_path: Path) -> None:
+        """The history's statement names files of the workspace it was made in, which lead elsewhere in another."""
+        first_dir, second_dir = tmp_path / 'first', tmp_path / 'second'
+        for directory in (first_dir, second_dir):
+            directory.mkdir()
+            (directory / 'config.py').write_text('A = 1\n')
+        agent = _agent(first_dir, (None, _read('config.py')), (None, 'done'), (None, 'done again'), (None, 'moved'))
+        first = await agent.run('go')
+        (first_dir / 'config.py').write_text('A = 2\n')
+        second = await agent.run('again', message_history=first.all_messages())
+        result = await agent.run(
+            'elsewhere', message_history=second.all_messages(), workspace=LocalWorkspaceBackend(working_dir=second_dir)
+        )
+        assert _notices(result.all_messages()) == [[], [], [f'{CHANGED}\n- `config.py`'], [None]]
+
     async def test_stale_files_are_stated_again_after_a_compaction(self, tmp_path: Path) -> None:
         @dataclass
         class CompactOnce(AbstractCapability[None]):
@@ -684,7 +723,7 @@ Changed:
         assert notice in _text(latest)
 
     def test_histories_with_the_old_notice_still_load(self) -> None:
-        with pytest.warns(PydanticAIDeprecationWarning, match='`StaleFilesPart` is no longer sent'):
+        with pytest.warns(HarnessDeprecationWarning, match='`StaleFilesPart` is no longer sent'):
             from pydantic_ai_harness.report_stale_files import StaleFilesPart as Deprecated
         assert Deprecated is StaleFilesPart
         with pytest.raises(AttributeError, match="has no attribute 'Missing'"):

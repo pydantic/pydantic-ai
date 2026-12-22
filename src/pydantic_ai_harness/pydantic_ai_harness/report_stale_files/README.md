@@ -103,7 +103,7 @@ the bytes read; lower `max_tracked_files` if requests slow down.
   about changes made between the runs. A conversation continued through another instance, process, or worker
   starts with no records: it keeps the files its history states as stale stated until the model reads or writes
   them again, rather than withdrawing them, and a run in another workspace than the one a file was read in doesn't
-  check that file.
+  check that file or keep it stated.
   An instance keeps the 1,024 most recently used conversations.
 - Only files reported through the events are recorded. A file the model read with a shell command is not.
 - A check doesn't follow a path that now leads elsewhere. A recorded file whose real path changed since it was

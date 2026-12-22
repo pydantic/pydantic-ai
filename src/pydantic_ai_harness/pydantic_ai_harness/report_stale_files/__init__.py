@@ -3,7 +3,7 @@
 import warnings
 from typing import TYPE_CHECKING
 
-from pydantic_ai._warnings import PydanticAIDeprecationWarning
+from pydantic_ai_harness._warn import HarnessDeprecationWarning
 from pydantic_ai_harness.report_stale_files import _capability
 from pydantic_ai_harness.report_stale_files._capability import ReportStaleFiles, StaleFilesState
 
@@ -22,7 +22,7 @@ def __getattr__(name: str) -> object:
             '`StaleFilesPart` is no longer sent: `ReportStaleFiles` states the stale files as a `StaleFilesState`, '
             "which `StaleFilesState.current(messages, 'stale_files')` reads back. It stays registered so histories "
             'that hold one still load.',
-            PydanticAIDeprecationWarning,
+            HarnessDeprecationWarning,
             stacklevel=2,
         )
         return _capability.StaleFilesPart

@@ -16,6 +16,8 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     _AUTHORITY_RANK,  # pyright: ignore[reportPrivateUsage]
     InstructionCapabilityPart,
+    ModelMessage,
+    ModelResponse,
     StatePart,
     StructuredContent,
     WorkspaceSource,
@@ -191,6 +193,9 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
         changed: list[str] = []
         deleted: list[str] = []
         budget = self.max_checked_bytes
+        # Taken before checking, so a file a check drops is still one this instance has a record of.
+        workspace = ctx.workspace
+        recorded = {path for path, observation in self._observations.items() if observation.workspace == workspace.ref}
         for path, observation in reversed(list(self._observations.items())):
             if observation.workspace != ctx.workspace.ref:
                 continue
@@ -199,36 +204,29 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
                 changed.append(path)
             elif reported == 'deleted':
                 deleted.append(path)
-        carried_changed, carried_deleted = await self._unrecorded_stated(ctx)
+        carried_changed, carried_deleted = await self._unrecorded_stated(ctx, recorded)
         changed += carried_changed
         deleted += carried_deleted
         if not (changed or deleted):
             return {_KEY: None}
         return {_KEY: await self._statement(ctx.workspace, changed, deleted)}
 
-    async def _unrecorded_stated(self, ctx: RunContext[AgentDepsT]) -> tuple[list[str], list[str]]:
+    async def _unrecorded_stated(self, ctx: RunContext[AgentDepsT], recorded: set[str]) -> tuple[list[str], list[str]]:
         """The changed and deleted files the history states as stale that this instance has no record of.
 
         A run in a new process or instance, or one whose records were evicted, keeps them stated rather than telling
-        the model they're fresh: only a file this instance checked or saw read again is withdrawn.
+        the model they're fresh: only a file this instance checked or saw read or written again is withdrawn. The
+        history's statement is about the workspace the conversation last ran in, so a run in another one doesn't keep
+        it: its names would lead to other files there.
         """
         previous = StaleFilesState.current(ctx.messages, _KEY)
-        if previous is None:
+        if previous is None or _last_workspace(ctx.messages) != ctx.workspace.ref:
             return [], []
         content = previous.content
         assert isinstance(content, StructuredContent), 'a `StaleFilesState` states a `StructuredContent`'
         stated = _STATED.validate_python(content.value)
-        changed = await self._unrecorded(ctx.workspace, stated['changed'])
-        return changed, await self._unrecorded(ctx.workspace, stated['deleted'])
-
-    async def _unrecorded(self, workspace: Workspace, names: list[str]) -> list[str]:
-        """The paths named by `names`, as the file tools take them, that this instance has no record of here."""
-        paths = [await workspace.resolve(name) for name in names]
-        return [
-            path
-            for path in paths
-            if (observation := self._observations.get(path)) is None or observation.workspace != workspace.ref
-        ]
+        changed = await _unrecorded(ctx.workspace, stated['changed'], recorded)
+        return changed, await _unrecorded(ctx.workspace, stated['deleted'], recorded)
 
     async def _check(
         self, workspace: Workspace, path: str, observation: _Observation, budget: int
@@ -266,6 +264,17 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
             ),
             source=min(sources, key=lambda source: _AUTHORITY_RANK[source.authority]),
         )
+
+
+def _last_workspace(messages: list[ModelMessage]) -> WorkspaceRef | None:
+    """The workspace the conversation's latest response was made in, or `None` when that isn't known."""
+    return next((message.workspace_ref for message in reversed(messages) if isinstance(message, ModelResponse)), None)
+
+
+async def _unrecorded(workspace: Workspace, names: list[str], recorded: set[str]) -> list[str]:
+    """The paths named by `names`, as the file tools take them in `workspace`, that aren't in `recorded`."""
+    paths = [await workspace.resolve(name) for name in names]
+    return [path for path in paths if path not in recorded]
 
 
 async def _state(
