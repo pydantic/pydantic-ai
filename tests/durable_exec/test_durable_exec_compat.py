@@ -64,11 +64,14 @@ from pydantic_ai.durable_exec._toolset import (
     ToolConfig,
     _ApprovalRequired,  # pyright: ignore[reportPrivateUsage]
     _CallDeferred,  # pyright: ignore[reportPrivateUsage]
+    _ContentItem,  # pyright: ignore[reportPrivateUsage]
     _ModelRetry,  # pyright: ignore[reportPrivateUsage]
     _RunCancelled,  # pyright: ignore[reportPrivateUsage]
     _ToolContentResult,  # pyright: ignore[reportPrivateUsage]
     _ToolFailed,  # pyright: ignore[reportPrivateUsage]
     _ToolReturn,  # pyright: ignore[reportPrivateUsage]
+    _ToolReturnWithRawContent,  # pyright: ignore[reportPrivateUsage]
+    _ToolReturnWithRawContentResult,  # pyright: ignore[reportPrivateUsage]
     _ValidationError,  # pyright: ignore[reportPrivateUsage]
     _ValidationErrorDetail,  # pyright: ignore[reportPrivateUsage]
     run_args_validator,
@@ -1911,6 +1914,16 @@ async def test_on_tool_execute_error_is_not_called_for_tool_return_content_in_du
     assert plain_message.startswith('`UserPromptPart.content[1]` must be a `UserContent` item, got `dict`.')
 
 
+@dataclass
+class _BeforeWholeContentResult(_ToolReturnWithRawContentResult):
+    content: list[_ContentItem]  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
+@dataclass
+class _ToolReturnWithRawContentBeforeWholeContent(_ToolReturnWithRawContent):
+    result: _BeforeWholeContentResult  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
 async def test_tool_return_with_non_user_content_payload_golden() -> None:
     """A `ToolReturn` whose `content` holds an item that isn't `UserContent` records it as returned.
 
@@ -1981,6 +1994,36 @@ async def test_tool_return_with_non_user_content_payload_golden() -> None:
             },
         ),
         (
+            ToolReturn('ok', content=cast(Any, bytearray(b'ab'))),
+            {
+                'result': {
+                    'return_value': 'ok',
+                    'content': {'value': [97, 98], 'bytes_kind': 'bytearray', 'kind': 'raw_content'},
+                    'metadata': None,
+                    'tools': None,
+                },
+                'kind': 'tool_return_with_raw_content',
+                'content_file_digests': [],
+            },
+        ),
+        (
+            ToolReturn('ok', content=cast(Any, 5)),
+            {
+                'result': {
+                    'return_value': 'ok',
+                    'content': {
+                        'value': {'value': 5, 'kind': 'raw_content_item'},
+                        'bytes_kind': None,
+                        'kind': 'raw_content',
+                    },
+                    'metadata': None,
+                    'tools': None,
+                },
+                'kind': 'tool_return_with_raw_content',
+                'content_file_digests': [],
+            },
+        ),
+        (
             ToolReturn('ok', content=cast(Any, ImageUrl('https://example.com/a.png'))),
             {
                 'result': {
@@ -2028,6 +2071,35 @@ async def test_tool_return_with_non_user_content_payload_golden() -> None:
     ]
     with pytest.raises(ValidationError):
         JSON_CODEC.load(earlier_call_tool_result, payload)
+
+    # A set is the documented exception: JSON turns it into a list, so it restores as a list, not a set.
+    set_payload = JSON_CODEC.dump(
+        CallToolResult, await wrap_tool_call_result(_async_value(ToolReturn('ok', content=cast(Any, {'a'}))))
+    )
+    assert set_payload['result']['content'] == {
+        'value': {'value': ['a'], 'kind': 'raw_content_item'},
+        'bytes_kind': None,
+        'kind': 'raw_content',
+    }
+    assert unwrap_tool_call_result(JSON_CODEC.load(CallToolResult, set_payload)).content == ['a']
+
+    # A worker with this variant but not the whole-content payload fails to decode a whole-content
+    # payload, rather than reading the `_RawContent` mapping as a content item.
+    before_whole_call_tool_result = Annotated[
+        _ApprovalRequired
+        | _CallDeferred
+        | _ModelRetry
+        | _ValidationError
+        | _ToolReturn
+        | _ToolContentResult
+        | _ToolReturnWithRawContentBeforeWholeContent
+        | _ToolFailed
+        | _RunCancelled,
+        Discriminator('kind'),
+    ]
+    for _, expected_payload in whole_content_cases:
+        with pytest.raises(ValidationError):
+            JSON_CODEC.load(before_whole_call_tool_result, expected_payload)
 
 
 async def test_tool_return_with_raw_content_rebuilds_only_files_its_return_value_held() -> None:
