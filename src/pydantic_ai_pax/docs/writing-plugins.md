@@ -601,7 +601,6 @@ case out.
 
 ### Draw an event yourself: `render(event)`
 
-
 Built-in tool rendering shows one summary line per call by default, clipped to
 the terminal width, then any result row, then a blank line. Tool names are pink; arguments
 and bullet markers are muted grey. Successful file writes and edits show their
