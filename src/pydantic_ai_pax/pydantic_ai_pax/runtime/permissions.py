@@ -504,7 +504,6 @@ def session_permissions(
         protected_commands=PROTECTED_COMMANDS,
         review=review,
         _store=store,
-        _seen_plugins_version=store.plugins_version if store is not None else -1,
         **managed_layer(managed),
     )
     return (

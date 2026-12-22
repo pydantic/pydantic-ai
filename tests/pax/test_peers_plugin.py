@@ -66,7 +66,7 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
     load_plugin,
 )
-from pydantic_ai_pax.runtime.permissions import protected_paths
+from pydantic_ai_pax.runtime.permissions import protected_paths, session_permissions
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -373,6 +373,32 @@ async def test_live_protected_paths_updates_mid_session_when_peers_path_changes(
         # After recovery with an empty custom path, previously protected paths stay protected.
         recovered_res = await agent.run('write after recovery')
         assert isinstance(recovered_res.output, DeferredToolRequests)
+
+        # Startup store read failure retries on the first tool call once the store recovers (never fails open).
+        startup_store = SettingsStore(tmp_path / 'startup-store.db')
+        startup_db = (tmp_path / 'startup-peers' / 'custom.sqlite').resolve()
+        startup_db.parent.mkdir()
+        startup_store.save_plugin(
+            PluginSettings(
+                id='peers',
+                factory='pydantic_ai_pax.builtin_plugins.peers',
+                enabled=True,
+                settings={'backend': 'sqlite', 'path': str(startup_db)},
+            )
+        )
+        monkeypatch.setattr(startup_store, 'plugins', fail_plugins)
+        startup_caps = session_permissions(lambda: 'auto', store=startup_store)
+        monkeypatch.undo()
+        startup_agent = Agent(
+            await write_path(startup_db),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[LocalWorkspace(tmp_path), FileSystem[None](), startup_caps[0]],
+        )
+        startup_res = await startup_agent.run('write startup custom peer db')
+        assert isinstance(startup_res.output, DeferredToolRequests)
+        assert [call.tool_name for call in startup_res.output.approvals] == ['write_file']
+        assert not startup_db.exists()
 
         # Relative paths in raw store entries are ignored safely.
         rel_store = SettingsStore(tmp_path / 'rel-store.db')
