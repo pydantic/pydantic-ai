@@ -322,16 +322,9 @@ _PPTX_NOT_JUDGED = {'document.pptx'}
 """`DocumentMediaType` doesn't list PPTX, so the profile can't judge it, though these adapters refuse it."""
 
 KNOWN_DISAGREEMENTS: dict[ProviderName, set[str]] = {
-    # Vertex AI rejects Office documents for `gemini-3-flash-preview`; over Interactions, text documents too.
-    'google_vertex': {'document.docx', 'document.xlsx', 'document.pptx'},
-    'google_vertex_interactions': {
-        'document.txt',
-        'document.md',
-        'document.html',
-        'document.docx',
-        'document.xlsx',
-        'document.pptx',
-    },
+    # PPTX stays: `DocumentMediaType` doesn't list it, so the profile can't refuse it.
+    'google_vertex': _PPTX_NOT_JUDGED,
+    'google_vertex_interactions': _PPTX_NOT_JUDGED,
     'openai_chat': _PPTX_NOT_JUDGED,
     'anthropic': _PPTX_NOT_JUDGED,
     'bedrock_claude': _PPTX_NOT_JUDGED,

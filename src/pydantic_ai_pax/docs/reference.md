@@ -99,6 +99,7 @@ Plugins add their own commands, such as `/notion login` or `/google-workspace`. 
 | `pax config show\|get\|set\|reset` | Read or write saved settings from your shell. A change that could let the agent do more, such as a wider `run.permissions`, is refused: make it with `/config` in a session, since the agent can run `pax` too |
 | `pax plugins list` | List saved plugin declarations from your shell; add, enable, disable, and remove them with `/plugins` in a session |
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
+| `pax sessions --json` | On Unix, print every live session's status as one versioned JSON record; see [Sessions](#sessions) |
 | `pax sessions send TARGET TEXT` | On Unix, message a live session as a peer; see [Sessions](#sessions) |
 | `pax sessions prune --older-than DAYS` | Delete the step data of runs that finished more than DAYS ago, in the sessions beside the settings database (`--database`, before or after `prune`, picks another); see [Sessions](#sessions) |
 | `pax sessions compact` | Shrink the step checkpoints saved in `sessions.db` before Pax 0.81, in the sessions beside the settings database (`--database`, before or after `compact`, picks another); see [Storage and recovery limits](#storage-and-recovery-limits) |
@@ -137,8 +138,9 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `run.code_mode` | `true` | Fold tools into a `run_code` tool, running in the Monty sandbox or a local IPython kernel per `run.code_mode_backend`. Off, every tool is called natively. |
 | `run.code_mode_backend` | `monty` | Code mode runner: `monty` runs inside the Monty sandbox with eager execution; `ipython` runs full CPython in a persistent local IPython kernel (requires `pydantic-ai-pax[ipython]`). |
 | `run.speculative_code_mode` | `false` | Also start read-only calls in run_code before the model reaches them. Turns on code mode for its runs. Ctrl+X Ctrl+S toggles it. |
-| `run.permissions` | `"auto"` | What runs without asking: full runs everything; auto has a reviewer model check commands and asks before those it flags or that delete, push, install, or reach the network, always asks before changes to Pax's own settings or the web orchestrator's state, and gives run_code the workspace read-only; read-only asks before every file write and command. /permissions sets it. |
+| `run.permissions` | `"auto"` | What runs without asking: full runs everything; auto has a reviewer model check commands and asks only about those it flags as destructive or that delete, push, install, or reach the network, always asks before changes to Pax's own settings or the web orchestrator's state, and gives run_code the workspace read-only; read-only asks before every file write and command. /permissions sets it. |
 | `run.instructions` | `""` | Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. /system-prompt edits them. |
+| `run.interrupt_note` | `""` | User-only: what Pax tells the model after you interrupt a turn; empty uses Pax's own note. |
 | `accounts.pool` | `false` | A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone. |
 | `accounts.list` | `[]` | JSON list of accounts, each `{"account": "PROVIDER[@PROFILE]"}` with an optional `label` and `settings`. See [Accounts and chains in settings](#accounts-and-chains-in-settings). |
 | `models.chains` | `{}` | JSON object of fallback chains, each `NAME` to its models in order, run as `chain:NAME`. See [Accounts and chains in settings](#accounts-and-chains-in-settings). |
@@ -159,7 +161,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 
 | Variable | What it does |
 |---|---|
-| Provider API keys, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | Used by models without an account profile. Shell commands the agent runs do not see them. |
+| Provider API keys, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | Used by models without an account profile. Commands the model starts, such as the agent's shell commands, do not inherit them when they come from a `.env`, or are for a provider whose key Pax withholds; see [Environment variables](#environment-variables). |
 | `PAX_MODEL` | The model for every turn, above saved and project settings, below `-m` (falls back to `CLAI_MODEL`) |
 | `PAX_NO_SPLASH` | Any non-empty value, even `0`, skips the animated startup splash (falls back to `CLAI_NO_SPLASH`); set it in your environment, as the splash starts before a `.env` loads |
 | `NO_COLOR` | Also skips the splash |
@@ -167,7 +169,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
 | `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`); an empty or relative value is ignored; a `.env` cannot set it |
 | `XDG_STATE_HOME` | When absolute, moves Pax's state, such as workspaces, to `$XDG_STATE_HOME/pydantic-ai-pax/` (default `~/.local/state/pydantic-ai-pax/`); a `.env` cannot set it |
-| `CHROME_PATH` | The Chrome or Chromium binary the `cdp_browser` plugin launches when its `chrome_path` setting is blank; a `.env` cannot set it |
+| `CHROME_PATH` | The Chrome or Chromium binary the `browser` plugin launches when its `chrome_path` setting is blank; a `.env` cannot set it |
 | `LOGFIRE_BASE_URL` | The Logfire endpoint the `observability` plugin sends to when no destination is saved; a `.env` cannot set it |
 | `PAX_KUBERNETES_WARM_POOL`, `PAX_KUBERNETES_NAMESPACE` | The warm pool and namespace of the `kubernetes` sandbox, when not saved in `/keys`; see [Sandboxes](#sandboxes-workspace) (fall back to `CLAI_KUBERNETES_*`) |
 | `VISUAL`, `EDITOR` | The editor `/system-prompt` and other text fields open. On Windows only `/mcp` **JSON Configuration** reads them. Write the value as in a POSIX shell, except that a backslash in a path is kept (`C:\Tools\ed.exe --wait`). Quote a path with spaces. A UNC path (`\\server\share\ed.exe`) works only in single quotes |
@@ -177,7 +179,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `GITHUB_COPILOT_CLIENT_ID` | Your own OAuth app for Copilot sign-in |
 | `GITHUB_COPILOT_INTEGRATION_ID` | The `Copilot-Integration-Id` Copilot requests carry, `vscode-chat` by default; see [Integration id](../../../docs/models/github-copilot.md#integration-id) |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | Where Claude Code and Codex sessions are read from for `/resume` |
-| `PYTHONWARNINGS` | `default` shows library warnings, which Pax hides |
+| `PYTHONWARNINGS` | `default` enables library warnings, which Pax hides by default (written to `pax.log` during interactive sessions, or stderr in `-p`) |
 
 ### Files
 
@@ -195,6 +197,7 @@ preference, such as workspaces, is under `$XDG_STATE_HOME/pydantic-ai-pax/` (def
 | `spinners.json` | Your own spinners and speeds |
 | `logfire/`, `telemetry.log` | Logfire credentials, and export warnings kept off the screen |
 | `asyncio.log` | Event loop problems kept off the screen, such as connections reset while closing |
+| `pax.log` | Other unhandled background logs, Python warnings, unraisable errors, and thread tracebacks kept off the screen |
 | `/etc/pax/managed-settings.json` (see the table for other platforms) | [Managed settings](#managed-settings) |
 | `memory/` in the state folder | Notes the model saved with the [`memory` plugin](#memory-across-sessions), a folder per project |
 | `.pax/settings.json` in a repository | [Project settings](#project-settings) (falls back to `.clai/settings.json`) |
@@ -246,7 +249,8 @@ commands start there; an agent you pass with `--agent` uses only the workspace
 it brings (see [Your own agent](#your-own-agent)). A plugin or agent capability
 that supplies its own workspace, such as a sandbox, takes the launch directory's
 place; a capability function that supplies none leaves the launch directory in
-use. Commands get Pax's environment minus LLM provider API keys. To keep the
+use. Commands get Pax's environment minus LLM provider API keys and the variables
+Pax loaded from a `.env` (see [Environment variables](#environment-variables)). To keep the
 file tools inside the launch directory, set **Unrestricted filesystem** to
 `false` in `/plugins configure coder`. Shell commands are not restricted either
 way. `R` on a row of that menu restores the launch's built-in value (here `true`), not the
@@ -437,7 +441,7 @@ for project MCP servers, even in a `/workspace` conversation. The same cap appli
 session folder up to the repository root. If you haven't
 trusted the session folder, the server's authority is `'none'`,
 even if you accepted it with `/mcp trust accept` and its `authority` setting asks for more,
-and the model calls its tools through one bridge tool, with the server's tools as a catalog sent as data.
+and the model calls its tools through one gate tool, with the server's tools as a catalog sent as data.
 See [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted).
 
 ### Code in a trusted folder that is not yours
@@ -447,9 +451,9 @@ In a trusted folder, Pax gives these paths no authority (`'none'`), so instructi
 skills in them reach the model as the repository's data, as in an untrusted folder:
 
 - `node_modules`, `vendor`, `third_party`, `.venv`, `venv`, and `site-packages`, at the top of the folder.
-- Every git submodule path listed in the folder's own `.gitmodules`. If git isn't installed or can't read
-  that file within 10 seconds, or the file or its submodule list is too large (over 1 MiB or 1,000
-  submodules), the whole folder gets no authority.
+- Every git submodule path listed in the folder's own `.gitmodules`. If `.gitmodules` is a symlink (Pax never
+  follows it), git isn't installed or can't read that file within 10 seconds, or the file or its submodule
+  list is too large (over 1 MiB or 1,000 submodules), the whole folder gets no authority.
 - Your own entries in `workspace.untrusted_paths`, a JSON list that adds to those and never
   replaces them, so removing every entry never raises a default path's authority:
 
@@ -475,7 +479,8 @@ their initialization contributes to startup time.
 An enabled plugin whose module is not installed, such as a built-in saved by another
 Pax version, is skipped without a message; `/plugins list` shows why. Library
 warnings are hidden so they do not break up the display; pass `-W default` to
-Python or set `PYTHONWARNINGS=default` to see them. Log messages from Logfire and
+Python or set `PYTHONWARNINGS=default` to record them in `pax.log` during
+interactive sessions (or print them to stderr in `-p`). Log messages from Logfire and
 OpenTelemetry, such as export retries and timeouts, never print to the terminal
 either; logging handlers that a plugin configures still receive them.
 `/login` offers both Codex and GitHub Copilot without loading their integrations for
@@ -564,7 +569,7 @@ closes the menu and installs. `/update now` installs without the menu.
 
 Installing runs `uv tool install --force --compile-bytecode`, shows uv's output, then
 restarts Pax as the new build with the same launch options, resuming the current
-conversation. Bytecode compiles during installation, so the restart skips it. Switching
+conversation. A model you switched to with `/model` replaces the `--model` it was launched with. Bytecode compiles during installation, so the restart skips it. Switching
 back to `stable` offers the latest release. Run from a source checkout, it installs
 Pax as a `uv tool` the same way and restarts into that.
 
@@ -648,11 +653,14 @@ example by sourcing the `.env` in your shell's startup file.
 The trust decision, and where Pax keeps its settings and state, are read before the `.env` loads. A
 `.env` never moves Pax's own folders, picks its browser or sets its telemetry endpoint: values it sets for
 `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `CHROME_PATH` and
-`LOGFIRE_BASE_URL` are ignored, with a notice on stderr. Set them in your environment instead. `PAX_NO_SPLASH` is read before the `.env` loads, too.
+`LOGFIRE_BASE_URL` and every variable starting with `LOGFIRE_TOKEN` or `OTEL_EXPORTER_` (such as `LOGFIRE_TOKEN`
+and `OTEL_EXPORTER_OTLP_ENDPOINT`) are ignored, with a notice on stderr. Set them in your environment instead. `PAX_NO_SPLASH` is read before the `.env` loads, too.
 
 Existing environment variables take precedence, including empty values, and
 `PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely. Keep `.env` files containing credentials out
 of version control.
+
+Pax uses the values from a `.env` itself and does not pass them on to the commands the model starts (the agent's shell commands and IPython), to `!` lines that run in a conversation's sandbox or other workspace, or to the Git and `gh` commands behind `/diffs`, `/commit`, `/push`, and `/pr`, with the repository hooks they run: they don't inherit variables Pax loaded from a `.env`. A tool that wants a `.env` loads it itself. Variables you exported before starting Pax are inherited as usual, except the API keys of OpenAI, Anthropic, Google, OpenRouter, Pydantic AI Gateway, OrcaRouter, Refuseless, Synthetic and DeepInfra; other keys, such as `MISTRAL_API_KEY`, pass through. Commands you type yourself run as you and see the full environment, `.env` values included: a local `!` or `!!` line, and your `$EDITOR`.
 
 For `pax acp`, which an editor starts in whatever folder is open, the variables below come only from the launcher, even when the launch directory is trusted. Names match in any case. When a trusted `.env` adds one the launcher did not set, Pax drops it and names it in a one-line notice on stderr:
 
@@ -1066,6 +1074,10 @@ The currently configured model is kept in the list when upgrading.
 `/add_model`, `/model_settings`, and `/chain` still work as deprecated spellings of
 `/model add`, `/model settings`, and `/model chains`.
 
+A model whose provider quota ran out shows `quota exhausted, resets in ...` in `/model` until
+the reset time the provider reported, or for 15 minutes when it reported none. Pax keeps this
+in the settings database, so a restart remembers it, and clears it once the model answers.
+
 Press `/` to search the `/model` lists; Esc clears the search. In `/model` and a
 provider's model list, Enter keeps the matches so Tab and the Ctrl keys act on them;
 press Enter again to select.
@@ -1337,15 +1349,15 @@ if you depend on a gateway, also set the provider's environment variable or don'
 downgrade.
 
 Set `api_key` to the name of a `/keys` entry for a model to use that key instead of
-the provider's environment variable. Only the name is saved; the key stays in `/keys`
+the provider's environment variable or saved connection token. Only the name is saved; the key stays in `/keys`
 and is read each time the model is built, so deleting the key in `/keys` fails the
 turn until you pick another, and `/keys` refuses to rename it. The row
-shows when the environment variable, such as `OPENAI_API_KEY`, already supplies a key.
+shows when the environment variable, such as `OPENAI_API_KEY`, or a saved connection already supplies a key.
 The plain model's `api_key` also applies to its `@default` account, which uses the
-environment's key; a profile such as `openai@work` keeps its own sign-in unless its
+environment's key or default connection; a profile such as `openai@work` keeps its own sign-in unless its
 own model sets `api_key`. When `accounts.pool` runs a plain model on every signed-in
 account, each keeps its own key, so its `api_key` reaches only the `@default` account,
-if that is one of them. OpenRouter, compatible servers, GitHub Copilot, Codex, chains, `@*` pools,
+if that is one of them. GitHub Copilot, Codex, chains, `@*` pools,
 and plugin models take their keys elsewhere and have no API Key row. Pax versions
 before this setting ignore it and use the environment's key, sending it to any saved
 `base_url`, so don't downgrade while a model relies on both.
@@ -1656,7 +1668,7 @@ An `openai-compatible` model gets Pydantic AI's [OpenAI-compatible model profile
 
 ### openrouter connection
 
-Open `/model add`, choose `openrouter`, then choose **Sign in with browser** or **Enter API key**. Browser sign-in opens OpenRouter's [PKCE authorization flow](https://openrouter.ai/docs/use-cases/oauth-pkce) and receives an authorization code on a temporary loopback listener. Pax exchanges the code for a user-controlled API key over HTTPS. If the browser cannot reach Pax (for example over SSH), paste the final callback URL or authorization code into the terminal. If no browser opens, open the printed authorization URL manually. Login times out after five minutes; Ctrl+C cancels it. You can revoke the generated key on OpenRouter.
+Open `/model add`, choose `openrouter`, then choose **Sign in with browser** or **Use or enter API key**. Browser sign-in opens OpenRouter's [PKCE authorization flow](https://openrouter.ai/docs/use-cases/oauth-pkce) and receives an authorization code on a temporary loopback listener. Pax exchanges the code for a user-controlled API key over HTTPS. If the browser cannot reach Pax (for example over SSH), paste the final callback URL or authorization code into the terminal. If no browser opens, open the printed authorization URL manually. Login times out after five minutes; Ctrl+C cancels it. You can revoke the generated key on OpenRouter.
 
 Manual entry still accepts a key from https://openrouter.ai/keys in a masked prompt. After either method, select a model from the live catalog. Pax validates the key with `/api/v1/key` before fetching `/api/v1/models`. Cancelling before model selection leaves the saved connection unchanged.
 
@@ -1714,7 +1726,7 @@ the service, such as `LINEAR_API_KEY` or `GITHUB_TOKEN`, and every plugin for th
 service can pick the same entry. The names are labels only; Pax does not export
 them as environment variables.
 
-When saved keys exist, a compatible server's token prompt and OpenRouter's **Enter API key** flow
+When saved keys exist, a compatible server's token prompt and OpenRouter's **Use or enter API key** flow
 show a searchable list of names. Choose one, enter a different key privately, or
 choose **No API key** for a compatible server. Esc closes the picker without connecting. Browser
 login flows are unchanged. Select keys only for endpoints you trust.
@@ -1731,10 +1743,17 @@ cannot be renamed. A cross-process lock
 serializes key changes and connection saves so concurrent Pax sessions do not
 overwrite each other's key edits. The lock file contains no credentials.
 
-Existing connections with inline credentials, manually entered connection keys,
-and browser logins remain unchanged. To switch an existing connection to a
-reference, reconfigure it through `/model add` and select a saved key. Changes do not
-alter an already running request or revoke credentials at the provider.
+A key typed in `/model add` or `/login` is saved in `/keys` too, under the
+connection's name (`OPENROUTER`, `OPENAI_COMPATIBLE`, `OPENAI_WORK` for
+`openai@work`), after asking before it replaces a key of that name; the connection
+keeps a reference to it. Signing out of the connection leaves that key in `/keys`,
+as other connections may use it; delete it with `/keys` when nothing needs it.
+If a key of that name exists and you would rather not replace it, cancel and pick
+or add a different key in `/keys` first. Existing connections with inline
+credentials and browser logins remain unchanged. To switch an existing connection
+to a reference, reconfigure it through `/model add` and select a saved key.
+Changes do not alter an already running request or revoke credentials at the
+provider.
 
 ### Usage and cost
 
@@ -1830,8 +1849,13 @@ model | context: ... | running: shell
 ```
 
 The prompt sits above the footer with one editable line when empty, after a `❯ `
-marker in the theme's accent colour (changing to `! ` while typing a `!` shell command);
-wrapped and multiline text is indented to match. It grows
+marker in the theme's accent colour, and wrapped or multiline text is indented to
+match. Typing `!` at the start switches the composer into shell mode. The marker
+becomes `!` (`!!` for a command that takes the terminal), and the marker and the
+rules around the draft take the theme's shell colour. The rule below the draft
+says where the line runs. In shell mode, Ctrl+U, Ctrl+W, Alt+Backspace and the
+cursor keys stop at the hidden `!`, so only Backspace at the start of the draft
+leaves shell mode, and Enter on a bare `!` or `!!` still sends it as a prompt. It grows
 for wrapped or pasted text, not to fill the terminal. Text pastes of five or more
 lines, or at least 1,000 characters, display as `[paste N lines]`. The full text
 is still submitted and saved in input history. Move the cursor inside a folded
@@ -1839,7 +1863,10 @@ paste to reveal it for editing; recalled history shows the full text.
 While a turn or command runs, the rule above the draft shows how long it has run
 and that Esc interrupts it; with a draft or a queued message it also shows the
 queue and steer keys, which keep their place first on a narrow terminal. While you
-edit a queued message, it shows the keys that finish the edit instead.
+edit a queued message, it shows the keys that finish the edit instead. Once you
+press Esc, the rule switches immediately to `─ Interrupting ⠋ 12s ─` without the
+Esc hint, and names the active cleanup stage (`saving turn`, `closing model` or `stopping tasks`)
+if cleanup runs past a second.
 A turn that finishes ends with a muted `Done in 12s` row; an interrupted one with
 `Interrupted. Type what to do instead.`
 Each submitted prompt is echoed into the transcript after a `>` marker in the theme's
@@ -1951,9 +1978,14 @@ this way and are never steered.
 
 With `input.busy_delivery=after-turn`, Enter queues messages and slash commands
 in submission order after the current turn, and the steer key steers instead.
-After an interrupted turn, consecutive plain queued prompts go into one turn as
-separate user parts; the batch stops at a slash command, a `!` line, a
-`$MODEL`/`+EFFORT` override, a held edit, or an `on_turn_start` cancellation.
+After an interrupted turn, Pax prints `Interrupted. Sending N queued message(s)...`
+before sending consecutive plain queued prompts in one turn as separate user parts;
+the batch stops at a slash command, a `!` line, a `$MODEL`/`+EFFORT` override, a held
+edit, or an `on_turn_start` cancellation. For the first 1.5 seconds of that queued
+turn, a single Esc warns (`Sending queued message(s). Press Esc again to cancel.`)
+instead of cancelling it; pressing Esc again cancels normally, and submitted prompts
+are preserved in conversation history even if cancellation lands before the model
+request starts.
 F4 (configurable in `/input`) then `m` switches delivery persistently,
 or use `/set input.busy_delivery after-turn`. Changing delivery mode does not promote
 existing entries. F4 opens delivery controls even with an empty queue, showing only the
@@ -2134,13 +2166,33 @@ on the remote host with `export WT_SESSION=1` before starting Pax.
 
 Press Esc or Ctrl+C to cancel the active agent turn without discarding your draft.
 Queued messages, slash commands, and `!` shell commands stay queued and run next, in
-the order you queued them. While you edit a queued message, the first Esc stops
-editing instead of interrupting. Ctrl+C interrupts and ends the edit as Esc does:
+the order you queued them. When plain follow-up prompts are queued, Pax prints
+`Interrupted. Sending N queued message(s)...` before starting the next turn, and a
+stray Esc within 1.5 seconds warns instead of cancelling that queued turn. While
+you edit a queued message, the first Esc stops editing instead of interrupting.
+Ctrl+C interrupts and ends the edit as Esc does:
 the message goes back to its place unchanged, since only Enter saves an edit, or is
 removed if you cleared it. Up finds your edit in history, and the draft you had
 before pressing Up comes back.
-Tool cleanup finishes before the next queued message starts. Esc does not request
-exit, even when pressed repeatedly. Arrow keys and Alt+key shortcuts keep their
+Tool cleanup finishes before the next queued message starts. Pressing Esc switches
+the rule above the draft to `Interrupting` right away (naming the cleanup stage once
+cleanup passes a second) and updates the footer's `activity` field to `interrupting`
+(or `interrupting: <stage>`). Pressing Esc again while cleanup is still running shows
+`Still interrupting...` (or `Still interrupting (<stage>)...`) in the footer notice
+rather than being ignored silently. The saved turn ends with a note in Pax's own
+words, so whatever runs next, even after a restart or a `!` line, tells the model
+that you interrupted the previous turn, that it should not continue that work unless
+you ask, and that it should check the effects of tool calls that were running before
+it retries any. `run.interrupt_note` replaces the wording. When nothing is queued,
+automated wake-ups (timers, background task reports, background shell job
+completions, and peer messages) pause instead of immediately restarting the agent;
+Pax lists any still-running background tasks or shell jobs and shows waiting items
+in the footer (`Waiting while paused: ... Enter continues.`). Press Enter on an empty
+draft to run waiting wake-ups, or type a prompt to resume normally. When Pax reads
+lines (its console is not a terminal), for a session the terminal is not showing, or
+while wake-ups are paused after an error, only a prompt resumes, and the line says
+`Send a prompt to continue.` instead. Esc does not request exit, even when pressed
+repeatedly. Arrow keys and Alt+key shortcuts keep their
 editing behavior. The active full-screen interface retains control of Esc rather
 than passing it to the agent turn; its behavior depends on that interface.
 After cancelling with Ctrl+C, press Ctrl+C again within two seconds to exit,
@@ -2150,7 +2202,13 @@ the first press clears input and the second exits. Ctrl+D on an empty input and
 `/exit` also quit after earlier queued messages finish.
 The interrupted prompt and captured partial responses and tool results stay in
 conversation history, so you can follow up with a clarification. No interrupted
-run is automatically retried. Unanswered tool calls in retained failed or
+run is automatically retried. A tool call that was still running when the turn
+failed or was cancelled has no result, so Pax gives it one saying its outcome is
+unknown, that it was not run again, and to check its effects before calling it
+again, and names it in the output: `Outcome unknown, not run again: TOOL.` Where
+the session's step store recorded the call's tool effect as completed or failed,
+the result says that instead. No such call is run again, by the next prompt or by
+a turn that starts without one. Other unanswered tool calls in retained failed or
 interrupted turns are closed out by core on the next prompt, without replaying
 those tools. External application cancellation still propagates, and completed
 tool side effects cannot be undone.
@@ -2386,7 +2444,7 @@ streaming):
   (naming any failures inside the folded span).
 - In the interactive prompt, Ctrl+O expands the full chronological turn process (thinking,
   intermediate text, tool headers, shell status and masked output clipped to `display.shell_lines`,
-  and syntax-highlighted diffs) and collapses it again. `/resume` replays saved turns in the same layout.
+  syntax-highlighted diffs, and compaction summaries) and collapses it again. `/resume` replays saved turns in the same layout.
 
 `/set` previews both `full` and `compact` styles when you pick `display.transcript`. The default is
 `full`, which leaves existing `display.tool_calls` behavior unchanged.
@@ -2568,7 +2626,7 @@ Every field is independently selectable and reorderable:
 | `context` | Used and maximum context tokens, with `?` for unknown figures |
 | `output` | Streamed output estimate, then reported output tokens |
 | `cost` | Retained-history cost; hidden until priced usage exists |
-| `activity` | Current activity, including the tool name while one runs and the sub-agent it belongs to |
+| `activity` | Current activity, including the tool name while one runs, the sub-agent it belongs to, and `interrupting` / `interrupting: <stage>` while a turn cleans up after Esc |
 | `plugins` | All plugin status fragments as one group, in registration order; hidden when empty |
 | `updates` | Available-update notice; hidden when none is available |
 | `live` | Live-session indicator; hidden with only one live session |
@@ -2992,7 +3050,9 @@ Choose it to type your own answer instead of the suggested options, including fo
 multi-select questions. Enter submits nonblank text. Esc returns to the choices
 and keeps your draft; Ctrl+C declines the whole request. Backspace and arrow keys
 edit the text. Multiline paste is inserted as text and waits for Enter; it does
-not submit an answer or select choices. The conversation stays visible while you type. Custom answers
+not submit an answer or select choices. A paste on one of the choices is ignored, and so is the Enter
+right after it, so text pasted and sent into the terminal, such as a message another tool delivers,
+never approves a tool call or picks an answer; press Enter again to choose. The conversation stays visible while you type. Custom answers
 appear in the transcript and reach the model as a one-item list under the question's header.
 A question from a session the terminal does not show, such as one the browser opened, waits until
 you show that session there with `/resume` before the picker opens, so keys you type for the session
@@ -3009,6 +3069,8 @@ In the composer, sending text while a question waits offers **Answer this questi
 or **Queue follow-up** (`q`), naming the answer target. Enter does not choose for
 you. `r` toggles **Remember my choice**; `/input` changes or resets the preference
 later. Cancellation preserves the draft; a successful text answer clears it.
+Pasting while the choice is shown closes it, queues the draft as a follow-up, and starts a new draft
+with the pasted text, so messages pasted in while a question waits stay separate entries.
 Question answers cannot carry images: queue an image-bearing draft instead.
 The setting remembers interaction preference only, never answer text or approval.
 Each subsequent question in a batch requires review or an explicit routing choice;
@@ -3036,7 +3098,7 @@ setting in `/plugins configure web` decides instead.
 | Mode | File writes | Shell commands | Tools that are not read-only |
 |---|---|---|---|
 | `full` | run | run | run |
-| `auto` (default) | run | run once a reviewer model clears them, except commands that delete (`rm -rf`), push (`git push`), rewrite history (`git reset --hard`, `git clean`), use `sudo`, reach the network (`curl`, `ssh`, ...), or install packages, which always ask | run once a reviewer model clears them, or ask |
+| `auto` (default) | run | run unless a reviewer model flags them as destructive, except commands that delete (`rm -rf`), push (`git push`), rewrite history (`git reset --hard`, `git clean`), use `sudo`, reach the network (`curl`, `ssh`, ...), or install packages, which always ask | run unless a reviewer model flags them as destructive |
 | `read-only` | ask | ask | ask |
 
 A tool that is not read-only is one annotated `read_only=False`, such as a mutating MCP tool; one with no annotation runs as
@@ -3057,13 +3119,14 @@ that code mode's sandbox keeps the folder as the turn mounted it until the next 
 
 The mode is the `run.permissions` setting: `/permissions MODE` saves it as the default for new sessions too,
 and Settings, General edits it. It is harness [`Permissions`](../../../docs/harness/permissions.md), which checks
-the coding tools' file writes and commands and tools annotated as not read-only, plus the built-in `cdp_browser` and `browser` plugins holding their browser
+the coding tools' file writes and commands and tools annotated as not read-only, plus the built-in `browser` plugin holding its browser
 calls for approval outside `full` mode and while plan mode is on; other tools, such as an MCP server's tools with no `read_only` annotation and the `web_search` plugin's, run as before. In
 `auto`, the session reuses a harness [`ApprovalReviewer`](../../../docs/harness/approval-reviewer.md) for each review question.
 It uses the provider's small model when available, otherwise the session's model. It sees each command no rule decides, as the call the
 model made (the `run_code` cell, in code mode, when the command is written in it) with your prompt for the turn, but
-never tool results. In an interactive session, Pax runs commands the reviewer clears and asks you about the
-rest, including when a decision no longer applies. For commands that would go to review, Pax asks you directly
+never tool results. In an interactive session, Pax runs commands unless the reviewer flags them as destructive,
+and asks you about the flagged ones, including when a decision no longer applies; `no` and `unsure` run the
+command, while `yes` and a failed review ask. For commands that would go to review, Pax asks you directly
 if the same tool retries one you denied in this conversation during this session, even after compaction. A
 matching approval remembered for this session still takes precedence. In code mode, Pax asks you if it can't
 find the command text in the cell, either literally or with string escapes. When the reviewer checks a command
@@ -3085,7 +3148,7 @@ per run rather than bound to the agent. The model is told to do the work itself 
 Outside `full`, a change to Pax's own settings or the web orchestrator's state always asks, and only you can approve it, one call at a time
 (the question offers no **Approve for this session**): a file write to your
 [Pax folder](#files) (its settings database, credential files, and `plugins/`), to the database and `plugins/`
-folder `--database` names, to the files Pax keeps beside that database (`sessions.db`, `plan.db`, `sessions.repl/`, `work-logs/`, `input-history`, `telemetry.log` and `asyncio.log`, the last two with their rotated copies), to any `.pax/` or `.clai/` folder, to the web orchestrator's chat file `orchestrator.json` or its workspace registry under your state folder (`$XDG_STATE_HOME/pydantic-ai-pax/`), to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
+folder `--database` names, to the files Pax keeps beside that database (`sessions.db`, `plan.db`, `sessions.repl/`, `work-logs/`, `input-history`, `telemetry.log`, `asyncio.log` and `pax.log`, the last three with their rotated copies), to any `.pax/` or `.clai/` folder, to the web orchestrator's chat file `orchestrator.json`, its workspace registry, or the `hooks/` folder pinned hooks run from, under your state folder (`$XDG_STATE_HOME/pydantic-ai-pax/`), to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
 repository's `.git/hooks/`, `.git/config` or worktree `config.worktree`, or a submodule's `config`, `config.worktree` or `hooks/` under `.git/modules/` or `.git/worktrees/*/modules/` (where `core.hooksPath` can move the hooks); a shell command
 that names one of these in an argument or redirection, unless it only reads them with a program such as `cat` or
 `grep`; `pax config set` or `reset`, `pax --login`, `pax plugins add`, `enable`, `disable`, or `remove`, `pax sessions send`, which can start a turn in another session, `pax sessions prune`, and `pax sessions compact`; and `git config`,
@@ -3095,6 +3158,12 @@ mounts the workspace read-only, so `pathlib` can't make such a change unasked. A
 can be asked in denies them. Commands are matched by their words, so one that builds the path as it runs, such as
 `cd .pax && ...` or a script the agent wrote, or a relative path after an approved `cd` into such a folder, is not caught: like the command patterns, this is a convenience, not
 a sandbox. `full` lets these run too.
+
+The question says what held the call: Pax's own settings or session records, a repository's Git config, hooks or
+remotes, the web orchestrator's state, or the folders `pax sessions` finds running sessions through, which a
+command naming the folder that holds them, as `cd` into it does, matches too. A command held without a known
+file, such as one too long to check or one naming a variable, says that it may change a protected file Pax can't
+show.
 
 The commands `auto` runs without asking reach the whole machine unless something wraps them, so the status row
 says `auto mode (no sandbox)` until a [`/workspace`](#sandboxes-workspace) conversation or, on Linux,
@@ -3251,7 +3320,14 @@ the prompt cache, and replaces it with an opaque compaction, keeping only the tu
 with `native` set to `false`, the chain above runs instead.
 
 The chain runs automatically before requests above `threshold` (85% of the context
-window by default). To change when, run `/auto-compact`, or `/plugins configure compaction`: both
+window by default). While automatic compaction runs, the status row shows `compacting` and both the
+terminal and web UI show `Compacting history (<reason>)...`, then update in place to a collapsed
+marker with the message count, handler, and reason (`Compacted N messages down to M (<handler>,
+<reason>)`). On `/resume`, `/fork`, and web reload, each saved `CompactionPart` renders the shorter
+part-only marker (`Compacted history (summary)`, `(native, <provider>)`, or `(truncated)`), because
+the saved part does not store the live message counts or trigger reason. Press Ctrl+O in the
+interactive prompt (or click the row in the web UI) to expand and read a compaction's summary. To
+change when automatic compaction runs, run `/auto-compact`, or `/plugins configure compaction`: both
 open the compaction settings, with **Compact at** first.
 
 ```text
@@ -3516,11 +3592,21 @@ not a result. Pax delivers a settled child's report through core's native
 queued-message API, as the child's output in a
 `<pyai:data kind="subagents.task_output">` frame, never in system voice. Reports are not user
 instructions or permission grants, and the transcript, `/rewind` and the web
-history don't show them as prompts you typed. In the interactive stock CLI, a report
-that arrives while idle automatically continues the parent. No extra user prompt
+history don't show them as prompts you typed. Instead, each delivered report appears where the
+model receives it (before the model's reply, and on `/resume` and web reload) as a collapsible row
+showing the agent name, short task ID, outcome, and a one-line preview; press Ctrl+O in the
+interactive terminal or click the row in the web UI to expand the full report. In both the
+interactive stock CLI and served/web sessions, a report that arrives while idle (including after a
+restart or `/resume`) automatically wakes and continues the parent. No extra user prompt
 is needed, and your unfinished draft and queued input are preserved. Reports
 arriving during a turn use that run's queue; completed reports are not replayed.
 Nested children join their descendants and receive their reports before settling.
+
+`delegate_task` offers your saved models, their variants on signed-in named profiles
+(`claude-code@work:...`), and the active model. A model in quota cooldown is listed as
+unavailable until its reset and refused if the model picks it. A failed task's row,
+`/tasks` and `check_task` give the classified reason, such as
+`Usage limit reached on MODEL (resets in 3 days)`, with what to do next.
 
 The model also manages its tasks: `list_tasks` lists them, `check_task` shows what a
 running one is doing, `message_task` steers a running one or resumes a finished one, and `cancel_task` stops
@@ -3532,36 +3618,51 @@ you cancel waits for your next prompt.
 - **Ctrl+B** moves a running foreground tool call (such as a slow shell command)
   or foreground delegated children of the main run to the background without
   restarting them, letting the current turn finish so queued prompts run right
-  away while the backgrounded call keeps running. When the call finishes (or is
-  cancelled via `/tasks`), its result is delivered automatically as a follow-up
-  message (waking an idle session just like delegated tasks and watched shell
-  jobs). Closing the session, or clearing, forking, or switching conversations,
-  cancels any backgrounded tool calls still running and writes their cancelled
-  outcomes and any undelivered results into the saved history so a resumed
-  conversation sees them resolved. When only delegated tasks qualify, Ctrl+B
-  backgrounds them directly; when a single tool call qualifies, it backgrounds
-  that call directly; when multiple eligible tasks or tool calls are running,
-  Ctrl+B opens a picker to move one or all of them. A call becomes eligible once
-  its approval checks and `before_tool_execute` hooks have passed and the tool is
-  about to run, so pending approvals are never shown or backgrounded. The
-  foreground-tool hint appears once a call has been visible for 1.5 seconds so
-  fast calls do not flicker the panel (Ctrl+B itself works immediately). Because a backgrounded
+  away while the backgrounded call keeps running. In the transcript, a
+  backgrounded tool call is marked as moved to the background (`◐ … · in
+  background` in compact mode, or `moved to background · /tasks to inspect` in
+  detailed mode) instead of finished, and its live panel row tracks elapsed
+  time. When the call finishes (or is cancelled via `/tasks`), Pax prints a
+  completion row with the outcome, elapsed time, and expandable Ctrl+O output,
+  and delivers its result automatically as a follow-up message (waking an idle
+  session just like delegated tasks and watched shell jobs). Closing the
+  session, or clearing, forking, or switching conversations, cancels any
+  backgrounded tool calls still running and writes their cancelled outcomes and
+  any undelivered results into the saved history so a resumed conversation sees
+  them resolved. When only delegated tasks qualify, Ctrl+B backgrounds them
+  directly; when a single tool call qualifies, it backgrounds that call
+  directly; when multiple eligible tasks or tool calls are running, Ctrl+B opens
+  a picker to move one or all of them. A call becomes eligible once its approval
+  checks and `before_tool_execute` hooks have passed and the tool is about to
+  run, so pending approvals are never shown or backgrounded. After a
+  ready call has run for 1.5 seconds (so fast calls do not flicker the panel),
+  the panel shows a live row for it above the Working rule. The row has the
+  elapsed time and the first line of the command or of the active nested
+  `run_code` call. For shell commands it also has the last output line and a
+  line count, whatever `display.tool_output` is set to, and after 15 seconds
+  without output it shows `quiet <duration>` instead. Once a command has printed
+  more than the harness streams (16,000 bytes), the row shows `output paused` and
+  an `N+ lines` count while the log keeps growing. With a single call, the row
+  carries the `Ctrl+B` hint right after the elapsed time.
+  `Ctrl+B` itself works immediately. Because a backgrounded
   tool call is detached when the turn finishes, tools that rely on run-scoped
   resources (such as an MCP session entered only for that turn, a per-run
   toolset copy, or `Shell(persist_cwd=True)`'s run cwd) can fail once the turn
   ends and report that failure in the follow-up result; detached calls also stay
-  parented to the ended turn's trace span. In tmux, send Ctrl+B
-  through to the application or change the tmux prefix.
+  parented to the ended turn's trace span. In tmux, send Ctrl+B through to the
+  application or change the tmux prefix.
 
 Task rows use the selected `/theme`: foreground and background modes, running
 activity, and failures each have their own role colour.
 
 #### Sub-agent models and review directory
 
-With **Sub-agents** on and a saved model besides the active one, `delegate_task` takes an optional `model` argument,
-and the model can pick any model `/model` lists, by its `/model` name (`anthropic:claude-haiku-5-5`,
-`chain:cheap`), for a sub-agent. Ask for one of them in your prompt: "use `openai:gpt-5.6` for the review". There is no
-setting for this. Omitting `model` keeps the delegate's existing default, and with no other saved model nothing changes. A
+With **Sub-agents** on and a usable saved model besides the active one, `delegate_task` takes an optional `model` argument,
+and the model can pick any saved `/model` entry whose account, connection, or profile currently has credentials, by its
+`/model` name (`anthropic:claude-haiku-5-5`, `chain:cheap`), for a sub-agent. Saved models for signed-out accounts or
+missing profiles are left out; sign in (or save credentials) and run `/reload` (or start a new session) to offer them.
+Ask for one of them in your prompt: "use `openai:gpt-5.6` for the review". There is no setting for this. Omitting
+`model` keeps the delegate's existing default, and with no other usable saved model nothing changes. A
 sub-agent sends its task and any files it reads to the provider of the model it runs on. The
 list is read when Pax starts or the plugin reloads, in name order, so it changes only when your saved models
 do: `/reload` after `/model add` offers a new one. It carries no descriptions; use **Sub-agent models** for those.
@@ -3873,6 +3974,25 @@ to the files it reads asks first, like a change to Pax's own settings, but an ag
 you can still remove its own process from the listing with a command that builds their path
 when it runs.
 
+For a script or supervisor, `pax sessions --json` prints one JSON object, read from each session's
+state rather than its terminal:
+
+```json
+{"version": 1, "sessions": [{"id": "...", "name": "app", "conversation_id": "...", "title": "...",
+  "workspace": "/src/app", "model": "anthropic:claude-sonnet-4-5", "status": "waiting",
+  "waiting_for": "a tool approval", "status_since": "2026-12-17T10:02:11Z", "queued": 1}]}
+```
+
+- `status`: `idle`, `running`, or `waiting` for you, and `status_since` when it last changed.
+- `waiting_for`: a sentence for people saying what it waits on, such as `a tool approval`; plugins
+  write their own, so test whether it is `null` (no open wait) rather than match its text.
+- `queued`: inputs waiting for the running turn or command to end, including a queued prompt you
+  are editing.
+
+`version` changes only when a field is removed or changes meaning; new fields keep it, so read the
+ones you know and ignore the rest. A session in an older Pax does not report `queued`, and this
+command shows it as `null`: unknown, not empty. An older `pax` does not know `--json` and refuses it.
+
 Saved conversations that are not open remain available through `/resume`.
 
 `pax sessions send TARGET TEXT` messages a live session from another terminal, script, or
@@ -3881,9 +4001,10 @@ reads the message from stdin. The model reads it as a peer message from the name
 gives (default `cli`), never as your words, so it cannot run a `/command` or `!` line, answer
 an open question or approval, or carry your approvals. It prints how the session took it:
 
-- `started`: the session was idle, and starts a turn on it.
-- `queued`: with `--when-idle`, a turn runs, and reads it before it ends, without touching your queued input
-  or draft. While the turn waits for you, it adds what it waits for.
+- `started`: the session was idle (and not paused after a user interrupt), and starts a turn on it.
+- `queued`: with `--when-idle`, a turn runs and reads it before it ends, without touching your queued input
+  or draft, or the session is paused after a user interrupt and holds it until the user resumes. While a turn
+  waits for you, it adds what it waits for.
 - `steered`: the session accepts it for the next feasible model request or, if the run has none
   left, the next turn. This is the default while a turn runs; `--steer` asks for it explicitly.
 
@@ -4220,6 +4341,10 @@ Resuming a busy session does not wait for it or take it over. Pax copies its
 newest saved state, including the latest step checkpoint, into a new saved
 session titled with `(fork)`, and continues that copy. The original keeps
 running in its own process and may still change files; no tools are replayed.
+Resuming a session whose turn was cut off, as when Pax was killed, closes the
+tool calls that turn may have left running the same way an interrupted turn does:
+each gets a result from its recorded tool effect, or one saying its outcome is
+unknown, and the resume notice names the unknown ones.
 Resuming it again, from any Pax, continues the newest unarchived copy made this
 way that no other Pax runs, rather than copying it again. A fork you made yourself,
 with **Fork** or `/fork`, is never continued in its place.
@@ -4935,17 +5060,6 @@ Keenable's API. Every model gets these tools, including one with its own native
 search, since Pax turns on no provider search. See
 [PLUGINS.md](../PLUGINS.md#web_search-keyless-web-search-through-keenable).
 
-`/plugins enable browser` gives the agent high-level Playwright tools (`navigate`,
-`snapshot`, `click`, `type_text`, `screenshot`) driving a Playwright-managed Chromium,
-as an alternative to `cdp_browser`'s raw DevTools Protocol tool on your installed
-Chrome. It needs the `playwright` extra (`uv tool install 'pydantic-ai-pax[playwright]'`)
-and Playwright's Chromium; enabling without the extra prints the install command, and a
-missing Chromium is reported when the model loads the capability. It holds calls for
-approval outside `full` mode and in plan mode, refuses private and loopback addresses
-by default, and accepts `allowed_domains`, `headless`, `chromium_sandbox`, and
-`block_private_addresses` settings. See
-[PLUGINS.md](../PLUGINS.md#browser-a-headless-chromium-the-model-drives).
-
 `/plugins enable macroscope` gives the agent harness `Macroscope` (`run_macroscope_review`)
 on demand and adds `/review [base or focus]`, which asks the model to run a local Macroscope
 code review on the current branch and fix the confirmed findings (the review tool is held for
@@ -4985,20 +5099,23 @@ The coding tools,
 default, `/plugins disable coder` for a chat-only shell. The model can also ask
 you multiple-choice questions mid-run through the built-in `ask_user` plugin;
 see [Questions from the model](#questions-from-the-model). The built-in
-`cdp_browser` plugin is off by default, so the agent never drives a browser
-you didn't turn on; `/plugins enable cdp_browser` adds it with deferred loading:
+`browser` plugin (formerly `cdp_browser`) is off by default, so the agent never drives a browser
+you didn't turn on; `/plugins enable browser` adds it with deferred loading:
 it exposes harness [`CDPBrowser`](../../../docs/harness/cdp-browser.md)
-(`browser_cdp`) only when the model loads `cdp_browser`, starts no browser until
+(`browser_cdp`) only when the model loads `browser`, starts no browser until
 it is used, keeps that one browser for every prompt of the session, delegated
 and background tasks included, which share its tab one command at a time (closing it
 when the session ends or the plugin unloads), requires a local Chrome or Chromium binary (returning an error on
-load if unavailable), and can be configured with `/plugins configure cdp_browser`.
+load if unavailable), and can be configured with `/plugins configure browser`.
 It can upload files (`DOM.setFileInputFiles`, the file chooser, drag and drop) by absolute
 path: a file inside the workspace goes through, and one outside it asks first in every
 permission mode, since a page can send an uploaded file to any site it may reach. In a
 `/workspace` sandbox conversation every upload asks first, since Chrome reads this machine's
 files, not the sandbox's.
-Settings saved for it before it was opt-in keep it on; `/plugins disable cdp_browser`
+Settings saved for `cdp_browser` carry over automatically; legacy Playwright `browser`
+declarations keep their settings (`chromium_sandbox` migrates to `chrome_sandbox`) but start
+disabled so you opt in explicitly with `/plugins enable browser` given `CDPBrowser`'s
+session-long browser state and workspace uploads in `full` mode. `/plugins disable browser`
 turns it off. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`, else `.claude/CLAUDE.md`)
 of the launch directory and its ancestors into the agent's
@@ -5008,12 +5125,22 @@ On Windows, the agent's workspace is a `WindowsWorkspace` on the launch director
 in PowerShell; Pax does not provide repository context or skills there yet.
 `coder` clears old tool results as the context fills, and exposes Harness
 [Conversation Search](../../../docs/harness/conversation-search.md) (`search_conversation_history`)
-scoped to the current conversation and earlier unarchived saved sessions in the same repository
-(including verified linked and removed worktrees) or directory outside Git, so the model can recall
-turns compaction dropped or prior decisions without reaching other repositories. While **Conversation
+over the current conversation and every earlier unarchived saved session that Pax has run, so the model can recall
+turns compaction dropped or prior decisions from any repository. It searches a full-text index in
+`sessions.db` that Pax builds in the background from session start; on a large existing `sessions.db`
+the first build can take many minutes, and until it finishes, search covers the
+current conversation and the saved sessions in the same repository (including verified linked and
+removed worktrees) or directory outside Git. That search reads the sessions newest first and stops after
+30 seconds, answering from what it read and saying that older messages were not searched. Imported
+sessions that were never continued have no records to index, so only that search before the build
+finishes finds them. A build that is cut short, by quitting for example,
+resumes where it stopped the next time Pax starts. The index needs a Python whose SQLite has FTS5;
+without it, search keeps covering only this repository's sessions. Deleting a session and
+`pax sessions prune` remove what they delete from the index too. While **Conversation
 search** (`conversation_search`, saved as `session_recall`; on by default) is unsaved, earlier sessions are restricted to those held
 with the current model (excluding imported sessions whose model is unknown); saving `true` in
-`/plugins configure coder` searches across all models in the repository, and `false` turns recall off.
+`/plugins configure coder` searches sessions held with any model (every saved session once the index
+is built, and the repository's until then), and `false` turns recall off.
 Pax sends every tool, MCP tool, and output tool that leaves `strict` unset with strict mode off,
 whatever the provider, and relies on argument repair and retries instead. A tool that sets `strict`
 keeps it (on Gemini, whose mode is request-wide, only while no tool is non-strict), and a `NativeOutput` schema keeps the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`
@@ -5067,7 +5194,7 @@ memory, one set per live session, so it offers `run` and `conversation` windows 
 task is charged to the budget of the prompt that started it; see
 [`spend_limits`](../PLUGINS.md#spend_limits-a-budget-per-run-or-conversation).
 Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and
-`web_search`, and the `cdp_browser`, `browser`, `macroscope`, and `pydantic_ai_docs` plugins, load on demand: the model
+`web_search`, and the `browser`, `macroscope`, and `pydantic_ai_docs` plugins, load on demand: the model
 sees one catalog line for each enabled one and loads its tools with `load_capability`
 when a task needs them; see [the built-in plugins](../PLUGINS.md#the-built-in-plugins).
 
@@ -5508,10 +5635,10 @@ Earlier versions gave every agent the session's folder when it had no workspace;
 Pax sets up that workspace as it sets up its own, also for an agent a launcher passes to `chat()`: when it is the
 agent's first workspace, works in the launch directory, has an `id` (the default `'local_workspace'`, not
 `id=None`) and isn't inside a wrapper of the agent's, [`/workspace bubblewrap`](#bubblewrap-workspace-bubblewrap) wraps
-it (under `--agent`, load its plugin with `-x workspace`). If it also leaves `authority` at its default, your [trust
-answer](#folder-trust) sets its authority and Pax lowers the same untrusted paths (vendored code, submodules,
-`workspace.untrusted_paths`), beneath any `path_authority=` entry you set; an `authority=` below `'operator'` is
-kept as you wrote it, with neither. Its commands get only `PATH`, `HOME`, the locale and the `env=` you pass, never
+it (under `--agent`, load its plugin with `-x workspace`). If its `authority` also leaves the working directory (`'.'`)
+at `'operator'`, your [trust answer](#folder-trust) sets that level and Pax lowers the same untrusted paths (vendored
+code, submodules, `workspace.untrusted_paths`), beneath any path you set in an `authority` mapping; a working
+directory below `'operator'` is kept as you wrote it, with neither. Its commands get only `PATH`, `HOME`, the locale and the `env=` you pass, never
 Pax's own environment. An agent that already declared `LocalWorkspace('.')` now loses `'operator'` authority for
 its files in a folder you haven't trusted. `LocalWorkspace('.')` pins its root when Pax imports the agent, so
 `--resume` moves the session but not the agent's tools, which stay in the launch directory, also when a resumed
@@ -5632,7 +5759,8 @@ and the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.
 ancestors are read, plus a subdirectory's as the agent works there. A capability you pass that
 supplies a workspace, such as a sandbox, takes its place, and a run's own
 `workspace=` replaces it for that run. Commands get this process's environment
-minus LLM provider API keys. Model names resolve as in `pax`, the agent's own
+minus LLM provider API keys and any variables a `PAX_DOTENV_VARS` it inherits names
+(see [Environment variables](#environment-variables)). Model names resolve as in `pax`, the agent's own
 and any a run passes, so `openai-codex:` and `github-copilot:` use the sign-ins
 saved with `/login`. Pax's per-model defaults apply too, such as prompt
 caching. Without `model`, every run must pass one.
@@ -5704,7 +5832,8 @@ What it serves:
 - **Saved settings**: `model`, `run.request_limit`, `run.instructions`, `accounts.pool`,
   `acp.sub_agents`, `repo_context.*`, `run.decision_model`, saved `/model settings`, and `chain:`
   fallback chains apply. `run.permissions` (always `read-only`), `run.code_mode`,
-  `run.speculative_code_mode`, `run.tool_retries`, `display.*`, `input.*`, and `sessions.*` do not.
+  `run.speculative_code_mode`, `run.tool_retries`, `run.interrupt_note`, `display.*`, `input.*`, and
+  `sessions.*` do not.
 - **Plugins follow `pax plugins` for capabilities and model providers**: saved declarations, drop-in
   plugins, and `-x` / `--plugin` launches load per ACP session with `host.directory` set to the
   folder the client opened (`session.cwd`). Their `get_capabilities()` and `get_model_providers()`
@@ -5802,7 +5931,9 @@ turn). Native `agent.run` drives the loop through tools to completion. Successfu
 `result.all_messages()`; cancelled turns retain the prompt and messages captured by Pydantic AI,
 including interrupted responses and tool results. A failed turn is retained the same way once the
 model has answered, so the next prompt does not re-run tools that already finished; one that
-fails before that leaves the previous history intact. Drop a retained turn that keeps failing with
+fails before that leaves the previous history intact. A tool call a failed or cancelled turn left
+running gets a result saying its outcome is unknown and never runs again; `session.unknown_outcome_calls`
+names those tools until the next prompt. Drop a retained turn that keeps failing with
 `session.replace_messages(...)`.
 External tool side effects may already have occurred. History is in memory
 only. Structured outputs are supported and displayed after completion.

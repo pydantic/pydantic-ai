@@ -10,7 +10,8 @@ from pydantic_ai.tools import GenerateToolJsonSchema
 def test_trusted_arguments_keep_file_url_force_download():
     """Arguments the application supplies, like a durable capability operation's, keep a file's `force_download`.
 
-    A unit test: only function tool arguments, which the model chooses, reset it, which `test_tools.py` covers.
+    A unit test: only what the model chooses, such as function tool arguments and output values, resets it,
+    which `test_tools.py`, `test_agent_output_schemas.py` and `test_capability_output_hooks.py` cover.
     """
 
     def show(image: ImageUrl, caption: str) -> str: ...  # pragma: no cover

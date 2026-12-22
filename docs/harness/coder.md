@@ -170,8 +170,8 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    it out when the agent already binds its own `RepoContext`, so the
    instruction files are not loaded twice.
    `Coder`'s guidance keeps its sentences about instruction files at every workspace authority. When the workspace's
-   authority keeps instruction files out of the instructions (below `'operator'`, or with a `path_authority` zone at
-   another level), a note follows the guidance saying so, as the block `capability:coder_instructions:instruction_files`.
+   authority keeps instruction files out of the instructions (below `'operator'`, or with an `authority` mapping entry
+   at another level), a note follows the guidance saying so, as the block `capability:coder_instructions:instruction_files`.
    A change of authority between runs of one conversation appends the new note, or its withdrawal, to the history as an
    `InstructionDeltaPart` instead of rewriting the instructions. [`RepoContext`](repo-context.md) describes which files
    each authority loads.
@@ -298,8 +298,8 @@ were already unrestricted.
 them immediately. Both end with a PID, an absolute output log path, and an absolute JSON status path (inside the workspace) whose
 `exit_code` is `null` while the command runs; foreground puts the last 16,000 bytes of output before them. Commands outlive the agent run, so servers keep running; there
 is no completion notification or automatic wake-up after a final response. The Shell page covers the
-supervisor, cleanup, and the `CommandStartedEvent`, `CommandOutputEvent`, and `CommandFinishedEvent` progress
-events a UI can subscribe to.
+supervisor, cleanup, and the `CommandStartedEvent`, `CommandOutputEvent`, `CommandProgressEvent`, and
+`CommandFinishedEvent` progress events a UI can subscribe to.
 
 The default instructions tell the agent to finish long-running work before replying, polling until it is done or
 blocked. Servers the task needs may keep running; it stops the rest. Commands get only the environment

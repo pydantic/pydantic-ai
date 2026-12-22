@@ -93,8 +93,8 @@ def _pop_env(name: str, legacy: str) -> str | None:
     return value if value is not None else fallback
 
 
-def _list_live_sessions() -> None:
-    from pydantic_ai_pax.runtime.live_registry import ControlProtocolError, listing
+def _list_live_sessions(*, as_json: bool = False) -> None:
+    from pydantic_ai_pax.runtime.live_registry import ControlProtocolError, SessionsStatus, SessionStatusEntry, listing
     from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
     if sys.platform == 'win32':
@@ -103,6 +103,9 @@ def _list_live_sessions() -> None:
         sessions = [session for record in asyncio.run(listing()) for session in record.sessions]
     except (ControlProtocolError, OSError) as exc:
         raise SystemExit(terminal_text(str(exc), keep='')) from exc
+    if as_json:
+        print(SessionsStatus(sessions=[SessionStatusEntry.from_live(entry) for entry in sessions]).dump_json())
+        return
     prefixes = _unique_prefixes({session.id for session in sessions})
     if sessions:
         print('ID\tName\tStatus\tTitle\tWorkspace')
@@ -393,10 +396,10 @@ def run(*, splash: Splash | None = None) -> None:
             _prune_sessions(args.arguments[1:], settings=args.database)
         elif args.arguments[:1] == ['compact']:
             _compact_sessions(args.arguments[1:], settings=args.database)
-        elif args.arguments:
+        elif args.arguments[:1] == ['send']:
             _send_to_live_session(args.arguments[1:])
         else:
-            _list_live_sessions()
+            _list_live_sessions(as_json=args.arguments == ['--json'])
         return
     _launch(args, parser, splash)
 
@@ -805,6 +808,7 @@ def _relaunch(
         new_session_id=relaunch.new_session_id,
         launch_plugins=relaunch.launch_plugins,
         relaunch_only=args.agent is not None and relaunch.only_plugins is not None,
+        model=relaunch.model,
     )
     _remember_worktree(_hand_over_workspace(relaunch.workspace, launched))
     if launch_folder not in (None, str(Path.cwd().resolve())):
@@ -1088,6 +1092,7 @@ def relaunch_argv(
     new_session_id: str | None = None,
     launch_plugins: 'Sequence[str]' = (),
     relaunch_only: bool = False,
+    model: str | None = None,
 ) -> list[str]:
     """The launch options to restart with after `/update`, resuming `session_id` instead of any `--resume`.
 
@@ -1096,6 +1101,8 @@ def relaunch_argv(
     read from the process rather than `args.plugin`, so one disabled or removed meanwhile stays off.
     `relaunch_only` adds `--relaunch-only` to an `--agent -x` launch, the one way it takes the handed-over
     `PAX_RELAUNCH_ONLY`, so an ambient one from `.env` never widens a fresh `--agent` launch.
+    `model` replaces the launch's `--model` flag with the model the session switched to, and only when the
+    launch passed `--model`.
     """
     argv = [executable]
     if args.web:
@@ -1109,7 +1116,7 @@ def relaunch_argv(
     if args.agent is not None:
         argv += ['--agent', args.agent]
     if args.model is not None:
-        argv += ['--model', args.model]
+        argv += ['--model', model or args.model]
     if args.request_limit is not None:
         argv += ['--request-limit', str(args.request_limit)]
     for name in launch_plugins:
@@ -1214,7 +1221,7 @@ _LOGIN_ALONE = (
     ' --database: it signs in and exits'
 )
 _SESSIONS_ALONE = (
-    '`sessions` takes only `send`, or `prune` or `compact` with `--database`, and no chat or settings options'
+    '`sessions` takes only `--json`, `send`, or `prune` or `compact` with `--database`, and no chat or settings options'
 )
 _UPDATE_ALONE = (
     '--update cannot be combined with config, plugins, sessions, --prompt, --web, --resume, --continue, '
@@ -1248,7 +1255,9 @@ def _refusals(args: argparse.Namespace) -> 'list[tuple[bool, Sequence[str], str]
         ),
         (args.stock, ('plugin',), '--plugin cannot be combined with --stock'),
         (
-            args.command == 'sessions' and args.arguments[:1] not in ([], ['send'], ['prune'], ['compact']),
+            args.command == 'sessions'
+            and args.arguments not in ([], ['--json'])
+            and args.arguments[:1] not in (['send'], ['prune'], ['compact']),
             (),
             _SESSIONS_ALONE,
         ),

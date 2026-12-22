@@ -32,6 +32,7 @@ from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
+    ContentFilterError,
     ModelRetry,
     RunCancelled,
     SkipModelRequest,
@@ -41,7 +42,7 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
-from pydantic_ai.framing import register_tag, wrap
+from pydantic_ai.framing import close_tag, open_tag, register_tag
 from pydantic_ai.in_flight import InFlightRegistry
 from pydantic_ai.messages import (
     Authority,
@@ -119,6 +120,7 @@ from pydantic_ai_harness.sub_agents._deferred import (
     deferral_metadata,
     resume_state,
 )
+from pydantic_ai_harness.sub_agents._errors import format_classified_error
 from pydantic_ai_harness.sub_agents._events import (
     AgentCreatedEvent,
     DelegationFinishedEvent,
@@ -153,7 +155,9 @@ from pydantic_ai_harness.sub_agents._tasks import (
     DelegationSnapshot,
     DelegationTask,
     DelegationTasks,
+    dispatched_from,
     preview,
+    reject_acceptance_receipt,
     run_owned,
 )
 
@@ -578,6 +582,8 @@ class _Ended:
     """Set when `output` is raised to the parent as a `ModelRetry` rather than returned."""
     deferral: dict[str, Any] | None = None
     """Set when the child's deferred tool calls go to the parent's caller: the metadata of the `ApprovalRequired` raised."""
+    error_summary: str | None = None
+    """Framework-authored one-line summary for a classified model/provider error, or `None`."""
 
     def result(self) -> str:
         """The output, raised as a `ModelRetry` when `cause` is set, or as `ApprovalRequired` when `deferral` is."""
@@ -762,11 +768,12 @@ def _task_line(owner: DelegationTasks, record: DelegationTask) -> str:
     return line
 
 
-def _snapshot_text(snapshot: DelegationSnapshot, *, background: bool) -> str:
+def _snapshot_text(snapshot: DelegationSnapshot, *, background: bool, error: str | None = None) -> str:
     task, elapsed = f'Task {snapshot.task_id} ({snapshot.agent_name})', f'{snapshot.elapsed_seconds:.0f}s'
     if snapshot.status != 'running':
         result = 'Its report is delivered separately.' if background else 'Its result went to the call that started it.'
-        return f'{task} finished ({snapshot.outcome}) after {elapsed}. {result}'
+        header = f'{task} finished ({snapshot.outcome}) after {elapsed}. {result}'
+        return f'{header}\n{error}' if error else header
     if snapshot.usage is None:
         lines = [
             f'{task} has been running for {elapsed}. No activity is visible: '
@@ -1126,6 +1133,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """
         self._check_child_workflow(ctx)
         owner = DelegationTasks.current()
+        reject_acceptance_receipt(task, has_task_control=self._task_control is not None, owner=owner)
         if owner is not None:
             agent_name = owner.aliases.get(agent_name, agent_name)
         elif background or resume is not None:
@@ -1175,20 +1183,21 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 )
                 return ended.result()
 
-            return await owner.delegate(
-                agent_name=agent_name,
-                prompt=task,
-                conversation_id=ctx.conversation_id or ctx.run_id or '',
-                model=key,
-                background=background,
-                resume=resume,
-                run=run,
-                backgroundable=_backgroundable(workspace),
-                resumable=sub_agent.resumable,
-                working_directory=directory,
-                in_flight=in_flight,
-                task_authority=sub_agent.task_authority,
-            )
+            with dispatched_from(ctx):
+                return await owner.delegate(
+                    agent_name=agent_name,
+                    prompt=task,
+                    conversation_id=ctx.conversation_id or ctx.run_id or '',
+                    model=key,
+                    background=background,
+                    resume=resume,
+                    run=run,
+                    backgroundable=_backgroundable(workspace),
+                    resumable=sub_agent.resumable,
+                    working_directory=directory,
+                    in_flight=in_flight,
+                    task_authority=sub_agent.task_authority,
+                )
         ended = await self._delegate_recorded(ctx, agent_name, task, key)
         if ended is not None:
             # The unit's context may carry no tracer, so the outcome is recorded from here too, without the model,
@@ -1453,21 +1462,22 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             if after is not None and not background and backgroundable:
                 group.start_soon(self._background_after, ctx, owner, task_id, after)
             try:
-                output = await owner.delegate(
-                    agent_name=agent_name,
-                    prompt=start.prompt,
-                    conversation_id=conversation_id,
-                    model=key,
-                    background=background,
-                    resume=resume,
-                    run=run,
-                    backgroundable=backgroundable,
-                    task_id=task_id,
-                    resumable=resumable,
-                    working_directory=directory,
-                    in_flight=in_flight,
-                    task_authority=start.steering_authority,
-                )
+                with dispatched_from(ctx):
+                    output = await owner.delegate(
+                        agent_name=agent_name,
+                        prompt=start.prompt,
+                        conversation_id=conversation_id,
+                        model=key,
+                        background=background,
+                        resume=resume,
+                        run=run,
+                        backgroundable=backgroundable,
+                        task_id=task_id,
+                        resumable=resumable,
+                        working_directory=directory,
+                        in_flight=in_flight,
+                        task_authority=start.steering_authority,
+                    )
                 # Read before leaving the group yields: a task that never yields, like one replayed from a durable
                 # journal, would otherwise settle first and skip the announcement its original run made.
                 backgrounded = background and owner.records[task_id].status == 'running'
@@ -1667,7 +1677,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """
         owner = self._owner()
         record = self._visible(ctx, owner, task_id)
-        return _snapshot_text(owner.snapshot(record.id), background=record.background)
+        error = record.output if record.status != 'running' and record.outcome == 'failed' and record.output else None
+        return _snapshot_text(owner.snapshot(record.id), background=record.background, error=error)
 
     async def message_task(self, ctx: RunContext[AgentDepsT], task_id: str, message: str) -> object:
         """Send a message to a task you started, to steer it.
@@ -1963,16 +1974,18 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             _record_ended(
                 telemetry, agent_name=agent_name, record=record, outcome=outcome, model=model, annotate_only=in_unit
             )
+            output, error_summary = _failure_output(exc, model=model, record=record)
             if owner is not None:
                 with anyio.move_on_after(5, shield=True):
                     await emit(
                         DelegationFinishedEvent(
                             agent_name=agent_name,
                             outcome=outcome,
-                            output=str(exc),
+                            output=output,
                             truncated=False,
                             usage=child_usage,
                             duration_ms=_elapsed_ms(started),
+                            error_summary=error_summary,
                         )
                     )
             raise
@@ -1986,6 +1999,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         )
         if record is not None:
             record.outcome = ended.outcome
+            record.error_summary = ended.error_summary
         if emits:
             text, truncated = bounded_text(ended.output)
             await emit(
@@ -1996,6 +2010,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     truncated=truncated,
                     usage=child_usage,
                     duration_ms=_elapsed_ms(started),
+                    error_summary=ended.error_summary,
                 )
             )
         return ended
@@ -2258,12 +2273,21 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         self, agent_name: str, sub_agent: SubAgent[AgentDepsT], exc: ModelRetry | UnexpectedModelBehavior
     ) -> _Ended:
         """Return a child's soft model error to the parent, or raise it as a retry, per `on_model_error`."""
-        failure = f'Sub-agent {agent_name!r} failed: {exc}'
+        error_summary: str | None = None
+        if isinstance(exc, ContentFilterError):
+            formatted, error_summary = format_classified_error(exc)
+            failure = f'Sub-agent {agent_name!r} failed: {formatted}'
+        else:
+            failure = f'Sub-agent {agent_name!r} failed: {exc}'
         if sub_agent.on_model_error == 'return':
-            return _Ended(outcome='failed', output=f'{failure}\n\n{self._steer(sub_agent.on_failure, _RECOVERABLE)}')
+            return _Ended(
+                outcome='failed',
+                output=f'{failure}\n\n{self._steer(sub_agent.on_failure, _RECOVERABLE)}',
+                error_summary=error_summary,
+            )
         if sub_agent.on_model_error is None and sub_agent.on_failure is not None:
-            return _Ended(outcome='failed', output=sub_agent.on_failure)
-        return _Ended(outcome='failed', output=failure, cause=exc)
+            return _Ended(outcome='failed', output=sub_agent.on_failure, error_summary=error_summary)
+        return _Ended(outcome='failed', output=failure, cause=exc, error_summary=error_summary)
 
     def _crash_outcome(self, agent_name: str, sub_agent: SubAgent[AgentDepsT], exc: Exception) -> _Ended:
         """Contain an unexpected child crash, or let it abort the parent."""
@@ -2294,7 +2318,9 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """For a child stopped by its timeout or own usage budget: the steering message, plus its last text when kept."""
         output = self._steer(sub_agent.on_failure, f'{reason} {_RECOVERABLE}')
         if sub_agent.keep_partial_output and (text := _last_text(messages, output_tools)):
-            output = f'{output}\n\n{wrap(_PARTIAL_OUTPUT_TAG, text)}'
+            # The child's text as it wrote it: a frame-like tag in it isn't escaped, and core notes text in a tool
+            # return that looks like one of its frames.
+            output = f'{output}\n\n{open_tag(_PARTIAL_OUTPUT_TAG)}{text}{close_tag(_PARTIAL_OUTPUT_TAG)}'
         return _Ended(outcome=outcome, output=output)
 
     @staticmethod
@@ -2303,6 +2329,19 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         if on_failure is not None:
             return on_failure
         return default
+
+
+def _failure_output(exc: BaseException, *, model: str | None, record: DelegationTask | None) -> tuple[str, str | None]:
+    """A failed delegation's event output and classified summary, saving a classified failure on its task record.
+
+    The record and the event then name the same model. An unclassified failure keeps `str(exc)` as the event output.
+    """
+    output, error_summary = format_classified_error(exc, model_name=model)
+    if error_summary is None:
+        return str(exc), None
+    if record is not None:
+        record.output, record.error_summary = output, error_summary
+    return output, error_summary
 
 
 def _answered_by(
@@ -2487,7 +2526,7 @@ async def _with_parent_authority(parent: Workspace, workspace: Workspace, direct
 
     - the lowest level the parent gives any path at or under `directory`, as
       [`lowest_authority_under`][pydantic_ai.workspaces.lowest_authority_under] finds it: a directory outside the
-      parent's working directory is at `'none'`, as the parent gives it, unless a `path_authority` entry contains it;
+      parent's working directory is at `'none'`, as the parent gives it, unless an `authority` mapping entry contains it;
     - the parent's own level, which a capability reading above the delegate's directory, such as `RepoContext`'s
       walk-up, gives the ancestors the parent doesn't list.
 
@@ -2498,7 +2537,7 @@ async def _with_parent_authority(parent: Workspace, workspace: Workspace, direct
         # A parent without a workspace has no files whose levels the delegate could raise.
         return workspace
     levels = {await lowest_authority_under(parent, directory), parent.authority}
-    # Both are needed: a `path_authority` entry can give `directory` more than the workspace's own level. The order
+    # Both are needed: an `authority` mapping entry can give `directory` more than the workspace's own level. The order
     # is core's (`'none'` < `'user'` < `'operator'`, as `lowest_authority` in
     # `pydantic_ai.workspaces._authority_paths` keeps it).
     lowest: Authority = 'none' if 'none' in levels else 'user' if 'user' in levels else 'operator'

@@ -18,22 +18,23 @@ from pydantic_ai.function_signature import FunctionSignature
 from pydantic_ai.messages import ToolCallPart, ToolReturn, ToolReturnContent, ToolReturnPart
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
-from pydantic_ai.toolsets._mcp_bridge import fold_bridged_tools
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
+from pydantic_ai.workspaces import UnavailableWorkspace, WorkspaceBackend
 from pydantic_ai_harness._code_tools import (
     BLOCKED_CALL_REFUSAL,
     RunEndingError,
+    can_be_sandboxed,
     contains_multimodal,
     from_native_capability,
     partition_callable_tools,
     record_nested_call,
     run_nested_call,
-    sandboxable,
     schema_arg_names,
     signatures_and_conflicts,
     strictest_ui_visibility,
 )
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
+from pydantic_ai_harness._workspace import HOST_PROVIDERS, confines_commands, innermost_backend, is_unattached
 from pydantic_ai_harness.guardrails._exceptions import GuardrailError
 from pydantic_ai_harness.ipython_code_mode._kernel import CellResult, IPythonKernel
 
@@ -196,6 +197,14 @@ class _Cell:
         )
 
 
+def _unavailable_reason(backend: WorkspaceBackend) -> str:
+    """The refusal reason for an unattached workspace's backend, as a sentence."""
+    reason = backend.reason.strip() if isinstance(backend, UnavailableWorkspace) else ''
+    if not reason:
+        return 'The workspace reports no environment.'
+    return reason if reason.endswith(('.', '?', '!')) else f'{reason}.'
+
+
 @dataclass
 class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
     """Implementation toolset for the `IPythonCodeMode` capability.
@@ -234,11 +243,58 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
         Refuses durable execution here, before any code runs: an engine replays a workflow's code on
         recovery, and a kernel's state can't be rebuilt that way. `IPythonCodeMode` is refused earlier,
         when its agent is built or its run starts; this covers the toolset used without the capability.
+        Also refuses a workspace the host kernel cannot run in, before any code runs: a read-only one (the
+        kernel could write here even though the workspace is read-only), a bubblewrapped one (the kernel would
+        run on the host outside bubblewrap, including one wrapped around no workspace at all), an explicit
+        `UnavailableWorkspace` or one reporting no environment (a deliberate refusal of workspace access,
+        refused with its reason), one attached with no ref yet, and one whose ref names a provider other than
+        this machine (under a sandbox workspace the model's code would run on the host, outside the sandbox).
+        A run with no workspace at all, whose workspace is core's placeholder, is left alone. The workspace is
+        selected before toolset `for_run`, including one only a capability `for_run` returns, and a deferred
+        instance's wrapper `for_run` runs at run start. A realtime session whose agent has a workspace
+        capability or runs under `override(workspace=...)` carries an explicit `UnavailableWorkspace` and is
+        refused here too.
         """
         if (durability := ctx.durability).active:
             raise UserError(
                 f"`IPythonCodeModeToolset` does not support durable execution with {durability.name}: a kernel's "
                 f'state cannot be replayed. Use it on an agent that runs outside the {durability.container_noun}.'
+            )
+        workspace = ctx.workspace
+        if workspace.read_only:
+            raise UserError(
+                '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with a read-only workspace: '
+                'the kernel could write here even though the workspace is read-only. Use it with a writable '
+                'local workspace or no workspace.'
+            )
+        if confines_commands(workspace):
+            raise UserError(
+                '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with a bubblewrapped workspace: '
+                'the kernel would run on the host outside bubblewrap. Use it with a local, writable workspace or no '
+                'workspace, or use `CodeMode` to run code in a sandbox.'
+            )
+        if not workspace.attached:
+            if not is_unattached(workspace):
+                reason = _unavailable_reason(innermost_backend(workspace))
+                raise UserError(
+                    f'`IPythonCodeMode` runs its kernel on this machine, so it cannot run with this workspace. {reason} '
+                    'Use `CodeMode` to run code in a sandbox instead.'
+                )
+        elif workspace.ref is None:
+            backend_type = type(innermost_backend(workspace)).__name__
+            raise UserError(
+                "`IPythonCodeMode` runs its kernel on this machine, so it cannot run with a workspace that isn't "
+                f"this machine's own folder yet: its backend, `{backend_type}`, has no ref until its environment "
+                "is created, such as a container or remote sandbox. The model's code would run on the host, outside "
+                'that workspace. Use it with a local, writable workspace or no workspace, or use `CodeMode` to run '
+                'code in a sandbox.'
+            )
+        elif workspace.ref.provider not in HOST_PROVIDERS:
+            ref = workspace.ref
+            raise UserError(
+                f'`IPythonCodeMode` runs its kernel on this machine, so it cannot run with the `{ref.provider}:{ref.id}` workspace: '
+                "the model's code would run on the host, outside that workspace. Use it with a local, writable "
+                'workspace or no workspace, or use `CodeMode` to run code in a sandbox.'
             )
         return replace(self, wrapped=await self.wrapped.for_run(ctx))
 
@@ -273,15 +329,13 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         """Return the `run_code` tool plus the tools that stay native."""
-        # A lowered MCP server's tools are offered as its bridge, which stays native, so no server definition is
-        # listed in `run_code`'s description, and an approval wrapper outside this one handles the server's tools.
-        wrapped_tools = fold_bridged_tools(await self.wrapped.get_tools(ctx), folded_by=self)
+        wrapped_tools = await self.wrapped.get_tools(ctx)
         in_kernel: dict[str, ToolsetTool[AgentDepsT]] = {}
         native: dict[str, ToolsetTool[AgentDepsT]] = {}
         for name, tool in wrapped_tools.items():
             tool_def = tool.tool_def
             if (
-                sandboxable(tool)
+                can_be_sandboxed(tool_def)
                 and ctx.is_tool_available(tool_def)
                 and not from_native_capability(ctx, tool_def, self.native_capabilities)
                 and await matches_tool_selector(self.tool_selector, ctx, tool_def)
@@ -296,11 +350,8 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
         callable_defs, sanitized_to_original = partition_callable_tools(
             in_kernel, owner='IPythonCodeMode', reserved_name=RUN_CODE_TOOL_NAME
         )
-        capability_id = (
-            None
-            if self.capability is None
-            else next((run_id for run_id, cap in ctx.capabilities.items() if cap is self.capability), None)
-        )
+        # The framework runs a capability's wrapper toolset as the capability's own code.
+        capability_id = None if self.capability is None else ctx.attributed_capability_id
         result: dict[str, ToolsetTool[AgentDepsT]] = dict(native)
         result[RUN_CODE_TOOL_NAME] = _RunCodeTool(
             toolset=self,

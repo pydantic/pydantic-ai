@@ -166,7 +166,11 @@ class TestModelRouter:
                                 content='lookup result',
                                 tool_call_id='call-1',
                                 timestamp=IsDatetime(),
-                            )
+                            ),
+                            UserPromptPart(
+                                content='<system>The following tool(s) are no longer available: `lookup`</system>',
+                                timestamp=IsDatetime(),
+                            ),
                         ],
                         timestamp=IsDatetime(),
                         instructions='Which model should take the next step of this conversation?',
@@ -273,7 +277,8 @@ class TestModelRouter:
         assert len(received) == 1, 'the bootstrap selection, which sees the pending response, does not route'
         last = received[0][-1]
         assert isinstance(last, ModelRequest)
-        assert [type(part) for part in last.parts] == [ToolReturnPart]
+        # The router agent has none of the parent's tools, so it's also told `delete_file` is no longer available.
+        assert [type(part) for part in last.parts] == [ToolReturnPart, UserPromptPart]
 
     async def test_reserves_a_request_for_the_pending_parent_call(self) -> None:
         router = _router(_router_model('fast'))

@@ -2,8 +2,8 @@
 
 These are offline tests with `FunctionModel` rather than recorded requests to providers: which errors are retried,
 how long the agent waits between attempts and what each attempt records doesn't depend on the provider, and a
-scripted model can fail on cue with the normalized errors every model raises. The waits are recorded through
-`Agent.using_sleep` rather than slept.
+scripted model can fail on cue with the normalized errors every model raises. Custom waits are recorded through
+`Agent.using_sleep` rather than slept; the tests that exercise the default sleep intercept `anyio.sleep` instead.
 """
 
 from __future__ import annotations
@@ -11,13 +11,13 @@ from __future__ import annotations
 import inspect
 import warnings
 from collections.abc import AsyncIterator, Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import anyio
 import pytest
 
-from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart, _agent_graph
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     TRANSIENT_MODEL_ERRORS,
@@ -99,6 +99,17 @@ def _recorded_sleeps() -> Generator[list[float]]:
         yield delays
 
 
+@pytest.fixture
+def stock_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    delays: list[float] = []
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr(anyio, 'sleep', sleep)
+    return delays
+
+
 def _kinds(attempts: Sequence[ModelRequestAttempt] | None) -> list[tuple[str, str, str | None, float | None]]:
     return [(a.model_name, a.kind, (a.error or '').split(':')[0] or None, a.retry_after) for a in attempts or []]
 
@@ -136,6 +147,24 @@ async def test_gives_up_after_max_attempts():
 
     assert answered == ['primary'] * 4
     assert len(delays) == 3
+
+
+@pytest.mark.parametrize('custom_sleep', [False, True], ids=['default sleep', 'custom sleep'])
+async def test_only_skips_default_sleep_at_the_graph_attempt_limit(
+    monkeypatch: pytest.MonkeyPatch, stock_sleeps: list[float], custom_sleep: bool
+):
+    monkeypatch.setattr(_agent_graph, 'MAX_MODEL_REQUEST_ATTEMPTS', 3)
+    answered: list[str] = []
+    primary = _flaky('primary', [ModelOverloadedError('primary', 'overloaded', retry_after=1)] * 2, answered)
+    fallback = _flaky('fallback', [ModelOverloadedError('fallback', 'overloaded', retry_after=1)], answered)
+    agent = Agent(primary, capabilities=[ModelFallback(fallback), RetryOnModelErrors(max_attempts=2)])
+
+    sleep = _recorded_sleeps() if custom_sleep else nullcontext(stock_sleeps)
+    with sleep as delays, pytest.raises(UserError, match='maximum of 3 times'):
+        await agent.run('x')
+
+    assert answered == ['primary', 'primary', 'fallback']
+    assert delays == ([1, 1] if custom_sleep else [1])
 
 
 async def test_counts_attempts_at_a_wrapped_model():
@@ -793,6 +822,27 @@ async def test_retries_a_rejected_response():
     )
     # The rejected response was billed, so it counts towards the run's usage.
     assert (result.usage.input_tokens, result.usage.output_tokens, result.usage.requests) == (20, 10, 1)
+
+
+async def test_does_not_wait_after_rejecting_the_last_graph_attempt(
+    monkeypatch: pytest.MonkeyPatch, stock_sleeps: list[float]
+):
+    monkeypatch.setattr(_agent_graph, 'MAX_MODEL_REQUEST_ATTEMPTS', 3)
+    answered: list[str] = []
+    agent = Agent(
+        _answers('primary', ['nope', 'nope'], answered),
+        capabilities=[
+            ModelFallback(_answers('fallback', ['nope'], answered), fallback_on=_is_refusal),
+            RetryOnModelErrors(retry_on=_is_refusal, max_attempts=2, max_delay=1),
+        ],
+    )
+
+    with pytest.raises(UserError, match='maximum of 3 times'):
+        await agent.run('x')
+
+    assert answered == ['primary', 'primary', 'fallback']
+    assert len(stock_sleeps) == 1
+    assert 0.5 <= stock_sleeps[0] <= 1
 
 
 async def test_accepts_the_last_rejected_response():

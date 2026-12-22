@@ -264,7 +264,7 @@ VideoUrl(url='https://example.com/video.mp4', force_download=True)
 DocumentUrl(url='https://example.com/doc.pdf', force_download=True)
 ```
 
-When Pydantic AI downloads a file, it sends the `media_type` you passed if it differs from the one the URL's extension implies. Otherwise it uses the server's `Content-Type`, falling back to the URL's extension when the header is missing or generic (`application/octet-stream` or `binary/octet-stream`). Pass `media_type` explicitly for URLs without an extension, or for servers that report the wrong type:
+When Pydantic AI downloads a file, it sends the `media_type` you passed if it differs from the one the URL's extension implies. Otherwise it uses the server's `Content-Type`, falling back to the URL's extension when the header is missing or generic (`application/octet-stream` or `binary/octet-stream`). Unless you pass such a `media_type`, [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel] labels a downloaded image from its bytes, falling back to the URL's extension, and ignores the server's `Content-Type`, as [its docs](models/anthropic.md#image-input) describe. Pass `media_type` explicitly for URLs without an extension, or for servers that report the wrong type:
 
 ```py {title="explicit_media_type.py" lint="skip"}
 from pydantic_ai import ImageUrl
@@ -281,7 +281,7 @@ ImageUrl(url='https://example.com/receipt-123', media_type='image/png', force_do
 
     The [UI adapters](ui/overview.md) apply this sanitization automatically to client-submitted messages via [`UIAdapter.allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes], [`UIAdapter.allowed_file_url_force_download`][pydantic_ai.ui.UIAdapter.allowed_file_url_force_download] and [`UIAdapter.allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files], which also covers file URLs that name a file in the provider's storage. If you accept serialized `message_history` through a custom client API, use [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] before passing that history to the agent.
 
-    A [function tool](tools.md) argument typed as a file URL, at any depth, comes from the model like any other argument, so its `force_download` is reset to `False` when the arguments are validated. A tool that should download the file sets `force_download` on a file URL it builds in its body.
+    A [function tool](tools.md) argument, an [output function](output.md#output-functions) argument, or a [structured output](output.md#structured-output) value typed as a file URL, at any depth, comes from the model like any other value, so its `force_download` is reset to `False` when it is validated. A tool that should download the file sets `force_download` on a file URL it builds in its body.
 
 ### Blocked addresses
 

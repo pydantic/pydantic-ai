@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeAlias
 
 from pydantic_ai import ToolDefinition
-from pydantic_ai._tool_execution import NestedCallContent, NestedCallSegment
+from pydantic_ai._tool_execution import NestedCallSegment
 from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
 from pydantic_ai.computer_use import COMPUTER_KIND
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, UsageLimitExceeded, UserError
@@ -27,7 +27,6 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDenied, ToolUIVisibility
-from pydantic_ai.toolsets._mcp_bridge import bridge_tool_of
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness._plan_mode_kinds import EXIT_PLAN_MODE_KIND
@@ -77,8 +76,13 @@ def can_be_sandboxed(tool_def: ToolDefinition) -> bool:
     restricted. A local fallback (`unless_native`) has to stay native so `Model.prepare_request`
     can drop it when the provider supports the native tool; and a tool that is itself a code-execution sandbox (e.g.
     DynamicWorkflow's `run_workflow`) is a peer of `run_code`, not something to fold inside it, and neither is a tool
-    whose metadata sets `NATIVE_IN_CODE_MODE`, unless it also sets `FOLD_INTO_CODE_MODE`.
+    whose metadata sets `NATIVE_IN_CODE_MODE`, unless it also sets `FOLD_INTO_CODE_MODE`. A tool whose definition was
+    written below `'operator'` authority (`description_authority`) stays native too: `run_code`'s description is the
+    application's, and the text of such a definition never goes in it. The agent's gate tool offers it, and states its
+    catalog as data.
     """
+    if tool_def.description_authority != 'operator':
+        return False
     metadata = tool_def.metadata or {}
     model_facing = tool_def.annotations.model_facing if tool_def.annotations is not None else None
     if model_facing is None:
@@ -90,16 +94,6 @@ def can_be_sandboxed(tool_def: ToolDefinition) -> bool:
     if metadata.get(FOLD_INTO_CODE_MODE) is True:
         return True
     return metadata.get(NATIVE_IN_CODE_MODE) is not True and not is_code_execution_tool(tool_def)
-
-
-def sandboxable(tool: ToolsetTool[Any]) -> bool:
-    """Whether `tool` may go inside `run_code`: `can_be_sandboxed`, and not a lowered MCP server's bridge.
-
-    Code calls a sandboxed tool through the toolset its code mode wraps, so a wrapper outside the code mode (an
-    approval wrapper, say) wouldn't handle the server's tool a sandboxed bridge call runs. Kept native, the bridge is
-    dispatched by the run's tool manager, which sends the server call through every wrapper, as a native call goes.
-    """
-    return can_be_sandboxed(tool.tool_def) and bridge_tool_of(tool) is None
 
 
 def check_native_capabilities(classes: Sequence[object]) -> None:
@@ -334,21 +328,6 @@ def _failed_call_outcome(
     return NestedCallOutcome(error=exc, tool_kind=tool_kind)
 
 
-def segment_content(content: str | Sequence[UserContent]) -> str | list[UserContent]:
-    """`ToolReturn.content` as a list, keeping the capability each tool behind a `ToolBridge` call came from.
-
-    A `str` becomes a one-item list, as Code Mode has always stored a nested call's content.
-    """
-    if not isinstance(content, NestedCallContent):
-        return [content] if isinstance(content, str) else list(content)
-    if not content.matches_segments():
-        # Edited in place, as by a hook: `owned_segments()` holds the edit to every capability that contributed to it.
-        return content
-    return NestedCallContent(
-        [replace(segment, content=segment_content(segment.content)) for segment in content.segments]
-    )
-
-
 def record_nested_call(
     call_part: ToolCallPart,
     outcome: NestedCallOutcome,
@@ -386,9 +365,9 @@ def record_nested_call(
         )
     )
     # Like core, empty content sends the model nothing.
-    if outcome.user_content:
+    if content := outcome.user_content:
         user_content[tool_call_id] = NestedCallSegment(
-            capability_id=outcome.capability_id, content=segment_content(outcome.user_content)
+            capability_id=outcome.capability_id, content=[content] if isinstance(content, str) else list(content)
         )
 
 
