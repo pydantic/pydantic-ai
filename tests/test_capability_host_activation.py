@@ -18,7 +18,7 @@ from pydantic import JsonValue
 from pydantic_ai import Agent, CallToolsNode, ModelRequestNode, RetryModelRequest, RunContext
 from pydantic_ai.agent import AgentRun
 from pydantic_ai.capabilities import AbstractCapability, Capability, SelectModel
-from pydantic_ai.exceptions import CallDeferred, UserError
+from pydantic_ai.exceptions import CallDeferred, ModelRetry, UserError
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     ModelMessage,
@@ -275,6 +275,31 @@ async def test_a_load_queued_while_calls_run_refuses_the_calls_that_have_not_sta
     assert guard.seen == ['c3']
     assert [_states_rules(messages) for messages in model.seen] == [False, True, True]
     assert run.result is not None and run.result.output == 'Done.'
+
+
+async def test_a_nested_call_dispatched_raw_after_a_load_is_refused_with_the_raw_error() -> None:
+    """A sandboxed dispatcher's nested call, made after the application loaded a capability, gets the refusal raised."""
+    guard = _guard()
+    holder: dict[str, AgentRun[None, str]] = {}
+    model = Model([[_call('dispatch', 'c1')]])
+    agent = _agent(model, guard)
+
+    @agent.tool
+    async def dispatch(ctx: RunContext[None]) -> str:
+        """Dispatch a nested call, as code mode does."""
+        assert holder['run'].load_capability('guard') is True
+        with pytest.raises(ModelRetry) as exc_info:
+            await ctx.tool_manager.handle_call(_call('work', 'inner'), wrap_validation_errors=False)
+        return str(exc_info.value)
+
+    async with agent.iter('Hello') as run:
+        holder['run'] = run
+        async for _ in run:
+            pass
+
+    # Raised as is, for the dispatcher to surface, rather than turned into a retry of the outer call.
+    assert _returns(run.all_messages())['c1'] == _REFUSAL
+    assert guard.seen == []
 
 
 async def test_a_refused_call_does_not_use_up_the_tools_retries() -> None:
@@ -824,6 +849,27 @@ async def test_an_application_revocation_of_an_unload_a_hook_already_queued_stop
     ]
     # So the model's load of it is refused.
     assert "Capability 'guard' was unloaded and is no longer available" in str(_returns(run.all_messages())['c3'])
+
+
+async def test_an_application_unload_a_hook_already_queued_stays_reloadable_with_reloadable() -> None:
+    """With `reloadable=True`, the application takes over the hook's unload and leaves it reloadable."""
+    guard = _guard(model_loadable=True)
+    model = Model([[_call('work', 'c1')], [_call('work', 'c2')]])
+    async with _agent(model, guard, _HookChanges('guard', unload=True, step=2)).iter('Hello') as run:
+        assert run.load_capability('guard') is True
+        node = run.next_node
+        while not (isinstance(node, CallToolsNode) and len(model.seen) == 2):
+            assert not isinstance(node, End)
+            node = await run.next(node)
+        # Already queued, by the hook, as reloadable.
+        assert run.unload_capability('guard', reloadable=True) is False
+        async for _ in run:
+            pass
+
+    messages = run.all_messages()
+    assert [(record.unloaded, record.reloadable) for record in _records(messages)] == [([], None), (['guard'], True)]
+    # Recorded before the calls, as the application's own unload is.
+    assert _is_pause_record(messages[4])
 
 
 async def test_runs_without_application_changes_send_the_requests_of_a_run_without_the_capability() -> None:
