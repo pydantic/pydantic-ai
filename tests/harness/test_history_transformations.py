@@ -757,6 +757,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.models._convert_speech_parts',
             'pydantic_ai.models._drop_superseded_request_scoped_prompts',
             'pydantic_ai.models._without_answered_parts',
+            'pydantic_ai.models.Model._without_carried_thinking',
             'pydantic_ai.models._drop_request_scoped_prompts_no_user_message_clears',
             'pydantic_ai.models._move_request_scoped_prompts_to_tail',
             'pydantic_ai.models._wrap_non_leading_system_prompts',
@@ -797,8 +798,9 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         _PREPARE,
     ),
     'pydantic_ai._state_parts.drop_rewritten_state': (
-        "leaves replaced `on_change='rewrite'` statements out of the history a realtime session is seeded with; its "
-        'output goes to the session and never back into history'
+        "leaves replaced `on_change='rewrite'` statements out of the history a realtime session is seeded with, and "
+        'out of a history rendered as data for another model; its output goes to the session or the rendering and '
+        'never back into history'
     ),
     'pydantic_ai._state_parts.drop_state_a_hook_ended': (
         "leaves a rewrite key's replaced statements out of copies of the request a `before_model_request` hook built; "

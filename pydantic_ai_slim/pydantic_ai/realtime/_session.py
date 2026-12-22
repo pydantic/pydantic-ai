@@ -34,6 +34,7 @@ from opentelemetry.context import Context
 from typing_extensions import TypeAliasType
 
 from .. import _agent_graph, _instructions, _run_user, _system_prompt
+from .._capability_activation import activate_capabilities
 from .._capability_parts import render_capability_parts_for_live_channel
 from .._deferred import ToolApproved
 from .._deferred_capabilities import (
@@ -3216,6 +3217,10 @@ class RealtimeSession:
             self._run_context.loaded_capability_ids = step_ctx.loaded_capability_ids
             self._run_context.discovered_tool_names = step_ctx.discovered_tool_names
         self._tool_manager = await self._tool_manager.for_run_step(step_ctx)
+        # As the graph does after each step's `for_run_step`: a capability a per-step factory started returning is
+        # activated once its toolsets are entered, as the refresh above deactivated one it stopped returning.
+        if has_per_step_capabilities(step_ctx.capabilities.values()):
+            await activate_capabilities(step_ctx)
 
     async def _reveal_tools(
         self,

@@ -2453,6 +2453,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 which differs only for a corpus mixing capability-gated and standalone deferred tools.
                 Framework callers pass it.
         """
+        messages = self._without_carried_thinking(messages)
         authored_history = messages
         # Ahead of every pass that reads system prompts, so one below `'operator'` is an instruction part to them all,
         # except, in a conversation a capability holds with a model of its own, the system prompts it built.
@@ -3292,16 +3293,40 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """
         return []
 
+    def _without_carried_thinking(self, messages: list[ModelMessage]) -> list[ModelMessage]:
+        """`messages` without the reasoning [`drops_carried_thinking`][pydantic_ai.profiles.ModelProfile.drops_carried_thinking] leaves out."""
+        if not self.profile.get('drops_carried_thinking', False) or not any(
+            self._drops_thinking(m, p) for m in messages if isinstance(m, ModelResponse) for p in m.parts
+        ):
+            return messages
+        return [
+            replace(m, parts=[p for p in m.parts if not self._drops_thinking(m, p)])
+            if isinstance(m, ModelResponse)
+            else m
+            for m in messages
+        ]
+
+    def _drops_thinking(self, message: ModelResponse, part: ModelResponsePart) -> bool:
+        """Whether `part` is reasoning from a provider this model can't verify, which it would send as text."""
+        return (
+            isinstance(part, ThinkingPart)
+            and part.provider_name is not None
+            and self._renders_thinking_as_text(message, part)
+            and not self.accepts_stateless_artifacts(message, part)
+        )
+
+    def _renders_thinking_as_text(self, message: ModelResponse, part: ThinkingPart) -> bool:
+        """Whether this adapter writes `part` of `message` out as text, as it can't replay it natively."""
+        return bool(part.content) and not (part.signature and self.accepts_stateless_artifacts(message, part))
+
     def _carries_thinking_in_user_turn(self, message: ModelResponse, part: ThinkingPart) -> bool:
         """Whether this adapter replays `part` of `message` as an `<assistant_thinking>` frame in a user turn.
 
-        Reasoning a model can't replay natively is written out as text, and goes in a user turn where the profile
-        sets `mimics_assistant_message_formatting`; see `render_replayed_thinking`.
+        Reasoning written out as text goes in a user turn where the profile sets
+        `mimics_assistant_message_formatting`; see `render_replayed_thinking`.
         """
-        return (
-            bool(part.content)
-            and self.profile.get('mimics_assistant_message_formatting', False)
-            and not (part.signature and self.accepts_stateless_artifacts(message, part))
+        return self.profile.get('mimics_assistant_message_formatting', False) and self._renders_thinking_as_text(
+            message, part
         )
 
     def _hides_deferred_schemas(self, params: ModelRequestParameters | None) -> bool:
