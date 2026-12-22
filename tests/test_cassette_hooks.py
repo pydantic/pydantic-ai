@@ -193,6 +193,11 @@ def test_account_id_is_scrubbed_from_responses_only():
     request = before_record_request(_request(body=b'{"user_id":"pydantic-ai-test-user"}', **json_headers))
     assert request.body is not None
     assert json.loads(request.body) == {'user_id': 'pydantic-ai-test-user'}
+    fingerprint_response = before_record_response(
+        _response(body=b'{"system_fingerprint":"fp_synthetic"}', **json_headers)
+    )
+    assert fingerprint_response.body is not None
+    assert json.loads(fingerprint_response.body) == {'system_fingerprint': 'scrubbed'}
 
 
 @pytest.mark.parametrize(
