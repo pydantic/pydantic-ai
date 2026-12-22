@@ -5764,13 +5764,58 @@ def _register_reserved_and_ui_meta_tools(server: FastMCP[None]) -> None:
 
     @server.tool()
     async def deeply_nested_meta() -> FastMCPToolResult:
-        deep: dict[str, Any] = {}
-        cur = deep
-        for _ in range(195):
-            cur['a'] = {}
-            cur = cur['a']
+        def deep_dict() -> dict[str, Any]:
+            deep: dict[str, Any] = {}
+            cur = deep
+            for _ in range(195):
+                cur['a'] = {}
+                cur = cur['a']
+            return deep
+
         return FastMCPToolResult(
-            content=[McpTextContent(type='text', text='ok')], meta={'deep': deep, 'shallow': 'kept'}
+            content=[
+                McpTextContent(type='text', text='ok', _meta={'deep': deep_dict(), 'shallow': 'kept'}),
+                EmbeddedResource(
+                    type='resource',
+                    resource=TextResourceContents.model_validate(
+                        {
+                            'uri': 'resource://deep-assistant.txt',
+                            'text': 'assistant resource',
+                            'mimeType': 'text/plain',
+                            '_meta': {'deep': deep_dict(), 'shallow': 'inner'},
+                        }
+                    ),
+                    _meta={'outer': 'kept'},
+                ),
+                McpTextContent(
+                    type='text',
+                    text='user only',
+                    annotations=Annotations(audience=['user']),
+                    _meta={'deep': deep_dict()},
+                ),
+                EmbeddedResource(
+                    type='resource',
+                    resource=TextResourceContents.model_validate(
+                        {
+                            'uri': 'resource://deep-user.txt',
+                            'text': 'user resource',
+                            'mimeType': 'text/plain',
+                            '_meta': {'deep': deep_dict(), 'shallow': 'user-inner'},
+                        }
+                    ),
+                    annotations=Annotations(audience=['user']),
+                    _meta={'outer': 'user'},
+                ),
+                McpTextContent.model_validate(
+                    {
+                        'type': 'text',
+                        'text': 'extra user',
+                        'annotations': {'audience': ['user']},
+                        'deep_extra': deep_dict(),
+                    }
+                ),
+            ],
+            meta={'deep': deep_dict(), 'shallow': 'kept'},
         )
 
     @server.tool()
@@ -6279,7 +6324,7 @@ class TestMCPToolResultMetadata:
         assert parsed == MCPToolResultMetadata(user_content=(MCPUserContent(index=0, content='bare'),))
 
     async def test_deeply_nested_meta_is_dropped_and_history_reloads(self, meta_server: FastMCP[None]) -> None:
-        """Server `_meta` nested too deep is dropped, so saved history still reloads (regression vs main)."""
+        """Server `_meta` nested too deep for JSON validation is dropped, so saved history still reloads."""
 
         def model_func(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if len(messages) == 1:
@@ -6291,11 +6336,42 @@ class TestMCPToolResultMetadata:
         async with agent:
             result = await agent.run('Run it')
 
+        expected = MCPToolResultMetadata(
+            meta={'shallow': 'kept'},
+            content_meta=(
+                MCPContentMeta(index=0, assistant_index=0, type='text', meta={'shallow': 'kept'}),
+                MCPContentMeta(
+                    index=1,
+                    assistant_index=1,
+                    type='resource',
+                    meta={'outer': 'kept'},
+                    resource_meta={'shallow': 'inner'},
+                    uri='resource://deep-assistant.txt',
+                ),
+            ),
+            user_content=(
+                MCPUserContent(index=2, content='user only', annotations=ResourceAnnotations(audience=['user'])),
+                MCPUserContent(
+                    index=3,
+                    content=PaiEmbeddedResource(
+                        uri='resource://deep-user.txt',
+                        content='user resource',
+                        mime_type='text/plain',
+                        annotations=ResourceAnnotations(audience=['user']),
+                        metadata={'outer': 'user'},
+                        resource_metadata={'shallow': 'user-inner'},
+                    ),
+                    annotations=ResourceAnnotations(audience=['user']),
+                    meta={'outer': 'user'},
+                ),
+                MCPUserContent(index=4, content='extra user', annotations=ResourceAnnotations(audience=['user'])),
+            ),
+        )
         live_part = next(iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart))
-        assert get_mcp_tool_result_metadata(live_part) == MCPToolResultMetadata(meta={'shallow': 'kept'})
+        assert get_mcp_tool_result_metadata(live_part) == expected
         reloaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
         reloaded_part = next(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
-        assert get_mcp_tool_result_metadata(reloaded_part) == MCPToolResultMetadata(meta={'shallow': 'kept'})
+        assert get_mcp_tool_result_metadata(reloaded_part) == expected
 
     async def test_error_result_respects_audience_and_omits_meta(
         self, meta_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch

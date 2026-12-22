@@ -815,10 +815,10 @@ class MCPToolResultMetadata:
     """Typed MCP metadata and user-only content extracted from a tool return."""
 
     meta: dict[str, Any] | None = None
-    """Cleaned top-level `CallToolResult._meta` (excluding MCP-reserved prefixes and `'fastmcp'`)."""
+    """Cleaned top-level `CallToolResult._meta` (excluding MCP-reserved prefixes, `'fastmcp'`, and entries nested more than 100 levels deep)."""
 
     content_meta: tuple[MCPContentMeta, ...] = ()
-    """Per-block `_meta` for assistant-visible content blocks that carried `_meta`."""
+    """Per-block `_meta` for assistant-visible content blocks that carried `_meta` kept after the depth bound (entries nested more than 100 levels deep are dropped)."""
 
     user_content: tuple[MCPUserContent, ...] = ()
     """Content blocks restricted to `annotations.audience == ['user']`, excluded from model prompts."""
@@ -2786,12 +2786,15 @@ def _meta_depth_exceeds(value: Any, limit: int) -> bool:
     stack: list[tuple[Any, int]] = [(value, 0)]
     while stack:
         current, depth = stack.pop()
-        if isinstance(current, (dict, list)):
-            if depth >= limit:
-                return True
-            container = cast('dict[Any, Any] | list[Any]', current)
-            children = container.values() if isinstance(container, dict) else container
-            stack.extend((child, depth + 1) for child in children)
+        if _utils.is_str_dict(current):
+            children = list(current.values())
+        elif _utils.is_list(current):
+            children = current
+        else:
+            continue
+        if depth >= limit:
+            return True
+        stack.extend((child, depth + 1) for child in children)
     return False
 
 
@@ -2801,22 +2804,32 @@ def _bounded_meta(meta: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _bounded_wire_block_meta(block: dict[str, Any]) -> dict[str, Any]:
-    """A user-only block in wire form with any too-deep `_meta` entries dropped from its `_meta` (and its resource's)."""
+    """A user-only block in wire form with too-deep entries dropped.
+
+    Bounds the block itself and its `resource` and `annotations` containers entry by entry, so a
+    deeply nested extra field (allowed by MCP SDK v1 models) cannot make saved history fail to
+    reload, and one deep extra does not remove a whole `resource` or `annotations`. Within a
+    container, `_meta` entries are bounded first so shallow `_meta` keys survive.
+    """
 
     def bound(container: dict[str, Any]) -> dict[str, Any]:
         container_meta = container.get('_meta')
-        if not _utils.is_str_dict(container_meta):
-            return container
-        bounded = _bounded_meta(container_meta)
-        if bounded:
-            return {**container, '_meta': bounded}
-        return {key: value for key, value in container.items() if key != '_meta'}
+        with_meta = container
+        if _utils.is_str_dict(container_meta):
+            bounded = _bounded_meta(container_meta)
+            with_meta = (
+                {**container, '_meta': bounded} if bounded else {k: v for k, v in container.items() if k != '_meta'}
+            )
+        return _bounded_meta(with_meta)
 
-    bounded_block = bound(block)
+    bounded_block = block
     resource = bounded_block.get('resource')
     if _utils.is_str_dict(resource):
         bounded_block = {**bounded_block, 'resource': bound(resource)}
-    return bounded_block
+    annotations = bounded_block.get('annotations')
+    if _utils.is_str_dict(annotations):
+        bounded_block = {**bounded_block, 'annotations': _bounded_meta(annotations)}
+    return bound(bounded_block)
 
 
 def _build_mcp_content_meta_wire(
