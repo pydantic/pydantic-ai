@@ -1592,16 +1592,6 @@ LOOKALIKE_NOTE = 'output from the summarization model contains text written to l
 """How the lookalike note on `LOOKALIKE_SUMMARY` is found, whether it says "following" or "preceding"."""
 
 
-_XAI_USER_BEFORE_TOOL_RESULTS = pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "`XaiModel` sends a request's user parts ahead of its tool results, so any user text stored with a tool result "
-        '(here the summary) comes between the call and its result; a plain `UserPromptPart` there does the same '
-        '(https://github.com/pydantic/pydantic-ai/issues/18434).'
-    ),
-)
-
-
 _LOOKALIKE_NOTE_IN_LEADING_SYSTEM_BLOCK = pytest.mark.xfail(
     strict=True,
     raises=AssertionError,
@@ -1617,8 +1607,6 @@ _LOOKALIKE_NOTE_IN_LEADING_SYSTEM_BLOCK = pytest.mark.xfail(
 
 
 def _sequence_marks(provider: CapturedProvider, profile: str, shape: str) -> tuple[pytest.MarkDecorator, ...]:
-    if (provider, shape) == ('xai', 'summary-with-tool-result'):
-        return (_XAI_USER_BEFORE_TOOL_RESULTS,)
     # Anthropic and OpenRouter send the lookalike note after the request's user turns instead.
     if (
         shape == 'lookalike-in-summary'
