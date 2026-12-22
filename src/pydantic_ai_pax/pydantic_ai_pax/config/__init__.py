@@ -679,7 +679,8 @@ class PluginSettings(BaseModel):
     def _renamed_package(cls, factory: str) -> str:
         """Name a module of `pydantic_clai2`, this package's name before `pydantic_ai_pax`, by its current path.
 
-        `pydantic_clai2` still imports, so without this one module would pass checks that compare factories.
+        Older builds store and import factories under `pydantic_clai2`, so without this one module would pass checks
+        that compare factories.
         Saved drop-in plugin namespaces (`pydantic_clai2_plugins_*`) are also mapped to `pax_plugins_*`.
         """
         return _FORMER_FOLDER_PACKAGE.sub('pax_plugins_', _FORMER_PACKAGE.sub('pydantic_ai_pax', factory))

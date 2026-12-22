@@ -52,6 +52,7 @@ from pydantic_ai import (
 from pydantic_ai._capability_state import CapabilityStateValues
 from pydantic_ai._deferred_capabilities import context_code_unloaded_capability_ids
 from pydantic_ai._enqueue import recording_unit_side_effects
+from pydantic_ai._event_registry import event_registry_version
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai._instrumentation import model_request_parameters_attributes
 from pydantic_ai._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
@@ -230,7 +231,8 @@ except ImportError:  # pragma: lax no cover
     pytest.skip('mcp not installed', allow_module_level=True)
 
 try:
-    from pydantic_ai.models.openai import OpenAIChatModel  # noqa: F401  # pyright: ignore[reportUnusedImport]
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
 except ImportError:  # pragma: lax no cover
     pytest.skip('openai not installed', allow_module_level=True)
 
@@ -1488,7 +1490,7 @@ async def test_payload_converter_rebuilds_adapter_when_an_event_class_registers_
     `AgentStreamEvent` would keep decoding a later-registered class's events as `UnknownCustomEvent`
     for the life of the worker, making decoding depend on import order.
     """
-    temporal_payload_converter._type_adapter.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    temporal_payload_converter._type_adapters.clear()  # pyright: ignore[reportPrivateUsage]
     temporal_payload_converter.type_adapter(AgentStreamEvent)  # primed before the class below exists
 
     @dataclass(kw_only=True)
@@ -1502,6 +1504,9 @@ async def test_payload_converter_rebuilds_adapter_when_an_event_class_registers_
             decoded = temporal_payload_converter.type_adapter(AgentStreamEvent).validate_python(payload)
         assert isinstance(decoded, LateEvent)
         assert decoded.done == 1
+        # The rebuilt adapter replaces the stale one rather than living alongside it.
+        cached = temporal_payload_converter._type_adapters  # pyright: ignore[reportPrivateUsage]
+        assert list(cached) == [AgentStreamEvent]
     finally:
         CUSTOM_EVENT_TYPES.pop('temporal_late_registration', None)
 
@@ -2524,6 +2529,57 @@ async def test_temporal_direct_activity_recovers_url_derived_native_mcp_id() -> 
     )
 
 
+@pytest.mark.parametrize('unforced', [False, True])
+async def test_temporal_request_activity_keeps_an_unforced_output_tool_choice(
+    allow_model_requests: None, unforced: bool
+) -> None:
+    """A run that found the model rejects a forced `tool_choice` sends the activity's request with `'auto'`.
+
+    The flag crosses the activity boundary only when set, so an unforced run's payload is as it was. A mock transport
+    stands in for a cassette, as no provider rejects forcing on demand.
+    """
+    sent: list[object] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        sent.append(json.loads(request.content).get('tool_choice'))
+        message = {'role': 'assistant', 'content': 'ok'}
+        choice = {'index': 0, 'message': message, 'finish_reason': 'stop'}
+        return httpx2.Response(
+            200, json={'id': 'c', 'object': 'chat.completion', 'created': 0, 'model': 'm', 'choices': [choice]}
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
+        model = OpenAIChatModel(
+            'llama-4', provider=OpenAIProvider(base_url='http://localhost/v1', api_key='test', http_client=client)
+        )
+        temporal_model = TemporalModel(
+            model,
+            activity_name_prefix=f'test__unforced_tool_choice_{unforced}',
+            activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+            deps_type=object,
+        )
+        deps = object()
+        ctx = RunContext[object](deps=deps, model=model, usage=RunUsage())
+        payload = _RequestParams(
+            messages=[ModelRequest.user_text_prompt('Fruit?')],
+            model_settings=None,
+            model_request_parameters=ModelRequestParameters(
+                output_mode='tool',
+                output_tools=[ToolDefinition(name='final_result', kind='output')],
+                allow_text_output=False,
+                _unforced_tool_choice=unforced,
+            ),
+            serialized_run_context=TemporalRunContext.serialize_run_context(ctx),
+        )
+        wire = TypeAdapter(_RequestParams).dump_python(payload, mode='json')
+        assert ('_unforced_tool_choice' in wire['model_request_parameters']) == unforced
+        await ActivityEnvironment().run(
+            temporal_model.request_activity, TypeAdapter(_RequestParams).validate_python(wire), deps
+        )
+
+    assert sent == ['auto' if unforced else 'required']
+
+
 @pytest.mark.parametrize('legacy_payload', [True, False])
 @pytest.mark.parametrize('compact', [True, False])
 def test_temporal_transport_restores_request_telemetry_ids(compact: bool, legacy_payload: bool) -> None:
@@ -3205,7 +3261,7 @@ class MockPayloadCodec(PayloadCodec):
 
 async def test_pydantic_ai_payload_converter_builds_type_adapter_once() -> None:
     """Repeated decoding reuses one adapter instead of rebuilding it for every payload."""
-    temporal_payload_converter._type_adapter.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    temporal_payload_converter._type_adapters.clear()  # pyright: ignore[reportPrivateUsage]
     converter = DataConverter(payload_converter_class=PydanticAIPayloadConverter)
     payloads = await converter.encode(['result'])
 
@@ -3218,25 +3274,53 @@ async def test_pydantic_ai_payload_converter_builds_type_adapter_once() -> None:
     assert type_adapter.call_count == 1
 
 
-async def test_pydantic_ai_payload_converter_reuses_more_than_128_type_adapters() -> None:
+async def test_pydantic_ai_payload_converter_reuses_adapters_for_many_hints() -> None:
     """Cyclic access over 129 distinct hints does not rebuild adapters after warmup."""
-    temporal_payload_converter._type_adapter.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    temporal_payload_converter._type_adapters.clear()  # pyright: ignore[reportPrivateUsage]
     hints = [type(f'Result{i}', (BaseModel,), {'__annotations__': {'v': int}}) for i in range(129)]
 
     for hint in hints:
         temporal_payload_converter.type_adapter(hint)
 
-    misses_after_warmup = temporal_payload_converter._type_adapter.cache_info().misses  # pyright: ignore[reportPrivateUsage]
-    for _ in range(3):
-        for hint in hints:
-            temporal_payload_converter.type_adapter(hint)
+    with patch.object(
+        temporal_payload_converter, 'TypeAdapter', wraps=temporal_payload_converter.TypeAdapter
+    ) as type_adapter:
+        for _ in range(3):
+            for hint in hints:
+                temporal_payload_converter.type_adapter(hint)
 
-    assert temporal_payload_converter._type_adapter.cache_info().misses == misses_after_warmup  # pyright: ignore[reportPrivateUsage]
+    assert type_adapter.call_count == 0
+
+
+async def test_pydantic_ai_payload_converter_keeps_only_the_newest_registry_version() -> None:
+    """A registration replaces a hint's adapter instead of adding one, so memory doesn't grow with registrations.
+
+    Not a VCR test: it inspects the in-memory adapter cache, with no provider request.
+    """
+    temporal_payload_converter._type_adapters.clear()  # pyright: ignore[reportPrivateUsage]
+    tags = [f'temporal_registration_{i}' for i in range(3)]
+    try:
+        for tag in tags:
+            temporal_payload_converter.type_adapter(AgentStreamEvent)
+
+            @dataclass
+            class RegisteredEvent(CustomEvent, name=tag):
+                pass
+
+            assert CUSTOM_EVENT_TYPES[tag] is RegisteredEvent
+
+        adapter = temporal_payload_converter.type_adapter(AgentStreamEvent)
+        assert temporal_payload_converter._type_adapters == {  # pyright: ignore[reportPrivateUsage]
+            AgentStreamEvent: (event_registry_version(), adapter)
+        }
+    finally:
+        for tag in tags:
+            CUSTOM_EVENT_TYPES.pop(tag, None)
 
 
 async def test_pydantic_ai_payload_converter_separates_type_hints() -> None:
     """Different hints use distinct adapters and preserve their respective output types."""
-    temporal_payload_converter._type_adapter.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    temporal_payload_converter._type_adapters.clear()  # pyright: ignore[reportPrivateUsage]
     converter = DataConverter(payload_converter_class=PydanticAIPayloadConverter)
     str_payloads = await converter.encode(['1'])
     int_payloads = await converter.encode([1])

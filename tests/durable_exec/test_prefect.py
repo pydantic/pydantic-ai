@@ -16,7 +16,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Self, cast
@@ -36,6 +36,7 @@ from pydantic_ai import (
     AgentRunResultEvent,
     AgentStreamEvent,
     BinaryContent,
+    CachePoint,
     CancellationToken,
     CapabilityEvent,
     CapabilityInstructionSource,
@@ -47,6 +48,7 @@ from pydantic_ai import (
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     FunctionToolset,
+    ImageUrl,
     InstructionBaselinePart,
     InstructionDeltaPart,
     InstructionId,
@@ -63,12 +65,15 @@ from pydantic_ai import (
     PartStartEvent,
     RunContext,
     RunTimedOut,
+    StructuredContent,
+    TextContent,
     TextPart,
     TextPartDelta,
     Tool,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
+    UploadedFile,
     UserPromptPart,
 )
 from pydantic_ai._capability_state import CapabilityStateValues
@@ -3284,6 +3289,25 @@ def test_cache_policy_keys_for_instruction_ids_are_pinned():
     )
 
 
+def test_cache_policy_keys_for_unset_unforced_tool_choice_are_pinned():
+    """An unset `_unforced_tool_choice` stays out of the key, so a flow retried across the upgrade that added it hits.
+
+    The digest was computed before the field existed. A run that unforced its tool choice sends a different request, so
+    the flag forks the key once set. Unit test because the key is computed from separately constructed
+    `ModelRequestParameters` that no recorded exchange carries, so the unset and set digests can only be pinned here.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    tool_def = ToolDefinition(name='get_weather', parameters_json_schema={'type': 'object'})
+    parameters = ModelRequestParameters(function_tools=[tool_def])
+
+    def key_for(value: ModelRequestParameters) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    assert key_for(parameters) == snapshot('feac05e3f14461938e4e34e24d9c1493')
+    assert key_for(replace(parameters, _unforced_tool_choice=True)) == snapshot('4a482cb5a4b8ae4b60edd010a6ed042d')
+
+
 def test_cache_policy_keys_for_workspace_calls_without_a_destination_are_pinned():
     """An unset `WorkspaceCall.destination` stays out of the key, so a flow retried across the upgrade that added it
     hits for every workspace call other than `move` and `copy`.
@@ -3399,7 +3423,7 @@ def test_cache_policy_keys_for_an_empty_unloaded_are_pinned():
 
 
 def test_cache_policy_keys_keep_a_set_tools_removed():
-    """An empty `ToolAvailabilityDeltaPart.tools_removed` stays out of the key, as the fields before it were hashed; a removal stays in.
+    """An empty `tools_removed` or `_private_tools` on a `ToolAvailabilityDeltaPart` stays out of the key; a set one stays in.
 
     The digest was computed before the field existed. A unit test, as a recorded run can't show a key matching one
     computed before a field existed.
@@ -3413,6 +3437,7 @@ def test_cache_policy_keys_keep_a_set_tools_removed():
 
     assert key_for(reveal) == snapshot('0335a3c81148f9cf0142f39b6c2b8b01')
     assert key_for(replace(reveal, tools_removed=['look'])) != key_for(reveal)
+    assert key_for(replace(reveal, _private_tools=['look'])) != key_for(reveal)
 
 
 def test_cache_policy_keys_for_unset_may_add_deferred_tools_are_pinned():
@@ -3794,6 +3819,39 @@ def test_cache_policy_escapes_reserved_keys_once():
     # Unrelated dictionary inputs retain their existing keys, including non-string keys.
     for value in [{'text': 'hello', 'data': b'abc'}, {1: 'hello'}]:
         assert key_for(value) == INPUTS.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+
+@pytest.mark.parametrize(
+    'item',
+    [
+        ImageUrl('https://example.com/a.png'),
+        BinaryContent(data=b'\xff\xfe', media_type='image/png'),
+        UploadedFile(file_id='file-abc123', provider_name='openai'),
+        TextContent('hello'),
+        StructuredContent({'count': 1}),
+        CachePoint(),
+    ],
+    ids=['image_url', 'binary_content', 'uploaded_file', 'text_content', 'structured_content', 'cache_point'],
+)
+def test_cache_policy_keys_a_content_item_apart_from_a_dict_with_its_fields(
+    item: ImageUrl | BinaryContent | UploadedFile | TextContent | CachePoint,
+):
+    """A content item's key includes its type, so a dict with the same fields can't replay its task's result.
+
+    That holds for a dict copied from the item's projection too. A unit test, since a recorded run can't show which
+    inputs share a key.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(value: object) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    same_fields = asdict(item)
+    projection = dict(_cacheable_value(item))
+    assert key_for(item) == key_for(replace(item))
+    assert key_for(item) not in {key_for(same_fields), key_for(projection)}
+    assert key_for([item]) != key_for([same_fields])
 
 
 async def test_prefect_task_cache_does_not_replay_binary_for_dict():
@@ -8246,6 +8304,7 @@ async def test_prefect_mcp_server_keeps_one_session_per_flow(blockbuster_enabled
     assert counts == snapshot({'handshake': 1, 'tools/list': 1, 'tools/call': 2})
     # The run closed the session it held; nothing keeps the server connected between runs.
     assert not toolset.is_running
+    assert not toolset.client.is_connected()
 
 
 @pytest.mark.parametrize('blockbuster_enabled', [False])

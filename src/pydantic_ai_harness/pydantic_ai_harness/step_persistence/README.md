@@ -26,8 +26,6 @@ also run the agent on
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/step_persistence/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Step Persistence: save a run so you can continue or fork it later
@@ -816,8 +814,8 @@ activity timestamp alone. `delete(source=...)` atomically removes the
 conversation and its run records, including the delegated runs below them
 (linked by `parent_run_id`) that no other saved conversation owns, from the same SQLite database, keeping shared
 media; it is not secure erasure. `prune_runs(finished_before=...)` deletes the
-step data of every run whose `run_completed` or `run_failed` event is older than
-the cutoff, in small transactions. It keeps conversation heads, the run a
+step data of every run whose latest event is a `run_completed` or `run_failed`
+older than the cutoff, in small transactions. It keeps conversation heads, the run a
 `running`, `failed` or `cancelled` head may still recover from, and any run
 with a kept run below it. A `SnapshotHistorySource` then no longer finds the
 pruned runs' snapshots, such as messages compaction dropped. A live local PID marks an unfinished

@@ -8,6 +8,7 @@ from pydantic_ai_harness.shell._events import (
     CommandCollectedEvent,
     CommandFinishedEvent,
     CommandOutputEvent,
+    CommandProgressEvent,
     CommandStartedEvent,
     ShellLaunchTool,
 )
@@ -26,6 +27,7 @@ __all__ = [
     'CommandCollectedEvent',
     'CommandFinishedEvent',
     'CommandOutputEvent',
+    'CommandProgressEvent',
     'CommandStartedEvent',
     'Shell',
     'ShellJobFinishedPart',

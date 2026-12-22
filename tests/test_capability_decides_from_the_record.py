@@ -56,6 +56,11 @@ DECISION_SITES: dict[Site, str] = {
     (CORE + 'capability.py', 'Capability._collect_state', AUTHORITY_READ): _STATE_CEILING,
     (CORE + 'capability.py', 'Capability._state_authority', AUTHORITY_READ): _STATE_CEILING,
     (CORE + 'wrapper.py', 'WrapperCapability._collect_state', AUTHORITY_READ): _STATE_CEILING,
+    (CORE + '_context_state.py', 'ContextState._as_statement', AUTHORITY_READ): (
+        "reads the level of the `WorkspaceSource` an `OperatorText` held in a state function's value was read from, "
+        "before serializing the value drops it, and gives the statement that source only when it's below the state's "
+        'authority; it can only lower what the statement may do'
+    ),
     (HARNESS + 'announce_working_directory/_capability.py', 'AnnounceWorkingDirectory.for_run', AUTHORITY_READ): (
         _BUILDS_A_WORKSPACE
     ),
