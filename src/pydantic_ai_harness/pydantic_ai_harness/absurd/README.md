@@ -142,7 +142,7 @@ subclass such as `ContentFilterError`, and a `FallbackExceptionGroup`, `Pydantic
 
 These are not checkpointed and run again on replay:
 
-- a tool call whose `ToolReturn.content` holds items that aren't `UserContent`.
+- a tool call whose `ToolReturn.content` isn't `str`, `None`, or a sequence of `UserContent` items.
 
 Upgrading Pydantic AI Harness to a version that checkpoints the tools of a `DynamicToolset`, and of a
 `DynamicCapability`, which reaches the agent as one, adds `{name}__dynamic_toolset__{id}` steps to
