@@ -1197,7 +1197,16 @@ class TestSearchScope:
             source, tool_id='t', max_matches=10, context_lines=5, bm25_k1=1.5, bm25_b=0.75
         )
         assert ConversationSearch(source).scope == 'conversation'
-        assert 'conversation' in (toolset.tools['search_conversation_history'].description or '')
+        # The description intro mentions conversations at either scope; only the scope note is specific to the default.
+        assert 'covers only the current conversation' in (
+            toolset.tools['search_conversation_history'].description or ''
+        )
+        all_toolset = ConversationSearchToolset[None](
+            source, tool_id='t', max_matches=10, context_lines=5, bm25_k1=1.5, bm25_b=0.75, scope='all'
+        )
+        assert 'covers only the current conversation' not in (
+            all_toolset.tools['search_conversation_history'].description or ''
+        )
 
     async def test_explicit_all_scope_still_searches_store_wide(self) -> None:
         """The opt-out has to actually restore the old behavior, not just silence the warning."""
