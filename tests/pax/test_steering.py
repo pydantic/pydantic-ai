@@ -1412,7 +1412,7 @@ async def test_steering_a_cancelled_run_took_off_its_queue_reaches_the_next_prom
                     await anyio.sleep_forever()
             return node
 
-    capability = GateRedirect() if gate == 'before_node_run' else ProcessHistory(block_second)
+    capability: AbstractCapability[None] = GateRedirect() if gate == 'before_node_run' else ProcessHistory(block_second)
     agent = Agent(FunctionModel(stream_function=respond), capabilities=[capability])
     steered: list[bool] = []
 

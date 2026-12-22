@@ -3930,7 +3930,7 @@ class Session(Generic[DepsT, OutputT]):
             if isinstance(event, EnqueuedMessagesEvent) and event.enqueue_id in self._steering_requests:
                 request = self._steering_requests.pop(event.enqueue_id)
                 self._delivered_steering_parts[id(request)] = event.parts or tuple(
-                    part for message in event.messages for part in message.parts
+                    part for message in event.messages if isinstance(message, ModelRequest) for part in message.parts
                 )
                 self._delivered_steering += 1
                 self._steering_delivered_at = monotonic()
