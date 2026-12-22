@@ -7,7 +7,6 @@ import time
 from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Generator, Sequence
 from contextlib import (
-    AbstractAsyncContextManager,
     AbstractContextManager,
     asynccontextmanager,
     contextmanager,
@@ -606,6 +605,7 @@ def create_shell(
         can_wake=None if headless else (lambda: shell.can_wake),
         idle=lambda: shell.idle,
         interrupt=lambda: shell.interrupts.cancel(exit_on_repeat=False),
+        interrupt_without_hold=lambda: shell.interrupts.cancel(exit_on_repeat=False, hold=False),
         sessions=sessions,
         setting=context.setting,
         tasks=lambda: shell.tasks if shell.session.delegations is not None else None,
@@ -1250,6 +1250,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _mid_turn_commands: MemoryObjectSendStream['_MidTurnAction'] | None = field(default=None, init=False, repr=False)
     _picker_pending: bool = field(default=False, init=False, repr=False)
     _steering: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
+    _line_holding: Event | None = field(default=None, init=False, repr=False)
+    """Set when the `!` line that `_line_terminal` granted the terminal gives it back; `None` while none holds it."""
     _run_ended: bool = field(default=False, init=False, repr=False)
     """Whether the running turn's run has ended while the turn still finishes."""
     _closing: bool = field(default=False, init=False, repr=False)
@@ -2164,9 +2166,17 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 print_prompt(self.console, text)
         return True
 
-    def _released(self) -> AbstractAsyncContextManager[None]:
-        """Hand the terminal to a command or shell, restoring the editor afterwards."""
-        return (self.editor.suspended if self.editor is not None else bare_screen)()
+    @asynccontextmanager
+    async def _released(self) -> AsyncGenerator[None]:
+        """Hand the terminal to a command or shell, restoring the editor afterwards.
+
+        Waits while a `!` line holds the terminal, as for a password it relays keys for: a menu or command entering
+        beside it would read the same keys.
+        """
+        while (holding := self._line_holding) is not None:
+            await holding.wait()
+        async with (self.editor.suspended if self.editor is not None else bare_screen)():
+            yield
 
     @asynccontextmanager
     async def _line_terminal(self) -> AsyncGenerator[bool]:
@@ -2179,7 +2189,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 async with self.screen.overlay():
                     # Taken whole: nothing else stepped the editor aside while the line waited for its turn.
                     if editor.stepped_aside == 1 and self.editor is editor:
-                        yield True
+                        self._line_holding = holding = Event()
+                        try:
+                            yield True
+                        finally:
+                            self._line_holding = None
+                            holding.set()
                         return
             await sleep(_LINE_TERMINAL_POLL)
         yield False
@@ -2931,6 +2946,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
         started = time.monotonic()
         completed = await self._run_interruptible_turn(run_turn, batch=batch)
+        hold = not completed and self.interrupts.last_hold
         if not completed and not cleaned:  # pragma: lax no cover -- a cancel before the run took its first step
             await self._cleanup_interrupted_turn(previous_tasks)
         self._unsaved_prompts.clear()
@@ -2953,7 +2969,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             visible=False,
         )
         self._run_ended = False
-        self._finish_interrupted(completed=completed)
+        self._finish_interrupted(completed=completed, hold=hold)
         return self.interrupts.exit_requested
 
     def _clear_delivered_wakes(self) -> None:
@@ -2966,10 +2982,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._wake_requested = False
         self._peer_wake_requested = False
 
-    def _finish_interrupted(self, *, completed: bool) -> None:
+    def _finish_interrupted(self, *, completed: bool, hold: bool) -> None:
+        """Batch the queued follow-ups of an interrupted turn, or else, with `hold`, hold wake-ups for the user."""
         interrupted = not completed and not self.interrupts.exit_requested
         self._batch_after_interrupt = interrupted and bool(self._runnable_queued())
-        if interrupted and not self._batch_after_interrupt:
+        if interrupted and hold and not self._batch_after_interrupt:
             self._hold_wakes_after_interrupt()
 
     def _count_failure(self, ended: TurnEnd | None) -> None:

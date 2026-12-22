@@ -51,7 +51,7 @@ from pydantic_ai._instrumentation import (
 )
 from pydantic_ai._output import build_retried_tool_return
 from pydantic_ai._telemetry import bind_run_span, bind_tool_call_span
-from pydantic_ai._utils import UNSET, Unset
+from pydantic_ai._utils import UNSET, Unset, validate_model_response
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -578,7 +578,7 @@ class Instrumentation(AbstractCapability[Any]):
                 observe_continuation_segments(request_context, segments.append),
             ):
                 try:
-                    response = await handler(request_context)
+                    response = validate_model_response(await handler(request_context))
                 except BaseException:
                     if captured_response is None:
                         # Preserve the entry state for the enclosing run span. The chat span records
