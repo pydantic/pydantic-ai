@@ -23,7 +23,7 @@ from pydantic_ai import (
     ModelTimeoutError,
 )
 from pydantic_ai.messages import ModelRequest
-from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.batch import Batch, BatchRequest
 
 from ..conftest import try_import
@@ -177,10 +177,7 @@ async def test_google_legacy_client_count_tokens_errors_are_mapped(
 async def test_openai_legacy_client_gave_up_status_is_mapped(
     allow_model_requests: None, model_class: str, stream: bool
 ) -> None:
-    """`openai` lets a legacy client's status error through unwrapped, as it does `httpx2`'s.
-
-    A legacy client's transport errors need nothing here: `openai` wraps them in its own `APIConnectionError`.
-    """
+    """`openai` lets a legacy client's status error through unwrapped, as it does `httpx2`'s."""
     async with httpx.AsyncClient(transport=httpx.MockTransport(_gave_up(_OPENAI_RATE_LIMIT))) as http_client:
         provider = _openai_provider(http_client)
         model = (
@@ -194,6 +191,73 @@ async def test_openai_legacy_client_gave_up_status_is_mapped(
 
     assert isinstance(exc_info.value, ModelHTTPError)
     assert exc_info.value.status_code == 429
+    assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
+
+
+class _ErrorBodyBreakingOff(httpx.AsyncByteStream):
+    """An error status's body that breaks off after its first chunk, as when a proxy cuts the connection."""
+
+    def __init__(self, error: type[httpx.TransportError]) -> None:
+        self.error = error
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b'{"error": {"mess'
+        raise self.error('failed')
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+@pytest.mark.parametrize('model_class', ['chat', 'responses'])
+@pytest.mark.parametrize(
+    ('error', 'expected'),
+    [
+        pytest.param(httpx.RemoteProtocolError, ModelConnectionError, id='protocol'),
+        pytest.param(httpx.ReadTimeout, ModelTimeoutError, id='timeout'),
+    ],
+)
+async def test_openai_legacy_client_error_body_breaking_off_is_mapped(
+    allow_model_requests: None, model_class: str, error: type[httpx.TransportError], expected: type[ModelAPIError]
+) -> None:
+    """A legacy transport error raised while `openai` reads a streamed request's error body is mapped too.
+
+    `openai` reads that body outside the code that wraps transport errors in its `APIConnectionError`.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            503, headers={'content-type': 'application/json'}, stream=_ErrorBodyBreakingOff(error), request=request
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        provider = _openai_provider(http_client)
+        model = (
+            OpenAIChatModel('gpt-5.2', provider=provider)
+            if model_class == 'chat'
+            else OpenAIResponsesModel('gpt-5.2', provider=provider)
+        )
+        agent = Agent(model, model_settings={'max_retries': 0})
+        with pytest.raises(ModelConnectionError) as exc_info:
+            await _run(agent, stream=True)
+
+    assert isinstance(exc_info.value, expected)
+    assert isinstance(exc_info.value, ModelTimeoutError) == (expected is ModelTimeoutError)
+    assert isinstance(exc_info.value.__cause__, error)
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+async def test_openai_responses_legacy_client_compaction_gave_up_status_is_mapped(allow_model_requests: None) -> None:
+    """The Responses API's compaction request maps a legacy client's status error like a request does."""
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_gave_up(_OPENAI_RATE_LIMIT))) as http_client:
+        model = OpenAIResponsesModel('gpt-5.2', provider=_openai_provider(http_client))
+        with pytest.raises(ModelRateLimitError) as exc_info:
+            await model.compact_messages(
+                ModelRequestContext(
+                    model=model,
+                    messages=[ModelRequest.user_text_prompt('hello')],
+                    model_settings={'max_retries': 0},
+                    model_request_parameters=ModelRequestParameters(),
+                )
+            )
+
     assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
 
 
