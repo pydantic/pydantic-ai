@@ -605,6 +605,7 @@ def create_shell(
         can_wake=None if headless else (lambda: shell.can_wake),
         idle=lambda: shell.idle,
         interrupt=lambda: shell.interrupts.cancel(exit_on_repeat=False),
+        interrupt_without_hold=lambda: shell.interrupts.cancel(exit_on_repeat=False, hold=False),
         sessions=sessions,
         setting=context.setting,
         tasks=lambda: shell.tasks if shell.session.delegations is not None else None,
@@ -2946,6 +2947,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
         started = time.monotonic()
         completed = await self._run_interruptible_turn(run_turn, batch=batch)
+        hold = not completed and self.interrupts.last_hold
         if not completed and not cleaned:  # pragma: lax no cover -- a cancel before the run took its first step
             await self._cleanup_interrupted_turn(previous_tasks)
         self._unsaved_prompts.clear()
@@ -2968,7 +2970,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             visible=False,
         )
         self._run_ended = False
-        self._finish_interrupted(completed=completed)
+        self._finish_interrupted(completed=completed, hold=hold)
         return self.interrupts.exit_requested
 
     def _clear_delivered_wakes(self) -> None:
@@ -2981,10 +2983,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._wake_requested = False
         self._peer_wake_requested = False
 
-    def _finish_interrupted(self, *, completed: bool) -> None:
+    def _finish_interrupted(self, *, completed: bool, hold: bool) -> None:
+        """Batch the queued follow-ups of an interrupted turn, or else, with `hold`, hold wake-ups for the user."""
         interrupted = not completed and not self.interrupts.exit_requested
         self._batch_after_interrupt = interrupted and bool(self._runnable_queued())
-        if interrupted and not self._batch_after_interrupt:
+        if interrupted and hold and not self._batch_after_interrupt:
             self._hold_wakes_after_interrupt()
 
     def _count_failure(self, ended: TurnEnd | None) -> None:
@@ -3349,7 +3352,7 @@ def _stream_renderer(
     settings: Settings,
     renderers: Sequence[Renderer],
     smooth: bool = True,
-    is_background_handoff: Callable[[str], bool] | None = None,
+    consume_background_handoff: Callable[[str], bool] | None = None,
     background_completion: BackgroundCompletionLookup | None = None,
 ) -> StreamRenderer:
     """The renderer for a turn's events, configured by the display settings."""
@@ -3366,7 +3369,7 @@ def _stream_renderer(
         tool_calls=settings.tool_calls,
         renderers=renderers,
         smooth=smooth,
-        is_background_handoff=is_background_handoff,
+        is_background_handoff=consume_background_handoff,
         background_completion=background_completion,
     )
 
@@ -3495,7 +3498,7 @@ async def _run_prompt(
         console,
         settings=settings,
         renderers=[*renderers, tasks.row if tasks is not None else question_row],
-        is_background_handoff=background_tools.consume_background_handoff,
+        consume_background_handoff=background_tools.consume_background_handoff,
         background_completion=background_tools.consume_completion_info,
     )
     status.streamed_chars = 0

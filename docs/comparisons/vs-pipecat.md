@@ -43,7 +43,7 @@ Our realtime support means speech-to-speech models: one persistent connection, a
 | Deployment | A Python process; Pipecat Cloud or self-host | Your process, your backend; [Hosting the backend](../realtime/deployment.md#hosting) covers long-lived sessions, routing, and draining |
 | The same agent without voice | Text-only bots over a WebSocket transport, still a pipeline and a worker | [`run()`, CLI, web chat, AG-UI, Vercel AI](../interfaces.md) |
 
-*Last checked: 2026-10-26*
+*Last checked: 2026-12-22*
 
 ## Sources
 
