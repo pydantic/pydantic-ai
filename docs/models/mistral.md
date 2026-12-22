@@ -92,7 +92,7 @@ The Mistral provider also accepts a legacy `httpx.AsyncClient` during Pydantic A
 
 Mistral can mark generated text with an imperceptible watermark, which its detection API can find later. Marking is off by default and must be requested on every API request; the organization setting in the Mistral console does not apply to API requests. To request it, set [`mistral_watermarking`][pydantic_ai.models.mistral.MistralModelSettings.mistral_watermarking] on the agent, so it applies to every run of that agent:
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.models.mistral import MistralModelSettings
 
