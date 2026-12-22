@@ -28,6 +28,7 @@ from pydantic_ai.messages import (
     InstructionCapabilityPart,
     InstructionDeltaPart,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
@@ -46,6 +47,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolResultSource,
     ToolReturnPart,
+    UnknownCapabilityPart,
     UploadedFile,
     UserPromptPart,
     UserSource,
@@ -164,6 +166,41 @@ def test_a_statement_of_state_carries_its_key_and_a_replaced_rewrite_value_is_le
         describe=None,
         limit=len(render_history_as_data(messages, tag=ENTRY)),
     )
+
+
+class _CartState(StatePart, namespace='test_history_data', name='cart'):
+    pass
+
+
+def test_a_statement_of_a_kind_this_process_hasnt_imported_is_rendered_as_a_statement() -> None:
+    """A statement stored by a process that imported its kind loads as an `UnknownCapabilityPart` where it isn't.
+
+    It's read back as the statement it records, so it carries its `key`, and a replaced rewrite value is left out.
+    """
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[_CartState(key='cart', content='v1', on_change='rewrite', source=UserSource()), UserPromptPart('hi')]
+        ),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(
+            parts=[_CartState(key='cart', content='v2', on_change='rewrite', source=UserSource()), UserPromptPart('x')]
+        ),
+    ]
+    dumped = ModelMessagesTypeAdapter.dump_python(messages, mode='json')
+    for message in dumped:
+        for part in message['parts']:
+            if part.get('kind') == 'test_history_data.cart':
+                part['kind'] = 'elsewhere.cart'
+    with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.cart'"):
+        loaded = ModelMessagesTypeAdapter.validate_python(dumped)
+    assert isinstance(loaded[0], ModelRequest) and isinstance(loaded[0].parts[0], UnknownCapabilityPart)
+
+    assert render_history_as_data(loaded, tag=ENTRY).split('\n') == [
+        '<history_entry role="user" step="0" authority="user">hi</history_entry>',
+        '<history_entry role="assistant" step="1">ok</history_entry>',
+        '<history_entry role="data" step="1" authority="user" kind="elsewhere.cart" key="cart">v2</history_entry>',
+        '<history_entry role="user" step="1" authority="user">x</history_entry>',
+    ]
 
 
 def test_system_prompts_and_reasoning_are_left_out_unless_asked_for() -> None:
