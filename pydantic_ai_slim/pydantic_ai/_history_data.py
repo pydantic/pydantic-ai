@@ -94,7 +94,10 @@ PartDescriber = Callable[[ModelRequestPart | ModelResponsePart], PartLabel | Non
 """A relabeling of a part, or `None` to keep its default."""
 
 Excerpt = Callable[[str, str], range | None]
-"""Called with an element's `role` and its text before escaping: the range of the text to keep, or `None` for all."""
+"""Called with an element's `role` and its text before escaping: the range of the text to keep, or `None` for all.
+
+Only the range's `start` and `stop` are used, clamped to the text: a negative bound means the start of the text, not
+a position counted from its end."""
 
 _MARKUP_OPENER = re.compile(r'<(?=\s*\\+/|!--|!\[CDATA\[|\?)')
 """The `<` of markup a reader could take as hiding or ending what follows: a comment, a CDATA section or a processing
@@ -199,12 +202,15 @@ def render_relabeled_history_as_data(
     rest of `max_chars` with the newest elements, as `_clamped_to_opening` describes.
 
     `excerpt` keeps only part of each element's text, such as a window around a search term, as `_excerpted`
-    describes. It's called after `describe`, with the role the reader is shown. A `max_chars` cut marks what it cuts
-    the same way, so the two can't be combined.
+    describes. It's called after `describe`, with the role the reader is shown. It can't be combined with `max_chars`
+    or `part_max_chars`, which cut the same text again without saying which end the excerpt already left out.
     """
     refuse_framework_tag(tag)
-    if excerpt is not None and max_chars is not None:
-        raise UserError('`excerpt` and `max_chars` cannot be combined: each marks the text it cuts as `truncated`.')
+    if excerpt is not None and (max_chars is not None or part_max_chars is not None):
+        raise UserError(
+            '`excerpt` cannot be combined with `max_chars` or `part_max_chars`: '
+            'a second cut would leave its `truncated` attribute wrong.'
+        )
     owned = list(
         _iter_elements(
             messages,
