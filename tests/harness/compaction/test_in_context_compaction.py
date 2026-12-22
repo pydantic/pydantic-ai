@@ -677,6 +677,21 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         assert result.usage.cost
 
+    async def test_a_skipped_record_with_a_cost_is_not_repriced(self):
+        priced = ModelResponse(
+            parts=[TextPart('no record')],
+            usage=RequestUsage(input_tokens=900, cache_read_tokens=850, output_tokens=60, cost=Decimal('0.01')),
+            model_name='gpt-4o',
+            provider_name='openai',
+        )
+        # The function model itself is unpriced, so the run's own request adds no cost to the record's.
+        model = FunctionModel(Recorder(record=priced))
+        agent = Agent(model, capabilities=[InContextCompaction(), Summarize()])
+
+        result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
+
+        assert result.usage.cost == Decimal('0.01')
+
     @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
     async def test_records_a_compaction_on_a_span(self, capfire: CaptureLogfire):
         agent = Agent(FunctionModel(Recorder()), capabilities=[InContextCompaction()])
