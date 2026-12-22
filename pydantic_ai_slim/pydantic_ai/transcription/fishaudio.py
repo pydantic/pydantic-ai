@@ -244,8 +244,8 @@ class FishAudioTranscriptionModel(TranscriptionModel):
             *form_fields,
         ]
 
-        # Fish Audio selects the ASR model solely from the exact lowercase `model` HTTP header; a missing
-        # or non-exact value is silently served and billed as `transcribe-1` (https://api.fish.audio/openapi.json).
+        # Fish Audio selects the ASR model solely from the exact lowercase value of the `model` HTTP header; a
+        # missing or non-exact value is silently served and billed as `transcribe-1` (https://api.fish.audio/openapi.json).
         headers = merge_headers(
             {'Authorization': f'Bearer {self._provider.api_key}', 'model': self.model_name},
             typed_settings.get('extra_headers'),
@@ -339,10 +339,10 @@ def _build_form_fields(
 
     # Fish Audio defaults `ignore_timestamps` to `true` server-side (https://api.fish.audio/openapi.json),
     # so explicitly send `false` whenever supported timestamps are requested.
-    if (ignore_timestamps := _resolve_ignore_timestamps(model_name, settings, profile, is_pro=is_pro)) is not None:
+    if (ignore_timestamps := _resolve_ignore_timestamps(model_name, settings, profile)) is not None:
         fields.append(('ignore_timestamps', (None, ignore_timestamps)))
 
-    if is_pro and (diarize := settings.get('diarize')) is not None:
+    if profile.get('supports_diarization') and (diarize := settings.get('diarize')) is not None:
         fields.append(('diarize', (None, 'true' if diarize else 'false')))
 
     _append_model_scoped_fields(fields, model_name, settings, is_pro=is_pro, is_v2_pro=is_v2_pro)
@@ -368,8 +368,6 @@ def _resolve_ignore_timestamps(
     model_name: str,
     settings: FishAudioTranscriptionSettings,
     profile: TranscriptionModelProfile,
-    *,
-    is_pro: bool,
 ) -> str | None:
     timestamps = settings.get('timestamps')
     if timestamps is False:
@@ -377,7 +375,7 @@ def _resolve_ignore_timestamps(
     if not timestamps:
         return None
     granularities = profile.get('supported_timestamp_granularities', frozenset())
-    if timestamps == 'segment' and is_pro and settings.get('diarize') is False:
+    if timestamps == 'segment' and profile.get('supports_diarization') and settings.get('diarize') is False:
         warn_unsupported_setting(model_name, "timestamps='segment' (with diarize=False)", stacklevel=6)
         return None
     if timestamps is True and granularities:

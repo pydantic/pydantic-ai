@@ -56,8 +56,12 @@ with try_import() as cohere_imports_successful:
     from pydantic_ai.providers.cohere import CohereProvider
     from pydantic_ai.transcription.cohere import CohereTranscriptionModel, CohereTranscriptionSettings
 
+with try_import() as logfire_imports_successful:
+    from logfire.testing import CaptureLogfire
+
 requires_groq = pytest.mark.skipif(not groq_imports_successful(), reason='groq not installed')
 requires_cohere = pytest.mark.skipif(not cohere_imports_successful(), reason='cohere not installed')
+requires_logfire = pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 
 
 def _httpx2_client(
@@ -1855,7 +1859,8 @@ async def test_fishaudio_transcription_validation_and_errors():
         await _fishaudio_model('transcribe-2-pro', raise_timeout, []).transcribe(AUDIO)
 
 
-async def test_fishaudio_transcription_instrumentation_redacts_content(capfire: Any):
+@requires_logfire
+async def test_fishaudio_transcription_instrumentation_redacts_content(capfire: CaptureLogfire):
     """Not a VCR test: pins that `include_content=False` omits transcript, `keyterms`, and escape hatches."""
     model = _fishaudio_model(
         'transcribe-2-pro',
@@ -1877,14 +1882,48 @@ async def test_fishaudio_transcription_instrumentation_redacts_content(capfire: 
     )
     assert result.text == 'secret transcript'
     span = capfire.exporter.exported_spans[0]
-    assert 'transcript' not in span.attributes
-    assert 'transcription_settings' not in span.attributes
-    assert span.attributes['gen_ai.provider.name'] == 'fishaudio'
-    assert span.attributes['gen_ai.request.model'] == 'transcribe-2-pro'
-    assert span.attributes['pydantic_ai.request.languages'] == ('en',)
-    assert 'SecretPatient' not in json.dumps(dict(span.attributes))
-    assert 'X-Secret' not in json.dumps(dict(span.attributes))
-    assert 'secret_field' not in json.dumps(dict(span.attributes))
+    assert span.attributes is not None
+    attrs = dict(span.attributes)
+    assert 'transcript' not in attrs
+    assert 'transcription_settings' not in attrs
+    assert attrs['gen_ai.provider.name'] == 'fishaudio'
+    assert attrs['gen_ai.request.model'] == 'transcribe-2-pro'
+    assert attrs['pydantic_ai.request.languages'] == ('en',)
+    serialized = json.dumps(attrs)
+    assert 'SecretPatient' not in serialized
+    assert 'X-Secret' not in serialized
+    assert 'secret_field' not in serialized
+
+
+async def test_fishaudio_transcription_diarize_respects_profile_overrides():
+    """Not a VCR test: pins that `diarize` and `timestamps='segment'` follow `profile=` overrides."""
+    requests: list[httpx2.Request] = []
+    client = _httpx2_client(lambda req: httpx2.Response(200, json={'text': 'ok', 'segments': []}), requests)
+    provider = FishAudioProvider(api_key='fish-test', http_client=client)
+
+    # Disabling diarization via `profile=` warns and omits `diarize` on the wire even on `transcribe-2-pro`.
+    disabled = FishAudioTranscriptionModel(
+        'transcribe-2-pro', provider=provider, profile={'supports_diarization': False}
+    )
+    with pytest.warns(UnsupportedSettingWarning, match='diarize'):
+        await disabled.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(diarize=True))
+    assert ('diarize', 'true') not in _multipart_field_values(requests[-1].content)
+
+    # Enabling diarization via `profile=` on an unlisted model forwards `diarize` and warns on segment+diarize=False.
+    enabled = FishAudioTranscriptionModel(
+        'future-pro-model',
+        provider=provider,
+        profile={
+            'supports_diarization': True,
+            'supported_timestamp_granularities': frozenset({'word', 'segment'}),
+        },
+    )
+    await enabled.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(diarize=True))
+    assert ('diarize', 'true') in _multipart_field_values(requests[-1].content)
+
+    with pytest.warns(UnsupportedSettingWarning, match="timestamps='segment'"):
+        await enabled.transcribe(AUDIO, settings=FishAudioTranscriptionSettings(timestamps='segment', diarize=False))
+    assert ('ignore_timestamps', 'false') not in _multipart_field_values(requests[-1].content)
 
 
 @pytest.mark.vcr
