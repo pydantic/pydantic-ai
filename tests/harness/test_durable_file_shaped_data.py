@@ -5,8 +5,8 @@ result comes back from the engine's durable unit as the same data it is in proce
 call holds it unchanged, with no file part in it, and no file is downloaded. Where the engine's harness can replay the
 run from its record, the replayed run's messages are checked the same way.
 
-`TestDBOS`, `TestTemporal`, `TestPrefect`, `TestAWSLambda`, `TestAbsurd` and `TestPGTask` run the scenario with the
-rest of the suite. Hatchet's is in `tests/durable_exec/test_hatchet.py`, with that engine's harness. Each pending
+`TestDBOS`, `TestTemporal`, `TestPrefect`, `TestAWSLambda`, `TestAbsurd`, `TestPGTask` and `TestAzureDurableTask` run
+the scenario with the rest of the suite. Hatchet's is in `tests/durable_exec/test_hatchet.py`, with that engine's harness. Each pending
 engine's support table lists the cell.
 """
 
@@ -34,13 +34,6 @@ from ..capability_cases import (
     refusing_file_downloads,
 )
 from ..conftest import try_import
-
-with try_import() as azure_imports:
-    from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability
-
-    # The engine's fixture, imported so pytest finds it outside its own directory.
-    from .azure_durable_task.conftest import durable_worker  # noqa: F401  # pyright: ignore[reportUnusedImport]
-    from .azure_durable_task.worker import InMemoryWorker, registered_agent, run_agent
 
 with try_import() as render_imports:
     from render.workflows import Workflows
@@ -106,15 +99,6 @@ async def test_in_process() -> None:
     result = await _agent(None).run('go')
     assert result.output == FILE_SHAPED_DATA_KEPT
     assert file_shaped_data_verdict(result.all_messages()) == FILE_SHAPED_DATA_KEPT
-
-
-@pytest.mark.skipif(not azure_imports(), reason='durabletask not installed')
-def test_azure_durable_task(durable_worker: InMemoryWorker) -> None:
-    """The orchestrator replays its history after each activity, so the result it sees is the recorded one."""
-    agent = _agent(AzureDurableTaskDurability[None]())
-    with registered_agent(durable_worker, agent):
-        result = run_agent(durable_worker, agent, 'go', deps=None)
-    _assert_kept('azure_durable_task', [result.output, file_shaped_data_verdict(result.all_messages())])
 
 
 @pytest.mark.skipif(not render_imports(), reason='render not installed')

@@ -30,6 +30,7 @@ from ..append_only import discover_capabilities
 from ..capability_cases import (
     DURABLE_ABSURD,
     DURABLE_AWS_LAMBDA,
+    DURABLE_AZURE_DURABLE_TASK,
     DURABLE_DBOS,
     DURABLE_PGTASK,
     DURABLE_PREFECT,
@@ -78,6 +79,7 @@ SUITES: Mapping[Engine, tuple[str, str]] = {
     'aws_lambda': ('tests/harness/test_durable_aws_lambda.py', 'TestAWSLambda'),
     'absurd': ('tests/harness/test_durable_absurd.py', 'TestAbsurd'),
     'pgtask': ('tests/harness/test_durable_pgtask.py', 'TestPGTask'),
+    'azure_durable_task': ('tests/harness/test_durable_azure_durable_task.py', 'TestAzureDurableTask'),
 }
 """The `DurableEngineSuite` subclass of each engine that runs the suite: its module and class."""
 
@@ -155,7 +157,7 @@ def test_every_durability_capability_has_a_suite() -> None:
     """
     assert set(SUITES).isdisjoint(PENDING_ENGINES)
     assert {*SUITES, *PENDING_ENGINES} == set(ENGINES) == set(ENGINE_CAPABILITIES)
-    assert PENDING_ENGINES == snapshot(('azure_durable_task', 'render', 'hatchet'))
+    assert PENDING_ENGINES == snapshot(('render', 'hatchet'))
     assert set(ENGINE_SUPPORT_MODULES) == set(ENGINES)
     for path, class_name in SUITES.values():
         tree = ast.parse((REPO_ROOT / path).read_text())
@@ -189,7 +191,7 @@ def test_measured_cells_only_go_up() -> None:
             'aws_lambda': 69,
             'absurd': 69,
             'pgtask': 69,
-            'azure_durable_task': 1,
+            'azure_durable_task': 69,
             'render': 1,
             'hatchet': 1,
         }
@@ -215,7 +217,6 @@ def test_pending_engines_keep_their_measured_scenarios() -> None:
     ]
     assert listed == snapshot(
         {
-            'azure_durable_task': every,
             'render': every,
             'hatchet': ['FunctionToolset.returns_file_shaped_data'],
         }
@@ -286,6 +287,7 @@ def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:
         'aws_lambda': DURABLE_AWS_LAMBDA,
         'absurd': DURABLE_ABSURD,
         'pgtask': DURABLE_PGTASK,
+        'azure_durable_task': DURABLE_AZURE_DURABLE_TASK,
     }
     for engine, contract in contracts.items():
         cells = _table(engine).support
