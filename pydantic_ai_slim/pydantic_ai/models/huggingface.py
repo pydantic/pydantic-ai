@@ -766,12 +766,15 @@ def _map_usage(response: ChatCompletionOutput | ChatCompletionStreamOutput) -> u
         input_tokens=response_usage.prompt_tokens,
         output_tokens=response_usage.completion_tokens,
     )
-    # `prompt_tokens_details` isn't declared by the `huggingface_hub` types, so a backend that reports it (as
-    # OpenAI-compatible routers do) leaves it as an extra attribute. Set the field only when it's a real count:
-    # `UsageBase.__eq__` compares `__dict__` keys, so assigning `None` would also make usage without cache data
-    # unequal to a `RequestUsage` that never set the field.
-    details: dict[str, object] | None = getattr(response_usage, 'prompt_tokens_details', None)
-    cached_tokens = details.get('cached_tokens') if isinstance(details, dict) else None
+    # `prompt_tokens_details` isn't declared by the `huggingface_hub` types, so a backend that reports it leaves
+    # it as an extra attribute: recorded router responses carry it (see
+    # `tests/models/cassettes/test_huggingface/test_default_route_reports_the_router[stream].yaml`), in the
+    # OpenAI-standard shape documented at
+    # https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/retrieve
+    # Set the field only when it's a real count: `UsageBase.__eq__` compares `__dict__` keys, so assigning `None`
+    # would also make usage without cache data unequal to a `RequestUsage` that never set the field.
+    details = getattr(response_usage, 'prompt_tokens_details', None)
+    cached_tokens = details.get('cached_tokens') if _utils.is_str_dict(details) else None
     if isinstance(cached_tokens, int):
         request_usage.cache_read_tokens = cached_tokens
     return request_usage

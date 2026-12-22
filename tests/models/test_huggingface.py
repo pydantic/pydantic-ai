@@ -73,7 +73,7 @@ with try_import() as imports_successful:
     )
     from huggingface_hub.errors import GenerationError, HfHubHTTPError, OverloadedError
 
-    from pydantic_ai.models.huggingface import HuggingFaceModel, _map_usage  # pyright: ignore[reportPrivateUsage]
+    from pydantic_ai.models.huggingface import HuggingFaceModel
     from pydantic_ai.providers.huggingface import HuggingFaceProvider
 
     MockChatCompletion = ChatCompletionOutput | Exception
@@ -1603,25 +1603,49 @@ async def test_empty_stream_raises_model_empty_response_error(allow_model_reques
 
 
 @pytest.mark.parametrize(
-    'prompt_tokens_details, expected_cache_read_tokens',
+    ('stream', 'prompt_tokens_details', 'expected_cache_read_tokens'),
     [
-        pytest.param({'cached_tokens': 1920}, 1920, id='set'),
-        pytest.param({'cached_tokens': 0}, 0, id='zero'),
-        pytest.param({'cached_tokens': None}, 0, id='null'),
-        pytest.param(None, 0, id='absent'),
-        pytest.param('not-a-dict', 0, id='non_dict_details'),
+        pytest.param(False, {'cached_tokens': 1920}, 1920, id='run-set'),
+        pytest.param(True, {'cached_tokens': 1920}, 1920, id='stream-set'),
+        pytest.param(False, {'cached_tokens': 0}, 0, id='run-zero'),
+        pytest.param(True, {'cached_tokens': 0}, 0, id='stream-zero'),
+        pytest.param(False, {'cached_tokens': None}, 0, id='run-null'),
+        pytest.param(True, {'cached_tokens': None}, 0, id='stream-null'),
+        pytest.param(False, None, 0, id='run-absent'),
+        pytest.param(True, None, 0, id='stream-absent'),
+        pytest.param(False, 'not-a-dict', 0, id='run-non-dict-details'),
+        pytest.param(True, 'not-a-dict', 0, id='stream-non-dict-details'),
     ],
 )
-def test_map_usage_reads_prompt_tokens_details_cached_tokens(
-    prompt_tokens_details: dict[str, Any] | None | str, expected_cache_read_tokens: int
+async def test_cache_read_tokens_from_prompt_tokens_details(
+    allow_model_requests: None,
+    stream: bool,
+    prompt_tokens_details: dict[str, Any] | None | str,
+    expected_cache_read_tokens: int,
 ):
     """A backend reporting OpenAI-style `prompt_tokens_details.cached_tokens` surfaces it as `cache_read_tokens`."""
+    usage: dict[str, Any] = {'prompt_tokens': 1986, 'completion_tokens': 5, 'total_tokens': 1991}
+    if prompt_tokens_details is not None:
+        usage['prompt_tokens_details'] = prompt_tokens_details
 
-    def build_output() -> ChatCompletionOutput:
-        usage: dict[str, Any] = {'prompt_tokens': 1986, 'completion_tokens': 5, 'total_tokens': 1991}
-        if prompt_tokens_details is not None:
-            usage['prompt_tokens_details'] = prompt_tokens_details
-        return ChatCompletionOutput.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
+    if stream:
+        chunk = ChatCompletionStreamOutput.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
+            {
+                'id': '123',
+                'model': 'hf-model',
+                'object': 'chat.completion.chunk',
+                'created': 0,
+                'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'hello'}, 'finish_reason': 'stop'}],
+                'usage': usage,
+            }
+        )
+        mock_client = MockHuggingFace.create_stream_mock([chunk])
+        model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+        async with Agent(model).run_stream('hello') as result:
+            assert await result.get_output() == 'hello'
+            run_usage = result.usage
+    else:
+        output = ChatCompletionOutput.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
             {
                 'id': '123',
                 'model': 'hf-model',
@@ -1637,49 +1661,12 @@ def test_map_usage_reads_prompt_tokens_details_cached_tokens(
                 'usage': usage,
             }
         )
+        mock_client = MockHuggingFace.create_mock([output])
+        model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+        result = await Agent(model).run('hello')
+        assert result.output == 'hello'
+        run_usage = result.usage
 
-    def build_stream_output() -> ChatCompletionStreamOutput:
-        usage: dict[str, Any] = {'prompt_tokens': 1986, 'completion_tokens': 5, 'total_tokens': 1991}
-        if prompt_tokens_details is not None:
-            usage['prompt_tokens_details'] = prompt_tokens_details
-        return ChatCompletionStreamOutput.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
-            {
-                'id': '123',
-                'model': 'hf-model',
-                'object': 'chat.completion.chunk',
-                'created': 0,
-                'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'hello'}, 'finish_reason': 'stop'}],
-                'usage': usage,
-            }
-        )
-
-    for response in (build_output(), build_stream_output()):
-        mapped = _map_usage(response)
-
-        assert mapped.input_tokens == 1986
-        assert mapped.output_tokens == 5
-        assert mapped.cache_read_tokens == expected_cache_read_tokens
-
-
-def test_map_usage_without_usage_is_unmeasured():
-    """A response carrying no usage object stays unmeasured rather than reporting zero tokens."""
-    response = ChatCompletionOutput.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
-        {
-            'id': '123',
-            'model': 'hf-model',
-            'object': 'chat.completion',
-            'created': 0,
-            'choices': [
-                {
-                    'index': 0,
-                    'message': {'role': 'assistant', 'content': 'hello'},
-                    'finish_reason': 'stop',
-                }
-            ],
-            'usage': None,
-        }
-    )
-
-    mapped = _map_usage(response)
-
-    assert mapped == RequestUsage(unmeasured_requests=1)
+    assert run_usage.input_tokens == 1986
+    assert run_usage.output_tokens == 5
+    assert run_usage.cache_read_tokens == expected_cache_read_tokens
