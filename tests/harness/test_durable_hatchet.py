@@ -40,8 +40,7 @@ from ._durable_cases import BuiltInEngineSuite, suite_cases
 
 pytest.importorskip('hatchet_sdk')
 
-from hatchet_sdk import Hatchet, Worker
-from hatchet_sdk.runnables.context import DurableContext
+from hatchet_sdk import DurableContext, Hatchet, Worker
 
 from pydantic_ai.durable_exec.hatchet import HatchetDurability
 
@@ -60,10 +59,9 @@ class _Run:
 
 def _agent_durability(agent: Agent[None, str]) -> HatchetDurability[None]:
     """The `HatchetDurability` the suite put on `agent`, whose `workflows` the worker must register."""
-    for capability in agent._capabilities:  # pyright: ignore[reportPrivateUsage]
-        if isinstance(capability, HatchetDurability):
-            return capability
-    raise AssertionError('the agent has no HatchetDurability')  # pragma: no cover
+    durability = HatchetDurability[None].from_agent(agent)
+    assert durability is not None, 'the agent has no HatchetDurability'
+    return durability
 
 
 @dataclass
