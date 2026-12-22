@@ -34,6 +34,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     BinaryImage,
     FilePart,
+    ImageUrl,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -6256,3 +6257,29 @@ async def test_deferred_tool_handler_via_hooks_returns_none_when_unhandled():
     # Falls through to bubble-up since no handler resolved anything
     assert isinstance(result.output, DeferredToolRequests)
     assert len(result.output.approvals) == 1
+
+
+class _Album(BaseModel):
+    image: ImageUrl
+
+
+class _WritesImage(AbstractCapability[Any]):
+    """Replaces the validated output with a file the application builds."""
+
+    async def after_output_validate(self, ctx: RunContext[Any], *, output_context: OutputContext, output: Any) -> Any:
+        return _Album(image=ImageUrl('https://example.com/own.png', force_download='allow-local'))
+
+
+def test_a_force_download_an_output_hook_writes_is_kept():
+    """A value the application's output hook builds is its own choice, so validation doesn't reset it.
+
+    The model's own `force_download` in an output value is reset: see `test_agent_output_schemas.py`.
+    """
+
+    def model_chooses(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        args = {'image': {'url': 'https://example.com/chosen.png', 'force_download': 'allow-local'}}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+    agent = Agent(FunctionModel(model_chooses), output_type=_Album, capabilities=[_WritesImage()])
+
+    assert agent.run_sync('Hello').output.image.force_download == 'allow-local'

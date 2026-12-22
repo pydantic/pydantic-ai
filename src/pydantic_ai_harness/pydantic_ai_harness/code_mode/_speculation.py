@@ -735,7 +735,9 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
         tool_manager = ToolManager(
             toolset=step.wrapped,
             root_capability=parent_manager.root_capability if parent_manager is not None else None,
-            ctx=ctx,
+            # The stream hook's context is `CodeMode`'s own, but the launched tool is the application's: it runs
+            # unattributed and outside capability dispatch, as its cold call from `run_code` does.
+            ctx=replace(ctx._attributed_to(None), capability_active=None),  # pyright: ignore[reportPrivateUsage]
             tools=step.wrapped_tools,
         )
         args = schema_arg_names(step.wrapped_tools[original_name].tool_def, extracted.kwargs)

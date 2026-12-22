@@ -98,10 +98,25 @@ def hosted_toolset(
     if client is not None:
         from pydantic_ai.mcp import MCPToolset
 
-        return MCPToolset(client, id=id, include_instructions=include_instructions)
+        return MCPToolset(own_session(client), id=id, include_instructions=include_instructions)
     if callable(auth):
         return per_run_connection(auth, connect, id=id, expects=expects)
     return connect(auth)
+
+
+def own_session(client: MCPToolsetClient) -> MCPToolsetClient:
+    """A fresh copy of a `fastmcp.Client` on an HTTP or in-memory transport, so each toolset opens its own session.
+
+    Toolsets sharing one `Client` share its session: once it drops, none can reconnect until all have exited.
+    A connected client, or one on a transport that keeps one connection for all its clients (stdio), is kept.
+    """
+    from fastmcp import Client
+    from fastmcp.client.transports import FastMCPTransport, SSETransport, StreamableHttpTransport
+
+    per_session = (StreamableHttpTransport, SSETransport, FastMCPTransport)
+    if isinstance(client, Client) and isinstance(client.transport, per_session) and not client.is_connected():
+        return client.new()
+    return client
 
 
 def prefixed_toolset(toolset: AbstractToolset[AgentDepsT], prefix: str | None) -> AbstractToolset[AgentDepsT]:

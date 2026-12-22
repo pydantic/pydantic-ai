@@ -1561,6 +1561,10 @@ async def test_bedrock_model_other_parameters(allow_model_requests: None, bedroc
     assert result.output == snapshot(
         'The capital of France is Paris. Paris is not only the capital city but also the most populous city in France, known for its significant cultural, political, and economic influence both within the country and globally. It is famous for landmarks such as the Eiffel Tower, the Louvre Museum, and the Notre-Dame Cathedral, among many other historical and architectural treasures.'
     )
+    assert result.response.provider_details == {
+        'finish_reason': 'max_tokens',
+        'additional_model_response_fields': 'test',
+    }
 
 
 async def test_bedrock_unified_service_tier(

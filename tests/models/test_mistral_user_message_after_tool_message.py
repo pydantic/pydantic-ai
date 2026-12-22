@@ -64,7 +64,7 @@ async def test_mistral_api_accepts_user_message_after_tool_message(
 
     assert result.output
     assert _roles_on_the_wire(request_capture.body('/chat/completions')) == snapshot(
-        ['user', 'assistant', 'tool', 'tool', 'user']
+        ['user', 'assistant', 'tool', 'tool', 'user', 'system']
     )
 
 
@@ -116,7 +116,8 @@ async def test_user_message_after_tool_message_separator(
         await agent.run('Should I bring a jacket?', message_history=_tool_then_user_history())
 
     messages = cast(list[dict[str, Any]], bodies[0]['messages'])
-    assert [message['role'] for message in messages] == expected_roles
+    # The note that the history's tools, which this agent doesn't define, are no longer available comes last.
+    assert [message['role'] for message in messages] == [*expected_roles, 'system']
     separators = [
         message['content'] for message in messages if message['role'] == 'assistant' and not message.get('tool_calls')
     ]

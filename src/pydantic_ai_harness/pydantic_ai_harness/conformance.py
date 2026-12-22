@@ -15,7 +15,7 @@ import asyncio
 import importlib
 import io
 import threading
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -66,9 +66,11 @@ from .compaction import (
 from .conversation_search import ConversationSearch, SnapshotHistorySource
 from .dynamic_output import DynamicOutput, OutputModelStore
 from .file_system import FileSystem
+from .freehand import Freehand
 from .guardrails import ToolGuardrail
 from .macroscope import Macroscope
 from .memory import InMemoryMemoryStore, Memory
+from .peers import PeerDelivery, PeerEndpoint, PeerInfo, PeerMessageBatch, Peers, PeerSender, SqlitePeerNetwork
 from .permissions import PermissionRule, Permissions
 from .plan_mode import PlanApprovalDecision, PlanApprovalRequest, PlanMode, PlanModeGuard, ask_plan_approval
 from .planning import Planning, SqlitePlanStore
@@ -431,6 +433,69 @@ _FILE_EDITS = (
 """A file written, edited, then read back."""
 
 
+class _ConformancePeerEndpoint:
+    """`PeerEndpoint` wrapper that seeds the conformance mailbox on first use and counts `take` and `send`."""
+
+    def __init__(self, network: _ConformancePeerNetwork, address: str) -> None:
+        self._network = network
+        self._address = address
+
+    async def list_peers(self) -> Sequence[PeerInfo]:
+        await self._network.ensure_seeded()
+        return await self._network.inner.endpoint(self._address).list_peers()
+
+    async def send(
+        self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
+    ) -> PeerDelivery:
+        await self._network.ensure_seeded()
+        _SUITE_COUNTS['peers.send'] += 1
+        return await self._network.inner.endpoint(self._address).send(
+            recipient, text, idempotency_key=idempotency_key, reply_to=reply_to
+        )
+
+    async def take(self, run_id: str, *, read_key: str, limit: int | None = None) -> PeerMessageBatch:
+        await self._network.ensure_seeded()
+        _SUITE_COUNTS['peers.take'] += 1
+        return await self._network.inner.endpoint(self._address).take(run_id, read_key=read_key, limit=limit)
+
+    async def acknowledge(self, run_id: str, message_ids: Sequence[str], *, claim_token: str | None = None) -> None:
+        await self._network.inner.endpoint(self._address).acknowledge(run_id, message_ids, claim_token=claim_token)
+
+    async def release(self, run_id: str, *, claim_token: str | None = None) -> None:
+        await self._network.inner.endpoint(self._address).release(run_id, claim_token=claim_token)
+
+
+class _ConformancePeerNetwork:
+    """`SqlitePeerNetwork` wrapper that registers `alice` and `bob` and seeds one inbox message via public APIs."""
+
+    def __init__(self, path: Path) -> None:
+        self.inner = SqlitePeerNetwork(path)
+        self._seeded = False
+
+    async def ensure_seeded(self) -> None:
+        if self._seeded:
+            return
+        for addr in ('alice', 'bob'):
+            try:
+                await self.inner.register(addr)
+            except UserError:
+                pass
+        await self.inner.deliver(
+            sender=PeerSender(id='bob', handle='bob'),
+            recipient='alice',
+            text='ready for review',
+            idempotency_key='conformance-seed-1',
+        )
+        self._seeded = True
+
+    def endpoint(self, address: str) -> PeerEndpoint:
+        return _ConformancePeerEndpoint(self, address)
+
+
+def _peers(directory: Path) -> list[AbstractCapability[None]]:
+    return [Peers[None](network=_ConformancePeerNetwork(directory / 'peers.sqlite'), address='alice')]
+
+
 CALLS: Mapping[str, Calls] = {
     'AskUser': Calls(
         (('ask_user_question', {'questions': [_QUESTION]}),), build=lambda _: [AskUser(answerer=_pick_first)]
@@ -453,6 +518,8 @@ CALLS: Mapping[str, Calls] = {
     ),
     # Its bundled file and shell tools in one run: the file edits, then a command that reads the edited file.
     'Coder': Calls((*_FILE_EDITS, ('shell', {'command': 'cat notes.md'})), build=_coder_repo),
+    # Minimal coding harness: one `shell` tool and workspace `transcript.json`.
+    'Freehand': Calls((('shell', {'command': 'echo ok'}),), build=_workspace(Freehand)),
     'CompactOnRequest': Calls(
         (('compact_context', {'focus': 'the plan'}),),
         # It only requests compaction: the agent's summarizer compacts, in the run's own compaction step.
@@ -499,6 +566,13 @@ CALLS: Mapping[str, Calls] = {
             ('delete_memory', {'file': 'missing.md'}),
         ),
         build=lambda _: [Memory(store=InMemoryMemoryStore())],
+    ),
+    'Peers': Calls(
+        (
+            ('list_peers', {}),
+            ('send_message', {'to': 'bob', 'text': 'hello'}),
+        ),
+        build=_peers,
     ),
     'Permissions': Calls(
         # `'auto'` runs the write and the plain command, and the rule denies the push without running it.

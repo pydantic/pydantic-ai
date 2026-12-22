@@ -75,6 +75,11 @@ def _tool_turns(count: int) -> list[ModelMessage]:
     return [*messages, _reply('done')]
 
 
+def read(path: str) -> str:
+    """The `read` tool `_tool_turns` calls, so a run of an agent with it doesn't record it as withdrawn."""
+    return f'contents of {path}'  # pragma: no cover
+
+
 def _summarizer(prompts: list[str] | None = None) -> FunctionModel:
     recorded = [] if prompts is None else prompts
 
@@ -244,9 +249,9 @@ class TestHandlers:
         assert automatic.compactions == []
 
     async def test_truncation_note_is_sent_in_the_conversation_summary_frame(self) -> None:
-        result = await Agent(TestModel(), capabilities=[SlidingWindowCompaction(keep_messages=2)]).compact_history(
-            _tool_turns(3)
-        )
+        result = await Agent(
+            TestModel(), tools=[read], capabilities=[SlidingWindowCompaction(keep_messages=2)]
+        ).compact_history(_tool_turns(3))
         model = OpenAIChatModel('gpt-5', provider=OpenAIProvider(api_key='test'))
         # Prepared first, as a run does: that is where the summary becomes data followed by its note.
         prepared = model.prepare_messages(result.all_messages())
@@ -310,7 +315,10 @@ Earlier work.
     async def test_reset_replaces_its_notice_and_needs_a_response_since_the_last(self) -> None:
         work_log = WorkLog[None](InMemoryWorkLogStore())
         agent = Agent(
-            TestModel(), deps_type=type(None), capabilities=[work_log, ResetCompaction(work_log, keep_messages=1)]
+            TestModel(),
+            deps_type=type(None),
+            tools=[read],
+            capabilities=[work_log, ResetCompaction(work_log, keep_messages=1)],
         )
         first = await agent.compact_history(_tool_turns(3))
         assert [record.handler for record in first.compactions] == ['reset']
@@ -409,7 +417,8 @@ class TestMemorySnapshots:
     async def test_only_the_latest_snapshot_of_each_scope_is_kept(self, handler: str) -> None:
         """An earlier snapshot of a scope is superseded by a later one, an empty one included.
 
-        One before a provider's compaction is no longer seen by the model, nor read by `Memory`, so it isn't carried.
+        The strategy doesn't carry one before a provider's compaction, but core adds the latest of its scope again after
+        that compaction, as for any part that must survive compaction, in a history without `run_id` too (#17183).
         """
         history = [
             _snapshot('from before', scope='before'),
@@ -435,7 +444,7 @@ class TestMemorySnapshots:
             for part in message.parts
             if isinstance(part, MemorySnapshotPart)
         ]
-        assert kept == [('other', 'works on X'), ('s', '')]
+        assert kept == [('other', 'works on X'), ('s', ''), ('before', 'from before')]
 
 
 class TestSummaryUsage:
@@ -596,6 +605,35 @@ class TestSummaryUsage:
                 usage_limits=UsageLimits(input_tokens_limit=15, count_tokens_before_request=True),
             )
         assert sent == ['first']
+
+    async def test_a_summarizer_that_cant_count_tokens_still_summarizes(self) -> None:
+        """Under `count_tokens_before_request`, a summarizer model that can't count tokens summarizes uncounted.
+
+        The run's model counts its requests ahead of them. The summarizer's `count_tokens` raises
+        `NotImplementedError`, so its request goes without the count, as other nested runs' do, rather than failing the
+        run.
+        """
+        sent: list[str] = []
+
+        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('summary')
+            return ModelResponse(parts=[TextPart('The summary.')])
+
+        agent = Agent(
+            _Counted(lambda messages, info: _reply('done')),
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                SummarizingCompaction(FunctionModel(summarize), keep_messages=1),
+            ],
+        )
+
+        result = await agent.run(
+            'next', message_history=_tool_turns(4), usage_limits=UsageLimits(count_tokens_before_request=True)
+        )
+
+        assert result.output == 'done'
+        assert sent == ['summary']
+        assert len(result.compactions) == 1
 
 
 class _Counted(FunctionModel):

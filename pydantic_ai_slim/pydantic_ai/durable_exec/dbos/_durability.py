@@ -76,6 +76,7 @@ from ._function_toolset import (
     patch_taken,
     patch_wrapped_capability_operations,
     patched_replay_stable_workspace_token,
+    refuses_calls_to_withdrawn_tools,
     refuses_output_while_pending,
     rolls_up_child_workflow_usage,
 )
@@ -319,6 +320,9 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             # Another step in the workflow started during the probe, which recorded nothing. Recovery's probe
             # finds that step at this position, so it takes the same branch.
             return False
+
+    async def _refuses_calls_to_withdrawn_tools(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return not self.in_durable_context or await refuses_calls_to_withdrawn_tools()
 
     async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
         return not self.in_durable_context or await refuses_output_while_pending(in_tool=ctx.tool_call_id is not None)

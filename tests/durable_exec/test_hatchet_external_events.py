@@ -80,6 +80,8 @@ class Records:
     model_calls: int = 0
     invocations: list[int] = field(default_factory=list[int])
     """Each time a durable task's code started: Hatchet counts a run again after an eviction."""
+    outputs: queue.Queue[dict[str, str]] = field(default_factory=queue.Queue[dict[str, str]])
+    """What each run of a durable task's code returned, so a test can wait for a replay to finish."""
 
 
 _records: list[Records] = []
@@ -192,8 +194,11 @@ def _build(hatchet: Hatchet) -> tuple[App, list[Any]]:
             else EvictionPolicy(ttl=eviction_ttl),
         )
         async def run(input: Prompt, ctx: DurableContext) -> dict[str, str]:
-            _current().invocations.append(ctx.invocation_count)
-            return {'output': (await agent.run(input.prompt)).output}
+            records = _current()
+            records.invocations.append(ctx.invocation_count)
+            output = {'output': (await agent.run(input.prompt)).output}
+            records.outputs.put(output)
+            return output
 
         tasks[name] = run
         workflows.extend([run, *agent_durability.workflows])
@@ -277,16 +282,23 @@ async def _task_run_id(app: App, workflow_run_id: str) -> str:
     return task_run.external_id
 
 
-async def _replay(app: App, workflow_run_id: str, task: str) -> dict[str, str]:
-    """Reset the finished durable task to after its last recorded event, so it runs again and replays every one."""
+async def _replay(app: App, records: Records, workflow_run_id: str) -> dict[str, str]:
+    """Reset the finished durable task to after its last recorded event, so it runs again and replays every one.
+
+    Returns what the replay returned. It waits for the replay itself to finish: the run's result reference can still
+    hold the first run's result, so a test waiting on it could end before the replay started, and the replay would then
+    record into the next test.
+    """
     await finished_in_olap(app.hatchet, workflow_run_id)
+    # The first run put its output before it returned, so it is already here.
+    records.outputs.get_nowait()
+    assert records.outputs.empty()
     task_run_id = await _task_run_id(app, workflow_run_id)
     log = await durable_event_log(app.hatchet, task_run_id)
     after_last = max(entry.node_id for entry in log) + 1
     await app.hatchet.runs.aio_reset_durable_task(task_run_id, node_id=after_last, branch_id=1)
-    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        outputs = await app.hatchet.runs.get_run_ref(workflow_run_id).aio_result()
-    return outputs[task]
+    # A thread blocked on `Queue.get` can't be cancelled, so the queue itself times out.
+    return await anyio.to_thread.run_sync(lambda: records.outputs.get(timeout=READINESS_WAIT_TIMEOUT))
 
 
 async def test_wait_properties_inside_a_durable_task(app: App) -> None:
@@ -317,7 +329,7 @@ async def test_a_replayed_durable_task_does_not_ask_again(app: App, records: Rec
         assert await ref.aio_result() == {'output': 'success: deleted a.txt'}
     model_calls = records.model_calls
 
-    replayed = await _replay(app, ref.workflow_run_id, 'pydantic_ai_test_external_approvals')
+    replayed = await _replay(app, records, ref.workflow_run_id)
     assert replayed == {'output': 'success: deleted a.txt'}
     assert records.asked_about == [['call-1']], 'the replay does not ask again'
     assert records.model_calls == model_calls, 'the replay takes the recorded model responses'
@@ -416,7 +428,7 @@ async def test_ask_user_waits_for_the_answer_and_a_replay_does_not_ask_again(app
     assert json.loads(output['output']) == {'Scope': ['All']}
     model_calls = records.model_calls
 
-    assert await _replay(app, ref.workflow_run_id, 'pydantic_ai_test_external_ask_user') == output
+    assert await _replay(app, records, ref.workflow_run_id) == output
     assert records.asked_about == [['Scope']], 'the replay does not ask again'
     assert records.model_calls == model_calls
 

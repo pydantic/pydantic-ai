@@ -9,7 +9,7 @@ const MODES: Record<PermissionMode, { label: string; title: string }> = {
   full: { label: 'Full access', title: 'Everything runs without asking.' },
   auto: {
     label: 'Auto',
-    title: 'File edits and commands run; commands that delete, push, install, or reach the network ask first.',
+    title: 'File edits run; commands ask first only when a reviewer flags them as destructive or they delete, push, install, or reach the network.',
   },
   'read-only': { label: 'Read only', title: 'Every file write and command asks first.' },
 }

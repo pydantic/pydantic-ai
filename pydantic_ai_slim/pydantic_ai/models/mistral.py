@@ -14,7 +14,12 @@ from typing_extensions import deprecated
 
 from .. import _model_errors, _utils
 from .._file_input import TEXT_DOCUMENT_MEDIA_TYPES, file_input_feature
-from .._http import HTTPTimeout, legacy_httpx
+from .._http import (
+    HTTPTimeout,
+    LegacyHTTPStatusError as _LegacyHTTPStatusError,
+    LegacyTimeoutException as _LegacyTimeoutException,
+    LegacyTransportError as _LegacyTransportError,
+)
 from .._run_context import RunContext
 from .._utils import (
     generate_tool_call_id as _generate_tool_call_id,
@@ -132,20 +137,6 @@ except ImportError as e:  # pragma: lax no cover
         'you can use the `mistral` optional group — `pip install "pydantic-ai-slim[mistral]"`'
     ) from e
 
-# A deprecated legacy `httpx.AsyncClient` raises its own exceptions, which `mistralai` lets through unwrapped too.
-# TODO(v3): drop these, along with legacy `httpx.AsyncClient` support.
-if TYPE_CHECKING:
-    from httpx import (
-        HTTPStatusError as _LegacyHTTPStatusError,
-        TimeoutException as _LegacyTimeoutException,
-        TransportError as _LegacyTransportError,
-    )
-else:
-    # Without legacy `httpx` no error is one of its classes, so the `httpx2` ones, caught anyway, stand in.
-    _LegacyHTTPStatusError = legacy_httpx.HTTPStatusError if legacy_httpx is not None else httpx2.HTTPStatusError
-    _LegacyTransportError = legacy_httpx.TransportError if legacy_httpx is not None else httpx2.TransportError
-    _LegacyTimeoutException = legacy_httpx.TimeoutException if legacy_httpx is not None else httpx2.TimeoutException
-
 
 @contextmanager
 def _map_api_errors(model_name: str) -> Generator[None]:
@@ -158,7 +149,9 @@ def _map_api_errors(model_name: str) -> Generator[None]:
             raise _map_status_error(e, model_name) from e
         raise ModelAPIError(model_name=model_name, message=e.message) from e
     except (httpx2.HTTPStatusError, _LegacyHTTPStatusError) as e:
-        # A retrying transport raises this for a status it gave up on, and `mistralai` lets it through unwrapped.
+        # A retrying transport raises this for a status it gave up on, and `mistralai` lets it through unwrapped. A
+        # deprecated legacy `httpx.AsyncClient` raises its own errors, here and below, which it lets through too.
+        # TODO(v3): drop the legacy errors, along with legacy `httpx.AsyncClient` support.
         body, _, text = _model_errors.transport_error_body(e.response)
         raise _status_error(
             model_name,

@@ -73,7 +73,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.result import AgentStream
-from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
+from pydantic_ai.run import AgentRun, AgentRunResult, AgentRunResultEvent
 from pydantic_ai.tools import DeferredToolRequests
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_graph import End
@@ -1579,10 +1579,66 @@ async def test_late_enqueue_from_an_earlier_call_with_a_reused_id_is_its_own_req
 
 
 async def test_tool_call_content_delivered_in_two_drains_keeps_enqueue_order():
-    """Content a call enqueues after the first delivery of the step still lands after what that delivery put in.
+    """Content for a call enqueued after the first delivery of the step still lands after what that delivery put in.
 
-    A task the tool started enqueues `b` while a `before_model_request` hook runs, between the delivery ahead of
-    the hooks and the one after them.
+    A `before_model_request` hook enqueues `b` through the tool call's own context, between the delivery ahead of the
+    hooks and the one after them.
+    """
+    tool_contexts: list[RunContext[object]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(msg, ModelResponse) for msg in messages):
+            return ModelResponse(parts=[TextPart(content='done')])
+        return ModelResponse(parts=[ToolCallPart(tool_name='inject_msg', args='{}', tool_call_id='call-1')])
+
+    @dataclass
+    class EnqueueForTheCall(AbstractCapability[object]):
+        async def before_model_request(
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if tool_contexts and any(isinstance(part, ToolReturnPart) for part in ctx.messages[-1].parts):
+                tool_contexts.pop().enqueue('b')
+            return request_context
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[EnqueueForTheCall()])
+
+    @agent.tool
+    async def inject_msg(ctx: RunContext[object]) -> str:
+        ctx.enqueue('a')
+        tool_contexts.append(ctx)
+        return 'ok'
+
+    result = await agent.run('Hello')
+    tool_request = result.all_messages()[2]
+    assert isinstance(tool_request, ModelRequest)
+    assert [part.content for part in tool_request.parts if isinstance(part, ToolReturnPart | UserPromptPart)] == [
+        'ok',
+        'a',
+        'b',
+    ]
+
+
+@dataclass
+class _ScreensRequestInput(AbstractCapability[object]):
+    """Stands in for a capability, such as `InputGuardrail`, whose request hooks screen what enters the request."""
+
+    @property
+    def _screens_request_input(self) -> bool:
+        return True
+
+
+@pytest.mark.parametrize('screens', [False, True])
+async def test_content_a_task_enqueues_while_the_request_hooks_run_waits_for_the_next_request_when_screened(
+    screens: bool,
+):
+    """Content a tool's task enqueues while a `before_model_request` hook runs waits only for a screening capability.
+
+    The task enqueues `b` between the delivery ahead of the hooks and the one after them. With a capability that
+    screens what enters the request, that delivery takes only what the hooks enqueued themselves, so `b` goes to the
+    next request, whose hooks see it. Without one, `b` goes into the request being prepared, as before.
+
+    A `FunctionModel` test, not VCR: the claim is the in-process order in which queued content is delivered, which a
+    recording can't pin.
     """
     first_delivered, b_enqueued = anyio.Event(), anyio.Event()
 
@@ -1592,16 +1648,18 @@ async def test_tool_call_content_delivered_in_two_drains_keeps_enqueue_order():
         return ModelResponse(parts=[ToolCallPart(tool_name='inject_msg', args='{}', tool_call_id='call-1')])
 
     @dataclass
-    class WaitForLateContent(AbstractCapability[Any]):
+    class WaitForLateContent(AbstractCapability[object]):
         async def before_model_request(
-            self, ctx: RunContext[Any], request_context: ModelRequestContext
+            self, ctx: RunContext[object], request_context: ModelRequestContext
         ) -> ModelRequestContext:
             if any(isinstance(part, ToolReturnPart) for part in ctx.messages[-1].parts):
                 first_delivered.set()
                 await b_enqueued.wait()
             return request_context
 
-    agent = Agent(FunctionModel(model_fn), capabilities=[WaitForLateContent()])
+    agent = Agent(
+        FunctionModel(model_fn), capabilities=[WaitForLateContent(), *([_ScreensRequestInput()] if screens else [])]
+    )
 
     async with anyio.create_task_group() as task_group:
 
@@ -1618,13 +1676,60 @@ async def test_tool_call_content_delivered_in_two_drains_keeps_enqueue_order():
             return 'ok'
 
         result = await agent.run('Hello')
-        tool_request = result.all_messages()[2]
-        assert isinstance(tool_request, ModelRequest)
-        assert [part.content for part in tool_request.parts if isinstance(part, ToolReturnPart | UserPromptPart)] == [
-            'ok',
-            'a',
-            'b',
-        ]
+        assert [
+            [part.content for part in message.parts if isinstance(part, ToolReturnPart | UserPromptPart)]
+            for message in result.new_messages()
+            if isinstance(message, ModelRequest)
+        ] == ([['Hello'], ['ok', 'a'], ['b']] if screens else [['Hello'], ['ok', 'a', 'b']])
+
+
+@pytest.mark.parametrize('screens', [False, True])
+async def test_outside_enqueue_while_the_request_hooks_run_lands_one_request_later_when_screened(screens: bool):
+    """`AgentRun.enqueue` while `before_model_request` runs waits for the next request, with a screening capability.
+
+    The hook's own content goes into the request it prepares either way. Without a capability that screens what
+    enters the request, the outside content joins it too, as before.
+
+    A `FunctionModel` test, not VCR: the claim is the in-process order in which queued content is delivered, which a
+    recording can't pin.
+    """
+    sent: list[list[str]] = []
+    runs: list[AgentRun[None, str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(
+            [
+                part.content
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+            ]
+        )
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    @dataclass
+    class EnqueueBoth(AbstractCapability[object]):
+        async def before_model_request(
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if ctx.run_step == 1:
+                ctx.enqueue('from the hook')
+                runs[0].enqueue('from outside')
+                await anyio.sleep(0)
+            return request_context
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[EnqueueBoth(), *([_ScreensRequestInput()] if screens else [])])
+
+    async with agent.iter('Hello') as agent_run:
+        runs.append(agent_run)
+        async for _ in agent_run:
+            pass
+
+    if screens:
+        assert sent == [['Hello', 'from the hook'], ['Hello', 'from the hook', 'from outside']]
+    else:
+        assert sent == [['Hello', 'from the hook', 'from outside']]
 
 
 @pytest.mark.moves_cache_prefix(reason=INSTRUCTIONS_CHANGE_MID_RUN)
@@ -2032,6 +2137,8 @@ async def test_enqueue_asap_with_rich_message_history_tail():
         )
 
     agent = Agent(FunctionModel(model_fn))
+    # The agent has the tool the history calls, so no removal is recorded.
+    agent.tool_plain(name='hint')(lambda: 'ok')
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='original prompt')]),
         ModelResponse(

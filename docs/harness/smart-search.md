@@ -13,8 +13,6 @@ model you choose: any Pydantic AI model works, and a [decision model](../models/
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/smart_search/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Smart Search: find code by what it does
@@ -188,19 +186,19 @@ Earlier releases declared no default `id`, so two always failed on the tool name
 
 ## Telemetry
 
-Each search opens a `smart search` span under its tool call, on the run's tracer. The span has these
+Each search opens a `smart search` span under its tool call. The span has these
 attributes:
 
-- `smart_search.judge_model`: the judge model.
-- `smart_search.files`, `.skipped_files`, `.snippets` and `.evaluated`: the coverage figures.
-- `smart_search.indexed_files`: how many files the search chunked and indexed. With `cache_index`, only
+- `pydantic_ai.smart_search.judge_model`: the judge model.
+- `pydantic_ai.smart_search.files`, `.skipped_files`, `.snippets` and `.evaluated`: the coverage figures.
+- `pydantic_ai.smart_search.indexed_files`: how many files the search chunked and indexed. With `cache_index`, only
   new and changed files are, so this shows how much the cache saved.
-- `smart_search.selection_complete`: whether the coverage was complete.
-- `smart_search.matches` and `.omitted_matches`: how many matches were returned and cut.
-- `smart_search.query`: the query, only when the run includes content in traces.
+- `pydantic_ai.smart_search.selection_complete`: whether the coverage was complete.
+- `pydantic_ai.smart_search.matches` and `.omitted_matches`: how many matches were returned and cut.
+- `pydantic_ai.smart_search.query`: the query, only when the run includes content in traces.
 
-A failed search records no exception on this span; the enclosing tool span reports it, redacted by the run's
-`include_content`. The judge runs are traced under the host run's instrumentation and `include_content` setting, so
+A failed search marks the span as an error with `error.type`; the exception's message, which can quote the
+arguments, is recorded only when the run includes content in traces. The judge runs are traced under the host run's instrumentation and `include_content` setting, so
 their prompts, which carry source snippets, are exported only as far as the host agent's own settings allow, and not
 at all when the host run isn't instrumented. Inside a durable engine worker, such as a Temporal activity, the run's
 capabilities are not available, so the judge runs follow the worker's own instrumentation, recording content only if

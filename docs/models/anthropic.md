@@ -20,6 +20,9 @@ To use [Anthropic](https://anthropic.com) through their API, go to [console.anth
 
 `AnthropicModelName` lists the latest Anthropic models for autocomplete. Any other model id the API accepts works too.
 
+!!! tip
+    For your own code, you can also use a [Claude subscription that includes Claude Code](claude-agent.md) instead of an API key: the `claude-agent:` prefix runs your agent on your logged-in Claude account through your own Claude Code. It's [for your own use only](claude-agent.md#claude-agent): use an API key for anything you offer to others.
+
 ## Environment variable
 
 Once you have the API key, you can set it as an environment variable:
@@ -115,6 +118,8 @@ The `AsyncAnthropic` client that the provider builds also retries failed request
 ## Image input {#image-input}
 
 Claude reads JPEG, PNG, GIF and WebP images, and an `image/jpg` file is sent as `image/jpeg`, the spelling the API accepts. An image of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance). `AnthropicModel` also takes PDF and plain-text documents, and no audio or video.
+
+An `ImageUrl` with `force_download=True` is labeled from the downloaded bytes when they are JPEG, PNG, GIF or WebP, unless you pass a `media_type` its URL doesn't imply, which is sent as passed. Other bytes keep the type the URL implies.
 
 ## Model settings
 
@@ -669,7 +674,7 @@ Each response sent in a thread records `'thread_fingerprint'` in its [`provider_
 
 ## Carried-over thinking
 
-A [`ThinkingPart`][pydantic_ai.messages.ThinkingPart] from history that can't ride Anthropic's native reasoning channel — most often because its signature didn't survive your storage round trip — is sent as text in a `user` message of its own ahead of the assistant turn it came from, wrapped in an `<assistant_thinking>` tag. That is why a request can carry a `user` turn you never wrote. See [the thinking page](../capabilities/thinking.md#carried-over-thinking) for why the assistant turn is the wrong place for it, and for the opt-out.
+A [`ThinkingPart`][pydantic_ai.messages.ThinkingPart] from history that can't ride Anthropic's native reasoning channel is handled by where it came from. Reasoning from another provider is left out of the request, since Anthropic refuses another model's as `reasoning_extraction`; your stored history keeps it. Reasoning from Anthropic, most often because its signature didn't survive your storage round trip, and reasoning with no `provider_name` are sent as text in a `user` message of its own ahead of the assistant turn it came from, wrapped in an `<assistant_thinking>` tag. That is why a request can carry a `user` turn you never wrote. See [the thinking page](../capabilities/thinking.md#carried-over-thinking) for why the assistant turn is the wrong place for it, and for the opt-outs.
 
 ## Token counting
 

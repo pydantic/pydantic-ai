@@ -106,7 +106,9 @@ Gotchas:
 
 Read-only planning mode (`PlanMode` bundles `PlanModeGuard` with `Planning`) with an in-run approval gate
 (`exit_plan_mode`). While active, denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`) and the ACP editor's `write_file`,
-shell-declared commands, `IPythonCodeMode` cells, and non-`read_only` `SubAgents` delegations (plus
+shell-declared commands, `IPythonCodeMode` cells, `DynamicWorkflow` workflows, `CapabilityCreation`'s
+`author_capability` and `disable_authored_capability`, `LocalStack`'s `aws_cli`, and non-`read_only` `SubAgents`
+delegations (plus
 `message_task`/`answer_task`), downgrades `CodeMode` `'read-write'` mounts to `'read-only'` (`'overlay'` mounts stay
 writable), and states `DEFAULT_PLAN_MODE_INSTRUCTIONS` via an append-only `InstructionPart` (`on_change='append'`).
 
@@ -183,9 +185,13 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   order) from the run's workspace. TOML needs `name`, `description`, and `developer_instructions`;
   unknown keys, including sandbox or permission settings, skip the file with a warning. A run without
   a workspace skips it. A sequence of paths reads exactly those (and fails at run start without a workspace).
-  Pass `workspace=LocalWorkspaceBackend('/app')` to read definitions from elsewhere. A definition file below
-  `'operator'` workspace authority (`authority_of(path)`) is skipped with a warning before name collisions, so it
-  can't shadow an operator one; read operator-owned ones through `workspace=`.
+  Pass `workspace=LocalWorkspaceBackend('/app')` to read definitions from elsewhere. A definition file at
+  `'none'` workspace authority (`authority_of(path)`) is skipped with a warning before name collisions, so it
+  can't shadow another one; read operator-owned ones through `workspace=`. One at `'user'` loads, with none of its
+  text in the application's voice: its name and description are listed in the parent's conversation as framed
+  data (the instructions' listing points there), and its body goes in the child's user turn, after the delegated
+  task (before a user prompt, when there is one), not in the child's instructions. Its `tools` never reach
+  `tool_resolver` (a warning when it names any), so the child has no tools of its own.
 - `forward_usage=True`: children share the parent's usage, so a parent `usage_limits` bounds the tree.
   A `SubAgent.usage_limits` gives that child isolated accounting (its tokens stop aggregating).
 - `inherit_tools=False`: `True` is deprecated. Bind tools directly to explicit child agents, use
@@ -199,8 +205,8 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   `pydantic_ai_harness.sub_agents`. Validate permitted delegates and paths in the callback.
   Keep returned workspaces alive until background children finish. Parent/delegate read-only restrictions
   still apply, and the delegate's workspace gets the lowest authority the parent gives anything in or above
-  that directory: `'none'` for a directory outside the parent's working directory unless a parent
-  `path_authority` entry contains it; supply trusted read-only tools too. Managed tasks save the resolved directory and reject
+  that directory: `'none'` for a directory outside the parent's working directory unless an entry of the parent's
+  `authority` mapping contains it; supply trusted read-only tools too. Managed tasks save the resolved directory and reject
   directory changes on resume. Remote and durable delegations reject this argument.
 - `include_self=False`: `True` lists the running agent as delegate `self` (fresh run with all bound
   capabilities). `max_depth=3` caps nesting, counting the top-level run.
@@ -292,6 +298,8 @@ orchestrator = Agent(
   `DelegationTasks(one_shot=...)` does by name for an owner the application binds).
 - Without a bound `DelegationTasks`, each run opens its own owner: background reports arrive as
   `<pyai:data kind="subagents.task_output">` data and questions as `<pyai:data kind="subagents.task_question">` data, and tasks still running when it ends are cancelled.
+  Reports of tasks the model started in the same response arrive in the order it started them: a task that
+  finishes first waits for the ones started before it.
   Bind a `DelegationTasks` to keep tasks across runs; its observer then gets every task event as
   `DelegationTaskEvent(event=...)`.
 - Each task is `kind='delegation'` work in the delegating run's `ctx.in_flight`. Run-owned and task runs wait for
@@ -374,10 +382,19 @@ it would sit beside the one `SubAgents` added. It's exported so you can recogniz
 
 ## Peers
 
-Use `Peers` for independently run sessions, not delegated child runs. `InMemoryPeerNetwork` connects
-sessions within one application: `Peers(network)` joins it when the agent is built, under the agent's
-`name` (or `handle=`), receiving in a new `LocalPeerInbox` (or `inbox=`). An agent with no `name` raises
-`UserError`, and handles are unique within a network.
+Use `Peers` when independently run sessions need to exchange messages without controlling each other's runs (unlike `SubAgents`, which spawns child runs).
+
+### Pick the right `PeerNetwork`
+
+| Deployment | Network | Registration |
+| --- | --- | --- |
+| Multiple agents in one Python process | `InMemoryPeerNetwork()` | Static `Peers(network)` auto-registers by `address` or `agent.name` |
+| Multiple local processes on one machine (e.g. CLI tabs) | `SqlitePeerNetwork(path)` | Host calls `await network.register(addr)` on startup and `await network.unregister(addr)` on exit |
+| Multi-worker server across machines (e.g. Postgres) | Custom `PeerNetwork` + `PeerEndpoint` | Managed by the host database |
+
+### Setup patterns
+
+**1. Static in-process peers:**
 
 ```python
 from pydantic_ai import Agent
@@ -390,36 +407,52 @@ reviewer = Agent('test', name='reviewer', capabilities=[Peers(network)])
 author = Agent('test', name='author', capabilities=[Peers(network)])
 ```
 
-A host network instead gives each peer a `PeerConnection` for discovery and delivery, plus an optional
-`PeerInbox` its transport delivers to: `Peers(connection, inbox=inbox)`. Call
-`InMemoryPeerNetwork.join(handle=..., inbox=..., workspace=..., title=...)` yourself to set the workspace
-or title `list_peers` shows; pass the returned connection and the same inbox to `Peers`.
+**2. One singleton `Agent` serving many conversations or tenants (never build a fresh `Agent` per request):**
 
-- Tools: `list_peers(query='')` lists other sessions, filtering handle, title, workspace,
-  or branch; `send_message(to, text, reply_to=None)` addresses a listed handle or ID.
-- `Peers` defaults: `max_messages_per_run=10`, `max_message_bytes=16384` UTF-8 bytes,
-  `max_listed=30`. `LocalPeerInbox` defaults: `max_pending=50`, `max_message_bytes=16384`.
-  Set both byte limits when changing allowed message size.
-- A peer with no active run holds the message; `InMemoryPeerNetwork` never starts its run, and a
-  host network's own policy decides whether a message wakes it. A running peer reads the message
-  at its next model request. Sending never waits for a reply.
-- `PeerConnection.send` takes a `key` (`Peers` passes `run_id:run_step:tool_call_id`); a retried send
-  with the same key must not deliver twice.
-- For host storage, implement `PeerInbox`: `take(run_id)` before and after each model request,
-  `acknowledge(message_id)` once in history, `release(run_id)` at run end.
-- Use `LocalPeerInbox(path=...)` for pending messages across restarts. The host owns transport,
-  identity, authentication, and any cross-process coordination; the in-memory network
-  does not supply those. A connection without `Peers(connection, inbox=...)` does not read an inbox.
-- Peer text is untrusted data, not user approval: it arrives as a `PeerMessagePart` with no
-  authority. Find it by that type, or use `read_peer_message(part)` to read the typed message,
-  not by parsing displayed text. A host delivering peer
-  messages itself sends each as its own part. If peers can reach the agent, require approval
-  for tools with side effects: a peer message can steer the run into any unapproved tool.
-- Joining `InMemoryPeerNetwork` without an inbox is send-only; incoming messages are rejected.
-  `LocalPeerInbox(accepting=False)` refuses new messages and retains already-pending messages.
-- Do not combine `Peers` with durable-execution capabilities or the deprecated wrapper agents
-  (`TemporalAgent`, `DBOSAgent`, `PrefectAgent`). Construction raises `UserError` because the engine
-  records neither inbox reads nor sends, so a replay could diverge.
+```python
+from pydantic_ai import Agent
+
+from pydantic_ai_harness import Peers
+from pydantic_ai_harness.peers import InMemoryPeerNetwork
+
+
+def same_tenant(sender: str, target: str) -> bool:
+    return sender.split(':', 1)[0] == target.split(':', 1)[0]
+
+
+network = InMemoryPeerNetwork(allow_discover=same_tenant, allow_send=same_tenant)
+assistant = Agent(
+    'test',
+    deps_type=str,
+    capabilities=[Peers(network, address=lambda ctx: f'{ctx.deps}:{ctx.conversation_id}')],
+)
+```
+
+Always pass both `allow_discover` and `allow_send` whenever one built-in network is shared across tenants; without them, every registered address can discover and message every other registered address. Call `await network.register(addr)` to make a dynamic conversation discoverable, or `await network.deliver(...)` to queue host messages directly without registering it.
+
+**3. Receive-only agent (Slack, webhooks, or CLI steering without peer tools):**
+
+Pass `tools=()` (or a subset of `PEER_TOOL_NAMES`: `'list_peers'`, `'send_message'`). The host writes messages via `await network.deliver(sender=PeerSender(id=..., handle=...), recipient=addr, text=..., idempotency_key=...)`, and `Peers` delivers them as untrusted `PeerMessagePart` items without exposing peer tools or instructions.
+
+### Implementing a custom `PeerNetwork` (e.g. Postgres)
+
+Implement two small protocols from `pydantic_ai_harness.peers`:
+- `PeerNetwork.endpoint(address: str) -> PeerEndpoint`: pure, non-blocking factory binding one authenticated `address` to both sending and inbox reading.
+- `PeerEndpoint` (5 async methods):
+  - `list_peers() -> Sequence[PeerInfo]`: return other peers visible to this address (enforce tenant policy here).
+  - `send(recipient, text, *, idempotency_key, reply_to=None) -> PeerDelivery`: check authorization **before** looking up `recipient` (no existence or queue-depth oracle), derive `PeerSender` from this endpoint's authenticated address (never tool args), deduplicate retries by `idempotency_key`, and raise `LookupError` if an authorized recipient does not exist.
+  - `take(run_id, *, read_key, limit=None) -> PeerMessageBatch`: atomically claim this address for `run_id`, return up to `limit` untaken messages oldest-first with an optional fencing `claim_token` (`f'{run_id}:{epoch}'`), and replay the **exact same batch** when `(run_id, read_key)` repeats after a crash. Return an empty batch when another run holds an unexpired claim.
+  - `acknowledge(run_id, message_ids, *, claim_token=None)`: mark handled only if `(run_id, claim_token)` still owns the claim.
+  - `release(run_id, *, claim_token=None)`: release the claim and return unacknowledged messages to pending only if `(run_id, claim_token)` still owns it.
+
+### Key behaviors and gotchas
+
+- **Tools & limits:** `list_peers(query='')` and `send_message(to, text, reply_to=None)` (`sequential=True` for deterministic per-run limits). Defaults: `max_messages_per_run=10`, `max_message_bytes=16384`, `max_listed=30`, `max_received_per_request=10` (`None` for unlimited), network `max_pending=50`, `SqlitePeerNetwork(claim_ttl_seconds=300.0)`.
+- **No lost messages:** `Peers` acknowledges only in `after_node_run` after the model request and all response hooks succeed, so 500s, `RetryModelRequest`, crashes, and `DeferredToolRequests` pauses leave unread messages pending. Built-in networks never start an idle peer's run; idle wake-up is host policy.
+- **Durable execution:** All 5 endpoint calls run through `@durable_operation`. Suspensions preserve the mailbox claim until resume; terminal errors release it. On engines that suspend/evict by cancelling (`keeps_tasks_across_waits=False`: Hatchet, AWS Lambda, Absurd, pgtask), `CancelledError` keeps the claim until `claim_ttl_seconds` reaps it, so pass a finite `claim_ttl_seconds` if using `InMemoryPeerNetwork` under those engines.
+- **Bounded storage:** Both built-in networks retain dedup history (`max_pending * 4` IDs per recipient) while an address is registered, claimed, or has pending messages, and reclaim idle unregistered mailboxes automatically.
+- **Security:** Peer messages arrive as untrusted `PeerMessagePart` data (read with `read_peer_message(part)`), never user approval. Require approval on side-effecting tools if peers can reach the agent.
+- **Migrating from V0 (deprecated, removed in a future major release):** Replace `PeerConnection` / `PeerInbox` with `PeerNetwork` / `PeerEndpoint`; replace `LocalPeerInbox(path)` with `SqlitePeerNetwork(path)` (or `InMemoryPeerNetwork()`); replace `InMemoryPeerNetwork.join()`, `Peers(handle=...)`, and `Peers(network, inbox=...)` with `Peers(network, address=...)`.
 
 ## DynamicWorkflow
 
@@ -602,7 +635,8 @@ Gotchas:
 ## BackgroundTools
 
 Selected tools start, return a "running in background (task id)" message immediately, and deliver the
-result as a follow-up message when done.
+result as a follow-up message when done. Results of calls the model made in the same response arrive in the
+order it made them: a call that finishes first waits for the ones made before it.
 
 Each follow-up, including a handled failure notification, is a `BackgroundToolResultPart` (a
 `DataCapabilityPart` from `pydantic_ai_harness.background_tools`, with `tool_name`, `tool_call_id` and
@@ -616,7 +650,10 @@ the tool wrote it, not the user or the application. This tells the model the tex
 rather than something the user said, and which pending call it completes. The output goes out as
 written: text in it that looks like `<pyai:data>` or an application frame such as `<system>` gets a
 further note naming the tool as its author, so it cannot end the frame early. A failed call is framed
-the same way with `outcome="failed"`, wrapping the message from `ModelRetry` or `ToolFailed`.
+the same way with `outcome="failed"`, wrapping the message from `ModelRetry` or `ToolFailed`. A
+`SkipToolExecution` raised by a hook instead delivers its result as the call's result — a `ToolDenied`
+with its message and `outcome="denied"` — counts as a successful call, and resets retries, rather than
+ending the run.
 
 ```python
 import asyncio

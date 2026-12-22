@@ -114,6 +114,14 @@ def test_invalid_model(capfd: CaptureFixture[str]):
     assert capfd.readouterr().out.splitlines() == snapshot(['Error initializing potato:', 'Unknown model: potato'])
 
 
+def test_invalid_model_markup_name(capfd: CaptureFixture[str]):
+    # A markup-shaped model name (and the `UserError` naming it) prints literally, not `MarkupError`.
+    assert cli(['--model', 'potato[/foo]']) == 1
+    assert capfd.readouterr().out.splitlines() == snapshot(
+        ['Error initializing potato[/foo]:', 'Unknown model: potato[/foo]']
+    )
+
+
 def test_invalid_model_suggestion(capfd: CaptureFixture[str]):
     assert cli(['--model', 'claude:sonnet-5']) == 1
     assert capfd.readouterr().out.splitlines() == snapshot(
@@ -205,6 +213,47 @@ def test_agent_flag_set_model(
     assert isinstance(custom_agent.model, OpenAIChatModel)
 
 
+def test_intro_markup_model_name_prints_literally(
+    capfd: CaptureFixture[str],
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    env: TestEnv,
+    tmp_path: Path,
+    create_test_module: Callable[..., None],
+):
+    # A markup-shaped model name in the intro line prints literally, not `MarkupError`.
+    # The bare `--model` call below runs on the module-level `cli_agent` and sets its model;
+    # restore it so later banner tests still see the unset default.
+    monkeypatch.setattr(cli_agent, 'model', None)
+    env.set('OPENAI_API_KEY', 'xxx')
+    env.set('COLUMNS', '150')
+    create_test_module(custom_agent=Agent(TestModel(custom_output_text='hi')))
+    mocker.patch('pydantic_ai._cli.ask_agent')
+
+    assert cli(['--agent', 'test_module:custom_agent', '--model', 'openai:gpt[/foo]', 'hello']) == 0
+    assert 'using custom agent test_module:custom_agent with openai:gpt[/foo]' in capfd.readouterr().out.replace(
+        '\n', ''
+    )
+
+    assert cli(['--model', 'openai:gpt[/foo]', 'hello']) == 0
+    assert 'with openai:gpt[/foo]' in capfd.readouterr().out.replace('\n', '')
+
+    # A markup-shaped agent path (a JSON spec file, so the path itself can carry the markup)
+    # prints literally in both intro branches that name it.
+    spec_dir = tmp_path / 'agent['
+    spec_dir.mkdir()
+    spec_path = spec_dir / 'bar].json'
+    spec_path.write_text('{"model": "test"}')
+
+    assert cli(['--agent', str(spec_path), '--model', 'openai:gpt[/foo]', 'hello']) == 0
+    out = capfd.readouterr().out.replace('\n', '')
+    assert 'agent[/bar].json' in out
+    assert 'openai:gpt[/foo]' in out
+
+    assert cli(['--agent', str(spec_path), 'hello']) == 0
+    assert 'agent[/bar].json' in capfd.readouterr().out.replace('\n', '')
+
+
 def test_agent_flag_non_agent(
     capfd: CaptureFixture[str], mocker: MockerFixture, create_test_module: Callable[..., None]
 ):
@@ -218,6 +267,14 @@ def test_agent_flag_non_agent(
 def test_agent_flag_bad_module_variable_path(capfd: CaptureFixture[str], mocker: MockerFixture, env: TestEnv):
     assert cli(['--agent', 'bad_path', 'hello']) == 1
     assert 'Could not load agent from bad_path' in capfd.readouterr().out
+
+    # A markup-shaped agent path prints literally instead of crashing the friendly-error path.
+    assert cli(['--agent', 'bad[/foo]', 'hello']) == 1
+    assert capfd.readouterr().out.splitlines() == snapshot(['Error: Could not load agent from bad[/foo]'])
+
+    # A spec file path that does not exist fails the same friendly way.
+    assert cli(['--agent', 'missing.json', 'hello']) == 1
+    assert 'Could not load agent from missing.json' in capfd.readouterr().out
 
 
 @pytest.fixture
@@ -367,6 +424,15 @@ def test_mcp_config_errors(capfd: CaptureFixture[str], env: TestEnv, tmp_path: P
     out = capfd.readouterr().out
     assert 'Could not load MCP config' in out
     assert expected in out
+
+
+def test_mcp_config_markup_path_prints_literally(capfd: CaptureFixture[str], env: TestEnv, tmp_path: Path):
+    # A markup-shaped config path (and the loader error naming it) prints literally, not `MarkupError`.
+    env.set('OPENAI_API_KEY', 'test')
+    assert cli(['--mcp-config', str(tmp_path / 'missing[/foo].json'), 'hi']) == 1
+    out = capfd.readouterr().out
+    assert 'Could not load MCP config from' in out
+    assert 'missing[/foo].json' in out.replace('\n', '')
 
 
 def test_mcp_config_empty_value(capfd: CaptureFixture[str], env: TestEnv):
@@ -735,6 +801,64 @@ async def test_chat_keeps_toolsets_open_after_failed_turn(mocker: MockerFixture,
     assert toolset.full_releases == snapshot(1)
 
 
+async def test_run_chat_unknown_slash_command_with_markup_prints_literally_and_continues(
+    mocker: MockerFixture, env: TestEnv, tmp_path: Path
+):
+    """An unknown command containing Rich markup prints literally and the REPL continues."""
+    env.set('OPENAI_API_KEY', 'test')
+
+    with create_pipe_input() as inp:
+        inp.send_text('/hello [/foo]bar[/foo]\n')
+        inp.send_text('hello\n')
+        inp.send_text('/exit\n')
+        session = PromptSession[Any](input=inp, output=DummyOutput())
+        mocker.patch('pydantic_ai._cli.PromptSession', return_value=session)
+
+        output = StringIO()
+        console = Console(file=output, force_terminal=False, width=80)
+        agent = Agent(TestModel(custom_output_text='answer after unknown command'))
+        assert await run_chat(False, agent, console, 'monokai', 'clai', config_dir=tmp_path) == 0
+
+    rendered = output.getvalue()
+    assert 'answer after unknown command' in rendered
+    # The REPL replaces spaces in the typed command with `-`, so `/hello [/foo]bar[/foo]`
+    # arrives as `/hello-[/foo]bar[/foo]`; the markup must still print literally.
+    assert '/hello-[/foo]bar[/foo]' in rendered
+
+
+async def test_run_chat_failed_turn_with_markup_error_text_prints_literally_and_continues(
+    mocker: MockerFixture, env: TestEnv, tmp_path: Path
+):
+    """A failed turn whose error text contains Rich markup prints literally and the REPL continues."""
+    env.set('OPENAI_API_KEY', 'test')
+    attempts = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError('boom [/red]markup[/red]') from ValueError('cause [/dim]detail[/dim]')
+        return ModelResponse(parts=[TextPart('recovered')])
+
+    with create_pipe_input() as inp:
+        inp.send_text('hello\n')
+        inp.send_text('hello again\n')
+        inp.send_text('/exit\n')
+        session = PromptSession[Any](input=inp, output=DummyOutput())
+        mocker.patch('pydantic_ai._cli.PromptSession', return_value=session)
+
+        output = StringIO()
+        console = Console(file=output, force_terminal=False, width=80)
+        agent = Agent(FunctionModel(function=respond))
+        assert await run_chat(False, agent, console, 'monokai', 'clai', config_dir=tmp_path) == 0
+
+    rendered = output.getvalue()
+    assert 'boom [/red]markup[/red]' in rendered
+    assert 'Caused by: cause [/dim]detail[/dim]' in rendered
+    assert 'recovered' in rendered
+    assert attempts == snapshot(2)
+
+
 def test_custom_auto_suggest_completes_special_commands():
     """Typing a prefix of a slash command suggests the rest; anything else falls back to history."""
     suggest = CustomAutoSuggest(['/exit'])
@@ -929,6 +1053,18 @@ def test_handle_slash_command_usage_unknown_option():
         False,
     )
     assert io.getvalue() == snapshot('Unknown `/usage` option `/usage---foo`\n')
+
+
+def test_handle_slash_command_usage_unknown_option_with_markup():
+    # Markup-shaped input must print literally, not raise MarkupError from the interpolation.
+    io = StringIO()
+    assert handle_slash_command(
+        '/usage---foo[/bar]', [], False, Console(file=io), 'default', usage=RunUsage(), turns=0
+    ) == (
+        None,
+        False,
+    )
+    assert io.getvalue() == snapshot('Unknown `/usage` option `/usage---foo[/bar]`\n')
 
 
 def test_handle_slash_command_usage_not_a_flag():
