@@ -20,9 +20,28 @@ def config_dir() -> Path:
     return pax_dir(_xdg_home('XDG_CONFIG_HOME', '.config'))
 
 
+MAX_SUN_PATH_BYTES = 103
+SOCKET_FILE_RESERVE = 22  # '/' + 16 hex chars + '.sock'
+
+
 def state_dir() -> Path:
     """Where Pax keeps state that is not a preference, honouring an absolute `XDG_STATE_HOME`."""
     return pax_dir(_xdg_home('XDG_STATE_HOME', '.local/state'))
+
+
+def peer_socket_dir() -> Path:
+    """Default private per-user Unix socket directory for the `peers` plugin, fitting macOS `sun_path`."""
+    uid = os.getuid() if hasattr(os, 'getuid') else 0  # pragma: no branch
+    candidates: list[Path] = []
+    if (xdg_runtime := os.environ.get('XDG_RUNTIME_DIR')) and os.path.isabs(xdg_runtime):
+        candidates.append(Path(xdg_runtime) / 'pax-peers')
+    candidates.append(state_dir() / 'peers' / 'sockets')
+    if (tmpdir := os.environ.get('TMPDIR')) and os.path.isabs(tmpdir):
+        candidates.append(Path(tmpdir) / f'pax-peers-{uid}')
+    for candidate in candidates:
+        if len(os.fsencode(candidate)) + SOCKET_FILE_RESERVE <= MAX_SUN_PATH_BYTES:
+            return candidate
+    return Path('/tmp') / f'pax-peers-{uid}'
 
 
 def _xdg_home(variable: str, default: str) -> Path:

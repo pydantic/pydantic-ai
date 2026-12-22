@@ -16,7 +16,7 @@ import inspect
 import json
 import sys
 import unicodedata
-from collections.abc import Awaitable, Callable, Generator, Sequence
+from collections.abc import Awaitable, Callable, Collection, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -85,7 +85,7 @@ from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETT
 from pydantic_ai_pax.config.managed import LoadedManaged, managed_settings_path
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.paths import DIRECTORY_NAME, LEGACY_DIRECTORY_NAME, config_dir, state_dir
+from pydantic_ai_pax.paths import DIRECTORY_NAME, LEGACY_DIRECTORY_NAME, config_dir, peer_socket_dir, state_dir
 from pydantic_ai_pax.plugins import PluginHost
 from pydantic_ai_pax.plugins.process_plugins import handled_session
 from pydantic_ai_pax.runtime.live_registry import discovery_directories
@@ -231,8 +231,9 @@ def protected_paths(store: SettingsStore | None = None, managed: LoadedManaged |
     name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, as typed and
     resolved, every project's `.pax/` and `.clai/` folders, the user's Git config files, every repository's
     `.git/hooks/` and Git config files, including a submodule's, the files Pax keeps beside the `store`'s settings
-    database (its saved conversations, plans, code mode's state, work logs, prompt history, and logs), and the folders
-    `pax sessions` finds live processes through, each as written and resolved. So is the managed settings file,
+    database (its saved conversations, plans, code mode's state, work logs, prompt history, and logs), the folders
+    `pax sessions` finds live processes through, and the `peers/` state folder and default peer Unix socket folder,
+    each as written and resolved. So is the managed settings file,
     whether or not one exists: where a standard user can create it, as under `%ProgramData%` on Windows, writing it
     would apply its settings to everyone; elsewhere it is root-owned, so asking beats failing on `sudo`. In Pax's state
     folder, the orchestrator's chat file, which `workspace_destroy` reads the user's consent from, the workspace
@@ -261,6 +262,10 @@ def _reasons_by_glob(store: SettingsStore | None = None, managed: LoadedManaged 
             reasons.update(dict.fromkeys(_spellings(file), ORCHESTRATOR_PROTECTED))
         # The copies pinned hooks run are Pax's own settings, like the config folder.
         reasons.update(dict.fromkeys(_spellings(named / 'hooks'), PROTECTED))
+        # Peer SQLite databases, liveness locks, and Unix sockets live under `peers/`.
+        reasons.update(dict.fromkeys(_spellings(named / 'peers'), LIVE_PROTECTED))
+    # Default peer Unix socket directory may live under `$XDG_RUNTIME_DIR` or `$TMPDIR` outside `state_dir()/peers`.
+    reasons.update(dict.fromkeys(_spellings(peer_socket_dir()), LIVE_PROTECTED))
     # So an agent can't hide its own process from `pax sessions` with a plain `rm`.
     for directory in discovery_directories() or ():
         reasons.update(dict.fromkeys(_spellings(directory), LIVE_PROTECTED))
@@ -704,13 +709,15 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
 
     A call `upload_hold` gives a reason for is held in every mode.
 
-    Internal to built-ins (`browser`, `macroscope`).
+    Internal to built-ins (`browser`, `macroscope`, `peers`).
     """
 
     capability_id: str
     permission_mode: Callable[[], str]
     reason: str
     """Why a held call needs approval, shown on the approval card."""
+    tool_names: Collection[str] | None = None
+    """Optional subset of tool names on `capability_id` to hold; `None` holds every tool of that capability."""
     check_available: Callable[[], Awaitable[str | None]] | None = None
     """Availability check run on capability load; `None` skips the check."""
     upload_hold: Callable[[RunContext[AgentDepsT], ValidatedToolArgs], Awaitable[str | None]] | None = None
@@ -723,6 +730,7 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
         *,
         capability_id: str,
         reason: str,
+        tool_names: Collection[str] | None = None,
         check_available: Callable[[], Awaitable[str | None]] | None = None,
         upload_hold: Callable[[RunContext[AgentDepsT], ValidatedToolArgs], Awaitable[str | None]] | None = None,
     ) -> Self:
@@ -731,6 +739,7 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
             capability_id=capability_id,
             permission_mode=lambda: host_permission_mode(host.setting),
             reason=reason,
+            tool_names=tool_names,
             check_available=check_available,
             upload_hold=upload_hold,
         )
@@ -746,7 +755,11 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
         if tool_def.tool_kind == 'capability-load' and args.get('id') == self.capability_id:
             if self.check_available is not None and (error := await self.check_available()) is not None:
                 raise ModelRetry(error)
-        elif tool_def.capability_id == self.capability_id and not ctx.tool_call_approved:
+        elif (
+            tool_def.capability_id == self.capability_id
+            and (self.tool_names is None or tool_def.name in self.tool_names)
+            and not ctx.tool_call_approved
+        ):
             if self.upload_hold is not None and (held := await self.upload_hold(ctx, args)) is not None:
                 raise require_tool_approval(held)
             if self._holds(ctx):
