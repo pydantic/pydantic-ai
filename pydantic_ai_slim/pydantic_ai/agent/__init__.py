@@ -6121,6 +6121,10 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             if graph_deps.activated_capabilities and (run_error is None or not suspends_run(run_ctx, run_error)):
                 teardown_ctx = _agent_graph.build_run_context(agent_run.ctx, for_teardown=True)
                 teardown_ctx.validation_context = run_ctx.validation_context
+                if run_error is not None:
+                    # The node's own error, as `on_run_error` gets it, not what the graph's exit turned it into.
+                    node_error = agent_run._node_error  # pyright: ignore[reportPrivateUsage]
+                    teardown_ctx._run_error = node_error or run_error  # pyright: ignore[reportPrivateUsage]
                 await _deactivate_recording_failure(teardown_ctx, run_error, deactivation_errors)
 
 
@@ -6179,7 +6183,7 @@ async def _activated(
         raise
     finally:
         with run_step_scope(run_context, context_values):
-            await _deactivate_recording_failure(run_context, session_error, [])
+            await _deactivate_recording_failure(replace(run_context, _run_error=session_error), session_error, [])
 
 
 @contextmanager

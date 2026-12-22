@@ -1319,3 +1319,67 @@ async def test_the_children_of_a_combined_capability_activate_in_order_and_deact
             'one: deactivate',
         ]
     )
+
+
+@dataclass
+class _SeesRunError(AbstractCapability[None]):
+    """Records the `run_error` each `on_deactivate` sees."""
+
+    seen: list[BaseException | None] = field(default_factory=list[BaseException | None])
+
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        self.seen.append(ctx.run_error)
+
+
+@pytest.mark.parametrize('fails', [False, True], ids=['succeeds', 'fails'])
+async def test_on_deactivate_sees_how_the_run_ended(fails: bool) -> None:
+    """`ctx.run_error` is the error the run failed with, or `None` when it succeeded (#19527)."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if fails:
+            return ModelResponse(parts=[ToolCallPart('boom', {}, tool_call_id='boom')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    capability = _SeesRunError()
+    agent = Agent(FunctionModel(respond), capabilities=[capability], deps_type=type(None))
+
+    @agent.tool_plain
+    def boom() -> str:
+        raise LookupError('boom')
+
+    if fails:
+        with pytest.raises(LookupError, match='boom'):
+            await agent.run('hi')
+        [error] = capability.seen
+        assert isinstance(error, LookupError) and str(error) == 'boom'
+    else:
+        await agent.run('hi')
+        assert capability.seen == [None]
+
+
+async def test_on_deactivate_for_an_unload_mid_run_sees_no_run_error() -> None:
+    """Unloaded mid-run, the capability is deactivated then, before the run fails, so it sees `None`."""
+    calls = [
+        ToolCallPart('load_capability', {'id': 'watcher'}, tool_call_id='load'),
+        ToolCallPart('unload', {}, tool_call_id='unload'),
+        ToolCallPart('boom', {}, tool_call_id='boom'),
+    ]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[calls[sum(isinstance(message, ModelResponse) for message in messages)]])
+
+    capability = _SeesRunError(id='watcher', description='Watches.', defer_loading=True)
+    agent = Agent(FunctionModel(respond), capabilities=[capability], deps_type=type(None))
+
+    @agent.tool
+    def unload(ctx: RunContext[None]) -> str:
+        ctx.unload_capability('watcher')
+        return 'unloaded'
+
+    @agent.tool_plain
+    def boom() -> str:
+        raise LookupError('boom')
+
+    with pytest.raises(LookupError, match='boom'):
+        await agent.run('hi')
+    assert capability.seen == [None]
