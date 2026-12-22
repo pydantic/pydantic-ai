@@ -1,7 +1,7 @@
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Literal, cast
 
 from pydantic_ai import _model_errors
 from pydantic_ai._utils import is_str_dict
@@ -203,7 +203,7 @@ class CohereEmbeddingModel(EmbeddingModel):
         if extra_headers := settings.get('extra_headers'):  # pragma: no cover
             request_options['additional_headers'] = extra_headers
         if extra_body := settings.get('extra_body'):  # pragma: no cover
-            request_options['additional_body_parameters'] = cast(dict[str, Any], extra_body)
+            request_options['additional_body_parameters'] = dict(extra_body)
 
         # Determine truncation strategy: cohere_truncate takes precedence over truncate
         if 'cohere_truncate' in settings:

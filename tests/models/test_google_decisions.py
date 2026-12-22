@@ -430,7 +430,7 @@ async def test_extra_body_refused(allow_model_requests: None, extra_body: object
     agent = Agent(mock_model(endpoint), output_type=bool, instructions='Is this urgent?')
 
     with pytest.raises(UserError, match=message):
-        await agent.run('Server is down', model_settings={'extra_body': extra_body})
+        await agent.run('Server is down', model_settings={'extra_body': extra_body})  # pyright: ignore[reportArgumentType]
     assert endpoint.requests == []
 
 

@@ -46,10 +46,10 @@ def settings_beneath(settings: ModelSettings | None, own: ModelSettings | None) 
     kept = cast(ModelSettings, {key: value for key, value in settings.items() if key not in dropped})
     body = settings.get('extra_body')
     if isinstance(body, dict):
-        saved = cast(dict[str, object], body)
+        saved = body
         for path in _body_paths(own):
             saved = without_field(saved, path)
         own_body = own.get('extra_body')
-        if merged := saved | cast(dict[str, object], own_body) if isinstance(own_body, dict) else saved:
+        if merged := saved | own_body if isinstance(own_body, dict) else saved:
             kept['extra_body'] = merged
     return kept

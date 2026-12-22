@@ -553,7 +553,7 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors(monk
         with pytest.raises(UserError, match=reserved_key):
             await model.transcribe(AUDIO, settings={'extra_body': {reserved_key: 'hijacked'}})
     with pytest.raises(UserError, match='`extra_body` must be a dict'):
-        await model.transcribe(AUDIO, settings={'extra_body': 'not-a-dict'})
+        await model.transcribe(AUDIO, settings={'extra_body': 'not-a-dict'})  # pyright: ignore[reportArgumentType]
 
     el_error_cases: list[tuple[Callable[[httpx2.Request], httpx2.Response], type[Exception]]] = [
         (lambda req: httpx2.Response(401, json={'detail': 'invalid key'}), ModelAuthenticationError),

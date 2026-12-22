@@ -1225,7 +1225,7 @@ async def test_google_image_generation_caller_built_client_api_version():
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
 async def test_google_image_generation_warns_for_unmergeable_extra_body():
-    """`extra_body` is typed `object`, and only a string-keyed mapping can be merged into a JSON body.
+    """Only a string-keyed mapping can be merged into a JSON body.
 
     Anything else is dropped, and dropping an explicitly-set portable setting without saying so is what
     the xAI sibling already warns about for the same field.
@@ -1253,7 +1253,7 @@ async def test_google_image_generation_warns_for_unmergeable_extra_body():
         model = GoogleImageGenerationModel('gemini-2.5-flash-image', provider=provider)
 
         with pytest.warns(UserWarning, match=r'ignored unsupported settings: `extra_body`'):
-            await model.generate('a robot', settings={'extra_body': ['not-a-mapping']})
+            await model.generate('a robot', settings={'extra_body': ['not-a-mapping']})  # pyright: ignore[reportArgumentType]
 
     assert 'not-a-mapping' not in requests[0].content.decode()
 
@@ -5621,7 +5621,7 @@ async def test_cloudflare_invalid_image_overrides(extra_body: object):
         '@cf/black-forest-labs/flux-2-dev', provider=CloudflareProvider(api_key='token', account_id='account')
     )
     with pytest.raises(UserError, match=r'extra_body|scalar'):
-        await model.generate('A landscape', settings={'extra_body': extra_body})
+        await model.generate('A landscape', settings={'extra_body': extra_body})  # pyright: ignore[reportArgumentType]
 
 
 @pytest.mark.parametrize(

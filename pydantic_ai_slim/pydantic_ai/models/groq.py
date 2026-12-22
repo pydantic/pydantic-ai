@@ -503,10 +503,9 @@ class GroqModel(Model[AsyncGroq]):
             body_params['service_tier'] = service_tier
         extra_body = model_settings.get('extra_body')
         if body_params:
-            # `ModelSettings.extra_body` is typed `object`, so narrowing it for the merge reads back as `Unknown`.
             merged_extra_body: dict[str, object] = {}
             if isinstance(extra_body, Mapping):
-                merged_extra_body.update(extra_body)  # pyright: ignore[reportUnknownArgumentType]
+                merged_extra_body.update(extra_body)
             merged_extra_body.update(body_params)
             extra_body = merged_extra_body
 
