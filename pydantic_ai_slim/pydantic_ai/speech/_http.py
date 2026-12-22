@@ -16,7 +16,8 @@ from pydantic_ai._http import (
     LegacyTimeoutException,
     LegacyTransportError,
 )
-from pydantic_ai.exceptions import ModelAPIError
+from pydantic_ai.exceptions import ModelAPIError, UserError
+from pydantic_ai.models._transport_errors import transport_error_message
 from pydantic_ai.usage import RequestUsage
 
 from .result import SpeechAudioChunk, SpeechFinishEvent, SpeechStreamEvent
@@ -62,6 +63,9 @@ def request_kwargs(
     timeout: float | None = None,
 ) -> dict[str, Any]:
     """Build `httpx`/`httpx2` keyword arguments without redirects and with optional params/timeout."""
+    for key, value in headers.items():
+        if any(c in '\r\n\x00' for c in key) or any(c in '\r\n\x00' for c in value):
+            raise UserError('HTTP header names and values must not contain control characters.')
     kwargs: dict[str, Any] = {'headers': headers, 'json': body, 'follow_redirects': False}
     if params is not None:
         kwargs['params'] = params
@@ -88,7 +92,10 @@ async def post_speech(
         raise _model_errors.transport_status_error(model_name, e.response) from e
     except (httpx2.TransportError, LegacyTransportError) as e:
         raise _model_errors.connection_error(
-            model_name, str(e), e, timeout=isinstance(e, (httpx2.TimeoutException, LegacyTimeoutException))
+            model_name,
+            transport_error_message(e),
+            e,
+            timeout=isinstance(e, (httpx2.TimeoutException, LegacyTimeoutException)),
         ) from e
     if response.status_code >= 300:
         raise _model_errors.transport_status_error(model_name, response)
@@ -118,7 +125,10 @@ async def stream_speech(
         raise _model_errors.transport_status_error(model_name, e.response) from e
     except (httpx2.TransportError, LegacyTransportError) as e:
         raise _model_errors.connection_error(
-            model_name, str(e), e, timeout=isinstance(e, (httpx2.TimeoutException, LegacyTimeoutException))
+            model_name,
+            transport_error_message(e),
+            e,
+            timeout=isinstance(e, (httpx2.TimeoutException, LegacyTimeoutException)),
         ) from e
 
 
@@ -154,5 +164,8 @@ async def iter_speech_events(
         yield SpeechFinishEvent(usage=usage)
     except (httpx2.TransportError, LegacyTransportError) as e:
         raise _model_errors.connection_error(
-            model_name, str(e), e, timeout=isinstance(e, (httpx2.TimeoutException, LegacyTimeoutException))
+            model_name,
+            transport_error_message(e),
+            e,
+            timeout=isinstance(e, (httpx2.TimeoutException, LegacyTimeoutException)),
         ) from e

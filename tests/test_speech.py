@@ -845,3 +845,23 @@ async def test_instrumented_speech_model_edge_cases():
     assert 'BASE64_AUDIO_SECRET' not in (err_spans[0].status.description or '')
     for event in err_spans[0].events:
         assert 'BASE64_AUDIO_SECRET' not in str((event.attributes or {}).get('exception.message', ''))
+
+    # Header control characters are rejected before dispatch without echoing the secret value.
+    import httpx2
+
+    from pydantic_ai.speech._http import post_speech, request_kwargs
+
+    with pytest.raises(UserError, match='control characters') as ctrl_err:
+        request_kwargs({'Authorization': 'Bearer sk-SECRET\n'}, {})
+    assert 'sk-SECRET' not in str(ctrl_err.value)
+    assert ctrl_err.value.__cause__ is None
+
+    def raise_protocol(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.LocalProtocolError("Illegal header value b'Bearer sk-PROTO-SECRET\\n'", request=request)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(raise_protocol)) as client:
+        with pytest.raises(ModelAPIError, match=r'\[redacted\]') as proto_err:
+            await post_speech(
+                client, 'https://example.com/tts', model_name='m', headers={'X-Ok': '1'}, body={'text': 'hi'}
+            )
+    assert 'sk-PROTO-SECRET' not in str(proto_err.value)
