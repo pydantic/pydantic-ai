@@ -16,6 +16,7 @@ import anyio
 import anyio.lowlevel
 import httpx
 import pytest
+from pydantic import TypeAdapter
 from rich.console import Console
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext, Tool, ToolApproved
@@ -39,8 +40,11 @@ from pydantic_ai_pax.plugins.process_plugins import JoinedSessions, LiveRuntime,
 from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.live_registry import (
     ControlProtocolError,
+    Hello,
     LiveProcess,
     LiveRegistry,
+    SessionsStatus,
+    SessionStatusEntry,
     discovery_directories,
     listing as live_listing,
 )
@@ -259,6 +263,83 @@ async def test_cli_session_id_prefixes_are_unique_across_processes(
         assert {line.split('\t')[0] for line in lines[1:]} == {'deadbeef0', 'deadbeef1'}
         expected_name = name.replace('\u001b', '\\x1b').replace('\u0007', '\\x07')
         assert {line.split('\t')[1] for line in lines[1:]} == {expected_name}
+
+
+def test_a_hello_from_an_older_build_reads_its_queue_as_unknown() -> None:
+    """An older build's `hello` reply has no `queued`; `pax sessions --json` prints it as `null` (unknown), not `0`.
+
+    Not a VCR test: it makes no model request; it pins how a control frame from an older build is read.
+    """
+    reply = {
+        'op': 'hello_reply',
+        'instance': 'older',
+        'sessions': [
+            {
+                'id': 'a' * 32,
+                'name': 'home',
+                'conversation_id': 'c',
+                'title': '',
+                'workspace': '/w',
+                'model': 'test',
+                'status': 'idle',
+            }
+        ],
+    }
+    [entry] = TypeAdapter(Hello).validate_python(reply).sessions
+    assert entry.queued is None
+    record = json.loads(SessionsStatus(sessions=[SessionStatusEntry.from_live(entry)]).dump_json())
+    assert record['sessions'][0]['queued'] is None
+
+
+async def test_cli_json_status_follows_the_session_and_clears_an_ended_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`pax sessions --json` reports each session's status, model, open wait and queue, and drops a wait once it ends.
+
+    Not a VCR test: it makes no model request; it drives the live registry and the CLI in-process.
+    """
+    queued = [0]
+    host = PluginHost[None](name='peer', console=Console(file=io.StringIO()), settings={}, directory=lambda: tmp_path)
+    session = LiveRuntime(live_id='a' * 32, host=host, running=lambda: True, queued=lambda: queued[0])
+    registry = LiveRegistry(lambda: [session])
+    monkeypatch.setattr(sys, 'argv', ['pax', 'sessions', '--json'])
+
+    async def status() -> dict[str, object]:
+        await anyio.to_thread.run_sync(cli.run)
+        record = json.loads(capsys.readouterr().out)
+        assert record['version'] == 1
+        [entry] = record['sessions']
+        assert sorted(entry) == [
+            'conversation_id',
+            'id',
+            'model',
+            'name',
+            'queued',
+            'status',
+            'status_since',
+            'title',
+            'waiting_for',
+            'workspace',
+        ]
+        assert {key: entry[key] for key in ('id', 'name', 'conversation_id', 'title', 'workspace', 'model')} == {
+            'id': 'a' * 32,
+            'name': tmp_path.name,
+            'conversation_id': session.conversation.conversation_id,
+            'title': '',
+            'workspace': str(tmp_path),
+            'model': host.status.model,
+        }
+        assert datetime.fromisoformat(entry['status_since']).tzinfo is not None
+        return {key: entry[key] for key in ('status', 'waiting_for', 'queued')}
+
+    async with registry.serving(lambda callback: lambda: None):
+        assert await status() == {'status': 'running', 'waiting_for': None, 'queued': 0}
+        finished = session.wait_for_user(TOOL_APPROVAL_WAIT)
+        queued[0] = 2
+        assert await status() == {'status': 'waiting', 'waiting_for': TOOL_APPROVAL_WAIT, 'queued': 2}
+        finished()
+        queued[0] = 0
+        assert await status() == {'status': 'running', 'waiting_for': None, 'queued': 0}
 
 
 def test_cli_unsafe_registry_error_is_visible(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1016,7 +1097,8 @@ async def test_run_web_opens_more_sessions_in_their_own_folders(
         async with anyio.create_task_group() as group:
             group.start_soon(
                 lambda: run_web(
-                    settings_for=lambda project: Settings(model='test'),
+                    # `TestModel` calls every tool, and no one answers what `auto`'s reviewer leaves to the user.
+                    settings_for=lambda project: Settings(model='test', permissions='full'),
                     store=SettingsStore(tmp_path / 'config.db'),
                     project=ProjectSettings(),
                     console=Console(file=output, force_terminal=False, width=500),

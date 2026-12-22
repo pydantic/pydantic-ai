@@ -401,11 +401,18 @@ class TestWorkingDir:
         backend = OpenSandboxBackend(image='fake-image', connection=server.connection, working_dir=None)
         assert await backend.working_dir() == str(Path(working_dir).resolve())
 
-    async def test_one_that_cannot_be_created_is_an_error(self, server: FakeOpenSandbox, working_dir: str) -> None:
+    async def test_one_that_cannot_be_created_is_an_error_until_it_can(
+        self, server: FakeOpenSandbox, working_dir: str
+    ) -> None:
+        """The sandbox stays, and the next call tries the working directory again."""
         Path(working_dir, 'file').touch()
         backend = _create(server, f'{working_dir}/file/sub')
         with pytest.raises(WorkspaceError, match='Could not create or enter the working directory'):
             await backend.run(['true'])
+        ref = backend.ref
+        Path(working_dir, 'file').unlink()
+        assert (await backend.run(['pwd'])).stdout == f'{Path(working_dir, "file", "sub").resolve()}\n'
+        assert backend.ref == ref
 
     async def test_one_a_command_deleted_fails_later_commands_but_not_the_sandbox(
         self, server: FakeOpenSandbox, working_dir: str

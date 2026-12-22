@@ -886,7 +886,7 @@ class TestLoopJudge:
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
         script = _script([LOOP] * 60)
-        agent = _agent(script, DetectLoops(stream_detector=LoopJudge(model=FunctionModel(broken))))
+        agent = _agent(script, DetectLoops(stream_detector=LoopJudge(model=FunctionModel(broken)), id='loops'))
         agent.instrument = InstrumentationSettings(tracer_provider=provider)
 
         result = await agent.run('Explain', event_stream_handler=_drain)
@@ -894,7 +894,11 @@ class TestLoopJudge:
         assert result.output == 'done'
         assert [nudge.pattern for nudge in _nudges(result.all_messages())] == ['repeated_stream_text']
         [span] = [span for span in exporter.get_finished_spans() if span.name == 'loop judge failed']
-        assert dict(span.attributes or {}) == {'error.type': 'RuntimeError'}
+        assert dict(span.attributes or {}) == {
+            'pydantic_ai.capability.id': 'loops',
+            'pydantic_ai.capability.namespace': 'detect_loops',
+            'pydantic_ai.detect_loops.judge_error': 'RuntimeError',
+        }
 
     async def test_a_slow_judge_falls_back_to_the_heuristic(self):
         async def slow(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

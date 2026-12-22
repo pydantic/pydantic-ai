@@ -13,7 +13,6 @@ import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import timedelta
-from pathlib import Path
 from typing import Annotated, Any, NoReturn
 
 import anyio
@@ -29,7 +28,6 @@ from pydantic_ai_harness._code_tools import NATIVE_IN_CODE_MODE
 from pydantic_ai_harness._events import event_ctx
 from pydantic_ai_harness._output import TRUNCATED_METADATA_KEY, TRUNCATION_MARKER_START, truncate_tail
 from pydantic_ai_harness._typeguards import is_tool_return
-from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored
 from pydantic_ai_harness._workspace import metadata_dir, require_workspace, supports_commands
 from pydantic_ai_harness.shell._events import (
     CommandBackgroundedEvent,
@@ -178,19 +176,17 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         denied_env_patterns: Sequence[str] = (),
         secret_env: Mapping[str, str] | None = None,
         tools: Sequence[str] = RUN_SCOPED_TOOL_NAMES,
-        cwd: Path | None = None,
         id: str | None = None,
     ) -> None:
         super().__init__(id=id)
-        if cwd is not None:
-            warn_argument_ignored('ShellToolset', 'cwd', SET_WORKING_DIR_ON_THE_WORKSPACE, stacklevel=3)
         # Names this instance's saved directory when the run context has no run ID.
         self._instance_key = uuid.uuid4().hex
         # The run whose directory this instance last saved, to tell a lost state file from a fresh run.
         self._saved_cwd_run: str | None = None
         self._allowed_commands = list(allowed_commands)
         self._denied_commands = list(denied_commands)
-        self._denied_operators = list(denied_operators)
+        # An empty entry is in every command, so it would be found first and mask the other operators.
+        self._denied_operators = [op for op in denied_operators if op]
         self._default_timeout = default_timeout
         self._max_output_chars = max_output_chars
         validate_file_limit(max_file_bytes, persistent=PERSISTENT_TOOL_NAME in tools)

@@ -71,6 +71,8 @@ from pydantic_ai.messages import (
     CapabilityPart,
     CapabilitySource,
     DocumentUrl,
+    LoadCapabilityCallPart,
+    LoadCapabilityReturnPart,
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
@@ -98,7 +100,10 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 
 from ..batch_utils import FAST_BATCH_SETTINGS
 from ..conftest import try_import
-from ..harness._recording_durability import RecordingDurability as HarnessRecordingDurability
+from ..harness._recording_durability import (
+    RecordingDurability as HarnessRecordingDurability,
+    SerializedContextDurability,
+)
 from ..model_lifecycle_utils import LifecycleTrackingModel
 from ..models.conftest import scale_download_limits, serve_text_files
 from .preamble_text import (
@@ -2698,6 +2703,98 @@ async def test_decorated_process_history_runs_as_one_durable_operation_per_step(
     assert first.parts[0].content == 'latest'
 
 
+class DurableProcessHistoryReadingRequest(AbstractCapability[Any]):
+    """A durable `process_history` that reads a field describing the request the history is processed for."""
+
+    id = 'reads_request'
+
+    def __init__(self, read: Callable[[RunContext[Any]], object]) -> None:
+        self.read = read
+        self.seen: list[object] = []
+
+    @durable_operation('process_history')
+    async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+        self.seen.append(self.read(ctx))
+        return messages
+
+
+def _read_model_request_parameters(ctx: RunContext[Any]) -> object:
+    return ctx.model_request_parameters
+
+
+def _read_model_settings(ctx: RunContext[Any]) -> object:
+    return ctx.model_settings
+
+
+@pytest.mark.parametrize(
+    ('field', 'read'),
+    [
+        ('model_request_parameters', _read_model_request_parameters),
+        ('model_settings', _read_model_settings),
+    ],
+    ids=['model_request_parameters', 'model_settings'],
+)
+async def test_durable_process_history_reads_the_request_only_where_the_run_context_is_not_serialized(
+    field: str, read: Callable[[RunContext[Any]], object]
+) -> None:
+    """A durable `process_history` reads the request in a unit that shares the run's context, as DBOS and Prefect run.
+
+    An engine that serializes the run context into the unit, as Temporal and Hatchet do, doesn't carry these fields, so
+    reading one raises, as the hook's docs say. Not a VCR test: it's about what the durable unit's run context carries,
+    with no provider response involved.
+    """
+    shared = DurableProcessHistoryReadingRequest(read)
+    agent = Agent(TestModel(call_tools=[]), name='reads_request', capabilities=[shared, HarnessRecordingDurability()])
+    await agent.run('hi')
+    assert [type(value) for value in shared.seen] == [
+        ModelRequestParameters if field == 'model_request_parameters' else dict
+    ]
+
+    serialized = DurableProcessHistoryReadingRequest(read)
+    agent = Agent(
+        TestModel(call_tools=[]), name='reads_request', capabilities=[serialized, SerializedContextDurability()]
+    )
+    with pytest.raises(UserError, match=rf"^'{field}' is not available on 'DurableRunContext' inside a durable unit"):
+        await agent.run('hi')
+    assert serialized.seen == []
+
+
+@requires_temporal
+async def test_temporal_durable_process_history_activity_cannot_read_model_request_parameters() -> None:
+    """In a Temporal activity, a durable `process_history` reading `ctx.model_request_parameters` raises.
+
+    Not a VCR test: it runs the activity on a serialized run context directly, with no provider response involved.
+    """
+    model = TestModel()
+    agent = Agent(
+        model,
+        name='temporal_reads_request',
+        capabilities=[DurableProcessHistoryReadingRequest(_read_model_request_parameters), TemporalDurability()],
+    )
+    durability = TemporalDurability.from_agent(agent)
+    assert durability is not None
+    declaration = durability._capability_declarations[('reads_request', 'process_history')]  # pyright: ignore[reportPrivateUsage]
+    transport = _CapabilityOperationTransport(durability, declaration)
+    ctx = RunContext(
+        deps=None, agent=agent, model=model, usage=RunUsage(), model_request_parameters=ModelRequestParameters()
+    )
+    wire, deps = transport.dump(
+        CapabilityOperationParams(ctx, arguments={'messages': [ModelRequest(parts=[UserPromptPart('hi')])]})
+    )
+    registration = next(
+        activity
+        for activity in durability.temporal_activities
+        if ActivityDefinition.must_from_callable(activity).name  # pyright: ignore[reportUnknownMemberType]
+        == 'agent__temporal_reads_request__capability__reads_request__process_history'
+    )
+
+    with pytest.raises(
+        UserError,
+        match=r"^'model_request_parameters' is not available on 'TemporalRunContext' inside a Temporal activity",
+    ):
+        await registration(wire, deps)
+
+
 @dataclass
 class ProcessesHistoryAfterChildren(CombinedCapability[Any]):
     """A combination that processes the history itself, after its children's processing from `super()`."""
@@ -2755,9 +2852,9 @@ async def test_durable_before_model_request_under_a_history_processing_container
 ) -> None:
     """A durable `before_model_request` under a container that processed the history doesn't process it again.
 
-    The container's `process_history` already ran the nested processor, so the wrapper's `super()` dispatches only
-    its children's `before_model_request`, also in a unit that doesn't see the run's context variables. Only the
-    wrapper's dispatch carries the flag: a leaf's `before_model_request` doesn't read it.
+    The history pass runs every `process_history` before the `before_model_request` chain, so the wrapper's
+    `super()` dispatches only its children's `before_model_request`, also in a unit that doesn't see the run's
+    context variables.
     """
     seen: list[list[ModelMessage]] = []
 
@@ -2765,41 +2862,36 @@ async def test_durable_before_model_request_under_a_history_processing_container
         seen.append(messages)
         return ModelResponse(parts=[TextPart('done')])
 
-    capability = _durable_wrapper_under_a_history_processing_container()
+    durability = HarnessRecordingDurability(isolated=isolated)
     agent = Agent(
         FunctionModel(respond),
         name='nested',
-        capabilities=[capability, HarnessRecordingDurability(isolated=isolated)],
+        capabilities=[_durable_wrapper_under_a_history_processing_container(), durability],
     )
-    durability = HarnessRecordingDurability.from_agent(agent)
-    assert durability is not None
-    operations = durability._bound_capability_operations  # pyright: ignore[reportPrivateUsage]
-    carried: dict[str, bool] = {}
-    for (capability_id, operation_name), bound in list(operations.items()):
-
-        async def dispatch(
-            params: CapabilityOperationParams,
-            *,
-            capability_id: str = capability_id,
-            bound: Callable[[CapabilityOperationParams], Awaitable[Any]] = bound,
-        ) -> Any:
-            carried[capability_id] = params.history_processed
-            return await bound(params)
-
-        operations[(capability_id, operation_name)] = cast(Any, dispatch)
 
     await agent.run('hi')
 
-    assert carried == {'durable_wrapper': True, 'durable_leaf': False}
     assert _prompts(seen[0]) == ['hi', 'x', 'own']
+    assert [name for name, _ in durability.results if '__capability__' in name] == snapshot(
+        [
+            'nested__capability__durable_wrapper.before_model_request',
+            'nested__capability__durable_leaf.before_model_request',
+        ]
+    )
 
 
 @requires_temporal
-async def test_temporal_capability_operation_carries_history_processed_only_when_set() -> None:
-    """The activity of a durable `before_model_request` gets the flag through its serialized run context.
+@pytest.mark.parametrize('dispatch', ['current', 'deprecated_flag', 'from_2_82'])
+async def test_temporal_container_before_model_request_activity_does_not_process_history(dispatch: str) -> None:
+    """The activity of a container's durable `before_model_request` doesn't run the nested processor.
 
-    Only a dispatch that sets the flag carries it, so every other payload is what it was before the flag was carried.
-    Without it, the activity would run the nested processor, which can't write to a history the activity doesn't have.
+    `before_model_request` never processes the history, so the activity sends back the messages it was given, rather
+    than processing them in a unit that can't write to the run's history. The deprecated `history_processed` has no
+    effect, and the `_history_processed` key a 2.82.0 workflow carried in the serialized run context never reaches the
+    run context.
+
+    Not a VCR test: the claim is about the activity's payload and the messages it sends back, a 2.82.0 payload can
+    only be built by hand, and `TestModel` serves the request, so no provider response is involved.
     """
     model = TestModel()
     agent = Agent(
@@ -2819,15 +2911,19 @@ async def test_temporal_capability_operation_carries_history_processed_only_when
         model_id=None,
         streaming=False,
     )
-    unset, _ = transport.dump(CapabilityOperationParams(ctx, arguments={'request_context': projection}))
-    assert '_history_processed' not in unset.serialized_run_context
-    assert not transport.load((unset, None), runtime=durability).history_processed
-
-    wire, deps = transport.dump(
-        CapabilityOperationParams(ctx, arguments={'request_context': projection}, history_processed=True)
-    )
-    assert wire.serialized_run_context['_history_processed'] is True
-    assert transport.load((wire, deps), runtime=durability).history_processed
+    if dispatch == 'deprecated_flag':
+        with pytest.warns(
+            PydanticAIDeprecationWarning,
+            match=r'`CapabilityOperationParams\.history_processed` is deprecated and has no effect: every capability',
+        ):
+            params = CapabilityOperationParams(ctx, arguments={'request_context': projection}, history_processed=True)
+    else:
+        params = CapabilityOperationParams(ctx, arguments={'request_context': projection})
+    wire, deps = transport.dump(params)
+    assert '_history_processed' not in wire.serialized_run_context
+    if dispatch == 'from_2_82':
+        wire = replace(wire, serialized_run_context={**wire.serialized_run_context, '_history_processed': True})
+        assert not hasattr(transport.load((wire, deps), runtime=durability).run_context, '_history_processed')
     registration = next(
         activity
         for activity in durability.temporal_activities
@@ -3875,6 +3971,42 @@ async def test_dbos_capability_operation_end_to_end(dbos: DBOS) -> None:
 
 
 @requires_dbos
+async def test_dbos_durable_before_model_request_under_a_history_processing_container_processes_once(
+    dbos: DBOS,
+) -> None:
+    """A container's durable `before_model_request` runs as a DBOS step without processing the history again.
+
+    Not a VCR test: what's asserted is the durable step and the history processing around it, which a local model
+    shows; no provider response is involved.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        name='dbos_history_processed',
+        capabilities=[_durable_wrapper_under_a_history_processing_container(), DBOSDurability()],
+    )
+    workflow_id = str(uuid.uuid4())
+
+    @DBOS.workflow(name=f'capability_history_processed_{workflow_id}')
+    async def workflow() -> None:
+        await agent.run('hi')
+
+    with SetWorkflowID(workflow_id):
+        await workflow()
+
+    assert _prompts(seen[0]) == ['hi', 'x', 'own']
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    step_names = [step['function_name'] for step in steps]
+    assert 'dbos_history_processed__capability__durable_wrapper.before_model_request' in step_names
+    assert 'dbos_history_processed__capability__durable_leaf.before_model_request' in step_names
+
+
+@requires_dbos
 async def test_dbos_capability_operation_uses_for_run_instance_in_registered_step(dbos: DBOS) -> None:
     observations: list[str] = []
     capability = TenantScopedOperation(observations=observations)
@@ -4141,6 +4273,17 @@ def _call_every_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResp
     return ModelResponse(parts=[ToolCallPart(tool.name, {}) for tool in info.function_tools])
 
 
+def _load_group_then_call_every_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Load the deferred `group` if there is one, then call every tool once the load's exchange is set aside."""
+    if len(messages) == 1 and any(tool.name == 'load_capability' for tool in info.function_tools):
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'group'})])
+    return _call_every_tool([message for message in messages if not _is_load_exchange(message)], info)
+
+
+def _is_load_exchange(message: ModelMessage) -> bool:
+    return any(isinstance(part, LoadCapabilityCallPart | LoadCapabilityReturnPart) for part in message.parts)
+
+
 class AddsWrapperTool(AbstractCapability[None]):
     """Adds a tool next to the agent's in `get_wrapper_toolset`, in a toolset it builds anew each call."""
 
@@ -4182,9 +4325,12 @@ class FunctionsInContainerDurability(WrapperLeafRecordingDurability):
     )
 
 
-def _wrapper_tool_agent(*capabilities: AbstractCapability[None]) -> Agent[None, str]:
+def _wrapper_tool_agent(
+    *capabilities: AbstractCapability[None],
+    respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse] = _call_every_tool,
+) -> Agent[None, str]:
     return Agent(
-        FunctionModel(_call_every_tool),
+        FunctionModel(respond),
         name='wrapper_leaves',
         deps_type=type(None),
         toolsets=[FunctionToolset([Tool(_where_tool_ran, name='agent_tool')], id='agent-tools')],
@@ -4234,15 +4380,102 @@ async def test_wrapper_toolset_leaf_of_a_nested_capability_runs_in_a_durable_uni
 ) -> None:
     """The hook is called once per branch of the agent's capabilities, and the swap happens outside its wrappers."""
     capabilities = adds()
-    agent = _wrapper_tool_agent(*capabilities, WrapperLeafRecordingDurability())
+    # A deferred group's wrapper tool is offered only once the group is loaded (#16731), so the model loads it first.
+    agent = _wrapper_tool_agent(
+        *capabilities, WrapperLeafRecordingDurability(), respond=_load_group_then_call_every_tool
+    )
     added = [
         capability for capability in leaf_capabilities(agent.root_capability) if isinstance(capability, AddsWrapperTool)
     ]
     assert [capability.wrapper_calls for capability in added] == [1]
-
     await agent.run('go')
 
     assert 'wrapper_leaves__function_toolset__wrapper-tool.call_tool:wrapper_tool' in _units(agent)
+
+
+class PatchRecordingDurability(WrapperLeafRecordingDurability):
+    """Records each replay patch the run asks about, answering `False` for a run recorded before `patched`."""
+
+    def __init__(self, *, patched: bool = True) -> None:
+        super().__init__()
+        self.patched = patched
+
+    async def _patched(self, patch_id: str) -> bool:
+        self.calls.append((f'patch:{patch_id}', ()))
+        return self.patched
+
+
+class RelocatesAgentTools(AbstractCapability[None]):
+    """Moves the agent's tools behind a tool of its own, as code mode and a tool bridge do."""
+
+    @property
+    def _wrapper_toolset_only_relocates_tools(self) -> bool:
+        return True
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        relocated = FunctionToolset([Tool(_where_tool_ran, name='relocated')], id='relocated-tools')
+        return CombinedToolset([toolset.filtered(lambda ctx, tool_def: False), relocated])
+
+
+def _call_every_tool_without_loading(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return _call_every_tool(messages, info)
+    return ModelResponse(
+        parts=[ToolCallPart(tool.name, {}) for tool in info.function_tools if tool.name != 'load_capability']
+    )
+
+
+@pytest.mark.parametrize(
+    ('capability', 'patched', 'output'),
+    [
+        pytest.param(AddsWrapperTool(), True, snapshot('agent_tool=unit'), id='adds-a-tool'),
+        pytest.param(
+            AddsWrapperTool(), False, snapshot('agent_tool=unit wrapper_tool=unit'), id='adds-a-tool-recorded-before'
+        ),
+        pytest.param(RelocatesAgentTools(), True, snapshot('agent_tool=unit'), id='relocates'),
+        pytest.param(RelocatesAgentTools(), False, snapshot('relocated=unit'), id='relocates-recorded-before'),
+    ],
+)
+async def test_deferred_wrapper_gate_is_a_replay_patch(
+    capability: AbstractCapability[None], patched: bool, output: str
+) -> None:
+    """A durable run recorded before a deferred capability's wrapper was gated on its load replays with it applied.
+
+    The run asks the patch once its capabilities are resolved. Recorded before it, the wrapper's own tools are offered
+    and run before the load, and a wrapper that relocates the agent's tools does so before the load, as they did.
+
+    Not a VCR test: it observes the patch an engine is asked and the tools offered in-process, with no provider exchange
+    to record.
+    """
+    group = CombinedCapability([capability], id='group', description='Group.', defer_loading=True)
+    agent = _wrapper_tool_agent(
+        group, PatchRecordingDurability(patched=patched), respond=_call_every_tool_without_loading
+    )
+
+    result = await agent.run('go')
+
+    assert result.output == output
+    units = _units(agent, PatchRecordingDurability)
+    assert units[:2] == ['patch:pydantic_ai:deferred_wrapper_gate', 'wrapper_leaves__model.request']
+    assert units.count('patch:pydantic_ai:deferred_wrapper_gate') == 1
+
+
+async def test_deferred_wrapper_gate_is_asked_only_with_a_deferred_wrapper() -> None:
+    """A run without a deferred capability that can wrap the toolset records no patch marker.
+
+    Not a VCR test: it observes the patches an engine is asked in-process, with no provider exchange to record.
+    """
+    agent = _wrapper_tool_agent(
+        AddsWrapperTool(),
+        CombinedCapability([AbstractCapability[None]()], id='group', description='Group.', defer_loading=True),
+        PatchRecordingDurability(patched=False),
+        respond=_call_every_tool_without_loading,
+    )
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=unit wrapper_tool=unit')
+    assert not any(unit.startswith('patch:') for unit in _units(agent, PatchRecordingDurability))
 
 
 @pytest.mark.parametrize(

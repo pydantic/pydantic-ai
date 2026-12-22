@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 import anyio
 
+from pydantic_ai import _agent_graph
 from pydantic_ai._agent_graph import _agent_graph_sleep  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._fallback import (
     TRANSIENT_MODEL_ERRORS,
@@ -234,7 +235,7 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
         retry_after = error.retry_after if isinstance(error, ModelAPIError) else None
         if (delay := self._delay(ctx, retry_after)) is None:
             raise error
-        await self._retry_later(delay)
+        await self._retry_later(attempt=request_context.attempt, delay=delay)
 
     async def after_model_request(
         self,
@@ -263,7 +264,7 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
             return response
         # The core records the rejected response's tokens and cost before the next attempt, and lists the attempt
         # on the response that answers.
-        await self._retry_later(delay)
+        await self._retry_later(attempt=request_context.attempt, delay=delay)
 
     def _delay(self, ctx: RunContext[AgentDepsT], retry_after: float | None) -> float | None:
         """How long to wait before the next attempt, or `None` if the request shouldn't be retried."""
@@ -283,9 +284,8 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
             return None
         return delay
 
-    async def _retry_later(self, delay: float) -> NoReturn:
-        # Through the agent graph's sleep, which a durable execution engine replaces with its own durable timer.
-        await _agent_graph_sleep(delay)
+    async def _retry_later(self, *, attempt: int, delay: float) -> NoReturn:
+        await _agent_graph_sleep(delay, skip_unrecorded_default=attempt >= _agent_graph.MAX_MODEL_REQUEST_ATTEMPTS)
         raise RetryModelRequest()
 
     @classmethod

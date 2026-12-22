@@ -54,6 +54,7 @@ except ImportError as _import_error:  # pragma: no cover
         'Install it with: uv add "pydantic-ai-harness[dynamic-workflow]"'
     ) from _import_error
 
+from pydantic_ai_harness._dynamic_workflow_markers import RUN_WORKFLOW_METADATA_KEY
 from pydantic_ai_harness._monty_exec import (
     DispatchFn,
     MontyExecutor,
@@ -75,7 +76,6 @@ from pydantic_ai_harness._sub_agent_output import (
     resumable_output_reason,
     without_resumable_outputs,
 )
-from pydantic_ai_harness._warn import renamed_duration_limit
 from pydantic_ai_harness.dynamic_workflow._output_schema import OutputSchema, output_schema_type
 
 if TYPE_CHECKING:
@@ -110,18 +110,15 @@ class WorkflowResourceLimits(TypedDict, total=False):
     Sleeping is not execution time either, so when set, the script may also sleep for up to this
     long in total."""
 
-    max_duration_secs: float
-    """Deprecated: renamed to `max_duration_seconds`."""
-
     max_memory: int
     """Maximum sandbox memory, in bytes."""
 
 
-# The keys `WorkflowResourceLimits` accepts, without the deprecated one `__post_init__` renames.
+# The keys `WorkflowResourceLimits` accepts.
 # A `total=False` TypedDict does not validate keys at runtime, so a typo (e.g. `max_durations_seconds`)
 # would otherwise merge through and be silently dropped -- quietly disabling the only guard against
 # a pure-CPU `while True`. We reject unknowns.
-_RESOURCE_LIMIT_KEYS = frozenset(WorkflowResourceLimits.__annotations__) - {'max_duration_secs'}
+_RESOURCE_LIMIT_KEYS = frozenset(WorkflowResourceLimits.__annotations__)
 # The backstop; no duration cap -- see `WorkflowResourceLimits.max_duration_seconds`.
 _DEFAULT_RESOURCE_LIMITS: WorkflowResourceLimits = {'max_memory': 256 * 1024 * 1024}
 _MODEL_SAFE_EXCEPTION_MESSAGE_TYPES = (UsageLimitExceeded,)
@@ -512,7 +509,7 @@ def _render_catalog(catalog: Mapping[str, WorkflowAgent[AgentDepsT]], *, max_age
 
 @dataclass(kw_only=True)
 class AgentRevealPart(InstructionCapabilityPart, namespace='dynamic_workflow', name='agent_reveal'):
-    """The notice `DynamicWorkflow` enqueues when `reveal()` makes a sub-agent callable mid-run.
+    """The notice `DynamicWorkflow` enqueues when `reveal_permanently()` makes a sub-agent callable mid-run.
 
     Its text carries the new function's signature, so the `run_workflow` description stays frozen and the prompt-cache
     prefix doesn't move. Find announcements in history by this type.
@@ -897,7 +894,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
     agents: list[WorkflowAgent[AgentDepsT]]
     """Sub-agents callable from the orchestration script, each as an async function.
 
-    `DynamicWorkflow.reveal()` is the only supported way to add a sub-agent mid-run.
+    `DynamicWorkflow.reveal_permanently()` is the only supported way to add a sub-agent mid-run.
     The toolset observes appends to this list as the reveal channel. Any entry that
     arrives invalid is a contract violation that raises."""
 
@@ -966,7 +963,6 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
     _description: str = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        self.resource_limits = renamed_duration_limit(self.resource_limits, 'DynamicWorkflowToolset')
         validate_workflow_settings(
             max_agent_calls=self.max_agent_calls, resource_limits=self.resource_limits, monty_sandbox=self.monty_sandbox
         )
@@ -976,7 +972,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         """Rebuild the name index and the frozen tool description from the current `agents`.
 
         Unusable entries raise `UserError`. `DynamicWorkflow.__post_init__` and
-        `DynamicWorkflow.reveal()` validate entries eagerly, so this fails only when the
+        `DynamicWorkflow.reveal_permanently()` validate entries eagerly, so this fails only when the
         lower-level toolset list was mutated outside those APIs.
         """
         by_name = index_workflow_agents(self.agents)
@@ -995,7 +991,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
 
         Clone shallowly, keeping `agents` shared so reveals stay visible to this run,
         reset the per-run call budget, and rebuild the per-run index. Entries are
-        validated eagerly by `DynamicWorkflow.__post_init__` and `DynamicWorkflow.reveal()`,
+        validated eagerly by `DynamicWorkflow.__post_init__` and `DynamicWorkflow.reveal_permanently()`,
         so a strict rebuild here cannot fail unless this list was mutated outside those
         APIs. That is unsupported and fails fast.
         """
@@ -1101,7 +1097,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
                     name=self.tool_name,
                     description=self._description,
                     parameters_json_schema=_WORKFLOW_ARGS_JSON_SCHEMA,
-                    metadata={'code_arg_name': 'code', 'code_arg_language': 'python'},
+                    metadata={'code_arg_name': 'code', 'code_arg_language': 'python', RUN_WORKFLOW_METADATA_KEY: True},
                     sequential=True,
                 ),
                 max_retries=self.max_retries,

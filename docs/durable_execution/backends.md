@@ -298,7 +298,7 @@ replay-stable ID, such as one derived from the workflow instance ID, and return
 [`get_default_conversation_id()`][pydantic_ai.capabilities.AbstractCapability.get_default_conversation_id],
 as the Temporal and DBOS capabilities do. Each agent run in the same workflow needs its own
 `run_id`, associated with the same logical run even if concurrent calls reorder on retry. See
-[Prefect run and conversation IDs](prefect.md#run-and-conversation-ids) for its cached-ID policy.
+[Prefect run and conversation IDs](../harness/prefect.md#run-and-conversation-ids) for its cached-ID policy.
 
 See [durable capability operations](../capabilities/custom.md#durable-capability-operations) for how
 capability authors contribute decorated methods that arrive through the same backend.
@@ -395,15 +395,15 @@ An engine that installs its waiter itself with `external_event_scope` around
 `ctx.durability.waits_for_external_events` reads `False` for it: return the waiter from
 `external_event_waiter()` instead.
 
-The in-process waiter and Temporal's announce the wait once `ask` returned `None` and before they
+The in-process waiter and the Temporal, Azure Durable Task and Hatchet ones announce the wait once `ask` returned `None` and before they
 suspend the run, so a stream consumer sees a
 [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] while it
 lasts. Other waiters, including the DBOS, Prefect, AWS Lambda, Absurd and pgtask ones, can't yet
 ([#13207](https://github.com/pydantic/pydantic-ai/issues/13207)); the run then waits without the event.
 
-AWS Lambda, Absurd and pgtask park a run by ending it, which cancels any task the run still has
+AWS Lambda, Absurd, pgtask and Hatchet park a run by ending it, which cancels any task the run still has
 running, so [`ctx.durability.keeps_tasks_across_waits`][pydantic_ai.tools.RunDurability.keeps_tasks_across_waits]
-is `False` on them. It reads a private spec field set on those three engines, so it's `True` for an
+is `False` on them. It reads a private spec field set on those four engines, so it's `True` for an
 engine outside Pydantic AI and Pydantic AI Harness even if that engine parks by ending the run; ask on
 the [issue tracker](https://github.com/pydantic/pydantic-ai/issues) if yours needs it.
 [`ctx.durability.suspends_by_ending_run`][pydantic_ai.tools.RunDurability.suspends_by_ending_run] is
@@ -558,15 +558,18 @@ class TestMyEngine(DurableEngineSuite):
 - Declare each cell that isn't supported in `support`, keyed by the case's capability class name or the
   scenario's name, as a [`Support`][pydantic_ai.durable_exec.conformance.Support]:
     - `'limited'`: the cell works with a limit, which its `check` asserts on the run, its `reason` documents, and
-      its `issue` tracks.
+      its `issue` tracks. The check also owns the count of the run's model requests, for a run that records them
+      differently by design, such as a fallback model's request under a unit of its own.
     - `'refused'`: your engine raises a `UserError` matching `match` before the refused operation records a result.
       It may still record the operation's inputs and the failure; see
       [Secrets in tool arguments](overview.md#secrets-in-tool-arguments).
     - `'broken'`: your engine runs it and gets it wrong; `match` names the symptom, and `issue` the bug tracking it.
+      The cell's other checks still apply: `match` must account for every failure the cell's run shows, and one it
+      doesn't explain fails the cell, naming it.
 - If your engine runs tool calls one at a time, it runs a `BackgroundTools` call in the foreground: the result
   comes back inline, with no follow-up request, which fails the `BackgroundTools` case. There's no public way yet to
   declare that limit as `'limited'` ([#17432](https://github.com/pydantic/pydantic-ai/issues/17432)), so declare the
-  cell `'broken'`, with the symptom the suite reports as `match` and that issue as `issue`.
+  cell `'broken'`, with a `match` covering each failure the suite reports for it and that issue as `issue`.
 - A cell you don't list must be supported. Set `unlisted = 'pending'` to report a failing unlisted cell as an
   expected failure instead, so a case a new release adds doesn't fail your CI until you declare its support.
 - Set `recovery` to a [`Recovery('restart', ...)`][pydantic_ai.durable_exec.conformance.Recovery] if your engine retries a run by running it again from the start, rather

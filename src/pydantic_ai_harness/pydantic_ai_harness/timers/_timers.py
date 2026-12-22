@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Generator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -49,11 +49,13 @@ class TimerFiredPart(
     name='fired',
     tag='scheduled_wakeup',
     attributes=('timer_id', 'fire_count', 'schedule'),
+    attribution_only=True,
 ):
     """A scheduled timer's wake-up message, delivered when the timer fires.
 
-    Data on the user channel in a `<scheduled_wakeup>` tag naming the timer, with a note that the model scheduled it,
-    not the user or the application.
+    Data on the user channel in a `<pyai:data kind="timers.fired">` frame naming the timer, with a note that the model
+    scheduled it, not the user or the application (`attribution_only`, since the `Timers` instructions already tell
+    the model it schedules timers to be woken by them).
     """
 
     timer_id: str
@@ -64,6 +66,12 @@ class TimerFiredPart(
 
     schedule: Literal['one_shot', 'recurring'] = 'one_shot'
     """Whether this timer will fire again on its interval (`'recurring'`) or has completed (`'one_shot'`)."""
+
+    def __post_init__(self) -> None:
+        # `attribution_only` is only stored when true, and a part saved before the flag existed was sent with the
+        # attribution alone, so a loaded part keeps that note rather than one telling the model not to act on it.
+        if not self.rendering.attribution_only:
+            self.rendering = replace(self.rendering, attribution_only=True)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -151,12 +159,19 @@ class _RunState:
         dequeue: Callable[[str], bool],
         track: Callable[[ScheduledTimer], None],
         get_on_wakeup: Callable[[], Callable[[str | None], None] | None],
+        held: Collection[str],
     ) -> Generator[None]:
-        """Register an active run to receive fired wake-ups for `conversation_id`, draining any already queued."""
+        """Register an active run to receive fired wake-ups for `conversation_id`, draining any already queued.
+
+        A queued wake-up whose `record_id` is in `held`, the wake-ups the run's history already holds, is dropped: an
+        earlier run took it into a request and then failed before acknowledging it, so its history carries it on.
+        """
         receiver = _RunReceiver(enqueue=enqueue, dequeue=dequeue, track=track)
         self.receivers[conversation_id] = receiver
         queued = self.pending.pop(conversation_id, [])
         for part in queued:
+            if part.record_id in held:
+                continue
             self.enqueue_or_pend(conversation_id, part, enqueue, priority='asap')
         try:
             yield
@@ -438,11 +453,13 @@ def bind_timer_run(
     dequeue: Callable[[str], bool],
     track: Callable[[ScheduledTimer], None],
     start: _StartTimer | None = None,
+    held: Collection[str] = (),
 ) -> Generator[TimerRunBinding]:
     """Attach an active run to `registry`; drains queued wake-ups as `'asap'` and live fires as `'when_idle'`.
 
     `track` is called with each timer scheduled for the conversation while bound. With `start`, the run runs an
-    unopened `registry`'s timers.
+    unopened `registry`'s timers. `held` is the `record_id` of each wake-up the run's history already holds, which
+    is not queued again.
     """
     state = registry._state  # pyright: ignore[reportPrivateUsage]
     if start is not None:
@@ -454,6 +471,7 @@ def bind_timer_run(
             dequeue=dequeue,
             track=track,
             get_on_wakeup=lambda: registry.on_wakeup,
+            held=held,
         ):
             yield TimerRunBinding(registry=registry, acknowledge=state.acknowledge, on_settled=state.on_settled)
     finally:

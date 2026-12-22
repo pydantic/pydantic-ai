@@ -59,7 +59,11 @@ async def _run(
     ctx: RunContext[object] | None = None,
 ) -> Any:
     return await cap.after_tool_execute(
-        ctx or _make_ctx(), call=_call(tool_name), tool_def=ToolDefinition(name=tool_name), args={}, result=result
+        (ctx or _make_ctx()).attributed_to(cap),
+        call=_call(tool_name),
+        tool_def=ToolDefinition(name=tool_name),
+        args={},
+        result=result,
     )
 
 
@@ -364,6 +368,28 @@ async def test_blocks_injection_in_bare_string_result() -> None:
     assert isinstance(out, ToolReturn)
 
 
+@pytest.mark.parametrize(
+    'result',
+    [
+        pytest.param(['Line one.', INJECTION], id='list'),
+        pytest.param(('Line one.', INJECTION), id='tuple'),
+        pytest.param([['Line one.', INJECTION]], id='nested-list'),
+        pytest.param([{'body': 'ok'}, INJECTION], id='mixed-list'),
+        pytest.param(ToolReturn(return_value=['Line one.', INJECTION]), id='tool-return-value'),
+    ],
+)
+async def test_blocks_injection_in_string_list_result(result: object) -> None:
+    out = await _run(PromptInjectionDefender(block_high_risk=True), result)
+    assert isinstance(out, ToolReturn)
+    assert isinstance(out.return_value, str)
+    assert 'withheld' in out.return_value
+
+
+async def test_clean_string_list_result_passes_through() -> None:
+    result = ['Line one.', 'Line two.']
+    assert await _run(PromptInjectionDefender(block_high_risk=True), result) is result
+
+
 async def test_blocked_result_includes_prompt_injection_diagnostics() -> None:
     out = await _run(PromptInjectionDefender(block_high_risk=True), {'body': INJECTION})
     assert isinstance(out, ToolReturn)
@@ -441,14 +467,17 @@ async def test_blocks_injection_past_large_array_threshold() -> None:
 async def test_default_configuration_records_flagged_verdict_span() -> None:
     exporter = InMemorySpanExporter()
     result = {'body': INJECTION}
-    assert await _run(PromptInjectionDefender(), result, ctx=_make_ctx(exporter)) is result
+    assert await _run(PromptInjectionDefender(id='defender'), result, ctx=_make_ctx(exporter)) is result
     [span] = _flagged_spans(exporter)
+    # Without content, the sanitized field names, which come from the tool result, are left out.
     assert dict(span.attributes or {}) == {
         'gen_ai.tool.name': 'fetch',
         'gen_ai.tool.call.id': 'call-1',
-        'prompt_injection.action': 'reported',
-        'prompt_injection.risk_level': 'high',
-        'prompt_injection.detections': ('ignore_previous',),
+        'pydantic_ai.capability.id': 'defender',
+        'pydantic_ai.capability.namespace': 'prompt_injection',
+        'pydantic_ai.prompt_injection.action': 'reported',
+        'pydantic_ai.prompt_injection.risk_level': 'high',
+        'pydantic_ai.prompt_injection.detections': ('ignore_previous',),
     }
 
 
@@ -458,8 +487,8 @@ async def test_blocked_verdict_span_includes_fields_only_with_content() -> None:
     await _run(PromptInjectionDefender(block_high_risk=True), {'body': INJECTION}, ctx=ctx)
     [span] = _flagged_spans(exporter)
     attributes = span.attributes or {}
-    assert attributes['prompt_injection.action'] == 'blocked'
-    assert attributes['prompt_injection.fields_sanitized'] == ('body',)
+    assert attributes['pydantic_ai.prompt_injection.action'] == 'blocked'
+    assert attributes['pydantic_ai.prompt_injection.fields_sanitized'] == ('body',)
 
 
 async def test_tier2_score_recorded_on_span(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -478,7 +507,7 @@ async def test_tier2_score_recorded_on_span(monkeypatch: pytest.MonkeyPatch) -> 
     exporter = InMemorySpanExporter()
     await _run(PromptInjectionDefender(), {'body': 'x'}, ctx=_make_ctx(exporter))
     [span] = _flagged_spans(exporter)
-    assert (span.attributes or {})['prompt_injection.tier2_score'] == 0.9
+    assert (span.attributes or {})['pydantic_ai.prompt_injection.tier2_score'] == 0.9
 
 
 async def test_clean_result_records_no_span() -> None:

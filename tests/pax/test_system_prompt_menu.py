@@ -85,6 +85,33 @@ def reset(menu: FieldMenu, key: str) -> MenuResult:
     return menu.reset_marker(None, MenuItem(key, value=key))
 
 
+async def test_set_interrupt_note_takes_raw_text_and_a_fork_keeps_it(tmp_path: Path) -> None:
+    """`/set run.interrupt_note` saves the wording as typed, the running session uses it, and a `/fork` keeps it.
+
+    Not a VCR test: settings and a fork make no model request.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('model', None)
+    shell = create_shell(
+        Agent(recording([])),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=store.load(),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.loader.load_all()
+    assert shell.context.set_setting(['run.interrupt_note', 'Stopped on purpose.']).startswith(
+        'Saved run.interrupt_note.'
+    )
+    assert store.load().interrupt_note == shell.session.interrupt_note == 'Stopped on purpose.'
+    assert (await shell.fork_session(None, [])).interrupt_note == 'Stopped on purpose.'
+
+
 @pytest.mark.parametrize('stock', [True, False], ids=['stock-agent', 'supplied-agent'])
 @pytest.mark.moves_cache_prefix(reason=INSTRUCTIONS_CHANGE_MID_RUN)
 async def test_saved_instructions_follow_plugin_instructions_and_reach_the_next_request(
