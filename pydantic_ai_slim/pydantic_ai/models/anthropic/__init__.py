@@ -14,6 +14,7 @@ from ..._context_size import mark_context_input_tokens
 from ..._file_input import file_input_feature, registered_media_type
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span
+from ..._media_types import guess_media_type
 from ..._run_context import RunContext
 from ..._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
 from ..._tool_search import _NO_MATCHES_MESSAGE  # pyright: ignore[reportPrivateUsage]
@@ -28,6 +29,7 @@ from ...exceptions import (
     UserError,
     _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
 )
+from ...images._media_type import image_media_type_from_bytes
 from ...messages import (
     ERROR_OUTCOMES,
     AudioUrl,
@@ -172,6 +174,7 @@ try:
         BetaContentBlockParam,
         BetaContextManagementConfigParam,
         BetaDiagnosticsParam,
+        BetaFallbackBlock,
         BetaFileDocumentSourceParam,
         BetaFileImageSourceParam,
         BetaImageBlockParam,
@@ -2774,6 +2777,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                         f'Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: {item.type!r}',
                         UserWarning,
                     )
+                case BetaFallbackBlock():
+                    warnings.warn(
+                        f'Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: {item.type!r}',
+                        UserWarning,
+                    )
                 case BetaTextBlock():
                     items.append(self._map_text_block(item, fetched_pages))
                 case BetaServerToolUseBlock():
@@ -3687,7 +3695,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         assistant_content_params: list[_AssistantContentBlockParam] = []
         carried_thinking_params: list[BetaTextBlockParam] = []
         late_return_ids = self._late_native_tool_return_ids(message)
-        # The blocks that open the content and are all results for native calls made in an earlier response.
+        # How much of the content runs up to and including the last result of a native call made in an
+        # earlier response, when there is one.
         late_results = 0
         # Whether an advisor block was left out since the last block that was sent.
         advisor_gap = False
@@ -3720,9 +3729,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 response_part, assistant_content_params, emitted, advisor_gap, map_context
             )
             if (
-                late_results == emitted
-                and isinstance(response_part, NativeToolReturnPart)
+                isinstance(response_part, NativeToolReturnPart)
                 and response_part.tool_call_id in late_return_ids
+                and len(assistant_content_params) > emitted
             ):
                 late_results = len(assistant_content_params)
         self._append_model_response_turns(
@@ -3779,13 +3788,14 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             while insert_at > 0 and anthropic_messages[insert_at - 1]['role'] == 'system':
                 insert_at -= 1
             if late_results:
-                # A response that opens with results for native calls made in an earlier
-                # response (e.g. a late `tool_search_tool_result`) can't have the carried
-                # thinking turn between that call and its result: Anthropic rejects the
-                # request (https://github.com/pydantic/pydantic-ai/issues/13239). Send the
-                # leading result blocks as their own assistant turn ahead of the
-                # carried-thinking user turn, so the call and its result stay adjacent and the
-                # thinking is still sent. The rest of the content follows as today.
+                # A response with a result for a native call made in an earlier response
+                # (e.g. a late `tool_search_tool_result`, leading or after other content) can't
+                # have the carried thinking turn between that call and its result: Anthropic
+                # rejects the request (https://github.com/pydantic/pydantic-ai/issues/13239,
+                # https://github.com/pydantic/pydantic-ai/issues/16040). Send everything up to
+                # and including the last such result as its own assistant turn ahead of the
+                # carried-thinking user turn, so no user turn with text sits between the call
+                # and its result and the thinking is still sent. The rest follows as today.
                 anthropic_messages.insert(
                     insert_at, {'role': 'assistant', 'content': assistant_content_params[:late_results]}
                 )
@@ -4389,8 +4399,22 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     async def _map_image_url(self, item: ImageUrl, *, include_citations: bool = False) -> BetaImageBlockParam:
         if item.force_download:
             downloaded = await _download_item(item, data_format='bytes')
+            # A media type the caller passed that the URL doesn't imply wins, as in `download_item`'s override check.
+            media_type = item._media_type  # pyright: ignore[reportPrivateUsage]
+            if media_type == guess_media_type(item.url):
+                media_type = None
+            # Otherwise label the bytes with the type they sniff to, which covers the four types Claude reads
+            # (`BetaBase64ImageSourceParam.media_type` in the SDK). The shared sniffer doesn't know GIF. Bytes Claude
+            # can't read are rejected whatever the label, so they keep the type the URL implies.
+            data = downloaded['data']
+            media_type = (
+                media_type
+                or image_media_type_from_bytes(data)
+                or ('image/gif' if data[:6] in (b'GIF87a', b'GIF89a') else None)
+                or item.media_type
+            )
             return self._map_binary_data(  # pyright: ignore[reportReturnType]
-                downloaded['data'], item.media_type, include_citations=include_citations
+                downloaded['data'], media_type, include_citations=include_citations
             )
         return BetaImageBlockParam(source={'type': 'url', 'url': item.url}, type='image')
 

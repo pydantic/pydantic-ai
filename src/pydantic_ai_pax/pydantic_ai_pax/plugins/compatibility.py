@@ -13,6 +13,7 @@ from pydantic_ai_harness.compaction import (
     TieredCompaction,
 )
 from pydantic_ai_harness.conversation_search import ConversationSearch
+from pydantic_ai_harness.freehand import Freehand
 from pydantic_ai_harness.require_verification import RequireVerification
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
@@ -49,6 +50,11 @@ INCLUDED: Mapping[str, Mapping[str, Binds]] = {
     },
     # `web` answers questions in the browser and the terminal at once while its `ask_user` setting is on.
     'pydantic_ai_pax.builtin_plugins.web': {'pydantic_ai_pax.builtin_plugins.ask_user_menu': AskUser},
+    # `freehand` replaces `coder` (same `shell` tool, minimal prompt) and `compaction` (self-managed `transcript.json`).
+    'pydantic_ai_pax.builtin_plugins.freehand': {
+        'pydantic_ai_pax.builtin_plugins.coder': Freehand,
+        COMPACTION_FACTORY: Freehand,
+    },
 }
 """Factory of a plugin, to the factories of the plugins it already provides.
 

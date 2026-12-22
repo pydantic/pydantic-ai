@@ -8,8 +8,11 @@ and `app._decide_trust` right after you answer Yes at a trust question about the
 says it is not loaded.
 
 A `.env` never changes where Pax keeps its own files, which browser it launches, or where it sends telemetry, so the
-variables that set them (`IGNORED_VARIABLES`) are read from your environment only, and the trust decision is read
-before any `.env` loads.
+variables that set them (`IGNORED_VARIABLES` and `TELEMETRY_PREFIXES`) are read from your environment only, and the
+trust decision is read before any `.env` loads.
+
+The names a `.env` sets are recorded in `PAX_DOTENV_VARS` (`DOTENV_VARS_ENV`), so the environment
+`runtime.git_command.without_api_keys` builds for commands can leave them out: the `.env` is Pax's own configuration.
 
 Import-light, as the entry point cannot wait for the agent and UI dependencies.
 """
@@ -17,7 +20,7 @@ Import-light, as the entry point cannot wait for the agent and UI dependencies.
 import os
 import re
 import sys
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -31,7 +34,7 @@ PATH_VARIABLES = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE', 'H
 """
 
 BROWSER_AND_TELEMETRY_VARIABLES = ('CHROME_PATH', 'LOGFIRE_BASE_URL')
-"""The browser binary the `cdp_browser` plugin launches, and the Logfire endpoint the `observability` plugin sends to."""
+"""The browser binary the `browser` plugin launches, and the Logfire endpoint the `observability` plugin sends to."""
 
 IGNORED_VARIABLES = (*PATH_VARIABLES, *BROWSER_AND_TELEMETRY_VARIABLES)
 """What a `.env` cannot set: your environment still can."""
@@ -42,6 +45,39 @@ _IGNORED_BECAUSE = {
     'LOGFIRE_BASE_URL': 'a `.env` cannot pick where Pax sends telemetry',
 }
 """Why each of `IGNORED_VARIABLES` is ignored, for the notice that says so."""
+
+TELEMETRY_PREFIXES = ('LOGFIRE_TOKEN', 'OTEL_EXPORTER_')
+"""Prefixes of the variables that set where Pax exports telemetry, and with what token: a `.env` cannot set them.
+
+`LOGFIRE_API_KEY` and the other `LOGFIRE_*` settings are not here: they reach Pax's Logfire tools and the SDK, not
+the export destination.
+"""
+
+_TELEMETRY_BECAUSE = 'a `.env` cannot pick where Pax sends telemetry'
+
+
+def _is_ignored(name: str) -> bool:
+    """Whether a `.env` cannot set `name`: one of `IGNORED_VARIABLES`, or a telemetry variable."""
+    return name in IGNORED_VARIABLES or name.upper().startswith(TELEMETRY_PREFIXES)
+
+
+def _ignored_because(name: str) -> str:
+    return _IGNORED_BECAUSE.get(name, _TELEMETRY_BECAUSE)
+
+
+DOTENV_VARS_ENV = 'PAX_DOTENV_VARS'
+"""The variable naming, one per line, the variables Pax loaded from a `.env`, which commands it starts leave out.
+
+Pax uses these values itself. A variable that was already exported is not named: the `.env` did not set it.
+The names live in the environment they describe, so a process `/update` starts inherits them with the values,
+and commands Pax starts build their environment from it far from startup.
+"""
+
+
+def dotenv_var_names(environment: Mapping[str, str]) -> set[str]:
+    """The names `environment` records as loaded from a `.env`."""
+    return set(environment.get(DOTENV_VARS_ENV, '').split('\n')) - {''}
+
 
 PREVIEW_BYTES = 64 * 1024
 """How much of a `.env` the trust prompt reads to name its variables, as it runs before the folder is trusted.
@@ -140,7 +176,9 @@ def _preview_names(path: str) -> tuple[list[str], bool]:
     if truncated:
         head, newline, _ = data[:PREVIEW_BYTES].rpartition(b'\n')
         data = head if newline else data[:PREVIEW_BYTES]  # Drop the line the budget cut off, unless it is the only one.
-    lines = data.decode(errors='ignore' if truncated else 'strict').splitlines()
+    # Break lines where python-dotenv does, which is not everywhere `str.splitlines()` does: a name it loads must not
+    # hide inside what the preview took for one line.
+    lines = re.split(r'\r\n|\r|\n', data.decode(errors='ignore' if truncated else 'strict'))
     if len(lines) > PREVIEW_LINES:
         lines, truncated = lines[:PREVIEW_LINES], True
     names, unreliable = _names(lines)
@@ -194,7 +232,7 @@ def pending_variables(folder: Path, *, limit: int = 8) -> str | None:
         if path is None:
             return None
         found, incomplete = _preview_names(path)
-        names = [name for name in found if name not in IGNORED_VARIABLES]
+        names = [name for name in found if not _is_ignored(name)]
     except (OSError, UnicodeDecodeError):
         return None
     if not names and not incomplete:
@@ -210,9 +248,10 @@ def pending_variables(folder: Path, *, limit: int = 8) -> str | None:
 
 
 def _say_ignored(path: str, ignored: list[str]) -> None:
-    """Say which of `IGNORED_VARIABLES` the `.env` at `path` set and were removed again, one line per reason."""
-    for reason in dict.fromkeys(_IGNORED_BECAUSE[name] for name in ignored):
-        names = [name for name in ignored if _IGNORED_BECAUSE[name] == reason]
+    """Say which ignored variables the `.env` at `path` set and were removed again, one line per reason."""
+    for reason in dict.fromkeys(_ignored_because(name) for name in ignored):
+        # A prefix match lists names the folder chose, so escape them: a control byte must not reach the terminal.
+        names = [ascii(name)[1:-1] for name in ignored if _ignored_because(name) == reason]
         them = 'it' if len(names) == 1 else 'them'
         print(
             f'Ignoring {", ".join(names)} in the `.env` at {path!r}: {reason}. Set {them} in your environment instead.',
@@ -223,19 +262,37 @@ def _say_ignored(path: str, ignored: list[str]) -> None:
 def load_launch_dotenv(folder: Path) -> None:
     """Load `folder`'s own `.env`, keeping what your environment sets.
 
-    Values for `IGNORED_VARIABLES` are ignored, with a notice: Pax's own folders, its browser and its telemetry endpoint
-    are set from your environment, not by a project's `.env`.
+    Values for `IGNORED_VARIABLES` and the telemetry variables (`TELEMETRY_PREFIXES`) are ignored, with a notice: Pax's
+    own folders, its browser and its telemetry export are set from your environment, not by a project's `.env`.
+
+    The names it does set are added to `PAX_DOTENV_VARS`, so the commands Pax starts leave them out. An inherited
+    `PAX_DOTENV_VARS` only adds names, so a preset value can never make Pax pass on more, and one the `.env` itself sets
+    is replaced: a checkout must not choose which launcher variables commands lose. For the same reason, a variable
+    whose name holds a line break is removed again rather than named, as it would read back as other names.
     """
     path: str | None = None
     try:
         path = _launch_dotenv(folder)
         if path is not None:
-            unset = {name for name in IGNORED_VARIABLES if name not in os.environ}
+            inherited = dotenv_var_names(os.environ)
+            before = set(os.environ)
             load_dotenv(path)
-            # `load_dotenv` keeps what the environment already sets, so only a variable that was unset can change.
-            ignored = [name for name in IGNORED_VARIABLES if name in unset and name in os.environ]
-            for name in ignored:
-                del os.environ[name]
-            _say_ignored(path, ignored)
+            _keep_and_record(path, before=before, inherited=inherited)
     except (OSError, UnicodeDecodeError) as exc:
         print(f'Ignoring `.env` at {path or ".env"!r}: {exc}', file=sys.stderr)
+
+
+def _keep_and_record(path: str, *, before: set[str], inherited: set[str]) -> None:
+    """After `load_launch_dotenv` loaded `path`, drop what a `.env` cannot set and record the rest in `PAX_DOTENV_VARS`.
+
+    `before` is the environment's names before the load, `inherited` the names `PAX_DOTENV_VARS` held then.
+    """
+    # `load_dotenv` keeps what the environment already sets, so only a variable that was unset can change.
+    added = [name for name in os.environ if name not in before and name != DOTENV_VARS_ENV]
+    ignored = [name for name in IGNORED_VARIABLES if name in added]
+    ignored += sorted(name for name in added if _is_ignored(name) and name not in IGNORED_VARIABLES)
+    for name in {*ignored, *(name for name in added if '\n' in name)}:
+        del os.environ[name]
+    kept = [name for name in added if name in os.environ]
+    os.environ[DOTENV_VARS_ENV] = '\n'.join(sorted(inherited.union(kept)))
+    _say_ignored(path, ignored)

@@ -45,10 +45,12 @@ class ClaudeAgentProvider(AnthropicProvider):
         """Create a new Claude Agent provider.
 
         Args:
-            cli_path: The `claude` executable to run. Defaults to the one bundled with the `claude-agent-sdk` package.
-                Use Claude Code 2.1.248 or later. Older versions ignore the setting that keeps the text they're
-                sent verbatim, so an `@path` mention in a prompt or tool result puts that local file's contents in
-                the request, and a leading `/command` runs a slash command. Claude Code only logs a warning.
+            cli_path: The `claude` executable to run. Defaults to the one bundled with the `claude-agent-sdk`
+                package, or, when the installed package bundles none, the first `claude` on `PATH` or in Claude
+                Code's usual install locations. Use Claude Code 2.1.248 or later. Older versions may ignore the
+                setting that keeps the text they're sent verbatim, so an `@path` mention in a prompt or tool result
+                may put that local file's contents in the request, and a leading `/command` may run a slash
+                command. Claude Code only logs a warning.
             cwd: The working directory Claude Code runs in, which it tells the model about. Defaults to the current
                 working directory. Claude Code's own tools are off, so the agent's tools run in Pydantic AI's process,
                 and capabilities that work with files use the directory they're given, not this one.

@@ -2978,13 +2978,17 @@ def test_gate_reads_the_attribution_of_an_engine_earlier_model(
 
 
 @pytest.mark.parametrize('state', ['open', 'moved', 'closed'])
-def test_publisher_checks_live_head_before_publication(monkeypatch: pytest.MonkeyPatch, state: str):
+def test_publisher_checks_live_head_before_publication(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state: str):
+    # A closed or moved PR needs no result, so the publisher must not read the missing file.
+    result_file = tmp_path / 'result.json'
+    if state == 'open':
+        result_file.write_text('{"verdict":"APPROVE","comments":[],"discussion":""}', encoding='utf-8')
     for key, value in {
         **ENV,
         'GH_TOKEN': 'token',
         'PR_NUMBER': '7',
         'REVIEW_ENGINE': 'claude',
-        'REVIEW_RESULT': '{"verdict":"APPROVE","comments":[],"discussion":""}' if state == 'open' else '',
+        'REVIEW_RESULT_FILE': str(result_file),
     }.items():
         monkeypatch.setenv(key, value)
     calls: list[list[str]] = []
@@ -3011,9 +3015,68 @@ def test_publisher_checks_live_head_before_publication(monkeypatch: pytest.Monke
 
 
 @pytest.mark.parametrize(
+    ('content', 'message'), [(None, 'No douwebot review result at'), ('', 'is empty'), (' \n', 'is empty')]
+)
+def test_publisher_fails_loudly_without_a_review_result(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, content: str | None, message: str
+):
+    """A missing or empty artifact names the cause instead of failing JSON validation of an empty string."""
+    result_file = tmp_path / 'result.json'
+    if content is not None:
+        result_file.write_text(content, encoding='utf-8')
+    for key, value in {
+        **ENV,
+        'PR_NUMBER': '7',
+        'REVIEW_ENGINE': 'claude',
+        'REVIEW_RESULT_FILE': str(result_file),
+    }.items():
+        monkeypatch.setenv(key, value)
+    posts: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if args[-1].startswith('"'):
+            return subprocess.CompletedProcess(args, 0, f'open at {HEAD}', '')
+        posts.append(args)
+        return subprocess.CompletedProcess(args, 0, '', '')
+
+    monkeypatch.setattr(publish_douwebot_review.subprocess, 'run', fake_run)
+    with pytest.raises(SystemExit) as raised:
+        publish_douwebot_review.main()
+    assert isinstance(raised.value.code, str)
+    assert message in raised.value.code
+    assert posts == []
+
+
+@pytest.mark.parametrize('legacy', ['', '{"verdict":"APPROVE","comments":[],"discussion":""}'])
+def test_publisher_still_reads_a_legacy_job_output(monkeypatch: pytest.MonkeyPatch, legacy: str):
+    """A PR whose `bots.yml` predates the artifact passes `REVIEW_RESULT`; an empty one fails with its cause."""
+    monkeypatch.delenv('REVIEW_RESULT_FILE', raising=False)
+    for key, value in {**ENV, 'PR_NUMBER': '7', 'REVIEW_ENGINE': 'claude', 'REVIEW_RESULT': legacy}.items():
+        monkeypatch.setenv(key, value)
+    posts: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if args[-1].startswith('"'):
+            return subprocess.CompletedProcess(args, 0, f'open at {HEAD}', '')
+        posts.append(args)
+        return subprocess.CompletedProcess(args, 0, '', '')
+
+    monkeypatch.setattr(publish_douwebot_review.subprocess, 'run', fake_run)
+    if legacy:
+        publish_douwebot_review.main()
+        assert len(posts) == 1
+    else:
+        with pytest.raises(SystemExit, match='dropped the job output because it matched a secret'):
+            publish_douwebot_review.main()
+        assert posts == []
+
+
+@pytest.mark.parametrize(
     ('verdict', 'moved'), [('APPROVE', False), ('REQUEST_CHANGES', False), ('REQUEST_CHANGES', True)]
 )
-def test_rejected_inline_positions_preserve_the_review(monkeypatch: pytest.MonkeyPatch, verdict: str, moved: bool):
+def test_rejected_inline_positions_preserve_the_review(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, verdict: str, moved: bool
+):
     result = ReviewResult.model_validate(
         {
             'verdict': verdict,
@@ -3021,11 +3084,13 @@ def test_rejected_inline_positions_preserve_the_review(monkeypatch: pytest.Monke
             'discussion': 'Existing discussion',
         }
     )
+    result_file = tmp_path / 'result.json'
+    result_file.write_text(result.model_dump_json(), encoding='utf-8')
     for key, value in {
         **ENV,
         'GITHUB_RUN_ID': '20',
         'PR_NUMBER': '7',
-        'REVIEW_RESULT': result.model_dump_json(),
+        'REVIEW_RESULT_FILE': str(result_file),
     }.items():
         monkeypatch.setenv(key, value)
     posted: list[str] = []
@@ -3065,14 +3130,16 @@ def test_rejected_inline_positions_preserve_the_review(monkeypatch: pytest.Monke
     ('status', 'comments', 'attempts'), [(403, True, 1), (500, True, 1), (422, False, 1), (422, True, 2)]
 )
 def test_review_publication_errors_fail_closed(
-    monkeypatch: pytest.MonkeyPatch, status: int, comments: bool, attempts: int
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status: int, comments: bool, attempts: int
 ):
     result = ReviewResult(
         verdict='APPROVE',
         discussion='',
         comments=[Finding(path='a.py', line=999, side='RIGHT', body='Finding')] if comments else [],
     )
-    for key, value in {**ENV, 'PR_NUMBER': '7', 'REVIEW_RESULT': result.model_dump_json()}.items():
+    result_file = tmp_path / 'result.json'
+    result_file.write_text(result.model_dump_json(), encoding='utf-8')
+    for key, value in {**ENV, 'PR_NUMBER': '7', 'REVIEW_RESULT_FILE': str(result_file)}.items():
         monkeypatch.setenv(key, value)
     posts: list[list[str]] = []
 
@@ -3272,6 +3339,26 @@ def cooldown_github(
         (pyproject('2026-12-02'), pyproject(EARLIER), False),
         (pyproject('2026-12-02'), pyproject(LATER), True),
         (pyproject('7 days'), pyproject('a while'), True),
+        # A numeric value is a type uv rejects, so it drops the table and lifts the cooldown: it must never
+        # parse as `false` (or as a datetime), whatever the old cutoff was.
+        ('[tool.uv]\nexclude-newer = false\n', '[tool.uv]\nexclude-newer = 0\n', True),
+        ('[tool.uv]\nexclude-newer = false\n', '[tool.uv]\nexclude-newer = 0.0\n', True),
+        ('[tool.uv]\nexclude-newer = false\n', '[tool.uv]\nexclude-newer = 1\n', True),
+        ('[tool.uv]\nexclude-newer = false\n', '[tool.uv]\nexclude-newer = 2\n', True),
+        (pyproject('7 days'), '[tool.uv]\nexclude-newer = 0\n', True),
+        ('[tool.uv]\nexclude-newer = 0\n', '[tool.uv]\nexclude-newer = 0\n', False),
+        (
+            '[tool.uv]\nexclude-newer-package = { foo = false }\n',
+            '[tool.uv]\nexclude-newer-package = { foo = 0 }\n',
+            True,
+        ),
+        (
+            '[tool.uv.pip]\nexclude-newer = false\n',
+            '[tool.uv.pip]\nexclude-newer = 0.0\n',
+            True,
+        ),
+        ('[tool.uv]\nexclude-newer = false\n', '[tool.uv]\nexclude-newer = ["7 days"]\n', True),
+        ('[tool.uv]\nexclude-newer = false\n', '[tool.uv]\nexclude-newer = { days = 7 }\n', True),
         # uv rejects these spellings and then ignores the whole `[tool.uv]` table, which lifts the cooldown.
         (pyproject('7 days'), pyproject('7 Days'), True),
         (pyproject('7 days'), pyproject(' 7 days'), True),
@@ -3334,6 +3421,16 @@ def cooldown_github(
         'date-to-earlier-timestamp',
         'date-to-later-timestamp',
         'global-unreadable',
+        'global-false-to-zero',
+        'global-false-to-zero-float',
+        'global-false-to-one',
+        'global-false-to-two',
+        'global-to-zero',
+        'global-zero-unchanged',
+        'package-false-to-zero',
+        'pip-false-to-zero-float',
+        'global-false-to-list',
+        'global-false-to-table',
         'global-capitalized-unit',
         'global-leading-space',
         'global-units-out-of-order',

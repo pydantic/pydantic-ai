@@ -389,6 +389,7 @@ jobs:
           .github/scripts/test_douwebot_usage_limit.py
           .github/scripts/test_douwebot_opencode_run.py
           .github/scripts/test_douwebot_opencode_result.py
+          .github/scripts/test_douwebot_secret_guard.py
           .github/scripts/test_pr_review_checks.py
           .github/scripts/test_run_pr_review_check.py
           .github/scripts/test_publish_pr_review_checks.py
@@ -790,7 +791,8 @@ jobs:
   # Documentation examples are runtime-checked on one representative Python version. A
   # version-specific miss is low-impact and easy to repair, while multiplying this job across
   # the support matrix would recreate much of the CI cost this reduced path avoids.
-  # A harness-only change runs it too: its reduced `test-all-extras` cells skip the docs tests.
+  # A harness-only change runs it too: its reduced `test-all-extras` cells skip the docs tests,
+  # so this job also runs the root tests that check the docs pages themselves (#18929).
   # The core skill's Markdown counts as docs here, so this job also lints its examples.
   docs-only:
     name: docs-only checks on Python 3.13
@@ -836,6 +838,10 @@ jobs:
           tests/test_examples.py
           tests/test_docs_parity.py
           tests/test_docs_navigation.py
+          tests/test_docs_comparison_counts.py
+          tests/test_docs_model_aliases.py
+          tests/test_docs_skip_reasons.py
+          tests/test_skill_references.py
           tests/harness/test_docs_installation.py
           tests/harness/test_docs_parity.py
           tests/harness/test_doc_snippets.py
@@ -1131,7 +1137,7 @@ jobs:
             # would compile our declared minimums from source on 3.15.
             if [[ "$python" != 3.15 ]]; then
               baselines+=(--prefix "test-durations-$python-lowest-versions-"
-                --shards 2 --output "test-durations/$python-lowest-versions.json")
+                --shards 4 --output "test-durations/$python-lowest-versions.json")
             fi
           done
           for leg in 3.11-durable-exec-locked 3.12-durable-exec-locked 3.12-durable-exec-lowest; do
@@ -1164,7 +1170,10 @@ jobs:
   # the last jobs to finish, so it gets four shards to the other versions' two.
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, keeping
   # three shards on 3.11 and two on every other version: as one shard, the 3.14 leg took a median
-  # 20 and up to 23 minutes, the slowest of such a pull request.
+  # 20 and up to 23 minutes, the slowest of such a pull request. Shard 1 also runs the tests in the
+  # root of `tests/` that read the Harness source or its bundled skills, which such a change can
+  # break and no other job on its route runs (#18929). They only read files, so once per version is
+  # enough.
   test-all-extras:
     name: >-
       test on ${{ matrix.python-version }} (all-extras, shard ${{ matrix.shard }}/${{
@@ -1206,7 +1215,11 @@ jobs:
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
       SPLITS: ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || 2 }}
-      TEST_PATHS: ${{ needs.classify.outputs.harness_only == 'true' && 'tests/harness tests/pax' || '' }}
+      TEST_PATHS: >-
+        ${{ needs.classify.outputs.harness_only == 'true' && (matrix.shard == 1 && 'tests/harness tests/pax
+        tests/test_role_sites.py tests/test_no_direct_model_calls.py tests/test_capability_decides_from_the_record.py
+        tests/test_download_guard.py tests/test_skill_references.py'
+        || 'tests/harness tests/pax') || '' }}
       DURATIONS_PREFIX: test-durations-${{ matrix.python-version }}-all-extras-
       DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-all-extras.json
       # Rebenchmark after https://github.com/cbornet/blockbuster/pull/61 is released in a
@@ -1775,10 +1788,10 @@ jobs:
           include-hidden-files: true
 
   # The harness declares minimum bounds for its own dependencies, so a `pydantic-ai-harness`-only
-  # change still proves them here, running just `tests/harness` and `tests/pax`, in two shards like
+  # change still proves them here, running just `tests/harness` and `tests/pax`, in four shards like
   # the full suite: as one shard, the 3.14 leg took a median 19.5 and up to 24 minutes of its 30.
   test-lowest-versions:
-    name: test on ${{ matrix.python-version }} (lowest-versions, shard ${{ matrix.shard }}/2)
+    name: test on ${{ matrix.python-version }} (lowest-versions, shard ${{ matrix.shard }}/4)
     needs: [classify, test-durations-baseline]
     if: >-
       needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
@@ -1792,7 +1805,7 @@ jobs:
       matrix:
         # No 3.15: our declared minimums (pydantic-core 2.41, numpy 2.3, tiktoken 0.12, ...) have no 3.15 wheels.
         python-version: ["3.11", "3.12", "3.13", "3.14"]
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
         # A pull request runs only 3.14, the version that collects coverage (see the `test` job's
         # matrix).
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
@@ -1816,7 +1829,7 @@ jobs:
       DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-lowest-versions.json
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
-      SPLITS: 2
+      SPLITS: 4
       TEST_PATHS: ${{ needs.classify.outputs.harness_only == 'true' && 'tests/harness tests/pax' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1877,8 +1890,11 @@ jobs:
           name: test-durations-baseline
           path: ${{ runner.temp }}/test-durations-baseline
 
-      # `-n logical` (see note on the `test` job). Split into 2 shards by test module (see the
-      # matching note in `test-all-extras` for why and how).
+      # `-n logical` (see note on the `test` job). Split into 4 shards by test module (see the
+      # matching note in `test-all-extras` for why and how). The runner's memory grows through a
+      # shard: with 2 shards the 16 GB 3.14 runners were lost late in a shard, and 3 shards still
+      # peaked at 15 GB (https://github.com/pydantic/pydantic-ai/issues/18659). The background
+      # `free`/`df` log below shows how close a shard gets.
       # The durable-execution suites and harness `temporal` tests run in `test-durable-exec`
       # (its `lowest` leg covers this resolution), keeping their grouped xdist chains off this
       # job's critical path.
@@ -1896,6 +1912,9 @@ jobs:
             --shards "$SPLITS" --shard "$SHARD" --exclude tests/durable_exec > "$RUNNER_TEMP/shard-args.txt"
           mapfile -t shard_args < "$RUNNER_TEMP/shard-args.txt"
           read -ra test_paths <<< "$TEST_PATHS"
+          (while sleep 30; do echo; echo "::group::resources $(date -u +%T)"; free -m; df -h / "$RUNNER_TEMP"; echo "::endgroup::"; done) &
+          logger=$!
+          trap 'kill "$logger" 2>/dev/null || true' EXIT
           uv run --no-sync "${runner[@]}" --durations=100 -n logical --dist=loadgroup \
             --ignore=tests/durable_exec -m "not temporal" "${shard_args[@]}" "${test_paths[@]}" \
             --store-durations --clean-durations --durations-path "$RUNNER_TEMP/test-durations.json"
@@ -2775,16 +2794,6 @@ jobs:
       - run: bwrap --ro-bind / / --unshare-all true
 
       - run: make integration-bubblewrap
-
-  # Advisory release check: resolve the workspace at the top of the ranges this tag declares and
-  # run the suite there, so a release shows whether its own dependency ranges already admit an
-  # SDK we cannot drive (the `anthropic` 1.0.0 case). Tag refs only. No job needs it, so a
-  # failure turns the tag run red without delaying or stopping `check`, `deploy-docs` or the
-  # release jobs.
-  latest-versions-canary:
-    name: latest versions canary
-    if: startsWith(github.ref, 'refs/tags/')
-    uses: ./.github/workflows/latest-versions-canary.yml
 
   coverage:
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}

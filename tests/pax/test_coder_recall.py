@@ -54,6 +54,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import JsonValue, PluginHost, SessionCatalog, Transcript, collect
+from pydantic_ai_pax.runtime.search_index import open_search_index
 from pydantic_ai_pax.runtime.session import Session, SessionStepStore, step_store
 from pydantic_ai_pax.runtime.sessions import Sessions
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
@@ -213,6 +214,7 @@ async def test_recalls_same_repo_worktree_subdir_and_removed_excludes_archived_a
     """Repo recall includes main, subdir, verified worktrees, submodules, and verified removed checkouts; excludes archived, other, nested, and forged repos."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = step_store(store)
+    steps.search_index = open_search_index(store.database)
     catalog = _StoreCatalog(store)
 
     repo = _init_repo(tmp_path / 'repo')
@@ -512,8 +514,10 @@ async def test_recalls_same_repo_worktree_subdir_and_removed_excludes_archived_a
     assert 'alpha-main-token' not in bare_wt_out
 
     # Requesting an out-of-repo run_id explicitly fails closed.
-    blocked, _ = await _run_search(host=host, query='alpha-other-repo-token', run_id='run-other')
-    assert "No persisted history for run 'run-other'." in blocked
+    # The query matches an in-scope run too, so ignoring `run_id` would show it.
+    blocked, _ = await _run_search(host=host, query='alpha', run_id='run-other')
+    assert "No matches for 'alpha' in persisted history." in blocked
+    assert 'alpha-main-token' not in blocked
 
     # A session opened inside the forged directory cannot reach the victim repo's live or removed sessions.
     forged_host = _coder_host(workspace=forged, conversation_id='conv-forged-live', steps=steps, sessions=catalog)
@@ -1072,6 +1076,7 @@ async def test_same_model_default_excludes_other_models_and_imports_until_opted_
     """Unsaved `session_recall` restricts recall to the active model and skips unrun imports; saving `true` recalls all models."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = step_store(store)
+    steps.search_index = open_search_index(store.database)
     catalog = _StoreCatalog(store)
     repo = _init_repo(tmp_path / 'repo')
 
@@ -1110,8 +1115,10 @@ async def test_same_model_default_excludes_other_models_and_imports_until_opted_
     assert 'opal-claude-import' not in hosted_out
 
     # Step-run direct run_id request for an excluded other-model run also fails closed.
-    blocked, _ = await _run_search(host=hosted_host, query='opal-ollama-local', run_id='run-conv-ollama')
-    assert "No persisted history for run 'run-conv-ollama'." in blocked
+    # The query matches an allowed run too, so ignoring `run_id` would show it.
+    blocked, _ = await _run_search(host=hosted_host, query='opal', run_id='run-conv-ollama')
+    assert "No matches for 'opal' in persisted history." in blocked
+    assert 'opal-hosted-same' not in blocked
 
     # Default (unsaved `session_recall`) on agent default (`model=None`): sees default-model sessions, excludes imports and other models.
     default_host = _coder_host(

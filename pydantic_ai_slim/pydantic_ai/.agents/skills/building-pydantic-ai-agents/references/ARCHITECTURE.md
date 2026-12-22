@@ -94,6 +94,15 @@ Several agents that each extract a different fact from the same input is the mos
 ### Choosing a Multi-Agent Pattern
 
 ```
+Workflow writes business data (refunds, record updates)?
+└── Yes → Use extract, decide, write: read-only agents return typed findings,
+          code (or one agent) turns them into a typed plan, code applies it
+          with a lock, a staleness check and an idempotency key
+
+Later steps need earlier delegates' results?
+└── Yes → Keep a typed case file in deps: each delegation tool stores the
+          delegate's typed output on it and returns a short summary to the parent
+
 Child agent returns result to parent?
 ├── Yes → Use agent delegation via tools
 └── No → Permanent hand-off to specialist?
@@ -103,6 +112,8 @@ Child agent returns result to parent?
         └── Complex state machine?
             └── Yes → Use Graph-based control
 ```
+
+See [extract, decide, write](https://pydantic.dev/docs/ai/guides/multi-agent-applications/#extract-decide-write) and [shared typed state](https://pydantic.dev/docs/ai/guides/multi-agent-applications/#shared-typed-state) for worked examples.
 
 ### Choosing How to Extend Agent Behavior
 
@@ -252,7 +263,7 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `WebFetch` | URL fetching — native only by default; `local=True` or a tool adds a local fallback for other models, but with domain filters set on `WebFetch` only `local=True` does (see [Restrictions and `native=`](https://pydantic.dev/docs/ai/capabilities/overview/#restrictions-and-native)) | Yes |
 | `ImageGeneration` | Image generation — native when supported, direct fallback via an image model name or `ImageGenerator` | Yes |
 | `MCP` | MCP server — runs the server locally by default; `native=True` uses the provider's MCP tool where supported | Yes |
-| `LocalWorkspace` | A `ctx.workspace` on this machine (host subprocesses and files, no isolation); `read_only=True` refuses commands and changes; `authority='user'` or `'none'` marks its files as not the operator's, `path_authority={path: level}` per directory or file | Yes |
+| `LocalWorkspace` | A `ctx.workspace` on this machine (host subprocesses and files, no isolation); `read_only=True` refuses commands and changes; `authority='user'` or `'none'` marks its files as not the operator's, `authority={path: level}` per directory or file | Yes |
 | `FileUnderstanding` | Replaces files the serving model's profile rejects with descriptions written by `fallback_subagent_model`, judged per attempt (each `ModelFallback` candidate by its own profile) | Yes |
 | `PrepareTools` | Filters or modifies tool definitions per step | No |
 | `PrefixTools` | Wraps a capability and prefixes its tool names | Yes |
@@ -269,7 +280,7 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `ResolveModelId` | Turns application-specific model IDs into `Model` instances, e.g. per tenant from deps | No |
 | `HandleDeferredToolCalls` | Resolves deferred tool calls (approvals, external tools, `CallDeferred`) inside the run with a handler, instead of ending it with `DeferredToolRequests` | No |
 | `ToolSearch` | Lets the model discover tools marked `defer_loading=True` (native search where supported, a local `search_tools` tool elsewhere); added automatically when such tools exist | Yes |
-| `ReinjectSystemPrompt` | Puts the agent's configured `system_prompt` back at the head of the first request when the history has none; `replace_existing=True` replaces the history's system prompts (for untrusted histories) | Yes |
+| `ReinjectSystemPrompt` | Puts the agent's configured `system_prompt` back at the head of the first request when the history has none; `replace_existing=True` replaces the agent's own prompts in the history and removes its other system prompts, or lowers them to framed user-level data with `forward_foreign_prompts=True` (for untrusted histories) | Yes |
 | `ProcessEventStream` | Forwards the run's stream of agent events to a handler; `agent.run()` then streams automatically | No |
 | `UseThreadExecutor` | Runs sync tools and other sync callbacks in a custom `Executor`, e.g. a bounded pool in a long-running server | No |
 | `IncludeToolReturnSchemas` | Sends tool return-type schemas to the model, natively where supported, otherwise in the tool description | Yes |

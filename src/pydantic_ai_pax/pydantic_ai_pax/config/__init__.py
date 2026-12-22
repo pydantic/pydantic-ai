@@ -270,10 +270,10 @@ class Settings(BaseModel):
     permissions: PermissionMode = Field(
         default='auto',
         description=(
-            'What runs without asking: full runs everything; auto has a reviewer model check commands and asks before '
-            'those it flags or that delete, push, install, or reach the network, always asks before changes to '
-            "Pax's own settings or the web orchestrator's state, and gives run_code the workspace read-only; read-only "
-            'asks before every file write and command. /permissions sets it.'
+            'What runs without asking: full runs everything; auto has a reviewer model check commands and asks only '
+            'about those it flags as destructive or that delete, push, install, or reach the network, always asks '
+            "before changes to Pax's own settings or the web orchestrator's state, and gives run_code the workspace "
+            'read-only; read-only asks before every file write and command. /permissions sets it.'
         ),
     )
     instructions: str = Field(
@@ -282,6 +282,10 @@ class Settings(BaseModel):
             "Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. "
             '/system-prompt edits them.'
         ),
+    )
+    interrupt_note: str = Field(
+        default='',
+        description="User-only: what Pax tells the model after you interrupt a turn; empty uses Pax's own note.",
     )
     repo_context_walk_up_roots: list[_UserPath] = Field(
         default=['~'],
@@ -523,6 +527,7 @@ SETTING_FIELDS = {
     'run.speculative_code_mode': 'speculative_code_mode',
     'run.permissions': 'permissions',
     'run.instructions': 'instructions',
+    'run.interrupt_note': 'interrupt_note',
     'accounts.pool': 'pool_accounts',
     'accounts.list': 'accounts',
     'models.chains': 'chains',
@@ -563,6 +568,7 @@ USER_ONLY_SETTINGS = frozenset(
         'update_channel',
         'acp_sub_agents',
         'session_accept_messages',
+        'interrupt_note',
     }
 )
 """`Settings` fields a project file cannot set, even with approval; a file that sets one stops startup."""
@@ -571,6 +577,7 @@ STRING_SETTINGS = frozenset(
     {
         'model',
         'run.instructions',
+        'run.interrupt_note',
         'input.keyboard_labels',
         'input.question_submit',
         'input.questions',
