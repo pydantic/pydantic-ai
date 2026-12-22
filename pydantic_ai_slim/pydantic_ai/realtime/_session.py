@@ -701,9 +701,7 @@ def _tool_lookalikes(
     tool_texts = [*_item_texts(tool_items), *(file.identifier for file in result_part.files)]
     found: _LiveLookalikes = []
     if tags := lookalike_tags('\n\n'.join([*tool_texts, *_file_item_texts(tool_items)])):
-        found.append(
-            ('tool', tags, LookalikeNaming(tool_name=call_part.tool_name))
-        )
+        found.append(('tool', tags, LookalikeNaming(tool_name=call_part.tool_name)))
     if tags := lookalike_tags('\n\n'.join(_item_texts(user_items))):
         found.append(('user', tags, LookalikeNaming()))
     if tags := lookalike_tags('\n\n'.join(_file_item_texts(user_items))):

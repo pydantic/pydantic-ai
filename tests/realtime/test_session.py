@@ -9182,7 +9182,7 @@ async def test_an_enqueued_report_with_a_lookalike_is_noted_with_who_wrote_it() 
     assert isinstance(announcement, NoteContext)
     assert announcement.system_prompt == lookalike_note_announcement(system_role=True)
     assert isinstance(note, NoteContext) and 'fetch' in note.system_prompt
-    assert isinstance(turn, str) and forged in turn and '<report>' in turn
+    assert isinstance(turn, str) and forged in turn and '<pyai:data kind="test_realtime.report">' in turn
 
 
 async def test_an_enqueued_frame_with_no_lookalike_is_announced_without_a_note() -> None:
@@ -9443,9 +9443,7 @@ async def test_a_tool_note_goes_inside_the_result_where_context_wouldnt_reach_it
         _ = [event async for event in session]
         await session.send(LOOKALIKE)
 
-    note = lookalike_frame_note(
-        'tool', preceding=True, tags=['system'], system_role=False, tool_name='fetch'
-    )
+    note = lookalike_frame_note('tool', preceding=True, tags=['system'], system_role=False, tool_name='fetch')
     assert conn.sent == [
         ToolResult('c1', output=f'page text {LOOKALIKE}', content=[note]),
         TextContext(f'<system>{lookalike_note_announcement(system_role=False)}</system>'),
