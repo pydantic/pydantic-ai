@@ -8,7 +8,6 @@ from dataclasses import KW_ONLY, dataclass
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._handler import (
     TRIGGER_FIELDS,
     handler_result,
@@ -26,7 +25,6 @@ from pydantic_ai_harness.compaction._shared import (
 
 
 @reject_trigger_fields(*TRIGGER_FIELDS)
-@positional_args_deprecated('file_key', 'placeholder', 'max_messages', 'max_tokens', 'tokenizer')
 @dataclass
 class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
     """Zero-cost in-place clearing of superseded file reads.
