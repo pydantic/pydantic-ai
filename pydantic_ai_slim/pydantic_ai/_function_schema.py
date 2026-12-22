@@ -22,6 +22,7 @@ from pydantic.json_schema import GenerateJsonSchema
 from pydantic.plugin._schema_validator import create_schema_validator
 from pydantic_core import SchemaSerializer, SchemaValidator, core_schema, to_json, to_jsonable_python
 from typing_extensions import ParamSpec, TypeIs, TypeVar, get_type_hints
+from typing_inspection import typing_objects
 
 from ._griffe import doc_descriptions
 from ._run_context import RunContext
@@ -1309,6 +1310,12 @@ def extract_return_schema_type(return_annotation: Any, function: Callable[..., A
 
 def is_call_ctx(annotation: Any) -> bool:
     """Return whether the annotation is the `RunContext` class, parameterized or not."""
+    seen_aliases: set[int] = set()
+    while typing_objects.is_typealiastype(alias := get_origin(annotation) or annotation):
+        if id(alias) in seen_aliases:  # A circular alias never resolves to a concrete type.
+            return False
+        seen_aliases.add(id(alias))
+        annotation = alias.__value__
     return annotation is RunContext or get_origin(annotation) is RunContext
 
 
