@@ -136,12 +136,12 @@ async def test_fishaudio_edge_cases_and_errors():
     """Not a VCR test: exercises Fish Audio options, error mapping, and incremental SSE segment slicing locally."""
     from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior
     from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
+    from pydantic_ai.speech._http import parse_json_object
     from pydantic_ai.speech.fishaudio import (
         FishAudioSpeechSettings,
         _decode_fish_response,  # pyright: ignore[reportPrivateUsage]
         _extract_new_sse_words,  # pyright: ignore[reportPrivateUsage]
         _map_word_segments,  # pyright: ignore[reportPrivateUsage]
-        _parse_json_object,  # pyright: ignore[reportPrivateUsage]
     )
 
     with pytest.raises(UserError, match='FishAudioProvider'):
@@ -179,9 +179,9 @@ async def test_fishaudio_edge_cases_and_errors():
         assert [e async for e in stream.stream_events()]
 
     with pytest.raises(ModelAPIError, match='Invalid JSON'):
-        _parse_json_object('s3-pro', '{bad')
+        parse_json_object('s3-pro', '{bad')
     with pytest.raises(ModelAPIError, match='Expected a JSON object'):
-        _parse_json_object('s3-pro', '[]')
+        parse_json_object('s3-pro', '[]')
     with pytest.raises(UnexpectedModelBehavior, match='missing `audio_base64`'):
         _decode_fish_response('s3-pro', b'', '{}', wants_timestamps=True)
 
@@ -299,10 +299,21 @@ async def test_fishaudio_edge_cases_and_errors():
             api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(empty_then_fail))
         ),
     )
-    from pydantic_ai.speech.fishaudio import _iter_fish_events  # pyright: ignore[reportPrivateUsage]
+    from pydantic_ai.speech._http import iter_speech_events
     from pydantic_ai.usage import RequestUsage
 
     class _FakeFishResp:
+        @property
+        def status_code(self) -> int:  # pragma: no cover
+            return 200
+
+        @property
+        def headers(self) -> dict[str, str]:  # pragma: no cover
+            return {}
+
+        async def aread(self) -> bytes:  # pragma: no cover
+            return b''
+
         def aiter_lines(self) -> AsyncIterator[str]:  # pragma: no cover
             async def _gen() -> AsyncIterator[str]:
                 yield ''
@@ -316,7 +327,7 @@ async def test_fishaudio_edge_cases_and_errors():
 
             return _gen()
 
-    assert [e async for e in _iter_fish_events('s3-pro', _FakeFishResp(), wants_timestamps=False, usage=RequestUsage())]
+    assert [e async for e in iter_speech_events('s3-pro', _FakeFishResp(), usage=RequestUsage())]
 
     with pytest.raises(ModelAPIError):
         async with fail_model.generate_stream('Hi.') as stream:

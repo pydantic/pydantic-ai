@@ -386,18 +386,16 @@ def test_repair_wav_header_and_helpers():
 @pytest.mark.parametrize(
     ('media_type', 'expected_format'),
     [
-        ('audio/ogg; codecs=opus', 'oga'),
-        ('audio/pcm; rate=24000', 'pcm'),
-        ('audio/L16;codec=pcm;rate=24000', 'pcm'),
-        ('audio/l16; rate=24000; channels=1', 'pcm'),
+        ('audio/pcm', 'pcm'),
+        ('audio/l16', 'pcm'),
         ('audio/opus', 'opus'),
         ('audio/webm', 'webm'),
         ('audio/mp4', 'm4a'),
         ('audio/x-m4a', 'm4a'),
     ],
 )
-def test_parameterized_audio_media_types(media_type: str, expected_format: str):
-    """Not a VCR test: verifies pure MIME-type parameter stripping and format lookup."""
+def test_speech_audio_media_types(media_type: str, expected_format: str):
+    """Not a VCR test: verifies canonical speech audio media type format lookup."""
     assert BinaryAudio(data=b'bytes', media_type=media_type).format == expected_format
     assert BinaryContent(data=b'bytes', media_type=media_type).format == expected_format
     assert AudioUrl(url='https://example.com/a', media_type=media_type).format == expected_format
@@ -690,13 +688,6 @@ async def test_speech_core_edge_cases():
         assert isinstance(SpeechGenerator(model)._resolve_model(), InstrumentedSpeechModel)  # pyright: ignore[reportPrivateUsage]
     finally:
         SpeechGenerator.instrument_all(False)
-
-    # _helpers lazy delegates coverage (merge_headers, validate_extra_body, warn_unsupported_setting).
-    from pydantic_ai.speech._helpers import merge_headers, validate_extra_body
-
-    assert merge_headers({'A': '1'}, {'a': '2'}) == {'a': '2'}
-    assert validate_extra_body({'x': 1}) == {'x': 1}
-    assert validate_extra_body(None) is None
 
 
 def test_sync_stream_properties_and_events():

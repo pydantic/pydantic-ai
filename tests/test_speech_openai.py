@@ -136,6 +136,25 @@ async def test_openai_edge_cases_and_errors():
     assert err_model.base_url.startswith('https://')
     assert err_model.system == 'openai'
     assert err_model.profile.get('supports_streaming') is True
+    assert err_model.profile.get('supports_instructions') is False
+    assert err_model.profile.get('supports_sse_stream_format') is False
+    mini_model = OpenAISpeechModel(
+        'gpt-4o-mini-tts',
+        provider=OpenAIProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(status_500))
+        ),
+    )
+    assert mini_model.profile.get('supports_instructions') is True
+    assert mini_model.profile.get('supports_sse_stream_format') is True
+    override_model = OpenAISpeechModel(
+        'custom-tts',
+        provider=OpenAIProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(status_500))
+        ),
+        profile={'supports_instructions': True, 'supports_sse_stream_format': True},
+    )
+    assert override_model.profile.get('supports_instructions') is True
+    assert override_model.profile.get('supports_sse_stream_format') is True
     with pytest.raises(UserError, match='output_format'):
         await err_model.generate('Hi.', settings={'voice': 'alloy', 'output_format': 'ogg'})  # type: ignore[typeddict-item]
     with pytest.raises(ModelHTTPError):

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -10,7 +9,7 @@ import httpx2
 
 from pydantic_ai._model_errors import connection_error, google_status_error, google_transport_status_error
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UnsupportedSettingWarning, UserError
+from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import BinaryAudio
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.models._decode_errors import map_decode_errors
@@ -18,6 +17,7 @@ from pydantic_ai.models._google_common import caller_api_version
 from pydantic_ai.models._transport_errors import transport_error_message
 from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.realtime._utils import pcm_from_wav
+from pydantic_ai.transcription._helpers import warn_unsupported_setting
 from pydantic_ai.usage import RequestUsage
 
 from ._audio import (
@@ -29,7 +29,6 @@ from ._audio import (
     repair_wav_header,
     wav_metadata,
 )
-from ._helpers import warn_unsupported_setting
 from .base import SpeechModel
 from .profiles import SpeechModelProfile, SpeechModelProfileSpec
 from .result import SpeechAudioChunk, SpeechFinishEvent, SpeechResult, SpeechStreamEvent, StreamedSpeechResponse
@@ -90,8 +89,7 @@ class GoogleSpeechSettings(SpeechSettings, total=False):
     google_multi_speaker_voices: Mapping[str, str]
     """Map of speaker alias to prebuilt Gemini voice name for multi-speaker synthesis.
 
-    Overrides `voice` with an [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning]
-    when both are set.
+    Raises [`UserError`][pydantic_ai.exceptions.UserError] if combined with `voice`.
     """
 
 
@@ -115,10 +113,15 @@ class GoogleSpeechModel(SpeechModel):
         super().__init__(settings=settings, profile=profile)
 
     def _default_profile(self) -> SpeechModelProfile:
+        # Recorded cassettes (`test_google_gemini_38_flash_tts_stream`) show `gemini-3.8-*` streaming
+        # `audio/l16; rate=24000` PCM chunks; default to `'wav'` to match its non-streaming WAV output.
+        default_stream_format: SpeechOutputFormat = 'wav' if self._model_name.startswith('gemini-3.8') else 'pcm'
         return {
             'supports_streaming': True,
             'supports_timestamps': False,
             'supported_output_formats': _SUPPORTED_FORMATS,
+            'supports_instructions': True,
+            'default_stream_output_format': default_stream_format,
         }
 
     @property
@@ -240,9 +243,7 @@ class GoogleSpeechModel(SpeechModel):
         check_allow_model_requests()
         text, merged = self.prepare_generate(text, settings)
         contents, config, requested_format = self._prepare_request(text, cast(GoogleSpeechSettings, merged))
-        # Verified live on Gemini API `v1beta` (2026-12-22): `gemini-2.5-*` and `gemini-3.1-*` emit raw
-        # 24 kHz PCM (`audio/L16`), while `gemini-3.8-*` emits native `audio/wav`.
-        default_format: SpeechOutputFormat = 'wav' if self.model_name.startswith('gemini-3.8') else 'pcm'
+        default_format: SpeechOutputFormat = self.profile.get('default_stream_output_format') or 'pcm'
         stream_format: SpeechOutputFormat = requested_format or default_format
         try:
             with map_decode_errors(self.model_name, errors.UnknownApiResponseError):
@@ -337,10 +338,9 @@ def _build_speech_config(model_name: str, settings: GoogleSpeechSettings) -> Spe
     voice = settings.get('voice')
     if multi:
         if voice is not None:
-            warnings.warn(
-                f'Model {model_name!r}: `voice` is ignored because `google_multi_speaker_voices` takes precedence.',
-                UnsupportedSettingWarning,
-                stacklevel=5,
+            raise UserError(
+                f'Model {model_name!r}: cannot set both `voice` and `google_multi_speaker_voices`; '
+                'omit `voice` for multi-speaker synthesis.'
             )
         speaker_configs: list[SpeakerVoiceConfigDict] = [
             SpeakerVoiceConfigDict(

@@ -1,29 +1,25 @@
 from __future__ import annotations
 
-import json
 from base64 import b64decode
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal, cast
 
-import httpx2
-
-from pydantic_ai import _model_errors
-from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UserError
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import BinaryAudio, SpeechTimestamp
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.providers import infer_provider
 from pydantic_ai.providers.fishaudio import FishAudioProvider
+from pydantic_ai.transcription._helpers import merge_headers, validate_extra_body
 from pydantic_ai.usage import RequestUsage
 
 from ._audio import finalize_audio_metadata, output_format_media_type
-from ._helpers import merge_headers, validate_extra_body
+from ._http import SpeechHttpStreamResponse, iter_speech_events, parse_json_object, post_speech, stream_speech
 from .base import SpeechModel
 from .profiles import SpeechModelProfile, SpeechModelProfileSpec
 from .result import (
     SpeechAudioChunk,
-    SpeechFinishEvent,
     SpeechResult,
     SpeechStreamEvent,
     SpeechTimestampEvent,
@@ -78,12 +74,6 @@ class FishAudioSpeechSettings(SpeechSettings, total=False):
 
     fishaudio_pronunciation_dictionary: Mapping[str, str]
     """Map of terms to replacement pronunciations."""
-
-
-class _FishStreamResponse(Protocol):
-    def aiter_lines(self) -> AsyncIterator[str]: ...
-
-    def aiter_bytes(self) -> AsyncIterator[bytes]: ...
 
 
 @dataclass(init=False, eq=False)
@@ -155,19 +145,14 @@ class FishAudioSpeechModel(SpeechModel):
             text, cast(FishAudioSpeechSettings, merged)
         )
         path = '/v1/tts/with-timestamp' if wants_timestamps else '/v1/tts'
-        kwargs = _request_kwargs(headers, body, merged.get('timeout'))
-
-        try:
-            response = await self._provider.client.post(f'{self.base_url}{path}', **kwargs)
-        except httpx2.HTTPStatusError as e:
-            raise _model_errors.transport_status_error(self.model_name, e.response) from e
-        except httpx2.TransportError as e:
-            raise _model_errors.connection_error(
-                self.model_name, str(e), e, timeout=isinstance(e, httpx2.TimeoutException)
-            ) from e
-
-        if response.status_code >= 300:
-            raise _model_errors.transport_status_error(self.model_name, response)
+        response = await post_speech(
+            self._provider.client,
+            f'{self.base_url}{path}',
+            model_name=self.model_name,
+            headers=headers,
+            body=body,
+            timeout=merged.get('timeout'),
+        )
 
         audio_bytes, timestamps, provider_details = _decode_fish_response(
             self.model_name, response.content, response.text, wants_timestamps=wants_timestamps
@@ -201,35 +186,28 @@ class FishAudioSpeechModel(SpeechModel):
             text, cast(FishAudioSpeechSettings, merged)
         )
         path = '/v1/tts/stream/with-timestamp' if wants_timestamps else '/v1/tts'
-        kwargs = _request_kwargs(headers, body, merged.get('timeout'))
         usage = _fish_usage(text)
-
-        try:
-            async with self._provider.client.stream('POST', f'{self.base_url}{path}', **kwargs) as response:
-                if response.status_code >= 300:
-                    await response.aread()
-                    raise _model_errors.transport_status_error(self.model_name, response)
-
-                yield StreamedSpeechResponse(
-                    text=text,
-                    media_type=output_format_media_type(output_format),
-                    output_format=output_format,
-                    model_name=self.model_name,
-                    provider_name=self.system,
-                    event_stream=_iter_fish_events(
-                        self.model_name, response, wants_timestamps=wants_timestamps, usage=usage
-                    ),
-                    sample_rate=sample_rate,
-                    provider_url=self.base_url,
-                    provider_response_id=response.headers.get('x-fish-trace-id'),
-                    usage=usage,
-                )
-        except httpx2.HTTPStatusError as e:
-            raise _model_errors.transport_status_error(self.model_name, e.response) from e
-        except httpx2.TransportError as e:
-            raise _model_errors.connection_error(
-                self.model_name, str(e), e, timeout=isinstance(e, httpx2.TimeoutException)
-            ) from e
+        async with stream_speech(
+            self._provider.client,
+            f'{self.base_url}{path}',
+            model_name=self.model_name,
+            headers=headers,
+            body=body,
+            timeout=merged.get('timeout'),
+        ) as response:
+            events = _iter_fish_sse_events(self.model_name, response) if wants_timestamps else None
+            yield StreamedSpeechResponse(
+                text=text,
+                media_type=output_format_media_type(output_format),
+                output_format=output_format,
+                model_name=self.model_name,
+                provider_name=self.system,
+                event_stream=iter_speech_events(self.model_name, response, usage=usage, events=events),
+                sample_rate=sample_rate,
+                provider_url=self.base_url,
+                provider_response_id=response.headers.get('x-fish-trace-id'),
+                usage=usage,
+            )
 
 
 def _build_fish_headers(model_name: str, api_key: str, extra_headers: Mapping[str, str] | None) -> dict[str, str]:
@@ -289,26 +267,9 @@ def _build_fish_body(
     return body
 
 
-def _request_kwargs(headers: dict[str, str], body: dict[str, object], timeout: float | None) -> dict[str, Any]:
-    kwargs: dict[str, Any] = {'headers': headers, 'json': body, 'follow_redirects': False}
-    if timeout is not None:
-        kwargs['timeout'] = timeout
-    return kwargs
-
-
 def _fish_usage(text: str) -> RequestUsage:
     # Fish Audio bills TTS by UTF-8 input bytes; `genai-prices` v2 has no `input_bytes` unit yet.
     return RequestUsage(details={'input_utf8_bytes': len(text.encode('utf-8'))})
-
-
-def _parse_json_object(model_name: str, text: str) -> dict[str, object]:
-    try:
-        payload = json.loads(text)
-    except ValueError as e:
-        raise ModelAPIError(model_name=model_name, message=f'Invalid JSON response: {e}') from e
-    if not isinstance(payload, dict):
-        raise ModelAPIError(model_name=model_name, message=f'Expected a JSON object response, got: {payload!r}')
-    return cast(dict[str, object], payload)
 
 
 def _map_word_segments(raw_segments: object, *, offset_seconds: float = 0.0) -> list[SpeechTimestamp]:
@@ -339,7 +300,7 @@ def _decode_fish_response(
 ) -> tuple[bytes, list[SpeechTimestamp], dict[str, Any]]:
     if not wants_timestamps:
         return content, [], {}
-    payload = _parse_json_object(model_name, text)
+    payload = parse_json_object(model_name, text)
     audio_b64 = payload.get('audio_base64')
     if not isinstance(audio_b64, str):
         raise UnexpectedModelBehavior(
@@ -354,14 +315,16 @@ def _decode_fish_response(
     return b64decode(audio_b64), timestamps, provider_details
 
 
-async def _iter_fish_sse_events(model_name: str, response: _FishStreamResponse) -> AsyncIterator[SpeechStreamEvent]:
+async def _iter_fish_sse_events(
+    model_name: str, response: SpeechHttpStreamResponse
+) -> AsyncIterator[SpeechStreamEvent]:
     # Fish Audio SSE emits cumulative `alignment.segments` per `chunk_seq`; track emitted counts to avoid duplicates.
     seen_counts: dict[int, int] = {}
     async for line in response.aiter_lines():
         stripped = line.strip()
         if not stripped.startswith('data:'):
             continue
-        payload = _parse_json_object(model_name, stripped[5:].strip())
+        payload = parse_json_object(model_name, stripped[5:].strip())
         audio_b64 = payload.get('audio_base64')
         if isinstance(audio_b64, str) and audio_b64:
             yield SpeechAudioChunk(b64decode(audio_b64))
@@ -387,25 +350,3 @@ def _extract_new_sse_words(payload: dict[str, object], seen_counts: dict[int, in
     raw_offset = payload.get('chunk_audio_offset_sec')
     offset = float(raw_offset) if isinstance(raw_offset, (int, float)) else 0.0
     return _map_word_segments(segments[prev_count:], offset_seconds=offset)
-
-
-async def _iter_fish_events(
-    model_name: str,
-    response: _FishStreamResponse,
-    *,
-    wants_timestamps: bool,
-    usage: RequestUsage,
-) -> AsyncIterator[SpeechStreamEvent]:
-    try:
-        if wants_timestamps:
-            async for event in _iter_fish_sse_events(model_name, response):
-                yield event
-        else:
-            async for data in response.aiter_bytes():
-                if data:
-                    yield SpeechAudioChunk(data)
-        yield SpeechFinishEvent(usage=usage)
-    except httpx2.TransportError as e:
-        raise _model_errors.connection_error(
-            model_name, str(e), e, timeout=isinstance(e, httpx2.TimeoutException)
-        ) from e

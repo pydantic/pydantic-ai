@@ -8,7 +8,7 @@ import httpx2
 import pytest
 
 from pydantic_ai import SpeechGenerator
-from pydantic_ai.exceptions import UnsupportedSettingWarning, UserError
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
 from pydantic_ai.speech import SpeechAudioChunk, SpeechFinishEvent, SpeechTimestampEvent
 from pydantic_ai.speech.elevenlabs import ElevenLabsSpeechModel, ElevenLabsSpeechSettings
@@ -108,7 +108,7 @@ async def test_elevenlabs_validation_and_format_warnings():
     with pytest.raises(UserError, match='sample_rate'):
         await model.generate('Hi.', settings={'voice': _VOICE_ID, 'output_format': 'pcm', 'sample_rate': 12345})
 
-    with pytest.warns(UnsupportedSettingWarning, match='`elevenlabs_output_format` takes precedence'):
+    with pytest.raises(UserError, match='cannot set both `output_format` and `elevenlabs_output_format`'):
         settings: ElevenLabsSpeechSettings = {
             'voice': _VOICE_ID,
             'output_format': 'wav',
@@ -165,11 +165,11 @@ async def test_elevenlabs_edge_cases_and_errors():
     """Not a VCR test: exercises ElevenLabs settings, error mapping, and alignment edge paths with synthetic responses."""
     from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior
     from pydantic_ai.providers.fishaudio import FishAudioProvider
+    from pydantic_ai.speech._http import parse_json_object
     from pydantic_ai.speech.elevenlabs import (
         _CharWordAccumulator,  # pyright: ignore[reportPrivateUsage]
         _decode_elevenlabs_response,  # pyright: ignore[reportPrivateUsage]
         _media_type_for_spec,  # pyright: ignore[reportPrivateUsage]
-        _parse_json_object,  # pyright: ignore[reportPrivateUsage]
         _usage_from_headers,  # pyright: ignore[reportPrivateUsage]
     )
 
@@ -218,7 +218,7 @@ async def test_elevenlabs_edge_cases_and_errors():
     async with model.generate_stream('Hi.', settings={'voice': _VOICE_ID, 'timeout': 5.0}) as stream:
         assert [e async for e in stream.stream_events()]
 
-    with pytest.warns(UnsupportedSettingWarning, match='`sample_rate` is ignored'):
+    with pytest.raises(UserError, match='cannot set both `sample_rate` and `elevenlabs_output_format`'):
         override_settings: ElevenLabsSpeechSettings = {
             'voice': _VOICE_ID,
             'sample_rate': 24000,
@@ -227,14 +227,15 @@ async def test_elevenlabs_edge_cases_and_errors():
         await model.generate('Hi.', settings=override_settings)
 
     assert _media_type_for_spec('ulaw', 'ulaw_8000') == 'audio/basic'
+    assert _media_type_for_spec('alaw', 'alaw_8000') == 'audio/x-alaw-basic'
     assert _media_type_for_spec('opus', 'opus_48000_64') == 'audio/opus'
     assert _media_type_for_spec('custom', 'custom_123') == 'audio/custom'
     assert _usage_from_headers({}, 'abc').input_characters == 3
 
     with pytest.raises(ModelAPIError, match='Invalid JSON'):
-        _parse_json_object('eleven_flash_v2_5', '{bad')
+        parse_json_object('eleven_flash_v2_5', '{bad')
     with pytest.raises(ModelAPIError, match='Expected a JSON object'):
-        _parse_json_object('eleven_flash_v2_5', '[]')
+        parse_json_object('eleven_flash_v2_5', '[]')
     with pytest.raises(UnexpectedModelBehavior, match='missing `audio_base64`'):
         _decode_elevenlabs_response('eleven_flash_v2_5', b'', '{}', {}, wants_timestamps=True)
 
@@ -350,10 +351,21 @@ async def test_elevenlabs_edge_cases_and_errors():
             api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(empty_then_fail))
         ),
     )
-    from pydantic_ai.speech.elevenlabs import _iter_elevenlabs_events  # pyright: ignore[reportPrivateUsage]
+    from pydantic_ai.speech._http import iter_speech_events
     from pydantic_ai.usage import RequestUsage
 
     class _FakeELResp:
+        @property
+        def status_code(self) -> int:  # pragma: no cover
+            return 200
+
+        @property
+        def headers(self) -> dict[str, str]:  # pragma: no cover
+            return {}
+
+        async def aread(self) -> bytes:  # pragma: no cover
+            return b''
+
         def aiter_lines(self) -> AsyncIterator[str]:  # pragma: no cover
             async def _gen() -> AsyncIterator[str]:
                 yield ''
@@ -367,12 +379,7 @@ async def test_elevenlabs_edge_cases_and_errors():
 
             return _gen()
 
-    assert [
-        e
-        async for e in _iter_elevenlabs_events(
-            'eleven_flash_v2_5', _FakeELResp(), wants_timestamps=False, usage=RequestUsage()
-        )
-    ]
+    assert [e async for e in iter_speech_events('eleven_flash_v2_5', _FakeELResp(), usage=RequestUsage())]
 
     with pytest.raises(ModelAPIError):
         async with fail_model.generate_stream('Hi.', settings={'voice': _VOICE_ID}) as stream:

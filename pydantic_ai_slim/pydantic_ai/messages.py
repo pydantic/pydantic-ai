@@ -542,7 +542,7 @@ class AudioUrl(FileUrl):
     @property
     def format(self) -> AudioFormat:
         """The file format of the audio file."""
-        if format := _audio_format_lookup.get(_base_media_type(self.media_type)):
+        if format := _audio_format_lookup.get(self.media_type):
             return format
         raise ValueError(f'Unknown media type: {self.media_type}')
 
@@ -961,15 +961,14 @@ class BinaryContent:
     @property
     def format(self) -> str:
         """The file format of the binary content."""
-        base_media_type = _base_media_type(self.media_type)
         if self.is_audio:
-            format = _audio_format_lookup.get(base_media_type)
+            format = _audio_format_lookup.get(self.media_type)
         elif self.is_image:
-            format = _image_format_lookup.get(base_media_type)
+            format = _image_format_lookup.get(self.media_type)
         elif self.is_video:
-            format = _video_format_lookup.get(base_media_type)
+            format = _video_format_lookup.get(self.media_type)
         else:
-            format = _document_format(base_media_type)
+            format = _document_format(self.media_type)
         if format is None:
             raise ValueError(f'Unknown media type: {self.media_type}')
         return format
@@ -1211,7 +1210,7 @@ class UploadedFile:
         Maps media types to format strings (e.g. `'image/png'` -> `'png'`). Covers image, video,
         audio, and document types. Currently used by Bedrock, which requires explicit format strings.
         """
-        media_type = _base_media_type(self.media_type)
+        media_type = self.media_type
         try:
             if media_type.startswith('image/'):
                 return _image_format_lookup[media_type]
@@ -1222,7 +1221,7 @@ class UploadedFile:
             else:
                 return _document_format_lookup[media_type]
         except KeyError as e:
-            raise ValueError(f'Unknown media type: {self.media_type}') from e
+            raise ValueError(f'Unknown media type: {media_type}') from e
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -1652,11 +1651,6 @@ _document_format_lookup: dict[str, DocumentFormat] = {
 }
 
 
-def _base_media_type(media_type: str) -> str:
-    """Return the lowercased `type/subtype` portion of a media type, stripping any MIME parameters."""
-    return media_type.split(';', 1)[0].strip().lower()
-
-
 def _document_format(media_type: str) -> str | None:
     """The file format of a document with `media_type`: the extension it's known by, without the dot, or `None`.
 
@@ -1667,7 +1661,6 @@ def _document_format(media_type: str) -> str | None:
     still a document, under the generic `bin` format, so an explicit media type works without a table entry; a `+yaml`
     type is not, so adapters that can inline it as text do.
     """
-    media_type = _base_media_type(media_type)
     if format := _document_format_lookup.get(media_type):
         return format
     if extension := MEDIA_TYPE_EXTENSIONS.get(media_type):

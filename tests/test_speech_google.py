@@ -124,7 +124,7 @@ async def test_google_validation_and_warnings():
         await model.generate('Say: Hi.', settings={'speed': 1.2})
     with pytest.warns(UnsupportedSettingWarning, match='timestamps'):
         await model.generate('Say: Hi.', settings={'timestamps': True})
-    with pytest.warns(UnsupportedSettingWarning, match='`google_multi_speaker_voices` takes precedence'):
+    with pytest.raises(UserError, match='cannot set both `voice` and `google_multi_speaker_voices`'):
         settings: GoogleSpeechSettings = {
             'voice': 'Kore',
             'google_multi_speaker_voices': {'Alice': 'Kore', 'Bob': 'Puck'},

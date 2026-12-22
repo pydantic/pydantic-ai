@@ -1,31 +1,26 @@
 from __future__ import annotations
 
-import json
 import re
-import warnings
 from base64 import b64decode
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal, cast
 
-import httpx2
-
-from pydantic_ai import _model_errors
-from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UnsupportedSettingWarning, UserError
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import BinaryAudio, SpeechTimestamp
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.providers import infer_provider
 from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
+from pydantic_ai.transcription._helpers import merge_headers, validate_extra_body
 from pydantic_ai.usage import RequestUsage
 
 from ._audio import finalize_audio_metadata, output_format_media_type
-from ._helpers import merge_headers, validate_extra_body
+from ._http import SpeechHttpStreamResponse, iter_speech_events, parse_json_object, post_speech, stream_speech
 from .base import SpeechModel
 from .profiles import SpeechModelProfile, SpeechModelProfileSpec
 from .result import (
     SpeechAudioChunk,
-    SpeechFinishEvent,
     SpeechResult,
     SpeechStreamEvent,
     SpeechTimestampEvent,
@@ -71,8 +66,8 @@ class ElevenLabsSpeechSettings(SpeechSettings, total=False):
     elevenlabs_output_format: str
     """Exact ElevenLabs `output_format` specifier (e.g. `'mp3_22050_32'`, `'pcm_24000'`, `'ulaw_8000'`).
 
-    Overrides shared `output_format` and `sample_rate` with an
-    [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning].
+    Raises [`UserError`][pydantic_ai.exceptions.UserError] if combined with shared `output_format` or
+    `sample_rate`. Note that `BinaryAudio.format` is not available for `ulaw_*` or `alaw_*` codecs.
     """
 
     elevenlabs_stability: float
@@ -208,27 +203,15 @@ class ElevenLabsSpeechModel(SpeechModel):
         )
         suffix = '/with-timestamps' if wants_timestamps else ''
         url = f'{self.base_url}/v1/text-to-speech/{voice}{suffix}'
-        timeout = merged.get('timeout')
-
-        try:
-            kwargs: dict[str, Any] = {
-                'headers': headers,
-                'params': (('output_format', format_spec),),
-                'json': body,
-                'follow_redirects': False,
-            }
-            if timeout is not None:
-                kwargs['timeout'] = timeout
-            response = await self._provider.client.post(url, **kwargs)
-        except httpx2.HTTPStatusError as e:
-            raise _model_errors.transport_status_error(self.model_name, e.response) from e
-        except httpx2.TransportError as e:
-            raise _model_errors.connection_error(
-                self.model_name, str(e), e, timeout=isinstance(e, httpx2.TimeoutException)
-            ) from e
-
-        if response.status_code >= 300:
-            raise _model_errors.transport_status_error(self.model_name, response)
+        response = await post_speech(
+            self._provider.client,
+            url,
+            model_name=self.model_name,
+            headers=headers,
+            params=(('output_format', format_spec),),
+            body=body,
+            timeout=merged.get('timeout'),
+        )
 
         audio_bytes, timestamps, provider_details = _decode_elevenlabs_response(
             self.model_name, response.content, response.text, response.headers, wants_timestamps=wants_timestamps
@@ -265,53 +248,35 @@ class ElevenLabsSpeechModel(SpeechModel):
         )
         suffix = '/stream/with-timestamps' if wants_timestamps else '/stream'
         url = f'{self.base_url}/v1/text-to-speech/{voice}{suffix}'
-        timeout = merged.get('timeout')
-        kwargs: dict[str, Any] = {
-            'headers': headers,
-            'params': (('output_format', format_spec),),
-            'json': body,
-            'follow_redirects': False,
-        }
-        if timeout is not None:
-            kwargs['timeout'] = timeout
+        async with stream_speech(
+            self._provider.client,
+            url,
+            model_name=self.model_name,
+            headers=headers,
+            params=(('output_format', format_spec),),
+            body=body,
+            timeout=merged.get('timeout'),
+        ) as response:
+            usage = _usage_from_headers(response.headers, text)
+            provider_details: dict[str, Any] = {}
+            if (history_id := response.headers.get('history-item-id')) is not None:
+                provider_details['history_item_id'] = history_id
+            media_type = _media_type_for_spec(output_format, format_spec)
+            events = _iter_elevenlabs_timestamp_events(self.model_name, response) if wants_timestamps else None
 
-        try:
-            async with self._provider.client.stream('POST', url, **kwargs) as response:
-                if response.status_code >= 300:
-                    await response.aread()
-                    raise _model_errors.transport_status_error(self.model_name, response)
-
-                usage = _usage_from_headers(response.headers, text)
-                provider_details: dict[str, Any] = {}
-                if (history_id := response.headers.get('history-item-id')) is not None:
-                    provider_details['history_item_id'] = history_id
-                media_type = _media_type_for_spec(output_format, format_spec)
-
-                async def event_stream() -> AsyncIterator[SpeechStreamEvent]:
-                    async for event in _iter_elevenlabs_events(
-                        self.model_name, response, wants_timestamps=wants_timestamps, usage=usage
-                    ):
-                        yield event
-
-                yield StreamedSpeechResponse(
-                    text=text,
-                    media_type=media_type,
-                    output_format=output_format,
-                    model_name=self.model_name,
-                    provider_name=self.system,
-                    event_stream=event_stream(),
-                    sample_rate=sample_rate,
-                    provider_url=self.base_url,
-                    provider_response_id=response.headers.get('request-id'),
-                    provider_details=provider_details or None,
-                    usage=usage,
-                )
-        except httpx2.HTTPStatusError as e:
-            raise _model_errors.transport_status_error(self.model_name, e.response) from e
-        except httpx2.TransportError as e:
-            raise _model_errors.connection_error(
-                self.model_name, str(e), e, timeout=isinstance(e, httpx2.TimeoutException)
-            ) from e
+            yield StreamedSpeechResponse(
+                text=text,
+                media_type=media_type,
+                output_format=output_format,
+                model_name=self.model_name,
+                provider_name=self.system,
+                event_stream=iter_speech_events(self.model_name, response, usage=usage, events=events),
+                sample_rate=sample_rate,
+                provider_url=self.base_url,
+                provider_response_id=response.headers.get('request-id'),
+                provider_details=provider_details or None,
+                usage=usage,
+            )
 
 
 def _resolve_output_format(model_name: str, settings: ElevenLabsSpeechSettings) -> tuple[str, str, int | None]:
@@ -320,16 +285,13 @@ def _resolve_output_format(model_name: str, settings: ElevenLabsSpeechSettings) 
     sample_rate = settings.get('sample_rate')
     if explicit is not None:
         if shared_format is not None:
-            warnings.warn(
-                f'Model {model_name!r}: `output_format` is ignored because `elevenlabs_output_format` takes precedence.',
-                UnsupportedSettingWarning,
-                stacklevel=4,
+            raise UserError(
+                f'Model {model_name!r}: cannot set both `output_format` and `elevenlabs_output_format`; pass only one.'
             )
         if sample_rate is not None:
-            warnings.warn(
-                f'Model {model_name!r}: `sample_rate` is ignored because `elevenlabs_output_format` takes precedence.',
-                UnsupportedSettingWarning,
-                stacklevel=4,
+            raise UserError(
+                f'Model {model_name!r}: cannot set both `sample_rate` and `elevenlabs_output_format`; '
+                'encode the sample rate in `elevenlabs_output_format` instead.'
             )
         prefix = explicit.split('_', 1)[0]
         match = _SPEC_RATE_RE.match(explicit)
@@ -358,8 +320,10 @@ def _resolve_output_format(model_name: str, settings: ElevenLabsSpeechSettings) 
 def _media_type_for_spec(output_format: str, format_spec: str) -> str:
     if output_format in _SUPPORTED_FORMATS:
         return output_format_media_type(output_format)
-    if format_spec.startswith(('ulaw_', 'alaw_')):
+    if format_spec.startswith('ulaw_'):
         return 'audio/basic'
+    if format_spec.startswith('alaw_'):
+        return 'audio/x-alaw-basic'
     return f'audio/{output_format}'
 
 
@@ -371,22 +335,6 @@ def _usage_from_headers(headers: Mapping[str, str], text: str) -> RequestUsage:
         except ValueError:
             pass
     return RequestUsage(input_characters=len(text))
-
-
-def _parse_json_object(model_name: str, text: str) -> dict[str, object]:
-    try:
-        payload = json.loads(text)
-    except ValueError as e:
-        raise ModelAPIError(model_name=model_name, message=f'Invalid JSON response: {e}') from e
-    if not isinstance(payload, dict):
-        raise ModelAPIError(model_name=model_name, message=f'Expected a JSON object response, got: {payload!r}')
-    return cast(dict[str, object], payload)
-
-
-class _StreamResponse(Protocol):
-    def aiter_lines(self) -> AsyncIterator[str]: ...
-
-    def aiter_bytes(self) -> AsyncIterator[bytes]: ...
 
 
 def _decode_elevenlabs_response(
@@ -403,7 +351,7 @@ def _decode_elevenlabs_response(
     if not wants_timestamps:
         return content, [], provider_details
 
-    payload = _parse_json_object(model_name, text)
+    payload = parse_json_object(model_name, text)
     audio_b64 = payload.get('audio_base64')
     if not isinstance(audio_b64, str):
         raise UnexpectedModelBehavior(
@@ -422,13 +370,13 @@ def _decode_elevenlabs_response(
 
 async def _iter_elevenlabs_timestamp_events(
     model_name: str,
-    response: _StreamResponse,
+    response: SpeechHttpStreamResponse,
 ) -> AsyncIterator[SpeechStreamEvent]:
     accumulator = _CharWordAccumulator()
     async for line in response.aiter_lines():
         if not line.strip():
             continue
-        payload = _parse_json_object(model_name, line)
+        payload = parse_json_object(model_name, line)
         audio_b64 = payload.get('audio_base64')
         if isinstance(audio_b64, str) and audio_b64:
             yield SpeechAudioChunk(b64decode(audio_b64))
@@ -438,28 +386,6 @@ async def _iter_elevenlabs_timestamp_events(
                 yield SpeechTimestampEvent(words)
     if tail := accumulator.flush():
         yield SpeechTimestampEvent(tail)
-
-
-async def _iter_elevenlabs_events(
-    model_name: str,
-    response: _StreamResponse,
-    *,
-    wants_timestamps: bool,
-    usage: RequestUsage,
-) -> AsyncIterator[SpeechStreamEvent]:
-    try:
-        if wants_timestamps:
-            async for event in _iter_elevenlabs_timestamp_events(model_name, response):
-                yield event
-        else:
-            async for data in response.aiter_bytes():
-                if data:
-                    yield SpeechAudioChunk(data)
-        yield SpeechFinishEvent(usage=usage)
-    except httpx2.TransportError as e:
-        raise _model_errors.connection_error(
-            model_name, str(e), e, timeout=isinstance(e, httpx2.TimeoutException)
-        ) from e
 
 
 class _CharWordAccumulator:

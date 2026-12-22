@@ -15,10 +15,10 @@ from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import BinaryAudio
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.providers import Provider, infer_provider
+from pydantic_ai.transcription._helpers import warn_unsupported_setting
 from pydantic_ai.usage import RequestUsage
 
 from ._audio import finalize_audio_metadata, output_format_media_type
-from ._helpers import warn_unsupported_setting
 from .base import SpeechModel
 from .profiles import SpeechModelProfile, SpeechModelProfileSpec
 from .result import SpeechAudioChunk, SpeechFinishEvent, SpeechResult, SpeechStreamEvent, StreamedSpeechResponse
@@ -108,14 +108,18 @@ class OpenAISpeechModel(SpeechModel):
         self._provider = infer_provider(provider) if isinstance(provider, str) else provider
         super().__init__(settings=settings, profile=profile)
 
-    def _is_token_billed(self) -> bool:
-        return self._model_name.startswith('gpt-4o-mini-tts')
-
     def _default_profile(self) -> SpeechModelProfile:
+        # Per installed `openai.types.audio.speech_create_params.SpeechCreateParams`:
+        # `instructions` ("Does not work with `tts-1` or `tts-1-hd`.") and
+        # `stream_format` ("`sse` is not supported for `tts-1` or `tts-1-hd`.")
+        # apply to `gpt-4o-mini-tts*`, which are also the token-billed TTS models.
+        supports_mini_tts = self._model_name.startswith('gpt-4o-mini-tts')
         return {
             'supports_streaming': True,
             'supports_timestamps': False,
             'supported_output_formats': _SUPPORTED_FORMATS,
+            'supports_instructions': supports_mini_tts,
+            'supports_sse_stream_format': supports_mini_tts,
         }
 
     @property
@@ -158,12 +162,13 @@ class OpenAISpeechModel(SpeechModel):
         if settings.get('timestamps'):
             warn_unsupported_setting(self.model_name, 'timestamps', stacklevel=4)
 
-        is_token_billed = self._is_token_billed()
+        supports_instructions = bool(self.profile.get('supports_instructions'))
+        supports_sse = bool(self.profile.get('supports_sse_stream_format'))
         instructions_param = _resolve_openai_instructions(
-            self.model_name, settings.get('openai_instructions'), is_token_billed=is_token_billed
+            self.model_name, settings.get('openai_instructions'), supports_instructions=supports_instructions
         )
         stream_format, stream_format_param = _resolve_openai_stream_format(
-            self.model_name, settings.get('openai_stream_format'), is_token_billed=is_token_billed
+            self.model_name, settings.get('openai_stream_format'), supports_sse=supports_sse
         )
 
         speed = settings.get('speed')
@@ -214,7 +219,8 @@ class OpenAISpeechModel(SpeechModel):
         return error  # pragma: lax no cover
 
     def _default_usage(self, text: str) -> RequestUsage:
-        if self._is_token_billed():
+        # OpenAI's SSE-capable TTS models (`gpt-4o-mini-tts*`) are token-billed; `stream_format='audio'` omits usage.
+        if self.profile.get('supports_sse_stream_format'):
             return RequestUsage(unmeasured_requests=1)
         return RequestUsage(input_characters=len(text))
 
@@ -317,10 +323,12 @@ async def _iter_openai_sse_events(
     yield SpeechFinishEvent(usage=usage or RequestUsage(unmeasured_requests=1))
 
 
-def _resolve_openai_instructions(model_name: str, instructions: str | None, *, is_token_billed: bool) -> str | Omit:
+def _resolve_openai_instructions(
+    model_name: str, instructions: str | None, *, supports_instructions: bool
+) -> str | Omit:
     if instructions is None:
         return OMIT
-    if not is_token_billed:
+    if not supports_instructions:
         warn_unsupported_setting(model_name, 'openai_instructions', stacklevel=5)
         return OMIT
     return instructions
@@ -330,9 +338,9 @@ def _resolve_openai_stream_format(
     model_name: str,
     explicit: Literal['audio', 'sse'] | None,
     *,
-    is_token_billed: bool,
+    supports_sse: bool,
 ) -> tuple[Literal['audio', 'sse'], Literal['audio', 'sse'] | Omit]:
-    if is_token_billed:
+    if supports_sse:
         resolved: Literal['audio', 'sse'] = explicit or 'sse'
         return resolved, resolved
     if explicit == 'sse':
