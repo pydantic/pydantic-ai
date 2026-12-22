@@ -199,6 +199,34 @@ async def test_temporal_delegate_with_its_own_model_does_not_read_the_parent_mod
     assert result == 'worker'
 
 
+def _endless_worker(name: str) -> Agent[None, str]:
+    """An agent whose model calls a tool on every request, so only a usage limit stops it."""
+
+    def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('noop', {})])
+
+    worker = Agent(FunctionModel(worker_fn), name=name)
+
+    @worker.tool_plain
+    def noop() -> str:
+        return 'x'
+
+    return worker
+
+
+def _delegate_in_parallel(*agent_names: str) -> FunctionModel:
+    """A parent model that delegates to each of `agent_names` at once, then replies with text."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': name, 'task': 't'}) for name in agent_names]
+            )
+        return ModelResponse(parts=[TextPart('all done')])  # pragma: no cover - the parent's limit stops the run
+
+    return FunctionModel(model_fn)
+
+
 def _delegate_then_finish(agent_name: str, *, retries_before: int = 0) -> FunctionModel:
     """A parent model that delegates to `agent_name` once, then replies with text.
 
@@ -915,6 +943,44 @@ class TestRunControls:
                 "Sub-agent 'worker' reached its usage budget. Treat this as a recoverable observation and decide from existing evidence."
             ]
         )
+
+    async def test_parallel_children_with_own_budgets_stop_at_the_parent_limit(self) -> None:
+        # Each child counts its usage separately for its own budget, but the parent's limit applies while it runs,
+        # counting what both are spending: the parent's request and five of theirs, not 50 each.
+        worker_a, worker_b = _endless_worker('a'), _endless_worker('b')
+        parent: Agent[object, str] = Agent(
+            _delegate_in_parallel('a', 'b'),
+            capabilities=[
+                SubAgents(
+                    agents=[
+                        SubAgent(worker_a, usage_limits=UsageLimits(request_limit=50)),
+                        SubAgent(worker_b, usage_limits=UsageLimits(request_limit=50)),
+                    ]
+                )
+            ],
+        )
+        usage = RunUsage()
+        # Reaching the parent's limit stops the whole tree, unlike a child reaching its own budget.
+        with pytest.raises(UsageLimitExceeded, match='request_limit of 6'):
+            await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=6))
+        assert usage.requests == 6
+
+    async def test_nested_child_with_own_budget_stops_at_the_top_level_limit(self) -> None:
+        # The limit of every run above a child applies to it, not only its parent's own budget.
+        leaf = _endless_worker('leaf')
+        middle = Agent(
+            _delegate_then_finish('leaf'),
+            name='middle',
+            capabilities=[SubAgents(agents=[SubAgent(leaf, usage_limits=UsageLimits(request_limit=50))])],
+        )
+        parent: Agent[object, str] = Agent(
+            _delegate_then_finish('middle'),
+            capabilities=[SubAgents(agents=[SubAgent(middle, usage_limits=UsageLimits(request_limit=50))])],
+        )
+        usage = RunUsage()
+        with pytest.raises(UsageLimitExceeded, match='request_limit of 4'):
+            await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=4))
+        assert usage.requests == 4
 
     async def test_shared_usage_limit_still_propagates(self) -> None:
         # No per-child limit -> the child shares accounting and a parent-level usage
