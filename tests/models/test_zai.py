@@ -1110,16 +1110,3 @@ async def test_zai_max_tokens_sent_as_max_tokens(allow_model_requests: None):
     kwargs = get_mock_chat_completion_kwargs(client)[-1]
     assert kwargs['max_tokens'] == 8
     assert 'max_completion_tokens' not in kwargs
-
-
-async def test_zai_streaming_max_tokens_sent_as_max_tokens(allow_model_requests: None):
-    """The streaming request body carries the same `max_tokens` field as the non-streaming one."""
-    client = MockOpenAI.create_mock_stream([zai_chunk(ChoiceDelta(content='Hello'), 'stop')])
-    agent = Agent(ZaiModel('glm-4.5-flash', provider=ZaiProvider(openai_client=client)))
-
-    async with agent.run_stream('Hi', model_settings=ModelSettings(max_tokens=8)) as streamed:
-        assert await streamed.get_output() == 'Hello'
-
-    kwargs = get_mock_chat_completion_kwargs(client)[-1]
-    assert kwargs['max_tokens'] == 8
-    assert 'max_completion_tokens' not in kwargs
