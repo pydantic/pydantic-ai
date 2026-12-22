@@ -65,7 +65,7 @@ from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolse
 from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from pydantic_ai_harness.pgtask import CheckpointDecodeError, PGTaskDurability, ReplayDivergenceError
-from pydantic_ai_harness.pgtask._context import TaskSuspended, _occurrences  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_harness.pgtask._context import _occurrences  # pyright: ignore[reportPrivateUsage]
 from tests.durable_exec.counting_mcp import counting_mcp_server
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 from tests.harness.dynamic_workflow._concurrent_sub_agents import EXPECTED, build_orchestrator, summarize_model
@@ -79,6 +79,9 @@ from ._task import PGTaskDatabase, checkpoints, run_in_task, tool_result
 
 with try_import() as code_mode_available:
     from pydantic_ai_harness import CodeMode
+
+# The error a pgtask run suspends with, through the public engine spec.
+_TASK_SUSPENDED = PGTaskDurability().engine_spec.control_flow_error_types
 
 
 def _make_model(counter: dict[str, int] | None = None, text: str = 'ok') -> FunctionModel:
@@ -1487,7 +1490,7 @@ class TestDurableSleep:
                 return
             try:
                 await agent.run('hi')
-            except TaskSuspended:
+            except _TASK_SUSPENDED:
                 spans = capfire.exporter.exported_spans
                 run_span = next(
                     s for s in spans if s.name.startswith(('invoke_agent', 'agent run')) and s.parent is None
@@ -1553,7 +1556,7 @@ class TestDurableSleep:
             if attempt == 1:
                 try:
                     await agent.run('go')
-                except TaskSuspended:
+                except _TASK_SUSPENDED:
                     spans = capfire.exporter.exported_spans
                     # One `chat` span per poll; the suspending poll's span is among them.
                     chat_spans = [s for s in spans if s.name.startswith('chat')]
@@ -1607,7 +1610,7 @@ class TestDurableSleep:
             if attempt == 1:
                 try:
                     await agent.run('hi')
-                except TaskSuspended:
+                except _TASK_SUSPENDED:
                     spans = capfire.exporter.exported_spans
                     capability_spans = [s for s in spans if s.name == 'example tool call']
                     assert capability_spans
@@ -1658,7 +1661,7 @@ class TestDurableSleep:
                 try:
                     async with agent.run_stream('go') as result:
                         await result.get_output()
-                except TaskSuspended:
+                except _TASK_SUSPENDED:
                     spans = capfire.exporter.exported_spans
                     chat_spans = [s for s in spans if s.name.startswith('chat')]
                     run_span = next(
@@ -1709,7 +1712,7 @@ class TestDurableSleep:
                 try:
                     async with agent.run_stream('go') as result:
                         await result.get_output()
-                except TaskSuspended:
+                except _TASK_SUSPENDED:
                     spans = capfire.exporter.exported_spans
                     chat_spans = [s for s in spans if s.name.startswith('chat')]
                     run_span = next(
