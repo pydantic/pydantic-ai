@@ -1742,6 +1742,13 @@ def test_recursive_schema_generation_stops_at_unproductive_branches():
     }
     assert _JsonSchemaTestData(recursive_prefix_items).generate() == []
 
+    recursive_prefix_min_items: JsonSchema = {
+        '$defs': {'Node': {'type': 'array', 'prefixItems': [{'$ref': '#/$defs/Node'}], 'minItems': 1}},
+        '$ref': '#/$defs/Node',
+    }
+    with pytest.raises(UserError, match='no finite instance'):
+        _JsonSchemaTestData(recursive_prefix_min_items).generate()
+
     recursive_min_items: JsonSchema = {
         '$defs': {'Node': {'type': 'array', 'minItems': 1, 'items': {'$ref': '#/$defs/Node'}}},
         '$ref': '#/$defs/Node',
