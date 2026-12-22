@@ -46,7 +46,7 @@ READERS: dict[str, str] = {
     'pydantic_ai/result.py:_output_text': "the model's own output text, validated as output",
     'pydantic_ai/ui/ag_ui/_event_stream.py:_tool_return_content': 'serialized for the UI event stream',
     'pydantic_ai_harness/_message_text.py:user_prompt_text': 'text of one part, a building block',
-    'pydantic_ai_harness/conversation_search/_toolset.py:_format_request_part': 'search excerpt returned to the agent as its own tool output',
+    'pydantic_ai_harness/conversation_search/_toolset.py:_format_request_part': 'search index text, never sent to a model',
     'pydantic_ai_harness/code_mode/_toolset.py:_describe_started_calls': 'names the nested calls a code run started',
     'pydantic_ai_harness/code_mode/_toolset.py:_returned_outcome': 'how one nested call of a code run settled',
     'pydantic_ai_harness/step_persistence/conversations.py:conversation_text': 'stored search text; the namer uses `_naming_transcript`',
@@ -73,7 +73,7 @@ READERS: dict[str, str] = {
     'pydantic_ai/_token_estimate.py:user_prompt_texts': 'token estimate',
     'pydantic_ai/models/__init__.py:_file_texts': 'the file identifiers and notes to check for lookalikes, not a prompt',
     'pydantic_ai_harness/compaction/_in_context_compaction.py:_tool_names': 'tool names only, no history text',
-    'pydantic_ai_harness/conversation_search/_toolset.py:format_message': 'search excerpt returned to the agent as its own tool output',
+    'pydantic_ai_harness/conversation_search/_toolset.py:format_message': 'search index text; matches render with `render_history_as_data`',
     'pydantic_ai_harness/planning/_capability.py:_nested_plan': "reads the agent's own plan from a tool return's metadata",
     'pydantic_ai_pax/runtime/session.py:_steering_text': 'steering text for the session, not a model prompt',
     'pydantic_ai_pax/ui/menus/task_view.py:_part_block': 'rendering for the terminal UI',
@@ -82,9 +82,9 @@ READERS: dict[str, str] = {
 
 # `path:text` -> why a role-prefixed line of that text is not a history handed to a model.
 ROLE_LINES: dict[str, str] = {
-    'pydantic_ai_harness/conversation_search/_toolset.py:User: ': 'search excerpt, returned to the agent as tool output',
-    'pydantic_ai_harness/conversation_search/_toolset.py:System: ': 'search excerpt, returned to the agent as tool output',
-    'pydantic_ai_harness/conversation_search/_toolset.py:Assistant: ': 'search excerpt, returned to the agent as tool output',
+    'pydantic_ai_harness/conversation_search/_toolset.py:User: ': 'search index text, never sent to a model',
+    'pydantic_ai_harness/conversation_search/_toolset.py:System: ': 'search index text, never sent to a model',
+    'pydantic_ai_harness/conversation_search/_toolset.py:Assistant: ': 'search index text, never sent to a model',
     'pydantic_ai_harness/step_persistence/conversations.py:assistant: ': 'stored search text, never a prompt',
     'pydantic_ai_harness/step_persistence/conversations.py:user: ': 'stored search text, never a prompt',
 }

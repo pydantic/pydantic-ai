@@ -1228,7 +1228,7 @@ class TestStoredMessages:
         format_sql = "SELECT value FROM conversation_search_meta WHERE key = 'format'"
         previous = _rows(database, format_sql)
 
-        def later_release(message: ModelMessage, *, terms: frozenset[str] | None) -> str:
+        def later_release(message: ModelMessage) -> str:
             # A release whose rendering of every message differs, here by an extra word.
             return 'the quokka newword'
 
