@@ -400,6 +400,30 @@ async def test_a_task_budgets_remaining_warns():
     assert fake.sessions[0].options.task_budget == {'total': 50_000}
 
 
+async def test_temperature_is_ignored_without_a_warning():
+    """`temperature` never reaches Claude Code and must not warn.
+
+    `anthropic>=2` defaults to an API version that rejects sampling settings, which `AnthropicModel` warns about
+    on real API calls. This provider's client only reaches Claude Code, so the sampling drop must not fire here.
+    The model named is one that takes sampling settings on the older API version, unlike the newer models this
+    file otherwise runs.
+    """
+    fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
+    provider = ClaudeAgentProvider()
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+    model = ClaudeAgentModel('claude-sonnet-4-5', provider=provider, settings={'max_retries': 0})
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        result = await Agent(model).run('Hi', model_settings={'temperature': 0.5})
+
+    assert result.output == 'Ok.'
+    assert fake.sessions
+    # Deprecation warnings for the older model name are not this test's concern; the sampling ones are.
+    assert [warning for warning in caught if 'Sampling parameters' in str(warning.message)] == []
+    assert [warning for warning in caught if issubclass(warning.category, UnsupportedSettingWarning)] == []
+
+
 class Place(BaseModel):
     name: str
     country: str

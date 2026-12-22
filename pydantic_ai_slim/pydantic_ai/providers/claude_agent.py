@@ -61,6 +61,9 @@ class ClaudeAgentProvider(AnthropicProvider):
             api_key='claude-agent',
             base_url='https://claude-agent.invalid',
             http_client=httpx2.AsyncClient(transport=transport, trust_env=False),
+            # This client's requests only reach the in-process Claude Code transport, so the pin keeps
+            # `AnthropicModel`'s API-version checks behaving as they do on `anthropic<2`.
+            default_headers={'anthropic-version': '2023-06-01'},
         )
         super().__init__(anthropic_client=client)
 
