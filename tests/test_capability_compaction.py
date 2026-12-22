@@ -958,7 +958,7 @@ async def test_a_lowered_compactor_s_own_compaction_part_is_kept(build: Compacti
     assert any(part is record.part for message in result.all_messages() for part in message.parts)
 
 
-def _restates_the_opening_statement(**changes: Any) -> CompactionBuilder:
+def _restates_the_opening_statement(**changes: str) -> CompactionBuilder:
     """A summary after the opening system prompt statement, put back as a copy with `changes`."""
 
     def build(request: CompactionRequest) -> CompactionResult:
@@ -1002,7 +1002,7 @@ async def test_a_lowered_compactor_can_put_back_an_empty_statement_of_an_appende
     ],
     ids=['new text', 'another prompt', 'another function'],
 )
-async def test_a_lowered_compactor_cannot_restate_an_appended_prompt_otherwise(changes: dict[str, Any]):
+async def test_a_lowered_compactor_cannot_restate_an_appended_prompt_otherwise(changes: dict[str, str]):
     """Only an emptied copy of a received statement is put back as it is: other text, or another prompt, is held."""
     agent = _lowered_agent_with_an_appended_prompt(_restates_the_opening_statement(**changes))
     with pytest.raises(UserError, match="compacted by 'h' must open with the standing system prompt"):
