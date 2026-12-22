@@ -2097,8 +2097,9 @@ async def test_tool_return_with_non_user_content_payload_golden() -> None:
         | _RunCancelled,
         Discriminator('kind'),
     ]
+    assert unwrap_tool_call_result(JSON_CODEC.load(before_whole_call_tool_result, payload)) == _mixed_content_tool()
     for _, expected_payload in whole_content_cases:
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError, match='valid list'):
             JSON_CODEC.load(before_whole_call_tool_result, expected_payload)
 
 

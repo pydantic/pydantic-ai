@@ -657,9 +657,8 @@ def _record_tool_return(result: ToolReturn[Any]) -> _ToolReturn | _ToolReturnWit
         return _ToolReturn(result=result)
 
     if isinstance(content, bytes | bytearray):
-        # JSON codecs represent bytes as text by default, so record their integer sequence and restore them below.
-        # The integer sequence is deliberate: unlike the base64 `_BYTES_CONFIG` in `_workspace`, a plain
-        # dataclass here never re-validates the raw value it carries.
+        # Record the integer sequence and restore it below: `JSON_CODEC` writes `bytes` as text and the class's own
+        # serializer (`_OwnSerializer`) as base64, while a list of integers is the same under both.
         recorded_content: list[_ContentItem] | _RawContent = _RawContent(
             value=list(bytes(content)), bytes_kind='bytes' if isinstance(content, bytes) else 'bytearray'
         )
