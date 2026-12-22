@@ -1157,6 +1157,11 @@ navigation:
             slug: "examples/data-analytics/twelvelabs-video-agent"
             aliases:
               - "examples/twelvelabs-video-agent"
+          - page: "Timotheia Service Shortlist"
+            path: "examples/timotheia-service-shortlist.md"
+            slug: "examples/data-analytics/timotheia-service-shortlist"
+            aliases:
+              - "examples/timotheia-service-shortlist"
       - section: "Streaming"
         slug: ""
         contents:
