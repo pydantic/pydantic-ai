@@ -6696,8 +6696,8 @@ class TestMCPToolResultMetadata:
     ) -> None:
         """Error results must not leak `audience=['user']` blocks or `_meta` into the model-facing error string.
 
-        Hand-built error `CallToolResult` values only: a real FastMCP server error is plain text, so an error
-        result carrying audience-annotated blocks and `_meta` cannot come from a real server.
+        Hand-built error `CallToolResult` values: the in-process FastMCP server turns a raised error into plain
+        text, but other MCP servers can send an error result with audience-annotated blocks and `_meta`.
         """
         toolset_retry = MCPToolset(meta_server, tool_error_behavior='retry')
         toolset_failed = MCPToolset(meta_server, tool_error_behavior='failed')
