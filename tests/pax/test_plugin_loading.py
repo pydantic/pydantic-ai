@@ -1319,7 +1319,12 @@ async def test_a_durable_agent_refuses_plugin_loading(tmp_path: Path) -> None:
         'Use it on an agent that runs outside the journal.'
     )
     with pytest.raises(UserError, match=f'^{re.escape(message)}$'):
-        Agent(TestModel(), name='plugin_loading', capabilities=[LoadAuthoredPlugin(loader), RecordingDurability()])
+        Agent(
+            TestModel(),
+            name='plugin_loading',
+            capabilities=[LoadAuthoredPlugin(loader), RecordingDurability()],
+            deps_type=type(None),
+        )
     # Pax adds it to each run, so a durable agent refuses it there too.
     agent = Agent(TestModel(), name='plugin_loading', capabilities=[RecordingDurability()], deps_type=type(None))
     with pytest.raises(UserError, match=f'^{re.escape(message)}$'):
