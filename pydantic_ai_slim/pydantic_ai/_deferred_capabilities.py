@@ -599,12 +599,18 @@ def without_client_loads_of_host_only(
     A client's history passed through [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] can hold a
     `CapabilityLoadDeltaPart` or a `load_capability` exchange naming any capability, so a run drops those of a
     host-only capability (see `is_host_only`) once its capabilities are resolved, before it reads which are loaded,
-    as it drops those of a revoked one. Returns `messages` itself when there is nothing to drop.
+    as it drops those of a revoked one. Returns `messages` itself when there is nothing to drop, so a run that checks
+    again on each step (see `refresh_per_step_capabilities`) doesn't replace its messages when nothing changed.
     """
     host_only = host_only_capability_ids(capabilities)
     if not host_only or not any(_holds_client_loads(message) for message in messages):
         return messages
-    return filter_revoked_loads(messages, set(host_only))
+    filtered = filter_revoked_loads(messages, set(host_only))
+    unchanged = len(filtered) == len(messages) and all(
+        len(new.parts) == len(old.parts) and all(kept is part for kept, part in zip(new.parts, old.parts))
+        for new, old in zip(filtered, messages)
+    )
+    return messages if unchanged else filtered
 
 
 def filter_revoked_loads(

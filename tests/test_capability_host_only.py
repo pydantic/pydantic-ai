@@ -20,6 +20,7 @@ from pydantic_ai.capabilities import (
     CombinedCapability,
     CompactionRequest,
     CompactionResult,
+    DynamicCapability,
     PrefixTools,
 )
 from pydantic_ai.messages import (
@@ -394,6 +395,40 @@ async def test_a_clients_load_of_a_host_only_capability_is_dropped() -> None:
     assert not any(
         isinstance(part, LoadCapabilityCallPart | LoadCapabilityReturnPart) for m in messages for part in m.parts
     )
+
+
+async def test_a_clients_load_of_a_host_only_capability_a_later_step_registers_is_dropped() -> None:
+    """A per-step `DynamicCapability` can register the capability only after the run started, past its first check.
+
+    Application code can still load it, and its load stays on the later steps.
+    """
+    client_messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hello')]),
+        ModelResponse(parts=[TextPart('Hi.')]),
+        ModelRequest(
+            parts=[
+                UserPromptPart('Open ops.'),
+                CapabilityLoadDeltaPart(loaded=['ops']),
+                ToolAvailabilityDeltaPart(tools_added=['ops_status']),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Opened.')]),
+    ]
+    ops = _ops()
+    recorder = _RecordLoaded()
+    script = Script([('open_ops', {})])
+    agent = script.agent(
+        _refunds(), DynamicCapability[None](lambda ctx: ops if ctx.run_step >= 1 else None, per_run_step=True), recorder
+    )
+    result = await agent.run('Again?', message_history=sanitize_messages(client_messages))
+
+    assert recorder.loaded == [set(), {'ops'}]
+    assert script.tools == [
+        ['close_ops', 'load_capability', 'open_ops'],
+        ['close_ops', 'load_capability', 'open_ops', 'ops_status'],
+    ]
+    assert [record.tool_call_id for record in _records(result.all_messages()) if 'ops' in record.loaded] == ['call-0']
+    assert not any(_RUNBOOK in text for text in _texts(script.seen[0]))
 
 
 @pytest.mark.skipif(not starlette_import_successful(), reason='starlette not installed')
