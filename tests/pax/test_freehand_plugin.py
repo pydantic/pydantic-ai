@@ -22,6 +22,7 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, Text
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai_harness.deny_unanswered import DenyUnanswered
 from pydantic_ai_harness.freehand import Freehand, FreehandMeterPart
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_pax import DEFAULT_PLUGINS
@@ -43,6 +44,7 @@ from pydantic_ai_pax.plugins import (
 from pydantic_ai_pax.plugins.factories import shapes_context
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
+from pydantic_ai_pax.runtime.permissions import UNANSWERED, has_approval_handler
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
@@ -712,4 +714,57 @@ async def test_an_edited_transcript_loads_beside_instruction_files(tmp_path: Pat
     (returns, instructions) = sent[-1]
     assert returns[0] == 'TRIMMED_OUTPUT', 'the edit loaded'
     assert 'Rule one.' in instructions, 'beside the instruction file'
+    await shell.close('exit')
+
+
+ASK_USER = next(p for p in DEFAULT_PLUGINS if p.id == 'ask_user')
+
+
+async def _push(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+    returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+    if returned:
+        yield f'shell said: {returned[0].content}'
+    else:
+        yield {0: DeltaToolCall(name='shell', json_args='{"command": "git push origin main"}', tool_call_id='push')}
+
+
+@pytest.mark.parametrize(('freehand', 'attended'), [(FREEHAND, True), (PURIST, False)], ids=['default', 'purist'])
+async def test_approvals_follow_ask_user_under_freehand(
+    tmp_path: Path, freehand: PluginSettings, attended: bool
+) -> None:
+    """Not a VCR test: a `FunctionModel` runs a command `/permissions auto` holds.
+
+    Default Freehand leaves `ask_user` on, so its picker answers the held command; purist mode holds it off, so the
+    command is denied, as an unattended session's is. Neither changes the permissions mode.
+    """
+    store = _store(tmp_path, {'run.permissions': 'auto'})
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=_push)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=True),
+        settings=store.load(),
+        store=store,
+        builtin_plugins=(freehand, ASK_USER),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=tmp_path,
+    )
+    await shell.loader.load_all()
+    await shell.loader.enable('freehand')
+    bound = shell.run_plugins()
+    assert has_approval_handler(bound) is attended
+    assert any(isinstance(capability, DenyUnanswered) for capability in bound) is not attended
+    if not attended:
+        ended = await shell.run_turn(TurnStart(text='push it'), headless=True)
+        assert ended.outcome == 'completed', ended.error
+        returned = [
+            part.content
+            for message in shell.session.messages
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert returned == [UNANSWERED]
+    assert shell.context.settings.permissions == 'auto'
     await shell.close('exit')

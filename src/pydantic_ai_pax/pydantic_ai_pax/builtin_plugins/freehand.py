@@ -17,6 +17,8 @@ from pydantic_ai_harness.freehand import Freehand
 from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT
 from pydantic_ai_pax.plugins import DepsT, FieldRow, ModelFieldSource, Plugin, SettingsMenu
 
+PURIST_FEATURE = 'freehand-purist'
+"""Tags `purist`, so a build without it drops a saved value instead of failing to load the plugin."""
 PURIST = (
     'Also hold off every other plugin that changes what the model is sent, `ask_user` included, so a command that '
     'needs approval is denied unless `/permissions full` is set.'
@@ -70,6 +72,8 @@ _SETTINGS_ROWS: tuple[FieldRow, ...] = (
 
 class FreehandPlugin(Plugin[FreehandSettings, DepsT]):
     """Provide the minimal `Freehand` harness as an opt-in alternative to `coder`."""
+
+    requires = {'purist': [PURIST_FEATURE]}
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings
