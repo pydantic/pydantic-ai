@@ -1387,7 +1387,11 @@ async def test_on_deactivate_sees_how_the_run_ended(fails: bool) -> None:
 
 
 async def test_on_deactivate_sees_the_node_error_not_what_the_caller_raised_instead() -> None:
-    """Iterating the run, `on_deactivate` sees the node's own error, as `on_run_error` does, not the exit error."""
+    """Iterating the run, `on_deactivate` sees the node's own error, as `on_run_error` does, not the exit error.
+
+    The run's exit re-raises the node's error over the one the caller raised in its place, and `on_deactivate` sees
+    that error too, rather than the caller's.
+    """
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[ToolCallPart('boom', {}, tool_call_id='boom')])
@@ -1399,7 +1403,7 @@ async def test_on_deactivate_sees_the_node_error_not_what_the_caller_raised_inst
     def boom() -> str:
         raise LookupError('boom')
 
-    with pytest.raises(RuntimeError, match='the caller gave up'):
+    with pytest.raises(LookupError, match='boom'):
         async with agent.iter('hi') as agent_run:
             try:
                 async for _ in agent_run:
