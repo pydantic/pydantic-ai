@@ -1,4 +1,5 @@
 import re
+import sys
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from copy import deepcopy
@@ -769,6 +770,32 @@ async def test_history_processor_with_context(function_model: FunctionModel, rec
         ]
     )
     assert result.new_messages() == result.all_messages()[-2:]
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+async def test_history_processor_with_type_alias_context(
+    function_model: FunctionModel, create_module: Callable[[str], Any]
+):
+    """Test history processor whose context parameter uses a PEP 695 alias of `RunContext`."""
+    mod = create_module("""
+from pydantic_ai import RunContext
+from pydantic_ai.messages import ModelMessage
+
+type Ctx = RunContext[str]
+
+seen_deps: list[str] = []
+
+
+def context_processor(ctx: Ctx, messages: list[ModelMessage]) -> list[ModelMessage]:
+    seen_deps.append(ctx.deps)
+    return messages
+    """)
+
+    agent = Agent(function_model, capabilities=[ProcessHistory(mod.context_processor)], deps_type=str)
+    result = await agent.run('test', deps='PREFIX')
+
+    assert mod.seen_deps == ['PREFIX']
+    assert result.output == 'Provider response'
 
 
 async def test_history_processor_with_context_async(

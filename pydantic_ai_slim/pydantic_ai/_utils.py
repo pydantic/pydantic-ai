@@ -1132,12 +1132,23 @@ def takes_run_context(callable_obj: Callable[..., Any]) -> bool:
     Raises:
         UserError: If the callable has annotations that cannot be resolved at runtime.
     """
-    from ._run_context import RunContext
-
     first_param_type = get_first_param_type(callable_obj)
     if first_param_type is None:
         return False
-    return first_param_type is RunContext or get_origin(first_param_type) is RunContext
+    return is_run_context_annotation(first_param_type)
+
+
+def is_run_context_annotation(annotation: Any) -> bool:
+    """Return whether the annotation is `RunContext`, parameterized or through a type alias."""
+    from ._run_context import RunContext
+
+    seen_aliases: set[int] = set()
+    while typing_objects.is_typealiastype(alias := get_origin(annotation) or annotation):
+        if id(alias) in seen_aliases:  # A circular alias never resolves to a concrete type.
+            return False
+        seen_aliases.add(id(alias))
+        annotation = alias.__value__
+    return annotation is RunContext or get_origin(annotation) is RunContext
 
 
 def get_first_param_type(callable_obj: Callable[..., Any]) -> Any | None:

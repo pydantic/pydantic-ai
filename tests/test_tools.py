@@ -1543,6 +1543,41 @@ def test_pep695_recursive_type_alias_ctx():
     assert is_call_ctx(namespace['Loop']) is False
 
 
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_pep695_generic_type_alias_ctx_decorator(create_module: Callable[[str], Any]):
+    mod = create_module("""
+from pydantic_ai import Agent, RunContext
+
+type Ctx[T] = RunContext[T]
+
+agent = Agent('test', deps_type=int)
+
+
+@agent.tool
+def ctx_tool(ctx: Ctx[int], x: int) -> int:
+    return x + ctx.deps
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == snapshot('{"ctx_tool":5}')
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_pep695_type_alias_ctx_second_position(create_module: Callable[[str], Any]):
+    with pytest.raises(UserError, match='RunContext annotations can only be used as the first argument'):
+        create_module("""
+from pydantic_ai import Agent, RunContext
+
+type Ctx = RunContext[int]
+
+agent = Agent('test', deps_type=int)
+
+
+@agent.tool
+def ctx_tool(x: int, ctx: Ctx) -> int:  # pragma: no cover
+    return x
+    """)
+
+
 async def tool_without_return_annotation_in_docstring() -> str:  # pragma: no cover
     """A tool that documents what it returns but doesn't have a return annotation in the docstring."""
 
