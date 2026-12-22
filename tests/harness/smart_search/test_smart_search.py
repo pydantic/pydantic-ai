@@ -59,7 +59,7 @@ pytestmark = pytest.mark.usefixtures('allow_model_requests')  # `FakeJev` is a r
 
 @dataclass
 class DecisionServer:
-    """A decisions endpoint that answers P(yes)=0.9 when `needle` is in the state, else 0.1."""
+    """A decisions endpoint that answers P(yes)=0.9 when `needle` is in the snippet it is shown, else 0.1."""
 
     needle: str
     hosts: set[str] = field(default_factory=set[str])
