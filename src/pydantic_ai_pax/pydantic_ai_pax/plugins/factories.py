@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 
 _FOLDER_PACKAGE = 'pax_plugins'
 _imports = count()
+_holders: dict[str, list[ModuleType]] = {}
+"""The live imports of each single-file drop-in by its stable name, oldest first; the newest holds the name."""
 
 
 class CapabilitySettingsError(TypeError):
@@ -61,7 +63,6 @@ def import_file(name: str, path: Path, source: bytes | None = None) -> ModuleTyp
         raise ImportError(f'Cannot load plugin from {path}')
     module = importlib.util.module_from_spec(spec)
     sys.modules[qualified] = module
-    previous: ModuleType | None = None
     if stable != qualified:
         # `__spec__` and `__package__` stay private so relative imports resolve under this import's package; only the
         # name the code runs under, which a class reads off as its `__module__`, is made stable.
@@ -69,16 +70,14 @@ def import_file(name: str, path: Path, source: bytes | None = None) -> ModuleTyp
         # The latest import of a drop-in takes the stable name, so anything resolving `sys.modules[cls.__module__]`
         # finds it, matching the kind registry, which also keeps the latest. It takes it before the file runs, as code
         # run at import resolves it too: `dataclasses` reads a postponed `ClassVar` annotation that way, and pydantic a
-        # forward reference. A failed import hands the name back to the import that held it.
-        previous = sys.modules.get(stable)
+        # forward reference. `forget_file` hands the name back to the newest import still live.
+        _holders.setdefault(stable, []).append(module)
         sys.modules[stable] = module
     try:
         code = path.read_bytes() if source is None else source
         exec(compile(code, str(path), 'exec'), module.__dict__)  # Explicitly trusted plugin source.
     except BaseException:
         forget_file(module)
-        if previous is not None:
-            sys.modules[stable] = previous
         raise
     return module
 
@@ -86,8 +85,8 @@ def import_file(name: str, path: Path, source: bytes | None = None) -> ModuleTyp
 def forget_file(module: ModuleType | None) -> None:
     """Take a module `import_file` made, its package, and every module imported under it out of `sys.modules`.
 
-    Any other module stays. The stable alias is dropped only while it still points at this module, so forgetting
-    an older import doesn't remove a newer one that took the alias over.
+    Any other module stays. A single file's stable name passes to the newest import of it that is still live, so the
+    classes of every live import resolve through `sys.modules`; it goes once none is left.
     """
     if module is None:
         return
@@ -96,8 +95,13 @@ def forget_file(module: ModuleType | None) -> None:
     if not namespace.startswith(f'{_FOLDER_PACKAGE}_'):
         return
     stable = module.__name__
-    if sys.modules.get(stable) is module:
-        del sys.modules[stable]
+    if module in (holders := _holders.get(stable, [])):
+        holders.remove(module)
+        if holders:
+            sys.modules[stable] = holders[-1]
+        else:
+            del _holders[stable]
+            sys.modules.pop(stable, None)
     for cached in list(sys.modules):
         if cached == namespace or cached.startswith(namespace + '.'):
             del sys.modules[cached]

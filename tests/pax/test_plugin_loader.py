@@ -1534,10 +1534,11 @@ async def test_a_drop_in_capability_part_kind_survives_reload_and_a_second_sessi
         CAPABILITY_PART_TYPES.pop('dropin_reload.report', None)
 
 
-def test_a_drop_in_sees_its_stable_name_and_a_failed_import_hands_it_back(tmp_path: Path) -> None:
-    """The file runs under its stable name already registered, and an import that fails returns it to the last one.
+def test_a_drop_in_stable_name_goes_to_the_newest_live_import(tmp_path: Path) -> None:
+    """Forgetting an import, failed or unloaded, hands a drop-in's stable name to the newest import still live.
 
-    Code run at import resolves `sys.modules[__name__]`, as `dataclasses` does for a postponed `ClassVar` annotation.
+    So an older session's classes keep resolving. The file also runs under its stable name already registered:
+    code run at import resolves `sys.modules[__name__]`, as `dataclasses` does for a postponed `ClassVar` annotation.
 
     Not a VCR test: importing a drop-in file makes no model request.
     """
@@ -1549,6 +1550,10 @@ def test_a_drop_in_sees_its_stable_name_and_a_failed_import_hands_it_back(tmp_pa
         with pytest.raises(RuntimeError, match='boom'):
             import_file('hold', path, b'raise RuntimeError("boom")\n')
         assert sys.modules[held.__name__] is held
+        newer = import_file('hold', path)
+        assert sys.modules[held.__name__] is newer
+        forget_file(newer)
+        assert sys.modules[held.__name__] is held, 'a newer session unloading leaves the older one its name'
     finally:
         forget_file(held)
     assert held.__name__ not in sys.modules
