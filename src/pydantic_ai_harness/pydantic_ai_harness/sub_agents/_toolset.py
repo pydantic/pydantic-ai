@@ -217,18 +217,18 @@ def _apply_limits_above(
 ) -> Callable[[], None]:
     """Set `limits_above` for a child's run, and make `separate`, its own usage, visible to them meanwhile.
 
-    `separate` is `None` for a child that counts into `usage`, or whose usage isn't forwarded to it. Returns what
-    undoes both, which the caller calls once the child has ended.
+    `separate` is `None` for a child that counts into `usage`. With no limits above it, nothing reads its usage, so it
+    isn't registered. Returns what undoes both, which the caller calls once the child has ended.
     """
     token = _limits_above.set(limits_above)
-    siblings: list[RunUsage] = []
-    if separate is not None:
+    siblings: list[RunUsage] | None = None
+    if separate is not None and limits_above:
         siblings = _separate_usage.setdefault(id(usage), [])
         siblings.append(separate)
 
     def undo() -> None:
         _limits_above.reset(token)
-        if separate is not None:
+        if siblings is not None:
             siblings[:] = [running for running in siblings if running is not separate]
             if not siblings:
                 del _separate_usage[id(usage)]
@@ -2027,9 +2027,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         serving_model = ServingModelRecorder()
         capabilities = self._child_capabilities(ctx, sub_agent, owner, record, serving_model, extra_capabilities)
         own_budget, child_usage, usage_limits = self._child_budget(ctx, sub_agent, managed=managed or owner is not None)
-        limits_above = self._child_limits_above(ctx, child_usage)
-        if limits_above:
-            capabilities.append(_ParentLimits(limits_above))
+        limits_above = self._add_limits_above(ctx, child_usage, capabilities)
 
         run_model, settings = self._run_model(ctx, sub_agent, key=key, is_self=is_self)
         messages: list[ModelMessage] = []
@@ -2050,7 +2048,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             resume=resume,
         )
         token = _depth.set(_depth.get() + 1)
-        undo_limits = _apply_limits_above(ctx.usage, child_usage if self._forward_usage else None, limits_above)
+        undo_limits = _apply_limits_above(ctx.usage, child_usage, limits_above)
         try:
             ended = await self._settle(
                 agent_name,
@@ -2163,19 +2161,24 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             usage_limits = ctx.usage_limits if managed or self._forward_usage else None
         return own_budget, child_usage, usage_limits
 
-    def _child_limits_above(
-        self, ctx: RunContext[AgentDepsT], child_usage: RunUsage | None
+    def _add_limits_above(
+        self,
+        ctx: RunContext[AgentDepsT],
+        child_usage: RunUsage | None,
+        capabilities: list[AgentCapability[AgentDepsT]],
     ) -> tuple[_ParentLimit, ...]:
-        """The limits of the runs above a child that its own run doesn't check: see `_limits_above`.
+        """The limits of the runs above a child that its own run doesn't check, with `_ParentLimits` added for them.
 
-        A child counting into `child_usage` adds the parent run's own limits to the ones above the parent. None apply
-        when its usage isn't forwarded, as it never reaches them.
+        See `_limits_above`. A child counting into `child_usage` adds the parent run's own limits to the ones above the
+        parent. None apply when its usage isn't forwarded, as it never reaches them.
         """
         if not self._forward_usage:
             return ()
         above = _limits_above.get()
         if child_usage is not None and ctx.usage_limits is not None:
             above = (*above, (ctx.usage, ctx.usage_limits))
+        if above:
+            capabilities.append(_ParentLimits(above))
         return above
 
     def _run_model(
