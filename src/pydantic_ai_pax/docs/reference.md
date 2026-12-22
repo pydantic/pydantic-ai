@@ -1151,6 +1151,16 @@ that cache implicitly or not at all ignore it. Set it to `false` to turn caching
 to `1h` to keep the cache longer. Saved `anthropic_cache*` settings still apply and take precedence
 over it. These are CLI defaults only; plain Pydantic AI agents are unchanged.
 
+GPT-6.3 Astra on `openai:` and `openai-responses:` has a **Persistent Reasoning** row
+(`openai_persistent_reasoning`), on by default: each turn may reason for up to 24 hours
+([persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning)). It replaces
+the reasoning effort, so Pax sends no default effort while it is on. A saved effort turns it off, and a
+`+EFFORT` word replaces it for that turn. The default applies wherever Pax runs the model: the terminal,
+headless `pax -p`, `pax acp` and `open_stock_agent`. Only the terminal's first turn with it on says so, once.
+An `open_stock_agent` caller turns it off by passing `openai_reasoning_effort`, or
+`openai_reasoning_deadline=None`, in its run's `model_settings`; a supplied agent's own `thinking` or effort
+also wins. Codex and Chat Completions routes don't offer it.
+
 Every model has a **Context Window** row (`context_window`): the tokens it reads per request. Unset, Pax
 uses the window the model's profile or the genai-prices catalog gives, if any. Set, it replaces that window
 for the status row, compaction, and the `/model add` details pane, as the model's

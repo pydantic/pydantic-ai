@@ -17,7 +17,7 @@ from __future__ import annotations as _annotations
 import json
 import os
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, cast
 from unittest.mock import AsyncMock
@@ -2196,6 +2196,29 @@ async def test_openai_responses_auto_chain_sends_stable_instructions_once(
         'roles': [item.get('role') for item in second_request['input']],
         'system': [item['content'] for item in second_request['input'] if item.get('role') == 'system'],
     } == expected_second_request
+
+
+@pytest.mark.parametrize(
+    'timestamp', [None, datetime(2026, 1, 1, tzinfo=UTC)], ids=['undated-request', 'dated-request']
+)
+async def test_openai_responses_auto_chain_continues_after_a_local_summary(
+    allow_model_requests: None, timestamp: datetime | None
+):
+    """A local summary renders the same on every request, so the history digest the first response recorded still
+    matches, and the next request continues the `'auto'` chain instead of resending the history."""
+    mock_client = MockOpenAIResponses.create_mock([responses_completion('first'), responses_completion('second')])
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
+    agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart(content='The customer asked about order 1234.')], timestamp=timestamp)
+    ]
+
+    first = await agent.run('Has it shipped?', message_history=history)
+    await agent.run('And order 5678?', message_history=first.all_messages())
+
+    _, second_request = get_mock_responses_kwargs(mock_client)
+    assert second_request['previous_response_id'] == first.response.provider_response_id
+    assert second_request['input'] == [{'role': 'user', 'content': 'And order 5678?'}]
 
 
 async def test_openai_responses_auto_chain_with_cache_instructions(allow_model_requests: None):
