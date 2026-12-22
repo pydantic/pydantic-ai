@@ -434,7 +434,7 @@ def on_end(event: ModelResponseEndEvent) -> None:
     ended.setdefault(event.origin, event)  # a later end of the same origin closes a response already closed
 ```
 
-Only an agent run's model stream emits these events, and only for a response that streams at least one part event: [`Model.request_stream()`][pydantic_ai.models.Model.request_stream] used directly doesn't, and neither do the deprecated `TemporalAgent`, `DBOSAgent` and `PrefectAgent` wrappers, whose event stream handler never receives them. Under Temporal, a [Workflow Streams topic](harness/temporal.md#choosing-what-to-publish) publishes them only when you opt in.
+Only an agent run's model stream emits these events, and only for a response that streams at least one part event: [`Model.request_stream()`][pydantic_ai.models.Model.request_stream] used directly doesn't, and neither do the deprecated `TemporalAgent`, `DBOSAgent` and `PrefectAgent` wrappers, whose event stream handler never receives them. Under Temporal, a [Workflow Streams topic](harness/temporal.md#choosing-what-to-publish) publishes them by default, and its `events` filter can leave them off for subscribers on a release before 2.77. The [Hatchet durable stream](durable_execution/hatchet.md) doesn't publish them.
 
 ### Custom Events
 
