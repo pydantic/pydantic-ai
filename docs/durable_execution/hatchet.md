@@ -146,6 +146,8 @@ A run's `timeout=` counts from the time the durable task first started the run, 
 
 With [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] and a response handler in `fallback_on`, a streamed response the handlers reject now makes another attempt instead of being accepted, which spawns another model request task. A durable task in flight across the upgrade that streams with such a `ModelFallback` can then fail its replay with `NonDeterminismError`: let it finish on the previous version before upgrading.
 
+During a rolling upgrade with old and new workers side by side, an in-flight run with a usage limit can fail where it succeeded before: a task can run on a new worker while the durable task around it still runs on the old release, and the new release then counts usage the old turns already passed. To avoid it, drain in-flight durable tasks or switch all workers at once.
+
 A [`ModelResponse`][pydantic_ai.messages.ModelResponse] redacts user info and query values from its [`provider_url`][pydantic_ai.messages.ModelResponse.provider_url] when it's built, including when a recorded one is read back. A durable task started before that change, whose provider URL carried user info or a query string, can fail its replay with `NonDeterminismError`, as the model request task's input now holds the redacted URL while Hatchet compares it with the raw one it recorded: let it finish on the previous version before upgrading.
 
 ### Streaming

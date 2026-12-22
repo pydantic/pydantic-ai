@@ -1386,7 +1386,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             )
         await apply_unit_side_effects(ctx, result.side_effects, run_here=run_here)
         value = await self._operation_value(declaration, arguments, result.value, ctx)
-        if result.usage_attributed and self._applies_unit_usage():
+        if self._attributes_operation_usage(result) and self._applies_unit_usage():
             if self._should_record_operation_usage(result, usage_objects, ctx):
                 # Recorded, not incremented: the operation accumulated this delta across the durable
                 # boundary, where the activity's context can't reach the spans open back here. Recording it
@@ -1399,6 +1399,14 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         if not usage_delta.has_values() and not usage_delta.unmeasured_requests:
             _usage_attribution.record_usage(ctx.usage, result.usage_delta)
         return value
+
+    def _attributes_operation_usage(self, result: CapabilityOperationResult[Any]) -> bool:
+        """Whether an operation result carries usage its own context recorded, delta included.
+
+        A zero-usage operation's result is attributed with an empty delta; it must not ask Temporal for the
+        unit-usage patch, which would record a marker main's replay rejects.
+        """
+        return result.usage_attributed and (result.usage_delta.has_values() or result.usage_delta.unmeasured_requests)
 
     def _should_record_operation_usage(
         self, result: CapabilityOperationResult[Any], usage_objects: dict[str, RunUsage], ctx: RunContext[Any]

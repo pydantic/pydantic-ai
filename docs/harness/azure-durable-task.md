@@ -146,7 +146,11 @@ completed results from history. This shapes how you write agents for it:
   so the [`execution_attempt`][pydantic_ai.messages.ModelResponseOrigin.execution_attempt] on the
   [`origin`](../agent.md#replaced-responses) of its events stays `1`.
 - **Drain running orchestrations before upgrading.** A release can change which operations run as
-  activities, which breaks replay for orchestrations already in flight.
+  activities, which breaks replay for orchestrations already in flight. During a rolling upgrade with
+  old and new workers side by side, an in-flight run with a usage limit can fail where it succeeded
+  before: an activity can run on a new worker while the orchestrator turns around it still run on the
+  old release, and the new release then counts usage the old turns already passed. To avoid it, drain
+  in-flight orchestrations or switch all workers at once.
   For example, with [`ModelFallback`](../capabilities/model-fallback.md) and a response handler in `fallback_on`, a
   streamed response the handlers reject now makes another attempt instead of being accepted, which adds
   activities to the run.

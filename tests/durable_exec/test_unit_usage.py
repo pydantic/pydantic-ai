@@ -462,6 +462,80 @@ async def test_dbos_partial_recovery_then_full_replay_matches_the_first_run(dbos
         assert await _fork_from_last_step(partial.workflow_id) == first
 
 
+# --- An operation's hand write claimed while a later-started operation runs ---
+
+_hw_race: dict[str, Any] = {}
+
+
+async def _hw_delegate_model(messages: list[Any], info: AgentInfo) -> ModelResponse:
+    _hw_race['a_in_model'].set()
+    await _hw_race['b_released'].wait()
+    # Let the earlier operation's handler finish claiming its write before this response records.
+    for _ in range(200):  # real-wait: yields let the earlier operation's handler claim land first
+        await asyncio.sleep(0)
+    return ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=100))
+
+
+_hw_delegate = Agent(FunctionModel(_hw_delegate_model), name='hw_race_delegate')
+
+
+class _HandwriteRaceOps(AbstractCapability[None]):
+    id = 'handwrite_race_unit_usage'
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        async def a_after_b_writes() -> None:
+            await _hw_race['b_wrote'].wait()
+            await self.a(ctx)
+
+        await asyncio.gather(self.b(ctx), a_after_b_writes())
+
+    @durable_operation('b')
+    async def b(self, ctx: RunContext[None]) -> None:
+        if 'b' not in _hw_race['done']:
+            _hw_race['done'].add('b')
+            ctx.usage.incr(RunUsage(input_tokens=7))
+            _hw_race['b_wrote'].set()
+            await _hw_race['a_in_model'].wait()
+        _hw_race['b_released'].set()
+
+    @durable_operation('a')
+    async def a(self, ctx: RunContext[None]) -> None:
+        await _hw_delegate.run('go', usage=ctx.usage)
+
+
+_handwrite_race_agent = Agent(
+    FunctionModel(_lead_model),
+    name='handwrite_race_lead',
+    deps_type=type(None),
+    capabilities=[_HandwriteRaceOps(), DBOSDurability()],
+)
+
+
+@DBOS.workflow()
+async def _handwrite_race_workflow() -> str:
+    return _show((await _handwrite_race_agent.run('go')).usage)
+
+
+async def test_dbos_hand_write_claimed_inside_a_later_operations_window_replays_the_first_run(
+    dbos: DBOS,
+) -> None:
+    """An operation's own hand write, claimed at its exit inside a later-started operation's window, replays exactly.
+
+    The first operation writes `ctx.usage` by hand before the second operation starts — when nothing else
+    runs — then exits while the second is still running, claiming its write. The second operation's record
+    must not subtract that claim: its window never contained the write. On the code before the fix the
+    second operation recorded 93 for its 100-token delegate and forks from later steps gave 101, not 108.
+    """
+    _hw_race.update(b_wrote=asyncio.Event(), a_in_model=asyncio.Event(), b_released=asyncio.Event(), done=set())
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        handle = await DBOS.start_workflow_async(_handwrite_race_workflow)
+        first = await handle.get_result()
+    assert first == snapshot('req=2 in=108 out=0 tools=0')
+    for _ in range(3):
+        assert await _fork_from_last_step(workflow_id) == first
+
+
 # --- Child-workflow usage over a limit (#19218) ---
 
 _child_limit_crash_armed = threading.Event()

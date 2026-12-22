@@ -49,16 +49,44 @@ _unit: ContextVar[tuple[RunUsage, RunUsage] | None] = ContextVar['tuple[RunUsage
 class _Attributed:
     """The usage changes attributed to contexts that recorded them, for one live `RunUsage`.
 
-    Kept only while a durable unit on that object runs: a unit snapshots the total at its start, so a change
-    nobody recorded during it is the object's change minus the total's change.
+    Kept only while a durable unit on that object runs. Changes nobody recorded (a direct mutation) are
+    pending: the object's change since this entry was created, minus the attributed total and minus what
+    exiting units have claimed. A claiming unit's start and exit observe the pending change into batches,
+    so a claim covers exactly the batches inside its window that no earlier exit claimed: a neighbour's
+    write made before this unit started is in an earlier batch, and a write made during this unit but
+    claimed by a neighbour that exits first is no longer in any batch's remainder.
     """
 
-    __slots__ = ('total', 'units', 'usage')
+    __slots__ = ('batches', 'claimed', 'remaining', 'total', 'units', 'usage', 'usage_at_creation')
 
     def __init__(self, usage: RunUsage) -> None:
         self.usage = usage
+        self.usage_at_creation = RunUsage() + usage
         self.total = RunUsage()
+        self.claimed = RunUsage()
+        self.batches: list[RunUsage] = []
+        self.remaining = RunUsage()
         self.units = 0
+
+    def pending(self, usage: RunUsage) -> RunUsage:
+        """The unrecorded, unclaimed change to `usage` since this entry was created."""
+        return (usage - self.usage_at_creation) - self.total - self.claimed
+
+    def observe(self, usage: RunUsage) -> None:
+        """Append the pending change since the last observation as a new batch."""
+        batch = self.pending(usage) - self.remaining
+        self.batches.append(batch)
+        self.remaining = self.remaining + batch
+
+    def claim(self, start_batch: int) -> RunUsage:
+        """Take every batch from `start_batch` on, leaving them empty, and return their sum."""
+        claimed = RunUsage()
+        for index in range(start_batch, len(self.batches)):
+            claimed.incr(self.batches[index])
+            self.batches[index] = RunUsage()
+        self.claimed.incr(claimed)
+        self.remaining = self.remaining - claimed
+        return claimed
 
 
 _attributed: dict[int, _Attributed] = {}
@@ -84,13 +112,15 @@ def recording_unit_usage(usage: RunUsage, *, include_unrecorded: bool = True) ->
     their own context records; the innermost record wins while it runs.
     """
     recorded = RunUsage()
-    before = RunUsage() + usage
     entry = _attributed.get(id(usage))
     if entry is None or entry.usage is not usage:
         entry = _Attributed(usage)
         _attributed[id(usage)] = entry
     entry.units += 1
-    attributed_before = RunUsage() + entry.total
+    start_batch = 0
+    if include_unrecorded:
+        entry.observe(usage)
+        start_batch = len(entry.batches)
     previous = _unit.get()
     _unit.set((usage, recorded))
     try:
@@ -100,9 +130,8 @@ def recording_unit_usage(usage: RunUsage, *, include_unrecorded: bool = True) ->
         # a different `Context` raises `ValueError` on `reset`.
         _unit.set(previous)
         if include_unrecorded:
-            unrecorded = (usage - before) - (entry.total - attributed_before)
-            recorded.incr(unrecorded)
-            entry.total.incr(unrecorded)
+            entry.observe(usage)
+            recorded.incr(entry.claim(start_batch))
         if previous is not None and previous[0] is usage:
             # A unit inside this one recorded on the same object: its record is part of this unit's.
             previous[1].incr(recorded)

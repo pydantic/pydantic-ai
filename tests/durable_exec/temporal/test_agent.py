@@ -6251,6 +6251,60 @@ async def test_a_run_whose_units_add_no_usage_records_no_unit_usage_marker(clien
     assert len(completions) == 3
 
 
+class _NoUsageOperation(AbstractCapability[None]):
+    id = 'no_usage_operation'
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        await self.noop(ctx)
+
+    @durable_operation('noop')
+    async def noop(self, ctx: RunContext[None]) -> str:
+        return 'value'
+
+
+no_usage_operation_agent = Agent(
+    FunctionModel(
+        lambda messages, info: ModelResponse(
+            parts=[TextPart(content='done')], usage=RequestUsage(input_tokens=5, output_tokens=1)
+        )
+    ),
+    name='no_usage_operation_agent',
+    deps_type=type(None),
+    capabilities=[_NoUsageOperation(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class NoUsageOperationWorkflow:
+    @workflow.run
+    async def run(self) -> RunUsage:
+        result = await no_usage_operation_agent.run('go')
+        return result.usage
+
+
+async def test_a_run_whose_capability_operations_add_no_usage_records_no_unit_usage_marker(client: Client):
+    """A run whose only durable units are capability operations adding no usage records no marker (#16262).
+
+    The operation's result carries `usage_attributed` with an empty delta; asking for the marker anyway would
+    record `pydantic_ai:unit_usage` in a history main recorded without it, which main cannot replay.
+    """
+    workflow_id = f'{NoUsageOperationWorkflow.__name__}-no-marker'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[NoUsageOperationWorkflow],
+        plugins=[AgentPlugin(no_usage_operation_agent)],
+    ):
+        workflow_usage = await client.execute_workflow(
+            NoUsageOperationWorkflow.run, id=workflow_id, task_queue=TASK_QUEUE
+        )
+        history = await client.get_workflow_handle(workflow_id).fetch_history()
+    assert workflow_usage == snapshot(RunUsage(input_tokens=5, output_tokens=1, requests=1))
+    marker_index, completions = _unit_usage_marker_and_activity_completions(history)
+    assert marker_index is None
+    assert len(completions) == 2
+
+
 async def test_delegate_agent_usage_counted_by_a_workflow_task_from_before_replays(
     client: Client, monkeypatch: pytest.MonkeyPatch
 ):

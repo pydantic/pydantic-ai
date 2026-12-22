@@ -691,8 +691,10 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
 
     def _applies_unit_usage(self) -> bool:
         # An activity or child workflow can run on a worker ahead of the workflow's, so a workflow task from before
-        # the change may already have counted such a result its own way. Asked only once a result carries usage:
-        # the marker is looked up by ID, takes no step, and a run without such a result records none.
+        # the change may already have counted such a result its own way. Asked only at a site whose result carries
+        # usage values — a tool's carried usage, or a capability operation's delta holding values — so a run whose
+        # units add no usage, including one whose only operations do, never records the marker, and main can replay
+        # its history. The marker is looked up by ID and takes no step.
         return workflow.patched(_UNIT_USAGE_PATCH)
 
     def _counts_tokens_in_durable_unit(self) -> bool:
