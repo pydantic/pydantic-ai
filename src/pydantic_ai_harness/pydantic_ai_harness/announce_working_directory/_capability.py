@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import unicodedata
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
+from typing import ClassVar
 
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceError, WorkspaceUnavailableError
 
@@ -57,6 +58,14 @@ class LoadedWorkingDirectory:
         return self._line
 
 
+@dataclass
+class _Announced:
+    """A run's line, once the workspace has been asked."""
+
+    asked: bool = False
+    line: str | None = None
+
+
 @dataclass(kw_only=True)
 class AnnounceWorkingDirectory(AbstractCapability[AgentDepsT]):
     """Tell the model the workspace's working directory, so it uses relative paths instead of guessing absolute ones.
@@ -70,25 +79,25 @@ class AnnounceWorkingDirectory(AbstractCapability[AgentDepsT]):
     `None` or `''` means the default, `announce_working_directory`.
     """
 
-    _line: str | None = field(default=None, init=False, repr=False, compare=False)
-    """This run's line, once the workspace has been asked."""
-
-    _asked: bool = field(default=False, init=False, repr=False, compare=False)
+    # Only the instructions read and change it, in the run's own code, which a durable engine replays, so the default
+    # `tool_access='refuse'` keeps it out of every durable unit's payload.
+    _announced: ClassVar[CapabilityState[_Announced]] = CapabilityState(_Announced)
 
     def __post_init__(self) -> None:
         self.id = self.id or _ID
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
-        """A copy for this run, so the line is worked out once and stays the same on every request of the run.
+        """Lower this capability to the workspace's authority for this run.
 
         The workspace reports the path itself, so the line has no more authority than the workspace: below
         `'operator'`, it's stated as data from this capability instead of in the instructions. The workspace's level is
         read without I/O, as `for_run` mustn't start a sandbox. A workspace selected only after `for_run`, such as one a
         capability's `for_run` returns, isn't known yet here: the line is checked against it again when it's stated.
+
+        The line itself is per-run capability state, worked out once and the same on every request of the run.
         """
-        run = replace(self)
         authority = ctx.workspace.authority
-        return run if authority == 'operator' else run.with_authority(authority)
+        return self if authority == 'operator' else self.with_authority(authority)
 
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], Awaitable[str | None]]:
         """Name the working directory, asking the workspace, which starts a sandbox that isn't running."""
@@ -96,15 +105,16 @@ class AnnounceWorkingDirectory(AbstractCapability[AgentDepsT]):
 
     async def _working_directory(self, ctx: RunContext[AgentDepsT]) -> str | None:
         # Asked once per run: a workspace that goes away partway through mustn't rewrite the prompt's prefix.
-        if not self._asked:
-            self._asked = True
+        announced = self._announced(ctx)
+        if not announced.asked:
+            announced.asked = True
             if self._effective_authority == 'operator' and ctx.workspace.authority != 'operator':
-                # The run's workspace was selected after `for_run` and is below `'operator'`, so this copy wasn't
+                # The run's workspace was selected after `for_run` and is below `'operator'`, so this capability wasn't
                 # lowered for it: leave the path out rather than state it in the application's voice.
-                self._line = None
+                announced.line = None
             else:
-                self._line = await _ask_working_directory(ctx)
-        return self._line
+                announced.line = await _ask_working_directory(ctx)
+        return announced.line
 
 
 def _quoted(path: str) -> str:
