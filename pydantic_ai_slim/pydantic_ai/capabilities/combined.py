@@ -2216,11 +2216,16 @@ class _AttemptEdits:
         """Hold what the hook added to the request's messages or the run's history, or changed in them in place.
 
         `messages` are the request's messages as the hook left them, if it may have replaced the list it received.
+
+        The history first, against what it said: it holds every tool call, which the request may have left out, so a
+        tool return is always matched to its call. Then the messages only the request holds, so each is held once.
         """
         messages = self.received if messages is None else messages
-        hold_added_messages(messages, self.snapshot, *self.history.held)
-        hold_added_messages(self.attempt, self.attempt_snapshot, *self.history.held)
-        self.history.hold_added([*messages, *self.attempt])
+        self.history.hold_added()
+        in_history = {id(message) for message in self.history.history}
+        for each, snapshot in ((messages, self.snapshot), (self.attempt, self.attempt_snapshot)):
+            unheld = [message for message in each if id(message) not in in_history]
+            hold_added_messages(unheld, snapshot, *self.history.held)
 
 
 def _hold_added_to(history: _RunHistory | _AttemptEdits | None) -> None:

@@ -255,8 +255,8 @@ async def test_coder_builds_the_index_while_the_session_runs(tmp_path: Path) -> 
     await off_plugin.on_session_end(SessionEnd(reason='exit'))
 
 
-async def test_compaction_search_history_builds_the_index_while_the_session_runs(tmp_path: Path) -> None:
-    """`search_history` starts the build itself, as it binds only while `coder`'s `conversation_search` is off."""
+async def test_compaction_search_history_leaves_the_full_build_to_coder(tmp_path: Path) -> None:
+    """`search_history` asks the index for its conversation alone, so it starts no build of every conversation."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = _indexed_steps(store)
     index = search_index(steps)
@@ -272,9 +272,10 @@ async def test_compaction_search_history_builds_the_index_while_the_session_runs
         )
         plugin = CompactionPlugin.from_host(host)
         await plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
+        # Nothing to wait for: a started build would finish here on the empty database and mark the index ready.
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await index.wait()
-        assert index.ready is search_history
+        assert not index.ready
         await plugin.on_session_end(SessionEnd(reason='exit'))
 
 
@@ -389,7 +390,8 @@ async def test_recall_scans_when_sqlite_lacks_fts5(tmp_path: Path, monkeypatch: 
     await plugin.on_session_end(SessionEnd(reason='exit'))
 
 
-async def test_conversation_scope_uses_the_index_once_built(tmp_path: Path) -> None:
+async def test_conversation_scope_finds_the_same_matches_before_and_after_the_build(tmp_path: Path) -> None:
+    """A conversation-scoped search answers from the index, so the build finishing changes nothing it finds."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = _indexed_steps(store)
     await _save(store, steps, 'here', tmp_path)
@@ -438,6 +440,30 @@ async def test_each_process_holds_the_index_its_sessions_share(tmp_path: Path) -
         assert search_index(shell.session.step_store) is first.search_index
         fork = await shell.fork_session(None, [])
         assert search_index(fork.step_store) is first.search_index
+
+
+async def test_a_conversation_scoped_search_asks_the_index_before_it_is_built(tmp_path: Path) -> None:
+    """Searching one conversation indexes just its runs, so it never scans, even while the full build is pending."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = _indexed_steps(store)
+    await _save(store, steps, 'here', tmp_path)
+    await _save(store, steps, 'there', tmp_path)
+    index = search_index(steps)
+    assert index is not None and not index.ready
+
+    class NeverScanned:
+        async def list_runs(self) -> list[RunRecord]:
+            raise AssertionError('a conversation-scoped search does not scan')
+
+        async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+            raise AssertionError('a conversation-scoped search does not scan')  # pragma: no cover
+
+    source = IndexedHistorySource(index, NeverScanned())
+    matches = await source.search('garnet', conversation_id='here', run_id=None, limit=10, context_lines=0)
+    assert [match.conversation_id for match in matches] == ['here']
+    assert not index.ready
+    with pytest.raises(AssertionError, match='does not scan'):
+        await source.search('garnet', conversation_id=None, run_id=None, limit=10, context_lines=0)
 
 
 async def test_a_scan_out_of_time_ranks_the_newest_runs_it_loaded(

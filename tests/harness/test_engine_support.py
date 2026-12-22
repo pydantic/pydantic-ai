@@ -183,12 +183,12 @@ def test_measured_cells_only_go_up() -> None:
     }
     assert counts == snapshot(
         {
-            'dbos': 69,
-            'temporal': 69,
-            'prefect': 69,
-            'aws_lambda': 69,
-            'absurd': 69,
-            'pgtask': 69,
+            'dbos': 70,
+            'temporal': 70,
+            'prefect': 70,
+            'aws_lambda': 70,
+            'absurd': 70,
+            'pgtask': 70,
             'azure_durable_task': 1,
             'render': 1,
             'hatchet': 1,
