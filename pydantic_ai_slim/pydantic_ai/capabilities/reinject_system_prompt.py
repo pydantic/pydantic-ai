@@ -177,9 +177,10 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
         replaceable = self._replaceable_parts(persistent_messages) if self.replace_existing else []
         # Render with the run's context minus this capability's attribution: the agent's system
         # prompt functions are the application's code, not this capability's. With
-        # `replace_existing=True`, the history's replaced and foreign system prompts are hidden
-        # from the render too: the model reads them as data, not in the application's voice, so
-        # a dynamic prompt has no business with them.
+        # `replace_existing=True`, the render doesn't see the history's system prompts that this
+        # capability replaces, removes or lowers: they aren't in the application's voice for
+        # this request. Without it, the render gets a copy of the request list, so a prompt
+        # that edits `ctx.messages` doesn't change the request.
         sys_parts = await ctx.agent._resolve_system_prompts(  # pyright: ignore[reportPrivateUsage]
             replace(
                 ctx,

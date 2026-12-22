@@ -1120,7 +1120,7 @@ async def write_summary(
         )
     else:
         model_settings = summarizer.model_settings
-    # `isinstance` narrows the generic `Model` to `Model[Unknown]`; `cast` recovers `Model[Any]`.
+    # `is_realtime_model` returns a plain `bool`, so it doesn't narrow `AbstractModel`; the `cast` does.
     agent: Agent[None, str] = Agent(
         cast('Model[Any] | str', model),
         name='summarizing_compaction',
