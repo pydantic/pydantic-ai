@@ -1025,6 +1025,9 @@ def superseded_at(messages: Sequence[ModelMessage], index: int) -> set[str]:
 
     History doesn't say which capability owns a toolset's block, `toolset:<id>`: the block is the capability's when
     its statement holds the text the window before sent for it, as a lowered capability's block holds its toolsets'.
+    A toolset whose text changes in the request that lowers its capability isn't recognized as the capability's: the
+    window still leaves out its earlier text, but the capability's statement goes without the note unless its own
+    block was carried too.
     """
     message = messages[index]
     boundary = next((position for position, part in enumerate(message.parts) if is_window_boundary(part)), -1)
