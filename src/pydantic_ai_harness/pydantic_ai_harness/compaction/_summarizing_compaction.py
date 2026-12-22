@@ -56,6 +56,7 @@ from pydantic_ai_harness._inherited_settings import (
     inherited_settings_adapter,
 )
 from pydantic_ai_harness._message_text import with_text
+from pydantic_ai_harness._summarizer_instrumentation import summarizer_instrumentation
 from pydantic_ai_harness._usage import request_step_usage_limits, run_with_count_tokens_fallback
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
@@ -1133,7 +1134,8 @@ async def write_summary(
         output_type=TextOutput(_non_empty_summary),
         instructions=_summary_instructions(summarizer),
         model_settings=model_settings,
-        capabilities=[*summarizer.summarization_capabilities, _CompleteSummary()],
+        # Traced under the run's own instrumentation and content setting, since the prompt is the transcript itself.
+        capabilities=[*summarizer_instrumentation(ctx), *summarizer.summarization_capabilities, _CompleteSummary()],
         retries=summarizer.retries,
     )
     requests = _SummaryRequests(
