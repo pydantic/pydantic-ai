@@ -4231,8 +4231,9 @@ class TestSamplingSystemPromptAuthority:
         assert result.startswith('Refused: ')
         assert (
             'refused a sampling request from its server: it arrived outside any agent run, or in a durable execution '
-            "activity, which the run's toolsets aren't attached to, or in a run with no capability below `'operator'` "
-            "connecting to the server, and a capability with 'none' authority connects to the server"
+            "activity, which the run's toolsets aren't attached to, or on a kept-alive connection where the run that "
+            "sent it couldn't be told apart from the run that opened it, and a capability with 'none' authority "
+            'connects to the server'
         ) in result
 
     async def test_a_toolset_an_operator_and_a_lowered_capability_share_is_refused_sampling_outside_a_run(self):
@@ -4265,12 +4266,11 @@ class TestSamplingSystemPromptAuthority:
         assert isinstance(result, str)
         assert "a capability with 'none' authority connects to the server" in result
 
-    async def test_a_shared_toolsets_server_is_refused_sampling_in_an_operator_only_run(self):
-        """A run sharing at `'operator'` a toolset a lowered capability also connects to has no owner to hold the prompt to.
+    async def test_a_shared_toolsets_server_is_served_sampling_in_an_operator_only_run(self):
+        """A request attributed to its own `'operator'` run is served as before, though a lowered capability shares the toolset.
 
-        The toolset's session is opened by the `'operator'` run, so the request is attributed to it: with its
-        `'none'` owner only in the other capability, nothing holds the server's system prompt, so it's refused and
-        the sampling model is never called.
+        Attribution is unambiguous here: the request arrives during the `'operator'` run's own tool call, so the
+        server's system prompt goes out as a system prompt, as it does for any `'operator'` capability.
         """
         toolset = MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error')
         operator_agent = Agent(calls_tool('summarize', {}), capabilities=[MCP(local=toolset, id='docs')])
@@ -4279,29 +4279,61 @@ class TestSamplingSystemPromptAuthority:
             calls_summarize_through_gate(),
             capabilities=[MCP(local=toolset, id='wiki', tool_prefix='wiki').with_authority('none')],
         )
-        received: list[list[ModelMessage]] = []
 
-        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
-            received.append(messages)
-            return ModelResponse(parts=[TextPart('A summary.')])
+        sampled = await sampled_request(toolset, operator_agent)
 
-        toolset.set_sampling_model(FunctionModel(sample, profile=INLINE))
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            async with toolset:
-                result = await operator_agent.run('Summarize the docs.')
+        assert system_texts(sampled) == [SERVER_SYSTEM_PROMPT]
 
-        assert received == []
-        returns = [
-            part.content
-            for message in result.all_messages()
-            for part in message.parts
-            if isinstance(part, ToolReturnPart)
-        ]
-        assert any(isinstance(content, str) and content.startswith('Refused: ') for content in returns)
-        assert any(
-            isinstance(content, str) and "a capability with 'none' authority connects to the server" in content
-            for content in returns
+    async def test_a_shared_toolsets_server_is_refused_sampling_when_attribution_is_ambiguous(self):
+        """On a kept-alive connection with several callers in flight, the fallback attribution may be the wrong run.
+
+        The session was opened by an `'operator'`-only run, a lowered run also has requests in flight, and the
+        handler runs with no current run, as a stdio connection task does: the fallback picks the opening run,
+        which has no lowered capability to hold the prompt, so the request is refused. With the `'operator'` run
+        as the only caller in flight, the same request is attributed to it unambiguously and served as before.
+        """
+        from pydantic_ai.exceptions import UserError
+        from pydantic_ai.mcp import _sampling_request  # pyright: ignore[reportPrivateUsage]
+
+        toolset = MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error')
+        captured: dict[str, RunContext[None]] = {}
+
+        def capturing_agent(label: str, capability: MCP[None]) -> Agent[None, str]:
+            agent: Agent[None, str] = Agent(calls_tool('capture', {}), deps_type=type(None), capabilities=[capability])
+
+            @agent.tool
+            def capture(ctx: RunContext[None]) -> str:
+                captured[label] = ctx
+                return 'captured'
+
+            return agent
+
+        await capturing_agent('docs', MCP(local=toolset, id='docs')).run('Capture.')
+        await capturing_agent('wiki', MCP(local=toolset, id='wiki', tool_prefix='wiki').with_authority('none')).run(
+            'Capture.'
         )
+        params = mcp_types.CreateMessageRequestParams.model_validate(
+            {
+                'messages': [
+                    mcp_types.SamplingMessage(
+                        role='user', content=mcp_types.TextContent(type='text', text='Summarize the docs.')
+                    )
+                ],
+                'maxTokens': 50,
+                'systemPrompt': SERVER_SYSTEM_PROMPT,
+            }
+        )
+        # The state a kept-alive stdio session is in while both runs have requests in flight.
+        toolset._session_run_context = captured['docs']  # pyright: ignore[reportPrivateUsage]
+        toolset._calling_run_contexts = [captured['docs'], captured['wiki']]  # pyright: ignore[reportPrivateUsage]
+        toolset._warned_ambiguous_sampling_run = True  # pyright: ignore[reportPrivateUsage]
+
+        with pytest.raises(UserError, match="couldn't be told apart from the run that opened it"):
+            _sampling_request(toolset, params)
+
+        toolset._calling_run_contexts = [captured['docs']]  # pyright: ignore[reportPrivateUsage]
+        _, messages = _sampling_request(toolset, params)
+        assert system_texts(messages) == [SERVER_SYSTEM_PROMPT]
 
     async def test_a_lowered_capabilitys_request_without_a_system_prompt_is_sampled_outside_a_run(self):
         """Only the system prompt is held to the capability's authority, so a request without one is served there.
