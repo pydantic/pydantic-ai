@@ -2072,7 +2072,8 @@ async def test_tool_return_with_non_user_content_payload_golden() -> None:
     with pytest.raises(ValidationError):
         JSON_CODEC.load(earlier_call_tool_result, payload)
 
-    # A set is the documented exception: JSON turns it into a list, so it restores as a list, not a set.
+    # A set is one documented exception: JSON turns it into a list, so it restores as a list, not a set. Any value
+    # JSON can't represent as itself (a datetime, a Decimal, ...) restores in JSON's form instead.
     set_payload = JSON_CODEC.dump(
         CallToolResult, await wrap_tool_call_result(_async_value(ToolReturn('ok', content=cast(Any, {'a'}))))
     )

@@ -632,10 +632,11 @@ class _ToolReturnWithRawContent(_RecordsContentFiles, _CarriesSideEffects):
     # Emitted for a `ToolReturn` whose `content` can't be decoded as returned by the tool. Loading
     # `ToolReturn.content` validates each sequence item as `UserContent`, which would turn a dict shaped like a file
     # part into that part; this keeps invalid items and whole non-sequence values (a mapping, `bytes` or `bytearray`,
-    # a single item) in the shape the plain run sees: rejected, unless a tool-execution hook repairs it. A `set` is
-    # the exception, because JSON turns it into a list. Workers predating this variant — and workers with the variant
-    # but without the whole-content payload — can't decode it, so they can't replay or resume a run that recorded it;
-    # every other result keeps its existing shape.
+    # a single item) in the shape the plain run sees: rejected, unless a tool-execution hook repairs it. A value
+    # JSON can't represent as itself (a `set`, a `datetime`, a `Decimal`, ...) comes back in the form JSON gives
+    # it, so the durable run may accept what the plain run rejects. Workers predating this variant — and workers
+    # with the variant but without the whole-content payload — can't decode it, so they can't replay or resume a
+    # run that recorded it; every other result keeps its existing shape.
     _content_field: ClassVar[str] = 'result'
 
     result: _ToolReturnWithRawContentResult
