@@ -17,7 +17,8 @@ from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from pydantic_ai_harness.boxd_sandbox import BoxdSandbox, BoxdSandboxBackend
 
-from .conftest import LIVE_AUTO_SUSPEND_TIMEOUT
+from .._startup_spans import StartupSpanCases
+from .conftest import LIVE_AUTO_SUSPEND_TIMEOUT, delete_live_machine
 from .fake_boxd import FakeBoxd
 
 
@@ -27,7 +28,7 @@ async def _delete(backend: WorkspaceBackend) -> None:
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
-class TestFakeBoxdSandboxBackend(WorkspaceBackendSuite):
+class TestFakeBoxdSandboxBackend(WorkspaceBackendSuite, StartupSpanCases):
     @pytest.fixture
     def backend(self, fake_boxd: FakeBoxd, tmp_path: Path) -> BoxdSandboxBackend:
         # Resolved so the working directory `pwd -P` reports matches it on hosts whose temp
@@ -64,7 +65,7 @@ class TestLiveBoxdSandboxBackend(WorkspaceBackendSuite):  # pragma: lax no cover
         finally:
             try:
                 if backend.ref is not None:
-                    await BoxdSandbox().destroy(backend.ref)
+                    await delete_live_machine(backend.ref)
             finally:
                 await backend.aclose()
 
@@ -83,7 +84,7 @@ class TestLiveBoxdSandboxBackend(WorkspaceBackendSuite):  # pragma: lax no cover
         for backend in created:
             try:
                 if backend.ref is not None:
-                    await BoxdSandbox().destroy(backend.ref)
+                    await delete_live_machine(backend.ref)
             finally:
                 await backend.aclose()
 

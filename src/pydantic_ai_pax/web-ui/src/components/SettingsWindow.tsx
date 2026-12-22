@@ -4,6 +4,7 @@ import { McpSection } from './McpSection'
 import { MenuForm } from './MenuForm'
 import { PluginsPanel } from './PluginsPanel'
 import { BackIcon, BrainIcon, FileIcon, InfoIcon, KeyIcon, PuzzleIcon, ServerIcon, SlidersIcon } from './icons'
+import { useEscape } from '../hooks'
 
 interface Section {
   id: string
@@ -16,7 +17,7 @@ interface Section {
 /** The Settings window's sections, in the order its navigation lists them; each is `#settings/ID` in the address.
 
 `commands` are the bare commands whose declared menu opens the section, rather than a dialog of its own. */
-export const SECTIONS = [
+const SECTIONS = [
   {
     id: 'general',
     label: 'General',
@@ -42,7 +43,7 @@ export const SECTIONS = [
     id: 'keys',
     label: 'Keys & accounts',
     icon: KeyIcon,
-    hint: 'Saved API keys and signed-in accounts, as /keys and /accounts manage them. Secrets never leave CLAI.',
+    hint: 'Saved API keys and signed-in accounts, as /keys and /accounts manage them. Secrets never leave Pax.',
     commands: ['keys', 'login', 'accounts'],
   },
   {
@@ -56,14 +57,14 @@ export const SECTIONS = [
     id: 'system-prompt',
     label: 'System prompt',
     icon: FileIcon,
-    hint: "Your own instructions, sent after CLAI's, and the full prompt the model last received.",
-    commands: ['system_prompt'],
+    hint: "Your own instructions, sent after Pax's, and the full prompt the model last received.",
+    commands: ['system-prompt'],
   },
   {
     id: 'about',
     label: 'About',
     icon: InfoIcon,
-    hint: 'The CLAI running now, and the channel /update installs from.',
+    hint: 'The Pax running now, and the channel /update installs from.',
     commands: ['update'],
   },
 ] as const satisfies readonly Section[]
@@ -92,22 +93,7 @@ export function linkedSection(hash: string): SettingsSection | null {
   return SECTIONS.find((section) => section.id === found[1])?.id ?? SECTIONS[0].id
 }
 
-/** Esc closes, except for an open dialog, which backs out of itself, and a field, which undoes its edit first. */
-export function useEscape(onClose: () => void) {
-  useEffect(() => {
-    const close = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || document.querySelector('.dialog-overlay')) return
-      if ((event.target as HTMLElement).closest('input, textarea, select')) return
-      // Capture phase, before the page's own Esc handler can interrupt a turn.
-      event.preventDefault()
-      onClose()
-    }
-    window.addEventListener('keydown', close, true)
-    return () => window.removeEventListener('keydown', close, true)
-  }, [onClose])
-}
-
-/** CLAI's settings in one window, as the Codex desktop app shows its own: sections on the left, one shown beside. */
+/** Pax's settings in one window, as the Codex desktop app shows its own: sections on the left, one shown beside. */
 export function SettingsWindow({
   section,
   onSection,
@@ -137,7 +123,8 @@ export function SettingsWindow({
   overlay: ReactNode
 }) {
   const window_ = useRef<HTMLDivElement>(null)
-  useEscape(onClose)
+  // Not over an open dialog, which backs out of itself, nor a field, which undoes its edit first.
+  useEscape(onClose, { underDialogs: true, underFields: true })
   useEffect(() => window_.current?.focus(), [])
   const shown = SECTIONS.find((entry) => entry.id === section) ?? SECTIONS[0]
   return (
@@ -216,7 +203,7 @@ export function SettingsWindow({
           {section === 'system-prompt' && (
             <div className="settings-card">
               <MenuForm
-                target={{ kind: 'commands', name: 'system_prompt' }}
+                target={{ kind: 'commands', name: 'system-prompt' }}
                 version={settingsVersion}
                 onError={onError}
                 onNotice={onNotice}
@@ -225,7 +212,7 @@ export function SettingsWindow({
           )}
           {section === 'about' && updated && (
             <p className="settings-updated">
-              Updated CLAI from {updated.from} to {updated.to}.
+              Updated Pax from {updated.from} to {updated.to}.
             </p>
           )}
           {section === 'about' && (

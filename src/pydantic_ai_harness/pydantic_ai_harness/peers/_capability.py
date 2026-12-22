@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Self, overload
 from weakref import ReferenceType, WeakKeyDictionary, ref
 
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler, on_event
-from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import EnqueuedMessagesEvent, ModelResponse
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -23,6 +22,7 @@ if TYPE_CHECKING:
     from pydantic_ai import AgentRunResult
     from pydantic_ai._instructions import AgentInstructions
     from pydantic_ai.agent import AbstractAgent
+    from pydantic_ai.durable_exec import DurabilityEngineSpec
     from pydantic_ai.models import ModelRequestContext
 
 _INSTRUCTIONS = (
@@ -124,18 +124,12 @@ class Peers(AbstractCapability[AgentDepsT]):
         """Not spec-serializable: the capability holds a live network and inbox."""
         return None
 
-    def for_agent(self, agent: AbstractAgent[AgentDepsT, object]) -> AbstractCapability[AgentDepsT]:
-        """Join an `InMemoryPeerNetwork` as this agent, and reject durable execution.
+    def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
+        """Refuse every durable engine: it records neither inbox reads nor sends, so a replay could diverge."""
+        return 'inbox reads and peer sends are not recorded, so a replay could deliver different messages'
 
-        The engine records neither inbox reads nor sends, so a replay could diverge.
-        """
-        siblings: list[AbstractCapability[AgentDepsT]] = []
-        agent.root_capability.apply(siblings.append)
-        if any(isinstance(sibling, BaseDurabilityCapability) for sibling in siblings):
-            raise UserError(
-                'Peers does not support durable execution: inbox reads and peer sends are not recorded, '
-                'so a replay could deliver different messages.'
-            )
+    def for_agent(self, agent: AbstractAgent[AgentDepsT, object]) -> AbstractCapability[AgentDepsT]:
+        """Join an `InMemoryPeerNetwork` as this agent."""
         network = self.network
         if not isinstance(network, InMemoryPeerNetwork):
             if self.handle is not None:
@@ -223,7 +217,7 @@ class Peers(AbstractCapability[AgentDepsT]):
 
 class _PeerTools(FunctionToolset[AgentDepsT]):
     def __init__(self, capability: Peers[AgentDepsT], network: PeerConnection) -> None:
-        super().__init__()
+        super().__init__(id=capability.id)
         self.capability = capability
         self.network = network
         self._sent: set[tuple[str, str]] = set()

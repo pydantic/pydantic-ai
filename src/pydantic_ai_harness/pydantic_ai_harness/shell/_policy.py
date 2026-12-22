@@ -14,6 +14,7 @@ from pydantic_ai_harness._workspace import raise_tool_failure
 
 _P = ParamSpec('_P')
 _ToolsetT = TypeVar('_ToolsetT')
+_ReturnT = TypeVar('_ReturnT')
 
 # Spawning a command fails with a bare `OSError` for causes that have no
 # dedicated subclass, and with `FileNotFoundError`/`NotADirectoryError` for
@@ -74,8 +75,8 @@ async def run_model_command(
 
 
 def recoverable(
-    func: Callable[Concatenate[_ToolsetT, _P], Awaitable[str]],
-) -> Callable[Concatenate[_ToolsetT, _P], Awaitable[str]]:
+    func: Callable[Concatenate[_ToolsetT, _P], Awaitable[_ReturnT]],
+) -> Callable[Concatenate[_ToolsetT, _P], Awaitable[_ReturnT]]:
     """Convert model-correctable errors into `ModelRetry`, and workspace refusals into `ToolFailed`.
 
     pyai only feeds `ModelRetry` back to the model as a retry prompt; any other
@@ -89,7 +90,7 @@ def recoverable(
     """
 
     @functools.wraps(func)
-    async def wrapper(self: _ToolsetT, *args: _P.args, **kwargs: _P.kwargs) -> str:
+    async def wrapper(self: _ToolsetT, *args: _P.args, **kwargs: _P.kwargs) -> _ReturnT:
         try:
             return await func(self, *args, **kwargs)
         # Before `PermissionError` and `OSError`: `WorkspaceReadOnlyError` is a `PermissionError`

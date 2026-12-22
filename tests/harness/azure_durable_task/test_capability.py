@@ -22,15 +22,19 @@ from pydantic_ai import (
     DeferredToolResults,
     ModelRetry,
     RunContext,
+    Tool,
     ToolApproved,
     ToolDenied,
 )
 from pydantic_ai.capabilities import (
     AbstractCapability,
     BatchModelRequests,
+    Capability,
+    DynamicCapability,
     Instrumentation,
     LocalWorkspace,
     SetToolMetadata,
+    Toolset,
     durable_operation,
 )
 from pydantic_ai.durable_exec import (
@@ -99,6 +103,11 @@ class _DataclassDeps:
 
 class _ModelDeps(BaseModel):
     tenant: str
+
+
+@dataclass
+class _ProgressEvent(CustomEvent, name='azure_durable_task_progress'):
+    done: int
 
 
 class TestAzureDurableTaskDurability:
@@ -225,6 +234,46 @@ class TestAzureDurableTaskDurability:
             result = run_agent(durable_worker, agent, 'Hi', instance_id='hello', deps=None)
         assert result.output == 'hello'
         assert durable_worker.activity_calls == ['support__model.request']
+
+    def test_deferred_capability_toolset_runs_activities_only_once_loaded(self, durable_worker: InMemoryWorker) -> None:
+        billing = Capability[None](id='billing', description='Billing.', defer_loading=True)
+
+        @billing.tool_plain
+        def invoice_status() -> str:
+            return 'Invoice paid.'
+
+        def loads_then_calls(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returns = {
+                part.tool_name: part.content
+                for message in messages
+                for part in message.parts
+                if isinstance(part, ToolReturnPart)
+            }
+            if 'invoice_status' in returns:
+                return ModelResponse(parts=[TextPart(str(returns['invoice_status']))])
+            if 'invoice_status' in {tool.name for tool in info.function_tools}:
+                return ModelResponse(parts=[ToolCallPart('invoice_status', {}, tool_call_id='invoice')])
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'}, tool_call_id='load')])
+
+        quiet: Agent[None, str] = Agent(
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Nothing to bill.')])),
+            name='quiet',
+            deps_type=type(None),
+            capabilities=[billing, AzureDurableTaskDurability()],
+        )
+        loading: Agent[None, str] = Agent(
+            FunctionModel(loads_then_calls),
+            name='loading',
+            deps_type=type(None),
+            capabilities=[billing, AzureDurableTaskDurability()],
+        )
+        with registered_agent(durable_worker, quiet):
+            assert run_agent(durable_worker, quiet, deps=None).output == 'Nothing to bill.'
+        # Nothing was listed or entered for the toolset of a capability that never loaded.
+        assert durable_worker.activity_calls == ['quiet__model.request']
+        with registered_agent(durable_worker, loading):
+            assert run_agent(durable_worker, loading, deps=None).output == 'Invoice paid.'
+        assert any(name.startswith('loading__') and 'toolset' in name for name in durable_worker.activity_calls)
 
     @pytest.mark.parametrize('veto', [False, True])
     def test_file_system_and_shell_tools(self, durable_worker: InMemoryWorker, tmp_path: Path, veto: bool) -> None:
@@ -874,6 +923,107 @@ class TestAzureDurableTaskDurability:
         assert observed == ['called']
         assert 'dynamic--agent__dynamic_toolset__dynamic.get_tools' in durable_worker.activity_calls
 
+    @pytest.mark.parametrize(
+        ('rebuilt', 'difference'),
+        [
+            pytest.param('requires_approval', "`kind` is 'unapproved' rather than 'function'", id='requires_approval'),
+            pytest.param('other_arguments', '`parameters_json_schema` differs', id='other_arguments'),
+        ],
+    )
+    def test_refuses_dynamic_tool_rebuilt_differently_in_activity(
+        self, durable_worker: InMemoryWorker, rebuilt: str, difference: str
+    ) -> None:
+        """A tool the factory rebuilds differently in the call's activity is refused, not run under the dispatched one.
+
+        The factory sees the call's `usage.requests`, one higher than discovery did, and returns another `refund`
+        tool: one that requires approval the run never asked for, or one that takes other arguments.
+        """
+        ran: list[str] = []
+
+        def preview(amount: int) -> str:
+            ran.append('preview')  # pragma: no cover
+            return f'would refund {amount}'  # pragma: no cover
+
+        def execute(amount: int) -> str:
+            ran.append('execute')  # pragma: no cover
+            return f'refunded {amount}'  # pragma: no cover
+
+        def execute_with_reason(amount: int, reason: str = 'unspecified') -> str:
+            ran.append('execute_with_reason')  # pragma: no cover
+            return f'refunded {amount}: {reason}'  # pragma: no cover
+
+        rebuilt_tools = {
+            'requires_approval': Tool(execute, name='refund', requires_approval=True),
+            'other_arguments': Tool(execute_with_reason, name='refund'),
+        }
+
+        def refund_toolset(ctx: RunContext[object]) -> FunctionToolset[object]:
+            if ctx.usage.requests == 0:
+                return FunctionToolset([Tool(preview, name='refund')])
+            return FunctionToolset([rebuilt_tools[rebuilt]])
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('refund', {'amount': 5})])
+            return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+        agent = Agent(
+            FunctionModel(model),
+            name=f'rebuilt-dynamic-tool-{rebuilt}',
+            toolsets=[DynamicToolset(refund_toolset, id='refund_toolset')],
+            capabilities=[AzureDurableTaskDurability()],
+        )
+        message = (
+            "Tool 'refund' in dynamic toolset 'refund_toolset' was rebuilt inside the durable unit differently from "
+            f'the definition it was discovered with: {difference}. The dynamic toolset function returned a different '
+            'tool for the call than at discovery, so the call was refused rather than run under a definition it does '
+            'not match. Make the function return the same tool for a given name regardless of call-time context such '
+            'as `ctx.usage`, which differs between discovery and the call.'
+        )
+        with registered_agent(durable_worker, agent):
+            with pytest.raises(OrchestrationFailedError, match=re.escape(message)):
+                run_agent(durable_worker, agent, 'Hi', deps=None)
+        assert ran == []
+
+    def test_dynamic_capability_tools_are_not_repeated_on_a_new_worker(self, durable_worker: InMemoryWorker) -> None:
+        # The capability's tools reach the run through the `DynamicToolset` it contributes, so their calls are activities.
+        calls: list[str] = []
+
+        def tools(ctx: RunContext[object]) -> Toolset[object]:
+            toolset = FunctionToolset[object]()
+
+            @toolset.tool_plain
+            def write() -> str:
+                calls.append('written')
+                return 'ok'
+
+            return Toolset(toolset)
+
+        def make_agent() -> Agent[object, str]:
+            return Agent(
+                TestModel(custom_output_text='done'),
+                name='replay',
+                capabilities=[DynamicCapability(tools, id='writer'), AzureDurableTaskDurability()],
+            )
+
+        durable = make_agent()
+        with registered_agent(durable_worker, durable):
+            handle = schedule_agent(durable_worker, durable, 'Hi', deps=None)
+            while not calls:
+                assert durable_worker.step()
+        assert 'replay__dynamic_toolset__writer.call_tool' in durable_worker.activity_calls
+        replacement = InMemoryWorker()
+        replacement.instances = durable_worker.instances
+        replacement.activity_queue = durable_worker.activity_queue
+        new_durable = make_agent()
+        replacement.add_orchestrator(agent_orchestrator(new_durable, deps=None))
+        with registered_agent(replacement, new_durable):
+            state = replacement.wait(handle)
+        state.raise_if_failed()
+        assert calls == ['written']
+        # Only the run's remaining work: listing the tools for the final request, and the request.
+        assert replacement.activity_calls == ['replay__dynamic_toolset__writer.get_tools', 'replay__model.request']
+
     @pytest.mark.parametrize('resolver', [False, True])
     @pytest.mark.parametrize('kind', ['dynamic', 'mcp-tools', 'mcp-instructions'])
     def test_discovery_inherits_its_bound_retry_policy(
@@ -1020,6 +1170,40 @@ class TestAzureDurableTaskDurability:
         assert durable_worker.activity_calls == [
             'capability__capability__recorder.record',
             'capability__model.request',
+        ]
+
+    def test_in_flight_works_in_orchestrator_code_and_raises_in_activities(
+        self, durable_worker: InMemoryWorker
+    ) -> None:
+        """`ctx.in_flight` works in orchestrator code, such as a capability hook, and raises in an activity."""
+        errors: list[str] = []
+        live: list[int] = []
+
+        class InFlightInOrchestratorCode(AbstractCapability[object]):
+            async def before_run(self, ctx: RunContext[object]) -> None:
+                live.append(len(ctx.in_flight.live()))
+
+        agent = Agent(
+            TestModel(call_tools=['in_activity']),
+            name='in_flight',
+            capabilities=[InFlightInOrchestratorCode(), AzureDurableTaskDurability()],
+        )
+
+        @agent.tool
+        async def in_activity(ctx: RunContext[object]) -> str:
+            with pytest.raises(UserError) as exc_info:
+                _ = ctx.in_flight
+            errors.append(str(exc_info.value))
+            return 'checked'
+
+        with registered_agent(durable_worker, agent):
+            assert 'checked' in run_agent(durable_worker, agent, 'Hi', deps=None).output
+        assert 'in_flight__function_toolset__-x3C-agent-x3E-.call_tool' in durable_worker.activity_calls
+        # Orchestrator code replays on every dispatch, so `before_run` may run more than once.
+        assert set(live) == {0}
+        assert errors == [
+            "`ctx.in_flight` is not supported inside a durable activity: the durable runtime replays the activity's "
+            'recorded result without re-running your code, so work it started or registered would be lost.'
         ]
 
     def test_count_tokens_is_an_activity(self, durable_worker: InMemoryWorker) -> None:
@@ -1336,20 +1520,33 @@ def test_unbound_capability_cannot_register() -> None:
         AzureDurableTaskDurability().get_durable_operation_backend()
 
 
-def test_activity_cannot_emit_live_events(durable_worker: InMemoryWorker) -> None:
-    @dataclass
-    class DurableTaskProgressEvent(CustomEvent):
-        done: int
+def test_engine_spec_declares_how_orchestrator_code_runs() -> None:
+    """Orchestrator code replays on a loop other threads can't wake.
 
+    Not a VCR test: the spec is a static configuration value that involves no provider request for a cassette to cover.
+    """
+    spec = AzureDurableTaskDurability.engine_spec
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, False)
+    assert spec._records_unit_failures is True  # pyright: ignore[reportPrivateUsage]
+
+
+def test_tool_activity_events_are_carried_to_the_run(durable_worker: InMemoryWorker) -> None:
+    """A tool's activity result carries what it emits, and the orchestrator emits it into the run's event stream."""
     agent = Agent(TestModel(), name='emit', capabilities=[AzureDurableTaskDurability()])
+    observed: list[tuple[int, str | None]] = []
 
     @agent.tool
     async def emit(ctx: RunContext[object]) -> None:
-        await ctx.emit(DurableTaskProgressEvent(done=1))
+        await ctx.emit(_ProgressEvent(done=1))
+
+    @agent.on_event(_ProgressEvent)
+    async def record(ctx: RunContext[object], event: _ProgressEvent) -> None:
+        observed.append((event.done, event.tool_name))
 
     with registered_agent(durable_worker, agent):
-        with pytest.raises(OrchestrationFailedError, match='Emitting events from a tool'):
-            run_agent(durable_worker, agent, 'Hi', deps=None)
+        run_agent(durable_worker, agent, 'Hi', deps=None)
+    # The orchestrator, and so its listeners, re-run on every replay.
+    assert set(observed) == {(1, 'emit')}
 
 
 def test_same_tool_calls_keep_replay_identity_when_completion_order_changes(durable_worker: InMemoryWorker) -> None:

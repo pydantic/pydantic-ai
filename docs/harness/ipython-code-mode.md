@@ -12,7 +12,14 @@ description: "Let a local Pydantic AI agent run Python and call its tools from a
 !!! warning "Not a sandbox: do not serve it from a webserver"
     Model-written code runs as a full Python process with the permissions of the user running the agent: it can read and write files, reach the network, read environment variables and credentials, and start processes. Do not run `IPythonCodeMode` in a webserver, or anywhere it handles untrusted input such as user prompts, documents, or web pages, unless the whole agent runs inside a sandbox (a container or VM with only the access it needs). For production and web-facing agents, use the Monty-based [Code Mode](code-mode.md).
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
+The kernel always runs on this machine. A run whose workspace is not this machine's own writable folder is refused with [UserError][pydantic_ai.exceptions.UserError] before any code runs, until the kernel can run through the workspace. Use `IPythonCodeMode` with a local or windows, writable workspace (`LocalWorkspace`, or `WindowsWorkspace` on Windows) or no workspace at all, and [Code Mode](code-mode.md) where the workspace is not this machine's own folder.
+
+Refused, with the reason named:
+
+- another provider's workspace (not local or windows: container, VM, remote sandbox), bubblewrap-wrapped, attached with no ref, read-only, an explicit [UnavailableWorkspace][pydantic_ai.workspaces.UnavailableWorkspace], or a workspace that reports no environment;
+- a realtime session whose agent has a workspace capability or runs under `override(workspace=...)`, since realtime sessions do not support workspaces yet.
+
+Not detected: a custom wrapper of your own that confines commands over a local workspace; a backend of your own whose ref names the provider `local` or `windows` but runs elsewhere; a run or realtime session continuing a history that names a sandbox workspace, with no workspace capability or override.
 
 ```mermaid
 flowchart TB
@@ -93,7 +100,7 @@ growth
 
 ## Selecting tools
 
-The `tools` field takes the same [`ToolSelector`](../api/tools.md) as Code Mode: `'all'` (the default), a list of tool names, a `(ctx, tool_def)` predicate, or a metadata dictionary. Tools that don't match stay visible to the model as regular tool calls. Framework control tools such as `search_tools`, tools that tool search hasn't revealed yet, native fallbacks, and other code-execution tools such as `Shell`'s `run_command` stay native whatever the selector says.
+The `tools` field takes the same [`ToolSelector`](../api/tools.md) as Code Mode: `'all'` (the default), a list of tool names, a `(ctx, tool_def)` predicate, or a metadata dictionary. Tools that don't match stay visible to the model as regular tool calls. Tools annotated [`model_facing=True`](../tools.md#behavior-annotations) (such as `search_tools`, `load_capability`, and `ComputerUse`'s `computer`, whose results the model has to see itself), tools that tool search hasn't revealed yet, native fallbacks, other code-execution tools such as `Shell`'s `run_command`, and tools whose metadata sets `NATIVE_IN_CODE_MODE` (from `pydantic_ai_harness`), such as `Shell`'s `check_command` and `stop_command`, stay native whatever the selector says. So does every tool of a capability class listed in `native_capabilities`, also behind a wrapper such as `PrefixTools`: `IPythonCodeMode(native_capabilities=[FileSystem])` keeps all of `FileSystem`'s tools native without naming them. So do tools whose definition was written below `'operator'` (`description_authority`), such as a lowered [`MCP`](../capabilities/mcp.md#lowering-an-untrusted-server) server's, which the agent offers through their gate tool with the catalog as data. A gate call runs the tool through every wrapper toolset, as a native call does, so a wrapper outside IPython Code Mode, such as an approval wrapper, handles it.
 
 ```python
 from pydantic_ai_harness import IPythonCodeMode
@@ -108,12 +115,13 @@ Tool names that aren't Python identifiers are renamed for the kernel: an MCP too
 Tools are defined in the kernel as synchronous functions with keyword-only parameters, and listed with their signatures in `run_code`'s description. Each call goes back to the agent over the kernel's Jupyter stdin channel and runs through Pydantic AI like a direct tool call: arguments are validated, capability hooks run, and approval or deferral handlers apply. Calls run one at a time; the kernel waits for each result.
 
 - A call that fails raises `ToolCallError` in the kernel, with the tool's error message. Code can catch it.
+- A call a tool guardrail blocks with `ToolBlocked` ends the run with it once the cell stops, even if the code catches the `ToolCallError`, which carries only a short message. Any further call the cell makes fails.
 - A sandboxed tool can't take the name of a Python builtin such as `list`, `open` or `print`: it would be defined in the kernel namespace ahead of the builtin, so the model's own `open(...)` would call the tool. `IPythonCodeMode` raises `UserError` for such a name, as `CodeMode` does. Rename the tool, or give a toolset whose names you don't control a prefix with `toolset.prefixed(...)`.
 - `max_tool_calls` (default 100) bounds the calls one `run_code` call makes. A call past it raises `ToolCallError`.
 - Nested calls count toward the run's [`tool_calls_limit`](../agent.md#usage-limits), together with the `run_code` call. A call that would exceed it ends the run with [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded].
 - When a tool returns a [`ToolReturn`](../tools-advanced.md#advanced-tool-returns), the code gets its `return_value`. Its `content` is sent to the model alongside the `run_code` result, in call order.
 
-The `run_code` return carries every nested call in its metadata, under `tool_calls` and `tool_returns`, in the same shape as Code Mode.
+The `run_code` return carries every nested call in its metadata, under `tool_calls` and `tool_returns`, in the same shape as Code Mode. Once compaction clears a `run_code` result, each of its `tool_returns` entries keeps its keys but its content becomes `[cleared with the enclosing result]`.
 
 ## Return values
 
@@ -128,7 +136,7 @@ The last expression of the code is returned without a `print()`, following Code 
 | Displayed images | A list: the printed text if any, the images, then the result if any |
 | Printed output and an image result | A list: the printed text, then the image |
 
-Printed output combines `stdout`, `stderr`, and the text of non-image displays, in order. It is capped at 10 MiB per call; the rest is dropped and the output says how much.
+Printed output combines `stdout`, `stderr`, and the text of non-image displays, in order. Together with the last expression and any traceback, it is capped at 10,485,760 characters per call. Images are capped at 16 per call and 10 MiB in total. What doesn't fit is dropped, and the output says how much. A long traceback keeps its end, at least 2,000 characters, so the exception message is usually there.
 
 ## Errors, timeouts, and restarts
 
@@ -142,7 +150,7 @@ The model can pass `restart: true` with its code to restart the kernel and clear
 
 ## The kernel
 
-Each agent run starts its own kernel when the model first calls `run_code`, and shuts it down when the run ends. A run that never calls `run_code` starts no kernel. The kernel is a separate `ipykernel` process, launched from the `python3` kernelspec with the agent's own Python interpreter, so the code can import whatever the agent's environment has installed. The agent talks to it over Unix sockets in the temp directory. Windows has no such transport, so there the kernel listens on local TCP ports without transport encryption, and other users of the same machine can connect to them and read the code and its output.
+Each agent run starts its own kernel when the model first calls `run_code`, and shuts it down when the run ends. A run that never calls `run_code` starts no kernel. The kernel is a separate `ipykernel` process, launched from the `python3` kernelspec with the agent's own Python interpreter, so the code can import whatever the agent's environment has installed. The agent talks to it over Unix sockets in a private temporary directory that only the user running the agent can access. Windows has no such transport, so there the kernel listens on local TCP ports without transport encryption, and other users of the same machine can connect to them and read the code and its output.
 
 ### Keep the kernel across runs
 
@@ -167,6 +175,7 @@ A shared kernel runs one cell at a time, so runs that use it wait for each other
 
 - `kernel_name`: the Jupyter kernelspec to launch, for code that should run in a different Python environment. It must be an IPython kernel.
 - `cwd`: the kernel's working directory; unset, it inherits the agent process's.
+- `env`: the kernel process's complete environment, replacing the agent process's; start from `os.environ` to add or remove variables. Unset, it inherits the agent process's.
 - `startup_timeout`: seconds to wait for a new kernel to answer (default 60).
 
 ## What carries over from Code Mode
@@ -174,11 +183,13 @@ A shared kernel runs one cell at a time, so runs that use it wait for each other
 `IPythonCodeMode` takes Code Mode's `tools`, `max_retries`, and `max_tool_calls`, uses the same return shapes and `restart` argument, and records nested calls the same way. Code Mode features that rely on Monty are not available:
 
 - **Eager and speculative execution**: not supported. Both run code while the model is still streaming it, which needs a sandbox that can be stopped at any point.
-- **Durable execution**: not supported. A kernel's state can't be replayed, so a run under Temporal, DBOS, or Prefect durability fails with `UserError` before any code runs.
+- **Durable execution**: not supported. A kernel's state can't be replayed, so building an agent with a durability capability, such as `TemporalDurability`, or wrapping it in a deprecated wrapper agent such as `TemporalAgent`, raises `UserError`, and so does adding `IPythonCodeMode` to a run inside a durable workflow or flow. Used without the capability, `IPythonCodeModeToolset` raises `UserError` when a run inside a durable workflow or flow starts.
 - **`dynamic_catalog`**: not supported. Tool signatures stay in `run_code`'s description, which changes when the toolset does.
 - **`mount`, `os_access`, `resource_limits`**: not needed. The kernel has the host's filesystem, environment, and clock, and `timeout` is its one execution limit.
 
-## Observability
+Deferred like Code Mode, with `IPythonCodeMode(id='code', defer_loading=True)`, its wrapper is skipped until the model loads it: the agent's tools are offered and called directly, and move behind `run_code` on the request after the load. See [Wrapper toolsets](../capabilities/on-demand.md#wrapper-toolsets). While `IPythonCodeMode` is part of the agent, loaded or deferred, no tool is recorded as [no longer available](../tools-advanced.md#mid-run-tool-removals): a tool it moved leaves the tools the model is sent without leaving the run, so a call to a tool that really left is refused as an unknown tool.
+
+## Telemetry
 
 `IPythonCodeMode` emits no spans of its own. Core's [instrumentation](../logfire.md) already records the `run_code` call and each tool call made from the kernel, and kernel restarts, timeouts, and crashes are reported to the model in the `run_code` retry, which the `run_code` span records.
 

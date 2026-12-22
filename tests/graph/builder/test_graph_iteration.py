@@ -6,12 +6,15 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 
+import anyio
+import anyio.lowlevel
 import pytest
 
 from pydantic_graph import GraphBuilder, StepContext
 from pydantic_graph.graph_builder import EndMarker, GraphTask, GraphTaskRequest
 from pydantic_graph.id_types import NodeID
 from pydantic_graph.join import reduce_list_append
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 
 @dataclass
@@ -20,7 +23,10 @@ class IterState:
 
 
 async def test_iter_basic():
-    """Test basic iteration over graph execution."""
+    """Test basic iteration over graph execution.
+
+    Reaching the end node with no other task still running does not cancel the caller's code inside `graph.iter()`.
+    """
     g = GraphBuilder(state_type=IterState, output_type=int)
 
     @g.step
@@ -42,10 +48,16 @@ async def test_iter_basic():
     state = IterState()
 
     events: list[Any] = []
+    resumed_after_end = False
     async with graph.iter(state=state) as run:
         async for event in run:
             events.append(event)
+        # A clean end must not cancel the caller's code inside the run, so this checkpoint returns. The flag is
+        # asserted after the exit, so the test fails whether a cancellation escapes the run or the exit absorbs it.
+        await anyio.lowlevel.checkpoint()
+        resumed_after_end = True
 
+    assert resumed_after_end
     assert len(events) > 0
     last_event = events[-1]
     assert isinstance(last_event, EndMarker)
@@ -631,10 +643,15 @@ async def test_iter_error_caught_without_override_re_raises_on_continue():
 
 @pytest.mark.parametrize('yield_first', [False, True], ids=['before-first-yield', 'after-first-yield'])
 @pytest.mark.parametrize('use_next', [False, True], ids=['async-for', 'next'])
-async def test_stream_node_error_surfaces_in_context(yield_first: bool, use_next: bool):
+@pytest.mark.parametrize(
+    'error_type',
+    [RuntimeError, anyio.BrokenResourceError, anyio.ClosedResourceError],
+    ids=['RuntimeError', 'BrokenResourceError', 'ClosedResourceError'],
+)
+async def test_stream_node_error_surfaces_in_context(yield_first: bool, use_next: bool, error_type: type[Exception]):
     """Stream errors reach the caller inside the graph context, before or after yielding."""
     g = GraphBuilder(output_type=list[int])
-    error = RuntimeError('stream node failed')
+    error = error_type('stream node failed')
 
     @g.stream()
     async def stream_fail(ctx: StepContext[None, None, None]) -> AsyncIterator[int]:
@@ -650,15 +667,17 @@ async def test_stream_node_error_surfaces_in_context(yield_first: bool, use_next
     )
     graph = g.build()
 
-    async with graph.iter() as run:
-        with pytest.raises(RuntimeError, match='stream node failed') as exc_info:
-            if use_next:
-                while True:
-                    await run.next()
-            else:
-                async for _event in run:
-                    pass
-        assert exc_info.value is error
+    # Bound the run so a swallowed stream error fails instead of hanging the test.
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with graph.iter() as run:
+            with pytest.raises(error_type, match='stream node failed') as exc_info:
+                if use_next:
+                    while True:
+                        await run.next()
+                else:
+                    async for _event in run:
+                        pass
+            assert exc_info.value is error
 
 
 async def test_stream_node_error_recoverable_via_override_next():

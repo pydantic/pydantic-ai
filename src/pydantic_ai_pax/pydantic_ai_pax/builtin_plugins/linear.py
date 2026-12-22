@@ -18,23 +18,20 @@ from functools import partial
 from typing import Generic, Literal
 
 from anyio import to_thread
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.linear import Linear
+from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
+from pydantic_ai_pax.builtin_plugins.settings_rows import choose_sign_in, read_only_row, server_instructions_row
 from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, forget_connection, load_keys, save_key_connection
-from pydantic_ai_pax.config.credential_store import load_codex_credentials
+from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.plugins.keys import choose_key
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import sign_in_command, sign_in_now, warn_if_signed_out
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability
-from pydantic_ai_pax.ui.menus.field_menu import shown
-from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
+from pydantic_ai_pax.plugins.sign_in import sign_in_command, warn_if_signed_out
 
 KEY_NAME = 'LINEAR_API_KEY'
 """The `/keys` label a new Linear key is saved under, and the one used until the menu picks another."""
@@ -73,19 +70,35 @@ class LinearSettings(BaseModel):
     include_instructions: bool = Field(default=True, description="Pass the server's own instructions to the agent.")
 
 
-class _Connection(BaseModel):
-    """The saved choice: a key name, in the shape `api_keys.key_users` reads."""
-
-    token: KeyReference
+_READ_ONLY = read_only_row(
+    LinearSettings.model_fields['read_only'].description or '', label='Access', labels=('Read-only', 'Read and write')
+)
+_INSTRUCTIONS = server_instructions_row(
+    LinearSettings.model_fields['include_instructions'].description or '', labels=('Include', 'Leave out')
+)
+_KEY_SLOT = builtin_key_slot(
+    ACCOUNT, default_name=KEY_NAME, service='Linear', setup=f'Choose again with {_RECONFIGURE}.'
+)
 
 
 class LinearPlugin(Plugin[LinearSettings, DepsT]):
     """`Linear` and its settings menu; a missing key is reported on load and fails each run until one is chosen."""
 
+    credentials = (_KEY_SLOT, sign_in(read_only=True))
+
+    def __init__(self, host: PluginHost[DepsT], settings: LinearSettings) -> None:
+        super().__init__(host, settings)
+        # The browser sign-in's `Linear`, or nothing until one is stored. Checked per run, so no reload is needed.
+        self.for_run = sign_in(settings.read_only).for_run(
+            lambda client: Linear[DepsT](
+                defer_loading=True, client=client, include_instructions=self.settings.include_instructions
+            )
+        )
+
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings
         if settings.auth == 'oauth':
-            return (WorkspacelessCapability[DepsT](self.for_run),)
+            return (self.for_run,)
 
         def token(ctx: RunContext[DepsT]) -> str:
             return saved_key()(ctx)
@@ -100,19 +113,17 @@ class LinearPlugin(Plugin[LinearSettings, DepsT]):
         )
 
     def get_commands(self) -> Sequence[Command]:
-        if self.settings.auth != 'oauth':
-            return ()
-        return (sign_in_command('linear', sign_in(self.settings.read_only)),)
-
-    async def for_run(self, ctx: RunContext[DepsT]) -> Linear[DepsT] | None:
-        """The browser sign-in's `Linear`, or nothing until one is stored. Checked per run, so no reload is needed."""
-        method = sign_in(self.settings.read_only)
-        if not await to_thread.run_sync(method.signed_in, abandon_on_cancel=True):
-            return None
-        # A new client per run: FastMCP keeps tokens in memory once connected, so `/linear logout` would
-        # otherwise leave this session signed in.
-        return Linear[DepsT](
-            defer_loading=True, client=method.client(), include_instructions=self.settings.include_instructions
+        settings = self.settings
+        if settings.auth == 'oauth':
+            return (sign_in_command('linear', sign_in(settings.read_only)),)
+        return (
+            Command.subcommands(
+                'linear',
+                f'Show which /keys entry Linear uses (/linear status); sign-in and key: {_RECONFIGURE}.',
+                {'status': lambda: to_thread.run_sync(_key_status, abandon_on_cancel=True)},
+                default='status',
+                during_turn=True,
+            ),
         )
 
     def settings_menu(self) -> SettingsMenu:
@@ -133,19 +144,18 @@ class LinearPlugin(Plugin[LinearSettings, DepsT]):
         try:
             await to_thread.run_sync(lambda: saved_key()(None))
         except UserError as exc:
-            self.host.console.print(f'Linear: {exc}', style=theme.color(theme.WARNING), markup=False)
+            self.host.warn(f'Linear: {exc}')
 
 
-class _Settings(Generic[DepsT]):
+class _Settings(ModelFieldSource[LinearSettings], Generic[DepsT]):
     """The rows of the Linear settings menu; a `plugins.menus.FieldSource`."""
 
     title = 'Linear settings'
 
     def __init__(self, host: PluginHost[DepsT]) -> None:
-        self._host = host
+        super().__init__(host, LinearSettings, title=self.title)
 
     def rows(self) -> list[FieldRow]:
-        saved = self._saved()
         rows = [
             FieldRow(
                 key='auth',
@@ -157,7 +167,7 @@ class _Settings(Generic[DepsT]):
                 allow_custom=False,
             )
         ]
-        if saved.auth == 'api_key':
+        if self.settings.auth == 'api_key':
             rows.append(
                 FieldRow(
                     key='api_key',
@@ -170,49 +180,22 @@ class _Settings(Generic[DepsT]):
                     note=self._key_note(),
                 )
             )
-        rows += [
-            FieldRow(
-                key='read_only',
-                label='Access',
-                description=LinearSettings.model_fields['read_only'].description or '',
-                default='true',
-                choices=('true', 'false'),
-                choice_labels={'true': 'Read-only', 'false': 'Read and write'},
-                allow_custom=False,
-            ),
-            FieldRow(
-                key='include_instructions',
-                label='Server instructions',
-                description=LinearSettings.model_fields['include_instructions'].description or '',
-                default='true',
-                choices=('true', 'false'),
-                choice_labels={'true': 'Include', 'false': 'Leave out'},
-                allow_custom=False,
-            ),
-        ]
-        return rows
+        return [*rows, _READ_ONLY, _INSTRUCTIONS]
 
     def current(self, row: FieldRow) -> str:
         if row.key == 'api_key':
-            try:
-                return reference().name
-            except UserError:
-                return '(invalid choice)'
-        return shown(self._saved().model_dump()[row.key])
-
-    def problem(self, row: FieldRow, text: str) -> str | None:  # pragma: no cover -- no row opens a text editor.
-        """Nothing here is typed: every row is a fixed choice or the `/keys` picker."""
-        return None
+            return _KEY_SLOT.display(unset=KEY_NAME, invalid='(invalid choice)')
+        return super().current(row)
 
     def apply(self, row: FieldRow, raw: str) -> str:
-        self._host.save_settings(self._validated(row, raw))
+        self.save(self.updated(row, raw))
         return f'Linear {row.label}: {row.display(raw)}.'
 
     def reset(self, row: FieldRow) -> str:
         if row.key == 'api_key':
-            forget_connection(account=ACCOUNT)
+            _KEY_SLOT.clear()
             return f'Linear uses {KEY_NAME} from /keys from the next run.'
-        self._host.save_settings(self._validated(row, row.default))
+        self.save(self.updated(row, row.default))
         return f'Linear {row.label}: {row.display(row.default)} (default).'
 
     async def choose(self, dialogs: Dialogs, *, key: str) -> list[str]:
@@ -221,30 +204,11 @@ class _Settings(Generic[DepsT]):
         Both rows are actions, not plain choices, because the endpoint, and so the sign-in, follows both.
         """
         [row] = [row for row in await to_thread.run_sync(self.rows) if row.key == key]
-        picked = await dialogs.choose(
-            title=f'Choose {row.label}',
-            options=[Option(value=choice, label=row.display(choice)) for choice in row.choices],
-            current=await to_thread.run_sync(self.current, row),
-            description=row.description,
-        )
-        if picked is None:
-            return []
-        messages = [await to_thread.run_sync(self.apply, row, picked)]
-        settings = await to_thread.run_sync(self._saved)
-        if settings.auth == 'oauth':
-            method = sign_in(settings.read_only)
-            if not await to_thread.run_sync(method.signed_in, abandon_on_cancel=True):
-                messages.append(await sign_in_now(method, dialogs))
-        return messages
+        return await choose_sign_in(dialogs, self, row, lambda _: self._sign_in(), description=row.description)
 
-    def _saved(self) -> LinearSettings:
-        # Settings that fail validation fail the load, so the menu of a loaded plugin never sees them.
-        return self._host.settings(LinearSettings)
-
-    def _validated(self, row: FieldRow, text: str) -> LinearSettings:
-        settings: dict[str, JsonValue] = self._saved().model_dump()
-        settings[row.key] = text == 'true' if isinstance(settings[row.key], bool) else text
-        return LinearSettings.model_validate(settings)
+    def _sign_in(self) -> OAuthSignIn | None:
+        settings = self.settings
+        return sign_in(settings.read_only) if settings.auth == 'oauth' else None
 
     def _key_note(self) -> str:
         try:
@@ -256,13 +220,16 @@ class _Settings(Generic[DepsT]):
 
 def reference() -> KeyReference:
     """The key Linear uses: the one chosen in the settings menu, else `LINEAR_API_KEY`."""
-    raw = load_codex_credentials(account=ACCOUNT)
-    if raw is None:
-        return KeyReference(name=KEY_NAME)
+    return _KEY_SLOT.load() or KeyReference(name=KEY_NAME)
+
+
+def _key_status() -> str:
+    key = saved_key()
     try:
-        return _Connection.model_validate_json(raw).token
-    except ValidationError:
-        raise UserError(f'The saved Linear key choice is invalid. Choose again with {_RECONFIGURE}.') from None
+        key(None)
+    except UserError as exc:
+        return str(exc)
+    return f'Linear uses {key.name} from /keys.'
 
 
 def saved_key() -> SavedKey:
@@ -270,14 +237,9 @@ def saved_key() -> SavedKey:
     return SavedKey(name=reference().name, setup=f'Restore it in /keys or reconfigure through {_RECONFIGURE}.')
 
 
-async def pick_key(dialogs: Dialogs) -> list[str]:
-    """Pick a `/keys` entry or enter a new key masked; save the name, and the value only in `/keys`."""
-    key = await choose_key(name=KEY_NAME, label='Linear API key', dialogs=dialogs)
-    if key is None:
-        return ['Linear key unchanged.']
-    value = _Connection(token=key).model_dump_json()
-    try:
-        await to_thread.run_sync(partial(save_key_connection, account=ACCOUNT, token=key, value=value))
-    except UserError as exc:  # Deleted from `/keys` since it was picked.
-        return [str(exc)]
-    return [f'Linear uses {key.name} from /keys from the next run.']
+pick_key = _KEY_SLOT.pick_action(
+    label='Linear API key',
+    chosen=lambda key: f'Linear uses {key.name} from /keys from the next run.',
+    unchanged=['Linear key unchanged.'],
+)
+"""Pick a `/keys` entry or enter a new key masked; save the name, and the value only in `/keys`."""

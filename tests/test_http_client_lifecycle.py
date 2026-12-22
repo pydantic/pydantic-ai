@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, cast
 
+import anyio
 import httpx
 import httpx2
 import pytest
@@ -571,6 +572,25 @@ async def test_huggingface_provider_closes_its_client_on_exit(huggingface_http_c
     await provider.__aexit__(None, None, None)
     assert (await agent.run('What is the capital of France?')).output == 'Paris'
     assert [client.is_closed for client in huggingface_http_clients] == [True, True, False]
+
+
+@pytest.mark.skipif(not huggingface_imports_successful(), reason='huggingface_hub not installed')
+async def test_huggingface_provider_closes_its_client_on_exit_in_cancelled_scope(
+    huggingface_http_clients: list[httpx.AsyncClient],
+):
+    provider = HuggingFaceProvider(base_url='https://hf.example.com/v1', api_key='test-key')
+    agent = Agent(HuggingFaceModel('Qwen/Qwen3-8B', provider=provider))
+
+    with anyio.CancelScope() as scope:
+        async with provider:
+            assert (await agent.run('What is the capital of France?')).output == 'Paris'
+            scope.cancel()
+    assert [client.is_closed for client in huggingface_http_clients] == [True]
+
+    async with provider:
+        assert (await agent.run('What is the capital of France?')).output == 'Paris'
+        assert [client.is_closed for client in huggingface_http_clients] == [True, False]
+    assert [client.is_closed for client in huggingface_http_clients] == [True, True]
 
 
 @pytest.mark.skipif(not huggingface_imports_successful(), reason='huggingface_hub not installed')

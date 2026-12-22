@@ -187,6 +187,14 @@ class ToolInputStreamingPart(BaseUIPart):
     title: str | None = None
     state: Literal['input-streaming'] = 'input-streaming'
     input: Any | None = None
+    raw_input: str | None = None
+    """The AI SDK's `rawInput` (added in `ai` 6.0.297): the argument text received so far.
+
+    Not loaded: `input` already holds the partial arguments, and `dump_messages` never writes an
+    `input-streaming` part.
+    """
+    input_encoding: Literal['json', 'text'] | None = None
+    """The AI SDK's `inputEncoding` (added in `ai` 6.0.308): whether `raw_input` is JSON or plain text."""
     provider_executed: bool | None = None
     call_provider_metadata: ProviderMetadata | None = None
     approval: ToolApproval | None = None
@@ -216,6 +224,11 @@ class ToolOutputAvailablePart(BaseUIPart):
     output: Any | None = None
     provider_executed: bool | None = None
     call_provider_metadata: ProviderMetadata | None = None
+    result_provider_metadata: ProviderMetadata | None = None
+    """The AI SDK's `resultProviderMetadata` (added in `ai` 6.0.120).
+
+    The `providerMetadata` of the chunk that gave the part its output.
+    """
     preliminary: bool | None = None
     approval: ToolApproval | None = None
 
@@ -232,6 +245,11 @@ class ToolOutputErrorPart(BaseUIPart):
     error_text: str
     provider_executed: bool | None = None
     call_provider_metadata: ProviderMetadata | None = None
+    result_provider_metadata: ProviderMetadata | None = None
+    """The AI SDK's `resultProviderMetadata` (added in `ai` 6.0.120).
+
+    The `providerMetadata` of the chunk that gave the part its error, such as a `tool-input-error` closeout.
+    """
     approval: ToolApproval | None = None
 
 
@@ -296,6 +314,14 @@ class DynamicToolInputStreamingPart(BaseUIPart):
     title: str | None = None
     state: Literal['input-streaming'] = 'input-streaming'
     input: Any | None = None
+    raw_input: str | None = None
+    """The AI SDK's `rawInput` (added in `ai` 6.0.297): the argument text received so far.
+
+    Not loaded: `input` already holds the partial arguments, and `dump_messages` never writes an
+    `input-streaming` part.
+    """
+    input_encoding: Literal['json', 'text'] | None = None
+    """The AI SDK's `inputEncoding` (added in `ai` 6.0.308): whether `raw_input` is JSON or plain text."""
     provider_executed: bool | None = None
     call_provider_metadata: ProviderMetadata | None = None
     approval: ToolApproval | None = None
@@ -327,6 +353,11 @@ class DynamicToolOutputAvailablePart(BaseUIPart):
     output: Any
     provider_executed: bool | None = None
     call_provider_metadata: ProviderMetadata | None = None
+    result_provider_metadata: ProviderMetadata | None = None
+    """The AI SDK's `resultProviderMetadata` (added in `ai` 6.0.120).
+
+    The `providerMetadata` of the chunk that gave the part its output.
+    """
     preliminary: bool | None = None
     approval: ToolApproval | None = None
 
@@ -343,6 +374,11 @@ class DynamicToolOutputErrorPart(BaseUIPart):
     error_text: str
     provider_executed: bool | None = None
     call_provider_metadata: ProviderMetadata | None = None
+    result_provider_metadata: ProviderMetadata | None = None
+    """The AI SDK's `resultProviderMetadata` (added in `ai` 6.0.120).
+
+    The `providerMetadata` of the chunk that gave the part its error, such as a `tool-input-error` closeout.
+    """
     approval: ToolApproval | None = None
 
 
@@ -452,6 +488,11 @@ class SubmitMessage(CamelBaseModel, extra='allow'):
     trigger: Literal['submit-message'] = 'submit-message'
     id: str
     messages: list[UIMessage]
+    pydantic_ai_entry_id: str | None = None
+    """Sent as `pydanticAiEntryId`: the last stored entry the client was told about, when the server stores the conversation.
+
+    See [`UIAdapter.conversation_entry_id`][pydantic_ai.ui.UIAdapter.conversation_entry_id]. Not part of the AI SDK.
+    """
 
 
 class RegenerateMessage(CamelBaseModel, extra='allow'):
@@ -461,6 +502,8 @@ class RegenerateMessage(CamelBaseModel, extra='allow'):
     id: str
     messages: list[UIMessage]
     message_id: str | None = None
+    pydantic_ai_entry_id: str | None = None
+    """Sent as `pydanticAiEntryId`; see [`SubmitMessage.pydantic_ai_entry_id`][pydantic_ai.ui.vercel_ai.request_types.SubmitMessage.pydantic_ai_entry_id]."""
 
 
 RequestData = Annotated[SubmitMessage | RegenerateMessage, Discriminator('trigger')]

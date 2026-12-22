@@ -3,10 +3,11 @@ import { SessionContext } from '../api'
 import type { AnswerBody, Questions } from '../protocol'
 import { ApprovalCard } from './ApprovalCard'
 import { CheckIcon, QuestionIcon } from './icons'
+import { errorMessage } from '../format'
 
 interface Props {
   request: Questions
-  /** Who asks when the request names no one: CLAI, or the orchestrator. */
+  /** Who asks when the request names no one: Pax, or the orchestrator. */
   asker?: string
   /** Where the answer goes: the shown session's questions by default. */
   onAnswer?: (id: string, answers: AnswerBody[] | null) => Promise<void>
@@ -14,7 +15,7 @@ interface Props {
 }
 
 /** The model's multiple-choice questions, answerable here or in the terminal, whichever comes first. */
-export function QuestionCard({ request, asker = 'CLAI', onAnswer, onError }: Props) {
+export function QuestionCard({ request, asker = 'Pax', onAnswer, onError }: Props) {
   const session = useContext(SessionContext)
   const answer = onAnswer ?? session.answer
   const [picked, setPicked] = useState<Record<string, string[]>>({})
@@ -47,7 +48,7 @@ export function QuestionCard({ request, asker = 'CLAI', onAnswer, onError }: Pro
     try {
       await answer(request.id, answers)
     } catch (error) {
-      onError(String(error instanceof Error ? error.message : error))
+      onError(errorMessage(error))
       setBusy(false)
     }
   }

@@ -14,10 +14,11 @@ from termflow.tui.terminal import terminal_size
 
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
+from pydantic_ai_pax.ui.menus.frame import pane_width
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.rendering.rendering import markdown_style
+from pydantic_ai_pax.ui.rendering.rendering import markdown_style, prompt_line
 from pydantic_ai_pax.ui.rendering.tool_output import print_tool_header
 
 
@@ -26,8 +27,8 @@ def theme_preview(name: str, *, width: int) -> str:
     output = StringIO()
     console = Console(file=output, width=width - 2, force_terminal=True, color_system='truecolor', highlight=False)
     with theme.use(lambda: name):
-        console.print('CLAI 2.0', style=theme.LOGO)
-        console.print('> Summarize this change')
+        console.print('Pax', style=theme.LOGO)
+        console.print(prompt_line('Summarize this change'))
         console.print('Thinking Checking the files...', style=theme.color(theme.THINKING))
         print_tool_header(console, name='read_file', argument='src/app.py')
         parser = Parser()
@@ -36,13 +37,10 @@ def theme_preview(name: str, *, width: int) -> str:
             for event in parser.parse_line(line):
                 renderer.render(event)
         palette = theme.current()
+        # Over another palette, the default's colours still need the terminal's own background.
+        canvas = palette.bg if palette else (theme.reported_background() or theme.light_background())
         console.print(
-            Syntax(
-                'return "ready"',
-                'python',
-                theme=theme.syntax_theme(),
-                background_color=palette.bg if palette else 'default',
-            )
+            Syntax('return "ready"', 'python', theme=theme.syntax_theme(), background_color=canvas or 'default')
         )
         console.print('Warning: output truncated', style=theme.color(theme.WARNING))
         console.print('Error: example.py not found', style=theme.color(theme.ERROR))
@@ -50,7 +48,12 @@ def theme_preview(name: str, *, width: int) -> str:
         console.print('> Ask a follow-up')
         console.print('─' * (width - 2), style=theme.color(theme.MUTED))
         console.print('test | context: 2.4k | ready', style=theme.color(theme.MUTED))
-        background = Style(color=palette.fg, bgcolor=palette.bg) if palette is not None else Style()
+        if palette is not None:
+            background = Style(color=palette.fg, bgcolor=palette.bg)
+        elif canvas is not None:
+            background = Style(color='#000000' if theme.light_background() else '#FFFFFF', bgcolor=canvas)
+        else:
+            background = Style()
     sample = Text.from_ansi(output.getvalue().rstrip('\n'))
     preview = Console(file=StringIO(), width=width, force_terminal=True, color_system='truecolor')
     with preview.capture() as capture:
@@ -70,7 +73,7 @@ def build_theme_picker(context: CommandContext) -> Menu:
         )
         .initial_index(names.index(context.settings.theme))
         .list_width(list_width)
-        .preview(lambda item: theme_preview(str(item.value), width=max(20, terminal_size()[0] - list_width - 4)))
+        .preview(lambda item: theme_preview(str(item.value), width=pane_width(terminal_size()[0], list_width)))
     )
     return slash_search(builder, footer='Enter apply - Esc close', key_source=menu_key)
 

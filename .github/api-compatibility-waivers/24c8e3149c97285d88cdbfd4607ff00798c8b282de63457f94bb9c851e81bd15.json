@@ -1,0 +1,5 @@
+{
+  "against": "v2.78.0",
+  "reason": "False positive: `DBOSDurability.engine_spec` has the same value. It now references `DBOS_ENGINE_SPEC`, the same `DurabilityEngineSpec` moved to `durable_exec/dbos/_spec.py`, so the deprecated `DBOSAgent` can use it without a circular import.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15976"
+}

@@ -1,7 +1,9 @@
+import functools
 import warnings
+from collections.abc import Callable
 from typing import Literal, assert_never
 
-from pydantic_ai.exceptions import ModelRequestRejectedError, UserError
+from pydantic_ai.exceptions import ModelFeatureUnsupportedError, UserError
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
@@ -9,6 +11,44 @@ from pydantic_ai.settings import ModelSettings, ToolOrOutput
 ResolvedToolChoice = Literal['none', 'auto', 'required'] | tuple[Literal['auto', 'required'], set[str]]
 
 
+def is_explicit_forcing(model_settings: ModelSettings | None) -> bool:
+    """Whether the user's `tool_choice` forces tool use, as `'required'` or a list of tools does.
+
+    `ToolOrOutput` and `[]` only resolve to a forced choice when the output type rules out direct output, so like
+    an output tool's forcing, they aren't explicit.
+    """
+    explicit_choice = (model_settings or {}).get('tool_choice')
+    return explicit_choice == 'required' or (isinstance(explicit_choice, list) and bool(explicit_choice))
+
+
+def is_forcing(resolved: ResolvedToolChoice) -> bool:
+    """Whether a resolved tool choice forces the model to call a tool."""
+    return resolved == 'required' or (isinstance(resolved, tuple) and resolved[0] == 'required')
+
+
+def _unforce_when_rejected(
+    resolve: Callable[[ModelSettings | None, ModelRequestParameters], ResolvedToolChoice],
+) -> Callable[[ModelSettings | None, ModelRequestParameters], ResolvedToolChoice]:
+    """Leave a forced choice Pydantic AI resolved itself unforced (`'auto'`) once the run found the model rejects forcing.
+
+    An explicit forcing `tool_choice` the user set stays forced.
+    """
+
+    @functools.wraps(resolve)
+    def resolve_unforced(
+        model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters
+    ) -> ResolvedToolChoice:
+        resolved = resolve(model_settings, model_request_parameters)
+        if not model_request_parameters._unforced_tool_choice or is_explicit_forcing(model_settings):  # pyright: ignore[reportPrivateUsage]
+            return resolved
+        if isinstance(resolved, tuple):
+            return ('auto', resolved[1])
+        return 'auto' if resolved == 'required' else resolved
+
+    return resolve_unforced
+
+
+@_unforce_when_rejected
 def resolve_tool_choice(  # noqa: C901
     model_settings: ModelSettings | None,
     model_request_parameters: ModelRequestParameters,
@@ -211,26 +251,20 @@ def support_tool_forcing(
     unavailable_reason: str | None,
     *,
     disables_thinking: bool = False,
-    api_rejects: bool = False,
 ) -> bool:
     """Whether to send a forced tool choice, given why it can't be sent (if it can't).
 
     A forced choice Pydantic AI resolved itself (such as an output tool's) falls back to an unforced one;
-    an explicit forcing `tool_choice` raises a `UserError` with the reason instead. Where the API would reject
-    that request with an error (`api_rejects`), it raises a `ModelRequestRejectedError`, the category of that
-    error, so `FallbackModel` falls back on it as it would on the API's. Where forcing would stop the request
-    from thinking (`disables_thinking`), a resolved forced choice falls back too, while an explicit one is still
-    sent.
+    an explicit forcing `tool_choice` raises a `ModelFeatureUnsupportedError` with the reason instead, before
+    the request is sent, so `ModelFallback` and `FallbackModel` fall back on it to a model that can force tool
+    use. Where forcing would stop the request from thinking (`disables_thinking`), a resolved forced choice
+    falls back too, while an explicit one is still sent.
     """
-    explicit_choice = (model_settings or {}).get('tool_choice')
-    # `ToolOrOutput` and `[]` only resolve to a forced choice when the output type rules out direct output, so like
-    # an output tool's forcing, they fall back rather than raising.
-    explicit_forcing = explicit_choice == 'required' or (isinstance(explicit_choice, list) and bool(explicit_choice))
+    explicit_forcing = is_explicit_forcing(model_settings)
     if unavailable_reason is not None:
         if explicit_forcing:
+            explicit_choice = (model_settings or {}).get('tool_choice')
             message = f'tool_choice={explicit_choice!r} is not supported by model {model_name!r}. {unavailable_reason}'
-            if api_rejects:
-                raise ModelRequestRejectedError(model_name, message)
-            raise UserError(message)
+            raise ModelFeatureUnsupportedError(model_name, 'tool_choice', message)
         return False
     return explicit_forcing or not disables_thinking

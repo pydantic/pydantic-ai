@@ -12,11 +12,17 @@ from pydantic_ai import (
     RetryInfo,
     SystemPromptPart,
     TextPart,
+    ToolOutput,
     UserPromptPart,
 )
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai.agent import Agent
-from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
+from pydantic_ai.exceptions import (
+    ModelFeatureUnsupportedError,
+    ModelInvalidResponseError,
+    UnexpectedModelBehavior,
+    UserError,
+)
 from pydantic_ai.messages import (
     AgentInstructionSource,
     FilePart,
@@ -76,6 +82,31 @@ async def test_unprojected_instruction_delta_raises():
     create_message.assert_not_called()
 
 
+def test_function_tools_raise():
+    """Not a VCR test: the request is rejected before `create_message` is called, so there is nothing to record."""
+    create_message = AsyncMock()
+    agent = Agent(MCPSamplingModel(fake_session(create_message)))
+
+    @agent.tool_plain
+    def weather(city: str) -> str:
+        raise NotImplementedError
+
+    with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
+        agent.run_sync('What is the weather?')
+    assert exc_info.value.feature == 'function_tools'
+    create_message.assert_not_called()
+
+
+def test_tool_output_raises():
+    """Not a VCR test: the request is rejected before `create_message` is called, so there is nothing to record."""
+    create_message = AsyncMock()
+    agent = Agent(MCPSamplingModel(fake_session(create_message)), output_type=ToolOutput(int))
+    with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
+        agent.run_sync('Pick a number')
+    assert exc_info.value.feature == 'tool_output'
+    create_message.assert_not_called()
+
+
 def test_assistant_text():
     result = CreateMessageResult(
         role='assistant', content=TextContent(type='text', text='text content'), model='test-model'
@@ -116,7 +147,7 @@ def test_user_text():
     agent = Agent(model=MCPSamplingModel(fake_session(create_message)))
 
     expected_match = 'Unexpected result from MCP sampling, expected "assistant" role, got user.'
-    with pytest.raises(UnexpectedModelBehavior, match=expected_match):
+    with pytest.raises(ModelInvalidResponseError, match=expected_match):
         agent.run_sync('Hello')
 
 
@@ -337,6 +368,14 @@ def test_tool_history(outcome: Literal['success', 'failed']):
             ],
         },
         {'role': 'user', 'content': {'type': 'text', 'text': 'Thanks'}},
+        # The history shows the model calling `weather`, which this agent doesn't define.
+        {
+            'role': 'user',
+            'content': {
+                'type': 'text',
+                'text': '<system>The following tool(s) are no longer available: `weather`</system>',
+            },
+        },
     ]
     assert payload == expected
 
@@ -420,6 +459,13 @@ def test_framework_tool_history():
                 ],
             },
             {'role': 'user', 'content': {'type': 'text', 'text': 'Continue'}},
+            {
+                'role': 'user',
+                'content': {
+                    'type': 'text',
+                    'text': '<system>The following tool(s) are no longer available: `load_capability`, `search_tools`, `weather`</system>',
+                },
+            },
             {
                 'role': 'user',
                 'content': {

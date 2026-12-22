@@ -16,6 +16,7 @@ from pydantic_ai.embeddings import KnownEmbeddingModelName
 from pydantic_ai.images import KnownImageGenerationModelName
 from pydantic_ai.models import known_model_names
 from pydantic_ai.realtime import KnownRealtimeModelName
+from pydantic_ai.transcription import KnownTranscriptionModelName
 
 from .docs_model_aliases import (
     ALIAS_RE,
@@ -31,11 +32,15 @@ DOCS = Path(__file__).parent.parent / 'docs'
 EXEMPT_PAGES = {
     'changelog.md': 'release notes name the models of their time',
     'migration.md': 'migration notes name the models of their version',
+    'capabilities/model-instructions.md': 'matches model names, so its patterns and examples name specific models',
     'capabilities/thinking.md': 'thinking support and settings differ per model',
     'evals/evaluators/built-in.md': "documents the judge's default model",
-    'harness/clai2.md': 'generated from the CLAI README, which GitHub and PyPI render without resolving aliases',
+    'harness/cdp-browser.md': 'reports a benchmark run of the models it measured',
     'harness/compaction.md': 'context windows differ per model',
     'harness/gh-aw.md': 'the engine runs `openai/` models on Chat Completions, where the aliased ones reject tools at their default reasoning effort',
+    'harness/pax.md': "documents Pax's own default model and the account@model syntax "
+    'with real Codex IDs, and mirrors the Pax README, which GitHub and PyPI render without '
+    'resolving aliases',
     'realtime/azure.md': 'Azure Voice Live serves specific models',
     'realtime/overview.md': 'Azure Voice Live serves specific models',
     'realtime/troubleshooting.md': 'Azure Voice Live serves specific models',
@@ -43,6 +48,7 @@ EXEMPT_PAGES = {
     'realtime/gemini.md': 'documents the behavior of each Gemini Live model',
     'realtime/xai.md': 'documents Grok Voice model names',
     'image-generation.md': 'the size tables differ per image model',
+    'transcription.md': 'documents model-specific behavior (`verbose_json` on `whisper-1`, multi-language on `gpt-transcribe`)',
 }
 EXEMPT_DIRS = {
     'examples/': 'example pages describe apps whose code names its models',
@@ -63,10 +69,11 @@ _KINDS = {
         ('realtime', KnownRealtimeModelName),
         ('image', KnownImageGenerationModelName),
         ('embedding', KnownEmbeddingModelName),
+        ('transcription', KnownTranscriptionModelName),
     )
 }
 # Models the providers serve that Pydantic AI doesn't list as known yet; drop each once it does.
-_NOT_YET_KNOWN = {'openai:gpt-image-2.5-flare'}
+_NOT_YET_KNOWN: frozenset[str] = frozenset()
 # Chat models the tiers don't cover, such as audio and research models, may be named directly.
 _UNTIERED = re.compile(r'image|audio|tts|whisper|guard|moderation|computer-use|research|codex|multi-agent|^o\d')
 

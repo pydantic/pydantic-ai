@@ -11,15 +11,16 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness._workspace import innermost_backend, with_authority
+from pydantic_ai_harness._workspace import authority_workspace, innermost_backend
 from pydantic_ai_harness._workspace_provider import (
     check_env,
     check_integer,
-    check_path_authority,
     check_provider,
     check_working_dir,
     reject_defer_loading,
+    workspace_authority,
 )
+from pydantic_ai_harness.computer_use._display import checked_desktop_size
 from pydantic_ai_harness.opensandbox_sandbox._backend import (
     NETWORK_POLICY_CONFLICT,
     PROVIDER,
@@ -121,23 +122,33 @@ class OpenSandbox(AbstractCapability[AgentDepsT]):
     """Environment variables every command gets, also in an attached sandbox; a command's `env` is layered on
     top. Nothing is read from the host."""
 
-    authority: Authority = 'operator'
+    authority: Authority | Mapping[str, Authority] = 'operator'
     """The [authority][pydantic_ai.messages.Authority] of the sandbox's files: `'none'` for files nobody on the
     application's side wrote, such as a cloned third-party repository, and `'user'` for the user's own files.
-    Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace]."""
+    Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace].
+
+    It can also map paths to levels, such as `{'vendor': 'none'}`: `'.'` is the working directory (`'operator'`
+    when left out), and the most specific path wins, so a file beats its directory. Paths are sandbox paths: relative
+    ones resolve against the working directory, and `~` isn't expanded. See
+    [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of]."""
 
     path_authority: Mapping[str, Authority] | None = None
-    """Levels for some directories and files, overriding `authority` for the paths under them; the longest matching
-    path wins. Paths are sandbox paths: relative ones resolve against the working directory, and `~` isn't expanded.
-    See [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of]."""
+    """Deprecated: put these paths in the `authority` mapping instead."""
+
+    desktop: bool | tuple[int, int] = False
+    """Give the sandbox a graphical display, for [`ComputerUse`][pydantic_ai_harness.computer_use.ComputerUse]: `True`
+    for 1280x800, or its `(width, height)`. The first use installs the display's programs with `apt-get` when the
+    image's user is root; passwordless `sudo` works only where the server allows it."""
 
     def __post_init__(self) -> None:
         reject_defer_loading('OpenSandbox', self.defer_loading)
         # Checked here rather than at the first workspace operation, so a bad value fails where it is written.
         check_working_dir(self.working_dir)
-        check_path_authority(self.path_authority)
+        self.authority = workspace_authority('OpenSandbox', self.authority, self.path_authority)  # pyright: ignore[reportIncompatibleVariableOverride]
+        self.path_authority = None
         check_integer('sandbox_timeout', self.sandbox_timeout, optional=True)
         check_env(self.env)
+        checked_desktop_size(self.desktop)
         if self.network_policy is not None and not self.allow_internet_access:
             raise UserError(NETWORK_POLICY_CONFLICT)
 
@@ -154,8 +165,9 @@ class OpenSandbox(AbstractCapability[AgentDepsT]):
         sandbox_timeout: int | None = None,
         working_dir: str | None = '/workspace',
         env: Mapping[str, str] | None = None,
-        authority: Authority = 'operator',
+        authority: Authority | Mapping[str, Authority] = 'operator',
         path_authority: Mapping[str, Authority] | None = None,
+        desktop: bool | tuple[int, int] = False,
         **kwargs: Any,
     ) -> OpenSandbox[Any]:
         """Build from an agent spec using fields expressible in JSON.
@@ -176,6 +188,7 @@ class OpenSandbox(AbstractCapability[AgentDepsT]):
             **kwargs,
             authority=authority,
             path_authority=path_authority,
+            desktop=desktop,
         )
 
     def backend(self, ref: WorkspaceRef) -> OpenSandboxBackend:
@@ -186,6 +199,7 @@ class OpenSandbox(AbstractCapability[AgentDepsT]):
             working_dir=self.working_dir,
             env=self.env,
             sandbox_timeout=self.sandbox_timeout,
+            desktop=self.desktop,
         )
 
     async def destroy(self, ref: WorkspaceRef) -> None:
@@ -194,8 +208,8 @@ class OpenSandbox(AbstractCapability[AgentDepsT]):
         await destroy_sandbox(ref.id, self.connection)
 
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
-        """The backend for this run, in an `AuthorityWorkspace` when `authority` or `path_authority` asks for one."""
-        return with_authority(self._run_backend(ctx, ref=ref), self.authority, self.path_authority)
+        """The backend for this run, in an `AuthorityWorkspace` when `authority` asks for one."""
+        return authority_workspace(self._run_backend(ctx, ref=ref), self.authority)
 
     def _run_backend(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         """Build the backend for this run. No I/O here: it creates or attaches on first use."""
@@ -215,11 +229,12 @@ class OpenSandbox(AbstractCapability[AgentDepsT]):
             network_policy=self.network_policy,
             secure_access=self.secure_access,
             sandbox_timeout=self.sandbox_timeout,
+            desktop=self.desktop,
         )
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
         # Only the backend this run built: one passed in as `workspace=`, such as a parent run's
-        # handed to a subagent, belongs to the run that built it and may still be in use.
+        # handed to a sub-agent, belongs to the run that built it and may still be in use.
         backend = innermost_backend(ctx.workspace)
         owned = backend if isinstance(backend, _SuppliedBackend) and backend.run_id == ctx.run_id else None
         if owned is not None:

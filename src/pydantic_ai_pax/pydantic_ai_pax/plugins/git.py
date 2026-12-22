@@ -18,7 +18,7 @@ from anyio import CancelScope, fail_after, move_on_after, to_thread
 
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import canonical_plugin_id
-from pydantic_ai_pax.runtime.processes import kill_process_tree
+from pydantic_ai_pax.runtime.processes import git_executable, kill_process_tree
 
 ADD_USAGE = 'Usage: /plugins add GIT_URL or /plugins add ID MODULE[:ATTR] [JSON]'
 CHECKOUTS_DIR = '_git'
@@ -67,7 +67,7 @@ async def install_git_plugin(
     url, name = parse_repository(source)
     if name in names:
         raise ValueError(f'Plugin {name} already exists; choose a repository with a different name.')
-    # Keep incomplete checkouts out of drop-in discovery, including in other running CLAI sessions.
+    # Keep incomplete checkouts out of drop-in discovery, including in other running Pax sessions.
     destination = await to_thread.run_sync(checkout_dir, plugins_dir, name)
     try:
         await to_thread.run_sync(partial(destination.mkdir, parents=True))
@@ -127,28 +127,6 @@ def retry_readonly_legacy(
     retry_readonly(function, path, error[1])
 
 
-def git_executable(*, windows: bool = os.name == 'nt') -> str:
-    """Resolve Windows' native `git.exe` from absolute PATH directories outside the working directory.
-
-    Bare executable names, and `shutil.which` before Python 3.12, search the working directory first.
-    Keep POSIX's existing PATH lookup unchanged.
-    """
-    if not windows:
-        return 'git'
-    current = Path.cwd().resolve()
-    for directory in os.get_exec_path():
-        path = Path(directory)
-        if not path.is_absolute() or not path.is_dir():
-            continue
-        path = path.resolve()
-        if path == current:
-            continue
-        executable = path / 'git.exe'
-        if executable.is_file():
-            return str(executable)
-    raise FileNotFoundError('git.exe was not found in an absolute PATH directory outside the working directory.')
-
-
 async def clone_repository(url: str, destination: Path) -> tuple[int, bytes]:
     """Own Git's process group until cloning finishes or cancellation cleanup completes."""
     executable = await to_thread.run_sync(git_executable)
@@ -171,7 +149,7 @@ async def clone_repository(url: str, destination: Path) -> tuple[int, bytes]:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         ),
-        name='clai-plugin-clone',
+        name='pax-plugin-clone',
     )
     try:
         process = await asyncio.shield(spawn)

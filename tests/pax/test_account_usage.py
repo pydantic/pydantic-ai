@@ -16,7 +16,7 @@ from termflow.tui.menu import MenuResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.providers.github_copilot import GitHubCopilotCredentials
 from pydantic_ai.providers.openai_codex import OpenAICodexCredentials, OpenAICodexProvider
-from pydantic_ai_pax.config.credential_store import has_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import has_credentials, save_credentials
 from pydantic_ai_pax.models import github_copilot
 from pydantic_ai_pax.models.accounts import Account, accounts, remember
 from pydantic_ai_pax.models.usage import (
@@ -32,8 +32,9 @@ from pydantic_ai_pax.plugins import AccountUsage, PluginLogin, UsageWindow
 from pydantic_ai_pax.ui.menus import account_usage, accounts_menu
 from pydantic_ai_pax.ui.menus.account_usage import UsageBoard
 from pydantic_ai_pax.ui.menus.accounts_menu import AccountsMenu, open_accounts_menu
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.menu_script import pick
-from tests.pax.test_accounts import CODEX, menu_script, plugin_login, signed, store_at
+from tests.pax.test_accounts import CODEX, menu_script, plugin_login, recorder, signed, store_at
 
 NOW = datetime(2026, 10, 5, 12, tzinfo=UTC)
 RESPONSE = Callable[[httpx2.Request], httpx2.Response]
@@ -80,7 +81,7 @@ async def test_codex_usage_reads_the_plan_windows_as_the_signed_in_account() -> 
     body = {'plan_type': 'free'}  # no rate limit reported
     assert await codex_usage(provider) == AccountUsage(windows=(), plan='free')
     body = {'rate_limit': {'primary_window': {'used_percent': 'lots'}}}
-    with pytest.raises(UserError, match='Codex returned usage CLAI cannot read'):
+    with pytest.raises(UserError, match='Codex returned usage Pax cannot read'):
         await codex_usage(provider)
     with pytest.raises(UserError, match='Codex usage unavailable'):
         await codex_usage(codex_provider(lambda request: httpx2.Response(503, json={'error': 'busy'})))
@@ -89,7 +90,7 @@ async def test_codex_usage_reads_the_plan_windows_as_the_signed_in_account() -> 
 def save_copilot(account: str = 'github-copilot') -> None:
     credentials = GitHubCopilotCredentials(access_token='gho-token', token_type='bearer', scope='read:user')
     connection = github_copilot.Connection(credentials=credentials, issued_at=time.time())
-    save_codex_credentials(account=account, value=connection.model_dump_json())
+    save_credentials(account=account, value=connection.model_dump_json())
 
 
 async def test_copilot_usage_reports_metered_quotas_until_they_reset() -> None:
@@ -151,7 +152,7 @@ async def test_each_account_maps_to_its_providers_usage() -> None:
     providers: list[str] = []
     profiles: list[str | None] = []
 
-    def codex(login: str) -> OpenAICodexProvider:
+    async def codex(login: str) -> OpenAICodexProvider:
         providers.append(login)
         return codex_provider(lambda request: httpx2.Response(200, json={}))
 
@@ -169,6 +170,10 @@ async def test_each_account_maps_to_its_providers_usage() -> None:
     codex_fetch = fetcher(account('openai-codex', 'work'))
     assert codex_fetch is not None and await codex_fetch() == AccountUsage(windows=())
     assert providers == ['openai-codex@work']
+
+    home_fetch = fetcher(account('openai-codex', 'home'))
+    assert home_fetch is not None and await home_fetch() == AccountUsage(windows=())
+    assert providers == ['openai-codex@work', 'openai-codex@home']
     assert fetcher(account('quiet', plugin_login='quiet')) is None  # the plugin reports no usage
     assert fetcher(account('gone', plugin_login='unloaded')) is None
     assert fetcher(account('openai', 'work')) is None
@@ -233,7 +238,7 @@ async def test_the_board_loads_in_the_background_and_says_how_each_account_stand
         await anyio.Event().wait()
         raise AssertionError  # pragma: no cover -- the timeout cancels the wait
 
-    board.forget('slow')
+    await board.stop('slow')
     monkeypatch.setattr(account_usage, 'TIMEOUT', -5)  # time out at once
     async with anyio.create_task_group() as tasks:
         board.load(tasks, [account('hangs')], lambda item: hangs)
@@ -251,7 +256,7 @@ def test_arriving_usage_redraws_the_open_menu_from_its_own_thread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], searching: bool
 ) -> None:
     store = store_at(tmp_path)
-    save_codex_credentials(account='openai-codex', value=CODEX)
+    save_credentials(account='openai-codex', value=CODEX)
     board = UsageBoard(now=lambda: NOW)
     board._states['openai-codex'] = None  # pyright: ignore[reportPrivateUsage]
     menu = AccountsMenu(store, board)
@@ -288,7 +293,7 @@ def test_arriving_usage_redraws_the_open_menu_from_its_own_thread(
 
 async def test_open_accounts_menu_loads_usage_and_stops_when_it_closes(tmp_path: Path) -> None:
     store = store_at(tmp_path)
-    save_codex_credentials(account='openai-codex', value=CODEX)
+    save_credentials(account='openai-codex', value=CODEX)
     remember(store, login='claude', profile='work', plugin=plugin_login())
     started: list[str] = []
 
@@ -307,7 +312,7 @@ async def test_open_accounts_menu_loads_usage_and_stops_when_it_closes(tmp_path:
     script = menu_script([MenuResult(item=MenuItem('default', value=default)), MenuResult(cancelled=True)])
     with anyio.fail_after(5):
         message = await open_accounts_menu(
-            store, login=login, plugins=lambda: {}, forget=lambda _: None, usage=usage, runners=script.runners
+            store, login=login, plugins=lambda: {}, forget=recorder([]), usage=usage, runners=script.runners
         )
     assert message == 'Signed in as openai-codex.'
     # Each account loads once; signing in again fetches that account afresh.
@@ -370,7 +375,7 @@ async def test_a_fetch_stopped_before_it_starts_never_runs() -> None:
 
 async def test_signing_out_stops_that_accounts_fetch_before_deleting_its_login(tmp_path: Path) -> None:
     store = store_at(tmp_path)
-    save_codex_credentials(account='openai-codex@work', value=CODEX)
+    save_credentials(account='openai-codex@work', value=CODEX)
     signed_in_when_stopped: list[bool] = []
 
     async def holds() -> AccountUsage:
@@ -391,10 +396,46 @@ async def test_signing_out_stops_that_accounts_fetch_before_deleting_its_login(t
             store,
             login=login,
             plugins=lambda: {},
-            forget=lambda _: None,
+            forget=recorder([]),
             usage=lambda item: holds,
             runners=script.runners,
         )
     assert message == 'Signed out of openai-codex@work.'
     assert signed_in_when_stopped == [True], 'the fetch ended while the login still existed'
     assert not has_credentials(account='openai-codex@work')
+
+
+async def test_signing_in_again_stops_that_accounts_fetch_before_the_login(tmp_path: Path) -> None:
+    store = store_at(tmp_path)
+    save_credentials(account='openai-codex', value=CODEX)
+    events: list[str] = []
+
+    async def stale() -> AccountUsage:
+        try:
+            await anyio.Event().wait()
+        finally:
+            events.append('stale fetch ended')
+        raise AssertionError  # pragma: no cover -- the wait only ends by cancellation
+
+    async def fresh() -> AccountUsage:
+        events.append('fresh fetch')
+        return AccountUsage(windows=())
+
+    fetches = iter([stale, fresh])
+
+    async def login(args: list[str]) -> str:
+        events.append('login')
+        return f'Signed in as {args[0]}.'
+
+    default = next(item for item in accounts(store) if item.login == 'openai-codex')
+    script = menu_script([MenuResult(item=MenuItem('default', value=default)), MenuResult(cancelled=True)])
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await open_accounts_menu(
+            store,
+            login=login,
+            plugins=lambda: {},
+            forget=recorder([]),
+            usage=lambda item: next(fetches),
+            runners=script.runners,
+        )
+    assert events == ['stale fetch ended', 'login', 'fresh fetch']

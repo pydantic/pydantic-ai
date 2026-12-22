@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import posixpath
 from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field, replace
@@ -13,6 +14,8 @@ from pydantic_ai.agent.abstract import AgentInstructions
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    CapabilityPartSource,
+    CompactionSurvival,
     DataCapabilityPart,
     ModelMessage,
     ModelRequest,
@@ -22,6 +25,7 @@ from pydantic_ai.messages import (
     TextContent,
     ToolReturnPart,
     UserPromptPart,
+    WorkspaceSource,
     post_compaction_window,
 )
 from pydantic_ai.models import ModelRequestContext
@@ -29,6 +33,8 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest
+from pydantic_ai_harness._warn import positional_args_deprecated
+from pydantic_ai_harness._workspace import secondary_workspace
 from pydantic_ai_harness.artifact_scanning import ArtifactScanner
 from pydantic_ai_harness.memory._file import FileMemoryStore
 from pydantic_ai_harness.memory._in_memory import InMemoryMemoryStore
@@ -64,19 +70,42 @@ _DEFAULT_GUIDANCE = (
     'file when it looks relevant, or use `search_memory` to find relevant '
     'files. Keep memory curated -- update instead of duplicating, delete what turns out wrong. '
     'Never claim something was remembered or saved unless you actually called `write_memory` '
-    'in this turn. A later `<memory>` block for this memory supersedes its earlier ones.'
+    'in this turn. A later memory snapshot for this memory supersedes its earlier ones.'
 )
+
+
+_LoadedSnapshot: TypeAlias = tuple[MemoryFile | None, list[str], bool, str | None, CapabilityPartSource]
+"""What `Memory._load_snapshot` journals: the main file, the subfile listing, whether it was truncated, a load error's
+type, and who wrote the snapshot."""
+
+_LoadedSnapshotWithoutSource: TypeAlias = tuple[MemoryFile | None, list[str], bool, str | None]
+"""What `Memory._load_snapshot` journaled up to v2.74.0, without the source, so a run journaled then still replays."""
+
+_MEMORY_SOURCE: Final = ModelSource('agent in an earlier run')
+"""Who wrote a memory snapshot: the agent, through its memory tools, in earlier runs: another model's text, with no
+authority. Stores don't record which entries a user edited."""
 
 
 # The slash is inside the optional group so the two `\s*` never compete for one run of spaces.
 @dataclass(kw_only=True)
-class MemorySnapshotPart(DataCapabilityPart[str], namespace='memory', name='snapshot', tag='memory'):
+class MemorySnapshotPart(
+    DataCapabilityPart[str],
+    namespace='memory',
+    name='snapshot',
+    tag='memory',
+    compaction_survival=CompactionSurvival(keep_latest_by=('scope_hash', 'memory_id')),
+):
     """A snapshot of stored memory, as `Memory` records it in the conversation at the start of a run.
 
-    Memory is data the agent wrote in earlier runs, so it goes on the user channel in a `<memory>` frame, never in the
-    application's voice, with a note saying who wrote it. It goes in as stored: text in it that looks like a framework
-    frame, or opens or closes `<memory>`, gets a note saying it's the agent's, not the application's. Find snapshots in
-    history by this type.
+    Memory is data the agent wrote in earlier runs, so it goes on the user channel in a
+    `<pyai:data kind="memory.snapshot">` frame, never in the application's voice, with a note saying who wrote it: the
+    agent, or, for a `FileMemoryStore` whose `MEMORY.md` is below `'operator'`
+    [authority][pydantic_ai.workspaces.Workspace.authority_of], that file's author. It goes in as stored: text in it
+    that looks like a framework frame, or opens or closes `<pyai:data>`, gets a note naming that author, not the
+    application. Find snapshots in history by this type.
+
+    The latest snapshot of each scope and capability survives any compaction, a provider's included: Pydantic AI adds
+    it again after a compaction that dropped it.
     """
 
     scope_hash: str
@@ -90,6 +119,21 @@ WriteMetadataFunc: TypeAlias = Callable[[RunContext[AgentDepsT]], Mapping[str, s
 """Resolves the metadata recorded with one `write_memory` write, or `None` to record none."""
 
 
+@positional_args_deprecated(
+    'store',
+    'store_resolver',
+    'agent_name',
+    'namespace',
+    'inject_memory',
+    'max_tokens',
+    'max_lines',
+    'max_memory_size',
+    'max_search_results',
+    'max_search_result_chars',
+    'max_search_files',
+    'guidance',
+    'injection_errors',
+)
 @dataclass
 class Memory(AbstractCapability[AgentDepsT]):
     """Persistent agent memory across sessions.
@@ -103,11 +147,14 @@ class Memory(AbstractCapability[AgentDepsT]):
     operations.
     """
 
+    telemetry_namespace = 'memory'
+
     store: MemoryStore = field(default_factory=InMemoryMemoryStore)
     """Storage backend. The default persists only for the process lifetime.
 
     `FileMemoryStore` keeps Markdown files in the run's workspace, or in a workspace of its own."""
 
+    _: KW_ONLY
     store_resolver: Callable[[RunContext[AgentDepsT]], MemoryStore] | None = None
     """Optional per-run store resolver. Resolver failures always propagate."""
 
@@ -118,7 +165,7 @@ class Memory(AbstractCapability[AgentDepsT]):
     heading: str = field(default='', kw_only=True)
     """Markdown heading for rendered guidance and the injected memory block,
     rendered as `## {heading}` when set. The default is empty: the block already
-    sits inside `<memory>` markers, so none is added. Set a distinct value per
+    sits inside its `<pyai:data>` frame, so none is added. Set a distinct value per
     instance when several `Memory` capabilities share one agent (for example
     `heading='Team notes'`) so the model can tell the blocks apart."""
 
@@ -153,7 +200,6 @@ class Memory(AbstractCapability[AgentDepsT]):
     """Whether store failures during automatic injection are ignored or raised."""
 
     # Override the inherited default ID because durable-operation recovery needs a stable identity.
-    _: KW_ONLY
     id: str | None = 'memory'
 
     write_metadata: Mapping[str, str] | WriteMetadataFunc[AgentDepsT] | None = None
@@ -177,6 +223,9 @@ class Memory(AbstractCapability[AgentDepsT]):
 
     _run_snapshot: str | None = field(default=None, init=False, repr=False, compare=False)
     """The snapshot the model reads as current during this run, kept so compaction can't take it away."""
+
+    _run_source: CapabilityPartSource = field(default=_MEMORY_SOURCE, init=False, repr=False, compare=False)
+    """Who wrote the snapshot this run records, worked out by `_load_snapshot` with the read: see `_store_source`."""
 
     _run_started: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether this run's first `before_model_request` call ran, which an earlier hook's retry can postpone."""
@@ -206,6 +255,7 @@ class Memory(AbstractCapability[AgentDepsT]):
         clone = copy(self)
         clone._resolved_scope = None
         clone._run_snapshot = None
+        clone._run_source = _MEMORY_SOURCE
         clone._run_started = False
         clone._run_continues = False
         store, scope = clone._resolve_scope(ctx)
@@ -223,7 +273,10 @@ class Memory(AbstractCapability[AgentDepsT]):
         # The latest snapshot recorded in the history the run starts with, before any compaction hook runs, so a run
         # that continues earlier work can put back the same one after the boundary. Taken from the whole history:
         # a provider can compact in the very response that asked for the approval being resumed.
-        self._run_snapshot = _latest_snapshot(ctx.messages, snapshot_metadata(scope, self.id))
+        metadata = snapshot_metadata(scope, self.id)
+        # Put back with the source it was recorded with, read from history rather than the store, without I/O.
+        latest = _latest_snapshot(ctx.messages, metadata)
+        self._run_snapshot, self._run_source = latest if latest is not None else (None, _MEMORY_SOURCE)
         if isinstance(store, FileMemoryStore) and store.workspace is None and not ctx.workspace.attached:
             raise UserError(
                 "`Memory(store=FileMemoryStore(...))` keeps memory files in the run's workspace, but none is attached "
@@ -326,9 +379,10 @@ class Memory(AbstractCapability[AgentDepsT]):
 
         The snapshot is enqueued, so it is added to the conversation once and sent unchanged with every later
         request: history only ever grows. It is only added before the model has responded in this run, which
-        keeps it with the user's prompt: later requests carry tool results, where a block of user-channel
-        text reads as a new message from the user. If compaction later in the run drops the snapshot the run
-        started with, the same snapshot is enqueued again, without reading the store again.
+        keeps it with the user's prompt, placed before it so the question comes last: later requests carry tool
+        results, where a block of user-channel text reads as a new message from the user. If compaction later in
+        the run drops the snapshot the run started with, the same snapshot is enqueued again, at the end of the
+        request being sent, without reading the store again.
         """
         if not self.inject_memory:
             return request_context
@@ -336,7 +390,8 @@ class Memory(AbstractCapability[AgentDepsT]):
         metadata = snapshot_metadata(scope, self.id)
         scope_hash = metadata['scope']
         # Compaction replaces what came before its boundary, so a snapshot there is no longer seen by the model.
-        latest = _latest_snapshot(post_compaction_window(ctx.messages), metadata)
+        latest_snapshot = _latest_snapshot(post_compaction_window(ctx.messages), metadata)
+        latest = None if latest_snapshot is None else latest_snapshot[0]
         first_request = not self._run_started
         self._run_started = True
         # Only a run's first request injects. Even then, Memory waits for the next prompt when the model has
@@ -347,30 +402,35 @@ class Memory(AbstractCapability[AgentDepsT]):
             if self._run_snapshot is not None and latest != self._run_snapshot:
                 # Compaction dropped it: what the provider is sent after the boundary is the request being sent,
                 # so it goes there, after any tool results, rather than anywhere the provider would trim.
-                ctx.enqueue(_snapshot_part(self._run_snapshot, metadata))
+                ctx.enqueue(_snapshot_part(self._run_snapshot, metadata, self._run_source))
             return request_context
         self._run_snapshot = latest
-        with ctx.tracer.start_as_current_span(
-            'memory.inject', record_exception=False, set_status_on_exception=False
+        with ctx.instrumentation.open_span(
+            'memory.inject',
+            attributes={
+                'pydantic_ai.memory.backend': type(store).__name__,
+                'pydantic_ai.memory.scope_hash': scope_hash,
+            },
         ) as span:
-            if span.is_recording():
-                span.set_attributes(
-                    {
-                        'memory.backend': type(store).__name__,
-                        'memory.scope_hash': scope_hash,
-                    }
-                )
             try:
-                main, subfiles, files_truncated, error_type = await self._load_snapshot(ctx)
+                loaded = await self._load_snapshot(ctx)
             except Exception as exc:
                 _record_load_error(span, type(exc).__name__)
                 if self.injection_errors == 'raise':
                     raise
                 return request_context
+            if len(loaded) == 4:
+                # Journaled before the read recorded its source, which was always the agent's then.
+                main, subfiles, files_truncated, error_type = loaded
+                source = _MEMORY_SOURCE
+            else:
+                main, subfiles, files_truncated, error_type, source = loaded
 
             if error_type is not None:
+                # The snapshot this run keeps is still the one history recorded, with the source it was recorded with.
                 _record_load_error(span, error_type)
                 return request_context
+            self._run_source = source
 
             main, withheld = self._withhold_flagged(ctx, main)
             snapshot = self._render_snapshot(
@@ -382,9 +442,10 @@ class Memory(AbstractCapability[AgentDepsT]):
             )
             appended = _snapshot_to_append(ctx.messages, snapshot, latest)
             if appended is not None:
-                # When an earlier hook retried the first request, this lands after its retry feedback: still
-                # ahead of any response, so nothing the model has seen changes.
-                ctx.enqueue(_snapshot_part(appended, metadata))
+                # Context goes before the question. The request hasn't been sent, so the cached prefix holds. When
+                # an earlier hook retried the first request, the request being sent holds its retry feedback, not
+                # the prompt, so this lands after the feedback: still ahead of any response.
+                ctx.enqueue(_snapshot_part(appended, metadata, self._run_source), placement='before_prompt')
                 self._run_snapshot = appended
             self._record_injection(span, main, subfiles, files_truncated, snapshot, appended, withheld)
         return request_context
@@ -405,14 +466,14 @@ class Memory(AbstractCapability[AgentDepsT]):
         span.set_attributes(
             {
                 # The guidance can fill the whole budget, leaving no room to inject what is stored.
-                'memory.outcome': 'ok' if snapshot is not None or not has_memory else 'budget_exhausted',
-                'memory.main_chars': 0 if main is None else len(main.content),
-                'memory.files': len(subfiles),
-                'memory.files_truncated': files_truncated,
-                'memory.main_truncated': main is not None and main.truncated,
-                'memory.appended': appended is not None,
-                'memory.injected_chars': len(appended or ''),
-                **({} if self.scanner is None else {'memory.main_withheld': withheld}),
+                'pydantic_ai.memory.outcome': 'ok' if snapshot is not None or not has_memory else 'budget_exhausted',
+                'pydantic_ai.memory.main_chars': 0 if main is None else len(main.content),
+                'pydantic_ai.memory.files': len(subfiles),
+                'pydantic_ai.memory.files_truncated': files_truncated,
+                'pydantic_ai.memory.main_truncated': main is not None and main.truncated,
+                'pydantic_ai.memory.appended': appended is not None,
+                'pydantic_ai.memory.injected_chars': len(appended or ''),
+                **({} if self.scanner is None else {'pydantic_ai.memory.main_withheld': withheld}),
             }
         )
 
@@ -465,12 +526,12 @@ class Memory(AbstractCapability[AgentDepsT]):
         return rendered, False
 
     @durable_operation('load_snapshot')
-    async def _load_snapshot(
-        self, ctx: RunContext[AgentDepsT]
-    ) -> tuple[MemoryFile | None, list[str], bool, str | None]:
+    async def _load_snapshot(self, ctx: RunContext[AgentDepsT]) -> _LoadedSnapshot | _LoadedSnapshotWithoutSource:
         store, scope = self.resolve_scope(ctx)
         try:
             main = await store.read(f'{scope}/{MAIN_FILENAME}', max_chars=self.max_memory_size)
+            # Asked with the read, and journaled with it, so a replay attributes the snapshot the same way.
+            source = await _store_source(ctx, store, scope)
             subfiles, files_truncated = await list_subfiles(
                 store,
                 scope,
@@ -481,9 +542,9 @@ class Memory(AbstractCapability[AgentDepsT]):
                 raise
             # Best-effort injection must not inherit an engine's retry policy and stall a
             # workflow. Return content-safe failure metadata as the durable result instead.
-            return None, [], False, type(exc).__name__
+            return None, [], False, type(exc).__name__, _MEMORY_SOURCE
         # Injection uses only the content, so write metadata, which can name a user, stays out of the journal.
-        return None if main is None else replace(main, metadata=None), subfiles, files_truncated, None
+        return None if main is None else replace(main, metadata=None), subfiles, files_truncated, None, source
 
     @classmethod
     def from_spec(
@@ -508,7 +569,11 @@ class Memory(AbstractCapability[AgentDepsT]):
         description: str | None = None,
         defer_loading: bool = False,
     ) -> Memory[AgentDepsT]:
-        """Construct a memory capability from serializable options."""
+        """Construct a memory capability from serializable options.
+
+        `backend='file'` keeps `directory` in the run's workspace. `backend='sqlite'` keeps `database`
+        on the machine running the agent, not in the workspace.
+        """
         if backend != 'file' and directory != '.agent-memory':
             raise ValueError('directory is only valid with backend="file"')
         if backend != 'sqlite' and database != '.agent-memory.db':
@@ -547,28 +612,44 @@ class Memory(AbstractCapability[AgentDepsT]):
         return 'Memory'
 
 
-_MEMORY_SOURCE: Final = ModelSource('agent in an earlier run')
-"""Who wrote a memory snapshot: the agent, through its memory tools. Stores don't record which entries a user edited."""
+async def _store_source(ctx: RunContext[AgentDepsT], store: MemoryStore, scope: str) -> CapabilityPartSource:
+    """Who wrote the store's snapshot: the agent in an earlier run, unless the store's files could be someone else's.
+
+    A `FileMemoryStore` whose `MEMORY.md` is below `'operator'` [authority][pydantic_ai.workspaces.Workspace.authority_of],
+    such as one in a repository the operator doesn't control, can hold text the agent never wrote, so the snapshot
+    is attributed to that file's author instead. Either way it's data with no authority.
+    """
+    if not isinstance(store, FileMemoryStore):
+        return _MEMORY_SOURCE
+    # The store's own `workspace=`, or else the run's, as `FileMemoryStore` reads its files.
+    own = secondary_workspace(store.workspace, 'FileMemoryStore')
+    # The model never sees where a store of its own keeps its files, nor the scope, which can hold a tenant's
+    # `namespace` and the `agent_name`: the note names the file alone, at the level the full path has.
+    source = await WorkspaceSource.from_workspace(
+        own or ctx.workspace,
+        posixpath.join(store.directory, scope, MAIN_FILENAME),
+        label=None if own is None else MAIN_FILENAME,
+    )
+    return _MEMORY_SOURCE if source.authority == 'operator' else source
 
 
-def _snapshot_part(content: str, metadata: dict[str, str]) -> MemorySnapshotPart:
+def _snapshot_part(content: str, metadata: dict[str, str], source: CapabilityPartSource) -> MemorySnapshotPart:
     """A snapshot as `Memory` records it: `content` is the frame's body, its line breaks included."""
     return MemorySnapshotPart(
         content=content,
-        # The agent writes memory with its memory tools, in earlier runs: another model's text, with no authority.
-        source=_MEMORY_SOURCE,
+        source=source,
         scope_hash=metadata['scope'],
         memory_id=metadata['id'],
     )
 
 
-def _latest_snapshot(messages: list[ModelMessage], metadata: dict[str, str]) -> str | None:
-    """The content of the latest snapshot for this scope in history, or `None` when there is none.
+def _latest_snapshot(messages: list[ModelMessage], metadata: dict[str, str]) -> tuple[str, CapabilityPartSource] | None:
+    """The content and source of the latest snapshot for this scope in history, or `None` when there is none.
 
     Snapshots are `MemorySnapshotPart`s, recognized by their type, scope and capability id, never by their text.
     Earlier versions recorded them as user text marked with metadata, or before that a plain string, which still
     identifies them. That text includes the `<memory>` frame, which is left out, so a snapshot that matches the
-    current memory isn't recorded again.
+    current memory isn't recorded again. Those recorded no source: they were the agent's own memory.
     """
     legacy = (f'{MEMORY_ORIGIN}:{metadata["scope"]}', MEMORY_ORIGIN)
     for message in reversed(messages):
@@ -598,11 +679,15 @@ def _snapshot_to_append(
 
 def _record_load_error(span: Span, exception_type: str) -> None:
     if span.is_recording():
-        span.set_attributes({'memory.outcome': 'error', 'memory.exception_type': exception_type})
+        span.set_attributes(
+            {'pydantic_ai.memory.outcome': 'error', 'pydantic_ai.memory.exception_type': exception_type}
+        )
 
 
-def _part_snapshot(part: ModelRequestPart, metadata: dict[str, str], legacy: tuple[str, str]) -> str | None:
-    """The content of the snapshot for this scope that `part` is or holds, or `None` when it has none.
+def _part_snapshot(
+    part: ModelRequestPart, metadata: dict[str, str], legacy: tuple[str, str]
+) -> tuple[str, CapabilityPartSource] | None:
+    """The content and source of the snapshot for this scope that `part` is or holds, or `None` when it has none.
 
     `legacy` is the plain-string metadata older versions marked a snapshot with.
     """
@@ -611,13 +696,13 @@ def _part_snapshot(part: ModelRequestPart, metadata: dict[str, str], legacy: tup
         and part.scope_hash == metadata['scope']
         and part.memory_id == metadata['id']
     ):
-        return part.content
+        return part.content, part.source
     if not isinstance(part, UserPromptPart) or isinstance(part.content, str):
         return None
     for item in reversed(part.content):
         if isinstance(item, TextContent) and (item.metadata == metadata or item.metadata in legacy):
             # A legacy snapshot's body sits on lines of its own, between the tags.
-            return item.content.removeprefix('<memory>\n').removesuffix('\n</memory>')
+            return item.content.removeprefix('<memory>\n').removesuffix('\n</memory>'), _MEMORY_SOURCE
     return None
 
 

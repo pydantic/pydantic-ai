@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Generator, Sequence
-from contextlib import contextmanager
-from contextvars import ContextVar
-from typing import Generic, Literal, Protocol, TypeVar, cast
+from collections.abc import Awaitable, Callable, Sequence
+from typing import ClassVar, Generic, Literal, Protocol, TypeVar, cast
 
+# Re-exported from here, where `durable_exec` has always exposed them.
+from .._run_context import durable_unit_scope as durable_unit_scope, in_durable_unit as in_durable_unit
 from ._operation import (
     DurableOperation,
     DurableOperationConfig,
     DurableOperationId,
+    DynamicToolsetCallToolParams,
     OperationConfigRole,
     ParameterTransports,
+    ToolsetCallToolParams,
     resolve_tool_operation_config,
 )
 from ._operation_names import DurableOperationNamer, JournalOperationNamer
@@ -23,36 +25,6 @@ ConfigT = TypeVar('ConfigT')
 ParamsT_bound = TypeVar('ParamsT_bound')
 WireT_bound = TypeVar('WireT_bound')
 ResultT_bound = TypeVar('ResultT_bound')
-
-_IN_DURABLE_UNIT: ContextVar[bool] = ContextVar('pydantic_ai.durable_exec.in_durable_unit', default=False)
-
-
-def in_durable_unit() -> bool:
-    """Whether the current task is running a durable unit's body, set by `CallableOperationBackend`.
-
-    In-process engines need it where their own container check stays true inside a unit (Prefect's
-    `FlowRunContext` is set inside a task), so a `DurableWorkspace` call or a capability's durable
-    operation called from a tool goes direct. Every engine also sets it around a model unit, so an
-    `OpenAIResponsesModel` uses HTTP unless it can borrow an explicit outer model or agent scope's
-    WebSocket on the same event loop.
-    """
-    return _IN_DURABLE_UNIT.get()
-
-
-@contextmanager
-def durable_unit_scope() -> Generator[None]:
-    """Mark the current task as running a durable unit's body.
-
-    `CallableOperationBackend` enters it around every unit. A `RegisteredOperationBackend` enters it
-    around its worker-side handler, so a nested durable operation called from inside the unit (a
-    `DurableWorkspace` call, a capability's durable operation called from a tool) runs directly
-    instead of scheduling a second unit.
-    """
-    token = _IN_DURABLE_UNIT.set(True)
-    try:
-        yield
-    finally:
-        _IN_DURABLE_UNIT.reset(token)
 
 
 class BoundDurableOperation(Generic[ParamsT_bound, WireT_bound, ResultT_bound], Protocol):
@@ -101,6 +73,17 @@ class DurableOperationBackend(ABC, Generic[ConfigT]):
     @abstractmethod
     def registrations(self) -> Sequence[Callable[..., object]]: ...
 
+    def execution_attempt(self) -> int:
+        """Which execution of the durable unit running now this is, called from inside the unit.
+
+        It goes up each time the engine runs the unit again, for instance after a failure. An engine that counts the
+        attempts or claims of a whole task, rather than of the unit, may skip numbers and start above `1`. A model
+        unit's stream events record it as their origin's
+        [`execution_attempt`][pydantic_ai.messages.ModelResponseOrigin.execution_attempt], so a consumer can drop the
+        events of an earlier execution. Override it when the engine reports it; the default is `1`.
+        """
+        return 1
+
 
 class _CallableBoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Generic[ParamsT, WireT, ResultT]):
     def __init__(
@@ -128,6 +111,14 @@ class CallableOperationBackend(DurableOperationBackend[ConfigT]):
     [durable backend guide](https://pydantic.dev/docs/ai/capabilities/durable_execution/backends/).
     """
 
+    _receives_args_as_sent: ClassVar[bool] = False
+    """Internal, not public API: whether `execute` takes `args_as_sent: Mapping[str, Any] | None`.
+
+    For a tool call, these are its arguments as the model or a dispatcher such as Code Mode sent them, before
+    validation filled in defaults, so a journal engine (Absurd, pgtask) can tell a replayed call that differs from the
+    one it recorded. They can hold secrets, so the engine stores a digest of them, not the arguments.
+    """
+
     def __init__(self, *, namer: DurableOperationNamer, config: DurableOperationConfig[ConfigT]) -> None:
         self._namer = namer
         self._config = config
@@ -151,12 +142,18 @@ class CallableOperationBackend(DurableOperationBackend[ConfigT]):
                 with durable_unit_scope():
                     return operation.result_codec.dump(await operation.handler(params))
 
+            call = (
+                params.ctx._tool_call  # pyright: ignore[reportPrivateUsage]
+                if isinstance(params, ToolsetCallToolParams | DynamicToolsetCallToolParams)
+                else None
+            )
             payload = await self.execute(
                 operation_id=operation.operation_id,
                 name=invocation_name.operation_name,
                 body=body,
                 cache_key=cache_key,
                 config=resolved_config,
+                **({'args_as_sent': call.args_as_dict()} if call is not None and self._receives_args_as_sent else {}),
             )
             return operation.result_codec.load(payload)
 

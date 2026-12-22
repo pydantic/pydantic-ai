@@ -1,0 +1,416 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "605"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6-astra
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        - web_search_call.results
+        input:
+        - role: user
+          content: "A puzzle: let n be the number of positive divisors of 5040. If n is 60, the target is the Wikipedia article \"Hallgrimskirkja\"; otherwise \"Harpa (concert hall)\". Work it out first, then search the web for the target article and open it. Do not tell me anything about it. Reply with exactly the single word DONE."
+        reasoning:
+          effort: high
+          context: all_turns
+        store: true
+        tool_choice: auto
+        tools:
+        - type: web_search
+          search_context_size: low
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "5806"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_0e9b28da1b865a2f006b0f468e2d2087d293ad73f0f4a08d8e
+        object: response
+        created_at: 1796163214
+        status: completed
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1796163219
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6-astra
+        moderation: null
+        output:
+        - id: rs_0e9b28da1b865a2f006b0f468f20f887d29f963e6d1b2f8346
+          type: reasoning
+          content: []
+          encrypted_content: >-
+            gAAAAABrD0aTFrV3Oyz_MuY7akZPd3J5yrZKZ4MiMoSvtnfJEy93Nk6gmE3GS-kMRtCQgODfwFUQaM2BdTI3zJz5V90ujI7wzRDrKW8c8WjJVJRNytqoXr3oaCFMlJ6p-StJSRz7AKrYW2bmVHp3CmW8PlyhFvojr2XerR2tQwUXl9C-OCEK9DnHYDkQYQGEkehJxMNodUW259tQzAszcvqPSh-Kaq_QOyUBehI9g16n48sumbFp-mA_wP8sFy_Zn0bt6tAFv-OVuSBCW2khjR75nbtwDMBSu8pjmLzlwyeZ_X0B_ses3e53OcxlE5ZH8tbOO_rA53JxhKLpAAmNTE0qMlCWKu_fuxIMPSxErF9akKPg7-2bBDBBI7VqDWBuUnwbrEL1vXhckK0fgG034-lT0GErlgEnviPsQ8sWKOp2xiFh3yH0U7qZU2CktE35z0c2qdg5ONgu4ZfKNzdnqbCSqXl9lkoA1fQkYwfxOSJxxd3eh60DCwS3Gun-tCXqNdrz7-sxXHb7onOJ6YL3JiXdWZ2UyU7KGXFHgXlULHZCoG7dNtJKClhXS_wrXwcRLapDF2rcrNldbpDeWG7TSwPCZeMqNxQO3bx4VBTbMSyAaf3HdmdbwFpLLHw7PIV2Aex1zZj34GZrjrMrxfae51uFqrxJrusU6Y2yUrpFzkhJmKcgDRLnkTY0U16h6UIIFYAdD7VKx3WjmNUMjU0JWI9dOfTtNKTAgoLBm5lGuEb4-9GgB1ISs1tahFDr11NX7Gu_zA3jQfXoF1N_r3Or2HNrBLfG50BiM2OcnGdnRdCDI_QWDFDxdvx83MQ0XYtBuqH58lbB_ACKb3elsN2uD9SmVDsgCb9ssqbewrGV9FC_3kK4dblNcBrluxqyHHGJcTASiT8ycqJPIXzPV1akxyefLtRLM_gm-4P5oHynaB0BMBaAC3gsYBRsgpEnfS_A2B6HciOC3mmVa6Q5PJZxm8ZH5clF4PzhoWmTXqR1szNBufqvrKenHnvUnNrI_LtHZBZGQITYmtL1HfBQcS9Uow0jWEJmlufQ0mA7Pd_yzyu-doX2OkxGtHFwR5vcQMvdSznK2r-ebL9kFzhEdjOVOyJvQYlRdtCDLYyC4QkaqBecUOYmXDwb75VQDSUGrbihTCID2dCrFcFziWNR2W5YEtYw-L3U74BgpM1n1AZYTU7f8ql9T_htk8Hqdgg2HL08a0UON_JD5RpKMjaETDN6y-IiZrBEKb8UkdgeMHPDjdbd8L8kczRaYAMcpSpfCOeBxPQ4yHajiAQfvpUh88fjW-Tj-Ykple9t3a7r5PEquztCyzGccXJVN_PuHlt3jjDtSNZWQHF6sivu6g65wOoIf3rO4U6shLYKWvk7ZDJSW5zTiaNYuV2orwv6BWp2OAJjrI5tQgw1Iah38BKldK57Y8iRsf2LNA_cHg9CdRS-veXuyDflfd0cOMwX0L3U7Iz1JiEtnJXnMQ0QGqRAzTmoYKDt3c9roKEfxEu-llEXUezRWboSiQ7OyLltA-E7ObJFTQVMg5yPyFinqDTbWI9B5t6_z-Tznzw4Liu_S8wdouosQgQom6zpHCWLWIv4gkJfNuqXj-6v1C6tNqf-J23AUd_DiN3xDhi323Ni5FpeYSX3p86QkYAxK1EAltNgfJpt9rAZKlUpPCAX2Ac2QctU4Z6tTf9yRi6P1kzGSqF8Cdmg-IL3msNBE5KLYGsMzIOXNc8XBxJnYVeFK0o6UFYSaVBxEX9wIxZoItlUBzGkDkSouPDQ9s7Lcvx2tUUJ8n3dpZ5lyepklJiZWNh4XCKQAiavlNaVcO5wG4_N1r0ZFnNGy3n0wuGKUgWO4uR3fTCTdmJrsS8s7O8865VH0OTfQ0wZhUgRPnnHDWH0XgjD5oFMOXU_iJ3LeFGQF58vv0pWArJqq013-sJG4Zva6iPSCAyENOX0TFhtkpz0rWRZIZDiLG9h-0gAQGQ6I9KI8YXGctKxxmrFP9tucCbpmbynKKSeDg6Oyjm0qwyFZAnWGcjEEMP4q3jziyVSjp5Rk4Cy3ZXn6CqK_mmdU9xNf58lmQ4_Ep-Fd4mrXoCyEpyVKU1QNKD5FxtFDuyoAImmkYb1XlSeD1bgi9cEcB7dCt4-0RmUYzngbLselwO54_gq55I9GAnQJA81F4uXTjx9uYw9TJfjk6JEHUa61Pdj7tc50XeHI7mOnb-sf8oLItp_fJ46v99YsImXldheMEs_TDjwH_Rs01SbYe4YwkoCP14GL6CcYLAyA7byrUPQTo0QgNAMyGKw3jb5WLuE-vAa9zF6AYMY-YaK0A0fbY79XdD9AeLyxHs3o1yY0Vn1XNHGpIou88NGpKK68lh_0dV7zK5Q6DXkn-J54-6wwALV-jcAyYszlzOqtM9Ca6jfrz1fP5HJ1pF_NprT0fY-iVE9aLcz1QfAlaXeFTr5KEIK-Ulen8szvFN7SayeMLdoi8-rkAO_rYUh0TPp6XgxaTrnw-AK-OPA7msJuukMH81Dn1kc4JW05aoreJNAp2FPq4rkmmzQrXn_raLII7CQdAlBO2cTgTlsQD3tYv0mFu8Ph0AGgPMgoBrU9QIyfNVXONx0cWHbU7YzlUQmiyMUAJa0HfIgDt9st9-Zv-WnDf3831WiffTR8-9NCx7yahKYZyRJeakjlXPJHxQ5sfnIwb22yIfa5eYsF1tROP_SJt3Q7-K8MEHKXnxGaeJZbGOtBBbU0jO0e0yz4jP9MxzxeXdycN1YOkL5cpbwa1MqLlGgJqGSPHWfsExG65R1pDInCdinW3c2D7FRAw68dvmyQ8Nn2j05Jkdf-9nAvdL4BQ7OnEhUfyOZFYfcQ5JqITlCBeyT5GLcSs0oKy-IlkxwKSvtNY0Dkti22tZla0Ix
+          summary: []
+        - id: ws_0e9b28da1b865a2f006b0f46906eac87d299c9f1eae499d806
+          type: web_search_call
+          status: completed
+          action:
+            type: search
+            queries:
+            - site:en.wikipedia.org/wiki/ Hallgrimskirkja
+            query: site:en.wikipedia.org/wiki/ Hallgrimskirkja
+          results:
+          - type: text_result
+            snippet: "citeturn490357search0 [wordlim: 200] Crawled: 2 months ago; Website | hallgrimskirkja.is ... The design is similar in style to the expressionist architecture of Grundtvig's Church (Grundtvigskirken) of Copenhagen, Denmark, completed in 1940, which has been described as a likely influence, alongside the expressionist Kirche am Hohenzollernplatz in Berlin, Germany (completed in 1933). ... \"Hallgrimskirkja, Reykjavik\".\nHallgrímskirkja\nChurch in Iceland\n\nHallgrímskirkja\n\nHallgrímskirkja\n\n64°08′30′′N 21°55′36′′W\uFEFF / \uFEFF64.1417°N 21.9266°W\nCountry | Iceland\nDenomination | Lutheran\nWebsite | hallgrimskirkja.is\nHistory\nStatus | Active\nFounded | 1945\nConsecrated | 26 October 1986\nArchitecture\n\nFunctional status\n\n | Parish church\nArchitect | Guðjón Samúelsson\nStyle | Expressionist Neo-Gothic\nCompleted | 1986\nAdministration\nParish | Reykjavík\nClergy\nBishop | Agnes M. Sigurðardóttir\nHallgrímskirkja (Icelandic pronunciation: [ˈhatl̥ˌkrimsˌchɪr̥ca], Church of Hallgrímur) is a Protestant Lutheran (Church of Iceland) parish church in Reykjavík, Iceland. At 74.5 metres (244 ft) tall, it is the largest church in Iceland and second tallest building in the country. Known for its distinctively curved spire and side wings, it has been described as having become an important symbol for Iceland's national identity since its completion in 1986. The church is named after the Icelandic poet and cleric Hallgrímur Pétursson (1614-1674), author of the Passion Hymns.\n## Bells\n\nThe church has a carillon of 29 bells in the tower. The three largest bells, Hallgrímur, Guðríður, and Steinunn, are named after Hallgrímur, his wife, and their daughter. The carillon is an instrument where bells are played from a keyboard. The bells ring every 15 minutes during the week from 9 AM to 9 PM and on weekends and holidays from noon to 9 PM, when the Protestant services are not held. The largest bell, Hallgrímur, also rings on the hour.\n## Organ\n\nThe church houses two large pipe organs. The first, a Rieger-Kloss organ was installed in 1946. It was moved to the South Wing when it opened and a new organ was built. The next pipe organ was commissioned from Frobenius in 1985. Soon after, in 1988 the church council decided that the Frobenius pipe organ wasn't big enough and commissioned another from the German organ builder Johannes Klais of Bonn. It has electronic action; the pipes are remote from the four manuals and pedal console. There are 102 ranks, 72 stops and 5275 pipes. It is 15 metres (49 ft) tall and weighs 25 metric tons (25 long tons; 28 short tons). Its construction was finished in December 1992.\n## Gallery\n\n* \n\nView north from the top of Hallgrímskirkja\n\n* \n\nChancel of Hallgrimskirkja image\n\n* \n\nHallgrímskirkja at night\n\n* \n\nNave of Hallgrimskirkja image\n\n* \n\nThe pipe organ\n\n* \n\nMain door\n\n* \n\nSanctuary\n\n* \n\nJesus statue and the organ with organist Solbergsson (2018)\n\n* \n\nSide view of Hallgrímskirkja at night\n\n* \n\nStatue of Leif Erikson image\n\nPanoramic view from the top of the Hallgrímskirkja Buildings in the city center of Reykjavik covered in snow, the airport on the left, the harbor in the middle and behind that the Atlantic Ocean, in the distance mountains covered with snow and a partly broken cloud cover.\n## External links\n\n*  Wikimedia Commons logo  Media related to Hallgrímskirkja at Wikimedia Commons \n* Official website (in Icelandic) \n* Hallgrímskirkja on the Icelandic Church Map Archived 2011-05-06 at the Wayback Machine\nHallgrímskirkja\n## Description\n\nSituated on the hilltop Skólavörðuholt [ˈskouːlaˌvœrðʏˌhɔl̥t] near the centre of Reykjavík, the church is one of the city's best-known landmarks and is visible from throughout the city. State Architect Guðjón Samúelsson's design of the church was commissioned in 1937. He is said to have designed it to resemble the trap rocks, mountains and glaciers of Iceland's landscape, in particular its columnar basalt \"organ pipe\" formations (such as those at Svartifoss). The design is similar in style to the expressionist architecture of Grundtvig's Church (Grundtvigskirken) of Copenhagen, Denmark, completed in 1940, which has been described as a likely influence, alongside the expressionist Kirche am Hohenzollernplatz in Berlin, Germany (completed in 1933).\n\nArchitecturally, Hallgrímskirkja consists of three parts: the tower with the distinctly curved side wings which house service facilities, a nave in more traditional architecture, and a sanctuary at the other end of the nave, whose cylindrical shape has been described as evoking Viking war helmets. Hallgrímskirkja also has a 244 ft (74.37 meter) dome.\n\nHallgrímskirkja is best described as a piece of Expressionist architecture because of its tower-like exterior, its rejection of traditional styles and its dynamic design. It was heavily influenced by the Grundtvigskirken, as noted above. Like Hallgrímskirkja, Grundtvigskirken, has an organ-like appearance.\n\nHallgrímskirkja in 1977 during construction.\n\nIt took 41 years to build the church. Construction began in 1945 and ended in 1986, but the landmark tower was completed long before the whole church was finished. The crypt beneath the choir was consecrated in 1948, the steeple and wings were completed in 1974, and the nave was consecrated in 1986. At the time of construction, the building was criticized as too old-fashioned and as a blend of different architectural styles. The church was originally intended to be shorter, but the leaders of the Church of Iceland wanted a large spire to outshine Landakotskirkja (Landakot's Church), which is the cathedral of the Catholic Church in Iceland.\n\nThe interior is 1,676 square metres (18,040 sq ft). Einar Jónsson donated the statue of Jesus to the church in 1948, which stands right next to the entrance to the nave. Jesus receives the Holy Spirit after being baptized in the Jordan.\n\nThe church is also used as an observation tower, with a lift providing access to the viewing deck with views of Reykjavík and the surrounding mountains.\n\nThe statue of explorer Leif Erikson (c.970 - c.1020) by Alexander Stirling Calder in front of the church predates its construction. It was a gift from the United States in honor of the 1930 Althing Millennial Festival, commemorating the 1000th anniversary of the convening of Iceland's parliament at Þingvellir in 930 AD.\nHallgrímskirkja\n## References\n*  Organ Fireworks VII - Christopher Herrick at the organ of the Hallgrimskirkja (CD). Hyperion. 1997. \n*  Benárd, Aurél (September 2018). \"Hallgrímskirkja, Reykjavík. A Late Example of Expressionist Church Architecture\". YBL Journal of Built Environment. 6 (1): 86-102. doi:10.2478/jbe-2018-0006. S2CID 73608519. \n*  Other Icelandic churches named in memory of the same Hallgrímur are the Hallgrímskirkja in Saurbær, where Hallgrímur was minister, and since 1957 the church of the same name in Kjósarhreppur. \n*  \"Um Hallgrímskirkju\". May 26, 2015. Archived from the original on June 1, 2021. Retrieved February 7, 2021. \n*  Noyes, David (March-April 2009). \"Iceland - Europe's coolest little hot spot\". Going Places. AAA: 28. \n*  \"EXPRESSIONISM\". architecture-history.org. Retrieved 2022-11-19. \n*  Árnadóttir, Vala. \"A Brief History of Hallgrímskirkja, Iceland's Picturesque Church\". The Culture Trip. Retrieved 29 November 2023. \n*  Steinsteypuöldin, retrieved 2017-01-18 \n*  Sachs, Andrea; Botsford, Jabin (May 6, 2016). \"Around the world in 20 days: Follow two reporters on a 21,623-mile journey\". EBSCO (19): 1. \n*  Hick, Brian (August 2006). \"Hallgrimskirkja, Reykjavik\". The Organ. Vol. 85. London. pp. 28-31. ProQuest 1186364.\n"
+            title: Hallgrímskirkja
+            url: https://en.wikipedia.org/wiki/Hallgr%C3%ADmskirkja
+          - type: text_result
+            snippet: "citeturn490357search1 [wordlim: 200] Crawled: 8 months ago; *  \"Hallgrim's Church\". west.is.\nHallgrímskirkja (Hvalfjörður)\nChurch in Hvalförður, Iceland\nHallgrímskirkja in 2007\n\nHallgrímskirkja (Icelandic pronunciation: [ˈhatl̥ˌkrimsˌchɪr̥ca], church of Hallgrímur), also known as Hallgrímskirkja í Saurbæ [i ˈsœyːrˌpaiː] or Saurbæjarkirkja [ˈsœyːrˌpaiːjarˌchɪr̥ca], is a church in Hvalfjarðarsveit, Iceland.\n## History\n\nThe church was consecrated on 28 July 1957 and is dedicated to Hallgrímur Pétursson (1614-1674), who was the pastor of the local parish between 1651 and 1669.\n\nIcelandic State Architect Guðjón Samúelsson (1887-1950) was the first to draw a model of the church and it was according to his design that the foundations were cast. However, work was postponed because of World War II. In 1953, architects Sigurður Guðmundsson (1885-1958) and Eiríkur Einarsson (1907-1969) came together to design the current concrete church, with its brick interiors, copper roof and 20-metre-high (66 ft) tower. Icelandic sculptor Gerður Helgadóttir (1928- 1975) designed the stained glass artwork of the church. The frescoes around the altar are the work of Finnish artist Lennart Segerstråle (1892-1975). The crucifix on the altar itself dates back to the 16th century.\n## References\n*  \"Hallgrímskirkja Í Saurbæ\", nat.is, retrieved December 1, 2019 \n*  \"Hallgrim's Church\". west.is. Retrieved December 1, 2019. \n*  Sarah Hinlicky Wilson (October 17, 2019). \"Hallgrímur Pétursson\". sarahhinlickywilson.com. Retrieved December 1, 2019. \n*  \"Hallgrímskirkja Í Saurbæ\". Archived from the original on 30 May 2012. Retrieved 5 September 2016. \n*  \"Guðjóns Samúelsson\". Menningarblað/Lesbók. Retrieved December 1, 2019. \n*  \"Sigurður Guðmundsson, Arkitekt\". Menningarblað/Lesbók. September 6, 1997. Retrieved December 1, 2019. \n*  \"Gerður Helgadóttir 1928 -1975\". gerdarsafn.is. Archived from the original on 2018-04-08. Retrieved December 1, 2019. \n*  \"Lennart Segerstråle\". Biografiskt lexikon för Finland. Retrieved December 1, 2019.\n## External links\n\n* Hallgrímskirkja on the Icelandic Church Map Archived 2011-07-23 at the Wayback Machine\n\n64°24′20′′N 21°37′32′′W\uFEFF / \uFEFF64.4055°N 21.6255°W\n"
+            title: Hallgrímskirkja (Hvalfjörður)
+            url: https://en.wikipedia.org/wiki/Hallgr%C3%ADmskirkja_%28Hvalfj%C3%B6r%C3%B0ur%29
+          - type: text_result
+            snippet: |-
+              citeturn490357search2 [wordlim: 200] Crawled: last year; He was cantor at Hallgrímskirkja church for nearly 40 years and was the founder and conductor of the Hallgrímskirkja Motet Choir and Schola Cantorum Reykjavicensis.
+              He was appointed Honorary Artist of the City of Reykjavík in 2002, and received the Icelandic Optimism Prize in 2006. In 2024, he received the Lifetime Achievement Award at the Icelandic Music Awards.
+
+              In 2021 Hörður announced his departure from Hallgrímskirkja church, following years of dispute with the church's board of directors. The choirs continued to perform under his direction in Harpa Concert Hall, including his final concert with the Motet Choir, in November 2022.
+              ## Selected recordings
+
+              * Icelandic Church Music. Hallgrímskirkja Motet Choir, 1990.
+              * Jónas Tómasson: Dýrð Krists (The Glory of Christ). Tónlistarfélag Ísafjarðar, 1997.
+              * Maurice Duruflé: Requiem. Hallgrímskirkja Motet Choir. Bella Musica, 1997.
+              * Ljósið þitt lýsi mér. Hallgrímskirkja Motet Choir, 2008.
+              * Hafliði Hallgrímsson: Passía. Hallgrímskirkja Motet Choir and Chamber Orchestra. Ondine, 2003.
+              * Hafliði Hallgrímsson: Choral Works. Schola Cantorum Reykjavicensis.
+            title: Hörður Áskelsson
+            url: https://en.wikipedia.org/wiki/H%C3%B6r%C3%B0ur_%C3%81skelsson
+          - type: text_result
+            snippet: |
+              citeturn490357search3 [wordlim: 200] Crawled: last month; Der Turm trägt drei große Kirchenglocken mit der Schlagtonfolge h° - d′ - e′ und ein Carillon mit 29 Glocken. ... *  https://www.hallgrimskirkja.is/is/tonlist/orgelin/klais-orgel Website Hallgrímskirkja
+            title: Hallgrímskirkja
+            url: https://de.wikipedia.org/wiki/Hallgr%C3%ADmskirkja
+          - type: text_result
+            snippet: |
+              citeturn490357search4 [wordlim: 200] Crawled: 2 months ago; * Friðaðar kirkjur í Vestfjarðaprófastdæmi: Holtskirkja, Hólskirkja í Bolungarvík, Hrafnseyrarkirkja, Hraunskirkja í Keldudal, Kirkjubólskirkja í Valþjófsdal, Mýrarkirkja í Dýrafirði, Staðarkirkja í Súgandafirði, Sæbólskirkja á Ingjaldssandi, Þingeyrakirkja // Kirkjur Íslands (исл.). -- Reykjavík: Minjastofnun Íslands, Þjóðminjasafn Íslands og Biskupsstofa, 2017. -- Т. ... * Hallgrímskirkja í Saurbæ á Hvalfjarðarströnd // Kirkjur Íslands (исл.). -- Reykjavík: Minjastofnun Íslands, Þjóðminjasafn Íslands og Biskupsstofa, 2018. -- Т.
+            title: Список церквей Исландии
+            url: >-
+              https://ru.wikipedia.org/wiki/%D0%A1%D0%BF%D0%B8%D1%81%D0%BE%D0%BA_%D1%86%D0%B5%D1%80%D0%BA%D0%B2%D0%B5%D0%B9_%D0%98%D1%81%D0%BB%D0%B0%D0%BD%D0%B4%D0%B8%D0%B8
+          - type: text_result
+            snippet: |
+              citeturn490357search5 [wordlim: 200] Crawled: 8 months ago; Notable work | Hallgrímskirkja, University of Iceland, National Theatre of Iceland, Akureyrarkirkja, and many others buildings
+            title: Guðjón Samúelsson
+            url: https://en.wikipedia.org/wiki/Gu%C3%B0j%C3%B3n_Sam%C3%BAelsson
+        - id: ws_0e9b28da1b865a2f006b0f46923d9887d2aea043423f11b477
+          type: web_search_call
+          status: completed
+          action:
+            type: open_page
+            url: https://en.wikipedia.org/wiki/Hallgr%C3%ADmskirkja
+          results:
+          - type: text_result
+            snippet: "citeturn116168view0 [wordlim: 200] Crawled: today; Content type: text/html; Source: open({\"ref_id\":\"turn490357search0\",\"lineno\":null}); Total lines: 299\nL135: Print/export\nL136: \nL137:   * 【77†Download as PDF】\nL138:   * Printable version\nL139: \nL140: In other projects\nL141: \nL142:   * 【78†Wikimedia Commons†commons.wikimedia.org】\nL143:   * 【79†Wikidata item†www.wikidata.org】\nL144: \nL145: Appearance\nL146: \nL147: [Button: move to sidebar] [Button: hide]\nL148: \nL149: 【80†Coordinates】: 【81†64°08′30′′N 21°55′36′′W\uFEFF / \uFEFF64.1417°N 21.9266°W\uFEFF / 64.1417; -21.9266†geohack.toolforge.org】\nL150: \nL151: This article is about the church in Reykjavík. For the church in 【82†Hvalfjarðarsveit】, see 【83†Hallgrímskirkja (Hvalfjörður)】.\nL152: Hallgrímskirkja\nL153: ---\nL154: 【84†Image: Map†maps.wikimedia.org】Hallgrímskirkja\nL155: 【81†64°08′30′′N 21°55′36′′W\uFEFF / \uFEFF64.1417°N 21.9266°W\uFEFF / 64.1417; -21.9266†geohack.toolforge.org】\nL156: Country  | 【85†Iceland】\nL157: 【86†Denomination】  | 【87†Lutheran】\nL158: Website  | 【88†hallgrimskirkja.is†hallgrimskirkja.is】\nL159: History\nL160: ---\nL161: Status  | Active\nL162: Founded  | 1945\nL163: 【89†Consecrated】  | 26 October 1986\nL164: Architecture\nL165: ---\nL166: Functional status  | 【90†Parish church】\nL167: Architect  | 【91†Guðjón Samúelsson】\nL168: 【92†Style】  | 【93†Expressionist】 【94†Neo-Gothic】\nL169: Completed  | 1986\nL170: Administration\nL171: ---\nL172: 【95†Parish】  | 【96†Reykjavík】\nL173: Clergy\nL174: ---\nL175: 【97†Bishop】  | 【98†Agnes M. Sigurðardóttir】\nL176: Hallgrímskirkja (Icelandic pronunciation: 【99†[ˈhatl̥ˌkrimsˌchɪr̥ca]】, Church of Hallgrímur) is a Protestant 【87†Lutheran】 (【100†Church of Iceland】) parish church in 【96†Reykjavík】, Iceland.\nL177: At 74.5 metres (244 ft) tall, it is the largest church in Iceland and 【101†second tallest building in the country】.^{【102†[1]】} Known for its distinctively curved spire and side wings, it has been described as having become an important symbol for Iceland's national identity since its completion in 1986.^{【103†[2]】} The church is named after the Icelandic poet and cleric 【104†Hallgrímur Pétursson】 (1614-1674), author of the 【105†Passion Hymns】.^{【106†[3]】}\nL178: ## Description\nL179: \nL180: [【107†edit】]\nL181: Situated on the hilltop Skólavörðuholt 【99†[ˈskouːlaˌvœrðʏˌhɔl̥t]】 near the centre of Reykjavík, the church is one of the city's best-known landmarks and is visible from throughout the city. State Architect 【91†Guðjón Samúelsson】's design of the church was commissioned in 1937.\nL182: He is said to have designed it to resemble the 【108†trap rocks】, 【109†mountains】 and 【110†glaciers】 of Iceland's landscape,^{【111†[4]】}^{【112†[5]】} in particular its 【113†columnar basalt】 \"organ pipe\" formations (such as those at 【114†Svartifoss】).^{【103†[2]】} The design is similar in style to the 【93†expressionist architecture】 of 【115†Grundtvig's Church】 (Grundtvigskirken) of 【116†Copenhagen】, Denmark, completed in 1940, which has been described as a likely influence, alongside the expressionist 【117†Kirche am Hohenzollernplatz】 in Berlin, Germany (completed in 1933).^{【103†[2]】}\nL183: Architecturally, Hallgrímskirkja consists of three parts: the tower with the distinctly curved side wings which house service facilities, a 【118†nave】 in more traditional architecture, and a sanctuary at the other end of the nave, whose cylindrical shape has been described as evoking Viking war helmets.^{【103†[2]】} Hallgrímskirkja also has a 244 ft (74.37 meter) dome.^{【103†[2]】}\nL184: Hallgrímskirkja is best described as a piece of Expressionist architecture because of its tower-like exterior, its rejection of traditional styles and its dynamic design.^{【119†[6]】}^{【103†[2]】} It was heavily influenced by the Grundtvigskirken, as noted above. Like Hallgrímskirkja, Grundtvigskirken, has an organ-like appearance.^{【103†[2]】}\nL185: \nL186: Hallgrímskirkja in 1977 during construction.\nL187: It took 41 years to build the church.^{【120†[7]】} Construction began in 1945 and ended in 1986, but the landmark tower was completed long before the whole church was finished.\nL188: The 【121†crypt】 beneath the choir was 【89†consecrated】 in 1948, the 【122†steeple】 and wings were completed in 1974,^{【112†[5]】} and the 【118†nave】 was consecrated in 1986.^{【102†[1]】} At the time of construction, the building was criticized as too old-fashioned and as a blend of different architectural styles.^{【123†[8]】} The church was originally intended to be shorter, but the leaders of the Church of Iceland wanted a large spire to outshine 【124†Landakotskirkja】 (Landakot's Church), which is the cathedral of the 【125†Catholic Church in Iceland】.^{【123†[8]】}\nL189: The interior is 1,676 square metres (18,040 sq ft). 【126†Einar Jónsson】 donated the statue of Jesus to the church in 1948, which stands right next to the entrance to the nave. Jesus receives the Holy Spirit after being baptized in the Jordan.\nL190: \nL191: The church is also used as an 【127†observation tower】, with a lift providing access to the viewing deck with views of Reykjavík and the surrounding mountains.^{【128†[9]】}\nL192: 【129†The statue】 of explorer 【130†Leif Erikson】 (c.970 - c.1020) by 【131†Alexander Stirling Calder】 in front of the church predates its construction. It was a gift from the United States in honor of the 1930 【132†Althing】 Millennial Festival, commemorating the 1000th anniversary of the convening of Iceland's 【133†parliament】 at 【134†Þingvellir】 in 930 AD.^{【112†[5]】}\nL193: ## Bells\nL194: \nL195: [【135†edit】]\nL196: \nL197: The church has a carillon of 29 bells in the tower. The three largest bells, Hallgrímur, Guðríður, and Steinunn, are named after Hallgrímur, his wife, and their daughter. The carillon is an instrument where bells are played from a keyboard. The bells ring every 15 minutes during the week from 9 AM to 9 PM and on weekends and holidays from noon to 9 PM, when the Protestant services are not held. The largest bell, Hallgrímur, also rings on the hour.\nL198: ## Organ\nL199: \nL200: [【136†edit】]\nL201: The church houses two large 【137†pipe organs】.\nL202: The first, a Rieger-Kloss organ was installed in 1946.^{【138†[10]】} It was moved to the South Wing when it opened and a new organ was built.^{【138†[10]】} The next pipe organ was commissioned from Frobenius in 1985.^{【138†[10]】} Soon after, in 1988 the church council decided that the Frobenius pipe organ wasn't big enough and commissioned another from the German organ builder 【139†Johannes Klais】 of 【140†Bonn】.^{【138†[10]】} It has electronic action; the pipes are remote from the four 【141†manuals】 and 【142†pedal】 console.\nL203: There are 102 ranks, 72 stops and 5275 pipes.^{【102†[1]】} It is 15 metres (49 ft) tall and weighs 25 metric tons (25 long tons; 28 short tons). Its construction was finished in December 1992.\nL204: ## Gallery\nL205: \nL206: [【143†edit】]\nL207: \nL208:   * View north from the top of Hallgrímskirkja\nL209: \nL210:   * 【144†Chancel】 of Hallgrimskirkja\nL211: \nL212:   * Hallgrímskirkja at night\nL213: \nL214:   * 【118†Nave】 of Hallgrimskirkja\nL215: \nL216:   * The pipe organ\nL217: \nL218:   * Main door\nL219: \nL220:   * Sanctuary\nL221: \nL222:   * Jesus statue and the organ with organist Solbergsson (2018)\nL223: \nL224:   * Side view of Hallgrímskirkja at night\nL225: \nL226:   * 【129†Statue】 of 【130†Leif Erikson】\nL227: \nL228: Panoramic view from the top of the Hallgrímskirkja\nL229: ## References\nL230: \nL231: [【145†edit】]\nL232:   1. 【146†1】 【147†2】 【148†3】 Organ Fireworks VII - 【149†Christopher Herrick】 at the organ of the Hallgrimskirkja (CD). Hyperion. 1997.\nL233:   2. 【150†1】 【151†2】 【152†3】 【153†4】 【154†5】 【155†6】 【156†7】 Benárd, Aurél (September 2018). 【157†\"Hallgrímskirkja, Reykjavík. A Late Example of Expressionist Church Architecture\"†doi.org】. YBL Journal of Built Environment. 6 (1): 86-102. 【158†doi】:【157†10.2478/jbe-2018-0006†doi.org】. 【159†S2CID】 【160†73608519†api.semanticscholar.org】.\nL234:   3. 【161†↑】 Other Icelandic churches named in memory of the same Hallgrímur are the Hallgrímskirkja in 【162†Saurbær】, where Hallgrímur was minister, and since 1957 the church of the same name in 【163†Kjósarhreppur】.\nL235:   4. 【164†↑】 【165†\"Um Hallgrímskirkju\"†web.archive.org】. May 26, 2015. Archived from 【166†the original†www.hallgrimskirkja.is】 on June 1, 2021. Retrieved February 7, 2021.\nL236:   5. 【167†1】 【168†2】 【169†3】 Noyes, David (March-April 2009). \"Iceland - Europe's coolest little hot spot\". Going Places. 【170†AAA】: 28.\nL237:   6. 【171†↑】 【172†\"EXPRESSIONISM\"†architecture-history.org】. architecture-history.org. Retrieved 2022-11-19.\nL238:   7. 【173†↑】 Árnadóttir, Vala. 【174†\"A Brief History of Hallgrímskirkja, Iceland's Picturesque Church\"†theculturetrip.com】. The Culture Trip. Retrieved 29 November 2023.\nL239:   8. 【175†1】 【176†2】 【177†Steinsteypuöldin†ruv.is】, retrieved 2017-01-18\nL240:   9. 【178†↑】 Sachs, Andrea; Botsford, Jabin (May 6, 2016). 【179†\"Around the world in 20 days: Follow two reporters on a 21,623-mile journey\"†www.washingtonpost.com】. EBSCO (19): 1.\nL241:   10. 【180†1】 【181†2】 【182†3】 【183†4】 Hick, Brian (August 2006). \"Hallgrimskirkja, Reykjavik\". The Organ. Vol. 85. London. pp. 28-31. 【184†ProQuest】 【185†1186364†www.proquest.com】.\nL242: ## External links\nL243: \nL244: [【186†edit】]\nL245: \nL246:   * Media related to 【78†Hallgrímskirkja†commons.wikimedia.org】 at Wikimedia Commons\nL247:   * 【187†Official website†www.hallgrimskirkja.is】 (in Icelandic)\nL248:   * 【188†Hallgrímskirkja on the Icelandic Church Map†kirkjukort.net】 【189†Archived†web.archive.org】 2011-05-06 at the 【190†Wayback Machine】\nL249: \nL250: 【191†Image】\nL251: \nL252: Retrieved from \"【72†https://en.wikipedia.org/w/index.php?title=Hallgrímskirkja&oldid=1374383246】\"\nL253: \nL254: 【192†Categories】:\nL255:   * 【193†Towers in Iceland】\nL256:   * 【194†Churches completed in 1986】\nL257:   * 【195†Churches in Reykjavík】\nL258:   * 【196†Art Deco architecture】\nL259:   * 【197†Terminating vistas】\nL260:   * 【198†Tourist attractions in Reykjavík】\nL261:   * 【199†Expressionist architecture】\nL262: \nL263: Hidden categories:\nL264:   * 【200†Pages using gadget WikiMiniAtlas】\nL265:   * 【201†Articles with short description】\nL266:   * 【202†Short description is different from Wikidata】\nL267:   * 【203†Coordinates on Wikidata】\nL268:   * 【204†Pages with Icelandic IPA】\nL269:   * 【205†All articles with unsourced statements】\nL270:   * 【206†Articles with unsourced statements from September 2020】\nL271:   * 【207†Commons category link from Wikidata】\nL272:   * 【208†Articles with Icelandic-language sources (is)】\nL273:   * 【209†Webarchive template wayback links】\nL274:   * 【210†Pages using the Kartographer extension】\nL275:   * This page was last edited on 11 September 2026, at 18:37 (UTC).\nL276:   * Page was rendered with 【211†Parsoid†www.mediawiki.org】.\nL277:   * Text is available under the 【212†Creative Commons Attribution-ShareAlike 4.0 License】; additional terms may apply. By using this site, you agree to the 【213†Terms of Use†foundation.wikimedia.org】 and 【214†Privacy Policy†foundation.wikimedia.org】. Wikipedia® is a registered trademark of the 【215†Wikimedia Foundation, Inc.†wikimediafoundation.org】, a non-profit organization.\nL278:   * 【214†Privacy policy†foundation.wikimedia.org】\nL279:   * 【5†About Wikipedia】\nL280:   * 【216†Disclaimers】\nL281:   * 【6†Contact Wikipedia】\nL282:   * 【217†Legal & safety contacts†foundation.wikimedia.org】\nL283:   * 【218†Code of Conduct†foundation.wikimedia.org】\nL284:   * 【219†Developers†developer.wikimedia.org】\nL285:   * 【220†Statistics†stats.wikimedia.org】\nL286:   * 【221†Cookie statement†foundation.wikimedia.org】\nL287:   * Search\nL288: \nL289: [Input: Search Wikipedia]\nL290: \nL291: [Input]\nL292: \nL293: [Button: Search]\nL294: \nL295: [Input] Toggle the table of contents\nL296: \nL297: Hallgrímskirkja\n"
+            title: Hallgrímskirkja - Wikipedia
+            url: https://en.wikipedia.org/wiki/Hallgr%C3%ADmskirkja
+        - id: msg_0e9b28da1b865a2f006b0f4693956487d2bc5b7026dfd9d612
+          type: message
+          status: completed
+          content:
+          - type: output_text
+            annotations: []
+            logprobs: []
+            text: DONE
+          phase: final_answer
+          role: assistant
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 1
+        tools:
+        - type: web_search
+          return_token_budget: default
+          search_content_types:
+          - text
+          search_context_size: low
+          user_location:
+            type: approximate
+            city: null
+            country: US
+            region: null
+            timezone: null
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 12615
+          input_tokens_details:
+            cache_write_tokens: 4517
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 4517
+            cached_tokens: 0
+          output_tokens: 122
+          output_tokens_details:
+            reasoning_tokens: 117
+          total_tokens: 12737
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-01T22:13:40.223292+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "32030"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6-astra
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        - web_search_call.results
+        input:
+        - role: user
+          content: "A puzzle: let n be the number of positive divisors of 5040. If n is 60, the target is the Wikipedia article \"Hallgrimskirkja\"; otherwise \"Harpa (concert hall)\". Work it out first, then search the web for the target article and open it. Do not tell me anything about it. Reply with exactly the single word DONE."
+        - id: rs_0e9b28da1b865a2f006b0f468f20f887d29f963e6d1b2f8346
+          summary: []
+          encrypted_content: >-
+            gAAAAABrD0aTFrV3Oyz_MuY7akZPd3J5yrZKZ4MiMoSvtnfJEy93Nk6gmE3GS-kMRtCQgODfwFUQaM2BdTI3zJz5V90ujI7wzRDrKW8c8WjJVJRNytqoXr3oaCFMlJ6p-StJSRz7AKrYW2bmVHp3CmW8PlyhFvojr2XerR2tQwUXl9C-OCEK9DnHYDkQYQGEkehJxMNodUW259tQzAszcvqPSh-Kaq_QOyUBehI9g16n48sumbFp-mA_wP8sFy_Zn0bt6tAFv-OVuSBCW2khjR75nbtwDMBSu8pjmLzlwyeZ_X0B_ses3e53OcxlE5ZH8tbOO_rA53JxhKLpAAmNTE0qMlCWKu_fuxIMPSxErF9akKPg7-2bBDBBI7VqDWBuUnwbrEL1vXhckK0fgG034-lT0GErlgEnviPsQ8sWKOp2xiFh3yH0U7qZU2CktE35z0c2qdg5ONgu4ZfKNzdnqbCSqXl9lkoA1fQkYwfxOSJxxd3eh60DCwS3Gun-tCXqNdrz7-sxXHb7onOJ6YL3JiXdWZ2UyU7KGXFHgXlULHZCoG7dNtJKClhXS_wrXwcRLapDF2rcrNldbpDeWG7TSwPCZeMqNxQO3bx4VBTbMSyAaf3HdmdbwFpLLHw7PIV2Aex1zZj34GZrjrMrxfae51uFqrxJrusU6Y2yUrpFzkhJmKcgDRLnkTY0U16h6UIIFYAdD7VKx3WjmNUMjU0JWI9dOfTtNKTAgoLBm5lGuEb4-9GgB1ISs1tahFDr11NX7Gu_zA3jQfXoF1N_r3Or2HNrBLfG50BiM2OcnGdnRdCDI_QWDFDxdvx83MQ0XYtBuqH58lbB_ACKb3elsN2uD9SmVDsgCb9ssqbewrGV9FC_3kK4dblNcBrluxqyHHGJcTASiT8ycqJPIXzPV1akxyefLtRLM_gm-4P5oHynaB0BMBaAC3gsYBRsgpEnfS_A2B6HciOC3mmVa6Q5PJZxm8ZH5clF4PzhoWmTXqR1szNBufqvrKenHnvUnNrI_LtHZBZGQITYmtL1HfBQcS9Uow0jWEJmlufQ0mA7Pd_yzyu-doX2OkxGtHFwR5vcQMvdSznK2r-ebL9kFzhEdjOVOyJvQYlRdtCDLYyC4QkaqBecUOYmXDwb75VQDSUGrbihTCID2dCrFcFziWNR2W5YEtYw-L3U74BgpM1n1AZYTU7f8ql9T_htk8Hqdgg2HL08a0UON_JD5RpKMjaETDN6y-IiZrBEKb8UkdgeMHPDjdbd8L8kczRaYAMcpSpfCOeBxPQ4yHajiAQfvpUh88fjW-Tj-Ykple9t3a7r5PEquztCyzGccXJVN_PuHlt3jjDtSNZWQHF6sivu6g65wOoIf3rO4U6shLYKWvk7ZDJSW5zTiaNYuV2orwv6BWp2OAJjrI5tQgw1Iah38BKldK57Y8iRsf2LNA_cHg9CdRS-veXuyDflfd0cOMwX0L3U7Iz1JiEtnJXnMQ0QGqRAzTmoYKDt3c9roKEfxEu-llEXUezRWboSiQ7OyLltA-E7ObJFTQVMg5yPyFinqDTbWI9B5t6_z-Tznzw4Liu_S8wdouosQgQom6zpHCWLWIv4gkJfNuqXj-6v1C6tNqf-J23AUd_DiN3xDhi323Ni5FpeYSX3p86QkYAxK1EAltNgfJpt9rAZKlUpPCAX2Ac2QctU4Z6tTf9yRi6P1kzGSqF8Cdmg-IL3msNBE5KLYGsMzIOXNc8XBxJnYVeFK0o6UFYSaVBxEX9wIxZoItlUBzGkDkSouPDQ9s7Lcvx2tUUJ8n3dpZ5lyepklJiZWNh4XCKQAiavlNaVcO5wG4_N1r0ZFnNGy3n0wuGKUgWO4uR3fTCTdmJrsS8s7O8865VH0OTfQ0wZhUgRPnnHDWH0XgjD5oFMOXU_iJ3LeFGQF58vv0pWArJqq013-sJG4Zva6iPSCAyENOX0TFhtkpz0rWRZIZDiLG9h-0gAQGQ6I9KI8YXGctKxxmrFP9tucCbpmbynKKSeDg6Oyjm0qwyFZAnWGcjEEMP4q3jziyVSjp5Rk4Cy3ZXn6CqK_mmdU9xNf58lmQ4_Ep-Fd4mrXoCyEpyVKU1QNKD5FxtFDuyoAImmkYb1XlSeD1bgi9cEcB7dCt4-0RmUYzngbLselwO54_gq55I9GAnQJA81F4uXTjx9uYw9TJfjk6JEHUa61Pdj7tc50XeHI7mOnb-sf8oLItp_fJ46v99YsImXldheMEs_TDjwH_Rs01SbYe4YwkoCP14GL6CcYLAyA7byrUPQTo0QgNAMyGKw3jb5WLuE-vAa9zF6AYMY-YaK0A0fbY79XdD9AeLyxHs3o1yY0Vn1XNHGpIou88NGpKK68lh_0dV7zK5Q6DXkn-J54-6wwALV-jcAyYszlzOqtM9Ca6jfrz1fP5HJ1pF_NprT0fY-iVE9aLcz1QfAlaXeFTr5KEIK-Ulen8szvFN7SayeMLdoi8-rkAO_rYUh0TPp6XgxaTrnw-AK-OPA7msJuukMH81Dn1kc4JW05aoreJNAp2FPq4rkmmzQrXn_raLII7CQdAlBO2cTgTlsQD3tYv0mFu8Ph0AGgPMgoBrU9QIyfNVXONx0cWHbU7YzlUQmiyMUAJa0HfIgDt9st9-Zv-WnDf3831WiffTR8-9NCx7yahKYZyRJeakjlXPJHxQ5sfnIwb22yIfa5eYsF1tROP_SJt3Q7-K8MEHKXnxGaeJZbGOtBBbU0jO0e0yz4jP9MxzxeXdycN1YOkL5cpbwa1MqLlGgJqGSPHWfsExG65R1pDInCdinW3c2D7FRAw68dvmyQ8Nn2j05Jkdf-9nAvdL4BQ7OnEhUfyOZFYfcQ5JqITlCBeyT5GLcSs0oKy-IlkxwKSvtNY0Dkti22tZla0Ix
+          type: reasoning
+        - name: web_search
+          arguments: "{\"type\":\"search\",\"queries\":[\"site:en.wikipedia.org/wiki/ Hallgrimskirkja\"],\"query\":\"site:en.wikipedia.org/wiki/ Hallgrimskirkja\"}"
+          call_id: ws_0e9b28da1b865a2f006b0f46906eac87d299c9f1eae499d806
+          type: function_call
+        - type: function_call_output
+          call_id: ws_0e9b28da1b865a2f006b0f46906eac87d299c9f1eae499d806
+          output: "[{\"type\":\"text_result\",\"snippet\":\" [wordlim: 200] Crawled: 2 months ago; Website | hallgrimskirkja.is ... The design is similar in style to the expressionist architecture of Grundtvig's Church (Grundtvigskirken) of Copenhagen, Denmark, completed in 1940, which has been described as a likely influence, alongside the expressionist Kirche am Hohenzollernplatz in Berlin, Germany (completed in 1933). ... \\\"Hallgrimskirkja, Reykjavik\\\".\\nHallgrímskirkja\\nChurch in Iceland\\n\\nHallgrímskirkja\\n\\nHallgrímskirkja\\n\\n64°08′30′′N 21°55′36′′W\uFEFF / \uFEFF64.1417°N 21.9266°W\\nCountry | Iceland\\nDenomination | Lutheran\\nWebsite | hallgrimskirkja.is\\nHistory\\nStatus | Active\\nFounded | 1945\\nConsecrated | 26 October 1986\\nArchitecture\\n\\nFunctional status\\n\\n | Parish church\\nArchitect | Guðjón Samúelsson\\nStyle | Expressionist Neo-Gothic\\nCompleted | 1986\\nAdministration\\nParish | Reykjavík\\nClergy\\nBishop | Agnes M. Sigurðardóttir\\nHallgrímskirkja (Icelandic pronunciation: [ˈhatl̥ˌkrimsˌchɪr̥ca], Church of Hallgrímur) is a Protestant Lutheran (Church of Iceland) parish church in Reykjavík, Iceland. At 74.5 metres (244 ft) tall, it is the largest church in Iceland and second tallest building in the country. Known for its distinctively curved spire and side wings, it has been described as having become an important symbol for Iceland's national identity since its completion in 1986. The church is named after the Icelandic poet and cleric Hallgrímur Pétursson (1614-1674), author of the Passion Hymns.\\n## Bells\\n\\nThe church has a carillon of 29 bells in the tower. The three largest bells, Hallgrímur, Guðríður, and Steinunn, are named after Hallgrímur, his wife, and their daughter. The carillon is an instrument where bells are played from a keyboard. The bells ring every 15 minutes during the week from 9 AM to 9 PM and on weekends and holidays from noon to 9 PM, when the Protestant services are not held. The largest bell, Hallgrímur, also rings on the hour.\\n## Organ\\n\\nThe church houses two large pipe organs. The first, a Rieger-Kloss organ was installed in 1946. It was moved to the South Wing when it opened and a new organ was built. The next pipe organ was commissioned from Frobenius in 1985. Soon after, in 1988 the church council decided that the Frobenius pipe organ wasn't big enough and commissioned another from the German organ builder Johannes Klais of Bonn. It has electronic action; the pipes are remote from the four manuals and pedal console. There are 102 ranks, 72 stops and 5275 pipes. It is 15 metres (49 ft) tall and weighs 25 metric tons (25 long tons; 28 short tons). Its construction was finished in December 1992.\\n## Gallery\\n\\n* \\n\\nView north from the top of Hallgrímskirkja\\n\\n* \\n\\nChancel of Hallgrimskirkja image\\n\\n* \\n\\nHallgrímskirkja at night\\n\\n* \\n\\nNave of Hallgrimskirkja image\\n\\n* \\n\\nThe pipe organ\\n\\n* \\n\\nMain door\\n\\n* \\n\\nSanctuary\\n\\n* \\n\\nJesus statue and the organ with organist Solbergsson (2018)\\n\\n* \\n\\nSide view of Hallgrímskirkja at night\\n\\n* \\n\\nStatue of Leif Erikson image\\n\\nPanoramic view from the top of the Hallgrímskirkja Buildings in the city center of Reykjavik covered in snow, the airport on the left, the harbor in the middle and behind that the Atlantic Ocean, in the distance mountains covered with snow and a partly broken cloud cover.\\n## External links\\n\\n*  Wikimedia Commons logo  Media related to Hallgrímskirkja at Wikimedia Commons \\n* Official website (in Icelandic) \\n* Hallgrímskirkja on the Icelandic Church Map Archived 2011-05-06 at the Wayback Machine\\nHallgrímskirkja\\n## Description\\n\\nSituated on the hilltop Skólavörðuholt [ˈskouːlaˌvœrðʏˌhɔl̥t] near the centre of Reykjavík, the church is one of the city's best-known landmarks and is visible from throughout the city. State Architect Guðjón Samúelsson's design of the church was commissioned in 1937. He is said to have designed it to resemble the trap rocks, mountains and glaciers of Iceland's landscape, in particular its columnar basalt \\\"organ pipe\\\" formations (such as those at Svartifoss). The design is similar in style to the expressionist architecture of Grundtvig's Church (Grundtvigskirken) of Copenhagen, Denmark, completed in 1940, which has been described as a likely influence, alongside the expressionist Kirche am Hohenzollernplatz in Berlin, Germany (completed in 1933).\\n\\nArchitecturally, Hallgrímskirkja consists of three parts: the tower with the distinctly curved side wings which house service facilities, a nave in more traditional architecture, and a sanctuary at the other end of the nave, whose cylindrical shape has been described as evoking Viking war helmets. Hallgrímskirkja also has a 244 ft (74.37 meter) dome.\\n\\nHallgrímskirkja is best described as a piece of Expressionist architecture because of its tower-like exterior, its rejection of traditional styles and its dynamic design. It was heavily influenced by the Grundtvigskirken, as noted above. Like Hallgrímskirkja, Grundtvigskirken, has an organ-like appearance.\\n\\nHallgrímskirkja in 1977 during construction.\\n\\nIt took 41 years to build the church. Construction began in 1945 and ended in 1986, but the landmark tower was completed long before the whole church was finished. The crypt beneath the choir was consecrated in 1948, the steeple and wings were completed in 1974, and the nave was consecrated in 1986. At the time of construction, the building was criticized as too old-fashioned and as a blend of different architectural styles. The church was originally intended to be shorter, but the leaders of the Church of Iceland wanted a large spire to outshine Landakotskirkja (Landakot's Church), which is the cathedral of the Catholic Church in Iceland.\\n\\nThe interior is 1,676 square metres (18,040 sq ft). Einar Jónsson donated the statue of Jesus to the church in 1948, which stands right next to the entrance to the nave. Jesus receives the Holy Spirit after being baptized in the Jordan.\\n\\nThe church is also used as an observation tower, with a lift providing access to the viewing deck with views of Reykjavík and the surrounding mountains.\\n\\nThe statue of explorer Leif Erikson (c.970 - c.1020) by Alexander Stirling Calder in front of the church predates its construction. It was a gift from the United States in honor of the 1930 Althing Millennial Festival, commemorating the 1000th anniversary of the convening of Iceland's parliament at Þingvellir in 930 AD.\\nHallgrímskirkja\\n## References\\n*  Organ Fireworks VII - Christopher Herrick at the organ of the Hallgrimskirkja (CD). Hyperion. 1997. \\n*  Benárd, Aurél (September 2018). \\\"Hallgrímskirkja, Reykjavík. A Late Example of Expressionist Church Architecture\\\". YBL Journal of Built Environment. 6 (1): 86-102. doi:10.2478/jbe-2018-0006. S2CID 73608519. \\n*  Other Icelandic churches named in memory of the same Hallgrímur are the Hallgrímskirkja in Saurbær, where Hallgrímur was minister, and since 1957 the church of the same name in Kjósarhreppur. \\n*  \\\"Um Hallgrímskirkju\\\". May 26, 2015. Archived from the original on June 1, 2021. Retrieved February 7, 2021. \\n*  Noyes, David (March-April 2009). \\\"Iceland - Europe's coolest little hot spot\\\". Going Places. AAA: 28. \\n*  \\\"EXPRESSIONISM\\\". architecture-history.org. Retrieved 2022-11-19. \\n*  Árnadóttir, Vala. \\\"A Brief History of Hallgrímskirkja, Iceland's Picturesque Church\\\". The Culture Trip. Retrieved 29 November 2023. \\n*  Steinsteypuöldin, retrieved 2017-01-18 \\n*  Sachs, Andrea; Botsford, Jabin (May 6, 2016). \\\"Around the world in 20 days: Follow two reporters on a 21,623-mile journey\\\". EBSCO (19): 1. \\n*  Hick, Brian (August 2006). \\\"Hallgrimskirkja, Reykjavik\\\". The Organ. Vol. 85. London. pp. 28-31. ProQuest 1186364.\\n\",\"title\":\"Hallgrímskirkja\",\"url\":\"https://en.wikipedia.org/wiki/Hallgr%C3%ADmskirkja\"},{\"type\":\"text_result\",\"snippet\":\" [wordlim: 200] Crawled: 8 months ago; *  \\\"Hallgrim's Church\\\". west.is.\\nHallgrímskirkja (Hvalfjörður)\\nChurch in Hvalförður, Iceland\\nHallgrímskirkja in 2007\\n\\nHallgrímskirkja (Icelandic pronunciation: [ˈhatl̥ˌkrimsˌchɪr̥ca], church of Hallgrímur), also known as Hallgrímskirkja í Saurbæ [i ˈsœyːrˌpaiː] or Saurbæjarkirkja [ˈsœyːrˌpaiːjarˌchɪr̥ca], is a church in Hvalfjarðarsveit, Iceland.\\n## History\\n\\nThe church was consecrated on 28 July 1957 and is dedicated to Hallgrímur Pétursson (1614-1674), who was the pastor of the local parish between 1651 and 1669.\\n\\nIcelandic State Architect Guðjón Samúelsson (1887-1950) was the first to draw a model of the church and it was according to his design that the foundations were cast. However, work was postponed because of World War II. In 1953, architects Sigurður Guðmundsson (1885-1958) and Eiríkur Einarsson (1907-1969) came together to design the current concrete church, with its brick interiors, copper roof and 20-metre-high (66 ft) tower. Icelandic sculptor Gerður Helgadóttir (1928- 1975) designed the stained glass artwork of the church. The frescoes around the altar are the work of Finnish artist Lennart Segerstråle (1892-1975). The crucifix on the altar itself dates back to the 16th century.\\n## References\\n*  \\\"Hallgrímskirkja Í Saurbæ\\\", nat.is, retrieved December 1, 2019 \\n*  \\\"Hallgrim's Church\\\". west.is. Retrieved December 1, 2019. \\n*  Sarah Hinlicky Wilson (October 17, 2019). \\\"Hallgrímur Pétursson\\\". sarahhinlickywilson.com. Retrieved December 1, 2019. \\n*  \\\"Hallgrímskirkja Í Saurbæ\\\". Archived from the original on 30 May 2012. Retrieved 5 September 2016. \\n*  \\\"Guðjóns Samúelsson\\\". Menningarblað/Lesbók. Retrieved December 1, 2019. \\n*  \\\"Sigurður Guðmundsson, Arkitekt\\\". Menningarblað/Lesbók. September 6, 1997. Retrieved December 1, 2019. \\n*  \\\"Gerður Helgadóttir 1928 -1975\\\". gerdarsafn.is. Archived from the original on 2018-04-08. Retrieved December 1, 2019. \\n*  \\\"Lennart Segerstråle\\\". Biografiskt lexikon för Finland. Retrieved December 1, 2019.\\n## External links\\n\\n* Hallgrímskirkja on the Icelandic Church Map Archived 2011-07-23 at the Wayback Machine\\n\\n64°24′20′′N 21°37′32′′W\uFEFF / \uFEFF64.4055°N 21.6255°W\\n\",\"title\":\"Hallgrímskirkja (Hvalfjörður)\",\"url\":\"https://en.wikipedia.org/wiki/Hallgr%C3%ADmskirkja_%28Hvalfj%C3%B6r%C3%B0ur%29\"},{\"type\":\"text_result\",\"snippet\":\" [wordlim: 200] Crawled: last year; He was cantor at Hallgrímskirkja church for nearly 40 years and was the founder and conductor of the Hallgrímskirkja Motet Choir and Schola Cantorum Reykjavicensis.\\nHe was appointed Honorary Artist of the City of Reykjavík in 2002, and received the Icelandic Optimism Prize in 2006. In 2024, he received the Lifetime Achievement Award at the Icelandic Music Awards.\\n\\nIn 2021 Hörður announced his departure from Hallgrímskirkja church, following years of dispute with the church's board of directors. The choirs continued to perform under his direction in Harpa Concert Hall, including his final concert with the Motet Choir, in November 2022.\\n## Selected recordings\\n\\n* Icelandic Church Music. Hallgrímskirkja Motet Choir, 1990. \\n* Jónas Tómasson: Dýrð Krists (The Glory of Christ). Tónlistarfélag Ísafjarðar, 1997. \\n* Maurice Duruflé: Requiem. Hallgrímskirkja Motet Choir. Bella Musica, 1997. \\n* Ljósið þitt lýsi mér. Hallgrímskirkja Motet Choir, 2008. \\n* Hafliði Hallgrímsson: Passía. Hallgrímskirkja Motet Choir and Chamber Orchestra. Ondine, 2003. \\n* Hafliði Hallgrímsson: Choral Works. Schola Cantorum Reykjavicensis. \",\"title\":\"Hörður Áskelsson\",\"url\":\"https://en.wikipedia.org/wiki/H%C3%B6r%C3%B0ur_%C3%81skelsson\"},{\"type\":\"text_result\",\"snippet\":\" [wordlim: 200] Crawled: last month; Der Turm trägt drei große Kirchenglocken mit der Schlagtonfolge h° - d′ - e′ und ein Carillon mit 29 Glocken. ... *  https://www.hallgrimskirkja.is/is/tonlist/orgelin/klais-orgel Website Hallgrímskirkja\\n\",\"title\":\"Hallgrímskirkja\",\"url\":\"https://de.wikipedia.org/wiki/Hallgr%C3%ADmskirkja\"},{\"type\":\"text_result\",\"snippet\":\" [wordlim: 200] Crawled: 2 months ago; * Friðaðar kirkjur í Vestfjarðaprófastdæmi: Holtskirkja, Hólskirkja í Bolungarvík, Hrafnseyrarkirkja, Hraunskirkja í Keldudal, Kirkjubólskirkja í Valþjófsdal, Mýrarkirkja í Dýrafirði, Staðarkirkja í Súgandafirði, Sæbólskirkja á Ingjaldssandi, Þingeyrakirkja // Kirkjur Íslands (исл.). -- Reykjavík: Minjastofnun Íslands, Þjóðminjasafn Íslands og Biskupsstofa, 2017. -- Т. ... * Hallgrímskirkja í Saurbæ á Hvalfjarðarströnd // Kirkjur Íslands (исл.). -- Reykjavík: Minjastofnun Íslands, Þjóðminjasafn Íslands og Biskupsstofa, 2018. -- Т.\\n\",\"title\":\"Список церквей Исландии\",\"url\":\"https://ru.wikipedia.org/wiki/%D0%A1%D0%BF%D0%B8%D1%81%D0%BE%D0%BA_%D1%86%D0%B5%D1%80%D0%BA%D0%B2%D0%B5%D0%B9_%D0%98%D1%81%D0%BB%D0%B0%D0%BD%D0%B4%D0%B8%D0%B8\"},{\"type\":\"text_result\",\"snippet\":\" [wordlim: 200] Crawled: 8 months ago; Notable work | Hallgrímskirkja, University of Iceland, National Theatre of Iceland, Akureyrarkirkja, and many others buildings\\n\",\"title\":\"Guðjón Samúelsson\",\"url\":\"https://en.wikipedia.org/wiki/Gu%C3%B0j%C3%B3n_Sam%C3%BAelsson\"}]"
+        - name: web_search
+          arguments: "{\"type\":\"open_page\",\"url\":\"https://en.wikipedia.org/wiki/Hallgr%C3%ADmskirkja\"}"
+          call_id: ws_0e9b28da1b865a2f006b0f46923d9887d2aea043423f11b477
+          type: function_call
+        - type: function_call_output
+          call_id: ws_0e9b28da1b865a2f006b0f46923d9887d2aea043423f11b477
+          output: "[{\"type\":\"text_result\",\"snippet\":\" [wordlim: 200] Crawled: today; Content type: text/html; Source: open({\\\"ref_id\\\":\\\"\\\",\\\"lineno\\\":null}); Total lines: 299\\nL135: Print/export\\nL136: \\nL137:   * 【77†Download as PDF】\\nL138:   * Printable version\\nL139: \\nL140: In other projects\\nL141: \\nL142:   * 【78†Wikimedia Commons†commons.wikimedia.org】\\nL143:   * 【79†Wikidata item†www.wikidata.org】\\nL144: \\nL145: Appearance\\nL146: \\nL147: [Button: move to sidebar] [Button: hide]\\nL148: \\nL149: 【80†Coordinates】: 【81†64°08′30′′N 21°55′36′′W\uFEFF / \uFEFF64.1417°N 21.9266°W\uFEFF / 64.1417; -21.9266†geohack.toolforge.org】\\nL150: \\nL151: This article is about the church in Reykjavík. For the church in 【82†Hvalfjarðarsveit】, see 【83†Hallgrímskirkja (Hvalfjörður)】.\\nL152: Hallgrímskirkja\\nL153: ---\\nL154: 【84†Image: Map†maps.wikimedia.org】Hallgrímskirkja\\nL155: 【81†64°08′30′′N 21°55′36′′W\uFEFF / \uFEFF64.1417°N 21.9266°W\uFEFF / 64.1417; -21.9266†geohack.toolforge.org】\\nL156: Country  | 【85†Iceland】\\nL157: 【86†Denomination】  | 【87†Lutheran】\\nL158: Website  | 【88†hallgrimskirkja.is†hallgrimskirkja.is】\\nL159: History\\nL160: ---\\nL161: Status  | Active\\nL162: Founded  | 1945\\nL163: 【89†Consecrated】  | 26 October 1986\\nL164: Architecture\\nL165: ---\\nL166: Functional status  | 【90†Parish church】\\nL167: Architect  | 【91†Guðjón Samúelsson】\\nL168: 【92†Style】  | 【93†Expressionist】 【94†Neo-Gothic】\\nL169: Completed  | 1986\\nL170: Administration\\nL171: ---\\nL172: 【95†Parish】  | 【96†Reykjavík】\\nL173: Clergy\\nL174: ---\\nL175: 【97†Bishop】  | 【98†Agnes M. Sigurðardóttir】\\nL176: Hallgrímskirkja (Icelandic pronunciation: 【99†[ˈhatl̥ˌkrimsˌchɪr̥ca]】, Church of Hallgrímur) is a Protestant 【87†Lutheran】 (【100†Church of Iceland】) parish church in 【96†Reykjavík】, Iceland.\\nL177: At 74.5 metres (244 ft) tall, it is the largest church in Iceland and 【101†second tallest building in the country】.^{【102†[1]】} Known for its distinctively curved spire and side wings, it has been described as having become an important symbol for Iceland's national identity since its completion in 1986.^{【103†[2]】} The church is named after the Icelandic poet and cleric 【104†Hallgrímur Pétursson】 (1614-1674), author of the 【105†Passion Hymns】.^{【106†[3]】}\\nL178: ## Description\\nL179: \\nL180: [【107†edit】]\\nL181: Situated on the hilltop Skólavörðuholt 【99†[ˈskouːlaˌvœrðʏˌhɔl̥t]】 near the centre of Reykjavík, the church is one of the city's best-known landmarks and is visible from throughout the city. State Architect 【91†Guðjón Samúelsson】's design of the church was commissioned in 1937.\\nL182: He is said to have designed it to resemble the 【108†trap rocks】, 【109†mountains】 and 【110†glaciers】 of Iceland's landscape,^{【111†[4]】}^{【112†[5]】} in particular its 【113†columnar basalt】 \\\"organ pipe\\\" formations (such as those at 【114†Svartifoss】).^{【103†[2]】} The design is similar in style to the 【93†expressionist architecture】 of 【115†Grundtvig's Church】 (Grundtvigskirken) of 【116†Copenhagen】, Denmark, completed in 1940, which has been described as a likely influence, alongside the expressionist 【117†Kirche am Hohenzollernplatz】 in Berlin, Germany (completed in 1933).^{【103†[2]】}\\nL183: Architecturally, Hallgrímskirkja consists of three parts: the tower with the distinctly curved side wings which house service facilities, a 【118†nave】 in more traditional architecture, and a sanctuary at the other end of the nave, whose cylindrical shape has been described as evoking Viking war helmets.^{【103†[2]】} Hallgrímskirkja also has a 244 ft (74.37 meter) dome.^{【103†[2]】}\\nL184: Hallgrímskirkja is best described as a piece of Expressionist architecture because of its tower-like exterior, its rejection of traditional styles and its dynamic design.^{【119†[6]】}^{【103†[2]】} It was heavily influenced by the Grundtvigskirken, as noted above. Like Hallgrímskirkja, Grundtvigskirken, has an organ-like appearance.^{【103†[2]】}\\nL185: \\nL186: Hallgrímskirkja in 1977 during construction.\\nL187: It took 41 years to build the church.^{【120†[7]】} Construction began in 1945 and ended in 1986, but the landmark tower was completed long before the whole church was finished.\\nL188: The 【121†crypt】 beneath the choir was 【89†consecrated】 in 1948, the 【122†steeple】 and wings were completed in 1974,^{【112†[5]】} and the 【118†nave】 was consecrated in 1986.^{【102†[1]】} At the time of construction, the building was criticized as too old-fashioned and as a blend of different architectural styles.^{【123†[8]】} The church was originally intended to be shorter, but the leaders of the Church of Iceland wanted a large spire to outshine 【124†Landakotskirkja】 (Landakot's Church), which is the cathedral of the 【125†Catholic Church in Iceland】.^{【123†[8]】}\\nL189: The interior is 1,676 square metres (18,040 sq ft). 【126†Einar Jónsson】 donated the statue of Jesus to the church in 1948, which stands right next to the entrance to the nave. Jesus receives the Holy Spirit after being baptized in the Jordan.\\nL190: \\nL191: The church is also used as an 【127†observation tower】, with a lift providing access to the viewing deck with views of Reykjavík and the surrounding mountains.^{【128†[9]】}\\nL192: 【129†The statue】 of explorer 【130†Leif Erikson】 (c.970 - c.1020) by 【131†Alexander Stirling Calder】 in front of the church predates its construction. It was a gift from the United States in honor of the 1930 【132†Althing】 Millennial Festival, commemorating the 1000th anniversary of the convening of Iceland's 【133†parliament】 at 【134†Þingvellir】 in 930 AD.^{【112†[5]】}\\nL193: ## Bells\\nL194: \\nL195: [【135†edit】]\\nL196: \\nL197: The church has a carillon of 29 bells in the tower. The three largest bells, Hallgrímur, Guðríður, and Steinunn, are named after Hallgrímur, his wife, and their daughter. The carillon is an instrument where bells are played from a keyboard. The bells ring every 15 minutes during the week from 9 AM to 9 PM and on weekends and holidays from noon to 9 PM, when the Protestant services are not held. The largest bell, Hallgrímur, also rings on the hour.\\nL198: ## Organ\\nL199: \\nL200: [【136†edit】]\\nL201: The church houses two large 【137†pipe organs】.\\nL202: The first, a Rieger-Kloss organ was installed in 1946.^{【138†[10]】} It was moved to the South Wing when it opened and a new organ was built.^{【138†[10]】} The next pipe organ was commissioned from Frobenius in 1985.^{【138†[10]】} Soon after, in 1988 the church council decided that the Frobenius pipe organ wasn't big enough and commissioned another from the German organ builder 【139†Johannes Klais】 of 【140†Bonn】.^{【138†[10]】} It has electronic action; the pipes are remote from the four 【141†manuals】 and 【142†pedal】 console.\\nL203: There are 102 ranks, 72 stops and 5275 pipes.^{【102†[1]】} It is 15 metres (49 ft) tall and weighs 25 metric tons (25 long tons; 28 short tons). Its construction was finished in December 1992.\\nL204: ## Gallery\\nL205: \\nL206: [【143†edit】]\\nL207: \\nL208:   * View north from the top of Hallgrímskirkja\\nL209: \\nL210:   * 【144†Chancel】 of Hallgrimskirkja\\nL211: \\nL212:   * Hallgrímskirkja at night\\nL213: \\nL214:   * 【118†Nave】 of Hallgrimskirkja\\nL215: \\nL216:   * The pipe organ\\nL217: \\nL218:   * Main door\\nL219: \\nL220:   * Sanctuary\\nL221: \\nL222:   * Jesus statue and the organ with organist Solbergsson (2018)\\nL223: \\nL224:   * Side view of Hallgrímskirkja at night\\nL225: \\nL226:   * 【129†Statue】 of 【130†Leif Erikson】\\nL227: \\nL228: Panoramic view from the top of the Hallgrímskirkja\\nL229: ## References\\nL230: \\nL231: [【145†edit】]\\nL232:   1. 【146†1】 【147†2】 【148†3】 Organ Fireworks VII - 【149†Christopher Herrick】 at the organ of the Hallgrimskirkja (CD). Hyperion. 1997.\\nL233:   2. 【150†1】 【151†2】 【152†3】 【153†4】 【154†5】 【155†6】 【156†7】 Benárd, Aurél (September 2018). 【157†\\\"Hallgrímskirkja, Reykjavík. A Late Example of Expressionist Church Architecture\\\"†doi.org】. YBL Journal of Built Environment. 6 (1): 86-102. 【158†doi】:【157†10.2478/jbe-2018-0006†doi.org】. 【159†S2CID】 【160†73608519†api.semanticscholar.org】.\\nL234:   3. 【161†↑】 Other Icelandic churches named in memory of the same Hallgrímur are the Hallgrímskirkja in 【162†Saurbær】, where Hallgrímur was minister, and since 1957 the church of the same name in 【163†Kjósarhreppur】.\\nL235:   4. 【164†↑】 【165†\\\"Um Hallgrímskirkju\\\"†web.archive.org】. May 26, 2015. Archived from 【166†the original†www.hallgrimskirkja.is】 on June 1, 2021. Retrieved February 7, 2021.\\nL236:   5. 【167†1】 【168†2】 【169†3】 Noyes, David (March-April 2009). \\\"Iceland - Europe's coolest little hot spot\\\". Going Places. 【170†AAA】: 28.\\nL237:   6. 【171†↑】 【172†\\\"EXPRESSIONISM\\\"†architecture-history.org】. architecture-history.org. Retrieved 2022-11-19.\\nL238:   7. 【173†↑】 Árnadóttir, Vala. 【174†\\\"A Brief History of Hallgrímskirkja, Iceland's Picturesque Church\\\"†theculturetrip.com】. The Culture Trip. Retrieved 29 November 2023.\\nL239:   8. 【175†1】 【176†2】 【177†Steinsteypuöldin†ruv.is】, retrieved 2017-01-18\\nL240:   9. 【178†↑】 Sachs, Andrea; Botsford, Jabin (May 6, 2016). 【179†\\\"Around the world in 20 days: Follow two reporters on a 21,623-mile journey\\\"†www.washingtonpost.com】. EBSCO (19): 1.\\nL241:   10. 【180†1】 【181†2】 【182†3】 【183†4】 Hick, Brian (August 2006). \\\"Hallgrimskirkja, Reykjavik\\\". The Organ. Vol. 85. London. pp. 28-31. 【184†ProQuest】 【185†1186364†www.proquest.com】.\\nL242: ## External links\\nL243: \\nL244: [【186†edit】]\\nL245: \\nL246:   * Media related to 【78†Hallgrímskirkja†commons.wikimedia.org】 at Wikimedia Commons\\nL247:   * 【187†Official website†www.hallgrimskirkja.is】 (in Icelandic)\\nL248:   * 【188†Hallgrímskirkja on the Icelandic Church Map†kirkjukort.net】 【189†Archived†web.archive.org】 2011-05-06 at the 【190†Wayback Machine】\\nL249: \\nL250: 【191†Image】\\nL251: \\nL252: Retrieved from \\\"【72†https://en.wikipedia.org/w/index.php?title=Hallgrímskirkja&oldid=1374383246】\\\"\\nL253: \\nL254: 【192†Categories】:\\nL255:   * 【193†Towers in Iceland】\\nL256:   * 【194†Churches completed in 1986】\\nL257:   * 【195†Churches in Reykjavík】\\nL258:   * 【196†Art Deco architecture】\\nL259:   * 【197†Terminating vistas】\\nL260:   * 【198†Tourist attractions in Reykjavík】\\nL261:   * 【199†Expressionist architecture】\\nL262: \\nL263: Hidden categories:\\nL264:   * 【200†Pages using gadget WikiMiniAtlas】\\nL265:   * 【201†Articles with short description】\\nL266:   * 【202†Short description is different from Wikidata】\\nL267:   * 【203†Coordinates on Wikidata】\\nL268:   * 【204†Pages with Icelandic IPA】\\nL269:   * 【205†All articles with unsourced statements】\\nL270:   * 【206†Articles with unsourced statements from September 2020】\\nL271:   * 【207†Commons category link from Wikidata】\\nL272:   * 【208†Articles with Icelandic-language sources (is)】\\nL273:   * 【209†Webarchive template wayback links】\\nL274:   * 【210†Pages using the Kartographer extension】\\nL275:   * This page was last edited on 11 September 2026, at 18:37 (UTC).\\nL276:   * Page was rendered with 【211†Parsoid†www.mediawiki.org】.\\nL277:   * Text is available under the 【212†Creative Commons Attribution-ShareAlike 4.0 License】; additional terms may apply. By using this site, you agree to the 【213†Terms of Use†foundation.wikimedia.org】 and 【214†Privacy Policy†foundation.wikimedia.org】. Wikipedia® is a registered trademark of the 【215†Wikimedia Foundation, Inc.†wikimediafoundation.org】, a non-profit organization.\\nL278:   * 【214†Privacy policy†foundation.wikimedia.org】\\nL279:   * 【5†About Wikipedia】\\nL280:   * 【216†Disclaimers】\\nL281:   * 【6†Contact Wikipedia】\\nL282:   * 【217†Legal & safety contacts†foundation.wikimedia.org】\\nL283:   * 【218†Code of Conduct†foundation.wikimedia.org】\\nL284:   * 【219†Developers†developer.wikimedia.org】\\nL285:   * 【220†Statistics†stats.wikimedia.org】\\nL286:   * 【221†Cookie statement†foundation.wikimedia.org】\\nL287:   * Search\\nL288: \\nL289: [Input: Search Wikipedia]\\nL290: \\nL291: [Input]\\nL292: \\nL293: [Button: Search]\\nL294: \\nL295: [Input] Toggle the table of contents\\nL296: \\nL297: Hallgrímskirkja\\n\",\"title\":\"Hallgrímskirkja - Wikipedia\",\"url\":\"https://en.wikipedia.org/wiki/Hallgr%C3%ADmskirkja\"}]"
+        - role: assistant
+          id: msg_0e9b28da1b865a2f006b0f4693956487d2bc5b7026dfd9d612
+          content:
+          - text: DONE
+            type: output_text
+            annotations: []
+          type: message
+          status: completed
+          phase: final_answer
+        - role: user
+          content: >-
+            Using only the web search results earlier in this conversation, without
+            searching again, quote one complete sentence without links verbatim from the page text
+            they contain, and nothing else. If they contain no page text, reply exactly
+            UNAVAILABLE.
+        prompt_cache_options:
+          comparison_response_id: resp_0e9b28da1b865a2f006b0f468e2d2087d293ad73f0f4a08d8e
+        reasoning:
+          effort: high
+          context: all_turns
+        store: true
+        tool_choice: auto
+        tools:
+        - type: web_search
+          search_context_size: low
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "5395"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_0e9b28da1b865a2f006b0f46947a4087d2928210116c66d6d0
+        object: response
+        created_at: 1796163220
+        status: completed
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1796163225
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6-astra
+        moderation: null
+        output:
+        - id: rs_0e9b28da1b865a2f006b0f46969ea887d28556ad804598d24a
+          type: reasoning
+          content: []
+          encrypted_content: >-
+            gAAAAABrD0aZlUGjCZ0mJgXrUkarIhQB2w6kecwU-PEcQs5SszVLdSV_yGbaQNeIWQX7yxF1IHkCKehl-bLSVzENa9yqs0uNbzCJ4kp6j_NzS_u3nEU5mRGrtGhAv20-hrm-wxLAdUjjYnLvnB3EyDqe5uhMuYH-ifmS_Rswt60KuV2VtypjpEiQb18RM0SWCuPj_wmzPELA2slQGXv6rp65vIMfv3QLOkgQUWA1AuKaM-b96Vk6L41oYM44uIXj3D8WhhUEGqHZvT998LvwaSxlBKHzmSTDfYJ3lA2MZO-QwrhsUaMWxdJBEvNCid39Y_CtyVkHxNVpRwoL24Hjw5Hvv-pCVn0LlkTUC46Eptq1APKCEYSg8-9sVXz0aZM_t4FehtNRh0tcIjZdSvHDZhEC-FZEQ9duTfQYTKRRnacNtA6S_BJ0RwbY67GIIhWFeaif58CN8LEtmhWxxoULTd9dnPZNAtxXP6w1VhCRtRpcU-AL81S-cs7oW3YQHDkEZN-9VVhrWnqsakLQJ_Qpdhb1Budz7EY_DgExEAfGlSWOMpVnX5mhpPz2hpqTgcjECcpXtnbIXfueN1iIPnJ4lzy_BiApFgHei5Ns8jtSNyfmijp2d-E8zFKDuyxr87yrNHATaVF5dWLYooB1xwZUtMbvTuw0G6Gejm82zXtmpK0aqESQqQyJNIFNIkC2ZL3yg0PzpKcTx6Q25rXfYXpLp1wxXiZYAi6LCJdbzHkzhhmWQiHXBMpivTCbpNFm0UQ2m_vtGitVeHGANqPZdSEk_wrAghlSA78_q41QLVoqm3Kp4mWrS29bpnyNGn6cE6Eamr-b-shqh0wOhW5_hEcsev2ReYOc4ZIDhEgyLemeEDDZv06LQXCrrCHifsKyUxuISO7jLOeDMNmfOLRUEx4joQzO9WfsbPtJhSmwUHBfOjLRpBhG39W9rdrpu1HsbWpY_dpKavhxmV787JL75xGLnwwGVpwJBiyc1003-tAEYbinQpHy3G-Z7MQfbAN0a32eHEzt9bE9FRj3LCmJfGLKnuaeSFl0jwZXlAJ3Roh5GXzjKTAULg-eQojRfUnHDDnzYAOnrEj6jWS6MoWyws5ALVCaTAA1QMUXZVoJE4-UiLjAJdf6Z7SCWSWqKhVT7hPM9-XYOtQtPWc4ee_DgVoCI_rzwwMeKGv3FE_77gHAZkxFb5cyKnv2HGfcmLMPiLE3BUcpsKaG6y4tiXbxVyFvBbRdR9_zAptX55-rU7p7TaGJ1fnuoXkh01xRA_5C8-FL0NvQYwvcbO8jt9kv0tw1XV-7WaVXfBR56Ulajg3mz8gs2osZvYiafGMz3pExKddW9eRCkJRfDjUosoUDpYYgmYruwQh54VcFJb58gHPbSHrcMdKr6QnRSulXfLlWAsZir_rmx6Z8yYkd1eiIblkiJZccnmUeK1Z1Qny5lmGuB5sbHCxvfbOOC-Ovcuz0f2ZLJJ6w-G4dVa7ON3-a_bEUbYaHxuqg-e9WWKIqS2nTf84qbm6V_W157BilFW03JvkWVIM9_T9gYbiZUjufK472PDP0LEelQ-Ll7pGDNZxlwMN0YfRR2vK3yrOD6PrsSYFrud9P7xa-HMQl4AvJHkGrstDY88zOX6FZ_cX8YEQAOfdxPENeDW3unmZLB1-_TOyXALwFd-bTZOtfw0TfoLhpJVqDSoqC4TS_QQrOWkx-jlDEgNwoX7cYUQ0lZUFK18nu_SFCf7VIsR9mW6KuPZsieX-3uZG0QQOryO2KDZz5VrEt6O06Xyo4S5jL_tOvuOkVGYgAonrl9FeSnv2oyO31y7haxvh5fVG1I_ZEyxpTaFI2GlSzzQRKwXh-TXy4vcDXtMphezjqG4V5l7fmblPF1kixqUs3W0Rq0N8tzNfNgCkknhFZx2NGW3TbUcPYnrnoOaCzNFy7we48hGJm9MOJ6CZ4t4cchE7eLyCCFROCYyDUsJO5SH1HPEbPS871GxiKZ2asPqqBGCmP5_CxZxcA4oQS4ue89zkgD6_t4LknfooUvMvCsi_DDy0vSJcwRtpqNrI001He85MiRyA1d3t401BDGQ4XFJT9KG4mRfcexe-fnuKWIAkVNn7wz1ggKrOOGcINXuEKvj1iihgCqXV2_4msgXKw2clK-ay98KDSwFCgFhLVYWepcQwUzwWyJgciWp9Me1qm42d-wkGULhqWO7Sk0NKB8alehrXXlM6ilt1PBVzSg90kghd-ah2th-0vtbEtzqZI0F3MkWmEK8c8QH1MIGulka2e9OErJBZbDQ04kdOUKmmrnqv1fzFWBa0JA0YB2ffTVtxNJEMVL0NUpdIeXqELXOJzSmvqof84etaGldSYp_WYoqbSOsxBxsQOankXJtKwGskKyU2hbnAt6H2c8h3-wyDp7LuSBkU8eIzqMxbCbWrtN_eTo5vGKQvD1sWCq4IAPUmIxnK-OyHtBbhs1suaY3AKG4zTM-l0Vuti1YWK9eD_o-YBhIEgBCj5Z7C3quRya1dOutcdIKpbg0ArIWTCGMoPKcuylgpr6vM-fjFF0hWeIJRlV2rdWiGnbcKzXaPQmwRr-focBQJuiCp6xiRKSjwzTgqQHzZzfDSGlExlZvgRTiLo6SBJRtSKqu1ZvsYDYrowIOkcKJ--eup7dXtO79ptOCJXik-SjjTndoZQFOuyqonBAoipguHSFl4a6uydzp6bFzrliXOEIrmJbBLdQj_CiOfPJKils9f3epJifm3Mw8a5iFE-lIj17Zbj-I8nzHQy2Xd2gGacarN2fMVNy0rO94fVc97nncg_Mu3G3V1e2AVSX95dJdaXuYM56CGtKVOpM-DTg3fplzjYTR70HLMiyuGfjk2LsgAUI98kRihnhowYhYjBsdL6d0FkeWYawEYaB7HNdGaDd96KP6DMZwhSRbnwD4s2JX_e531r14-O737gLpc45-LFdWDzTK0RgIcUOEyza1r5cKZXEKFX16qNWzMfLWbBU6_K09QkmyJNcB9cRrEaaChIKrIEdyE2d9C1yK3vVF_3EPtg-20WSy5Ic4YlZD9VoW-93gLoaoPwmhuUm6z0lwVe_I7skPcrAwruN4AeyoZ0iC4B8D1LUfTqaAD17vh3ap5p6liBPB-bBOvnvJl8teGLBo6mgVnK1ViOXMQTCFdyOqwPN2iXmv411SCcjKKWSoytsyC1xBeC4YPXywfp1OdF7yrgmtvdfl1HQ-kcus17Jk0pNEkX2vzjiQSdGoxBqefv8JFtxaKCTrJa-BzH0Ux1g-lVvUxA1b8sWeSjieBBJvtlNh_6NqMp_8mQhnnUNQDhXuqAWeVirBsLV5NukmLZxrRam-ICOphuLIDV9yN_mX566aSNAxgcho5eoosvIIw2bzlrlpX7R5XTSFS807QRODEUgEV83I_wzSb6eYcGIWHKCyRAB0loeoQknfB10za9YLvnoMi9pbDzZ1HkA0Ef_K4Ih7mOLwbL4GlHFmE2CuL4dwTh13skCJTd0LPxFh4F0dXM14JlL9qb8Ng2__AsaEM9KWgaZXHy5ip3mwQ3kfrUw50nVGdaC2ZJyeyQ9Fuuqiq_yYJ4MtNCg6kRdJci3sDQ_HN_7HlLqFZpLgkeuc75Ip3gXdQdziKTpUqxYbdTdorlk8MBCrxT6LGZohxn1Vlz4nsv7XKx5RMzCNaD9IYAKUFpOjB0uX2nSUOqF-2sNSOU_ku9Dy9Hitdj3ahzek3Ano7vkZNZrnj8CKcfapKxOYyRrHkxUOSM0ZHL-tHyM-W5T4q3zD-6H6z3545Cj-chmulgoN_uUy3kLg1AUhkz4rlAFtK-tsR-ZsXziXotSYfk1Yekp_Bmf99RTt2fXVDarhVTBp24UA5mzqkgivq6rm2_sdtNbrnkW64tNhHZjPPKOaDo04RIK9Id3VoEwsRtxm2YxBo_F6yUzZ4wnPJUImft9YKEciiRwmWMtAqq_s6w-NZFczdMEAAHC-rvAjrU3kQHKptiDMJHCKhqDiUC1463kxNhmOHKKLbI5rm5IhBQKzyTM6NDx07m8Xe0CmWKf62RsRnucA0N6haYuq-LWNXqsmjDnWQGqYF5EBSJdjTjGFgiU5xCXdum2e1Pf5TmzoGC_ANmYb6QxwJanCeI5oAhbSoDaJBwWoZdqSA1ahghwgHX8vBoAvcZ94RThcZZ0Be8_8zV40BiwrnYW-NQ_FcvQKCBudvm-MJE-BEZNuH8eTFRiy20M5efuFmkeHxsETGZAZ6dlf0Do3cq_52_Vyitw_ip48kiBnZgWXVRoKEsGJt1KT7t_1SMrl1HGwKSf_h1xZWRDCl6vXBnaoqHGv25vBuVMJOfVfkrO1DIfNlJNe47svbAMGj6kJ42zlTnOt9ZlXneHqtHkFS1WVqaC8v-Ibok4eRSI_n6vMan49_uRqNpx6vp8AczPIdAKcG2s9V1TQD20be-zF0pHP4VWQTiTdymXSjnVKTrXoMEr6cV7uw7Sgc=
+          summary: []
+        - id: msg_0e9b28da1b865a2f006b0f4699654c87d296aa3d01ebbb339c
+          type: message
+          status: completed
+          content:
+          - type: output_text
+            annotations: []
+            logprobs: []
+            text: The church houses two large pipe organs.
+          phase: final_answer
+          role: assistant
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_diagnostics:
+          type: cache_hit
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_0e9b28da1b865a2f006b0f468e2d2087d293ad73f0f4a08d8e
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: web_search
+          return_token_budget: default
+          search_content_types:
+          - text
+          search_context_size: low
+          user_location:
+            type: approximate
+            city: null
+            country: US
+            region: null
+            timezone: null
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 12908
+          input_tokens_details:
+            cache_write_tokens: 8388
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 8388
+            cached_tokens: 4517
+          output_tokens: 126
+          output_tokens_details:
+            reasoning_tokens: 112
+          total_tokens: 13034
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-01T22:13:45.911047+00:00

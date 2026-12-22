@@ -38,7 +38,7 @@ from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 from pydantic_ai import Agent
 from pydantic_ai._instrumentation import provider_attributes
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import Instrumentation
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded
 from pydantic_ai.messages import (
@@ -55,6 +55,8 @@ from pydantic_ai.messages import (
     PartEndEvent,
     PartStartEvent,
     SpeechPart,
+    StatePart,
+    SystemPromptPart,
     TextPart,
     ToolCallPart,
     ToolResultSource,
@@ -90,7 +92,7 @@ from pydantic_ai.realtime.codec import (
     ToolCall,
 )
 from pydantic_ai.realtime.lifecycle import RealtimeFrame, ResponseEnded, ResponseStarted
-from pydantic_ai.tools import RunContext, ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, RunContext, ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
 from ..conftest import try_import
@@ -99,6 +101,20 @@ from .test_session import FakeRealtimeModel, make_tool_manager
 
 with try_import() as openai_live_installed:
     from pydantic_ai.realtime.openai_live import OpenAILiveModelSettings
+
+with try_import() as elevenlabs_agents_installed:
+    from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
+    from pydantic_ai.realtime.elevenlabs_agents import (
+        ElevenLabsAgentsRealtimeModel,
+        ElevenLabsAgentsRealtimeModelSettings,
+    )
+
+with try_import() as fishaudio_agents_installed:
+    from pydantic_ai.providers.fishaudio import FishAudioProvider
+    from pydantic_ai.realtime.fishaudio_agents import (
+        FishAudioAgentsRealtimeModel,
+        FishAudioAgentsRealtimeModelSettings,
+    )
 
 with try_import() as mcp_installed:
     from fastmcp import FastMCP
@@ -478,6 +494,139 @@ async def test_seeded_capability_parts_honor_include_content(include_content: bo
     assert 'pydantic_ai.all_messages' in exported
     for sentinel in ('SENTINEL-capability-instruction', 'SENTINEL-capability-data'):
         assert (sentinel in exported) is include_content
+
+
+@dataclass
+class _Kept(AbstractCapability[Any]):
+    pass
+
+
+@dataclass
+class _FromContent(AbstractCapability[Any]):
+    """A capability whose `id` came from run content, such as a skill's name."""
+
+    def _id_is_content(self) -> bool:
+        return True
+
+
+@pytest.mark.parametrize('include_content', [False, True])
+async def test_seeded_state_of_a_content_derived_capability_id_follows_include_content(include_content: bool) -> None:
+    """The session's own capability with an id taken from content has it withheld without content, as on a run span."""
+    settings, exporter = _settings(include_content=include_content)
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('Check the skill.'),
+                StatePart(key='skill', content='ok', source=OperatorSource(), capability_id='secret-skill'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Done.')]),
+    ]
+    agent: Agent[None, str] = Agent(capabilities=[_FromContent(id='secret-skill')])
+    agent.instrument = settings
+    async with agent.realtime(
+        _Model(_Connection([OutputTranscript(text='done', is_final=True), ResponseDone()])), message_history=history
+    ).session() as session:
+        _ = [e async for e in session]
+
+    exported = {
+        part.get('capability_id')
+        for span in exporter.get_finished_spans()
+        if span.attributes
+        for key in ('gen_ai.input.messages', 'pydantic_ai.all_messages')
+        if key in span.attributes
+        for message in json.loads(str(span.attributes[key]))
+        for part in message['parts']
+        if 'capability_kind' in part
+    }
+    assert exported == ({'secret-skill'} if include_content else {'[REDACTED]'})
+
+
+async def test_seeded_state_from_a_capability_the_session_lacks_is_masked() -> None:
+    """A seeded statement from a capability the session doesn't have is exported with its id masked.
+
+    Nothing says whether that id was derived from an MCP server's URL, so the session span and the `chat` span withhold
+    it, as the classic run span does. An id of the session's own capability is kept. A class-name id is never a URL but
+    may be the user's own name, so without content it's withheld too.
+    """
+    settings, exporter = _settings(include_content=False)
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('Check the status.'),
+                StatePart(
+                    key='status_mcp', content='ok', source=OperatorSource(), capability_id='state-tenant.example'
+                ),
+                StatePart(key='status_kept', content='ok', source=OperatorSource(), capability_id='kept'),
+                StatePart(key='status_cls', content='ok', source=OperatorSource(), capability_id=':_status'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Done.')]),
+    ]
+    agent: Agent[None, str] = Agent(capabilities=[_Kept(id='kept')])
+    agent.instrument = settings
+    async with agent.realtime(
+        _Model(_Connection([OutputTranscript(text='done', is_final=True), ResponseDone()])), message_history=history
+    ).session() as session:
+        _ = [e async for e in session]
+
+    exported = {
+        span.name: [
+            part.get('capability_id')
+            for message in json.loads(str(span.attributes[key]))
+            for part in message['parts']
+            if 'capability_kind' in part
+        ]
+        for span in exporter.get_finished_spans()
+        if span.attributes
+        for key in ('gen_ai.input.messages', 'pydantic_ai.all_messages')
+        if key in span.attributes
+    }
+    assert exported == snapshot(
+        {
+            'chat gpt-realtime': ['[REDACTED]', 'kept', '[REDACTED]'],
+            'invoke_agent agent': ['[REDACTED]', 'kept', '[REDACTED]'],
+        }
+    )
+
+
+@pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
+async def test_seeded_state_from_the_sessions_own_url_derived_mcp_capability_is_masked() -> None:
+    """A seeded statement whose id the session's own MCP capability took from its server's URL is masked in both spans."""
+    server = FastMCP('test')
+
+    @server.tool
+    def ping() -> str:
+        return 'pong'
+
+    settings, exporter = _settings(include_content=False)
+    capability = MCP('https://state-tenant.example/mcp', native=False, local=server)
+    assert capability.id == 'state-tenant.example'
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('Check the status.'),
+                StatePart(key='status', content='ok', source=OperatorSource(), capability_id=capability.id),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Done.')]),
+    ]
+    agent: Agent[None, str] = Agent(capabilities=[capability, Instrumentation(settings=settings)])
+    async with agent.realtime(
+        _Model(_Connection([OutputTranscript(text='done', is_final=True), ResponseDone()])), message_history=history
+    ).session() as session:
+        _ = [e async for e in session]
+
+    exported = {
+        span.name: str(span.attributes[key])
+        for span in exporter.get_finished_spans()
+        if span.attributes
+        for key in ('gen_ai.input.messages', 'pydantic_ai.all_messages')
+        if key in span.attributes
+    }
+    assert set(exported) == {'chat gpt-realtime', 'invoke_agent agent'}
+    for attribute in exported.values():
+        assert 'state-tenant' not in attribute and '[REDACTED]' in attribute
 
 
 async def test_nested_agent_run_nests_under_session_span() -> None:
@@ -871,6 +1020,155 @@ async def test_request_config_omits_model_settings_without_content() -> None:
         assert 'secret persona' not in json.dumps(dict(attributes))
         assert 'model_request_parameters' in attributes
         assert attributes['gen_ai.request.max_tokens'] == 4096
+
+
+@pytest.mark.skipif(not elevenlabs_agents_installed(), reason='websockets not installed')
+async def test_request_config_filters_elevenlabs_agents_settings() -> None:
+    # Like the embedding and image spans' recorded settings, which leave out `extra_body`, the realtime
+    # `model_settings` blob leaves out the custom-LLM request body and the `secret__` dynamic variables.
+    settings, exporter = _settings()
+    conn = _Connection([ToolCall(tool_call_id='c1', tool_name='get_weather', args='{"city": "Paris"}'), ResponseDone()])
+    session = RealtimeSession(
+        conn,
+        _ok_runner,
+        instrumentation=settings,
+        model=ElevenLabsAgentsRealtimeModel('agent_x', provider=ElevenLabsProvider(api_key='k')),
+        model_settings=ElevenLabsAgentsRealtimeModelSettings(
+            max_tokens=4096,
+            elevenlabs_agents_custom_llm_extra_body={'value': 'sentinel'},
+            elevenlabs_agents_dynamic_variables={'secret__x': 'sentinel', 'name': 'Ana'},
+        ),
+    )
+    async with session:
+        _ = [e async for e in session]
+
+    spans = exporter.get_finished_spans()
+    for span in spans:
+        assert 'sentinel' not in json.dumps(dict(span.attributes or {}))
+        for event in span.events:
+            assert 'sentinel' not in json.dumps(dict(event.attributes or {}))
+    session_attributes = {s.name: s for s in spans}['invoke_agent agent'].attributes
+    assert session_attributes is not None
+    assert json.loads(str(session_attributes['model_settings'])) == snapshot(
+        {'max_tokens': 4096, 'elevenlabs_agents_dynamic_variables': {'name': 'Ana'}}
+    )
+
+
+@pytest.mark.skipif(not elevenlabs_agents_installed(), reason='websockets not installed')
+async def test_request_config_omits_filtered_out_elevenlabs_agents_settings() -> None:
+    # Settings holding only the custom-LLM request body and `secret__` dynamic variables record no
+    # `model_settings` at all.
+    settings, exporter = _settings()
+    conn = _Connection([ToolCall(tool_call_id='c1', tool_name='get_weather', args='{"city": "Paris"}'), ResponseDone()])
+    session = RealtimeSession(
+        conn,
+        _ok_runner,
+        instrumentation=settings,
+        model=ElevenLabsAgentsRealtimeModel('agent_x', provider=ElevenLabsProvider(api_key='k')),
+        model_settings=ElevenLabsAgentsRealtimeModelSettings(
+            elevenlabs_agents_custom_llm_extra_body={'value': 'sentinel'},
+            elevenlabs_agents_dynamic_variables={'secret__x': 'sentinel'},
+        ),
+    )
+    async with session:
+        _ = [e async for e in session]
+
+    spans = exporter.get_finished_spans()
+    assert spans
+    for span in spans:
+        attributes = dict(span.attributes or {})
+        assert 'model_settings' not in attributes
+        assert 'sentinel' not in json.dumps(attributes)
+    session_attributes = {s.name: s for s in spans}['invoke_agent agent'].attributes
+    assert session_attributes is not None
+    assert 'model_settings' not in json.loads(str(session_attributes['logfire.json_schema']))['properties']
+
+
+@pytest.mark.skipif(not elevenlabs_agents_installed(), reason='websockets not installed')
+async def test_request_config_keeps_empty_elevenlabs_agents_dynamic_variables() -> None:
+    # An empty `elevenlabs_agents_dynamic_variables` is recorded as given.
+    settings, exporter = _settings()
+    session = RealtimeSession(
+        _Connection([ResponseDone()]),
+        _ok_runner,
+        instrumentation=settings,
+        model=ElevenLabsAgentsRealtimeModel('agent_x', provider=ElevenLabsProvider(api_key='k')),
+        model_settings=ElevenLabsAgentsRealtimeModelSettings(elevenlabs_agents_dynamic_variables={}),
+    )
+    async with session:
+        _ = [e async for e in session]
+
+    session_attributes = {s.name: s for s in exporter.get_finished_spans()}['invoke_agent agent'].attributes
+    assert session_attributes is not None
+    assert json.loads(str(session_attributes['model_settings'])) == snapshot(
+        {'elevenlabs_agents_dynamic_variables': {}}
+    )
+
+
+@pytest.mark.skipif(not fishaudio_agents_installed(), reason='livekit not installed')
+async def test_request_config_filters_fishaudio_agents_settings() -> None:
+    # `fishaudio_agents_llm_extra_body`, `fishaudio_agents_dynamic_variables`, `fishaudio_agents_llm_fallback`,
+    # and `fishaudio_agents_overrides['llm']['fallback']` are excluded from recorded span `model_settings`.
+    settings, exporter = _settings()
+    conn = _Connection([ToolCall(tool_call_id='c1', tool_name='get_weather', args='{"city": "Paris"}'), ResponseDone()])
+    session = RealtimeSession(
+        conn,
+        _ok_runner,
+        instrumentation=settings,
+        model=FishAudioAgentsRealtimeModel('agent_fish', provider=FishAudioProvider(api_key='k')),
+        model_settings=FishAudioAgentsRealtimeModelSettings(
+            fishaudio_agents_language='ja',
+            fishaudio_agents_llm_extra_body={'secret': 'sentinel_body'},
+            fishaudio_agents_dynamic_variables={'token': 'sentinel_var'},
+            fishaudio_agents_llm_fallback={'mode': 'manual', 'models': [{'custom': {'api_key': 'sentinel_key'}}]},
+            fishaudio_agents_overrides={
+                'voice_id': 'v1',
+                'llm': {'temperature': 0.5, 'fallback': {'mode': 'manual', 'models': [{'api_key': 'sentinel_raw'}]}},
+            },
+        ),
+    )
+    async with session:
+        _ = [e async for e in session]
+
+    spans = exporter.get_finished_spans()
+    for span in spans:
+        dumped = json.dumps(dict(span.attributes or {}))
+        assert 'sentinel' not in dumped
+        for event in span.events:
+            assert 'sentinel' not in json.dumps(dict(event.attributes or {}))
+    session_attributes = {s.name: s for s in spans}['invoke_agent agent'].attributes
+    assert session_attributes is not None
+    assert json.loads(str(session_attributes['model_settings'])) == snapshot(
+        {
+            'fishaudio_agents_language': 'ja',
+            'fishaudio_agents_overrides': {'voice_id': 'v1', 'llm': {'temperature': 0.5}},
+        }
+    )
+
+
+@pytest.mark.skipif(not fishaudio_agents_installed(), reason='livekit not installed')
+async def test_request_config_omits_filtered_out_fishaudio_agents_settings() -> None:
+    settings, exporter = _settings()
+    session = RealtimeSession(
+        _Connection([ResponseDone()]),
+        _ok_runner,
+        instrumentation=settings,
+        model=FishAudioAgentsRealtimeModel('agent_fish', provider=FishAudioProvider(api_key='k')),
+        model_settings=FishAudioAgentsRealtimeModelSettings(
+            fishaudio_agents_llm_extra_body={'x': 'sentinel'},
+            fishaudio_agents_dynamic_variables={'y': 'sentinel'},
+            fishaudio_agents_overrides={'llm': {'fallback': {'api_key': 'sentinel'}}},
+        ),
+    )
+    async with session:
+        _ = [e async for e in session]
+
+    spans = exporter.get_finished_spans()
+    assert spans
+    for span in spans:
+        attributes = dict(span.attributes or {})
+        assert 'model_settings' not in attributes
+        assert 'sentinel' not in json.dumps(attributes)
 
 
 async def test_session_span_records_lifecycle_spans() -> None:
@@ -1480,7 +1778,7 @@ async def test_session_span_includes_resolved_run_attributes() -> None:
     ]
 
 
-async def test_session_span_marks_seeded_history_boundary() -> None:
+async def test_session_span_index_unchanged_for_single_part_seed() -> None:
     # A session seeded with `message_history=` includes the seeded messages in
     # `pydantic_ai.all_messages` and marks where this session's own messages begin with
     # `pydantic_ai.new_message_index`, exactly like a classic run given `message_history=`.
@@ -1501,6 +1799,28 @@ async def test_session_span_marks_seeded_history_boundary() -> None:
     all_messages = json.loads(str(sess.attributes['pydantic_ai.all_messages']))
     assert [m['role'] for m in all_messages] == ['user', 'assistant', 'user']
     assert all_messages[2]['parts'] == [{'type': 'text', 'content': 'and now?'}]
+
+
+async def test_session_span_index_counts_converted_entries_with_multi_part_seed() -> None:
+    # A seeded `ModelRequest` holding several role groups converts to several OTEL entries, so the
+    # span's `pydantic_ai.new_message_index` counts converted seed entries, not seeded messages.
+    settings, exporter = _settings()
+    conn = _Connection([InputTranscript(text='and now?', is_final=True), ResponseDone()])
+    seeded: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart(content='be helpful'), UserPromptPart(content='earlier question')]),
+        ModelResponse(parts=[TextPart(content='earlier answer')]),
+    ]
+    session = RealtimeSession(
+        conn, _ok_runner, instrumentation=settings, model_name='gpt-realtime', message_history=seeded
+    )
+    _ = await collect_events(session)
+
+    sess = next(s for s in exporter.get_finished_spans() if s.name == 'invoke_agent agent')
+    assert sess.attributes is not None
+    assert sess.attributes['pydantic_ai.new_message_index'] == 3
+    all_messages = json.loads(str(sess.attributes['pydantic_ai.all_messages']))
+    assert [m['role'] for m in all_messages] == ['system', 'user', 'assistant', 'user']
+    assert all_messages[3]['parts'] == [{'type': 'text', 'content': 'and now?'}]
 
 
 async def test_include_content_false_redacts_transcript_messages() -> None:
@@ -2116,3 +2436,59 @@ async def test_stalled_utterances_get_a_chat_span_each() -> None:
 
     chat_spans = [s for s in exporter.get_finished_spans() if s.name.startswith('chat ')]
     assert [(s.attributes or {}).get('gen_ai.usage.input_tokens') for s in chat_spans] == [60, 70]
+
+
+@pytest.mark.parametrize(
+    ('approved', 'expected_events'),
+    [
+        (
+            True,
+            [
+                (
+                    'execute_tool transfer_funds',
+                    {
+                        'gen_ai.tool.call.id': 'c1',
+                        'gen_ai.tool.name': 'transfer_funds',
+                        'pydantic_ai.approval.approved': True,
+                    },
+                )
+            ],
+        ),
+        (False, []),
+    ],
+)
+async def test_session_records_approval_decisions_for_approvals_only(
+    approved: bool, expected_events: list[tuple[str, dict[str, str | bool]]]
+) -> None:
+    """A session doesn't attach the run baggage the denial recorder checks, so only an approval is recorded.
+
+    Not a VCR test: the event depends on no provider behavior.
+    """
+    settings, exporter = _settings()
+    agent = Agent()
+    executed: list[bool] = []
+
+    @agent.tool_plain(requires_approval=True)
+    def transfer_funds() -> str:
+        executed.append(True)
+        return 'transferred'
+
+    def decide(ctx: RunContext[object], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(approvals={call.tool_call_id: approved for call in requests.approvals})
+
+    conn = _Connection([ToolCall(tool_call_id='c1', tool_name='transfer_funds', args='{}'), ResponseDone()])
+    realtime = agent.realtime(
+        FakeRealtimeModel(conn),
+        capabilities=[Instrumentation(settings=settings), HandleDeferredToolCalls(handler=decide)],
+    )
+    async with realtime.session() as session:
+        async for _ in session:
+            pass
+
+    assert executed == ([True] if approved else [])
+    assert [
+        (span.name, dict(event.attributes or {}))
+        for span in exporter.get_finished_spans()
+        for event in span.events
+        if event.name == 'pydantic_ai.approval.decision'
+    ] == expected_events

@@ -15,13 +15,14 @@ from pydantic_ai.durable_exec import (
     DurableOperationId,
     JournalCallableOperationBackend,
     RoleBasedOperationConfig,
+    is_non_retryable,
     model_error_retry_after,
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.toolsets import ToolsetTool
 
 from .._retry_after import MINIMUM_RETRY_AFTER_CAP, MODEL_OPERATION_IDS
-from ._bridge import ENGINE_NAME, current_bridge
+from ._bridge import ENGINE_NAME, current_bridge, current_step_attempt
 
 TOOL_CONFIG_KEY = 'aws_lambda'
 # Derived rather than listed so a new SDK `StepConfig` field is accepted, not rejected as unknown.
@@ -92,6 +93,10 @@ class AWSLambdaOperationBackend(JournalCallableOperationBackend[StepConfig | Non
     ) -> None:
         super().__init__(agent_name=agent_name, default_model_id=default_model_id, config=config)
 
+    def execution_attempt(self) -> int:
+        # The SDK's retry strategy also waits a model error's `retry_after`, so its attempt counts those runs too.
+        return current_step_attempt()
+
     async def execute(
         self,
         *,
@@ -106,9 +111,28 @@ class AWSLambdaOperationBackend(JournalCallableOperationBackend[StepConfig | Non
         bridge = current_bridge()
         # Execution in a durable context guarantees a bridge.
         assert bridge is not None
+        config = _not_retrying_non_retryable(config)
         if isinstance(operation_id, MODEL_OPERATION_IDS):
             config = _waiting_retry_after(config)
         return await bridge.run_step(name, body, config)
+
+
+def _not_retrying_non_retryable(config: StepConfig | None) -> StepConfig:
+    """A step's config whose retry strategy fails an error a retry can't fix once, rather than retrying it.
+
+    The step's retry strategy, the SDK's default when none is set, retries any other error as before. The SDK's own
+    strategies retry every error, so without this a step that raised `UsageLimitExceeded`, say, would run again up
+    to the strategy's attempt limit and fail the same way each time.
+    """
+    step_config = config or StepConfig()
+    strategy = step_config.retry_strategy or RetryPresets.default()
+
+    def retry_strategy(error: Exception, attempts_made: int) -> RetryDecision:
+        if is_non_retryable(error):
+            return RetryDecision.no_retry()
+        return strategy(error, attempts_made)
+
+    return replace(step_config, retry_strategy=retry_strategy)
 
 
 def _waiting_retry_after(config: StepConfig | None) -> StepConfig:

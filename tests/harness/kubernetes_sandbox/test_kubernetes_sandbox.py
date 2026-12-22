@@ -94,6 +94,7 @@ def test_agent_spec_schema_publishes_the_spec_expressible_fields() -> None:
         'authority',
         'connection',
         'description',
+        'desktop',
         'env',
         'id',
         'namespace',
@@ -115,8 +116,8 @@ def test_from_spec_forwards_the_spec_fields() -> None:
         sandbox_timeout=600,
         working_dir='/work',
         env={'A': '1'},
-        authority='none',
-        path_authority={'/work/own': 'operator'},
+        authority={'.': 'none', '/work/own': 'operator'},
+        desktop=(1440, 900),
     )
     assert from_spec == KubernetesSandbox(
         id='kubernetes',
@@ -127,8 +128,8 @@ def test_from_spec_forwards_the_spec_fields() -> None:
         sandbox_timeout=600,
         working_dir='/work',
         env={'A': '1'},
-        authority='none',
-        path_authority={'/work/own': 'operator'},
+        authority={'.': 'none', '/work/own': 'operator'},
+        desktop=(1440, 900),
     )
 
 
@@ -643,7 +644,7 @@ async def test_authority_reaches_the_runs_workspace_and_the_run_still_closes_its
 
 def test_a_tilde_path_authority_is_refused() -> None:
     with pytest.raises(UserError, match='`~` is not expanded'):
-        KubernetesSandbox(warm_pool='pool', path_authority={'~/repo': 'none'})
+        KubernetesSandbox(warm_pool='pool', authority={'~/repo': 'none'})
 
 
 async def test_a_cancelled_run_still_closes_its_connection(cluster: FakeCluster) -> None:

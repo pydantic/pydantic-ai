@@ -7,6 +7,7 @@ import type { Entry } from '../state'
 import { JumpToLatest, useStickToBottom } from '../stickToBottom'
 import { codeCalls, codeResult } from './ToolCard'
 import { CloseIcon, TerminalIcon } from './icons'
+import { errorMessage } from '../format'
 
 interface Cell {
   item: Item
@@ -120,7 +121,7 @@ function CellInput({ disabled, reason, onError }: { disabled: boolean; reason: s
       await session.send(`/monty ${text}`)
     } catch (error) {
       setCode(text)
-      onError(error instanceof Error ? error.message : String(error))
+      onError(errorMessage(error))
     }
   }
   return (
