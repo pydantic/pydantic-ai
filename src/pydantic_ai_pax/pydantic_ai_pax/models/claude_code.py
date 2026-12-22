@@ -106,44 +106,6 @@ def sdk_dir() -> Path:
     return pax_state_dir() / ACCOUNT / 'site-packages'
 
 
-def _requirement_file() -> Path:
-    """The file recording which `sdk_requirement()` the folder at `sdk_dir()` was installed for."""
-    return sdk_dir().parent / 'requirement.txt'
-
-
-def installed_requirement() -> str:
-    """What `sdk_dir()` was installed for, or nothing when it is not recorded."""
-    try:
-        return _requirement_file().read_text(encoding='utf-8')
-    except OSError:
-        return ''
-
-
-def sdk_requirements() -> list[str]:
-    """What `sdk_dir()` still needs: the `claude-agent` extra's requirements this Python's own environment lacks.
-
-    Installed with `--no-deps`: the tool environment has the rest of the extra, and another copy in the folder
-    would only be shadowed by the environment's own. A requirement the folder itself holds counts as missing, so
-    an update that brings a new `pydantic-ai-slim` installs the SDK again.
-    """
-    from packaging.requirements import Requirement
-
-    root = sdk_dir().resolve()
-    missing: list[str] = []
-    for text in importlib.metadata.requires('pydantic-ai-slim') or ():
-        requirement = Requirement(text)
-        if requirement.marker is None or not requirement.marker.evaluate({'extra': 'claude-agent'}):
-            continue
-        try:
-            found = importlib.metadata.distribution(requirement.name)
-        except importlib.metadata.PackageNotFoundError:
-            missing.append(str(requirement))
-            continue
-        if Path(found.locate_file('')).resolve().is_relative_to(root):
-            missing.append(str(requirement))
-    return missing
-
-
 def add_sdk_path() -> None:
     """Let this Python import what `sdk_dir()` holds, after the modules it already has."""
     path = str(sdk_dir())
@@ -159,16 +121,53 @@ def _sdk_from_pax() -> bool:
     return file is not None and Path(file).resolve().is_relative_to(sdk_dir().resolve())
 
 
+def sdk_requirements() -> list[str]:
+    """The Claude Agent SDK requirements this Python does not satisfy, following what is installed's dependencies.
+
+    Starts at the `claude-agent` extra of the `pydantic-ai-slim` Pax runs on, then walks the Requires-Dist of every
+    package already installed, from the environment or from `sdk_dir()`, so that a package a newer SDK adds is
+    found too. What is left goes into `sdk_dir()` with `--no-deps`: the environment already has the rest.
+    """
+    from packaging.requirements import Requirement
+
+    add_sdk_path()
+    missing: list[str] = []
+    seen: set[str] = set()
+    pending: list[Requirement] = []
+    for text in importlib.metadata.requires('pydantic-ai-slim') or ():
+        requirement = Requirement(text)
+        if requirement.marker is not None and requirement.marker.evaluate({'extra': 'claude-agent'}):
+            pending.append(requirement)
+    while pending:
+        requirement = pending.pop()
+        if requirement.name.lower() in seen:
+            continue
+        seen.add(requirement.name.lower())
+        try:
+            found = importlib.metadata.distribution(requirement.name)
+        except importlib.metadata.PackageNotFoundError:
+            missing.append(str(requirement))
+            continue
+        if not requirement.specifier.contains(found.version, prereleases=True):
+            missing.append(str(requirement))
+            continue
+        for text in found.requires or ():
+            needed = Requirement(text)
+            if needed.marker is None or needed.marker.evaluate({'extra': ''}):
+                pending.append(needed)
+    return missing
+
+
 def sdk_installed() -> bool:
-    """Whether this Pax can build `claude-agent:` models: installed here, and for the `pydantic-ai-slim` it runs."""
+    """Whether this Pax can build `claude-agent:` models: the SDK is here, and enough for the `pydantic-ai-slim` it runs."""
     add_sdk_path()
     try:
         importlib.import_module('claude_agent_sdk')
         importlib.import_module('pydantic_ai.models.claude_agent')
     except ImportError:
         return False
-    # A copy Pax installed itself is only good for the `pydantic-ai-slim` it was resolved for.
-    return not _sdk_from_pax() or installed_requirement() == sdk_requirement()
+    # A copy Pax installed itself is only good while it satisfies the `pydantic-ai-slim` this Pax runs.
+    return not _sdk_from_pax() or not sdk_requirements()
 
 
 def install_command() -> list[str]:
@@ -179,13 +178,15 @@ def install_command() -> list[str]:
     uv = find_uv()
     if uv is not None:
         return [uv, 'pip', 'install', '--no-config', '--python', sys.executable, '--no-deps', '--target', target]
-    return [sys.executable, '-I', '-m', 'pip', 'install', '--isolated', '--no-deps', '--target', target]
+    # pip skips an entry that already exists in the target folder unless `--upgrade` is given, and still succeeds.
+    return [sys.executable, '-I', '-m', 'pip', 'install', '--isolated', '--upgrade', '--no-deps', '--target', target]
 
 
 def install_sdk() -> None:
-    """Install what `sdk_dir()` lacks, recording the `sdk_requirement()` it was resolved for, raising `UserError`."""
+    """Install what `sdk_dir()` lacks, raising `UserError` when that fails."""
+    add_sdk_path()
     requirements = sdk_requirements()
-    if requirements:
+    while requirements:
         try:
             # A neutral directory, so a checkout's `uv.toml` config or `pip.py` cannot redirect or shadow the install.
             result = subprocess.run(
@@ -198,20 +199,26 @@ def install_sdk() -> None:
                 check=False,
             )
         except OSError as exc:
-            raise UserError(_install_failed(str(exc))) from None
+            raise UserError(_install_failed(str(exc), requirements)) from None
         if result.returncode != 0:
-            raise UserError(_install_failed(_last_line(result.stderr) or _last_line(result.stdout)))
-    file = _requirement_file()
-    file.parent.mkdir(parents=True, exist_ok=True)
-    file.write_text(sdk_requirement(), encoding='utf-8')
-    add_sdk_path()
+            raise UserError(_install_failed(_last_line(result.stderr) or _last_line(result.stdout), requirements))
+        importlib.invalidate_caches()
+        still = sdk_requirements()
+        if still == requirements:
+            # The environment's own copy comes before `sdk_dir()` on `sys.path`, so this install cannot help.
+            named = ' '.join(requirements)
+            raise UserError(
+                'The Claude Agent SDK in the Python Pax runs on does not match the pydantic-ai-slim Pax runs with: '
+                f'{named}. Upgrade it with `uv pip install --upgrade {named}`, then run /login claude-agent again.'
+            )
+        requirements = still
 
 
-def _install_failed(reason: str) -> str:
+def _install_failed(reason: str, requirements: Sequence[str]) -> str:
     detail = f': {reason}' if reason else ''
     return (
         f'Installing the Claude Agent SDK failed{detail}. '
-        f'Install it yourself with `uv pip install --target "{sdk_dir()}" "{sdk_requirement()}"`, '
+        f'Install it yourself with `uv pip install --no-deps --target "{sdk_dir()}" {" ".join(requirements)}`, '
         'then run /login claude-agent again.'
     )
 
