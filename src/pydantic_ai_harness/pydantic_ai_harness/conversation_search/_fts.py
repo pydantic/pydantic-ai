@@ -35,7 +35,6 @@ import anyio.from_thread
 import anyio.to_thread
 from typing_extensions import TypeVarTuple, Unpack
 
-from pydantic_ai._state_parts import may_hold_state
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
@@ -99,13 +98,7 @@ from pydantic_ai_harness.conversation_search._source import (
     part_hashes,
     without_compaction_artifacts,
 )
-from pydantic_ai_harness.conversation_search._toolset import (
-    DEFAULT_BM25_B,
-    DEFAULT_BM25_K1,
-    ConversationStatements,
-    drop_rewritten_state_each,
-    format_message,
-)
+from pydantic_ai_harness.conversation_search._toolset import DEFAULT_BM25_B, DEFAULT_BM25_K1, format_message
 from pydantic_ai_harness.media import MediaStore, restore_media
 from pydantic_ai_harness.step_persistence import RunRecord, SqliteStepStore
 from pydantic_ai_harness.step_persistence._messages import keyed_messages, restore_instructions
@@ -593,11 +586,10 @@ class _StoredRecords:
         self._layout_parts = 0
         """How many part keys `_layouts` holds, as `_MAX_LAYOUTS` counts them."""
 
-    def items(self, conn: sqlite3.Connection, run_id: str, *, full: bool, strict: bool = False) -> list[list[_Item]]:
+    def items(self, conn: sqlite3.Connection, run_id: str, *, full: bool) -> list[list[_Item]]:
         """The run's `complete` snapshots as items, oldest first, skipping a snapshot that does not decode.
 
-        Call from a worker thread. `full` decodes inline snapshots with their instructions, for showing them. `strict`
-        raises `_Undecodable` instead of skipping one, for a caller that can't tell what it held from the rest.
+        Call from a worker thread. `full` decodes inline snapshots with their instructions, for showing them.
         """
         rows: list[tuple[int, str]] = conn.execute(
             "SELECT seq, messages FROM snapshots WHERE run_id = ? AND state = 'complete' ORDER BY seq", (run_id,)
@@ -610,9 +602,7 @@ class _StoredRecords:
             except sqlite3.Error:
                 # Not the snapshot's fault: indexing the run without it would hide its messages until it changes.
                 raise
-            except Exception as error:
-                if strict:
-                    raise _Undecodable(f'snapshot {seq} of run {run_id} does not decode') from error
+            except Exception:
                 _logger.warning('Skipping unparsable snapshot row for run %s', run_id, exc_info=True)
         return snapshots
 
@@ -1291,32 +1281,6 @@ class _SqliteSearchIndex:
         """The keys and the decoded messages of each `(start, end)` span of the run's record, on a worker thread."""
         return await self._in_worker(self._sync_windows, run_id, list(spans))
 
-    async def statements(self, run_ids: Sequence[str]) -> ConversationStatements | None:
-        """The statements in the records of `run_ids`, oldest first, on a worker thread; `None` if one doesn't decode.
-
-        Each record repeats the messages of the runs it continues, so a stored message is decoded only the first time.
-        """
-        return await self._in_worker(self._sync_statements, list(run_ids))
-
-    def _sync_statements(self, run_ids: list[str]) -> ConversationStatements | None:
-        records = _StoredRecords(self._store)
-        statements = ConversationStatements()
-        decoded: set[str | None] = set()
-        with self._connect() as conn, _transaction(conn, 'BEGIN'):
-            materialize = records.materializer(conn, full=True)
-            try:
-                for run_id in run_ids:
-                    for item in _rebuild(records.items(conn, run_id, full=True, strict=True), materialize):
-                        # An edited copy has no `sha256`, and is read every time.
-                        if item.sha256 is not None and item.sha256 in decoded:
-                            continue
-                        decoded.add(item.sha256)
-                        statements.add([materialize(item)])
-            except _Undecodable:
-                # A snapshot or message left out could hold the statement that replaced a value.
-                return None
-        return statements
-
     def _sync_windows(
         self, run_id: str, spans: list[tuple[int, int]]
     ) -> list[tuple[list[tuple[str, str]], list[ModelMessage]]]:
@@ -1339,22 +1303,12 @@ class _Window:
     start: int
     keys: list[tuple[str, str]]
     """The `_row_keys` of each message in the window."""
-    position: int
-    """Where the matched message is in the run's record."""
 
 
 def _matches(
-    reader: _IndexReader,
-    runs: list[RunRecord],
-    terms: list[str],
-    limit: int,
-    context_lines: int,
-    excluded: Collection[tuple[str, int]] = (),
+    reader: _IndexReader, runs: list[RunRecord], terms: list[str], limit: int, context_lines: int
 ) -> list[_Window]:
-    """Rank the in-scope messages holding one of `terms` and return the windows around the best.
-
-    A candidate in `excluded`, by run id and position, is passed over before its window claims the messages around it.
-    """
+    """Rank the in-scope messages holding one of `terms` and return the windows around the best."""
     keys = reader.message_keys({run.run_id: run.conversation_id for run in runs})
     spans = _searchable_spans(keys)
     n = sum(len(keys[run_id]) - start for run_id, start in spans.items())
@@ -1377,20 +1331,14 @@ def _matches(
         if len(windows) == limit:
             break
         run_id, position, _ = candidates[index]
-        if (run_id, position) in shown or (run_id, position) in excluded:
+        if (run_id, position) in shown:
             continue
         start = max(spans[run_id], position - context_lines)
         end = min(len(keys[run_id]), position + context_lines + 1)
         # A later match inside this window would repeat the same lines.
         shown.update((run_id, shown_position) for shown_position in range(start, end))
         windows.append(
-            _Window(
-                run=by_run[run_id],
-                registration=registrations[run_id],
-                start=start,
-                keys=keys[run_id][start:end],
-                position=position,
-            )
+            _Window(run=by_run[run_id], registration=registrations[run_id], start=start, keys=keys[run_id][start:end])
         )
     return windows
 
@@ -1455,117 +1403,10 @@ class SqliteIndexedHistorySource:
             return []
         every_run = conversation_id is None and run_id is None and conversation_ids is None
         await self._index.refresh([run.run_id for run in runs], every_run=every_run)
-        return await self._best(runs, terms, limit, context_lines)
+        windows = await self._index.read(lambda reader: _matches(reader, runs, terms, limit, context_lines))
+        return await self._reload(windows)
 
-    async def _best(
-        self, runs: list[RunRecord], terms: list[str], limit: int, context_lines: int
-    ) -> list[HistoryMatch]:
-        """The `limit` best matches still shown once reloaded.
-
-        A match left out is ranked again as if it weren't a candidate, so its window neither takes the place of the next
-        best nor hides a match among the messages around it. Each pass asks for twice as many windows as the last, and
-        reloads only those it hasn't, so a query many replaced values hold takes a few passes, not one per value.
-        """
-        excluded: set[tuple[str, int]] = set()
-        decided: dict[tuple[str, int], HistoryMatch | None] = {}
-        # Each conversation's statements, read once for every pass.
-        histories: dict[str | None, list[ModelMessage] | None] = {}
-        wanted = limit
-        while True:
-            windows = await self._index.read(
-                lambda reader: _matches(reader, runs, terms, wanted, context_lines, excluded)
-            )
-            fresh = [window for window in windows if (window.run.run_id, window.position) not in decided]
-            left_out = await self._decide(fresh, decided, terms, histories)
-            kept = [match for window in windows if (match := decided[window.run.run_id, window.position]) is not None]
-            # Without a match left out, there's nothing it could have hidden or taken the place of.
-            if len(kept) >= limit or not left_out:
-                return kept[:limit]
-            excluded |= left_out
-            wanted *= 2
-
-    async def _decide(
-        self,
-        fresh: list[_Window],
-        decided: dict[tuple[str, int], HistoryMatch | None],
-        terms: list[str],
-        histories: dict[str | None, list[ModelMessage] | None],
-    ) -> set[tuple[str, int]]:
-        """Reload `fresh` into `decided`, `None` for a window not shown, and return those the state filter left out.
-
-        A window the reload drops, as it was before that filter, isn't one it left out, so it asks for no more.
-        """
-        decided.update(dict.fromkeys(((window.run.run_id, window.position) for window in fresh), None))
-        reloaded = await self._reload(fresh)
-        left_out = {(window.run.run_id, window.position) for window, _ in reloaded}
-        for window, match in await self._without_rewritten_state(reloaded, terms, histories):
-            decided[window.run.run_id, window.position] = match
-            left_out.discard((window.run.run_id, window.position))
-        return left_out
-
-    async def _without_rewritten_state(
-        self,
-        found: list[tuple[_Window, HistoryMatch]],
-        terms: list[str],
-        histories: dict[str | None, list[ModelMessage] | None],
-    ) -> list[tuple[_Window, HistoryMatch]]:
-        """`found` without the statements of `on_change='rewrite'` keys that a later statement replaced.
-
-        The agent's requests leave those values off (`StatePart.on_change`), so a search must not put them back in front
-        of the model. The index holds each message's words as it was stored, so a value a later run replaced was
-        indexed before it was: which statements are replaced is decided here, against the whole history of the match's
-        conversation, and a match whose matched message no longer holds a term of the query is left out. Runs with no
-        conversation id count as one conversation, as `ConversationSearch` counts them. `histories` holds the statements
-        of each conversation read so far, `None` for one that doesn't decode.
-        """
-        by_conversation: dict[str | None, list[HistoryMatch]] = {}
-        for window, match in found:
-            if may_hold_state(match.messages):
-                by_conversation.setdefault(window.run.conversation_id, []).append(match)
-        shown = await self._shown(by_conversation, histories)
-        kept: list[tuple[_Window, HistoryMatch]] = []
-        for window, match in found:
-            if id(match) not in shown:
-                kept.append((window, match))
-                continue
-            messages = shown[id(match)]
-            if messages is not None and not set(terms).isdisjoint(_words(messages[window.position - window.start])):
-                kept.append((window, replace(match, messages=messages)))
-        return kept
-
-    async def _shown(
-        self,
-        by_conversation: dict[str | None, list[HistoryMatch]],
-        histories: dict[str | None, list[ModelMessage] | None],
-    ) -> dict[int, list[ModelMessage] | None]:
-        """Each match's messages, by its `id`, without the replaced statements; `None` when that can't be told."""
-        shown: dict[int, list[ModelMessage] | None] = {}
-        for conversation, matches in by_conversation.items():
-            if conversation not in histories:
-                histories[conversation] = await self._conversation_statements(conversation)
-            if (history := histories[conversation]) is None:
-                shown.update((id(match), None) for match in matches)
-            else:
-                each = drop_rewritten_state_each([match.messages for match in matches], history)
-                shown.update(zip(map(id, matches), each))
-        return shown
-
-    async def _conversation_statements(self, conversation_id: str | None) -> list[ModelMessage] | None:
-        """The statements in the records of every run of `conversation_id`, oldest run first.
-
-        `None` when a stored message of one doesn't decode: which values were replaced can't be told, so the matches
-        that may hold one are left out rather than risk showing a replaced value.
-        """
-        runs = await self._store.list_runs(conversation_id=conversation_id)
-        run_ids = [run.run_id for run in runs if run.conversation_id == conversation_id]
-        if (statements := await self._index.statements(run_ids)) is None:
-            _logger.warning(
-                'Matches in conversation %s left out: one of its stored messages does not decode', conversation_id
-            )
-            return None
-        return statements.history()
-
-    async def _reload(self, windows: list[_Window]) -> list[tuple[_Window, HistoryMatch]]:
+    async def _reload(self, windows: list[_Window]) -> list[HistoryMatch]:
         """Load each window's messages from the store, dropping a window whose run changed since it was ranked."""
         by_run: dict[str, list[_Window]] = {}
         for window in windows:
@@ -1582,18 +1423,19 @@ class SqliteIndexedHistorySource:
                 loaded[id(window)] = found
         # Read after the histories, so a run id reused before or during the reload is caught.
         registrations = await self._index.read(lambda reader: reader.registrations(list(by_run)))
-        matches: list[tuple[_Window, HistoryMatch]] = []
+        matches: list[HistoryMatch] = []
         for window in windows:
             if (found := loaded.get(id(window))) is None:
                 continue
             keys, messages = found
             if keys != window.keys or registrations.get(window.run.run_id) != window.registration:
                 continue
-            match = HistoryMatch(
-                messages=messages,
-                conversation_id=window.run.conversation_id,
-                run_id=window.run.run_id,
-                first_index=window.start,
+            matches.append(
+                HistoryMatch(
+                    messages=messages,
+                    conversation_id=window.run.conversation_id,
+                    run_id=window.run.run_id,
+                    first_index=window.start,
+                )
             )
-            matches.append((window, match))
         return matches
