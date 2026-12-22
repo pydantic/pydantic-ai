@@ -1769,7 +1769,7 @@ class TestCrashMidToolCallContract:
 class TestOnRunErrorSnapshot:
     """`on_run_error` persists the live at-failure history as the run's resume point (#253, #385).
 
-    The stash contextvar holds the live message list by reference, so the
+    The run-scoped stash holds the live message list by reference, so the
     single save site captures states no node snapshot records -- for instance
     the `CallToolsNode` after a text response, where output validation raising
     skips its own `after_node_run`. Histories with unsettled tool work are
@@ -2831,7 +2831,7 @@ class TestInterruptedSnapshotRescue:
     async def test_resumed_run_first_request_failure_rescues_input_state(self) -> None:
         """Failure before any post-`UserPromptNode` boundary saves the input history.
 
-        Model-request hooks are contextvar-isolated from `on_run_error`, so the
+        Without `capture_frontier`, `before_model_request` doesn't stash, so the
         only stash available is the pre-rebind start-of-run list: the resumed
         input history without the new prompt request. No model work is lost --
         the caller still holds the prompt it just passed.
