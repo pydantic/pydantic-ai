@@ -1062,16 +1062,20 @@ def _request_scoped_empty_copy(request: CompactionRequest) -> CompactionResult:
 
 @dataclass
 class _SentAfterCompaction(AbstractCapability[Any]):
-    """Records the request parts the compacted request was sent with, before Pydantic AI renders them."""
+    """Records the request parts the compacted request was sent with, before Pydantic AI renders them.
+
+    By then `request_context.messages` is the rendered request, so this reads the request as the hooks and the
+    compaction left it, as the trajectory judge does.
+    """
 
     parts: list[ModelRequestPart] = field(default_factory=list[ModelRequestPart])
 
     async def after_model_request(
         self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
-        self.parts = [
-            part for message in request_context.messages if isinstance(message, ModelRequest) for part in message.parts
-        ]
+        hooked = request_context._hooked_messages  # pyright: ignore[reportPrivateUsage]
+        assert hooked is not None
+        self.parts = [part for message in hooked if isinstance(message, ModelRequest) for part in message.parts]
         return response
 
 
