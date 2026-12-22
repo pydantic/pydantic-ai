@@ -306,16 +306,20 @@ in the reference.
 
 ### Code mode and speculative execution
 
-Code mode is on by default. The model writes one short Python snippet that calls many
+[Code mode](code-mode.md) is on by default. The model writes one short Python snippet that calls many
 tools, and Pax runs each statement as soon as it arrives, so a slow test run starts
 before the model has finished writing.
+
+By default the snippet runs in [Monty](https://github.com/pydantic/monty), a sandboxed Python interpreter. On your own
+machine, the snippet can also read your project folder directly, and change it only under `/permissions full`. The
+tools it calls, such as `shell`, still run in your workspace and follow [`/permissions`](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#permissions).
 
 Press <kbd>Ctrl</kbd>+<kbd>X</kbd> <kbd>Ctrl</kbd>+<kbd>S</kbd> to turn on speculative execution as well. Pax then starts file
 reads and searches the moment their line appears. A row above the status line counts how
 many early starts paid off, and the time they saved.
 
 Install Pax with the `ipython` extra and run `/set run.code_mode_backend ipython` to use a
-persistent local IPython kernel instead of the Monty sandbox. It runs Python on your machine with
+persistent local IPython kernel instead of Monty. It runs Python on your machine with
 your own permissions, not in a sandbox, so it requires `/permissions full`.
 
 ![A turn that ran the tests and read files from one snippet, with the Speculative Execution row showing hits](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/code-mode.png)
