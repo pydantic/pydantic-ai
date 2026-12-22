@@ -2577,9 +2577,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # for pre-first-step access. Non-deferred capabilities are folded in by the
         # `RunContext.active_capability_ids` property.
         loaded_capability_ids = (
-            registered_loaded_capability_ids(message_history, capabilities_dict)
-            if message_history
-            else set[str]()
+            registered_loaded_capability_ids(message_history, capabilities_dict) if message_history else set[str]()
         )
         discovered_tool_names = parse_discovered_tools(message_history) if message_history else set[str]()
 
