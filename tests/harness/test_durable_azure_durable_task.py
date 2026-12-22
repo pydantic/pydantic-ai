@@ -97,7 +97,7 @@ class AzureDurableTaskEngine:
 
     name: str = 'azure_durable_task'
     latest: _Run | None = None
-    """The latest run, the only one the suite recovers: a new run closes the registration the previous one replays with."""
+    """The latest run, the only one the suite recovers: a new run closes the registration the previous one used."""
     registrations: ExitStack = field(default_factory=ExitStack)
     """The latest run's agent registration, which its recovery replays with."""
 
