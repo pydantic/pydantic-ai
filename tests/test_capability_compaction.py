@@ -14,7 +14,7 @@ from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callab
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
-from typing import Any
+from typing import Any, Literal
 
 import pydantic
 import pytest
@@ -971,8 +971,11 @@ def _restates_the_opening_statement(**changes: str) -> CompactionBuilder:
     return build
 
 
-def _lowered_agent_with_an_appended_prompt(build: CompactionBuilder) -> Agent[None, str]:
-    agent = Agent(seen_by([]), capabilities=[RequestOnce(), Returns(build, id='plugin').with_authority('none')])
+def _lowered_agent_with_an_appended_prompt(
+    build: CompactionBuilder, *others: AbstractCapability[Any]
+) -> Agent[None, str]:
+    compactor = Returns(build, id='plugin').with_authority('none')
+    agent = Agent(seen_by([]), capabilities=[RequestOnce(), compactor, *others])
 
     @agent.system_prompt(on_change='append')
     def database() -> str:
@@ -1007,6 +1010,92 @@ async def test_a_lowered_compactor_cannot_restate_an_appended_prompt_otherwise(c
     agent = _lowered_agent_with_an_appended_prompt(_restates_the_opening_statement(**changes))
     with pytest.raises(UserError, match="compacted by 'h' must open with the standing system prompt"):
         await agent.run('hi')
+
+
+def _empties_the_opening_statement_in_place(request: CompactionRequest) -> CompactionResult:
+    """The appended prompt's received opening statement itself, with its text removed."""
+    _opening_prompt(request).content = ''
+    return _summary_with(request)
+
+
+async def test_a_lowered_compactor_cannot_empty_an_appended_prompt_s_statement_in_place():
+    """Emptied in place, the statement is the run's own, not a new copy: it's held, and the standing prompt is short."""
+    agent = _lowered_agent_with_an_appended_prompt(_empties_the_opening_statement_in_place)
+    with pytest.raises(UserError, match="compacted by 'h' must open with the standing system prompt"):
+        await agent.run('hi')
+
+
+def _empty_copy(
+    request: CompactionRequest, scope: Literal['conversation', 'request'] = 'conversation'
+) -> SystemPromptPart:
+    """An emptied copy of the appended prompt's opening statement, with `scope`."""
+    return replace(_opening_prompt(request), content='', scope=scope)
+
+
+def _empty_copy_after_the_summary(request: CompactionRequest) -> CompactionResult:
+    return _summary_with(request, _empty_copy(request))
+
+
+def _empty_copy_in_a_later_request(request: CompactionRequest) -> CompactionResult:
+    part = CompactionPart(content='summary')
+    return CompactionResult(
+        messages=[
+            ModelRequest(parts=[_opening_prompt(request), part]),
+            ModelRequest(parts=[_empty_copy(request)]),
+            request.messages[-1],
+        ],
+        part=part,
+        handler='h',
+    )
+
+
+def _request_scoped_empty_copy(request: CompactionRequest) -> CompactionResult:
+    """A request-scoped copy right after the opening statement, which ends the standing system prompt."""
+    part = CompactionPart(content='summary')
+    opening = _opening_prompt(request)
+    return CompactionResult(
+        messages=[ModelRequest(parts=[opening, _empty_copy(request, 'request'), part]), request.messages[-1]],
+        part=part,
+        handler='h',
+    )
+
+
+@dataclass
+class _SentAfterCompaction(AbstractCapability[Any]):
+    """Records the request parts the compacted request was sent with, before Pydantic AI renders them."""
+
+    parts: list[ModelRequestPart] = field(default_factory=list[ModelRequestPart])
+
+    async def after_model_request(
+        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        self.parts = [
+            part for message in request_context.messages if isinstance(message, ModelRequest) for part in message.parts
+        ]
+        return response
+
+
+@pytest.mark.parametrize(
+    ('build', 'scope'),
+    [
+        (_empty_copy_after_the_summary, 'conversation'),
+        (_empty_copy_in_a_later_request, 'conversation'),
+        (_request_scoped_empty_copy, 'request'),
+    ],
+    ids=['after the summary', 'in a later request', 'request-scoped'],
+)
+async def test_an_empty_copy_of_an_appended_statement_outside_the_standing_prompt_is_held(
+    build: CompactionBuilder, scope: str
+):
+    """Only an emptied copy in the standing system prompt is kept as it is: anywhere else it's held as data."""
+    sent = _SentAfterCompaction()
+    result = await _lowered_agent_with_an_appended_prompt(build, sent).run('hi')
+    assert len(result.compactions) == 1
+    [held] = [part for part in sent.parts if isinstance(part, CapabilityPart)]
+    assert isinstance(held, InstructionCapabilityPart)
+    assert held.source == CapabilitySource('plugin', authority='none')
+    assert held.scope == scope
+    assert '' not in [part.content for part in sent.parts if isinstance(part, SystemPromptPart)]
 
 
 async def test_a_lowered_compactor_cannot_empty_a_static_system_prompt():
