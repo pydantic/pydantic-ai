@@ -13091,8 +13091,8 @@ def _resume_input(*resume: ResumeEntry) -> RunAgentInput:
 
     The history matters twice over: without a proposed call the run would emit a `RUN_ERROR`
     about resolving tool results against an empty history, and a call left unresolved by the
-    `resume[]` set would be stripped as a dangling tail with a warning — either way a test
-    asserting on `RUN_ERROR` would pass (or fail) for the wrong reason.
+    `resume[]` set would end the run with a `RUN_ERROR` about the unanswered call: either way a
+    test asserting on `RUN_ERROR` would pass (or fail) for the wrong reason.
     """
     return create_input(
         UserMessage(id='m1', content='clean up'),
@@ -13218,6 +13218,66 @@ async def test_resume_unmatched_prefixed_id_fails_the_whole_run() -> None:
     assert [e['type'] for e in events] == snapshot(['RUN_STARTED', 'RUN_ERROR'])
     assert 'Tool call results need to be provided for all deferred tool calls' in events[-1]['message']
     assert executed == [], 'the run must fail before the sibling approval executes its tool'
+
+
+@pytestmark_interrupts
+async def test_resume_leaving_an_interrupt_unanswered_fails_the_whole_run() -> None:
+    """A `resume[]` that answers only some of the pending interrupts ends the run with a `RUN_ERROR`.
+
+    The AG-UI spec requires a `resume` to address every open interrupt. Without the check, the client-held
+    history's unanswered call would be stripped as a dangling tail and the interrupt silently dropped,
+    while the answered sibling still ran.
+    """
+    executed: list[str] = []
+
+    agent = Agent(model=TestModel(), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:  # pragma: no cover
+        # Body never runs: the run errors before the agent resumes.
+        executed.append(path)
+        return f'deleted {path}'
+
+    answered = ResumeEntry(interrupt_id='int-tc-001', status='resolved', payload={'approved': True})
+    run_input = _resume_input(answered, ResumeEntry(interrupt_id='int-tc-002', status='resolved', payload={}))
+    # The helper adds a history tool call per entry, so dropping the second entry afterwards leaves its call pending.
+    run_input.resume = [answered]
+
+    events = await _collect_adapter_events(agent, run_input)
+
+    assert [e['type'] for e in events] == snapshot(['RUN_STARTED', 'RUN_ERROR'])
+    assert events[-1]['message'] == snapshot(
+        "`resume` leaves 1 pending tool call(s) unanswered: 'tc-002'. A `resume` has to answer every interrupt the "
+        'previous run ended with; partial resumes are not supported.'
+    )
+    assert executed == [], 'the run must fail before the answered sibling executes its tool'
+
+
+@pytestmark_interrupts
+async def test_resume_answering_every_interrupt_beside_an_unanswered_frontend_call_resumes_the_run() -> None:
+    """A frontend tool's call is answered by a tool message, not an interrupt, so `resume[]` doesn't have to answer it."""
+    executed: list[str] = []
+
+    agent = Agent(model=TestModel(call_tools=[]), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:
+        executed.append(path)
+        return f'deleted {path}'
+
+    run_input = _resume_input(ResumeEntry(interrupt_id='int-tc-001', status='resolved', payload={'approved': True}))
+    assistant = run_input.messages[-1]
+    assert isinstance(assistant, AssistantMessage) and assistant.tool_calls is not None
+    assistant.tool_calls.append(
+        ToolCall(id='tc-002', type='function', function=FunctionCall(name='get_weather', arguments='{}'))
+    )
+    run_input.tools = [get_weather()]
+
+    with pytest.warns(UserWarning, match=r"unresolved tool call\(s\) \['get_weather'\], which were stripped"):
+        events = await _collect_adapter_events(agent, run_input)
+
+    assert 'RUN_ERROR' not in [e['type'] for e in events]
+    assert executed == ['.env']
 
 
 def _repeated_resume_input(*payloads: dict[str, Any]) -> RunAgentInput:
@@ -14990,6 +15050,29 @@ async def test_server_message_history_resume_interrupt():
     assert conversation_view(requests[-1]) == snapshot(
         ['user-prompt: delete a.txt', 'call del-1', 'return del-1: Deleted a.txt']
     )
+
+
+@pytestmark_interrupts
+async def test_server_message_history_rejects_a_resume_leaving_an_interrupt_unanswered():
+    """With the history on the server, the agent rejects a `resume[]` that leaves a pending interrupt unanswered."""
+    agent, _, deleted = server_history_agent()
+    stored: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='delete a.txt and b.txt')]),
+        ModelResponse(
+            parts=[
+                ToolCallPart('delete_file', {'path': 'a.txt'}, tool_call_id='del-1'),
+                ToolCallPart('delete_file', {'path': 'b.txt'}, tool_call_id='del-2'),
+            ]
+        ),
+    ]
+
+    adapter = AGUIAdapter(agent, create_input(resume=_approve('del-1')), manage_message_history='server')
+    events = [event async for event in adapter.run_stream(message_history=stored)]
+
+    assert deleted == []
+    errors = [event.message for event in events if isinstance(event, RunErrorEvent)]
+    assert len(errors) == 1
+    assert errors[0].startswith('Tool call results need to be provided for all deferred tool calls.')
 
 
 def _delete_call(tool_call_id: str, path: str) -> ToolCall:
