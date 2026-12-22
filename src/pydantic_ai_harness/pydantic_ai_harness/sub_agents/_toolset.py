@@ -435,8 +435,11 @@ class SubAgent(Generic[AgentDepsT]):
     usage is added to the parent's usage after the delegation, and the parent run's
     usage limits still apply while the child runs: before each of its requests they're
     checked against the parent's usage plus what every delegation still running has
-    spent, and reaching one stops the whole run with `UsageLimitExceeded`. Hitting this
-    budget is a soft outcome (steering message), not a run-stopping `UsageLimitExceeded`."""
+    spent, and reaching one stops the whole run with `UsageLimitExceeded`. A delegation
+    that runs in a durable unit of its own, such as a Temporal activity, checks them
+    against the usage the unit was handed, so what the rest of the run spends meanwhile
+    isn't counted. Hitting this budget is a soft outcome (steering message), not a
+    run-stopping `UsageLimitExceeded`."""
 
     timeout: float | None = None
     """Wall-clock budget for one delegation, in seconds. When the child exceeds it, the run
