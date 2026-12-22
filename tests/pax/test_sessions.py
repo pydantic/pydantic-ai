@@ -448,15 +448,24 @@ async def test_esc_while_a_turn_save_commits_keeps_the_conversation_saveable(
     """#19353: Esc lands once the store's thread committed a turn's save, so the session must keep that revision.
 
     Esc cancels the turn's task with `Task.cancel`, which the thread's shield doesn't stop.
+
+    Not a VCR test: a cassette can't press Esc while the store's worker thread writes; local SQLite state only.
     """
     interrupts = Interrupts(signals=False)
     loop = asyncio.get_running_loop()
     commit = SqliteSessionStore._save  # pyright: ignore[reportPrivateUsage]
 
     def esc_once_committed(
-        store: SqliteSessionStore, expected: int, summary: ConversationSummary, *rest: Any
+        store: SqliteSessionStore,
+        expected: int,
+        summary: ConversationSummary,
+        prefix: tuple[int, int],
+        messages: str,
+        text: str,
+        kept_token: str | None,
+        token: str,
     ) -> ConversationSummary | None:
-        saved = commit(store, expected, summary, *rest)
+        saved = commit(store, expected, summary, prefix, messages, text, kept_token, token)
         if summary.outcome == outcome:
             pressed = threading.Event()
             loop.call_soon_threadsafe(lambda: (interrupts.cancel(), pressed.set()))
