@@ -129,7 +129,9 @@ def parse_json_object(model_name: str, text: str) -> dict[str, object]:
     except ValueError as e:
         raise ModelAPIError(model_name=model_name, message=f'Invalid JSON response: {e}') from e
     if not isinstance(payload, dict):
-        raise ModelAPIError(model_name=model_name, message=f'Expected a JSON object response, got: {payload!r}')
+        raise ModelAPIError(
+            model_name=model_name, message=f'Expected a JSON object response, got {type(payload).__name__}.'
+        )
     return cast(dict[str, object], payload)
 
 

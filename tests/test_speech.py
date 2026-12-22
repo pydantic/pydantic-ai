@@ -22,7 +22,7 @@ from pydantic_ai import (
     SpeechResult,
     SpeechSettings,
 )
-from pydantic_ai.exceptions import ModelFeatureUnsupportedError, UserError
+from pydantic_ai.exceptions import ModelAPIError, ModelFeatureUnsupportedError, UserError
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.speech import (
     DEFAULT_SPEECH_PROFILE,
@@ -468,6 +468,7 @@ async def test_instrumented_speech_model_spans_and_metrics():
             'output_format': 'wav',
             'extra_headers': {'Authorization': 'secret'},
             'extra_body': {'token': 'secret'},
+            'extra_query': {'key': 'secret'},  # type: ignore[typeddict-item]
         },
     )
 
@@ -484,6 +485,7 @@ async def test_instrumented_speech_model_spans_and_metrics():
     recorded_settings = json.loads(str(attrs['pydantic_ai.speech.settings']))
     assert 'extra_headers' not in recorded_settings
     assert 'extra_body' not in recorded_settings
+    assert 'extra_query' not in recorded_settings
 
     # include_content=False omits input_text and settings, and early break still finalizes span/metrics.
     exporter.clear()
@@ -803,3 +805,43 @@ async def test_instrumented_speech_model_edge_cases():
     assert mp3_spans[1].attributes is not None
     assert mp3_spans[1].attributes.get('pydantic_ai.speech.output_format') == 'mp3'
     assert 'gen_ai.response.id' not in mp3_spans[1].attributes
+
+    # Verify error paths never echo extra_headers, extra_body, or audio payloads into span status/events.
+    from pydantic_ai.speech._helpers import validate_speech_extra_body
+    from pydantic_ai.speech._http import parse_json_object
+
+    redaction_exporter = InMemorySpanExporter()
+    redaction_provider = TracerProvider()
+    redaction_provider.add_span_processor(SimpleSpanProcessor(redaction_exporter))
+    redaction_model = InstrumentedSpeechModel(
+        TestSpeechModel(),
+        options=InstrumentationSettings(tracer_provider=redaction_provider, include_content=True),
+    )
+    with pytest.raises(UserError, match='string keys and string values') as hdr_err:
+        await redaction_model.generate('Hi.', settings={'extra_headers': {'Authorization': 987654}})  # type: ignore[dict-item]
+    assert '987654' not in str(hdr_err.value)
+    assert redaction_exporter.get_finished_spans() == ()
+    with pytest.raises(UserError, match='string keys') as body_err:
+        validate_speech_extra_body('{"api_secret": "SECRET_VAL"}', forbidden=(), forbidden_error='err')
+    assert 'SECRET_VAL' not in str(body_err.value)
+    with pytest.raises(UserError, match='forbidden'):
+        validate_speech_extra_body({'text': 'x'}, forbidden={'text'}, forbidden_error='forbidden')
+    assert validate_speech_extra_body(None, forbidden=(), forbidden_error='err') is None
+
+    class _AudioDecodeErrorModel(TestSpeechModel):
+        async def generate(self, text: str, *, settings: SpeechSettings | None = None) -> SpeechResult:
+            parse_json_object('m', '["BASE64_AUDIO_SECRET"]')
+            raise AssertionError('unreachable')  # pragma: no cover
+
+    decode_err_model = InstrumentedSpeechModel(
+        _AudioDecodeErrorModel(),
+        options=InstrumentationSettings(tracer_provider=redaction_provider, include_content=True),
+    )
+    with pytest.raises(ModelAPIError, match='got list') as api_err:
+        await decode_err_model.generate('Hi.')
+    assert 'BASE64_AUDIO_SECRET' not in str(api_err.value)
+    err_spans = redaction_exporter.get_finished_spans()
+    assert len(err_spans) == 1
+    assert 'BASE64_AUDIO_SECRET' not in (err_spans[0].status.description or '')
+    for event in err_spans[0].events:
+        assert 'BASE64_AUDIO_SECRET' not in str((event.attributes or {}).get('exception.message', ''))

@@ -176,7 +176,10 @@ async def test_google_edge_cases_and_errors():
         _normalize_google_audio,  # pyright: ignore[reportPrivateUsage]
     )
 
+    captured_requests: list[httpx2.Request] = []
+
     def status_500(request: httpx2.Request) -> httpx2.Response:
+        captured_requests.append(request)
         return httpx2.Response(500, json={'error': {'code': 500, 'message': 'boom', 'status': 'INTERNAL'}})
 
     err_model = GoogleSpeechModel(
@@ -197,6 +200,8 @@ async def test_google_edge_cases_and_errors():
             'timeout': 5.0,
         }
         await err_model.generate('Say: Hi.', settings=opts_settings)
+    assert len(captured_requests) == 1
+    assert json.loads(captured_requests[0].content)['contents'][0]['parts'][0]['text'] == 'calm\n\nSay: Hi.'
     with pytest.warns(UnsupportedSettingWarning, match='extra_body'):
         with pytest.raises(ModelHTTPError):
             await err_model.generate('Say: Hi.', settings={'voice': 'Kore', 'extra_body': ['bad']})

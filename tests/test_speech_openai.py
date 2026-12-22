@@ -293,6 +293,14 @@ async def test_openai_edge_cases_and_errors():
         'openai_instructions': 'calm',
     }
     assert (await no_done_model.generate('Hi.', settings=no_done_settings)).usage.unmeasured_requests == 1
+    with pytest.raises(UnexpectedModelBehavior, match='Invalid SSE event') as sse_err:
+        _parse_sse_body('gpt-4o-mini-tts', 'data: {OPENAI_AUDIO_SECRET')
+    assert 'OPENAI_AUDIO_SECRET' not in str(sse_err.value)
+    assert 'OPENAI_AUDIO_SECRET' not in str(sse_err.value.body)
+    with pytest.raises(UnexpectedModelBehavior, match='Expected JSON object SSE event') as sse_type_err:
+        _parse_sse_body('gpt-4o-mini-tts', 'data: ["OPENAI_AUDIO_SECRET"]')
+    assert 'OPENAI_AUDIO_SECRET' not in str(sse_type_err.value)
+    assert 'OPENAI_AUDIO_SECRET' not in str(sse_type_err.value.body)
 
     class _FakeBytesResp:
         async def iter_lines(self) -> AsyncIterator[str]:

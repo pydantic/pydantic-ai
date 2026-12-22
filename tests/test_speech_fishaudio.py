@@ -182,8 +182,10 @@ async def test_fishaudio_edge_cases_and_errors():
         parse_json_object('s3-pro', '{bad')
     with pytest.raises(ModelAPIError, match='Expected a JSON object'):
         parse_json_object('s3-pro', '[]')
-    with pytest.raises(UnexpectedModelBehavior, match='missing `audio_base64`'):
-        _decode_fish_response('s3-pro', b'', '{}', wants_timestamps=True)
+    with pytest.raises(UnexpectedModelBehavior, match='missing `audio_base64`') as fish_err:
+        _decode_fish_response('s3-pro', b'', '{"audio_secret":"FISH_SECRET"}', wants_timestamps=True)
+    assert 'FISH_SECRET' not in str(fish_err.value)
+    assert 'FISH_SECRET' not in str(fish_err.value.body)
 
     assert _map_word_segments('bad') == []
     assert _map_word_segments(['skip', {'text': 1}, {'text': 'ok', 'start': 0.0, 'end': 0.2}])

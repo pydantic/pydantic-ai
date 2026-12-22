@@ -247,8 +247,12 @@ async def test_elevenlabs_edge_cases_and_errors():
         parse_json_object('eleven_flash_v2_5', '{bad')
     with pytest.raises(ModelAPIError, match='Expected a JSON object'):
         parse_json_object('eleven_flash_v2_5', '[]')
-    with pytest.raises(UnexpectedModelBehavior, match='missing `audio_base64`'):
-        _decode_elevenlabs_response('eleven_flash_v2_5', b'', '{}', {}, wants_timestamps=True)
+    with pytest.raises(UnexpectedModelBehavior, match='missing `audio_base64`') as el_err:
+        _decode_elevenlabs_response(
+            'eleven_flash_v2_5', b'', '{"audio_secret":"AAA_SECRET"}', {}, wants_timestamps=True
+        )
+    assert 'AAA_SECRET' not in str(el_err.value)
+    assert 'AAA_SECRET' not in str(el_err.value.body)
 
     acc = _CharWordAccumulator()
     assert acc.feed({'characters': 'bad'}) == []

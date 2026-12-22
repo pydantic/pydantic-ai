@@ -12,10 +12,11 @@ from pydantic_ai.messages import BinaryAudio, SpeechTimestamp
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.providers import infer_provider
 from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
-from pydantic_ai.transcription._helpers import merge_headers, validate_extra_body
+from pydantic_ai.transcription._helpers import merge_headers
 from pydantic_ai.usage import RequestUsage
 
 from ._audio import finalize_audio_metadata, output_format_media_type
+from ._helpers import validate_speech_extra_body
 from ._http import SpeechHttpStreamResponse, iter_speech_events, parse_json_object, post_speech, stream_speech
 from .base import SpeechModel
 from .profiles import SpeechModelProfile, SpeechModelProfileSpec
@@ -181,7 +182,7 @@ class ElevenLabsSpeechModel(SpeechModel):
         if (next_ids := settings.get('elevenlabs_next_request_ids')) is not None:
             body['next_request_ids'] = list(next_ids)
 
-        extra_dict = validate_extra_body(
+        extra_dict = validate_speech_extra_body(
             settings.get('extra_body'),
             forbidden={'text', 'model_id'},
             forbidden_error='Cannot set `text` or `model_id` via `extra_body`; pass them through `generate()` and model construction.',
@@ -354,10 +355,7 @@ def _decode_elevenlabs_response(
     payload = parse_json_object(model_name, text)
     audio_b64 = payload.get('audio_base64')
     if not isinstance(audio_b64, str):
-        raise UnexpectedModelBehavior(
-            f'Invalid ElevenLabs response from {model_name!r}: missing `audio_base64`.',
-            text,
-        )
+        raise UnexpectedModelBehavior(f'Invalid ElevenLabs response from {model_name!r}: missing `audio_base64`.')
     timestamps: list[SpeechTimestamp] = []
     alignment = payload.get('alignment')
     if isinstance(alignment, dict):

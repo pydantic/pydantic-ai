@@ -361,11 +361,9 @@ def _parse_sse_line(model_name: str, line: str) -> tuple[bytes | None, RequestUs
     try:
         event = json.loads(payload)
     except ValueError as e:
-        raise UnexpectedModelBehavior(f'Invalid SSE event from OpenAI speech model {model_name!r}: {e}', payload) from e
+        raise UnexpectedModelBehavior(f'Invalid SSE event from OpenAI speech model {model_name!r}: {e}') from e
     if not isinstance(event, dict):
-        raise UnexpectedModelBehavior(
-            f'Expected JSON object SSE event from OpenAI speech model {model_name!r}.', payload
-        )
+        raise UnexpectedModelBehavior(f'Expected JSON object SSE event from OpenAI speech model {model_name!r}.')
     event_dict = cast(dict[str, object], event)
     event_type = event_dict.get('type')
     if event_type == 'speech.audio.delta':
