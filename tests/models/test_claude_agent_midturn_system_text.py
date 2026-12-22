@@ -16,12 +16,19 @@ from pydantic_ai import Agent, ModelHTTPError, ModelRetry
 from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.direct import model_request
 from pydantic_ai.messages import (
+    AgentInstructionSource,
+    CapabilityLoadDeltaPart,
+    InstructionDeltaPart,
+    InstructionId,
     InstructionPart,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
+    ModelSettingsDeltaPart,
     NativeToolSearchReturnPart,
     TextPart,
+    ToolAvailabilityDeltaPart,
     ToolReturn,
     ToolReturnPart,
     UserPromptPart,
@@ -552,3 +559,54 @@ def test_json_body_cannot_set_midturn_system_text_count():
                 'midturn_system_text_count': 1,
             }
         )
+
+
+@pytest.mark.parametrize(
+    'delta_part',
+    [
+        pytest.param(CapabilityLoadDeltaPart(loaded=['github'], tool_call_id='toolu_1'), id='capability-load-delta'),
+        pytest.param(ModelSettingsDeltaPart(settings={}), id='model-settings-delta'),
+        pytest.param(
+            ToolAvailabilityDeltaPart(tools_added=['get_note'], tool_call_id='toolu_1'),
+            id='tool-availability-delta',
+        ),
+    ],
+)
+async def test_framework_delta_parts_beside_tool_returns_preserve_session(delta_part: ModelRequestPart):
+    """Framework metadata deltas (`CapabilityLoadDeltaPart`, `ModelSettingsDeltaPart`, `ToolAvailabilityDeltaPart`)
+    accompanying a `ToolReturnPart` and an operator `InstructionDeltaPart` must not prevent mid-turn system text from
+    attaching via `PostToolUse` `additionalContext` and keeping the live session warm."""
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'get_note', {})], stop_reason='tool_use'),
+        FakeResponse([text('Done.')]),
+    )
+    req = ModelRequest(parts=[UserPromptPart('Read note.')], instructions='Base.', conversation_id='conv-1')
+    params = ModelRequestParameters(
+        function_tools=[ToolDefinition(name='get_note', parameters_json_schema={'type': 'object'})]
+    )
+    settings, params = model.prepare_request({'framing_announcement': 'always'}, params)
+    op_delta = InstructionDeltaPart(
+        id=InstructionId(source=AgentInstructionSource(), name='clock'),
+        content='Minute 1',
+    )
+
+    async with model:
+        first = await model.request(model.prepare_messages([req], params), settings, params)
+        tool_req = ModelRequest(
+            parts=[ToolReturnPart('get_note', 'ok', tool_call_id='toolu_1'), delta_part, op_delta],
+            instructions='Base.',
+            conversation_id='conv-1',
+        )
+        second = await model.request(model.prepare_messages([req, first, tool_req], params), settings, params)
+
+    assert second.parts == [TextPart(content='Done.')]
+    [session] = fake.sessions
+    assert len(session.tool_results) == 1
+    assert session.post_tool_context == snapshot(
+        [
+            (
+                'PostToolUse',
+                '<system verified><pyai:context id="agent:clock">\nMinute 1\n</pyai:context></system>',
+            )
+        ]
+    )

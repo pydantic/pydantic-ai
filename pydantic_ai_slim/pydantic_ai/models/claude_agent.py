@@ -16,6 +16,7 @@ from .._framing import noting_transport_tags
 from ..exceptions import UnsupportedSettingWarning, UserError
 from ..messages import (
     BinaryContent,
+    CapabilityLoadDeltaPart,
     DocumentUrl,
     ImageUrl,
     InstructionDeltaPart,
@@ -23,8 +24,10 @@ from ..messages import (
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
+    ModelSettingsDeltaPart,
     MultiModalContent,
     SystemPromptPart,
+    ToolAvailabilityDeltaPart,
     ToolReturnPart,
     UserContent,
     UserPromptPart,
@@ -388,11 +391,22 @@ def _is_system_text_part(part: ModelRequestPart) -> bool:
 
 
 def _unprepared_trailing_is_tool_returns_and_system(messages: Sequence[ModelMessage]) -> bool:
-    """Whether the unprepared trailing `ModelRequest`(s) contain only tool returns and application-voice parts."""
+    """Whether the unprepared trailing `ModelRequest`(s) contain only tool returns, framework deltas, and system parts.
+
+    `CapabilityLoadDeltaPart`, `ModelSettingsDeltaPart`, and `ToolAvailabilityDeltaPart` are framework-only parts
+    dropped or rendered in operator system voice during `prepare_messages`.
+    """
     parts = _trailing_request_parts(messages)
     return any(isinstance(part, ToolReturnPart) for part in parts) and all(
         (
-            isinstance(part, ToolReturnPart | SystemPromptPart)
+            isinstance(
+                part,
+                ToolReturnPart
+                | SystemPromptPart
+                | CapabilityLoadDeltaPart
+                | ModelSettingsDeltaPart
+                | ToolAvailabilityDeltaPart,
+            )
             or (isinstance(part, InstructionDeltaPart) and part.authority == 'operator')
             or _is_system_text_part(part)
         )
