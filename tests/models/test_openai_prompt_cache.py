@@ -17,7 +17,7 @@ from __future__ import annotations as _annotations
 import json
 import os
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, cast
 from unittest.mock import AsyncMock
@@ -2191,7 +2191,7 @@ async def test_openai_responses_auto_chain_sends_stable_instructions_once(
 
 
 @pytest.mark.parametrize(
-    'timestamp', [None, datetime(2026, 1, 1, tzinfo=timezone.utc)], ids=['undated-request', 'dated-request']
+    'timestamp', [None, datetime(2026, 1, 1, tzinfo=UTC)], ids=['undated-request', 'dated-request']
 )
 async def test_openai_responses_auto_chain_continues_after_a_local_summary(
     allow_model_requests: None, timestamp: datetime | None
