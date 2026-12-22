@@ -44,7 +44,7 @@ hooks it registers. Built-ins whose behavior the session provides another way, s
 once around the session — a realtime session is a run — with the same close-boundary recovery and
 result-transformation semantics as [`iter()`][pydantic_ai.agent.AbstractAgent.iter].
 
-[`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] fires for each capability once the session's toolsets are entered, and again for a [deferred capability](../capabilities/on-demand.md) the model loads mid-session. [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] fires for every active capability, in reverse order, when the session closes. See [activation hooks](../capabilities/custom.md#activation-hooks).
+[`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] fires for each capability once the session's toolsets are entered, again for a [deferred capability](../capabilities/on-demand.md) the model loads mid-session, and for one a per-step [`DynamicCapability`][pydantic_ai.capabilities.DynamicCapability] starts returning, ahead of the tool call whose step it joins. [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] fires for every active capability, in reverse order, when the session closes. See [activation hooks](../capabilities/custom.md#activation-hooks).
 
 ## The event stream
 

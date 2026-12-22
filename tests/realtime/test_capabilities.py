@@ -3297,6 +3297,46 @@ async def test_a_session_activates_when_it_opens_and_when_the_model_loads_and_de
     assert log == ['audit: activate', 'weather: activate', 'weather: deactivate', 'audit: deactivate']
 
 
+async def test_a_per_step_capability_activates_when_its_factory_starts_returning_it() -> None:
+    """As in a standard run, a capability a per-step `DynamicCapability` starts returning mid-session is activated.
+
+    It's deactivated once the factory stops returning it, and not again when the session closes.
+    """
+    log: list[str] = []
+    audit = _ActivationLog(log=log, id='audit')
+    authorized = False
+
+    def audit_if_authorized(ctx: RunContext[None]) -> AbstractCapability[None] | None:
+        return audit if authorized else None
+
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(
+        deps_type=type(None), capabilities=[DynamicCapability(audit_if_authorized, per_run_step=True)]
+    )
+
+    @agent.tool_plain
+    def ping() -> str:
+        """Check the connection."""
+        return 'pong'
+
+    turns = [_call('ping', call_id='granted'), _call('ping', call_id='revoked'), _ANSWER]
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        assert log == []
+        authorized = True
+        connection.push(*turns.pop(0))
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async for event in session:  # pragma: no branch
+                if isinstance(event, FunctionToolResultEvent):
+                    # Revoked once the first call's step has activated it.
+                    authorized = False
+                    connection.push(*turns.pop(0))
+                elif isinstance(event, RealtimeTurnCompleteEvent) and not turns:
+                    break
+        assert log == ['audit: activate', 'audit: deactivate']
+
+    assert log == ['audit: activate', 'audit: deactivate']
+
+
 async def test_a_session_cancelled_while_activating_deactivates_what_had_activated() -> None:
     """Cancelling a session as it opens, while a later capability's `on_activate` waits, still deactivates the ones before it."""
     log: list[str] = []

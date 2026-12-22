@@ -64,6 +64,7 @@ from .._tool_execution import (
     tool_bound_retry_part,
     tool_user_parts,
 )
+from .._capability_activation import activate_capabilities
 from .._utils import aclose_all, cancel_and_drain, dataclasses_no_defaults_repr, fill_run_metadata, now_utc
 from ..capabilities._dynamic import (
     has_per_step_capabilities,
@@ -3212,6 +3213,9 @@ class RealtimeSession:
             self._run_context.loaded_capability_ids = step_ctx.loaded_capability_ids
             self._run_context.discovered_tool_names = step_ctx.discovered_tool_names
         self._tool_manager = await self._tool_manager.for_run_step(step_ctx)
+        # As the graph does after each step's `for_run_step`: a capability a per-step factory started returning is
+        # activated once its toolsets are entered, as the refresh above deactivated one it stopped returning.
+        await activate_capabilities(step_ctx)
 
     async def _reveal_tools(
         self,
