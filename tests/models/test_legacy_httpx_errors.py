@@ -42,8 +42,10 @@ pytestmark = [
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
-_GOOGLE_RATE_LIMIT = {'error': {'code': 429, 'message': 'slow down', 'status': 'RESOURCE_EXHAUSTED'}}
-_OPENAI_RATE_LIMIT = {'error': {'message': 'Rate limit reached', 'type': 'requests', 'code': 'rate_limit_exceeded'}}
+_GOOGLE_RATE_LIMIT: dict[str, object] = {'error': {'code': 429, 'message': 'slow down', 'status': 'RESOURCE_EXHAUSTED'}}
+_OPENAI_RATE_LIMIT: dict[str, object] = {
+    'error': {'message': 'Rate limit reached', 'type': 'requests', 'code': 'rate_limit_exceeded'}
+}
 
 
 def _gave_up(body: dict[str, object]) -> Handler:
@@ -90,7 +92,7 @@ async def _check_batch(model: Model) -> None:
         model_name=model.model_name,
         provider_name=model.system,
         group=(await model.batch_encode(request)).group,
-        status='running',
+        status='in_progress',
         created_at=datetime(2026, 1, 1, tzinfo=UTC),
         request_count=1,
     )
