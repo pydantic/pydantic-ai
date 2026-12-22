@@ -3844,10 +3844,11 @@ class Session(Generic[DepsT, OutputT]):
         """Hold for the next prompt each steering request the turn carried or accepted that its saved history lacks.
 
         Carried steering opens the turn's prompt, so the history holds it when it holds a message of the run, or the
-        prompt saved before the run began. Accepted steering the run never delivered is held. Delivered steering is
-        consumed once the turn completed, even if a capability such as compaction rebuilt its parts; otherwise it is
-        held unless every part its delivery put in the run's history is in the saved one, so a run cancelled after
-        taking it off its queue, or a turn not kept, doesn't lose it.
+        prompt saved before the run began. Delivered steering is consumed once the turn completed, even if a capability
+        such as compaction rebuilt its parts. Other accepted steering is held unless the saved history holds every part
+        of it: the parts its delivery put in the run's history, or its own when no delivery was seen, as when a cancel
+        lands between delivery and its event. So a run cancelled after taking it off its queue, or a turn not kept,
+        doesn't lose it, and steering the saved history holds isn't sent twice.
         """
         saved = {id(part) for message in self._messages for part in message.parts}
         sent = [part for request in submitted for part in request.parts]
@@ -3858,8 +3859,8 @@ class Session(Generic[DepsT, OutputT]):
         self._held_steering.extend(
             request
             for request in self._accepted_steering
-            if id(request) not in delivered
-            or not (completed or all(id(part) in saved for part in delivered[id(request)]))
+            if not (completed and id(request) in delivered)
+            and not all(id(part) in saved for part in delivered.get(id(request), request.parts))
         )
         self._accepted_steering.clear()
         delivered.clear()
