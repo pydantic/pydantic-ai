@@ -1031,10 +1031,8 @@ def _latest(parts: Iterable[StatePart]) -> tuple[dict[StateKey, StatePart], set[
     return last, ended
 
 
-def _rewritten(part: ModelRequestPart, last: dict[StateKey, StatePart], ended: set[int]) -> bool:
+def _rewritten(part: StatePart, last: dict[StateKey, StatePart], ended: set[int]) -> bool:
     """Whether `part` is a statement of a rewrite key that isn't sent: one a later statement replaces, or a withdrawal."""
-    if not isinstance(part, StatePart):
-        return False
     if id(part) in ended:
         return True
     latest = last[state_key(part)]
