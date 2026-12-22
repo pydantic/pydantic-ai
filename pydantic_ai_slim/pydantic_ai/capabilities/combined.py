@@ -1118,7 +1118,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 said = _what_it_says(error, copy=True) if held is not None else None
                 # What it appends to the run's history stays there when it raises: a retry starts from it, and a run
                 # driven by `iter` keeps it. What it changes in the request's messages is sent again with a retry.
-                history = _ErrorHookEdits.held_by(cap_ctx, held, request_context)
+                history = _AttemptEdits.held_by(cap_ctx, held, request_context)
                 try:
                     recovered = await capability.on_model_request_error(
                         cap_ctx, request_context=request_context, error=error
@@ -2172,40 +2172,55 @@ def _overrides_hook(capability: AbstractCapability[Any], hook: _RunHook) -> bool
 
 
 @dataclass
-class _ErrorHookEdits:
-    """The request's messages and the run's history before a capability below `'operator'` ran `on_model_request_error`.
+class _AttemptEdits:
+    """The request's messages and the run's history before a capability below `'operator'` ran an attempt's hook.
 
-    The request's messages are this attempt's copy, merged and rendered for the model, but they share their parts with
-    the messages every attempt starts from, a request-only one included. So a part the hook changes in place is sent
-    again if it, or a capability that runs after it, raises `RetryModelRequest`, and it's held in both.
+    That's `after_model_request` or `on_model_request_error`. The request's messages are this attempt's copy, merged
+    and rendered for the model, but they share their parts with the messages every attempt starts from, a request-only
+    one included. So a part the hook changes in place is sent again if it, or a capability that runs after it, raises
+    `RetryModelRequest`, and it's held in both.
     """
 
-    # The request's messages and the messages every attempt starts from, each with what it said before the hook ran.
-    snapshots: list[tuple[list[ModelMessage], MessagesSnapshot]]
+    # The request's messages the hook received, and what they said before it ran.
+    received: list[ModelMessage]
+    snapshot: MessagesSnapshot
+    # The messages every attempt starts from that `received` doesn't hold, and what they said before the hook ran.
+    attempt: list[ModelMessage]
+    attempt_snapshot: MessagesSnapshot
     history: _RunHistory
 
     @classmethod
     def held_by(
         cls, cap_ctx: RunContext[Any], held: tuple[str, Authority] | None, request_context: ModelRequestContext
-    ) -> _ErrorHookEdits | None:
+    ) -> _AttemptEdits | None:
         """The request's messages and `cap_ctx`'s history, for a capability `held` below `'operator'`, or `None`."""
-        if held is None:
-            return None
+        return None if held is None else cls.of(cap_ctx, held, request_context)
+
+    @classmethod
+    def of(
+        cls, cap_ctx: RunContext[Any], held: tuple[str, Authority], request_context: ModelRequestContext
+    ) -> _AttemptEdits:
+        """The request's messages and `cap_ctx`'s history, for a capability `held` below `'operator'`."""
         messages = request_context.messages
         # Each message once: one the model's preparation left as it was is in both, and holding it twice re-holds it.
         sent = {id(message) for message in messages}
-        attempt = request_context._attempt_messages  # pyright: ignore[reportPrivateUsage]
-        lists = [messages, [message for message in attempt if id(message) not in sent]]
-        return cls([(each, snapshot_messages(each)) for each in lists], _RunHistory.of(cap_ctx, held))
+        attempt_messages = request_context._attempt_messages  # pyright: ignore[reportPrivateUsage]
+        attempt = [message for message in attempt_messages if id(message) not in sent]
+        history = _RunHistory.of(cap_ctx, held)
+        return cls(messages, snapshot_messages(messages), attempt, snapshot_messages(attempt), history)
 
-    def hold_added(self) -> None:
-        """Hold what the hook added to the request's messages or the run's history, or changed in them in place."""
-        for messages, snapshot in self.snapshots:
-            hold_added_messages(messages, snapshot, *self.history.held)
-        self.history.hold_added([message for messages, _ in self.snapshots for message in messages])
+    def hold_added(self, messages: list[ModelMessage] | None = None) -> None:
+        """Hold what the hook added to the request's messages or the run's history, or changed in them in place.
+
+        `messages` are the request's messages as the hook left them, if it may have replaced the list it received.
+        """
+        messages = self.received if messages is None else messages
+        hold_added_messages(messages, self.snapshot, *self.history.held)
+        hold_added_messages(self.attempt, self.attempt_snapshot, *self.history.held)
+        self.history.hold_added([*messages, *self.attempt])
 
 
-def _hold_added_to(history: _RunHistory | _ErrorHookEdits | None) -> None:
+def _hold_added_to(history: _RunHistory | _AttemptEdits | None) -> None:
     """Hold what an error hook added to the run's history, or to the request's messages, when it's held.
 
     `history` is `None` at `'operator'`.
@@ -2456,12 +2471,11 @@ async def _after_model_request_held(
     if held is None or type(capability).after_model_request is AbstractCapability.after_model_request:
         return await capability.after_model_request(cap_ctx, request_context=request_context, response=response)
     said = copy_said(response)
-    snapshot = snapshot_messages(request_context.messages)
-    history = _RunHistory.of(cap_ctx, held)
+    edits = _AttemptEdits.of(cap_ctx, held, request_context)
 
     def hold_added() -> None:
-        hold_added_messages(request_context.messages, snapshot, *held)
-        history.hold_added(request_context.messages)
+        # Whichever way it ends: a capability that runs after it can still raise `RetryModelRequest`.
+        edits.hold_added(request_context.messages)
 
     try:
         returned = await capability.after_model_request(cap_ctx, request_context=request_context, response=response)
