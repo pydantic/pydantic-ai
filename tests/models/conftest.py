@@ -3,13 +3,15 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Coroutine, Generator, Iterator
 from contextlib import contextmanager
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import httpx2
 import pytest
 from anyio.lowlevel import checkpoint
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
+from pydantic_core import PydanticSerializationError
 from pytest_mock import MockerFixture
 
 from pydantic_ai.messages import ImageUrl
@@ -236,16 +238,36 @@ class InfAsString(BaseModel):
     value: float
 
 
+@cache
+def _deepest_dict_serialized_alone() -> dict[str, object]:
+    """The deepest nested dict that serializes alone, but not once a list holding it adds another level.
+
+    The serializer's depth limit counts container levels and differs between platforms and pydantic-core builds,
+    so the depth is measured here rather than assumed.
+    """
+    adapter = TypeAdapter(object)
+
+    def serializes(value: object) -> bool:
+        try:
+            adapter.dump_json(value)
+        except PydanticSerializationError:
+            return False
+        return True
+
+    deep: dict[str, object] = {'leaf': 1}
+    while serializes({'child': deep}):
+        deep = {'child': deep}
+    assert not serializes([deep]), 'the deepest dict that serialized alone also serialized inside a list'
+    return deep
+
+
 def items_serialized_differently_inside_a_list() -> list[object]:
     """Tool return items whose JSON inside a list differs from their JSON alone unless each is dumped by itself.
 
-    A model whose own config writes `inf` as a string, keys that collide once dumped, and a 254-level item one
-    level short of the serializer's depth limit.
+    A model whose own config writes `inf` as a string, keys that collide once dumped, and a dict nested to the
+    deepest level that still serializes alone -- one level short of the serializer's limit once a list holds it.
     """
-    deep: object = {'leaf': 1}
-    for _ in range(253):
-        deep = {'child': deep}
-    return [InfAsString(value=float('inf')), {1: 'a', '1': 'b'}, deep]
+    return [InfAsString(value=float('inf')), {1: 'a', '1': 'b'}, _deepest_dict_serialized_alone()]
 
 
 def stream_bedrock_converse_mock(mocker: MockerFixture, client: Any) -> None:
