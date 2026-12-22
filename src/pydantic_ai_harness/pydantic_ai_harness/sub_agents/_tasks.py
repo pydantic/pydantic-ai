@@ -53,6 +53,8 @@ from pydantic_ai_harness.sub_agents._events import DelegationOutcome, bounded_te
 from pydantic_ai_harness.sub_agents._parent_message import TaskAuthority
 
 if TYPE_CHECKING:
+    from types import TracebackType
+
     from pydantic_ai_harness.sub_agents._toolset import SubAgent
 
 _CURRENT: ContextVar[DelegationTasks | None] = ContextVar('pydantic_ai_harness.sub_agents.current', default=None)
@@ -710,7 +712,8 @@ class DelegationTasks:
             await self._enter()
             yield self
         finally:
-            await self._exit()
+            # Read here: the coroutine `_exit` awaits no longer sees it once it has been suspended.
+            await self._exit(sys.exc_info()[1])
 
     async def _enter(self) -> None:
         """The first half of `opened`: accept delegations until `_exit`, and restore saved children.
@@ -722,8 +725,11 @@ class DelegationTasks:
         if self.directory is not None:
             await self._load_saved(self.directory)
 
-    async def _exit(self) -> None:
-        """The second half of `opened`: stop accepting delegations, then cancel and drain workers."""
+    async def _exit(self, error: BaseException | None) -> None:
+        """The second half of `opened`: stop accepting delegations, then cancel and drain workers.
+
+        `error` is the one closing the owner, if any, which a drain that times out logs rather than masks.
+        """
         # Closed first, so a delegation still persisting its acceptance schedules no worker after this drain.
         self._open = False
         with anyio.move_on_after(10, shield=True) as cleanup:
@@ -731,8 +737,7 @@ class DelegationTasks:
         if cleanup.cancel_called:
             stuck = [task_id for task_id, worker in self._workers.items() if not worker.done()]
             message = f'Delegation cleanup timed out; children still running: {", ".join(stuck) or "none"}'
-            # Also set while the closer handles an error, as when it closes an `AsyncExitStack` in a `finally`.
-            if sys.exc_info()[1] is None:
+            if error is None:
                 raise RuntimeError(message)
             # Raising would mask the error that is closing the owner.
             logging.getLogger(__name__).error(message)
@@ -1874,7 +1879,13 @@ async def open_for_run(stack: AsyncExitStack, *, max_depth: int) -> DelegationTa
     """
     owner = DelegationTasks(max_depth=max_depth)
     owner._for_run = True  # pyright: ignore[reportPrivateUsage]
-    stack.push_async_callback(owner._exit)  # pyright: ignore[reportPrivateUsage]
+
+    async def close(
+        _type: type[BaseException] | None, error: BaseException | None, _traceback: TracebackType | None
+    ) -> None:
+        await owner._exit(error)  # pyright: ignore[reportPrivateUsage]
+
+    stack.push_async_exit(close)
     await owner._enter()  # pyright: ignore[reportPrivateUsage]
     return owner
 
