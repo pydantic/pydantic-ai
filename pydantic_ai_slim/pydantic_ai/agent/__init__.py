@@ -6562,11 +6562,12 @@ async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[Abst
     a wrapper's, or as a member of a deferred group, whose own `defer_loading` is `False`.
     """
     leaves = [leaf for layer in layers for leaf in leaf_capabilities(layer)]
-    in_deferred_group = {id(cap) for leaf in leaves if is_deferred_group(leaf) for cap in leaf_capabilities(leaf)}
+    # Everything under a deferred capability is: a group's members, also under a wrapper standing in for the group.
+    deferred = {id(cap) for leaf in leaves if leaf.defer_loading is True for cap in leaf_capabilities(leaf)}
     patch_ids = [
         patch_id
         for leaf in leaves
-        for patch_id in _declared_replay_patches(leaf, in_deferred_group)
+        for patch_id in _declared_replay_patches(leaf, deferred=id(leaf) in deferred)
         if leaf._needs_replay_patch(ctx, patch_id)  # pyright: ignore[reportPrivateUsage]
     ]
     if not patch_ids:
@@ -6578,12 +6579,10 @@ async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[Abst
         await replay_patched(ctx, patch_id)
 
 
-def _declared_replay_patches(capability: AbstractCapability[Any], in_deferred_group: set[int]) -> tuple[str, ...]:
-    """The replay patches `capability` declares for the run's start: its `deferred_replay_patches` only if deferred."""
+def _declared_replay_patches(capability: AbstractCapability[Any], *, deferred: bool) -> tuple[str, ...]:
+    """The replay patches `capability` declares for the run's start, with its `deferred_replay_patches` if deferred."""
     traits = capability.durable_traits()
-    if capability.defer_loading is True or id(capability) in in_deferred_group:
-        return (*traits.replay_patches, *traits.deferred_replay_patches)
-    return traits.replay_patches
+    return (*traits.replay_patches, *traits.deferred_replay_patches) if deferred else traits.replay_patches
 
 
 def _without_bundled_defaults(

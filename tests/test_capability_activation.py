@@ -1330,7 +1330,7 @@ class _DeclaresDeferredPatch(AbstractCapability[None]):
         return DurableTraits(replay_patches=('tests:always',), deferred_replay_patches=('tests:when_deferred',))
 
 
-@pytest.mark.parametrize('shape', ['always-on', 'deferred', 'wrapped', 'in-a-group'])
+@pytest.mark.parametrize('shape', ['always-on', 'deferred', 'wrapped', 'in-a-group', 'in-a-wrapped-group'])
 async def test_deferred_replay_patches_are_asked_as_the_run_starts_only_for_a_deferred_capability(
     monkeypatch: pytest.MonkeyPatch, shape: str
 ) -> None:
@@ -1356,6 +1356,11 @@ async def test_deferred_replay_patches_are_asked_as_the_run_starts_only_for_a_de
         ),
         'in-a-group': CombinedCapability[None](
             [_DeclaresDeferredPatch()], id='patched', description='Patched.', defer_loading=True
+        ),
+        'in-a-wrapped-group': WrapperCapability[None](
+            wrapped=CombinedCapability[None](
+                [_DeclaresDeferredPatch()], id='patched', description='Patched.', defer_loading=True
+            )
         ),
     }
     agent = Agent(FunctionModel(respond), capabilities=[capabilities[shape]], deps_type=type(None))
