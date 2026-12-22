@@ -771,21 +771,12 @@ def _map_usage(response: ChatCompletionOutput | ChatCompletionStreamOutput) -> u
     # `tests/models/cassettes/test_huggingface/test_default_route_reports_the_router[stream].yaml`), in the
     # OpenAI-standard shape documented at
     # https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/retrieve
-    # Recorded direct-endpoint responses instead carry a top-level `cached_tokens` (see
-    # `tests/models/cassettes/test_huggingface/test_request_simple_usage.yaml`); the nested shape wins when both
-    # report, since they describe the same cached prompt tokens.
     # Set the field only when it's a real count: `UsageBase.__eq__` compares `__dict__` keys, so assigning `None`
     # would also make usage without cache data unequal to a `RequestUsage` that never set the field.
     details = getattr(response_usage, 'prompt_tokens_details', None)
     if isinstance(
-        cached_tokens := (
-            details.get('cached_tokens') if _utils.is_str_dict(details) else getattr(details, 'cached_tokens', None)
-        ),
+        cached_tokens := details.get('cached_tokens') if _utils.is_str_dict(details) else None,
         int,
     ) and not isinstance(cached_tokens, bool):
         request_usage.cache_read_tokens = cached_tokens
-    elif isinstance(top_level_cached := getattr(response_usage, 'cached_tokens', None), int) and not isinstance(
-        top_level_cached, bool
-    ):
-        request_usage.cache_read_tokens = top_level_cached
     return request_usage

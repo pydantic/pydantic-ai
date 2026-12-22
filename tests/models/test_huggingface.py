@@ -6,7 +6,6 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cached_property
-from types import SimpleNamespace
 from typing import Any, Literal, cast
 from unittest.mock import Mock
 
@@ -1677,95 +1676,3 @@ async def test_cache_read_tokens_from_prompt_tokens_details(
     assert run_usage.input_tokens == 1986
     assert run_usage.output_tokens == 5
     assert run_usage.cache_read_tokens == expected_cache_read_tokens
-
-
-@pytest.mark.parametrize(
-    ('stream', 'usage_extra', 'expected_cache_read_tokens'),
-    [
-        pytest.param(False, {'cached_tokens': 1920}, 1920, id='run-top-level-set'),
-        pytest.param(True, {'cached_tokens': 1920}, 1920, id='stream-top-level-set'),
-        pytest.param(
-            False,
-            {'cached_tokens': 5, 'prompt_tokens_details': {'cached_tokens': 7}},
-            7,
-            id='run-both-shapes-nested-wins',
-        ),
-    ],
-)
-async def test_cache_read_tokens_from_top_level_cached_tokens(
-    allow_model_requests: None, stream: bool, usage_extra: dict[str, object], expected_cache_read_tokens: int
-):
-    """Direct-endpoint responses carry `cached_tokens` top-level; the nested shape wins when both report."""
-    usage: dict[str, object] = {'prompt_tokens': 1986, 'completion_tokens': 5, 'total_tokens': 1991, **usage_extra}
-
-    if stream:
-        stream_chunk = ChatCompletionStreamOutput.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
-            {
-                'id': '123',
-                'model': 'hf-model',
-                'object': 'chat.completion.chunk',
-                'created': 0,
-                'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'hello'}, 'finish_reason': 'stop'}],
-                'usage': usage,
-            }
-        )
-        mock_client = MockHuggingFace.create_stream_mock([stream_chunk])
-        model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
-        async with Agent(model).run_stream('hello') as result:
-            assert await result.get_output() == 'hello'
-            run_usage = result.usage
-    else:
-        output = ChatCompletionOutput.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
-            {
-                'id': '123',
-                'model': 'hf-model',
-                'object': 'chat.completion',
-                'created': 0,
-                'choices': [
-                    {
-                        'index': 0,
-                        'message': {'role': 'assistant', 'content': 'hello'},
-                        'finish_reason': 'stop',
-                    }
-                ],
-                'usage': usage,
-            }
-        )
-        mock_client = MockHuggingFace.create_mock([output])
-        model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
-        result = await Agent(model).run('hello')
-        assert result.output == 'hello'
-        run_usage = result.usage
-
-    assert run_usage.input_tokens == 1986
-    assert run_usage.output_tokens == 5
-    assert run_usage.cache_read_tokens == expected_cache_read_tokens
-
-
-async def test_cache_read_tokens_from_object_shaped_prompt_tokens_details(allow_model_requests: None):
-    """An attribute-shaped details object (a future typed SDK extra) still lifts `cached_tokens`."""
-    output = ChatCompletionOutput.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
-        {
-            'id': '123',
-            'model': 'hf-model',
-            'object': 'chat.completion',
-            'created': 0,
-            'choices': [
-                {
-                    'index': 0,
-                    'message': {'role': 'assistant', 'content': 'hello'},
-                    'finish_reason': 'stop',
-                }
-            ],
-            'usage': {'prompt_tokens': 1986, 'completion_tokens': 5, 'total_tokens': 1991},
-        }
-    )
-    setattr(output.usage, 'prompt_tokens_details', SimpleNamespace(cached_tokens=99))
-    mock_client = MockHuggingFace.create_mock([output])
-    model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
-
-    result = await Agent(model).run('hello')
-
-    assert result.output == 'hello'
-    assert result.usage.input_tokens == 1986
-    assert result.usage.cache_read_tokens == 99
