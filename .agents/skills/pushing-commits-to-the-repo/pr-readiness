@@ -22,10 +22,9 @@ The verdict follows the merge bar in `SKILL.md`, and this is the one list of wha
   and is not running (its label is off); on a `size: S` PR a missing review is only a note;
 - exactly one size label, no `needs-*` label, no unresolved thread;
 - no reviewer whose latest decision is CHANGES_REQUESTED: a human's blocks until their later approval, a bot's
-  until it is dismissed with `dismiss-addressed-bot-review` or the same reviewer approves later; for
-  douwebot, the dismissal must come from a maintainer, or from that helper's `--decision-url` flag
-  linking the public comment that records the maintainer decision. douwebot, `CI Review` and
-  `PR Review Checks` all post as `github-actions`, so each counts as its own reviewer;
+  until it is dismissed or the same reviewer approves later (who may dismiss a douwebot review:
+  `SKILL.md` step 4). douwebot, `CI Review` and `PR Review Checks` all post as `github-actions`, so
+  each counts as its own reviewer;
 - every review body and top-level comment with content has been read and acknowledged with `ack`, except those
   by the account running it: an agent that posts as a maintainer never sees that maintainer's own comments
   listed, so read the PR's conversation for instructions they wrote by hand.

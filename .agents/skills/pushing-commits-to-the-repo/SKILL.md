@@ -54,7 +54,7 @@ Clean means douwebot's latest non-dismissed completed verdict on the current hea
 It also means no douwebot findings on that head except settled optional findings.
 A settled optional finding is an inline comment on that approval that starts with `Optional:` and whose review thread is resolved.
 Blocking findings and review-body findings block, resolved or not. An unresolved optional finding blocks.
-A maintainer's dismissal of a douwebot review sets aside that review's body findings. Its inline findings still block.
+A maintainer's dismissal of a douwebot review, made directly or by an agent with the helper's `--decision-url` flag (step 4), sets aside that review's body findings. Its inline findings still block.
 A resolved `Optional:` finding is settled only on a non-dismissed approval, so dismissing an approval makes its resolved `Optional:` findings block again.
 The head still needs a clean douwebot approval of its own.
 Address every douwebot comment, including `Optional:` comments.
