@@ -301,7 +301,6 @@ def test_add_sdk_path_puts_sdk_dir_last_once(tmp_path: Path, monkeypatch: pytest
 
 def test_install_command_prefers_uv(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(claude_code, 'sdk_dir', lambda: Path('pax') / 'sdk')
-    monkeypatch.setattr(claude_code, 'sdk_requirement', lambda: 'pydantic-ai-slim[claude-agent]==1.2.3')
     monkeypatch.setattr('pydantic_ai_pax.cli.self_update.find_uv', lambda: '/usr/bin/uv')
     assert claude_code.install_command() == [
         '/usr/bin/uv',
@@ -310,9 +309,9 @@ def test_install_command_prefers_uv(monkeypatch: pytest.MonkeyPatch) -> None:
         '--no-config',
         '--python',
         sys.executable,
+        '--no-deps',
         '--target',
         str(Path('pax') / 'sdk'),
-        'pydantic-ai-slim[claude-agent]==1.2.3',
     ]
     monkeypatch.setattr('pydantic_ai_pax.cli.self_update.find_uv', lambda: None)
     assert claude_code.install_command() == [
@@ -322,14 +321,90 @@ def test_install_command_prefers_uv(monkeypatch: pytest.MonkeyPatch) -> None:
         'pip',
         'install',
         '--isolated',
+        '--no-deps',
         '--target',
         str(Path('pax') / 'sdk'),
-        'pydantic-ai-slim[claude-agent]==1.2.3',
     ]
 
 
-async def test_ensure_sdk_installs_it_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_installed_requirement_is_empty_until_one_is_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(claude_code, 'sdk_dir', lambda: tmp_path / 'claude-agent' / 'site-packages')
+    assert claude_code.installed_requirement() == ''
+    marker = tmp_path / 'claude-agent' / 'requirement.txt'
+    marker.parent.mkdir(parents=True)
+    marker.write_text('pydantic-ai-slim[claude-agent]==1.2.3', encoding='utf-8')
+    assert claude_code.installed_requirement() == 'pydantic-ai-slim[claude-agent]==1.2.3'
+
+
+def test_sdk_requirements_are_the_extra_s_requirements_this_python_lacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site_packages = tmp_path / 'claude-agent' / 'site-packages'
+    monkeypatch.setattr(claude_code, 'sdk_dir', lambda: site_packages)
+
+    def requires(name: str) -> list[str]:
+        return [
+            'anthropic>=1.15.0,<3; extra == "claude-agent"',
+            'claude-agent-sdk>=0.2.185,<0.3; extra == "claude-agent"',
+            'mcp>=2.0.0,<3; extra == "claude-agent"',
+            'genai-prices; extra == "groq"',
+            'pydantic>=2',
+        ]
+
+    monkeypatch.setattr(claude_code.importlib.metadata, 'requires', requires)
+
+    def where(name: str) -> Path:
+        return site_packages if name == 'mcp' else tmp_path / 'env'
+
+    class Distribution:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def locate_file(self, path: object) -> Path:
+            return where(self.name)
+
+    def distribution(name: str) -> object:
+        if name == 'claude-agent-sdk':
+            raise claude_code.importlib.metadata.PackageNotFoundError(name)
+        return Distribution(name)
+
+    monkeypatch.setattr(claude_code.importlib.metadata, 'distribution', distribution)
+    missing = claude_code.sdk_requirements()
+    assert len(missing) == 2
+    assert missing[0].startswith('claude-agent-sdk')
+    assert missing[1].startswith('mcp')
+
+
+def test_a_sdk_pax_installed_counts_only_for_the_pydantic_ai_slim_it_was_installed_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site_packages = tmp_path / 'claude-agent' / 'site-packages'
+    file = site_packages / 'claude_agent_sdk' / '__init__.py'
+    file.parent.mkdir(parents=True)
+    file.write_text('', encoding='utf-8')
+    module = ModuleType('claude_agent_sdk')
+    module.__file__ = str(file)
+    monkeypatch.setitem(sys.modules, 'claude_agent_sdk', module)
+    monkeypatch.setitem(sys.modules, 'pydantic_ai.models.claude_agent', ModuleType('pydantic_ai.models.claude_agent'))
+    monkeypatch.setattr(sys, 'path', [*sys.path])
+    monkeypatch.setattr(claude_code, 'sdk_dir', lambda: site_packages)
+    monkeypatch.setattr(claude_code, 'sdk_requirement', lambda: 'pydantic-ai-slim[claude-agent]==2.0.0')
+
+    assert claude_code.sdk_installed() is False
+    marker = tmp_path / 'claude-agent' / 'requirement.txt'
+    marker.write_text('pydantic-ai-slim[claude-agent]==1.0.0', encoding='utf-8')
+    assert claude_code.sdk_installed() is False
+    marker.write_text('pydantic-ai-slim[claude-agent]==2.0.0', encoding='utf-8')
+    assert claude_code.sdk_installed() is True
+    monkeypatch.setitem(sys.modules, 'claude_agent_sdk', ModuleType('claude_agent_sdk'))
+    assert claude_code.sdk_installed() is True
+
+
+async def test_ensure_sdk_installs_it_when_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     installed = iter([False, True])
+    monkeypatch.setattr(claude_code, 'sdk_dir', lambda: tmp_path / 'claude-agent' / 'site-packages')
+    monkeypatch.setattr(claude_code, 'sdk_requirement', lambda: 'pydantic-ai-slim[claude-agent]==1.2.3')
+    monkeypatch.setattr(claude_code, 'sdk_requirements', lambda: ['claude-agent-sdk>=0.2.185,<0.3'])
     monkeypatch.setattr(claude_code, 'sdk_installed', lambda: next(installed))
     monkeypatch.setattr(claude_code, 'install_command', lambda: ['uv', 'pip', 'install'])
     calls: list[list[str]] = []
@@ -341,12 +416,56 @@ async def test_ensure_sdk_installs_it_when_missing(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(claude_code.subprocess, 'run', run)
     output = io.StringIO()
     await claude_code.ensure_sdk(Console(file=output))
-    assert calls == [['uv', 'pip', 'install']]
+    assert calls == [['uv', 'pip', 'install', 'claude-agent-sdk>=0.2.185,<0.3']]
     assert 'Installing the Claude Agent SDK' in output.getvalue()
 
 
-async def test_a_failed_install_says_how_to_do_it_by_hand(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_ensure_sdk_reinstalls_an_sdk_installed_for_another_pydantic_ai_slim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site_packages = tmp_path / 'claude-agent' / 'site-packages'
+    file = site_packages / 'claude_agent_sdk' / '__init__.py'
+    file.parent.mkdir(parents=True)
+    file.write_text('', encoding='utf-8')
+    module = ModuleType('claude_agent_sdk')
+    module.__file__ = str(file)
+    marker = tmp_path / 'claude-agent' / 'requirement.txt'
+    marker.write_text('pydantic-ai-slim[claude-agent]==1.0.0', encoding='utf-8')
+    monkeypatch.setitem(sys.modules, 'claude_agent_sdk', module)
+    monkeypatch.setitem(sys.modules, 'pydantic_ai.models.claude_agent', ModuleType('pydantic_ai.models.claude_agent'))
+    monkeypatch.setattr(sys, 'path', [*sys.path])
+    monkeypatch.setattr(claude_code, 'sdk_dir', lambda: site_packages)
+    monkeypatch.setattr(claude_code, 'sdk_requirement', lambda: 'pydantic-ai-slim[claude-agent]==2.0.0')
+    monkeypatch.setattr(claude_code, 'sdk_requirements', lambda: ['claude-agent-sdk>=0.2.185,<0.3'])
+    monkeypatch.setattr(claude_code, 'install_command', lambda: ['uv', 'pip', 'install', '--no-deps'])
+    calls: list[list[str]] = []
+
+    def run(command: list[str], **kwargs: object) -> object:
+        calls.append(command)
+        return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+    monkeypatch.setattr(claude_code.subprocess, 'run', run)
+    await claude_code.ensure_sdk(Console(file=io.StringIO()))
+    assert calls == [['uv', 'pip', 'install', '--no-deps', 'claude-agent-sdk>=0.2.185,<0.3']]
+    assert marker.read_text(encoding='utf-8') == 'pydantic-ai-slim[claude-agent]==2.0.0'
+
+
+def test_install_sdk_records_the_requirement_when_nothing_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = tmp_path / 'claude-agent' / 'requirement.txt'
+    monkeypatch.setattr(claude_code, 'sdk_dir', lambda: tmp_path / 'claude-agent' / 'site-packages')
+    monkeypatch.setattr(claude_code, 'sdk_requirement', lambda: 'pydantic-ai-slim[claude-agent]==1.2.3')
+    monkeypatch.setattr(claude_code, 'sdk_requirements', lambda: list[str]())
+    monkeypatch.setattr(claude_code.subprocess, 'run', failing_run(AssertionError('nothing to install')))
+    claude_code.install_sdk()
+    assert marker.read_text(encoding='utf-8') == 'pydantic-ai-slim[claude-agent]==1.2.3'
+
+
+async def test_a_failed_install_says_how_to_do_it_by_hand(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(claude_code, 'sdk_dir', lambda: tmp_path / 'claude-agent' / 'site-packages')
     monkeypatch.setattr(claude_code, 'sdk_installed', lambda: False)
+    monkeypatch.setattr(claude_code, 'sdk_requirements', lambda: ['claude-agent-sdk>=0.2.185,<0.3'])
     monkeypatch.setattr(claude_code, 'install_command', lambda: ['uv', 'pip', 'install'])
 
     def run(command: list[str], **kwargs: object) -> object:
@@ -508,7 +627,9 @@ def test_logout_failure_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
         claude_code.logout()
 
 
-def test_install_sdk_reports_an_os_error(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_install_sdk_reports_an_os_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(claude_code, 'sdk_dir', lambda: tmp_path / 'claude-agent' / 'site-packages')
+    monkeypatch.setattr(claude_code, 'sdk_requirements', lambda: ['claude-agent-sdk>=0.2.185,<0.3'])
     monkeypatch.setattr(claude_code, 'install_command', lambda: ['uv', 'pip', 'install'])
 
     monkeypatch.setattr(claude_code.subprocess, 'run', failing_run(OSError('uv is gone')))
@@ -516,8 +637,10 @@ def test_install_sdk_reports_an_os_error(monkeypatch: pytest.MonkeyPatch) -> Non
         claude_code.install_sdk()
 
 
-async def test_ensure_sdk_says_when_the_import_still_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_ensure_sdk_says_when_the_import_still_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(claude_code, 'sdk_dir', lambda: tmp_path / 'claude-agent' / 'site-packages')
     monkeypatch.setattr(claude_code, 'sdk_installed', lambda: False)
+    monkeypatch.setattr(claude_code, 'sdk_requirements', lambda: ['claude-agent-sdk>=0.2.185,<0.3'])
     monkeypatch.setattr(claude_code, 'install_command', lambda: ['uv', 'pip', 'install'])
     monkeypatch.setattr(claude_code.subprocess, 'run', returning_run(returncode=0, stdout='', stderr=''))
     with pytest.raises(UserError, match='Restart Pax'):
