@@ -81,7 +81,7 @@ from pydantic_ai.workspaces import (
 )
 
 from ._clock import advance_durable_clock
-from ._transports import TaskInput
+from ._transports import TaskInput, dump_task_input
 
 if TYPE_CHECKING:
     from ._durability import HatchetDurability
@@ -368,7 +368,7 @@ class HatchetBoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Gene
                 f'({", ".join(sorted(_RUN_KEYS))}). Put tools needing different task options in a separate toolset '
                 'and configure it with `toolset_task_config`.'
             )
-        payload = cast(TaskInput, self._operation.parameter_transport.dump(params))
+        payload = await dump_task_input(self._operation.parameter_transport, params)
         metadata = _summary_metadata(self._operation.operation_id, params)
         try:
             output = await run_task(self.task, payload, resolved, agent_name=self._agent_name, metadata=metadata)

@@ -148,6 +148,7 @@ with try_import() as imports_successful:
         _serialization_failure,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.durable_exec.hatchet._transports import (
+        RECORD_ID_STAND_INS_PATCH,
         HatchetParameterTransports,
         _RequestWire,  # pyright: ignore[reportPrivateUsage]
         _sort_sets,  # pyright: ignore[reportPrivateUsage]
@@ -822,6 +823,44 @@ def _build_enqueued_capability_part(hatchet: Hatchet) -> Scenario:
     return _scenario(hatchet, agent, durability, calls)
 
 
+def _build_stable_capability_part(hatchet: Hatchet) -> Scenario:
+    """A run continuing a history that holds a capability part with a stable `record_id`, which then calls a tool.
+
+    The model records the `record_id` its task got for the part.
+    """
+    calls: list[str] = []
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('earlier'),
+                _NotePart(content='a note', source=OperatorSource(), record_id='stable-note'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('noted')]),
+    ]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        notes = [part for message in messages for part in message.parts if isinstance(part, _NotePart)]
+        calls.extend(f'note={part.record_id}' for part in notes)
+        returns = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if not returns:
+            return ModelResponse(parts=[ToolCallPart('double', {'x': 21})])
+        return ModelResponse(parts=[TextPart(f'double={returns[0].content}')])
+
+    async def double(x: int) -> int:
+        calls.append('double')
+        return x * 2
+
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(
+        FunctionModel(respond),
+        name='stable_capability_part',
+        toolsets=[FunctionToolset([double], id='tools')],
+        capabilities=[durability],
+    )
+    return _scenario(hatchet, agent, durability, calls, message_history=history)
+
+
 def _build_mcp_app(hatchet: Hatchet) -> Scenario:
     """An MCP Apps tool, whose `tool_input` is built in its task."""
     durability = HatchetDurability[Any](hatchet)
@@ -1325,6 +1364,7 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
         },
         'dynamic_toolset_replay': _build_dynamic_toolset_replay(hatchet),
         'enqueued_capability_part': _build_enqueued_capability_part(hatchet),
+        'stable_capability_part': _build_stable_capability_part(hatchet),
         'mcp_app': _build_mcp_app(hatchet),
         'workspace': _build_workspace(hatchet, workspace_dir),
         'capability_operation': _build_capability_operation(hatchet),
@@ -1509,6 +1549,73 @@ async def test_replayed_durable_task_with_enqueued_capability_part_reuses_child_
     assert outputs['pydantic_ai_test_enqueued_capability_part'] == first == {'output': 'double=42'}
     # The replay ran neither the model nor the tool again.
     assert scenario.calls == ['model saw 1 note(s)', 'double', 'model saw 1 note(s)']
+
+
+async def test_new_run_records_the_record_id_stand_ins_marker_and_replays(app: App):
+    """A new run whose model request holds a capability part records the stand-ins' marker before it, and its replay
+    finds the marker and sends the stand-ins again.
+
+    Not a VCR test: it pins the entries Hatchet records and replays; the model is a `FunctionModel`.
+    """
+    scenario = app.scenarios['stable_capability_part']
+    ref = await _trigger(scenario)
+    await finished_in_olap(app.hatchet, ref.workflow_run_id)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        first = await ref.aio_result()
+    stand_in = 'note=00000000-0000-0000-0000-000000000000'
+    assert scenario.calls == [stand_in, 'double', stand_in]
+    details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    log = sorted(await durable_event_log(app.hatchet, task_run.external_id), key=lambda entry: entry.node_id)
+    # The run's start time, the marker, then the two model requests and the tool call.
+    assert [entry.kind.value for entry in log] == ['MEMO', 'MEMO', 'RUN', 'RUN', 'RUN']
+
+    await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
+
+    assert outputs['pydantic_ai_test_stable_capability_part'] == first == {'output': 'double=42'}
+    assert scenario.calls == [stand_in, 'double', stand_in]
+
+
+async def test_run_recorded_before_record_id_stand_ins_replays_with_its_record_ids(
+    app: App, monkeypatch: pytest.MonkeyPatch
+):
+    """A run recorded before model task inputs carried stand-ins keeps sending a capability part's own `record_id`
+    on replay, so a part with a stable one still matches the recorded input.
+
+    Not a VCR test: it pins the entries Hatchet records and replays; the model is a `FunctionModel`.
+    """
+    real_patched = HatchetDurability._patched  # pyright: ignore[reportPrivateUsage]
+
+    async def without_stand_ins(self: HatchetDurability[object], patch_id: str) -> bool:
+        return False if patch_id == RECORD_ID_STAND_INS_PATCH else await real_patched(self, patch_id)
+
+    scenario = app.scenarios['stable_capability_part']
+    with monkeypatch.context() as old_code:
+        old_code.setattr(HatchetDurability, '_patched', without_stand_ins)
+        ref = await _trigger(scenario)
+        await finished_in_olap(app.hatchet, ref.workflow_run_id)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            first = await ref.aio_result()
+    assert scenario.calls == ['note=stable-note', 'double', 'note=stable-note']
+    details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    log = sorted(await durable_event_log(app.hatchet, task_run.external_id), key=lambda entry: entry.node_id)
+    # No marker: the run's start time, then the two model requests and the tool call.
+    assert [entry.kind.value for entry in log] == ['MEMO', 'RUN', 'RUN', 'RUN']
+
+    await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
+
+    assert outputs['pydantic_ai_test_stable_capability_part'] == first == {'output': 'double=42'}
+    # The replay ran neither the model nor the tool again, and recorded no marker where the model request was.
+    assert scenario.calls == ['note=stable-note', 'double', 'note=stable-note']
+    after = await durable_event_log(app.hatchet, task_run.external_id)
+    assert sorted((entry.node_id, entry.kind.value) for entry in after) == [
+        (entry.node_id, entry.kind.value) for entry in log
+    ]
 
 
 async def test_model_task_inputs_carry_stand_in_record_ids(app: App):

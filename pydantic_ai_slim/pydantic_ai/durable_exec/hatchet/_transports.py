@@ -35,10 +35,11 @@ from pydantic_ai.durable_exec._operation import (
     ToolsetCallToolParams,
     ToolsetGetToolsParams,
 )
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.durable_exec._toolset import revalidate_function_call
 from pydantic_ai.durable_exec._workspace import WorkspaceCall, WorkspaceCallParams
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse
+from pydantic_ai.messages import AgentStreamEvent, CapabilityPart, ModelMessage, ModelResponse
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext, ToolDefinition
@@ -99,10 +100,11 @@ class _JSONTransport(ParameterTransport[ParamsT, TaskInput], Generic[ParamsT, Wi
     def from_wire(self, wire: WireT, ctx_deps: Any) -> ParamsT:
         raise NotImplementedError
 
-    def dump(self, params: ParamsT) -> TaskInput:
+    def dump(self, params: ParamsT, *, stand_in_record_ids: bool = True) -> TaskInput:
         wire, deps = self.to_wire(params)
         dumped: dict[str, Any] = _adapter(self.wire_type).dump_python(wire, mode='json')
-        _stand_in_record_ids(dumped.get('messages', ()))
+        if stand_in_record_ids:
+            _stand_in_record_ids(dumped.get('messages', ()))
         payload = _sort_sets(self.wire_type, dumped)
         # Tool definitions name their capability by its key too, so the run's synthetic keys are replaced there.
         if (ctx := _params_run_context(params)) is not None and (replacements := stable_capability_ids(ctx)):
@@ -163,6 +165,32 @@ def _stand_in_record_ids(messages: Iterable[dict[str, Any]]) -> None:
                 if record_id not in stand_ins:
                     stand_ins[record_id] = str(UUID(int=len(stand_ins)))
                 part['record_id'] = stand_ins[record_id]
+
+
+RECORD_ID_STAND_INS_PATCH = 'pydantic_ai:hatchet_record_id_stand_ins'
+"""Patch ID marking durable tasks whose model requests and compactions carry stand-ins for capability part ids.
+
+A durable task recorded before sent the parts' own `record_id`s, so its replay keeps sending them: see
+`replay_patched`. Asked only for messages that hold a capability part, so a run without one records no marker.
+"""
+
+
+async def dump_task_input(transport: ParameterTransport[Any, Any], params: object) -> TaskInput:
+    """Dump `params` to the input of their task, from the durable task.
+
+    The messages of a model request, a token count or a compaction carry stand-ins for their capability parts'
+    `record_id`s, unless the durable task was recorded before they did: see `RECORD_ID_STAND_INS_PATCH`.
+    """
+    if isinstance(params, ModelRequestParams):
+        ctx, messages = params.run_context, params.messages
+    elif isinstance(params, ModelCompactMessagesParams):
+        ctx, messages = params.run_context, params.request_context.messages
+    else:
+        return cast(TaskInput, transport.dump(params))
+    holds_part = any(isinstance(part, CapabilityPart) for message in messages for part in message.parts)
+    stand_in = not holds_part or await replay_patched(ctx, RECORD_ID_STAND_INS_PATCH)
+    # Every transport `HatchetParameterTransports` makes is a `_JSONTransport`.
+    return cast('_JSONTransport[Any, Any]', transport).dump(params, stand_in_record_ids=stand_in)
 
 
 def _params_run_context(params: object) -> RunContext[Any] | None:
