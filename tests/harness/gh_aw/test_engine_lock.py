@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib.util
+import os
 import re
 import shutil
 import subprocess
@@ -367,3 +368,153 @@ def test_the_lock_pins_every_distribution_the_launcher_imports_for_telemetry() -
     )
     pinned = set(re.findall(r'^([a-z0-9][a-z0-9._-]*)==', (ENGINE / 'requirements.txt').read_text(), re.M))
     assert {module: name for module, name in distributions.items() if name not in pinned} == {}
+
+
+# The CLI runs as its own interpreter, so these tests exercise a real subprocess with a default text
+# encoding that is not UTF-8 rather than the module the other tests import.
+_ENGINE_VERSION = '9.9.9'
+_NON_ASCII_MARKER = 'Caf\u00e9 \u2615'
+_MINIMAL_ROOT_PROJECT = """
+[tool.uv]
+exclude-newer = "7 days"
+exclude-newer-package = {}
+constraint-dependencies = []
+override-dependencies = []
+
+[tool.uv.workspace]
+members = ["packages/example"]
+"""
+_EXAMPLE_MEMBER_PROJECT = """
+[project]
+name = "example-workspace-member"
+version = "0.1.0"
+"""
+
+
+def _lock(version: str) -> bytes:
+    """Return an ASCII lock pinning both packages at `version`, the shape `check` accepts."""
+    return (
+        f'pydantic-ai-harness=={version} \\\n    --hash=sha256:{"a" * 64}\n'
+        f'pydantic-ai-pax=={version} \\\n    --hash=sha256:{"b" * 64}\n'
+    ).encode()
+
+
+def _requirements_in(version: str) -> str:
+    return f'# Runtime, {_NON_ASCII_MARKER}.\npydantic-ai-harness[coder]=={version}\npydantic-ai-pax=={version}\n'
+
+
+def _definition(version: str, requirements: bytes) -> str:
+    blob = hashlib.sha1(b'blob %d\0' % len(requirements) + requirements).hexdigest()
+    return (
+        f'---\nengine:\n  version: "{version}"\nruntimes:\n  python:\n    version: "3.12"\n---\n'
+        f'# The gh-aw engine, {_NON_ASCII_MARKER}.\n'
+        f'      lock_version={version}\n'
+        f'      lock_blob={blob}\n'
+        f'      lock_sha256={hashlib.sha256(requirements).hexdigest()}\n'
+    )
+
+
+def _workspace(root: Path, version: str) -> Path:
+    """Write a minimal workspace around a copy of the script and return its `gh-aw` directory."""
+    engine = root / 'src' / 'pydantic_ai_harness' / 'gh-aw'
+    engine.mkdir(parents=True)
+    (root / 'pyproject.toml').write_text(_MINIMAL_ROOT_PROJECT)
+    (root / 'packages' / 'example').mkdir(parents=True)
+    (root / 'packages' / 'example' / 'pyproject.toml').write_text(_EXAMPLE_MEMBER_PROJECT)
+    lock = _lock(version)
+    (engine / 'requirements.txt').write_bytes(lock)
+    (engine / 'requirements.in').write_text(_requirements_in(version))
+    (engine / 'pydantic.md').write_text(_definition(version, lock))
+    script = root / 'src' / 'pydantic_ai_harness' / 'scripts' / 'gh_aw_engine_lock.py'
+    script.parent.mkdir()
+    shutil.copy(ROOT / 'src' / 'pydantic_ai_harness' / 'scripts' / 'gh_aw_engine_lock.py', script)
+    _uv_stub(root / 'bin', _lock(_ENGINE_VERSION))
+    return engine
+
+
+def _uv_stub(directory: Path, lock: bytes) -> None:
+    """Write a `uv` on this directory that writes `lock` instead of resolving one."""
+    directory.mkdir()
+    (directory / 'requirements.txt').write_bytes(lock)
+    stub = directory / '_uv_stub.py'
+    stub.write_text(
+        'import pathlib\n'
+        'import shutil\n'
+        'import sys\n\n'
+        "assert sys.argv[1:3] == ['pip', 'compile'], sys.argv\n"
+        "shutil.copy(pathlib.Path(__file__).with_name('requirements.txt'), 'requirements.txt')\n"
+    )
+    launcher = directory / 'uv'
+    launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{stub}" "$@"\n')
+    launcher.chmod(0o755)
+    (directory / 'uv.bat').write_text(f'@echo off\r\n"{sys.executable}" "{stub}" %*\r\n')
+
+
+def _non_utf8_environment() -> dict[str, str]:
+    """Return an environment whose default text encoding is not UTF-8."""
+    environment = {
+        **os.environ,
+        'PYTHONUTF8': '0',
+        'PYTHONCOERCECLOCALE': '0',
+        'LC_ALL': 'C',
+        'LANG': 'C',
+        'LC_CTYPE': 'C',
+    }
+    probe = subprocess.run(
+        [sys.executable, '-c', 'import io, sys; sys.stdout.write(io.TextIOWrapper(io.BytesIO()).encoding)'],
+        capture_output=True,
+        text=True,
+        env=environment,
+        check=True,
+    )
+    if probe.stdout == 'utf-8':  # pragma: no cover
+        pytest.skip('this platform cannot force a subprocess default text encoding other than UTF-8')
+    return environment
+
+
+def _run_script(root: Path, arguments: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    script = root / 'src' / 'pydantic_ai_harness' / 'scripts' / 'gh_aw_engine_lock.py'
+    path = f'{root / "bin"}{os.pathsep}{environment.get("PATH", "")}'
+    return subprocess.run(
+        [sys.executable, str(script), *arguments],
+        capture_output=True,
+        text=True,
+        env={**environment, 'PATH': path},
+    )
+
+
+@pytest.mark.subprocess(reason='runs the lock script in an interpreter whose default text encoding is not UTF-8')
+def test_check_passes_under_non_utf8_default_encoding(tmp_path: Path) -> None:
+    """`check` reads the definition and `requirements.in` as UTF-8, not as the platform default."""
+    _workspace(tmp_path, _ENGINE_VERSION)
+
+    completed = _run_script(tmp_path, ['check'], _non_utf8_environment())
+
+    assert completed.returncode == 0, completed.stderr
+
+
+@pytest.mark.subprocess(reason='runs the lock script in an interpreter whose default text encoding is not UTF-8')
+def test_compile_passes_under_non_utf8_default_encoding(tmp_path: Path) -> None:
+    """`compile` writes the definition and `requirements.in` as UTF-8, not as the platform default."""
+    engine = _workspace(tmp_path, '9.9.8')
+
+    completed = _run_script(tmp_path, ['compile', _ENGINE_VERSION], _non_utf8_environment())
+
+    assert completed.returncode == 0, completed.stderr
+    assert f'pydantic-ai-harness[coder]=={_ENGINE_VERSION}' in (engine / 'requirements.in').read_text(encoding='utf-8')
+    assert f'lock_version={_ENGINE_VERSION}' in (engine / 'pydantic.md').read_text(encoding='utf-8')
+
+
+@pytest.mark.subprocess(reason='runs the lock script in an interpreter whose default text encoding is not UTF-8')
+def test_check_round_trips_non_ascii_content_under_non_utf8_default_encoding(tmp_path: Path) -> None:
+    """A compile keeps the non-ASCII content of both files, and the result still checks clean."""
+    engine = _workspace(tmp_path, '9.9.8')
+    environment = _non_utf8_environment()
+
+    compiled = _run_script(tmp_path, ['compile', _ENGINE_VERSION], environment)
+
+    assert compiled.returncode == 0, compiled.stderr
+    assert _NON_ASCII_MARKER in (engine / 'requirements.in').read_text(encoding='utf-8')
+    assert _NON_ASCII_MARKER in (engine / 'pydantic.md').read_text(encoding='utf-8')
+    checked = _run_script(tmp_path, ['check'], environment)
+    assert checked.returncode == 0, checked.stderr
