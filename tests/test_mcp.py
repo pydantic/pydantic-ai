@@ -5966,7 +5966,7 @@ class TestMCPToolResultMetadata:
         toolset = MCPToolset(meta_server)
         async with toolset:
             assert await toolset.direct_call_tool('echo', {'message': 'hi'}) == 'Echo: hi'
-            assert await toolset.direct_call_tool('returns_none', {}) is None
+            assert await toolset.direct_call_tool('returns_none', {}) == []
             assert await toolset.direct_call_tool('empty_tool_result', {}) == []
             assert await toolset.direct_call_tool('reserved_meta_only', {}) == 'bare'
             non_reserved = await toolset.direct_call_tool('non_reserved_prefixed_meta', {})
