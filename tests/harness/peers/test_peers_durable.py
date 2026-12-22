@@ -14,7 +14,7 @@ from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPa
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai_harness._warn import HarnessDeprecationWarning
+from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.peers import (
     InMemoryPeerNetwork,
     LocalPeerInbox,  # pyright: ignore[reportDeprecated]

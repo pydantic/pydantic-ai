@@ -31,7 +31,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import RetryModelRequest, UserError
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai_harness._warn import HarnessDeprecationWarning
+from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.peers import (
     PEER_TOOL_NAMES,
     InMemoryPeerNetwork,

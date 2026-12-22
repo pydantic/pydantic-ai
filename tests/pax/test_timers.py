@@ -1000,7 +1000,7 @@ async def test_timer_and_peer_wakes_are_held_after_user_interrupt_until_next_pro
 
     def peers() -> list[tuple[str, str]]:
         return [
-            (part.sender, part.content)
+            (part.sender, part.message.text)
             for message in shell.session.messages
             if isinstance(message, ModelRequest)
             for part in message.parts
