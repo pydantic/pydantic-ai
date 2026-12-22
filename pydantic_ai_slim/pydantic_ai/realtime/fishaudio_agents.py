@@ -1761,7 +1761,7 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
         settings = cast('FishAudioAgentsRealtimeModelSettings', self._merge_model_settings(model_settings) or {})
         self._check_settings(settings)
         instructions = session_instructions(messages, model_request_parameters)
-        tools = model_request_parameters.function_tools or []
+        tools = model_request_parameters.declared_function_tools
         advertised_tools, tool_choice = resolve_advertised_tools(tools, settings.get('tool_choice'))
         self._check_tool_choice(tools, advertised_tools, tool_choice)
 

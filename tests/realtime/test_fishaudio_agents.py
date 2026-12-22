@@ -61,9 +61,11 @@ from pydantic_ai.realtime.codec import (
 )
 from pydantic_ai.realtime.lifecycle import RealtimeFrame
 from pydantic_ai.settings import ToolOrOutput
+from pydantic_ai.tools import ToolDefinition
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import no_leaked_tasks, try_import
+from .ws_helpers import parameters_with_hidden_tools
 
 with try_import() as imports_successful:
     from livekit import rtc
@@ -734,6 +736,55 @@ async def test_tool_sync_error_mode_reports_all_mismatches() -> None:
     assert "tool 'search' differs in parameters schema" in msg
     assert "agent client tool 'search' has `expects_response` disabled" in msg
     assert 'server_lookup' not in msg
+
+
+async def test_hidden_tools_are_left_out_of_error_and_sync_modes() -> None:
+    """Tools hidden from the model aren't preflighted in `'error'` mode or created/published in `'sync'` mode."""
+    visible = ToolDefinition(
+        name='lookup',
+        description='Look up an item.',
+        parameters_json_schema={'type': 'object', 'properties': {'query': {'type': 'string'}}, 'required': ['query']},
+    )
+    params = parameters_with_hidden_tools(visible)
+
+    error_rest = FakeFishRest(
+        live_tool_ids=['t_lookup'],
+        draft_tool_ids=['t_lookup'],
+        tools={
+            't_lookup': {
+                'tool_id': 't_lookup',
+                'name': 'lookup',
+                'description': 'Look up an item.',
+                'tool_type': 'client',
+                'parameters': {'type': 'object', 'properties': {'query': {'type': 'string'}}, 'required': ['query']},
+                'expects_response': True,
+            }
+        },
+    )
+    error_model = _make_model(error_rest, FakeLiveKitTransport(), settings={'fishaudio_agents_tool_sync': 'error'})
+    async with error_model.connect(
+        messages=[ModelRequest(parts=[])],
+        model_settings=None,
+        model_request_parameters=params,
+    ):
+        pass
+    assert not any(req[0] == 'POST' and req[1] == '/v1/agent/tools' for req in error_rest.requests)
+
+    sync_rest = FakeFishRest(live_tool_ids=[], draft_tool_ids=[], tools={})
+    sync_model = _make_model(sync_rest, FakeLiveKitTransport(), settings={'fishaudio_agents_tool_sync': 'sync'})
+    async with sync_model.connect(
+        messages=[ModelRequest(parts=[])],
+        model_settings=None,
+        model_request_parameters=params,
+    ):
+        pass
+    created = [
+        body['name']
+        for method, path, body, _ in sync_rest.requests
+        if method == 'POST' and path == '/v1/agent/tools' and body is not None
+    ]
+    assert created == ['lookup']
+    assert [sync_rest.tools[tid]['name'] for tid in sync_rest.live_tool_ids] == ['lookup']
 
 
 async def test_tool_sync_refuses_dirty_draft_before_any_mutation() -> None:
