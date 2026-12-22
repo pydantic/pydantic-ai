@@ -2928,8 +2928,9 @@ function inside one harness `CodeMode` `run_code` tool, `shell` included. Other
 tools that run a program passed as a string, such as a workflow plugin, stay
 native as `CodeMode` keeps them by default.
 
-`run_code` is a persistent Python sandbox with isolated environment variables,
-the host clock (through `datetime`), and no network. The model writes one snippet that calls many tools, and Pax runs it while the model
+By default, `run_code` runs in [Monty](https://github.com/pydantic/monty), a sandboxed Python interpreter that keeps
+its state between calls, with isolated environment variables, the host clock (through `datetime`), and no network.
+The tools a snippet calls, `shell` included, run where they would outside code mode and follow `/permissions`. The model writes one snippet that calls many tools, and Pax runs it while the model
 is still writing.
 
 To run `run_code` in a persistent local IPython kernel instead of Monty, install
