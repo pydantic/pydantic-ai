@@ -295,14 +295,29 @@ class AnthropicModelProfile(ModelProfile, total=False):
     [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError] before it's sent.
     """
 
-    anthropic_enforces_raised_strict_schema_limits: bool
-    """Whether the API enforces Claude 5.6's raised strict-schema limits instead of the standard ones. Default: `False`.
+    anthropic_max_strict_tools: int
+    """The most strict tools (`strict=True`, plus a Native Output schema) one request may carry. Default: `20`.
 
-    On Claude Opus 5.6 and Sonnet 5.6, the Claude API allows up to 256 strict tools and doesn't apply the
-    optional-parameter or union-parameter limits; recursive schemas are still rejected (verified live on the
-    plain `AsyncAnthropic` client). `AnthropicProvider` sets it for the 5.6 models; `AnthropicModel` turns it
-    off for the Google Cloud, Bedrock, Bedrock Mantle, and Claude Platform on AWS clients, whose 5.6 limits
-    are unverified, and Bedrock Converse keeps the standard limits.
+    `AnthropicModel` rejects a request over it before sending, where `anthropic_enforces_strict_schema_limits`
+    is on. On Claude Opus 5.6 and Sonnet 5.6 the Claude API allows 256; `AnthropicProvider` sets that for the
+    5.6 models, and `AnthropicModel` resets it to the standard value on the Google Cloud, Bedrock, Bedrock
+    Mantle, and Claude Platform on AWS clients, whose 5.6 limits are unverified.
+    """
+
+    anthropic_max_strict_optional_parameters: int | None
+    """The most optional parameters across a request's strict schemas. Default: `24`; `None` means no limit.
+
+    On Claude Opus 5.6 and Sonnet 5.6 the Claude API applies no optional-parameter limit (verified live);
+    `AnthropicProvider` sets `None` for the 5.6 models, and `AnthropicModel` resets it to the standard value
+    on the unverified clients named under `anthropic_max_strict_tools`.
+    """
+
+    anthropic_max_strict_union_parameters: int | None
+    """The most union-typed parameters across a request's strict schemas. Default: `16`; `None` means no limit.
+
+    On Claude Opus 5.6 and Sonnet 5.6 the Claude API applies no union-parameter limit; `AnthropicProvider`
+    sets `None` for the 5.6 models, and `AnthropicModel` resets it to the standard value on the unverified
+    clients named under `anthropic_max_strict_tools`. Recursive schemas are rejected at any of these limits.
     """
 
     anthropic_supports_strict_tool_definition: bool
@@ -797,6 +812,9 @@ def anthropic_model_profile(model_name: str) -> ModelProfile | None:
         supports_forced_tool_choice=supports_forced_tool_choice,
         anthropic_binds_thinking_blocks=binds_thinking_blocks,
         anthropic_max_output_tokens=max_output_tokens,
+        anthropic_max_strict_tools=20,
+        anthropic_max_strict_optional_parameters=24,
+        anthropic_max_strict_union_parameters=16,
         anthropic_rejects_max_tokens_beyond_context_window=rejects_max_tokens_beyond_context_window,
         supported_native_tools=supported_native_tools,
     )

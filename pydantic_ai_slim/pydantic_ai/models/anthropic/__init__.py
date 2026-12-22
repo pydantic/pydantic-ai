@@ -335,7 +335,6 @@ try:
     from ._response import (
         FINISH_REASON_MAP,
         compaction_provider_details,
-        discard_schema_enforcement_failed_parts,
         is_schema_enforcement_failed,
         last_pass_input_tokens,
         map_usage,
@@ -1316,7 +1315,12 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             profile = merge_profile(profile, AnthropicModelProfile(anthropic_enforces_strict_schema_limits=False))
         if isinstance(client, _RAISED_STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS):
             profile = merge_profile(
-                profile, AnthropicModelProfile(anthropic_enforces_raised_strict_schema_limits=False)
+                profile,
+                AnthropicModelProfile(
+                    anthropic_max_strict_tools=20,
+                    anthropic_max_strict_optional_parameters=24,
+                    anthropic_max_strict_union_parameters=16,
+                ),
             )
         return profile
 
@@ -2796,10 +2800,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     def _discard_schema_enforcement_failed(
         self, items: list[ModelResponsePart], raw_finish_reason: str | None
     ) -> list[ModelResponsePart]:
-        """Discard a `schema_enforcement_failed` response's parts, per Anthropic's recovery guidance."""
-        if not is_schema_enforcement_failed(raw_finish_reason):
-            return items
-        return discard_schema_enforcement_failed_parts(items)
+        """Discard every part of a `schema_enforcement_failed` response, per Anthropic's recovery guidance.
+
+        The `ModelResponse` stays in history (finish, usage, provider details); only its parts go.
+        """
+        return [] if is_schema_enforcement_failed(raw_finish_reason) else items
 
     def _process_response(  # noqa: C901
         self,

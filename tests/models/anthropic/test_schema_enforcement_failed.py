@@ -6,10 +6,13 @@ Anthropic's published trigger schema for output it cannot enforce.
 
 from __future__ import annotations as _annotations
 
+from collections.abc import Sequence
+
 import pytest
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, ToolDefinition
+from pydantic_ai import Agent, NativeOutput, ToolDefinition, ToolOutput
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters
 
@@ -18,6 +21,7 @@ from ..test_anthropic import MockAnthropic, completion_message
 
 with try_import() as imports_successful:
     from anthropic.types.beta import (
+        BetaInputJSONDelta,
         BetaMessage,
         BetaMessageDeltaUsage,
         BetaRawContentBlockDeltaEvent,
@@ -93,8 +97,8 @@ async def test_anthropic_schema_enforcement_failed_maps_to_error(allow_model_req
 
     assert response.finish_reason == 'error'
     assert response.provider_details == {'finish_reason': 'schema_enforcement_failed'}
-    # Anthropic's recovery guidance is to discard the response: the text is dropped, thinking kept.
-    assert [type(part).__name__ for part in response.parts] == ['ThinkingPart']
+    # Anthropic's recovery guidance is to discard the response outright: every part is dropped.
+    assert response.parts == []
 
 
 async def test_anthropic_schema_enforcement_failed_maps_to_error_streaming(allow_model_requests: None):
@@ -304,3 +308,81 @@ async def test_anthropic_schema_enforcement_failed_live_streaming(allow_model_re
 
     assert response.finish_reason == 'error'
     assert not any(isinstance(part, TextPart) for part in response.parts)
+
+
+def _failed_stream(content_block: object, delta: object) -> Sequence[MockRawMessageStreamEvent]:
+    stream: Sequence[MockRawMessageStreamEvent] = [
+        BetaRawMessageStartEvent(
+            type='message_start',
+            message=BetaMessage.model_construct(
+                id='msg_schema_failed',
+                content=[],
+                model='claude-sonnet-5-6',
+                role='assistant',
+                stop_reason=None,
+                stop_sequence=None,
+                type='message',
+                usage=BetaUsage(input_tokens=8, output_tokens=0),
+            ),
+        ),
+        BetaRawContentBlockStartEvent(type='content_block_start', index=0, content_block=content_block),  # pyright: ignore[reportArgumentType]
+        BetaRawContentBlockDeltaEvent(type='content_block_delta', index=0, delta=delta),  # pyright: ignore[reportArgumentType]
+        BetaRawContentBlockStopEvent(type='content_block_stop', index=0),
+        BetaRawMessageDeltaEvent(
+            type='message_delta',
+            delta=Delta.model_construct(stop_reason='schema_enforcement_failed', stop_sequence=None),
+            usage=BetaMessageDeltaUsage(input_tokens=8, output_tokens=0),
+        ),
+        BetaRawMessageStopEvent(type='message_stop'),
+    ]
+    return stream
+
+
+async def test_run_stream_output_tool_names_the_discarded_response(allow_model_requests: None):
+    """A streamed output-tool response discarded for `schema_enforcement_failed` fails `get_output()` clearly.
+
+    Mocked, not VCR: run_stream validation is deterministic from the events, and the wire shape of the stop
+    reason is covered by the live recordings above.
+    """
+
+    class Answer(BaseModel):
+        x: int
+
+    stream = _failed_stream(
+        BetaToolUseBlock(id='toolu_1', input={}, name='final_result', type='tool_use'),
+        BetaInputJSONDelta(type='input_json_delta', partial_json='{"x": 1}'),
+    )
+    m = AnthropicModel(
+        'claude-sonnet-5-6',
+        provider=AnthropicProvider(anthropic_client=MockAnthropic.create_stream_mock(stream)),
+    )
+    agent = Agent(m, output_type=ToolOutput(Answer))
+
+    with pytest.raises(UnexpectedModelBehavior, match=r'schema_enforcement_failed.*discarded'):
+        async with agent.run_stream('give me an x') as result:
+            await result.get_output()
+
+
+async def test_run_stream_native_output_names_the_discarded_response(allow_model_requests: None):
+    """A streamed native-output response discarded for `schema_enforcement_failed` fails `get_output()` clearly.
+
+    Mocked, not VCR: run_stream validation is deterministic from the events, and the wire shape of the stop
+    reason is covered by the live recordings above.
+    """
+
+    class Answer(BaseModel):
+        x: int
+
+    stream = _failed_stream(
+        BetaTextBlock(text='', type='text'),
+        BetaTextDelta(type='text_delta', text='{"x": 1}'),
+    )
+    m = AnthropicModel(
+        'claude-sonnet-5-6',
+        provider=AnthropicProvider(anthropic_client=MockAnthropic.create_stream_mock(stream)),
+    )
+    agent = Agent(m, output_type=NativeOutput(Answer))
+
+    with pytest.raises(UnexpectedModelBehavior, match=r'schema_enforcement_failed.*discarded'):
+        async with agent.run_stream('give me an x') as result:
+            await result.get_output()

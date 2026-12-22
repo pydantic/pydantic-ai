@@ -19,7 +19,7 @@ from anthropic.types.beta import (
 from ... import usage
 from ..._context_size import mark_context_input_tokens, marked_context_input_tokens
 from ..._instrumentation import add_input_transformations_event
-from ...messages import FinishReason, ModelMessage, ModelResponse, ModelResponsePart, ThinkingPart
+from ...messages import FinishReason, ModelMessage, ModelResponse
 from .. import StreamedResponse
 
 # Keyed by string, not `BetaStopReason`: Claude Opus 5.6 and Sonnet 5.6 can end a structured-output response
@@ -42,19 +42,6 @@ FINISH_REASON_MAP: dict[str, FinishReason | None] = {
 def is_schema_enforcement_failed(stop_reason: str | None) -> bool:
     """Whether a stop reason is `schema_enforcement_failed`, which the SDK's stop-reason literal doesn't list yet."""
     return stop_reason == 'schema_enforcement_failed'
-
-
-def discard_schema_enforcement_failed_parts(parts: Sequence[ModelResponsePart]) -> list[ModelResponsePart]:
-    """The parts of a `schema_enforcement_failed` response that may be kept, per Anthropic's recovery guidance.
-
-    Anthropic says to discard the response: don't run its tool calls, and leave it out of the conversation
-    history. Only its thinking parts are kept: they're signed blocks bound to the conversation prefix that
-    produced them, so dropping them would change what the retry is bound to, and they carry no output to
-    discard. The response still surfaces as an `error` finish, so the agent's empty-error-response path
-    retries it like any other invalid output (and the attempt's usage is recorded).
-    https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches
-    """
-    return [part for part in parts if isinstance(part, ThinkingPart)]
 
 
 def report_input_transformations(

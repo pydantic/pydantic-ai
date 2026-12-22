@@ -212,7 +212,9 @@ _CANONICAL_DEFAULTS: dict[str, Any] = {
     'openai_chat_supports_document_input': True,
     # AnthropicModelProfile subclass defaults
     'anthropic_supports_fast_speed': False,
-    'anthropic_enforces_raised_strict_schema_limits': False,
+    'anthropic_max_strict_tools': 20,
+    'anthropic_max_strict_optional_parameters': 24,
+    'anthropic_max_strict_union_parameters': 16,
     'anthropic_supports_adaptive_thinking': False,
     'anthropic_supports_effort': False,
     'anthropic_supports_xhigh_effort': False,

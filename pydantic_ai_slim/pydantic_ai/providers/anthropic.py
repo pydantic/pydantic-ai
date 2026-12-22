@@ -229,13 +229,20 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
             # rendering, as it did before this was supported anywhere.
             # Claude 5.6's raised strict-schema limits are a fact about Anthropic's hosted Messages API
             # (verified live: 25 strict tools and 30 optional parameters accepted where Opus 5.5 is rejected),
-            # so they are set here rather than in the shared profile. `AnthropicModel` narrows the flag per
-            # client to the plain `AsyncAnthropic` client the recording verified; the Google Cloud, Bedrock,
-            # Bedrock Mantle, and Claude Platform on AWS clients keep the standard limits, as does Bedrock Converse.
+            # so they are set here rather than in the shared profile. `AnthropicModel` resets the limits to
+            # the standard values per client, keeping the raised ones only on the plain `AsyncAnthropic`
+            # client the recording verified; the Google Cloud, Bedrock, Bedrock Mantle, and Claude Platform
+            # on AWS clients keep the standard limits, as does Bedrock Converse.
             AnthropicModelProfile(
-                anthropic_enforces_raised_strict_schema_limits=model_name.startswith(
-                    ('claude-opus-5-6', 'claude-sonnet-5-6')
-                ),
+                anthropic_max_strict_tools=256
+                if model_name.startswith(('claude-opus-5-6', 'claude-sonnet-5-6'))
+                else 20,
+                anthropic_max_strict_optional_parameters=None
+                if model_name.startswith(('claude-opus-5-6', 'claude-sonnet-5-6'))
+                else 24,
+                anthropic_max_strict_union_parameters=None
+                if model_name.startswith(('claude-opus-5-6', 'claude-sonnet-5-6'))
+                else 16,
                 supports_inline_system_prompts=model_name.startswith(_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES),
                 supports_request_scoped_system_prompts=model_name.startswith(
                     _REQUEST_SCOPED_SYSTEM_PROMPT_MODEL_PREFIXES

@@ -83,9 +83,7 @@ from pydantic_ai import Agent
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
 
-model = AnthropicModel(
-    '{{ anthropic:medium.name }}', provider=AnthropicProvider(api_key='your-api-key')
-)
+model = AnthropicModel('{{ anthropic:medium.name }}', provider=AnthropicProvider(api_key='your-api-key'))
 agent = Agent(model)
 ...
 ```
@@ -369,7 +367,7 @@ agent = Agent(
 
 result = agent.run_sync('What is the capital of France?')
 print(result.output)
-#> The capital of France is Paris.
+# > The capital of France is Paris.
 ```
 
 You can also specify a custom TTL with `anthropic_cache_messages='1h'`. `anthropic_cache_messages` cannot be combined with `anthropic_cache`.
@@ -397,11 +395,12 @@ agent = Agent(
     '{{ anthropic:medium }}',
     instructions='Detailed instructions...',
     model_settings=AnthropicModelSettings(
-        anthropic_cache=True,                   # Server auto-caches last block
-        anthropic_cache_instructions=True,      # Explicitly cache system instructions
+        anthropic_cache=True,  # Server auto-caches last block
+        anthropic_cache_instructions=True,  # Explicitly cache system instructions
         anthropic_cache_tool_definitions='1h',  # Explicitly cache tool definitions with 1h TTL
     ),
 )
+
 
 @agent.tool
 def search_docs(ctx: RunContext, query: str) -> str:
@@ -411,7 +410,7 @@ def search_docs(ctx: RunContext, query: str) -> str:
 
 result = agent.run_sync('Search for Python best practices')
 print(result.output)
-#> Follow PEP 8, write tests and use type hints.
+# > Follow PEP 8, write tests and use type hints.
 ```
 
 ### Smart Instruction Caching
@@ -441,7 +440,7 @@ def dynamic_context(ctx: RunContext[str]) -> str:  # (3)!
 
 result = agent.run_sync('What is your return policy?', deps='Alice')
 print(result.output)
-#> Alice, you can return any item within 30 days for a full refund.
+# > Alice, you can return any item within 30 days for a full refund.
 ```
 
 1. Static instructions are cached across requests.
@@ -461,13 +460,15 @@ agent = Agent(
 )
 
 # Manually control cache points for specific content blocks
-result = agent.run_sync([
-    'Long context from documentation...',
-    CachePoint(),  # Cache everything up to this point
-    'First question'
-])
+result = agent.run_sync(
+    [
+        'Long context from documentation...',
+        CachePoint(),  # Cache everything up to this point
+        'First question',
+    ]
+)
 print(result.output)
-#> The documentation answers it in its first section.
+# > The documentation answers it in its first section.
 ```
 
 ### Accessing Cache Usage Statistics
@@ -512,7 +513,7 @@ result1 = agent.run_sync('Your question')
 result2 = agent.run_sync('Follow-up question', message_history=result1.all_messages())
 diagnostics = (result2.response.provider_details or {}).get('cache_diagnostics')
 if diagnostics and (reason := diagnostics['cache_miss_reason']):
-    print(f"Cache miss: {reason['type']}, {reason.get('cache_missed_input_tokens')} tokens")
+    print(f'Cache miss: {reason["type"]}, {reason.get("cache_missed_input_tokens")} tokens')
 ```
 
 The `type` is one of `model_changed`, `system_changed`, `tools_changed`, `messages_changed`, `previous_message_not_found` or `unavailable`. The key is absent when Anthropic found no divergence, and holds `{'cache_miss_reason': None}` when the comparison hadn't finished yet.
@@ -555,11 +556,12 @@ agent = Agent(
     '{{ anthropic:medium }}',
     instructions='Detailed instructions...',
     model_settings=AnthropicModelSettings(
-        anthropic_cache=True,                   # 1 cache point (server-applied)
-        anthropic_cache_instructions=True,      # 1 cache point
+        anthropic_cache=True,  # 1 cache point (server-applied)
+        anthropic_cache_instructions=True,  # 1 cache point
         anthropic_cache_tool_definitions=True,  # 1 cache point
     ),
 )
+
 
 @agent.tool_plain
 def my_tool() -> str:
@@ -568,10 +570,13 @@ def my_tool() -> str:
 
 # 3 of 4 slots used (1 automatic + 1 instructions + 1 tools)
 # Room for 1 more explicit CachePoint marker
-result = agent.run_sync([
-    'Context', CachePoint(),  # 4th cache point - OK
-    'Question'
-])
+result = agent.run_sync(
+    [
+        'Context',
+        CachePoint(),  # 4th cache point - OK
+        'Question',
+    ]
+)
 print(result.output)
 usage = result.usage
 print(f'Cache write tokens: {usage.cache_write_tokens}')
@@ -592,23 +597,30 @@ agent = Agent(
     '{{ anthropic:medium }}',
     instructions='Instructions...',
     model_settings=AnthropicModelSettings(
-        anthropic_cache_instructions=True,      # 1 cache point
+        anthropic_cache_instructions=True,  # 1 cache point
         anthropic_cache_tool_definitions=True,  # 1 cache point
     ),
 )
+
 
 @agent.tool_plain
 def search() -> str:
     return 'data'
 
+
 # Already using 2 cache points (instructions + tools)
 # Can add 2 more CachePoint markers (4 total limit)
-result = agent.run_sync([
-    'Context 1', CachePoint(),  # Oldest - will be removed
-    'Context 2', CachePoint(),  # Will be kept (3rd point)
-    'Context 3', CachePoint(),  # Will be kept (4th point)
-    'Question'
-])
+result = agent.run_sync(
+    [
+        'Context 1',
+        CachePoint(),  # Oldest - will be removed
+        'Context 2',
+        CachePoint(),  # Will be kept (3rd point)
+        'Context 3',
+        CachePoint(),  # Will be kept (4th point)
+        'Question',
+    ]
+)
 # Final cache points: instructions + tools + Context 2 + Context 3 = 4
 print(result.output)
 usage = result.usage
@@ -851,7 +863,7 @@ from pydantic_ai.models.anthropic import AnthropicLossyStrictSchemaWarning
 warnings.simplefilter('ignore', AnthropicLossyStrictSchemaWarning)
 ```
 
-On Claude Opus 5.6 and Sonnet 5.6, a structured-output or strict-tool response can also end with the `schema_enforcement_failed` stop reason and output that doesn't match your schema, instead of a 200 that validates. Anthropic's [guidance](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches) is to discard that response: don't run its tool calls, and leave it out of the conversation history. Pydantic AI does that for you: tool calls and text from such a response are dropped rather than run or returned, and it surfaces as `finish_reason='error'` (with the raw reason in `provider_details`). In a stream the text deltas have already reached `stream_text()` consumers by the time the stop reason arrives, so only the final response drops them; tool calls are never run either way. The dropped output is retried as any other invalid output is: output validation fails on the missing output in a structured run, and a plain text run draws the usual retry prompt for an empty error response. Anthropic's [migration guide](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#schema-checks) recommends the same discard-and-retry, a limited number of times.
+On Claude Opus 5.6 and Sonnet 5.6, a structured-output or strict-tool response can also end with the `schema_enforcement_failed` stop reason and output that doesn't match your schema, instead of a 200 that validates. Anthropic's [guidance](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches) is to discard that response: don't run its tool calls, and leave it out of the conversation history. Pydantic AI keeps the response in the conversation history with all of its parts dropped — text, tool calls, and thinking alike — and it surfaces as `finish_reason='error'` (with the raw reason in `provider_details`), so a non-streaming run retries it through the usual empty-error-response path, as any other invalid output. Streaming is different: streamed events may already have yielded the broken output as partials before the stop reason arrives, and `get_output()` then raises [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior] naming the finish reason instead of retrying, since `run_stream()` cannot retry a discarded response. Anthropic's [migration guide](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#schema-checks) recommends the same discard-and-retry, a limited number of times.
 
 ## Thinking block binding
 
@@ -1104,11 +1116,7 @@ agent = Agent(
     capabilities=[
         NativeTool(
             WebSearchTool(
-                provider_settings={
-                    'anthropic': AnthropicWebSearchToolSettings(
-                        response_inclusion='excluded'
-                    )
-                }
+                provider_settings={'anthropic': AnthropicWebSearchToolSettings(response_inclusion='excluded')}
             )
         ),
         NativeTool(

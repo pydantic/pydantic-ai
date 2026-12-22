@@ -30,9 +30,12 @@ from ..tools import ToolDefinition
 from . import Model, ModelRequestParameters
 
 MAX_STRICT_TOOLS = 20
-MAX_RAISED_STRICT_TOOLS = 256
 MAX_OPTIONAL_PARAMETERS = 24
 MAX_UNION_PARAMETERS = 16
+# Claude 5.6's raised limits, verified live on the Claude API (2026-12-21): 256 strict tools are accepted
+# where Opus 5.5 rejects over 20, and the optional-parameter and union-parameter limits don't apply
+# (`None` in the profile). Recursive schemas are still rejected. The limits a request is checked against
+# come from the model's profile; these constants are the standard values.
 
 _DOCS_URL = 'https://pydantic.dev/docs/ai/models/anthropic/#schema-complexity-limits'
 
@@ -52,26 +55,27 @@ def is_schema_too_complex_error(message: object) -> bool:
 
 
 def exceeded_limit(
-    strict_tool_schemas: Sequence[JsonSchema], output_schema: JsonSchema | None, *, raised: bool = False
+    strict_tool_schemas: Sequence[JsonSchema],
+    output_schema: JsonSchema | None,
+    *,
+    max_strict_tools: int = MAX_STRICT_TOOLS,
+    max_optional_parameters: int | None = MAX_OPTIONAL_PARAMETERS,
+    max_union_parameters: int | None = MAX_UNION_PARAMETERS,
 ) -> str | None:
     """Describe the first limit that these strict schemas, sent in one request, exceed, or `None` if they fit.
 
-    `raised` selects Claude 5.6's limits: up to 256 strict tools, and no optional-parameter or
-    union-parameter limits. Recursive schemas are rejected either way.
+    A `None` parameter limit means no limit. Recursive schemas are rejected at any limits.
     """
-    max_tools = MAX_RAISED_STRICT_TOOLS if raised else MAX_STRICT_TOOLS
-    if (tools := len(strict_tool_schemas)) > max_tools:
-        return f'{tools} strict tools, over the limit of {max_tools}'
+    if (tools := len(strict_tool_schemas)) > max_strict_tools:
+        return f'{tools} strict tools, over the limit of {max_strict_tools}'
     schemas = [*strict_tool_schemas, *([output_schema] if output_schema is not None else [])]
     if any(_is_recursive(schema) for schema in schemas):
         return 'a recursive schema, which strict mode does not support'
-    if raised:
-        return None
     optional, union = _parameter_counts(schemas)
-    if optional > MAX_OPTIONAL_PARAMETERS:
-        return f'{optional} optional parameters, over the limit of {MAX_OPTIONAL_PARAMETERS}'
-    if union > MAX_UNION_PARAMETERS:
-        return f'{union} parameters with union types, over the limit of {MAX_UNION_PARAMETERS}'
+    if max_optional_parameters is not None and optional > max_optional_parameters:
+        return f'{optional} optional parameters, over the limit of {max_optional_parameters}'
+    if max_union_parameters is not None and union > max_union_parameters:
+        return f'{union} parameters with union types, over the limit of {max_union_parameters}'
     return None
 
 
@@ -90,12 +94,23 @@ def _parameter_counts(schemas: Sequence[JsonSchema]) -> tuple[int, int]:
 
 
 def request_exceeded_limit(
-    params: ModelRequestParameters, sent_strict_tools: Iterable[ToolDefinition], *, raised: bool = False
+    params: ModelRequestParameters,
+    sent_strict_tools: Iterable[ToolDefinition],
+    *,
+    max_strict_tools: int = MAX_STRICT_TOOLS,
+    max_optional_parameters: int | None = MAX_OPTIONAL_PARAMETERS,
+    max_union_parameters: int | None = MAX_UNION_PARAMETERS,
 ) -> str | None:
     """`exceeded_limit` for a request: the tools it sends with `strict`, and its output schema in native mode."""
     output_object = params.output_object if params.output_mode == 'native' else None
     output_schema = output_object.json_schema if output_object is not None else None
-    return exceeded_limit([t.parameters_json_schema for t in sent_strict_tools], output_schema, raised=raised)
+    return exceeded_limit(
+        [t.parameters_json_schema for t in sent_strict_tools],
+        output_schema,
+        max_strict_tools=max_strict_tools,
+        max_optional_parameters=max_optional_parameters,
+        max_union_parameters=max_union_parameters,
+    )
 
 
 SentTools = Callable[[ModelSettings | None, ModelRequestParameters], Iterable[ToolDefinition]]
@@ -122,7 +137,11 @@ def model_exceeded_limit(
     if any(tool.strict for tool in params.declared_tool_defs.values()) and supports_strict_tools():
         strict_tools = [tool for tool in sent_tools(model_settings, params) if tool.strict]
     return request_exceeded_limit(
-        params, strict_tools, raised=model.profile.get('anthropic_enforces_raised_strict_schema_limits', False)
+        params,
+        strict_tools,
+        max_strict_tools=model.profile.get('anthropic_max_strict_tools', MAX_STRICT_TOOLS),
+        max_optional_parameters=model.profile.get('anthropic_max_strict_optional_parameters', MAX_OPTIONAL_PARAMETERS),
+        max_union_parameters=model.profile.get('anthropic_max_strict_union_parameters', MAX_UNION_PARAMETERS),
     )
 
 

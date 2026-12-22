@@ -340,36 +340,44 @@ def test_strict_schema_limits_per_client(client: Callable[[], Any], enforced: bo
 
 
 @pytest.mark.parametrize(
-    ('client', 'raised'),
+    ('client', 'limits'),
     [
-        pytest.param(lambda: AsyncAnthropic(api_key='test'), True, id='anthropic'),
-        pytest.param(lambda: AsyncAnthropicBedrock(api_key='test', aws_region='us-east-1'), False, id='bedrock-invoke'),
+        pytest.param(lambda: AsyncAnthropic(api_key='test'), (256, None, None), id='anthropic'),
         pytest.param(
-            lambda: AsyncAnthropicBedrockMantle(api_key='test', aws_region='us-east-1'), False, id='bedrock-mantle'
+            lambda: AsyncAnthropicBedrock(api_key='test', aws_region='us-east-1'), (20, 24, 16), id='bedrock-invoke'
+        ),
+        pytest.param(
+            lambda: AsyncAnthropicBedrockMantle(api_key='test', aws_region='us-east-1'),
+            (20, 24, 16),
+            id='bedrock-mantle',
         ),
         pytest.param(
             lambda: AsyncAnthropicGoogleCloud(
                 project='test', location='us-east5', workspace_id='ws-test', skip_auth=True
             ),
-            False,
+            (20, 24, 16),
             id='google-cloud',
         ),
         pytest.param(
             lambda: AsyncAnthropicAWS(api_key='test', aws_region='us-east-1', workspace_id='ws-test'),
-            False,
+            (20, 24, 16),
             id='claude-platform-aws',
         ),
     ],
 )
-def test_raised_strict_schema_limits_per_client(client: Callable[[], Any], raised: bool):
+def test_raised_strict_schema_limits_per_client(client: Callable[[], Any], limits: tuple[int, int | None, int | None]):
     """Claude 5.6's raised limits are kept only on the plain client they were verified live on.
 
-    The Google Cloud, Bedrock, and Bedrock Mantle clients keep the standard limits until theirs are verified.
-    A unit test, as it checks profile resolution, which sends no request.
+    The Google Cloud, Bedrock, Bedrock Mantle, and Claude Platform on AWS clients keep the standard limits
+    until theirs are verified. A unit test, as it checks profile resolution, which sends no request.
     """
     model = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(anthropic_client=client()))
 
-    assert model.profile.get('anthropic_enforces_raised_strict_schema_limits') is raised
+    assert (
+        model.profile.get('anthropic_max_strict_tools'),
+        model.profile.get('anthropic_max_strict_optional_parameters'),
+        model.profile.get('anthropic_max_strict_union_parameters'),
+    ) == limits
 
 
 def test_unverified_client_can_opt_in_to_strict_schema_limits():
@@ -463,7 +471,7 @@ class CountCase:
     tools: list[dict[str, Any]]
     output: dict[str, Any] | None
     exceeded: str | None
-    raised: bool = False
+    limits: tuple[int, int | None, int | None] = (20, 24, 16)
 
 
 # Each schema was sent to the Messages API in strict mode on 2026-10-26, and the API's own count decided `exceeded`.
@@ -539,16 +547,16 @@ COUNT_CASES = {
     'strict-tools-over-limit': CountCase([_LOOKUP] * 21, None, '21 strict tools, over the limit of 20'),
     # Claude 5.6's raised limits, verified live on the Claude API (2026-12-21): 25 strict tools and 30 optional
     # parameters accepted where Opus 5.5 is rejected; recursive schemas still rejected.
-    'raised-strict-tools-fit': CountCase([_LOOKUP] * 25, None, None, raised=True),
+    'raised-strict-tools-fit': CountCase([_LOOKUP] * 25, None, None, limits=(256, None, None)),
     'raised-strict-tools-over-limit': CountCase(
-        [_LOOKUP] * 257, None, '257 strict tools, over the limit of 256', raised=True
+        [_LOOKUP] * 257, None, '257 strict tools, over the limit of 256', limits=(256, None, None)
     ),
-    'raised-optional-dont-count': CountCase([], _optional(30), None, raised=True),
+    'raised-optional-dont-count': CountCase([], _optional(30), None, limits=(256, None, None)),
     'raised-recursive-still-rejected': CountCase(
         [_object({'children': {'type': 'array', 'items': {'$ref': '#'}}}, ['children'])],
         None,
         'a recursive schema, which strict mode does not support',
-        raised=True,
+        limits=(256, None, None),
     ),
     'counted-across-schemas': CountCase([_optional(13)], _optional(12), '25 optional parameters, over the limit of 24'),
     'recursive-definition': CountCase(
@@ -597,7 +605,16 @@ def test_exceeded_limit(case: CountCase):
 
     A unit test, as the cases pin the counting rules themselves.
     """
-    assert exceeded_limit(case.tools, case.output, raised=case.raised) == case.exceeded
+    assert (
+        exceeded_limit(
+            case.tools,
+            case.output,
+            max_strict_tools=case.limits[0],
+            max_optional_parameters=case.limits[1],
+            max_union_parameters=case.limits[2],
+        )
+        == case.exceeded
+    )
 
 
 @pytest.mark.parametrize(
