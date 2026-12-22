@@ -173,7 +173,10 @@ def validate_model_options(*, model: str, form: ModelSettingsForm) -> None:
     ):
         raise ValueError('Set extended thinking to enabled or adaptive before using its display or binding.')
     if form.openai_persistent_reasoning and form.openai_reasoning_effort is not None:
-        raise ValueError("Persistent reasoning can't be combined with a reasoning effort. Reset the effort first.")
+        raise ValueError(
+            "Persistent reasoning can't be combined with a reasoning effort. "
+            'Turn Persistent Reasoning off, or reset the effort.'
+        )
     if form.glm_thinking == 'disabled' and form.glm_reasoning_effort is not None:
         raise ValueError('Set GLM thinking to enabled before setting its reasoning effort.')
 

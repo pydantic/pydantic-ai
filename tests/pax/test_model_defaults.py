@@ -454,6 +454,25 @@ def test_saved_effort_wins_over_the_persistent_reasoning_default(tmp_path: Path)
     assert source.current(persistent) == 'false'
     assert source.apply(persistent, 'true') == (
         "openai_persistent_reasoning: Persistent reasoning can't be combined with a reasoning effort. "
-        'Reset the effort first.'
+        'Turn Persistent Reasoning off, or reset the effort.'
     )
     assert context.store.model_settings(model) == {'openai_reasoning_effort': 'high'}
+
+
+def test_effort_beside_a_saved_persistent_reasoning_row_names_both_ways_out(tmp_path: Path) -> None:
+    """Cycling the row back to `true` saves it, so an effort is refused with a message that says how to set one.
+
+    Not a VCR test: the editor makes no provider request.
+    """
+    context, _ = make_context(tmp_path)
+    model = 'openai:gpt-6.3-astra'
+    source = ModelSettingsSource(context.store, model)
+    menu = FieldMenu(source, searchable=False)
+    effort, persistent = menu.row_for('openai_reasoning_effort'), menu.row_for('openai_persistent_reasoning')
+    assert effort is not None and persistent is not None
+    assert source.apply(persistent, 'false').startswith('Saved')
+    assert source.apply(persistent, 'true').startswith('Saved')
+    assert source.apply(effort, 'high') == (
+        "openai_reasoning_effort: Persistent reasoning can't be combined with a reasoning effort. "
+        'Turn Persistent Reasoning off, or reset the effort.'
+    )
