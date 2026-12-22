@@ -10,7 +10,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from types import SimpleNamespace
-from typing import Any, assert_type
+from typing import Any, Literal, assert_type
 
 import pytest
 from aws_durable_execution_sdk_python import (
@@ -2061,7 +2061,7 @@ class TestReplayTelemetry:
         ],
     )
     def test_a_suspending_attempt_is_not_an_error(
-        self, capfire: CaptureLogfire, version: int, tool_status: StatusCode
+        self, capfire: CaptureLogfire, version: Literal[2, 3, 4, 5, 6], tool_status: StatusCode
     ) -> None:
         """A tool's `durable_sleep` suspends the invocation; that is control flow, not a failure.
 

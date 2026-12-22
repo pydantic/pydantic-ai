@@ -1491,7 +1491,7 @@ class TestDurableSleep:
         absurd: AsyncAbsurd,
         capfire: CaptureLogfire,
         monkeypatch: pytest.MonkeyPatch,
-        version: int,
+        version: Literal[2, 3, 4, 5, 6],
         status: StatusCode,
     ) -> None:
         """A tool's `durable_sleep` suspends the task; that is control flow, not a failure.

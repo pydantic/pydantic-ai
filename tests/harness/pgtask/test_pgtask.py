@@ -1435,7 +1435,7 @@ class TestDurableSleep:
         ],
     )
     async def test_a_suspending_attempt_is_not_an_error(
-        self, pgtask_db: PGTaskDatabase, capfire: CaptureLogfire, version: int, status: StatusCode
+        self, pgtask_db: PGTaskDatabase, capfire: CaptureLogfire, version: Literal[2, 3, 4, 5, 6], status: StatusCode
     ) -> None:
         """A tool's `durable_sleep` suspends the task; that is control flow, not a failure.
 
