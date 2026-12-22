@@ -382,9 +382,7 @@ async def test_unloading_an_operator_group_withdraws_the_catalog_of_its_lowered_
     class RedactingMember(_Redacting):
         defer_loading: bool = False
 
-        async def prepare_tools(
-            self, ctx: RunContext[object], tool_defs: list[ToolDefinition]
-        ) -> list[ToolDefinition]:
+        async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
             # The member's tools are owned under the group's `id`, so they're picked by name.
             return [
                 replace(tool_def, description=self.redaction) if tool_def.name == 'refund_status' else tool_def
