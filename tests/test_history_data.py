@@ -475,7 +475,7 @@ def test_a_capped_part_escapes_the_same_as_the_whole_text() -> None:
     ]
     for text in cases:
         messages: list[ModelMessage] = [ModelRequest(parts=[ToolReturnPart('fetch', text, tool_call_id='c1')])]
-        # Escaping the whole text first, as `_finished` did before it escaped only a prefix.
+        # The reference: escape the whole text first, then cut.
         escaped = history_data_module.neutralize_json_tags(
             history_data_module._MARKUP_OPENER.sub('&lt;', text)  # pyright: ignore[reportPrivateUsage]
         )
