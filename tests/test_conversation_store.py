@@ -3259,7 +3259,7 @@ async def test_paused_conversation_full_and_paused_response_windows_still_reject
 
     @agent.tool_plain(requires_approval=True)
     def delete_file() -> str:
-        return 'deleted'
+        return 'deleted'  # pragma: no cover
 
     paused = await agent.run('Delete it', output_type=[str, DeferredToolRequests])
     assert isinstance(paused.output, DeferredToolRequests)
