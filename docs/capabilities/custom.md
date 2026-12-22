@@ -600,7 +600,9 @@ print(HandoffNotePart.kind)
 
 This example keeps the latest part for each `agent_id`. To keep just one latest part across all sub-agents, pass `compaction_survival=CompactionSurvival(keep_latest_by=())`.
 
-After any compaction, including provider-native compaction, Pydantic AI checks the latest part for each key since the previous compaction. If compaction dropped it, Pydantic AI restores it as stored, [alongside any restored capability loads](compaction.md#the-compaction-hook), right after the summary or the provider's compaction response.
+After any compaction, including provider-native compaction, Pydantic AI checks the latest part for each key since the previous compaction. If compaction dropped it, Pydantic AI restores it as stored, [alongside any restored capability loads](compaction.md#the-compaction-hook): right after a [`compact_history`](compaction.md#the-compaction-hook) hook's summary or compaction response, or, when a provider compacts inside a model request, on the request that follows the compaction response.
+
+Only a compaction restores a part. A [history processor](../message-history.md#processing-message-history) or a [`before_model_request`](#model-request-hooks) hook that drops messages isn't a compaction, so a part it drops is gone from later requests too: keep the latest part for each key yourself there.
 
 A part with the same key that's at least as new supersedes the dropped part. For example, if a tool enqueues a newer note from the same sub-agent for the request after provider-native compaction, Pydantic AI doesn't restore the old note alongside it.
 
