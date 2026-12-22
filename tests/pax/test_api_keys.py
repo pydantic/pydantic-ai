@@ -13,9 +13,11 @@ from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.credential_store import credentials_path, load_credentials, save_credentials
 from pydantic_ai_pax.models import compatible, openrouter
 from pydantic_ai_pax.models.connections import save_token_connection
+from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.ui.menus import set_menu
+from pydantic_ai_pax.ui.menus.dialogs import preview_width, wrap
 from pydantic_ai_pax.ui.menus.key_picker import TypedKey
-from tests.pax.dialog_script import Answer, Back, Pick, Type, script_command_dialogs
+from tests.pax.dialog_script import Answer, Asked, Back, Pick, Type, script_command_dialogs
 from tests.pax.menu_script import QUIET, make_context
 
 DEPRECATED = r'`prompt_api_key` is deprecated, use `choose_key`'
@@ -143,6 +145,17 @@ async def test_deprecated_prompt_picks_by_name(
     assert offered == ['KEY', 'enter', *(['none'] if optional else [])]
 
 
+async def test_deprecated_optional_prompt_without_saved_keys_does_not_claim_to_save(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Not a VCR test: no provider request runs; the claim is the local menu."""
+    dialogs = script_command_dialogs(monkeypatch, [Pick(value='enter'), Type(text='manual')])
+    with pytest.warns(PydanticAIDeprecationWarning, match=DEPRECATED):
+        assert await api_keys.prompt_api_key(prompt=Prompt(values=[]), label='Key', optional=True) == 'manual'  # pyright: ignore[reportDeprecated]
+    assert dialogs.asked[0].description == '/keys is empty.'
+    assert not api_keys.load_keys()
+
+
 @pytest.mark.parametrize('provider', ['openai-compatible', 'openrouter'])
 @pytest.mark.parametrize('cancel', [False, True])
 async def test_provider_saved_key(monkeypatch: pytest.MonkeyPatch, provider: str, cancel: bool) -> None:
@@ -175,7 +188,9 @@ async def test_provider_typed_key_is_saved_with_the_connection(
     Not a VCR test: no provider request runs; the claim is local key storage.
     """
     if provider == 'openai-compatible':
-        script_command_dialogs(monkeypatch, [Type(text='http://localhost:8000'), Type(text=' typed-secret ')])
+        script_command_dialogs(
+            monkeypatch, [Type(text='http://localhost:8000'), Pick(value='enter'), Type(text=' typed-secret ')]
+        )
         server = await compatible.prompt_connection()
         assert server is not None
         assert api_keys.load_keys() == {}, 'nothing is saved before a model is chosen'
@@ -204,19 +219,44 @@ def test_a_typed_key_another_session_saved_meanwhile_is_not_overwritten() -> Non
     assert load_credentials(account='openrouter') is None
 
 
-@pytest.mark.parametrize('saved', [True, False])
-async def test_compatible_connection_may_have_no_token(monkeypatch: pytest.MonkeyPatch, *, saved: bool) -> None:
+@pytest.mark.parametrize('provider', ['openai-compatible', 'anthropic-compatible'])
+async def test_compatible_connection_offers_the_key_menu_without_saved_keys(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    """Not a VCR test: no provider request runs; the claim is the local menu."""
+    dialogs = script_command_dialogs(monkeypatch, [Type(text='http://localhost:8000'), Back()])
+    assert await compatible.prompt_connection(provider) is None
+    name = provider.upper().replace('-', '_')
+    assert dialogs.asked[1] == Asked(
+        kind='choose',
+        title='Token (optional)',
+        options=(Option(value='enter', label='Enter an API key'), Option(value='none', label='No API key')),
+        description='\n'.join(
+            wrap(f'/keys is empty. A key entered here is saved there for reuse, as {name}.', preview_width())
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ('saved', 'answers'),
+    [
+        (True, [Pick(value='none')]),
+        (False, [Pick(value='none')]),
+        (False, [Pick(value='enter'), Type(text='')]),
+    ],
+)
+async def test_compatible_connection_may_have_no_token(
+    monkeypatch: pytest.MonkeyPatch, saved: bool, answers: list[Answer]
+) -> None:
     """ "No API key" or an empty token builds a tokenless connection. Not a VCR test: no provider request runs; the claim is local connection construction."""
     if saved:
         api_keys.save_key(name='MY_KEY', value='saved-secret')
-    dialogs = script_command_dialogs(
-        monkeypatch, [Type(text='http://localhost:8000'), Pick(value='none') if saved else Type(text='')]
-    )
+    dialogs = script_command_dialogs(monkeypatch, [Type(text='http://localhost:8000'), *answers])
     connection = await compatible.prompt_connection()
     assert connection is not None
     assert isinstance(connection.token, SecretStr) and not connection.token.get_secret_value()
     assert list(api_keys.load_keys()) == (['MY_KEY'] if saved else [])
-    if not saved:
-        assert dialogs.asked[1].placeholder.endswith('or leave it empty for no key'), (
+    if len(answers) == 2:
+        assert dialogs.asked[2].placeholder.endswith('or leave it empty for no key'), (
             'an empty token is allowed and says so'
         )

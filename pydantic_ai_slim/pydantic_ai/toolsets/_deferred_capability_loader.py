@@ -205,7 +205,8 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         whatever was entered exits and the capability stays unloaded, with no `on_deactivate` for it: the model reads
         why. The failure is a `ModelRetry`, charged to the `load_capability` tool's retries like any other, so a later
         load tries again until they're spent; then it's a `ToolFailed` saying so, which ends neither the run nor the
-        retries. Where a replay of the durable container could set up the toolsets successfully after this failure, the
+        retries. A `UserError` or `AgentRunError` propagates instead, as it would from a capability that's always on.
+        Where a replay of the durable container could set up the toolsets successfully after this failure, the
         error propagates instead, so the invocation fails and retries. An error the durable engine raises to suspend the
         run or fail a diverged replay always propagates, unchanged.
         """
@@ -287,15 +288,16 @@ def _raise_load_failure(
     ctx: RunContext[Any], capability_id: str, error: Exception, spec: DurabilityEngineSpec | None
 ) -> NoReturn:
     """Raise what a failed load of `capability_id` becomes, once nothing of it is left entered or activated."""
+    if isinstance(error, UserError | AgentRunError):
+        # Our own errors (a misconfiguration, a limit, a model API error) are raised as they are, as they would be
+        # from a capability that's always on: the model can't fix them, and a failed load would hide them from the
+        # developer. A durable engine treats them as it does elsewhere instead of as a failure worth retrying.
+        raise error
     if _replay_may_not_fail_alike(spec):
         # Nothing records this failure, so on a replay the setup may succeed where this one failed, and the run
         # would take the success branch against the recorded failure's response. Failing the invocation retries
         # it, as a connect failure at run start does. What the engine records is the message, naming the error's
-        # type alone, as for the model: the error's own message can hold a URL with credentials in its query. Our
-        # own errors (a misconfiguration, a limit, a model API error) are raised as they are, so the engine treats
-        # them as it does elsewhere instead of as a failure worth retrying.
-        if isinstance(error, UserError | AgentRunError):
-            raise error
+        # type alone, as for the model: the error's own message can hold a URL with credentials in its query.
         raise RuntimeError(
             LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE.format(capability_id=capability_id, error=_describe_error(error))
         ) from error

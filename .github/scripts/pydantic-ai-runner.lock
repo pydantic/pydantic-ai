@@ -18,6 +18,9 @@ exclude-newer-span = "P7D"
 [options.exclude-newer-package]
 boxd = "2026-11-23T10:00:00Z"
 cassetter = false
+fastmcp = "2026-12-16T00:00:00Z"
+fastmcp-slim = "2026-12-16T00:00:00Z"
+fastmcp-tasks = "2026-12-16T00:00:00Z"
 genai-prices = false
 google-genai = "2026-12-03T00:00:00Z"
 hatchet-sdk = "2026-12-02T00:00:00Z"
@@ -1338,9 +1341,9 @@ requires-dist = [
     { name = "dbos", marker = "extra == 'dbos'", specifier = ">=3.4.0" },
     { name = "ddgs", marker = "extra == 'duckduckgo'", specifier = ">=9.0.0" },
     { name = "exa-py", marker = "extra == 'exa'", specifier = ">=2.0.0" },
-    { name = "fastmcp-slim", extras = ["client"], marker = "extra == 'mcp'", specifier = ">=3.3.0,<4.2.6" },
-    { name = "fastmcp-slim", extras = ["client"], marker = "extra == 'mcp-tasks'", specifier = ">=4.0.0,<4.2.6" },
-    { name = "fastmcp-tasks", marker = "extra == 'mcp-tasks'", specifier = ">=4.0.0,<4.2.6" },
+    { name = "fastmcp-slim", extras = ["client"], marker = "extra == 'mcp'", specifier = ">=3.3.0,!=4.2.6,!=4.2.7,!=4.2.8,!=4.2.9,<5" },
+    { name = "fastmcp-slim", extras = ["client"], marker = "extra == 'mcp-tasks'", specifier = ">=4.0.0,!=4.2.6,!=4.2.7,!=4.2.8,!=4.2.9,<5" },
+    { name = "fastmcp-tasks", marker = "extra == 'mcp-tasks'", specifier = ">=4.0.0,!=4.2.6,!=4.2.7,!=4.2.8,!=4.2.9,<5" },
     { name = "genai-prices", specifier = ">=0.4.0" },
     { name = "google-genai", marker = "extra == 'google'", specifier = ">=2.34.0,<4" },
     { name = "google-genai", marker = "extra == 'google-realtime'", specifier = ">=2.34.0,<4" },
