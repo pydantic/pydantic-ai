@@ -7,15 +7,13 @@ description: "Send an exception a Pydantic AI tool raises back to the model as a
 
 Send an exception a tool raises back to the model as a failed tool result, so the run continues and the model can try another way. Without it, a tool like `divide(a, b)` called with `b=0` raises `ZeroDivisionError` out of `agent.run()`. Use it when an agent runs tools you don't control, and an unhandled edge case in one of them shouldn't end the run.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ## Usage
 
 ```bash
 pip/uv-add pydantic-ai-harness
 ```
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import ReportToolErrors
 
@@ -81,7 +79,7 @@ flowchart TB
 `ReportToolErrors` wraps the agent's toolset and turns an exception from a tool into a [`ToolFailed`][pydantic_ai.exceptions.ToolFailed], as if the tool had raised it, so the rest of the agent treats the call like any other failed call:
 
 - The tool stays available and nothing counts the failures: the model decides whether to call it again. [`UsageLimits.request_limit`](../agent.md#usage-limits) stops a model that keeps calling a failing tool; `tool_calls_limit` counts only successful calls. To cap calls to one tool, use [Tool Budgets](tool-budgets.md).
-- `ModelRetry`, `ToolFailed`, `ApprovalRequired`, `CallDeferred` and `SkipToolExecution` pass through unchanged, and so does `RunCancelled` from a sub-agent, which core already reports. `UsageLimitExceeded` and `UserError` still end the run: a spent budget or a setup bug is not something the model can work around.
+- `ModelRetry`, `ToolFailed`, `ApprovalRequired`, `CallDeferred` and `SkipToolExecution` pass through unchanged, and so does `RunCancelled` from a sub-agent, which core already reports. `UsageLimitExceeded`, `UserError` and `WorkspaceUnavailableError` still end the run: a spent budget, a setup bug or a lost workspace (where a command may already have run) is not something the model can work around.
 - A tool that raises `ModelRetry` more often than its `retries` allow still ends the run with `UnexpectedModelBehavior`, so a tool's retry limit keeps working. [Coder](coder.md) reports those to the model instead.
 - Every function tool is covered, including MCP tools and tools other capabilities add. Output tools and argument validation errors aren't.
 
@@ -89,7 +87,7 @@ To get the fail-fast behavior back, leave `ReportToolErrors` out of `capabilitie
 
 ## Durable execution
 
-Under [Temporal](../durable_execution/temporal.md), a tool runs in an activity, and an exception it raises goes to the activity's retry policy. When that gives up, the workflow gets Temporal's `ActivityError`, which names the tool's exception only by its type, so `ReportToolErrors` leaves it alone and the run fails as it would without the capability.
+Under [Temporal](temporal.md), a tool runs in an activity, and an exception it raises goes to the activity's retry policy. When that gives up, the workflow gets Temporal's `ActivityError`, which names the tool's exception only by its type, so `ReportToolErrors` leaves it alone and the run fails as it would without the capability.
 
 ## Telemetry
 

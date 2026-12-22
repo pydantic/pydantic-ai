@@ -100,6 +100,8 @@ class RenderWorkflows(BaseDurabilityCapability[AgentDepsT]):
         sequential_tools_in_durable_context=False,
         unsupported_runtime_toolset_kinds=frozenset({'function', 'mcp', 'dynamic'}),
         tool_config_key='render_workflows',
+        # A retried run starts over with no recorded progress, so the workflow's code is never replayed.
+        replays_orchestrator_code=False,
     )
 
     def __init__(
@@ -302,7 +304,7 @@ class RenderWorkflows(BaseDurabilityCapability[AgentDepsT]):
     def _resolve_child_task_model(self, model_id: str | None) -> Model | None:
         """Resolve a child task's model from this worker's model registry."""
         registry_key = model_id or 'default'
-        return self._models_by_id.get(registry_key)
+        return self._registered_models.get(registry_key)
 
 
 def _resolve_tool_options(

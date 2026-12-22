@@ -18,13 +18,14 @@ import base64
 import io
 import math
 import pickle
-from collections.abc import Mapping
+from collections.abc import Callable, Container, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from functools import cache
 from types import EllipsisType, NotImplementedType
 from typing import Literal, assert_never, get_args
+from uuid import UUID
 
 from pydantic_core import PydanticSerializationError, to_json
 from pydantic_monty import (
@@ -213,6 +214,8 @@ def settled_data(result: ExternalSettledResult) -> SettledData:
 # Scalars every tool-return serializer handles. Unlike CodeMode's `_SANDBOX_NATIVE_SCALARS` this
 # leaves out `Ellipsis`, which Monty holds but JSON has no form for.
 _MODEL_NATIVE_SCALARS = (str, bytes, bytearray, bool, int, float, type(None))
+# Leaves `model_safe_result` returns as they are, so they skip the call. Not `float`, which it checks for `nan`.
+_PLAIN_SCALAR_TYPES = frozenset({str, bool, int, type(None)})
 
 
 def model_safe_result(value: object) -> object:
@@ -232,14 +235,20 @@ def model_safe_result(value: object) -> object:
     if is_mapping(value):
         return _model_safe_mapping(value)
     if is_object_list_or_tuple(value):
-        items = [model_safe_result(item) for item in value]
+        items = [item if type(item) in _PLAIN_SCALAR_TYPES else model_safe_result(item) for item in value]
         return tuple(items) if isinstance(value, tuple) else items
     return value if _serializes(value) else repr(value)
 
 
 def _model_safe_mapping(value: Mapping[object, object]) -> object:
     """`model_safe_result` for a mapping, rendering each key that has no JSON form as its `repr`."""
-    rendered = {key if _serializes({key: None}) else repr(key): model_safe_result(item) for key, item in value.items()}
+    # An ASCII `str` key always has a JSON form, so it skips its own serialization.
+    rendered = {
+        key if (type(key) is str and key.isascii()) or _serializes({key: None}) else repr(key): (
+            item if type(item) in _PLAIN_SCALAR_TYPES else model_safe_result(item)
+        )
+        for key, item in value.items()
+    }
     # A rendered key can equal an existing one (`{int: 1, "<class 'int'>": 2}`), and
     # the dict would silently drop an entry; the whole mapping's `repr` loses nothing.
     return rendered if len(rendered) == len(value) else repr(value)
@@ -286,6 +295,11 @@ class TurnRequest:
     """Type-check `code` against these stubs; only a fresh session's first snippet is type-checked."""
     read_only_mounts: bool = False
     """Downgrade `'read-write'` mounts to `'read-only'` for this turn (e.g. while `PlanMode` is active)."""
+    escaped: bool = False
+    """The engine sends JSON with non-ASCII text escaped, as Azure Durable Task does; see `wire_bytes`."""
+    value_names: tuple[str, ...] = ()
+    """Bound session tools (not output functions), empty when the run predates the gate: a lookup of one
+    binds it as a callable value, as `MontyExecutor` does live."""
 
 
 @dataclass
@@ -451,7 +465,7 @@ async def run_monty_turn(
     ) as session:
         turn = await _run_turn(session, request, mount=mount, capture=capture)
     printed = capture.output
-    return _fit_turn(replace(turn, prints=printed, printed_bytes=len(printed.encode())))
+    return fit_turn(replace(turn, prints=printed, printed_bytes=len(printed.encode())), escaped=request.escaped)
 
 
 async def _run_turn(
@@ -489,7 +503,7 @@ async def _run_turn(
         else:
             assert request.resume is not None, 'a turn that loads a snapshot resumes it'
             snapshot = pauses.seen(await _resume(paused, request.resume))
-        snapshot = await _answer_in_turn(snapshot, pauses)
+        snapshot = await _answer_in_turn(snapshot, pauses, request.value_names)
     except BaseException as error:
         failure = MontyFailure.from_error(error)
         # An activity cancelled while the snippet runs.
@@ -543,21 +557,45 @@ async def _state_after(session: AsyncMontySession, request: TurnRequest, failure
 
 def oversized(request: TurnRequest) -> str | None:
     """Why `request` is more than a turn may take, or `None` when it fits."""
-    size = len(to_json(request))
+    size = wire_bytes(request, escaped=request.escaped)
     if size <= TURN_PAYLOAD_BYTES:
         return None
     return f'the sandbox would receive {size} bytes in one step, more than the {TURN_PAYLOAD_BYTES} it can take'
 
 
-def _fit_turn(turn: MontyTurn) -> MontyTurn:
+_NON_ASCII = bytes(range(0x80, 0x100))
+_UTF8_LEADS = bytes(range(0xC0, 0x100))
+_UTF8_FOUR_BYTE_LEADS = bytes(range(0xF0, 0x100))
+_WIRE_CHUNK = 64 * 1024
+
+
+def wire_bytes(value: object, *, escaped: bool) -> int:
+    """`value`'s JSON size on the wire: UTF-8, or with non-ASCII text `escaped` at six bytes a UTF-16 unit.
+
+    Temporal's Pydantic converter sends UTF-8; Azure Durable Task escapes. Escapes are counted from the
+    UTF-8 lead bytes in bounded chunks, so a large payload is never decoded.
+    """
+    data = to_json(value)
+    if not escaped:
+        return len(data)
+    size = 0
+    for start in range(0, len(data), _WIRE_CHUNK):
+        chunk = data[start : start + _WIRE_CHUNK]
+        leads = len(chunk) - len(chunk.translate(None, _UTF8_LEADS))
+        astral = len(chunk) - len(chunk.translate(None, _UTF8_FOUR_BYTE_LEADS))
+        size += len(chunk.translate(None, _NON_ASCII)) + 6 * (leads + astral)
+    return size
+
+
+def fit_turn(turn: MontyTurn, *, escaped: bool) -> MontyTurn:
     """`turn`, its longest text halved, pass after pass, until the encoded turn fits `TURN_PAYLOAD_BYTES`.
 
-    Measured on the encoded turn, so JSON escaping and error text count. A result picked to cut first
+    Measured as `wire_bytes`, so JSON escaping and error text count. A result picked to cut first
     becomes the text the model would read; a result that fits keeps its types. A nested call's arguments are never cut:
     `_answer_in_turn` keeps them to half the budget, so the texts always hold the excess.
     """
     shown: str | None = None
-    while len(to_json(turn)) > TURN_PAYLOAD_BYTES:
+    while wire_bytes(turn, escaped=escaped) > TURN_PAYLOAD_BYTES:
         failure = turn.failure or MontyFailure('other')
         output = shown if shown is not None else turn.output or ''  # an unrendered result counts at its wire size
         texts: dict[str, str] = {
@@ -590,6 +628,30 @@ def _longest(texts: dict[str, str]) -> str:
     return max(texts, key=lambda key: len(texts[key]))
 
 
+def bound_tool_value(
+    variable_name: str, object_id: UUID | None, value_names: Container[str]
+) -> Callable[..., object] | None:
+    """The value a name lookup resumes with when the name is one of the session's tools, else `None`.
+
+    Only a plain undefined-name lookup binds: a lazy attribute lookup on a host-backed object
+    (`object_id` set) and any name that is not a tool stay undefined, so the sandbox raises. The
+    placeholder binds `variable_name` in the sandbox as that external function, so a call through
+    the bound name suspends as a call to `variable_name`, exactly as a direct call does; the
+    placeholder itself is never called on the host.
+    """
+    if object_id is None and variable_name in value_names:
+
+        def placeholder(*args: object, **kwargs: object) -> object:
+            raise AssertionError(
+                f'sandbox tool placeholder {variable_name!r} was called on the host'
+            )  # pragma: no cover
+
+        placeholder.__name__ = variable_name
+        placeholder.__qualname__ = variable_name
+        return placeholder
+    return None
+
+
 def _shown(value: object) -> str:
     """`value` as the model would read it: a string as itself, anything else as its `repr`."""
     if isinstance(value, str):
@@ -601,19 +663,24 @@ def _shown(value: object) -> str:
 
 
 async def _answer_in_turn(
-    snapshot: AsyncSnapshot | MontyComplete, pauses: _Pauses
+    snapshot: AsyncSnapshot | MontyComplete, pauses: _Pauses, value_names: Container[str]
 ) -> AsyncFunctionSnapshot | AsyncFutureSnapshot | MontyComplete:
     """Answer the pauses CodeMode answers the same way every time, without leaving the turn.
 
-    A name lookup is left undefined, so the sandbox raises `NameError`. An OS call other than a sleep
-    is answered from the mounts, as CodeMode does without an `os_access` handler, which this path
-    never has. Its arguments, such as a `PurePosixPath`, need not then cross the activity boundary.
+    A name lookup for one of the session's tools binds that tool as a callable value, so a call
+    through it pauses as a direct call does; any other name lookup is left undefined, so the sandbox
+    raises `NameError`. An OS call other than a sleep is answered from the mounts, as CodeMode does
+    without an `os_access` handler, which this path never has. Its arguments, such as a
+    `PurePosixPath`, need not then cross the activity boundary.
     A call whose arguments `to_wire` cannot encode, or that take more than half of what a turn may
     return, cannot reach the tool, so it raises `TypeError` at the call site.
     """
     while True:
         if isinstance(snapshot, AsyncNameLookupSnapshot):
-            snapshot = pauses.seen(await snapshot.resume())
+            if (value := bound_tool_value(snapshot.variable_name, snapshot.object_id, value_names)) is not None:
+                snapshot = pauses.seen(await snapshot.resume(value=value))
+            else:
+                snapshot = pauses.seen(await snapshot.resume())
         elif not isinstance(snapshot, AsyncFunctionSnapshot):
             return snapshot
         elif snapshot.is_os_function and snapshot.function_name not in SLEEP_FUNCTIONS:

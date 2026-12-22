@@ -25,9 +25,10 @@ judge model, and have the agent revise its answer before the run ends. All are
 | Detect indirect prompt injection in emails/web pages returned by tools | `PromptInjectionDefender` |
 | Keep injected instructions, exfiltration commands, hidden text out of memory and skills | `Memory(scanner=ArtifactScanner())`, `Skills(..., scanner=ArtifactScanner())` |
 | Ask a second model whether each selected tool call should run | `ToolCallJudge(model, question=..., tools=...)` |
-| Let a second model approve low-risk calls that need approval, and ask a person about the rest | `ApprovalReviewer(model, question=..., tools=...)` |
+| Let a second model approve low-risk calls that need approval, and ask a person about the rest | `ApprovalReviewer(question=..., tools=...)` |
 | Ask a person before file writes and commands, by permission mode (full, auto, read-only) | `Permissions(mode)` with core `HandleDeferredToolCalls(approval_ask(approver))` |
 | Allow, ask about, or deny tool calls and shell commands by rule | `Permissions(rules=[PermissionRule(...)])` |
+| Always ask a person before changes to the agent's own settings | `Permissions(protected_paths=[...], protected_commands=[...])` |
 | Cap USD or tokens per day/month/run, per tenant, across workers | `SpendLimits(budgets=[Budget(...)])` |
 | Cap tokens/cost for one run, or for a conversation whose runs carry its usage with `conversation=` | core `UsageLimits` (no harness capability needed) |
 | Tell the model how much of its usage limits and spend budgets is left, every request | `ReportRemainingBudget(spend_limits=...)` |
@@ -83,19 +84,19 @@ validation/retry. `Coder` already includes it.
 
 ## Guardrails
 
-`InputGuardrail`, `OutputGuardrail`, `StreamGuardrail`, `ToolGuardrail`, `GuardrailResult`, `InputBlocked`,
-`OutputBlocked`, `GuardrailError` are top-level (`from pydantic_ai_harness import ...`);
-`ToolBlocked`, `ToolCallInfo`, `ToolResultInfo`, `StreamGuardrailPart`, `detectors` live in `pydantic_ai_harness.guardrails`.
+`pydantic_ai_harness` exports everything in `pydantic_ai_harness.guardrails` except `detectors`: the four
+capabilities, `GuardrailResult`, the guard aliases, the types they take, and the exceptions. Import `detectors` from
+`pydantic_ai_harness.guardrails`.
 
 A guard is a sync or async callable taking the value, optionally preceded by `RunContext` (taken
 when a second positional parameter is required, for `*args` with another parameter, or when the
 second has a default and the first is annotated `RunContext`; a first parameter with no annotation,
-`Any`, `object`, or an unresolvable type not naming `RunContext` still gets it, with a
-`HarnessDeprecationWarning`). It
+`Any`, `object`, or an unresolvable type not naming `RunContext` raises `UserError`). It
 returns `bool` (`True` = allow) or a `GuardrailResult`: `allow()`, `block(message=None)`,
 `replace(value)`, `retry(message)`, `approve()`. Any other return value (a `'safe'` label, `None`, a
-`numpy.bool_`) is read for truthiness with a `HarnessDeprecationWarning` (a truthy label allows the
-value); return `bool(...)` instead.
+`numpy.bool_`) raises `UserError`, since a truthy label read for truthiness would allow the value;
+return an explicit check such as `label == 'safe'`, and `bool(...)` only for boolean scalars.
+A sync guard runs in a worker thread, as a sync tool does, so slow work in it does not block the event loop.
 
 | Verdict | `InputGuardrail` | `OutputGuardrail` | `StreamGuardrail` | `ToolGuardrail.guard` (args) | `ToolGuardrail.result_guard` |
 |---|---|---|---|---|---|
@@ -142,8 +143,7 @@ it, so serialize or build a `replace` mapping from `dict(call.args)`.
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
 
-from pydantic_ai_harness import GuardrailResult, ToolGuardrail
-from pydantic_ai_harness.guardrails import ToolCallInfo
+from pydantic_ai_harness import GuardrailResult, ToolCallInfo, ToolGuardrail
 
 
 def no_prod(call: ToolCallInfo) -> GuardrailResult:
@@ -210,12 +210,16 @@ Key parameters:
 
 Detectors (`pydantic_ai_harness.guardrails.detectors`), plain functions returning `GuardrailResult`
 (`.action` is `'allow'`, `'block'`, or `'replace'`; `.replacement` holds the redacted text). To block
-where a redactor would redact: `guard=lambda text: redact_secrets(text).action != 'replace'`.
+where a redactor would redact: `guard=lambda text: redact_secrets(text).action == 'allow'`.
 - `redact_secrets` = `secret_data()`: vendor API keys (Anthropic, OpenAI, AWS access key id,
   GitHub, Slack, Stripe, Google), JWTs, private-key blocks. Placeholder `[redacted:{name}]`.
 - `redact_personal_data` = `personal_data()`: `email`, `credit_card` (Luhn), `iban` (mod-97), `us_ssn`.
-- Factories: `secret_data(only=[...], extra={'name': regex}, placeholder=...)`, same for
-  `personal_data`; `blocked_keywords(keywords, case_sensitive=False, whole_words=False, message=None)`.
+- Matching covers the text as written and its NFKC fold with default-ignorable characters removed;
+  overlapping redactions merge into one placeholder named for the earliest match. Text NFKC
+  lengthens by over `max_added_chars` (default 1,000,000) is blocked unscanned.
+- Factories: `secret_data(only=[...], extra={'name': regex}, placeholder=..., max_added_chars=...)`, same for
+  `personal_data`; `blocked_keywords(keywords, case_sensitive=False, whole_words=False, message=None,
+  max_added_chars=1_000_000)`.
 - Adapters: `for_text(detector, on_other='raise')` for outputs that may not be `str`;
   `for_tool_result_text(detector, on_other='raise')` for `result_guard` (scans string results and
   `ToolReturn` text; adjacent text parts are scanned joined, so a secret split across them is caught,
@@ -236,7 +240,8 @@ Gotchas:
   is called again on the original's own text: a redaction from it is written there and a `block`
   blocks the run. A run resumed without a new prompt screens the most recent prompt in the history
   again.
-- Redaction spans carry `guardrail.replacement` under `trace_include_content`, never the original value.
+- Redaction spans carry `pydantic_ai.guardrail.replacement` under `trace_include_content`, never the original value.
+- Block, retry and approval spans name the deciding guard as `pydantic_ai.guardrail.guard`, and in an input, output or stream guardrail chain its index as `pydantic_ai.guardrail.position`.
 - `email` also matches `git@github.com`; on code agents use `personal_data(only=['us_ssn', 'credit_card', 'iban'])`.
 - AWS *secret* keys are not in the defaults; add via `extra=`. Regex detectors do not catch prompt injection.
 - `OutputGuardrail` sees only the final output: under `run_stream()`, chunks are already sent, and
@@ -275,7 +280,7 @@ agent = Agent(
     capabilities=[
         PromptInjectionDefender(
             block_high_risk=True,
-            tool_filter=['read_email', 'fetch_page'],
+            tools=['read_email', 'fetch_page'],
             on_detection=log_detection,
         )
     ],
@@ -284,21 +289,31 @@ agent = Agent(
 
 Parameters: `defense` (positional; a configured `stackone_defender.PromptDefense`), then keyword-only
 `block_high_risk=None` (library default: report only), `semantic_detection=False` (needs the `-ml`
-extra; catches text under unrecognised fields), `tool_filter='all'` (names, `'all'`, or a
+extra; catches text under unrecognised fields), `tools='all'` (names, `'all'`, or a
 `ToolSelector`), `on_detection` (sync/async; raising fails the run), `blocked_message` (supports
 `{tool_name}` and `{risk_level}` only), `id` (none by default; required on durable agents).
 
-Gotchas: `defense` plus `block_high_risk` or `semantic_detection` raises `UserError`; so does
+Gotchas: `tools=[...]` names must match the names the agent exposes, including any toolset or MCP
+prefix; a run that never had a listed name ends with a `UserWarning` naming it, and every run with a
+`prompt_injection coverage` span carrying `pydantic_ai.prompt_injection.matched_calls`.
+`defense` plus `block_high_risk` or `semantic_detection` raises `UserError`; so does
 `semantic_detection=True` without ONNX Runtime. Importing the module without the extra raises
 `ImportError`. Not scanned: provider-native tools, externally supplied deferred results,
 `ModelRetry` messages, `ToolReturn.metadata`, mapping keys, media. A withheld result carries
 diagnostics in `ToolReturn.metadata['prompt_injection']` (not sent to the model). Every flagged verdict
-emits a zero-duration `prompt_injection flagged` span (`prompt_injection.action`, `.risk_level`,
+emits a zero-duration `prompt_injection flagged` span (`pydantic_ai.prompt_injection.action`, `.risk_level`,
 `.detections`; sanitized field names only with content tracing). With a custom ML
 `defense`, call `defense.warmup_tier2()` at startup (on the worker, under durable execution).
 Under Temporal, DBOS, and Prefect, semantic warmup and classification with `semantic_detection=True`
 or a supplied `defense` are durable operations. Give every defender on a durable-capable agent a
 distinct explicit `id`, or the agent build raises `UserError`. Ordinary runs do not require one.
+When the defense blocks (with `semantic_detection=True`, or a supplied `defense` whose classifier
+dependencies are installed), a load failure while classifying raises `UserError`. Any other classifier
+failure fails the run unless the defense already blocks that result: an unusable `multihead` config
+raises `UserError`, anything else `RuntimeError` (the run-start load of `semantic_detection=True` raises
+the loader's own error). A result the classifier finds nothing to score in, such as one with no text, is
+not a failure. A `tier3_only` defense falls back to the local classifier in a process with no Tier 3
+provider registered. Pass `enable_tier2=False` only if every worker that classifies has one.
 
 ## ArtifactScanner
 
@@ -321,7 +336,8 @@ result.flagged, result.summary()  # True, 'injection (ignore_instructions)'
 ```
 
 Threats: `injection`, `role_override`, `exfiltration`, `html_comment`, `invisible_unicode` (plus
-`custom` for `extra_patterns`). With a scanner: `write_memory` refuses flagged text with a
+`custom` for `extra_patterns`, and `oversized` for text NFKC lengthens by over `max_added_chars`,
+default 1,000,000, which is flagged unscanned whatever `threats` says). With a scanner: `write_memory` refuses flagged text with a
 `ToolFailed`-style result (nothing stored); a flagged `MEMORY.md` is replaced by a notice in the
 snapshot; `read_memory` refuses a flagged file; flagged `search_memory` snippets become a notice; a
 flagged skill is skipped with a `UserWarning` and `SkippedSkill(reason='flagged', scan=...)`.
@@ -356,17 +372,30 @@ agent = Agent(
 
 Parameters: the judge `model` is positional; `question` is required; `tools='all'` accepts the
 standard `ToolSelector` forms; `include_conversation=False`; `conversation_window=4_000`;
-`on_uncertain='block' | 'allow' | 'ask'`; `denial_message`; `on_verdict` receives a
-`ToolCallVerdict`. The verdict type is in `pydantic_ai_harness.tool_call_judge`.
+`on_uncertain='block' | 'allow' | 'ask'`; `denial_message`; `timeout=None` (seconds for the whole
+judgement, retries included; a passed timeout follows `on_uncertain`, and a model-settings request
+timeout bounds each request instead); `on_verdict` receives a `ToolCallVerdict`. The verdict type is in
+`pydantic_ai_harness.tool_call_judge`.
 
 Gotchas:
 
-- The default sends only the tool name and validated arguments. `include_conversation=True` adds a
-  recent transcript but widens the judge's prompt-injection surface.
+- `tools=[...]` names must match the names the agent exposes, including any toolset or MCP prefix
+  (`Shell`'s are `run_command`, `start_command` and the rest of `SHELL_TOOL_NAMES`, not `run_shell`).
+  A run that never had a listed name ends with a
+  `UserWarning` naming it, and every run with a `tool_call_judge coverage` span carrying
+  `pydantic_ai.tool_call_judge.matched_calls`.
+- The default sends only the tool name and validated arguments. `include_conversation=True` adds the
+  conversation as one `<conversation_entry>` element per part, with its `role` and `authority`
+  (`render_history_as_data`): the request that started the run kept whole, then the newest elements
+  within `conversation_window`, with `role="elided"` markers where elements were left out. It still
+  widens the judge's prompt-injection surface.
 - Selected calls and their arguments leave the process for the judge provider, including calls the
   judge blocks. Do not select tools whose arguments the provider must not receive.
 - `on_uncertain='ask'` needs `DeferredToolRequests` in the outer agent's output type. A tool with
   `requires_approval=True` reaches the judge only after a person approves it; both gates must allow.
+  An escalation records the judge's `answer`, `confidence` and `question` under
+  `requests.metadata[tool_call_id]['tool_call_judge']`, the same shape a blocked call writes to
+  `ToolReturn.metadata`; `answer` is `None` when the judge failed.
 - Judge usage counts against the outer run's `usage` and `usage_limits`. Each selected call adds a
   model request, so scope `tools` to calls where the verdict can change what happens.
 - Provider-native tools execute remotely and do not pass through this hook. This is a model-based
@@ -378,8 +407,15 @@ Gotchas:
 
 Answers approval requests before a person sees them. For each call to a selected tool that needs
 approval (`requires_approval=True` or a raised `ApprovalRequired`), a second model answers one yes/no
-risk question: `no` approves the call and it runs in the same run step; `yes`, `unsure`, a model
-failure, or a budget that cannot fit the review leaves the call for the person.
+risk question: `no` approves the call and it runs in the same run step, and `yes` leaves the call for
+the person. By default `unsure`, a model failure, or a budget that cannot fit the review also leaves
+the call for the person; `on_unsure='approve'` makes `unsure` approve, while a failed review still
+asks.
+
+Without a `model`, the reviewer runs on a small model of the run's provider (Anthropic Haiku, OpenAI
+`gpt-6-luna`, Google `gemini-3.1-flash-lite`), on the same provider instance and gateway route, keeping the run's data-handling settings only;
+other providers and servers, a `FallbackModel` and wrappers other than `InstrumentedModel` review on the run's own model. A durable run or a realtime session needs an explicit `model`. The table is `pydantic_ai_harness.cheap_model.CHEAP_MODELS`
+and `cheap_model(ctx)` builds the sibling for any capability.
 
 ```python {test="skip"}
 from pydantic_ai import Agent, DeferredToolRequests
@@ -400,8 +436,12 @@ agent = Agent(
 ```
 
 Parameters: the reviewer `model` is positional; `question` is required; `tools='all'` accepts the
-standard `ToolSelector` forms; `include_conversation=False`; `conversation_window=4_000`; `on_review`
-receives an `ApprovalReview`. The review type is in `pydantic_ai_harness.approval_reviewer`.
+standard `ToolSelector` forms; `include_conversation=False`; `conversation_window=4_000`;
+`on_unsure='ask'` (or `'approve'`); `model_settings=None` is merged over the inherited review
+settings (for example `{'thinking': False}`); `timeout=None` (seconds for the whole review, retries
+included; a passed timeout leaves the call for the person, and a model-settings request timeout
+bounds each request instead); `on_review` receives an `ApprovalReview`. The review type is in
+`pydantic_ai_harness.approval_reviewer`.
 
 Gotchas:
 
@@ -421,16 +461,55 @@ Gotchas:
 
 ## Permissions
 
-Holds the `FileSystem` writes and `Shell` commands a permission mode asks about by raising
-`ApprovalRequired`: `'full'` (default) asks about nothing, `'auto'` asks about commands matching
-`ask_commands` (`DEFAULT_ASK_COMMANDS`: `rm -rf`, `git push`, `sudo`, network clients, installs), and
-`'read-only'` asks about every write and command. Other tools are not checked unless a rule matches them.
+Holds the `FileSystem` writes, the ACP editor's `write_file`, `Shell` commands and `IPythonCodeMode` cells a permission
+mode asks about by raising `ApprovalRequired`: `'full'` (default) asks about nothing, `'auto'` asks about commands and
+cells matching `ask_commands` (`DEFAULT_ASK_COMMANDS`: `rm -rf`, `git push`, `sudo`, network clients, installs), and
+`'read-only'` asks about every write, command and cell, and downgrades `CodeMode` `'read-write'` mounts to `'read-only'`
+(`'overlay'` mounts stay writable), as `PlanMode` does. A cell asks as a command does, since it can write files and run
+`!` shell lines, but a rule's `command`, `protected_paths`, and `protected_commands` don't look inside it.
+`ask_commands` searches the cell's whole code, Python included, so a name such as `dd` can make `'auto'` ask. `'auto'`
+lets the ACP editor's `write_file` run, since the ACP client, not a file-system root, decides where it can write: gate
+it with `'read-only'` or `protected_paths`. Tools annotated `ToolAnnotations(read_only=False)`, such as mutating MCP
+tools, ask in `'auto'` and `'read-only'`, with subject `name(args)` (arguments as they serialize, plus a keyed fingerprint when that hides a difference). Other tools are not
+checked unless a rule matches them.
 
 `rules=[PermissionRule(...)]` decide before the mode: each rule is `'allow'`, `'ask'`, or `'deny'` for calls
 matching its `tools` selector, `args` globs, and shell `command` words. `'deny'` beats `'ask'` beats `'allow'`,
 whatever the order. A compound command runs by rule only if an allow rule matches every simple command in it, while
 an ask or deny rule matching any one decides it. An allow skips `'read-only'`'s blanket ask but not `ask_commands`.
 A denied call returns a `ToolReturnPart` with `outcome='denied'`, even when it was approved.
+`args` globs match string values by Python parameter name; ask and deny rules also glob the text the model sent
+(aliases, `Path`, URLs, enums) and the schema default of an argument the call leaves out, which allow rules never
+match on. An ask or deny rule whose `tools` lists names raises `UserError` when tools are
+prepared if a named tool's schema types one of its `args` as non-string, and treats an argument none of its named
+tools declares (a misspelling) as matching.
+`parse_permission_rules({'allow': ['Bash(git status:*)'], 'deny': ['Bash(rm -rf)']})` builds rules from
+Claude Code-style strings: `Bash(cmd:*)` is a `command` rule, `tool(glob)` globs `path`, `tool(arg=glob)` a named
+argument. `Bash(cmd)` without `:*` raises in `'allow'`, and Claude Code tool names such as `Edit` raise.
+
+`protected_paths` (globs) and `protected_commands` (command words) mark what only a person may approve a change to,
+such as the agent's own settings: outside `'full'`, a file write to a matching path, a command naming one in a word
+(unless it only runs reading programs such as `cat`), or a matching command always asks, whatever the rules allow,
+and the request is `person_only`: `ApprovalReviewer` never reviews it and `remember=True` doesn't cover later calls.
+`PermissionRequest.protected_matches` names each glob matched and where, as `ProtectedMatch(glob, location)`;
+for a command, the location may be the folder holding a protected path or where a copied file would land.
+For a call held by one of `protected_commands`, `PermissionRequest.protected_command` is that entry, as given
+(one of them when several match; `None` for a command too long to check, which is still held).
+A deny rule still refuses it. It is checked best effort, by the command's
+text. Writes through a `CodeMode` mount aren't checked against `protected_paths` in `'full'` or `'auto'`.
+
+`max_mode` and `managed_rules` are limits from whoever configures the agent for the people who run it, such as an
+organization's managed settings. `mode_for()` is the stricter of `mode` and `max_mode`. Managed rules are checked
+before `rules`, and every deny (managed or not) before any ask, so a managed deny refuses even an approved call and a
+managed ask holds what `rules` allows. Only a managed allow skips a `'read-only'` `max_mode`'s blanket ask, and it
+never loosens the person's own `rules` or `mode`. What a managed rule or `max_mode` holds is `person_only`: it runs
+only on an approval recorded as the person's, `approval_metadata('person')`, as `ask_permissions` records; an
+`ApprovalReviewer` records its own as an agent's, with `answered_by='approval_reviewer'`.
+`SubAgents` adds that managed layer to its delegates' runs, and theirs, without `shared_capabilities`, and
+carries it into durable child workflows, tasks and activities with each tool call, only when a layer applies. It refuses a
+delegation to a remote sub-agent while the layer applies, and a durable delegation under a rule whose `tools` is a
+predicate, which can't be carried. The person's `mode` and `rules` reach a delegate only through
+`shared_capabilities`.
 
 ```python {test="skip"}
 from pydantic_ai import Agent
@@ -469,12 +548,21 @@ Gotchas:
   recorded step or activity: keep the approver quick, and on Lambda set `timeout=...`.
 - A plain two-parameter handler runs before a token handler such as `approval_ask`, whatever the list order: a
   second handler for other approvals must skip the calls `permission_requests(requests)` returns.
+- `review=async (ctx, call) -> bool` decides, in `'auto'`, the commands no rule or `ask_commands` pattern
+  matches and the `read_only=False` tool calls no rule allows, inline before they run: `True` runs the call, `False` holds it for the person. To ask a model, return
+  `(await reviewer.review(ctx, call)).decision == 'approve'` with an `ApprovalReviewer`. A cleared call still needs
+  any approval its own tool requires. In a durable run, the reviewer must be one of the agent's capabilities with an
+  `id` and `tools=[]`, so its deferred handler doesn't approve the commands held for the person.
 - `mode` may be a function of the run context, read on every call. `PermissionDecision(remember=True)`
-  skips asking about the same tool and command or path for the rest of the conversation, via the caller-ownable
-  `remembered` set; inside durable execution it is kept in the message history instead.
+  skips asking about the same tool and command, path, or `read_only=False` call arguments for the rest of the conversation, via the caller-ownable
+  `remembered` set; inside durable execution it is kept in the message history instead. It holds only in the
+  workspace it was given in; in-process, a file write's also holds only for the file it reached, symlinks followed.
+- An `'ask'` or `'deny'` rule's `args={'path': ...}` glob on a `FileSystem` tool also matches the resolved file
+  (working directory joined, symlinks followed); an `'allow'` glob matches only the path as given.
 - Delegates are only checked when `Permissions` reaches them: pass it in `SubAgents(shared_capabilities=[...])`.
-- Each decision is recorded on core's `execute_tool` span as `permissions.decision`, `.source` (`rule`, `mode`,
-  `approved`, `remembered`) and `.mode`; `.reason` only with `trace_include_content`.
+- Each decision is recorded on core's `execute_tool` span as `pydantic_ai.permissions.decision`, `.source`
+  (`rule`, `protected`, `mode`, `approved`, `remembered`, `reviewed`) and `.mode`; `.reason` only with
+  `trace_include_content`.
 - `ask_commands` patterns and `rules` are a convenience, not a sandbox: use a sandbox workspace when the agent
   must not reach something. An allow rule trusts everything after its words (`find` allows `find . -delete`).
 - Commands with `$`, backticks, quoted operators, brace expansion, globbed command names, subshells,
@@ -535,7 +623,7 @@ with no ceiling is a counter only. `scope` returns a partition key string (tenan
 `tokens` also take a callable of the run context, so each partition gets its own ceiling
 (`usd=lambda ctx: ctx.deps.allowance_usd`; `None` means no ceiling); `status()` without `ctx` omits such a
 budget, and a spec cannot express one. `SpendLimits(budgets=(),
-store=InMemorySpendStore(), price=None, on_unpriced='zero', expose_tools=False, ...)`.
+store=InMemorySpendStore(), price=None, on_unpriced='zero', tools=(), ...)`.
 
 - Readings: `await limits.status(ctx_or_none, scope='acme')` returns `BudgetStatus` list (`spent`,
   `usd_limit`/`token_limit` holding the resolved ceilings, `remaining_usd`, `warning`, `exhausted`;
@@ -544,7 +632,7 @@ store=InMemorySpendStore(), price=None, on_unpriced='zero', expose_tools=False, 
   scoped, run-windowed, or callable-ceiling budget cannot be resolved; `status` leaves them out of
   its list).
 - Per-response events: subscribe to `SpendRecordedEvent` with `@agent.on_event(...)` (`on_spend` is deprecated).
-- `expose_tools=True` adds a `get_spend` tool for the model.
+- `tools=['get_spend']` adds a `get_spend` tool for the model.
 - `price=lambda response: Decimal(...) | None` prices models genai-prices does not know.
 
 Gotchas:
@@ -568,6 +656,9 @@ Gotchas:
   same store object to two `SpendLimits` to share counters. `defer_loading=True` is refused.
 - `SpendLimits` counts every billed response, including one a nested hook rejects, whatever the
   capability order; cached and `SkipModelRequest` responses aren't charged.
+- A local `SubAgents` or `DynamicWorkflow` delegate is charged to the delegating run: it gets each of that
+  run's `SpendLimits`, keyed by the delegating run and conversation, alongside any `SpendLimits` of its own.
+  Not for `id=None`, remote or durable delegates, or delegates started inside a durable workflow.
 - Each response a `FallbackModel` or the `ModelFallback` capability rejected is charged as its own request,
   with its own `SpendRecordedEvent` (`failed_attempt=True`). `Spent.requests` can exceed `RunUsage.requests`.
 - For a `FallbackModel` rejection, `price` receives a `ModelResponse` rebuilt from the attempt's model,
@@ -618,7 +709,7 @@ print(agent.run_sync('Set up storage').output)
   Only the first annotation is inspected; unresolved `RunContext` references are recognized.
   Read the asking run's dependencies and messages through `ctx`, not the request.
   A delegated question receives the child's context. For durable field access, follow
-  https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#agent-run-context-and-dependencies.
+  https://pydantic.dev/docs/ai/harness/temporal/#agent-run-context-and-dependencies.
 - Type a stored callback as `AnyAnswerer[DepsT]` when either signature is possible.
 - Decline: return `AskUserResponse(cancelled=True)`; the model gets a "user declined" tool result.
 - Free text: `AskUserAnswer(header=..., custom_answer='...')` with `selected` empty.
@@ -626,6 +717,10 @@ print(agent.run_sync('Set up storage').output)
   Notes reach the user channel in `answer_note` frames and remain user turns during compaction.
   See [Adding notes to an answer](https://pydantic.dev/docs/ai/harness/ask-user/#adding-notes-to-an-answer)
   for supported content, validation and provenance; annotate tool results with `AskUserResult` from `pydantic_ai_harness.ask_user`.
+- Answer from another agent: `AskUserResponse(answering_agent='the orchestrating agent', ...)`. The answer, or the decline,
+  comes back in an `<agent_answer answering_agent="...">` frame with a note that it is from an agent, not the user; notes are
+  rejected on such a response. The name is a nonblank single line of at most 100 printable characters; its tags are
+  neutralized. The default `None` means the user answered.
 - An answer that does not fit (unknown header/label, several picks on single-select, missing
   answer) raises `ValueError` and fails the run; call `check_response(request, response)` (from
   `pydantic_ai_harness.ask_user`) first.
@@ -633,11 +728,15 @@ print(agent.run_sync('Set up storage').output)
   answers its own in `handle_deferred_tool_calls`, after the step's other tool calls finish, one question
   at a time, through core `wait_for_external_event` like a token-taking `HandleDeferredToolCalls` handler: in process by default, journaled
   and suspended on AWS Lambda durable functions, on Absurd (an Absurd event, resolved with
-  `await pydantic_ai_harness.absurd.resolve_external_event(client, token, payload)`) and on Temporal (`TemporalDurability`: the answerer runs in
+  `await pydantic_ai_harness.absurd.resolve_external_event(client, token, payload)`), on Azure Durable Task (an external event, resolved with
+  `await pydantic_ai_harness.azure_durable_task.resolve_external_event(client, token, payload)`; the answerer runs in the capability's own activity, so `AskUser` needs its default `id`) and on Temporal (`TemporalDurability`: the answerer runs in
   the capability's own activity on the worker's agent, with the worker-side context a tool gets, whose result the history records (keep the `id` stable), the workflow waits on a condition, and the token is
   resolved with `await pydantic_ai_harness.temporal.resolve_external_event(client, token, payload)`,
   which signals the workflow; the tool runs in an activity, whose result can't carry an event dispatched
-  immediately, so `AskUserRequestedEvent` isn't emitted there); on DBOS/Prefect the engine refuses it with `UserError`
+  immediately, so `AskUserRequestedEvent` isn't emitted there), on DBOS (`DBOSDurability`: the answerer runs in a step that records its response, the workflow waits in `DBOS.recv_async`, and the token is resolved with `await pydantic_ai_harness.dbos.resolve_external_event(token, payload)`), and on Prefect
+  (`PrefectDurability`: the answerer runs in a cached task, the token is resolved with
+  `await pydantic_ai_harness.prefect.resolve_external_event(token, payload)`, and the flow polls for it in
+  its own process; the tool runs in a task, so `AskUserRequestedEvent` isn't emitted there either); on other engines the engine refuses it with `UserError`
   (an unrecorded wait could diverge from the journal on replay). Works under `run_stream()` too: the
   tool body defers, so streaming doesn't stop on the call.
 - Three required positional parameters receive `(ctx, request, token)` (`TokenAnswerer[DepsT]`): return the
@@ -666,6 +765,8 @@ print(agent.run_sync('Set up storage').output)
 `question_message` (nobody is available to answer, not "the user declined"),
 so the run finishes instead of pausing on `DeferredToolRequests`. Any other deferred call
 stays deferred for its own handler.
+Every call it denies or answers gets `answered_by='deny_unanswered'` on its `ToolReturnPart`,
+so its results can be told apart in history from ones a person or another handler gave.
 
 Pairs with `AskUser` for unattended runs, where deferred calls exist for a caller who
 answers them in a second run and nobody ever does. `message` and `question_message` change
@@ -732,8 +833,9 @@ agent = Agent(
   compaction summary once native compaction took the prompt); free. `LLMReminder` returns a
   `GeneratedReminder`, not a `str`, so it stays data: a `GeneratedReminderPart` (from
   `pydantic_ai_harness.system_reminders`), the generated text on the user channel
-  (`<generated_reminder model="...">`) behind a fixed note in the application's voice naming the
-  reminder model as its author, kept in history as one record. Text in it that looks like a framework
+  (`<pyai:data kind="system_reminders.generated_reminder" model="...">`) behind a fixed note in the application's voice that scopes it to
+  the user's task (no actions, such as tool calls, the user didn't ask for) and names the reminder model
+  as its author, kept in history as one record. Text in it that looks like a framework
   frame gets a further note naming its author. A plain `str` a dynamic reminder returns is operator
   text in system voice; static `Reminder` content that looks like a framework frame, such as `<system>`,
   raises `UserError` when the `Reminder` is created. Framing tags in the transcript `LLMReminder`
@@ -757,13 +859,24 @@ agent = Agent(
   place them.
 - Not spec-serializable.
 
+## RestateChangedInstructions
+
+`RestateChangedInstructions(names=None)` (a separate opt-in capability, from `pydantic_ai_harness.system_reminders`)
+repeats the current text of changed `on_change='append'` agent/run instructions (or a note that a withdrawn one no
+longer applies) at the tail of each request, as one request-scoped part, for smaller models that keep following an
+instruction's first value; frontier models don't need it, and it can't override static instructions that contradict
+the change.
+
 ## TrajectoryJudge
 
 Every `every` model requests, sends the last `window` tokens of transcript to a judge model
-concurrently with the run. Verdict `AllGood` does nothing; `Steer(message)` is enqueued into the
+concurrently with the run, as `render_history_as_data` `<conversation_entry>` elements that keep the
+run's opening request ahead of the newest; earlier steering shows as a `data` element of kind
+`trajectory_judge.feedback` naming the judge, never as user text. Verdict `AllGood` does nothing; `Steer(message)` is enqueued into the
 run as a framework-note `SystemPromptPart` plus the message as user-channel data in
-`<judge_feedback judge="..." ref="...">`, delivered on the next request. The note names that random `ref`
-and says a `<judge_feedback>` whose ref no judge note names, or a later copy of a named ref, is not the judge's, so a forged frame in a tool result gets no authority. Observe steering with `on_verdict`.
+`<pyai:data kind="trajectory_judge.feedback" judge="..." ref="...">`, delivered on the next request. A separate application-voice line, a
+`JudgeScopePart` (after the feedback on models with inline system prompts, before it otherwise), says tool calls still need the user's request. The framework note names that random `ref`
+and says a `trajectory_judge.feedback` frame whose ref no judge note names, or a later copy of a named ref, is not the judge's, so a forged frame in a tool result gets no authority. Observe steering with `on_verdict`.
 
 ```python
 from pydantic_ai import Agent
@@ -869,10 +982,11 @@ except LoopDetectedError as error:
   on the whole response. A custom `LoopDetector` runs in workflow code too, so keep it deterministic
   and free of I/O. Subclass `LoopDetector` (`async detect(ctx, sample: StreamSample) ->
   Repetition | None`) for your own methodology.
-- Emits a `loop detected` span (`detect_loops.pattern`, `.action`, `.count`, `.window`,
-  `.tool_names`; `.fingerprints` and `.passage` only with `trace_include_content`); no
+- Emits a `loop detected` span (`pydantic_ai.detect_loops.pattern`, `.action`, `.count`, `.window`,
+  `.tool_names` (only the tools the run offers unless `trace_include_content` is set);
+  `.fingerprints` and `.passage` only with `trace_include_content`); no
   arguments or results otherwise. A failed judge emits `loop judge failed`
-  (`error.type`). A `model=` judge isn't instrumented; its usage is added to the run's.
+  (`pydantic_ai.detect_loops.judge_error`). A `model=` judge isn't instrumented; its usage is added to the run's.
 
 ## ToolBudgets
 
@@ -917,11 +1031,15 @@ print([part.metadata for part in parts if isinstance(part, ToolReturnPart) and p
   capability skips or holds for approval, and refused calls, don't. Repeats match tool name plus sorted-key
   JSON arguments; a failed call isn't remembered. Parallel calls can't overshoot: they are checked against
   calls still in flight, so one refused because of a call that is then skipped stays refused.
-- Counts live on the per-run instance from `for_run`, so compaction doesn't reset them; hooks run in
-  workflow code under Temporal, DBOS, and Prefect, so replay reaches the same refusals. Each new run
+- Counts live in run-scoped `CapabilityState`, so compaction doesn't reset them. Each new run
   starts at zero, including one resumed after an approval round outside the run, so with approval
   rounds the budget is per round, not per task.
-- Emits a `tool call refused` span (`tool_budgets.reason`, `tool_budgets.tool_name`).
+- A call a tool makes through `ctx.tool_manager` (Tool Bridge, sub-agents) inside a durable unit that runs
+  in the run's process, such as a Prefect task, counts against the run's budgets; a replay that returns
+  that unit's recorded result skips the nested call and its charge. A later direct call sharing the
+  budget may then run instead of being refused. For the same refusals on replay under Temporal,
+  DBOS, or Prefect, reserve the budget for tools the model calls directly.
+- Emits a `tool call refused` span (`pydantic_ai.tool_budgets.reason`, `gen_ai.tool.name`, `gen_ai.tool.call.id`).
 
 ## ReportToolErrors
 
@@ -965,7 +1083,8 @@ print([part.content for part in parts if isinstance(part, ToolReturnPart)])
 - Under Temporal, a failed tool activity reaches the workflow as `ActivityError` after its retry policy gives
   up; `ReportToolErrors` leaves it alone, so the run fails as without it.
 - `ModelRetry`, `ToolFailed`, `ApprovalRequired`, `CallDeferred`, `SkipToolExecution`, `RunCancelled` pass
-  through; `UsageLimitExceeded` and `UserError` still end the run, and so does a tool that exhausts its
+  through; `UsageLimitExceeded`, `UserError` and `WorkspaceUnavailableError` (a lost workspace) still end
+  the run, and so does a tool that exhausts its
   `retries` (`Coder` reports those instead). Output tools and argument validation aren't affected.
 - A `ToolGuardrail` `result_guard` screens the reported text. `on_tool_execute_error` hooks aren't called
   for a reported exception, in any order; narrow `exceptions` to leave a type to such a hook. Under `CodeMode`, a
@@ -1076,11 +1195,12 @@ agent = Agent('test', retries={'output': 3}, capabilities=[Goal(goal='Migrate th
   `verify` runs as the durable operation `verify` under Temporal, DBOS, and Prefect: a replay reuses
   its result; on Temporal a structured output arrives as JSON data (validate it, don't `isinstance`),
   `ctx.messages` is unavailable, and a verifier exception retries the activity instead of propagating.
-- Emits a `goal.verify` span (`goal.met`; `goal.description`/`goal.gap` with `trace_include_content`).
+- Emits a `goal.verify` span (`pydantic_ai.goal.met`; `pydantic_ai.goal.description`/`pydantic_ai.goal.gap` with
+  `trace_include_content`).
 
 ## RequireVerification
 
-When a run would end after an edit (a `FileSystem` `write_file`/`edit_file` call, matched by tool kind, or a
+When a run would end after an edit (a `FileSystem` `write_file`/`edit_file` call or an ACP editor `write_file` call, matched by tool kind, or a
 shell command matching `edit_commands`) and the latest run of every check since then (a shell command
 matching `verification_commands`) did not pass, adds an instruction telling the model to run its checks or
 explain the blocker. Up to `max_attempts=2` times per run; after that the run ends and emits a
@@ -1102,10 +1222,10 @@ agent = Agent('test', capabilities=[FileSystem(), Shell(), RequireVerification()
   `verification_commands` match (`cd pkg; pytest` counts, `pytest; echo done` does not). `|`, `||`,
   background `&`, command substitution, and `exit`/`exec`/`return` disqualify it; `2>&1` and quoted
   text are ignored. Pass/fail is read from `Shell`'s `[exit code: N]`/timeout/file-limit trailer, the `shell`
-  tool's `exit_code`, or ACP's `[exited with code N]`/`[terminated by signal S]` (other formats pass); a background or still-running command never counts and clears that
+  tool's `exit_code`, or ACP's `[exited with code N]`/`[terminated by signal S]` (other formats pass, unless `max_output_chars` cut the start of the text and kept under 200 characters, or a cap too small for the marker left a bare tail: that is no evidence); a background or still-running command never counts and clears that
   command's earlier result. A check that an edit in a parallel call of the same response overtook
-  records nothing. Results are keyed by command text, not working directory; probes (`--version`, `--help`,
-  `--collect-only`) are not checks; results are read inside `ToolOutputLimits`. `edit_commands` match outside quotes (defaults include formatters, `--fix`, `sed -i`,
+  records nothing. Results are keyed by command text, not working directory; probes (`--version`, a lone `-V`, `--help`,
+  `--collect-only`) and `--exit-zero` are not checks; results are read inside `ToolOutputLimits`. `edit_commands` match outside quotes (defaults include formatters, `--fix`, `sed -i`,
   `git checkout`/`stash`/..., `mv`/`cp`/`rm`, `sh -c`/`python -c`/`node -e`, and `>` except `->`, `>&`, `/dev/null`).
 - The redirect is a `VerificationRequiredPart` (an `InstructionCapabilityPart` from
   `pydantic_ai_harness.require_verification`, with `attempt`); find it by `isinstance`, never by text.
@@ -1113,8 +1233,8 @@ agent = Agent('test', capabilities=[FileSystem(), Shell(), RequireVerification()
   and shell edits of the turn from history (not check results). An answer to a redirect with no tool call ends the redirects
   and emits the event. Hooks run in workflow code under Temporal, DBOS, and Prefect. Skipped like
   `RefineOutput`: deferred or pending output, output from no model request, and `run_stream()`.
-- Emits `verification required` (`require_verification.attempt`) and `completion unverified`
-  (`require_verification.attempts`) spans.
+- Emits `verification required` (`pydantic_ai.require_verification.attempt`) and `completion unverified`
+  (`pydantic_ai.require_verification.attempts`) spans.
 
 ## WrapUpAtLimits
 
@@ -1166,9 +1286,10 @@ print(agent.run_sync('Research', usage_limits=UsageLimits(request_limit=2)).outp
 - List it after capabilities that spend from the run's usage before a request, so it sees what they spent.
 - For a sub-agent, give it its own `SubAgent.usage_limits`; sharing the parent's budget spends the parent's
   last request.
-- Compaction still runs on the final request; a summarizing strategy has no request left there, so wrap
-  it in `FallbackCompaction(fallback_on=(..., UsageLimitExceeded))`. Keeps per-run timing state (via `for_run`); under Temporal the time trigger replays the same, see the docs for DBOS and Prefect. Span: `run wrapped up`
-  (`wrap_up_at_limits.limit`).
+- Compaction still runs on the final request; there, `SummarizingCompaction` and `RelevanceCompaction`
+  decline an automatic compaction (any reason but `'manual'` or `'context_overflow'`) that would leave no request after it (`compaction.skipped='request_limit'`),
+  leaving the request to the next handler or uncompacted. Keeps per-run timing state in run-scoped `CapabilityState`; under Temporal the time trigger replays the same, see the docs for DBOS and Prefect. Span: `run wrapped up`
+  (`pydantic_ai.wrap_up_at_limits.limit`).
 
 ## See also
 

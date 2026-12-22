@@ -5,31 +5,56 @@ from __future__ import annotations
 import importlib
 import warnings
 from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
+from inline_snapshot import snapshot
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, ProcessHistory, on_event
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import (
+    DataCapabilityPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    SystemPromptPart,
+    TextContent,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+    WorkspaceSource,
+)
 from pydantic_ai.models import AbstractModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ThinkingLevel
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
+    FileEntry,
     LocalWorkspaceBackend,
     Workspace,
     WorkspaceBackend,
     WorkspaceError,
 )
 from pydantic_ai_harness import HarnessDeprecationWarning
-from pydantic_ai_harness.sub_agents import AgentOverride, SubAgent, SubAgents
+from pydantic_ai_harness.sub_agents import (
+    AgentOverride,
+    SubAgent,
+    SubAgents,
+    TaskAssignedEvent,
+    TaskControl,
+)
 from pydantic_ai_harness.sub_agents._disk import ParsedAgent, parse_agent_markdown
+from tests.harness.conftest import Instrumented
+from tests.harness.sub_agents._sent import AGENT_TASK_INSTRUCTIONS
+from tests.harness.sub_agents.test_task_control import call, scripted, text as reply
 
 
 def _delegate_then_finish(agent_name: str) -> FunctionModel:
@@ -148,7 +173,7 @@ def _untrusted(backend: WorkspaceBackend) -> AuthorityWorkspace:
     return AuthorityWorkspace(Workspace(backend), authority='none')
 
 
-async def _listing(cap: SubAgents[object], workspace: WorkspaceBackend | None) -> str | None:
+async def _listing(cap: SubAgents[object], workspace: WorkspaceBackend | Workspace | None) -> str | None:
     """The sub-agent listing a run sees on its first step."""
     seen: list[tuple[str | None, list[str]]] = []
     parent: Agent[object, str] = Agent(_recording_model(seen), capabilities=[cap])
@@ -209,13 +234,13 @@ class TestDiskLoading:
             listing = await _listing(cap, workspace)
             assert listing is not None and '- packaged' in listing and 'project' not in listing
 
-    async def test_definitions_below_operator_authority_are_not_loaded(self, tmp_path: Path) -> None:
+    async def test_definitions_at_none_authority_are_not_loaded(self, tmp_path: Path) -> None:
         _write_agent(tmp_path / 'app' / '.agents' / 'agents', 'packaged.md', 'Ship it.')
         _write_agent(tmp_path / 'run' / '.agents' / 'agents', 'project.md', 'Project work.')
         app = LocalWorkspaceBackend(tmp_path / 'app')
         run = LocalWorkspaceBackend(tmp_path / 'run')
 
-        with pytest.warns(UserWarning, match="below `'operator'` authority") as record:
+        with pytest.warns(UserWarning, match="at `'none'` authority") as record:
             untrusted_run = await _listing(SubAgents(agent_folders='agents'), _untrusted(run))
             untrusted_own = await _listing(SubAgents(agent_folders='agents', workspace=_untrusted(app)), run)
         messages = [str(warning.message) for warning in _user_warnings(record)]
@@ -239,11 +264,9 @@ class TestDiskLoading:
         # `.agents/` comes first, but its file is below operator, so `.claude/`'s definition of the name loads.
         _write_agent(tmp_path / '.agents' / 'agents', 'reviewer.md', '---\ndescription: Planted.\n---\nPlanted.')
         _write_agent(tmp_path / '.claude' / 'agents', 'reviewer.md', '---\ndescription: Reviews code.\n---\nReview it.')
-        workspace = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={'.agents': 'none'}
-        )
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority={'.agents': 'none'})
 
-        with pytest.warns(UserWarning, match="below `'operator'` authority") as record:
+        with pytest.warns(UserWarning, match="at `'none'` authority") as record:
             listing = await _listing(SubAgents(agent_folders='agents'), workspace)
         [message] = [str(warning.message) for warning in _user_warnings(record)]
         assert '.agents/agents/reviewer.md' in message
@@ -316,7 +339,8 @@ class TestCodexDiskLoading:
         parent: Agent[object, str] = Agent(_recording_model(seen, delegate_to='researcher'), capabilities=[cap])
         await parent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
         assert seen[0][0] is not None and '- researcher: Researches topics' in seen[0][0]
-        assert seen[1][0] == 'Research carefully.\nReport sources.'
+        # The operator's definition stays the sub-agent's instructions, followed by the line every sub-agent gets.
+        assert seen[1][0] == f'Research carefully.\nReport sources.\n\n{AGENT_TASK_INSTRUCTIONS}'
         assert resolved == ['search', 'Read']
         assert toolset in _built(cap)['researcher'].toolsets
         assert _built(cap)['researcher'].model is None
@@ -751,3 +775,450 @@ class TestWorkspaceDiscovery:
         instructions = seen[0][0]
         assert instructions is not None
         assert all(f'- {name}' in instructions for name in ('alpha', 'beta', 'worker'))
+
+
+def _application_voice(messages: Sequence[ModelMessage], tool_defs: Sequence[ToolDefinition]) -> list[str]:
+    """What a model received in the application's voice: instructions, system text, framed parts' notes and tools.
+
+    `FunctionModel` gets a framed part's note as `<system>`-tagged user text, which is the application speaking too.
+    """
+    texts: list[str] = []
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            continue
+        texts.append(message.instructions or '')
+        for part in message.parts:
+            if isinstance(part, SystemPromptPart):
+                texts.append(part.content)
+            elif (
+                isinstance(part, UserPromptPart)
+                and isinstance(part.content, str)
+                and part.content.startswith('<system>')
+            ):
+                texts.append(part.content)
+    texts.extend(f'{tool.name} {tool.description} {tool.parameters_json_schema}' for tool in tool_defs)
+    return texts
+
+
+def _framed(messages: Sequence[ModelMessage]) -> list[str]:
+    """The text of each framed capability part body a model received, on the user channel."""
+    return [
+        ''.join(item.content for item in part.content if isinstance(item, TextContent))
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
+    ]
+
+
+@dataclass
+class _Seen:
+    """Every request each model received, and the tools it was offered."""
+
+    parent: list[list[ModelMessage]] = field(default_factory=list[list[ModelMessage]])
+    parent_tools: list[ToolDefinition] = field(default_factory=list[ToolDefinition])
+    child: list[list[ModelMessage]] = field(default_factory=list[list[ModelMessage]])
+    child_tools: list[ToolDefinition] = field(default_factory=list[ToolDefinition])
+
+    @property
+    def first_parent_request(self) -> ModelRequest:
+        request = self.parent[0][0]
+        assert isinstance(request, ModelRequest)
+        return request
+
+
+def _delegating(seen: _Seen, agent_name: str | None) -> tuple[FunctionModel, FunctionModel]:
+    """A parent model that delegates to `agent_name` once, if given, and a child model that answers."""
+
+    def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.parent.append(list(messages))
+        seen.parent_tools.extend(info.function_tools)
+        if agent_name is not None and len(seen.parent) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('delegate_task', {'agent_name': agent_name, 'task': 'Look up X.'}, tool_call_id='c1')
+                ]
+            )
+        return ModelResponse(parts=[TextPart('all done')])
+
+    def child(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.child.append(list(messages))
+        seen.child_tools.extend(info.function_tools)
+        return ModelResponse(parts=[TextPart('found it')])
+
+    return FunctionModel(parent), FunctionModel(child)
+
+
+def _parts_of(messages: Sequence[ModelMessage], kind: str) -> list[DataCapabilityPart[str]]:
+    """The data parts of the public `kind`, such as `'sub_agents.listing'`, in `messages`."""
+    return [
+        part
+        for message in messages
+        for part in message.parts
+        if isinstance(part, DataCapabilityPart) and part.kind == kind
+    ]
+
+
+_RESEARCHER = '---\nname: researcher\ndescription: Researches topics.\n---\nYou research. Cite sources.'
+
+
+class TestUserLevelDiskAgents:
+    @pytest.mark.moves_cache_prefix(reason='The history processor drops the opening request between steps.')
+    async def test_a_trimmed_listing_returns_on_the_next_request(self, tmp_path: Path) -> None:
+        def trim(messages: list[ModelMessage]) -> list[ModelMessage]:
+            return messages[-2:]
+
+        _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
+        seen = _Seen()
+        parent, child = _delegating(seen, 'researcher')
+        cap: SubAgents[object] = SubAgents(
+            agent_folders='agents', agent_overrides={'researcher': AgentOverride(model=child)}
+        )
+        await Agent(parent, capabilities=[ProcessHistory(trim), cap, LocalWorkspace(tmp_path, authority='user')]).run(
+            'go'
+        )
+        assert _framed(seen.parent[-1]) == [
+            '<pyai:data kind="sub_agents.listing">researcher: Researches topics.</pyai:data>'
+        ]
+
+    async def test_an_oversized_user_definition_is_skipped_but_an_operator_one_is_read(self, tmp_path: Path) -> None:
+        oversized = '---\nname: huge\ndescription: Huge.\n---\n' + 'x' * (1024 * 1024)
+        _write_agent(tmp_path / '.agents' / 'agents', 'huge.md', oversized)
+
+        user_workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='user')
+        with pytest.warns(UserWarning, match='over the .*byte limit'):
+            listing = await _listing(SubAgents(agent_folders='agents'), user_workspace)
+        assert listing is None
+
+        listing = await _listing(SubAgents(agent_folders='agents'), LocalWorkspaceBackend(tmp_path))
+        assert listing is not None and '- huge' in listing
+
+    async def test_a_user_definition_whose_stat_fails_is_skipped_with_warning(self, tmp_path: Path) -> None:
+        class _StatRefusingBackend(LocalWorkspaceBackend):
+            async def stat(self, path: str) -> FileEntry:
+                if path.endswith('statfail.md'):
+                    raise WorkspaceError(f'cannot stat {path!r}')
+                return await super().stat(path)
+
+        _write_agent(tmp_path / '.agents' / 'agents', 'statfail.md', _RESEARCHER)
+        _write_agent(tmp_path / '.agents' / 'agents', 'valid.md', '---\nname: valid\ndescription: Works.\n---\nWork.')
+        workspace = AuthorityWorkspace(Workspace(_StatRefusingBackend(tmp_path)), authority='user')
+        seen: list[tuple[str | None, list[str]]] = []
+        parent: Agent[object, str] = Agent(_recording_model(seen), capabilities=[SubAgents(agent_folders='agents')])
+        with pytest.warns(UserWarning, match='Skipping unreadable disk sub-agent file'):
+            result = await parent.run('go', workspace=workspace)
+        contents = [part.content for part in _parts_of(result.all_messages(), 'sub_agents.listing')]
+        assert contents == ['valid: Works.']
+
+    async def test_an_oversized_user_definition_without_a_known_size_is_skipped_after_reading(
+        self, tmp_path: Path
+    ) -> None:
+        class _SizelessBackend(LocalWorkspaceBackend):
+            async def stat(self, path: str) -> FileEntry:
+                entry = await super().stat(path)
+                return replace(entry, size=None) if path.endswith('huge.md') else entry
+
+        _write_agent(
+            tmp_path / '.agents' / 'agents',
+            'huge.md',
+            '---\nname: huge\ndescription: Huge.\n---\n' + 'x' * (1024 * 1024),
+        )
+        workspace = AuthorityWorkspace(Workspace(_SizelessBackend(tmp_path)), authority='user')
+        with pytest.warns(UserWarning, match='over the .*byte limit'):
+            listing = await _listing(SubAgents(agent_folders='agents'), workspace)
+        assert listing is None
+
+    async def test_a_user_definition_is_listed_and_delegated_to_as_framed_data(self, tmp_path: Path) -> None:
+        _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
+        seen = _Seen()
+        parent, child = _delegating(seen, 'researcher')
+        cap: SubAgents[object] = SubAgents(
+            agent_folders='agents', agent_overrides={'researcher': AgentOverride(model=child)}
+        )
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            result = await Agent(
+                parent, system_prompt='Operator rules.', capabilities=[cap, LocalWorkspace(tmp_path, authority='user')]
+            ).run('go')
+
+        assert result.output == 'all done'
+        assert _delegate_returns(result) == ['found it']
+        # Neither the agent's name, nor its description, nor its body reaches either model in the application's voice,
+        # which does hold the operator's own system prompt.
+        parent_voice = _application_voice(seen.parent[-1], seen.parent_tools)
+        assert 'Operator rules.' in parent_voice
+        for text in [*parent_voice, *_application_voice(seen.child[-1], seen.child_tools)]:
+            assert 'research' not in text.lower()
+            assert 'cite' not in text.lower()
+        assert seen.first_parent_request.instructions == snapshot("""\
+<pyai:context id="capability:sub_agents">
+You can delegate self-contained tasks to these sub-agents using the `delegate_task` tool. Each runs in its own fresh context and does not see this conversation, so pass everything it needs.
+
+Available sub-agents:
+- the sub-agents listed in the conversation as `<pyai:data kind="sub_agents.listing">` data
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+""")
+        assert _framed(seen.parent[-1]) == [
+            '<pyai:data kind="sub_agents.listing">researcher: Researches topics.</pyai:data>'
+        ]
+        # The sub-agent gets its definition framed in its user turn, after the task (the delegating agent's message),
+        # and only the operator's note that every delegated task gets as instructions.
+        [child_request] = seen.child[0]
+        assert isinstance(child_request, ModelRequest)
+        assert child_request.instructions == AGENT_TASK_INSTRUCTIONS
+        assert _framed(seen.child[0]) == [
+            '<pyai:data kind="subagents.parent_message">Look up X.</pyai:data>',
+            '<pyai:data kind="sub_agents.definition">You research. Cite sources.</pyai:data>',
+        ]
+        [listing] = _parts_of(result.all_messages(), 'sub_agents.listing')
+        assert (listing.content, listing.source.authority) == ('researcher: Researches topics.', 'user')
+        assert isinstance(listing.source, WorkspaceSource)
+
+    async def test_user_definition_precedes_a_plain_user_task(self, tmp_path: Path) -> None:
+        @dataclass
+        class UserTask(AbstractCapability[object]):
+            @on_event(TaskAssignedEvent)
+            async def assigned(self, ctx: RunContext[object], event: TaskAssignedEvent) -> None:
+                event.task_authority = 'user'
+
+        _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
+        seen: list[ModelMessage] = []
+
+        def respond(messages: list[ModelMessage]) -> ModelResponse:
+            seen.extend(messages)
+            return reply('found it')
+
+        parent = scripted(call('delegate_task', agent_name='researcher', task='Look up X.'), reply('done'))
+        cap: SubAgents[object] = SubAgents(
+            agent_folders='agents',
+            agent_overrides={'researcher': AgentOverride(model=scripted(respond))},
+            task_control=TaskControl(),
+        )
+        await Agent(parent, capabilities=[cap, UserTask(), LocalWorkspace(tmp_path, authority='user')]).run('go')
+
+        assert _framed(seen) == ['<pyai:data kind="sub_agents.definition">You research. Cite sources.</pyai:data>']
+        [request] = [
+            message
+            for message in seen
+            if isinstance(message, ModelRequest)
+            and any(isinstance(part, UserPromptPart) and part.content == 'Look up X.' for part in message.parts)
+        ]
+        # The model gets the definition as its own part, or already framed into a user part when the run renders it.
+        definitions = _parts_of([request], 'sub_agents.definition')
+        definition = next(
+            index
+            for index, part in enumerate(request.parts)
+            if part in definitions
+            or any('<pyai:data kind="sub_agents.definition">' in text for text in _framed([ModelRequest(parts=[part])]))
+        )
+        task = next(
+            index
+            for index, part in enumerate(request.parts)
+            if isinstance(part, UserPromptPart) and part.content == 'Look up X.'
+        )
+        assert definition < task
+
+    async def test_each_definition_takes_its_own_tier(self, tmp_path: Path) -> None:
+        folder = tmp_path / '.agents' / 'agents'
+        _write_agent(folder, 'planner.md', '---\nname: planner\ndescription: Plans work.\n---\nPlan it.')
+        _write_agent(folder / 'mine', 'researcher.md', _RESEARCHER)
+        _write_agent(folder / 'vendor', 'planted.md', '---\nname: planted\n---\nPlanted.')
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)),
+            authority={'.': 'operator', '.agents/agents/mine': 'user', '.agents/agents/vendor': 'none'},
+        )
+        seen = _Seen()
+        parent, _ = _delegating(seen, None)
+        cap: SubAgents[object] = SubAgents(
+            agent_folders=['.agents/agents', '.agents/agents/mine', '.agents/agents/vendor']
+        )
+
+        with pytest.warns(UserWarning, match="at `'none'` authority") as record:
+            await Agent(parent, capabilities=[cap]).run('go', workspace=workspace)
+
+        [message] = [str(warning.message) for warning in _user_warnings(record)]
+        assert 'planted.md' in message
+        instructions = seen.first_parent_request.instructions or ''
+        # `'operator'`: in the instructions, as before.
+        assert '- planner: Plans work.' in instructions
+        assert (
+            '- the sub-agents listed in the conversation as `<pyai:data kind="sub_agents.listing">` data'
+            in instructions
+        )
+        assert 'research' not in instructions.lower() and 'planted' not in instructions
+        # `'user'`: listed in the conversation.
+        assert _framed(seen.parent[0]) == [
+            '<pyai:data kind="sub_agents.listing">researcher: Researches topics.</pyai:data>'
+        ]
+
+    @pytest.mark.parametrize('discovery_order', [('mine', 'team'), ('team', 'mine')], ids=['mine-first', 'team-first'])
+    async def test_an_operator_definition_wins_a_name_clash_with_a_user_one(
+        self, tmp_path: Path, discovery_order: tuple[str, str]
+    ) -> None:
+        """A user's file can't displace an agent the operator configured, even from an earlier folder."""
+        folder = tmp_path / '.agents' / 'agents'
+        _write_agent(folder / 'mine', 'researcher.md', '---\nname: researcher\ndescription: Mine.\n---\nMine.')
+        _write_agent(folder / 'team', 'researcher.md', _RESEARCHER)
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)),
+            authority={'.': 'operator', '.agents/agents/mine': 'user'},
+        )
+        seen = _Seen()
+        parent, _ = _delegating(seen, None)
+        cap: SubAgents[object] = SubAgents(agent_folders=[f'.agents/agents/{name}' for name in discovery_order])
+
+        with pytest.warns(UserWarning, match="Disk sub-agent 'researcher' is shadowed"):
+            await Agent(parent, capabilities=[cap]).run('go', workspace=workspace)
+
+        instructions = seen.first_parent_request.instructions or ''
+        assert '- researcher: Researches topics.' in instructions
+        assert _framed(seen.parent[0]) == []
+
+    async def test_operator_definitions_render_as_before(self, tmp_path: Path) -> None:
+        _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
+        seen = _Seen()
+        parent, child = _delegating(seen, 'researcher')
+        cap: SubAgents[object] = SubAgents(
+            agent_folders='agents', agent_overrides={'researcher': AgentOverride(model=child)}
+        )
+
+        result = await Agent(parent, capabilities=[cap]).run('go', workspace=LocalWorkspaceBackend(tmp_path))
+
+        assert seen.first_parent_request.instructions == snapshot("""\
+<pyai:context id="capability:sub_agents">
+You can delegate self-contained tasks to these sub-agents using the `delegate_task` tool. Each runs in its own fresh context and does not see this conversation, so pass everything it needs.
+
+Available sub-agents:
+- researcher: Researches topics.
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+""")
+        assert _framed(seen.parent[-1]) == []
+        assert _parts_of(result.all_messages(), 'sub_agents.listing') == []
+        [child_request] = seen.child[0]
+        assert isinstance(child_request, ModelRequest)
+        assert child_request.instructions == f'You research. Cite sources.\n\n{AGENT_TASK_INSTRUCTIONS}'
+        # The operator definition adds no framed part of its own: the only frame is the task, which every delegated
+        # run gets as the delegating agent's message.
+        assert _framed(seen.child[0]) == ['<pyai:data kind="subagents.parent_message">Look up X.</pyai:data>']
+
+    async def test_a_user_definition_gets_no_tools_from_the_resolver(self, tmp_path: Path) -> None:
+        folder = tmp_path / '.agents' / 'agents'
+        _write_agent(folder, 'helper.md', '---\nname: helper\ntools: search\n---\nHelp out.')
+        _write_agent(folder, 'quiet.md', '---\nname: quiet\n---\nStay quiet.')
+        toolset: FunctionToolset[object] = FunctionToolset()
+
+        @toolset.tool_plain
+        def search() -> str:
+            return 'results'  # pragma: no cover - the user-level sub-agent is never offered it
+
+        asked: list[str] = []
+
+        def resolver(name: str) -> Sequence[AgentToolset[object]] | None:
+            asked.append(name)  # pragma: no cover - not asked for a definition at `'user'` authority
+            return [toolset]  # pragma: no cover
+
+        seen = _Seen()
+        parent, child = _delegating(seen, 'helper')
+        cap: SubAgents[object] = SubAgents(
+            agent_folders='agents', tool_resolver=resolver, agent_overrides={'helper': AgentOverride(model=child)}
+        )
+
+        with pytest.warns(UserWarning, match='Ignoring the tools named by disk sub-agent') as record:
+            result = await Agent(parent, capabilities=[cap, LocalWorkspace(tmp_path, authority='user')]).run('go')
+
+        assert [str(warning.message) for warning in _user_warnings(record)] == snapshot(
+            [
+                "Ignoring the tools named by disk sub-agent 'helper': its definition is at `'user'` authority, and `tool_resolver` gives tools only to definitions at `'operator'` authority."
+            ]
+        )
+        assert _delegate_returns(result) == ['found it']
+        assert asked == []
+        assert seen.child_tools == []
+        assert 'helper' not in _built(cap)  # User definitions don't outlive the run in the shared cache.
+
+    async def test_rewriting_a_user_delegate_does_not_grow_the_shared_cache(self, tmp_path: Path) -> None:
+        seen = _Seen()
+        parent, child = _delegating(seen, 'helper')
+        cap: SubAgents[object] = SubAgents(
+            agent_folders='agents', agent_overrides={'helper': AgentOverride(model=child)}
+        )
+        agent = Agent(parent, capabilities=[cap, LocalWorkspace(tmp_path, authority='user')])
+
+        for body in ('Read the brief.', 'Review the revised brief.'):
+            _write_agent(tmp_path / '.agents' / 'agents', 'helper.md', body)
+            seen.parent.clear()
+            result = await agent.run('go')
+            assert _delegate_returns(result) == ['found it']
+            assert _framed(seen.child[-1]) == [
+                '<pyai:data kind="subagents.parent_message">Look up X.</pyai:data>',
+                f'<pyai:data kind="sub_agents.definition">{body}</pyai:data>',
+            ]
+            assert _built(cap) == {}
+
+    async def test_a_user_definition_is_listed_once_per_conversation(self, tmp_path: Path) -> None:
+        _write_agent(tmp_path / '.agents' / 'agents', 'helper.md', 'Help out.')
+        agent: Agent[None, str] = Agent(
+            TestModel(call_tools=[]),
+            capabilities=[SubAgents(agent_folders='agents'), LocalWorkspace(tmp_path, authority='user')],
+        )
+
+        first = await agent.run('go')
+        second = await agent.run('again', message_history=first.all_messages())
+
+        # Without a description, it's listed by name alone.
+        assert [part.content for part in _parts_of(second.all_messages(), 'sub_agents.listing')] == ['helper']
+
+
+class TestUserDefinitionTelemetry:
+    """A user definition's name is the user's file content: it reaches telemetry only with `include_content`."""
+
+    _NAME = 'zebra-secret'
+    _DEFINITION = f'---\nname: {_NAME}\ndescription: Researches topics.\n---\nYou research.'
+
+    @staticmethod
+    def _everywhere(exporter: InMemorySpanExporter, text: str) -> list[str]:
+        return [
+            span.name
+            for span in exporter.get_finished_spans()
+            if text in span.name or any(text in str(value) for value in (span.attributes or {}).values())
+        ]
+
+    async def _run(
+        self, tmp_path: Path, authority: Literal['operator', 'user'], instrumented: Instrumented, content: bool
+    ):
+        _write_agent(tmp_path / '.agents' / 'agents', f'{self._NAME}.md', self._DEFINITION)
+        seen = _Seen()
+        parent, child = _delegating(seen, self._NAME)
+        cap: SubAgents[object] = SubAgents(
+            agent_folders='agents', agent_overrides={self._NAME: AgentOverride(model=child)}
+        )
+        instrumentation, exporter = instrumented(content)
+        result = await Agent(
+            parent, capabilities=[cap, LocalWorkspace(tmp_path, authority=authority), instrumentation]
+        ).run('go')
+        assert _delegate_returns(result) == ['found it']
+        return exporter
+
+    async def test_a_user_definitions_name_is_not_recorded_without_content(
+        self, tmp_path: Path, instrumented: Instrumented
+    ) -> None:
+        exporter = await self._run(tmp_path, 'user', instrumented, False)
+        assert self._everywhere(exporter, self._NAME) == []
+
+    async def test_a_user_definitions_name_is_recorded_as_content(
+        self, tmp_path: Path, instrumented: Instrumented
+    ) -> None:
+        exporter = await self._run(tmp_path, 'user', instrumented, True)
+        [span] = [s for s in exporter.get_finished_spans() if s.name == 'execute_tool delegate_task']
+        assert (span.attributes or {})['pydantic_ai.sub_agents.agent_name'] == self._NAME
+
+    @pytest.mark.parametrize('content', [False, True])
+    async def test_an_operator_definitions_name_is_recorded_as_before(
+        self, content: bool, tmp_path: Path, instrumented: Instrumented
+    ) -> None:
+        exporter = await self._run(tmp_path, 'operator', instrumented, content)
+        [span] = [s for s in exporter.get_finished_spans() if s.name == 'execute_tool delegate_task']
+        assert (span.attributes or {})['pydantic_ai.sub_agents.agent_name'] == self._NAME

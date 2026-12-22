@@ -27,25 +27,25 @@ from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.textinput import TextInput, TextInputResult
 
 from pydantic_ai import Agent
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UserError
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.cli.self_update import Installed, Updates, latest
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import Settings, UpdateChannel
-from pydantic_ai_pax.config.api_keys import delete_key, prompt_api_key, rename_key, save_key
+from pydantic_ai_pax.config.api_keys import delete_key, prompt_api_key, rename_key, save_key  # pyright: ignore[reportDeprecated]
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.plugins import PluginError, PluginSettingsError
 from pydantic_ai_pax.plugins.keys import choose_key
-from pydantic_ai_pax.plugins.loader import PluginError, PluginSettingsError
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.ui import telemetry
-from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, FieldRow, Runners, run_flow
+from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, FieldRow, Runners, run_flow_async
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker, worker_stopping
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
-from tests.pax.dialog_script import Answer, Back, Pick, ScriptedDialogs, Type
+from tests.pax.dialog_script import Answer, Back, Pick, ScriptedDialogs, Type, script_command_dialogs
 from tests.pax.test_plugin_loader import Harness
 
 Recorded = tuple[str, dict[str, object]]
@@ -151,24 +151,31 @@ async def test_a_command_its_menu_and_the_fields_it_changes_nest(exporter: InMem
     runners = scripted(['color', 'note', None], ['blue'], ['my private note'])
 
     async def paint(args: list[str]) -> str:
-        return '\n'.join(await run_worker(lambda: run_flow(FieldMenu(source), runners)))
+        return '\n'.join(await run_flow_async(FieldMenu(source), runners))
 
     commands = Commands()
     commands.register(Command(name='paint', description='Paint', handler=paint))
     assert await commands.execute_async('/paint the fence') == 'Saved color.\nSaved note.'
-    menu = 'tests.pax.test_ui_telemetry:test_a_command_its_menu_and_the_fields_it_changes_nest.paint'
+    step, edit = 'ui.menus.field_menu:_next_step', 'ui.menus.field_menu:_edit'
+    picked = (f'menu {step}', {'menu': step, 'result': 'tuple'})
+    edited = (f'menu {edit}', {'menu': edit, 'result': 'str'})
     assert recorded(exporter) == [
+        picked,
         ('Paint field color set', {'menu': 'Paint', 'field': 'color', 'choice': 'blue'}),
+        edited,
+        picked,
         ('Paint field note set', {'menu': 'Paint', 'field': 'note'}),
-        (f'menu {menu}', {'menu': menu, 'result': 'list'}),
+        edited,
+        (f'menu {step}', {'menu': step, 'result': 'NoneType'}),
         ('command /paint', {'command': 'paint', 'arguments': 2}),
     ]
-    color, note, opened, command = exporter.get_finished_spans()
-    assert all(span.parent is not None for span in (color, note, opened))
-    assert color.parent == note.parent == opened.context
-    assert opened.parent == command.context
+    *widgets, command = exporter.get_finished_spans()
+    _, color, color_edit, _, note, note_edit, _ = widgets
+    assert color.parent == color_edit.context and note.parent == note_edit.context
+    menus = [span for span in widgets if span not in (color, note)]
+    assert all(span.parent == command.context for span in menus)
     assert all(
-        span.instrumentation_scope and span.instrumentation_scope.name == 'clai2'
+        span.instrumentation_scope and span.instrumentation_scope.name == 'pax'
         for span in exporter.get_finished_spans()
     )
     assert all('logfire.tags' not in attributes(span) for span in exporter.get_finished_spans())
@@ -225,8 +232,8 @@ async def test_a_menu_its_owner_cancels_says_so(exporter: InMemorySpanExporter) 
 
 
 def test_operation_names_are_where_the_menu_was_written() -> None:
-    assert telemetry.operation_name(run_flow) == 'ui.menus.field_menu:run_flow'
-    assert telemetry.operation_name(partial(partial(run_flow))) == 'ui.menus.field_menu:run_flow'
+    assert telemetry.operation_name(run_flow_async) == 'ui.menus.field_menu:run_flow_async'
+    assert telemetry.operation_name(partial(partial(run_flow_async))) == 'ui.menus.field_menu:run_flow_async'
     assert telemetry.operation_name(FieldMenu.build) == 'ui.menus.field_menu:FieldMenu.build'
     assert telemetry.operation_name(Paint()) == 'tests.pax.test_ui_telemetry:Paint'
     assert telemetry.operation_name(len) == 'builtins:len'
@@ -412,7 +419,7 @@ def test_handled_errors_do_not_need_ui_events(exporter: InMemorySpanExporter, tm
 
 
 async def test_settings_and_keys_record_names_not_secrets(
-    exporter: InMemorySpanExporter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    exporter: InMemorySpanExporter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store: SettingsStore
 ) -> None:
     context = CommandContext(
         settings=Settings(),
@@ -425,20 +432,17 @@ async def test_settings_and_keys_record_names_not_secrets(
     context.set_setting(['display.spinner', 'sk-pasted-secret'])
     save_key(name='OPENAI_API_KEY', value='first-secret')
     save_key(name='OPENAI_API_KEY', value='second-secret')
-    rename_key(name='OPENAI_API_KEY', new_name='RENAMED')
+    rename_key(name='OPENAI_API_KEY', new_name='RENAMED', store=store)
     delete_key(name='RENAMED')
 
-    class Typed:
-        def __init__(self, value: str | None) -> None:
-            self.value = value
-
+    class Unused:
         async def prompt_async(self, label: str, /, *, is_password: bool = False) -> str:
-            if self.value is None:
-                raise EOFError
-            return self.value
+            raise NotImplementedError
 
-    assert await prompt_api_key(prompt=Typed('third-secret'), label='API key value') == 'third-secret'
-    assert await prompt_api_key(prompt=Typed(None), label='API key value') is None
+    script_command_dialogs(monkeypatch, [Type(text='third-secret'), Back()])
+    with pytest.warns(PydanticAIDeprecationWarning, match=r'`prompt_api_key` is deprecated, use `choose_key`'):
+        assert await prompt_api_key(prompt=Unused(), label='API key value') == 'third-secret'  # pyright: ignore[reportDeprecated]
+        assert await prompt_api_key(prompt=Unused(), label='API key value') is None  # pyright: ignore[reportDeprecated]
     assert recorded(exporter) == [
         ('setting display.thinking changed', {'setting': 'display.thinking', 'value': False}),
         ('setting sessions.naming_model changed', {'setting': 'sessions.naming_model', 'value': 'null'}),

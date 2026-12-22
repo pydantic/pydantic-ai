@@ -10,6 +10,9 @@ from pathlib import Path
 def describe(factory: str, path: Path | None) -> str:
     """The first paragraph of the factory class's docstring, else the module's; empty when there is none.
 
+    A module-only factory falls back to the one public `Plugin` subclass the module defines, so a drop-in file
+    with only a class docstring still has a description.
+
     `factory` and `path` are a declaration's: `module:Class`, and the drop-in file if it is one. The source
     is parsed, never imported, so an off or unapproved plugin runs no code to describe itself. A parse is
     cached until the file changes, as `/plugins` is listed on every web UI refresh.
@@ -31,10 +34,43 @@ def _docstring(source: Path, mtime_ns: int, size: int, attr: str) -> str:
         tree = ast.parse(source.read_bytes())
     except (OSError, SyntaxError, ValueError):
         return ''
-    owner = next((node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == attr), None)
-    doc = (ast.get_docstring(owner) if owner else None) or ast.get_docstring(tree) or ''
-    text = ' '.join(doc.split('\n\n')[0].split()).replace('`', '')
+    if attr:
+        owner = next((node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == attr), None)
+        doc = (ast.get_docstring(owner) if owner else None) or ast.get_docstring(tree)
+    else:
+        plugins = [node for node in _plugin_classes(tree) if not node.name.startswith('_')]
+        doc = ast.get_docstring(tree) or (ast.get_docstring(plugins[0]) if len(plugins) == 1 else None)
+    text = ' '.join((doc or '').split('\n\n')[0].split()).replace('`', '')
     return ''.join(char for char in text if char.isprintable())
+
+
+def _plugin_classes(tree: ast.Module) -> list[ast.ClassDef]:
+    """The classes `tree` defines that subclass `Plugin`, directly, under an alias, or through one of its own.
+
+    A subclass of an imported `Plugin` subclass isn't recognised, so such a module-only plugin shows no description.
+    """
+    names = {'Plugin'} | {
+        alias.asname
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+        if alias.name == 'Plugin' and alias.asname
+    }
+    found: list[ast.ClassDef] = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and any(_base_name(base) in names for base in node.bases):
+            names.add(node.name)
+            found.append(node)
+    return found
+
+
+def _base_name(base: ast.expr) -> str | None:
+    """The name a base class is spelled with: `Plugin` for `Plugin`, `Plugin[Settings]` and `plugins.Plugin`."""
+    if isinstance(base, ast.Subscript):
+        base = base.value
+    if isinstance(base, ast.Attribute):
+        return base.attr
+    return base.id if isinstance(base, ast.Name) else None
 
 
 def _source(module: str) -> Path | None:

@@ -1,12 +1,11 @@
-import { useCallback, useContext, useEffect, useId, useRef, useState } from 'react'
-import { SessionContext, type MenuTarget, type SessionApi } from '../api'
+import { useEffect, useId, useState } from 'react'
+import type { MenuTarget, SessionApi } from '../api'
+import { useMenu, useSavedFlash } from '../hooks'
+import { SettingRowLayout, ToggleSwitch } from './FormControls'
 import type { MenuEdited, MenuField, MenuInfo } from '../protocol'
 import { Draft } from './SettingsForm'
-import { CheckIcon, ChevronIcon } from './icons'
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
+import { ChevronIcon } from './icons'
+import { errorMessage } from '../format'
 
 const NOT_SET = '(not set)'
 const OTHER = '\u0000other'
@@ -50,55 +49,27 @@ export function MenuForm({
   onError: (message: string) => void
   onNotice: (text: string) => void
 }) {
-  const [menu, setMenu] = useState<MenuInfo | null>(null)
-  // Why the rows could not load, shown in their place: a menu that never loads must not say it is loading.
-  const [failed, setFailed] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
-  const [saved, setSaved] = useState<string | null>(null)
+  const [saved, flash] = useSavedFlash()
   const [errors, setErrors] = useState<Record<string, string>>({})
   // `null` until the rows first load, when `opened` picks the row to show open.
   const [open, setOpen] = useState<string | null>(null)
-  const request = useRef(0)
-  const path = target.path?.join('\u0000')
-
-  // A command's menu acts on the shown session, so `/model` picks its model, not another session's.
-  const session = useContext(SessionContext)
-  // The session shown now: an edit answered after a switch must not show the last session's rows.
-  const shown = useRef(session)
-  shown.current = session
-
-  const load = useCallback(async () => {
-    const id = ++request.current
-    try {
-      const found = await session.menu(target)
-      if (id !== request.current) return
-      setMenu(found)
-      setFailed(null)
-      const first = opened?.(found)
-      setOpen((current) => current ?? found.fields.find((field) => field.menu && field.key === first)?.key ?? '')
-    } catch (error) {
-      if (id !== request.current) return
-      setFailed(message(error))
-      onError(message(error))
-    }
-    // A fresh target each render names the same menu.
-  }, [session, target.kind, target.name, path, onError])
+  const { session, menu, failed, load, apply } = useMenu(target, onError, (found) => {
+    const first = opened?.(found)
+    setOpen((current) => current ?? found.fields.find((field) => field.menu && field.key === first)?.key ?? '')
+  })
 
   useEffect(() => {
     void load()
   }, [load, version])
 
   const edited = (key: string, result: MenuEdited, owner: SessionApi) => {
-    if (owner === shown.current) {
-      ++request.current
-      setMenu(result.menu)
-    }
+    apply(result, owner)
     setErrors((current) => Object.fromEntries(Object.entries(current).filter(([name]) => name !== key)))
     const text = result.messages.filter(Boolean).join('\n')
     // An action the user backed out of says nothing, and saved nothing.
     if (!text) return
-    setSaved(key)
-    window.setTimeout(() => setSaved((current) => (current === key ? null : current)), 1600)
+    flash(key)
     onNotice(text)
   }
 
@@ -109,8 +80,8 @@ export function MenuForm({
       edited(key, await edit(), owner)
     } catch (error) {
       // A value the menu rejects shows by its row; anything else, such as a failed sign-in, as a toast.
-      if (inline) setErrors((current) => ({ ...current, [key]: message(error) }))
-      else onError(message(error))
+      if (inline) setErrors((current) => ({ ...current, [key]: errorMessage(error) }))
+      else onError(errorMessage(error))
     } finally {
       setBusy(null)
     }
@@ -202,36 +173,21 @@ function MenuRow({
     named || isSwitch(field, named) || field.action || field.menu || (field.choices.length > 0 && !field.allow_custom)
   const titled = named && field.label === field.key
   return (
-    <div className={`setting ${inline ? 'inline' : ''} ${error ? 'invalid' : ''} ${open ? 'open' : ''}`}>
-      <div className="setting-info">
-        <div className="setting-head">
-          {/* An action's button says what it does, rather than taking the row's label as its name. */}
-          <label className="setting-label" htmlFor={field.action ? undefined : id}>
-            {titled ? sentence(field.key.split('.').pop() ?? field.key) : field.label}
-          </label>
-          {titled && <code className="setting-key">{field.key}</code>}
-          {state === 'saving' && <span className="setting-state">{field.action ? 'In progress…' : 'Saving…'}</span>}
-          {state === 'saved' && (
-            <span className="setting-state saved">
-              <CheckIcon size={12} /> Saved
-            </span>
-          )}
-          {resettable && (
-            <button
-              className="setting-reset"
-              disabled={disabled}
-              onClick={() => onSet(null)}
-              title={`Reset to ${label(field.default)}`}
-            >
-              Reset
-            </button>
-          )}
-        </div>
-        {field.description && <p className="setting-description">{field.description}</p>}
-        {field.note && <p className="setting-note">{field.note}</p>}
-      </div>
-      <div className="setting-control">
-        {field.menu ? (
+    <SettingRowLayout
+      // An action's button says what it does, rather than taking the row's label as its name.
+      htmlFor={field.action ? undefined : id}
+      label={titled ? sentence(field.key.split('.').pop() ?? field.key) : field.label}
+      settingKey={titled ? field.key : undefined}
+      description={field.description}
+      note={field.note}
+      state={state}
+      savingText={field.action ? 'In progress…' : 'Saving…'}
+      reset={resettable ? { to: label(field.default), disabled, onReset: () => onSet(null) } : undefined}
+      inline={Boolean(inline)}
+      open={open}
+      error={error}
+      control={
+        field.menu ? (
           <div className="setting-action">
             <span className="setting-current" title={field.value}>
               {field.value}
@@ -256,15 +212,11 @@ function MenuRow({
             onSet={onSet}
             onAction={onAction}
           />
-        )}
-      </div>
-      {error && (
-        <p className="setting-error" role="alert">
-          {error}
-        </p>
-      )}
+        )
+      }
+    >
       {children}
-    </div>
+    </SettingRowLayout>
   )
 }
 
@@ -300,18 +252,7 @@ function Control({
   }
   if (isSwitch(field, named)) {
     const on = field.value === 'true'
-    return (
-      <button
-        id={id}
-        className={`toggle ${on ? 'on' : ''}`}
-        role="switch"
-        aria-checked={on}
-        disabled={disabled}
-        onClick={() => onSet(on ? 'false' : 'true')}
-      >
-        <span />
-      </button>
-    )
+    return <ToggleSwitch id={id} on={on} disabled={disabled} onClick={() => onSet(on ? 'false' : 'true')} />
   }
   const listed = field.choices.some((choice) => choice.value === field.value)
   if (field.choices.length > 0 && !other) {

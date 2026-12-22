@@ -33,16 +33,14 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import base64
-import json
 import re
 import time
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterator, Generator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Generator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, assert_never, cast
 
-import httpx2
 from pydantic import BaseModel, ConfigDict
 from pydantic_core import to_json
 from typing_extensions import TypedDict
@@ -50,6 +48,8 @@ from typing_extensions import TypedDict
 try:
     import websockets
     from websockets.asyncio.client import ClientConnection
+
+    from . import _websocket
 except ImportError as _import_error:  # pragma: no cover
     raise ImportError(
         'Please install the `websockets` package to use the ElevenLabs realtime model, '
@@ -57,10 +57,9 @@ except ImportError as _import_error:  # pragma: no cover
         '`pip install "pydantic-ai-slim[elevenlabs-agents-realtime]"`'
     ) from _import_error
 
-from .. import _model_errors, _utils
-from .._http import legacy_httpx
+from .. import _utils
 from .._json_schema import JsonSchema, JsonSchemaTransformer
-from ..exceptions import ModelHTTPError, UserError
+from ..exceptions import UserError
 from ..messages import (
     AudioUrl,
     BinaryAudio,
@@ -103,6 +102,17 @@ from ._lifecycle import (
     ResponseEnded,
     StaleEvent,
 )
+from ._rest import (
+    RemoteClientTool,
+    deep_merge as _deep_merge,
+    http_status_error as _http_status_error,
+    loads_obj as _loads_obj,
+    map_rest_errors as _shared_map_rest_errors,
+    partition_workspace_tools as _partition_workspace_tools,
+    raise_for_status as _raise_for_status,
+    set_override as _set_override,
+    tool_mismatches as _shared_tool_mismatches,
+)
 from ._utils import (
     inject_trace_context,
     read_rejected_upgrade,
@@ -130,8 +140,6 @@ from .profiles import RealtimeModelProfile, RealtimeModelProfileSpec, merge_real
 from .settings import RealtimeModelSettings
 
 if TYPE_CHECKING:
-    import httpx
-
     from .._http import AsyncHTTPClient
     from ..providers.elevenlabs import ElevenLabsProvider
 
@@ -397,6 +405,7 @@ class _AgentToolConfig(BaseModel):
     parameters: dict[str, Any] | None = None
     expects_response: bool | None = None
     response_timeout_secs: int | None = None
+    pre_tool_speech: str | None = None
 
 
 class _AgentPromptConfig(BaseModel):
@@ -537,15 +546,25 @@ class _DependentAgent(BaseModel):
     id: str | None = None
 
 
+class _DependentBranch(BaseModel):
+    """One agent branch referencing a tool (verified live: an agent's main branch is listed too)."""
+
+    model_config = ConfigDict(extra='allow')
+
+    is_main: bool | None = None
+
+
 class _DependentAgentsResponse(BaseModel):
     """One page of `GET /v1/convai/tools/{tool_id}/dependent-agents` (verified live).
 
-    Only who is listed is read: any agent but this one, or a further page, means the tool is shared.
+    Only who is listed is read: any agent but this one, any branch but a main one, or a further page, means the tool
+    is shared.
     """
 
     model_config = ConfigDict(extra='allow')
 
     agents: list[_DependentAgent] = []
+    branches: list[_DependentBranch] = []
     has_more: bool = False
 
 
@@ -751,13 +770,6 @@ class _ClientErrorEvent(BaseModel):
 # --- Preflight helpers ---------------------------------------------------------------------------
 
 
-def _loads_obj(raw: str) -> dict[str, Any]:
-    data = json.loads(raw)
-    if not isinstance(data, dict):
-        raise ValueError(f'expected a JSON object frame, got {type(data).__name__}')
-    return cast('dict[str, Any]', data)
-
-
 def _override_allowed(permissions: dict[str, Any], path: tuple[str, ...]) -> bool:
     """Whether the agent's override-permission tree enables the override at `path`."""
     node: Any = permissions
@@ -768,55 +780,11 @@ def _override_allowed(permissions: dict[str, Any], path: tuple[str, ...]) -> boo
     return node is True
 
 
-def _set_override(overrides: dict[str, Any], path: tuple[str, ...], value: Any) -> None:
-    node = overrides
-    for key in path[:-1]:
-        node = cast('dict[str, Any]', node.setdefault(key, {}))
-    node[path[-1]] = value
-
-
-def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> None:
-    for key, value in override.items():
-        existing = base.get(key)
-        if isinstance(value, dict) and isinstance(existing, dict):
-            _deep_merge(cast('dict[str, Any]', existing), cast('dict[str, Any]', value))
-        else:
-            base[key] = value
-
-
-# The REST preflight's transport failures, mapped to `RealtimeError` so a preflight that cannot
-# reach the API surfaces like any other failed connect rather than leaking an HTTP-client exception.
-_REST_TRANSPORT_ERRORS: tuple[type[Exception], ...] = (
-    (httpx2.HTTPError,) if legacy_httpx is None else (httpx2.HTTPError, legacy_httpx.HTTPError)
-)
-
-
 @contextmanager
 def _map_rest_errors(model_name: str) -> Generator[None]:
     """Map REST preflight transport failures to [`RealtimeError`][pydantic_ai.realtime.RealtimeError]."""
-    try:
+    with _shared_map_rest_errors(model_name, 'ElevenLabs'):
         yield
-    except _REST_TRANSPORT_ERRORS as e:
-        raise RealtimeError(model_name=model_name, message=f'Could not reach the ElevenLabs API: {e}') from e
-
-
-def _http_status_error(
-    model_name: str, status_code: int, body: str | None, headers: Mapping[str, str]
-) -> ModelHTTPError:
-    """The error for an ElevenLabs error response, in the category its HTTP status gives a regular request."""
-    return ModelHTTPError.for_category(
-        _model_errors.http_status_category(status_code, body),
-        status_code=status_code,
-        model_name=model_name,
-        body=body,
-        headers=headers,
-    )
-
-
-def _raise_for_status(response: httpx.Response | httpx2.Response, model_name: str) -> None:
-    """Raise a [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError] on a non-2xx preflight response."""
-    if not response.is_success:
-        raise _http_status_error(model_name, response.status_code, response.text.strip() or None, response.headers)
 
 
 class _ElevenLabsSchemaTransformer(JsonSchemaTransformer):
@@ -941,12 +909,44 @@ def _tool_config(tool: ToolDefinition, remote: _AgentToolConfig | None = None) -
         # expects a response. A created tool gets the server's default `response_timeout_secs` (20s); an updated one
         # keeps its own, with its other ElevenLabs-side settings (see below).
         'expects_response': True,
-        'parameters': _elevenlabs_parameters(tool.name, _prepared_parameters(tool.parameters_json_schema)),
     }
+    if remote is not None and remote.parameters is not None and not _tool_mismatches([tool], [remote]):
+        # Updated only for its pre-tool speech: the stored schema stays, with the parameter bindings
+        # (`dynamic_variable`, `constant_value`) that `_schemas_match` doesn't compare and a rebuilt one would drop.
+        # It's never rebuilt either, so a matching tool whose parameters lack the descriptions the dialect requires
+        # still syncs.
+        config['parameters'] = remote.parameters
+    else:
+        config['parameters'] = _elevenlabs_parameters(tool.name, _prepared_parameters(tool.parameters_json_schema))
     if remote is not None:
         remote_config = remote.model_dump(exclude_none=True)
         config.update((key, remote_config[key]) for key in _ELEVENLABS_TOOL_SETTINGS if key in remote_config)
+    if _forces_pre_tool_speech(tool, remote):
+        config['pre_tool_speech'] = 'force'
     return config
+
+
+def _forces_pre_tool_speech(tool: ToolDefinition, remote: _AgentToolConfig | None) -> bool:
+    """Whether a sync sets the tool's `pre_tool_speech` to `'force'`, so the agent says something before calling it.
+
+    It does for a [`long_running`][pydantic_ai.tools.ToolAnnotations.long_running] tool whose ElevenLabs-side setting
+    is still the default (`'auto'`), so one made on the ElevenLabs side wins.
+    """
+    if tool.annotations is None or not tool.annotations.long_running:
+        return False
+    return remote is None or remote.pre_tool_speech in (None, 'auto')
+
+
+def _parameter_bindings(schema: Any, path: str = '') -> set[tuple[str, str, Any]]:
+    """The ElevenLabs-side parameter bindings (`dynamic_variable`, `constant_value`) set anywhere in a stored schema."""
+    if not isinstance(schema, dict):
+        return set()
+    schema = cast('dict[str, Any]', schema)
+    bindings = {(path, key, value) for key in ('dynamic_variable', 'constant_value') if (value := schema.get(key))}
+    if isinstance(properties := schema.get('properties'), dict):
+        for name, prop in cast('dict[str, Any]', properties).items():
+            bindings |= _parameter_bindings(prop, f'{path}.{name}')
+    return bindings | _parameter_bindings(schema.get('items'), f'{path}[]')
 
 
 def _client_tool_configs(
@@ -963,49 +963,6 @@ def _client_tool_configs(
     if problems:
         raise UserError('\n'.join(problems)) from None
     return configs
-
-
-def _sort_attached_tool_ids(
-    attached_ids: list[str], workspace_tools: dict[str, _WorkspaceTool]
-) -> tuple[list[str], dict[str, str]]:
-    """The attached ids a tool sync keeps as they are, and the ids of the attached client tools by name."""
-    # Sort the agent's attached ids into two buckets. Client tools are the run's responsibility:
-    # their name-to-id mapping is kept so a differing one can be updated in place (the agent's
-    # inline tool configs carry no ids). Everything else is preserved as-is: server-side
-    # (webhook/MCP/system) tools are owned by ElevenLabs and have no Pydantic AI counterpart, and
-    # an attached id the listing doesn't report can't be classified at all, so it is kept rather
-    # than risk dropping a server-side tool. `preserved_ids` seeds `target_tool_ids`, so these
-    # survive the re-point; a client tool the run doesn't define lands in neither bucket and is
-    # detached by it.
-    client_id_by_name: dict[str, str] = {}
-    preserved_ids: list[str] = []
-    for tool_id in attached_ids:
-        workspace_tool = workspace_tools.get(tool_id)
-        if workspace_tool is None or workspace_tool.tool_config.type != 'client':
-            preserved_ids.append(tool_id)
-        elif workspace_tool.tool_config.name:  # pragma: no branch
-            client_id_by_name[workspace_tool.tool_config.name] = tool_id
-    return preserved_ids, client_id_by_name
-
-
-def _adoptable_tools(
-    attached_ids: list[str], workspace_tools: dict[str, _WorkspaceTool]
-) -> dict[str, list[_WorkspaceTool]]:
-    """The unattached workspace client tools a tool sync may adopt, by name."""
-    # A sync that failed between a create and the final re-point leaves its created tools in the
-    # workspace but unattached; recreating them on the retry would accumulate duplicates. An
-    # unattached client tool whose config already matches exactly AND which no agent in the
-    # workspace depends on is adopted instead. The dependents check matters because "not attached
-    # to this agent" is not "orphaned": adopting another agent's matching tool would let a later
-    # sync's PATCH rewrite it under that agent. A tool that differs, or that anything depends on,
-    # is left alone and a fresh one is created.
-    attached_id_set = set(attached_ids)
-    adoptable_by_name: dict[str, list[_WorkspaceTool]] = {}
-    for workspace_tool in workspace_tools.values():
-        name = workspace_tool.tool_config.name
-        if workspace_tool.id not in attached_id_set and workspace_tool.tool_config.type == 'client' and name:
-            adoptable_by_name.setdefault(name, []).append(workspace_tool)
-    return adoptable_by_name
 
 
 def _schemas_match(local: dict[str, Any], remote: dict[str, Any]) -> bool:
@@ -1060,25 +1017,21 @@ def _tool_mismatches(local: Sequence[ToolDefinition], remote: Sequence[_AgentToo
     tools participate: server-side webhook/MCP/system tools are ElevenLabs-owned and not managed
     from here.
     """
-    mismatches: list[str] = []
-    remote_by_name = {tool.name: tool for tool in remote if tool.name}
-    local_by_name = {tool.name: tool for tool in local}
-    for name in sorted(set(local_by_name) - set(remote_by_name)):
-        mismatches.append(f'tool {name!r} is not configured on the agent')
-    for name in sorted(set(remote_by_name) - set(local_by_name)):
-        mismatches.append(f'agent client tool {name!r} is not defined by this agent run')
-    for name in sorted(set(local_by_name) & set(remote_by_name)):
-        local_tool, remote_tool = local_by_name[name], remote_by_name[name]
-        if (local_tool.description or '') != (remote_tool.description or ''):
-            mismatches.append(f'tool {name!r} differs in description')
-        if not _schemas_match(_prepared_parameters(local_tool.parameters_json_schema), remote_tool.parameters or {}):
-            mismatches.append(f'tool {name!r} differs in parameters schema')
-        if remote_tool.expects_response is False:
-            mismatches.append(
-                f'agent client tool {name!r} has `expects_response` disabled, '
-                'but Pydantic AI tools always return a result'
+    return _shared_tool_mismatches(
+        local,
+        [
+            RemoteClientTool(
+                name=tool.name,
+                description=tool.description,
+                parameters=tool.parameters,
+                expects_response=tool.expects_response,
             )
-    return mismatches
+            for tool in remote
+            if tool.name
+        ],
+        prepare_local=_prepared_parameters,
+        schemas_match=_schemas_match,
+    )
 
 
 class _HandshakeError(Exception):
@@ -1335,10 +1288,10 @@ class ElevenLabsAgentsRealtimeModel(RealtimeModel):
         return workspace_tools
 
     async def _tool_used_elsewhere(self, tool_id: str) -> bool:
-        """Whether an agent other than this one references the tool.
+        """Whether an agent other than this one, or any agent's branch other than its main one, references the tool.
 
-        Workspace tools are shared: changing one changes every agent it is attached to. So an attached
-        tool is only updated in place, and an unattached one only adopted, when no other agent uses it.
+        Workspace tools are shared: changing one changes every agent and branch it is attached to. So an attached
+        tool is only updated in place, and an unattached one only adopted, when nothing else uses it.
         A `has_more` page counts as shared, erring toward a fresh create over a shared mutation.
         """
         with _map_rest_errors(self.agent_id):
@@ -1348,7 +1301,13 @@ class ElevenLabsAgentsRealtimeModel(RealtimeModel):
             )
         _raise_for_status(response, self.agent_id)
         page = _DependentAgentsResponse.model_validate_json(response.content)
-        return page.has_more or any(agent.id != self.agent_id for agent in page.agents)
+        return (
+            page.has_more
+            or any(agent.id != self.agent_id for agent in page.agents)
+            # An agent's main branch is what `agents` lists it for; a branch the tool outlived (its agent deleted)
+            # stays listed, so only the other branches count here (verified live).
+            or any(not branch.is_main for branch in page.branches)
+        )
 
     async def _create_tool(self, config: dict[str, Any]) -> str:
         """Create a workspace client tool, returning its id."""
@@ -1417,7 +1376,9 @@ class ElevenLabsAgentsRealtimeModel(RealtimeModel):
         Returns the workspace tool ids attached to the agent once the sync is done.
         """
         remote_by_name = {tool.name: tool for tool in agent.client_tools if tool.name}
-        if not _tool_mismatches(tools, agent.client_tools):
+        if not _tool_mismatches(tools, agent.client_tools) and not any(
+            _forces_pre_tool_speech(tool, remote_by_name.get(tool.name)) for tool in tools
+        ):
             return agent.tool_ids
 
         # Convert every local tool into the ElevenLabs tool config dialect before the first REST
@@ -1429,8 +1390,12 @@ class ElevenLabsAgentsRealtimeModel(RealtimeModel):
         workspace_tools = await self._workspace_tool_listing()
 
         attached_ids = agent.tool_ids
-        preserved_ids, client_id_by_name = _sort_attached_tool_ids(attached_ids, workspace_tools)
-        adoptable_by_name = _adoptable_tools(attached_ids, workspace_tools)
+        preserved_ids, client_id_by_name, adoptable_by_name = _partition_workspace_tools(
+            attached_ids,
+            workspace_tools,
+            is_client=lambda t: t.tool_config.type == 'client',
+            tool_name=lambda t: t.tool_config.name,
+        )
 
         # The ids the agent is re-pointed at: preserved server-side ids first, then one id per local
         # tool (adopted, created, or existing) in the run's order.
@@ -1442,7 +1407,7 @@ class ElevenLabsAgentsRealtimeModel(RealtimeModel):
             if remote is None or existing_id is None:
                 target_tool_ids.append(await self._adopt_or_create_tool(tool, config, adoptable_by_name))
                 continue
-            if _tool_mismatches([tool], [remote]):
+            if _tool_mismatches([tool], [remote]) or _forces_pre_tool_speech(tool, remote):
                 if await self._tool_used_elsewhere(existing_id):
                     # Updating it would change the other agents' tool too: this agent gets one of its own.
                     target_tool_ids.append(await self._create_tool(config))
@@ -1473,8 +1438,13 @@ class ElevenLabsAgentsRealtimeModel(RealtimeModel):
     ) -> str:
         """The id of an unattached matching tool no other agent uses (left by a failed sync), or of a new one."""
         for candidate in adoptable_by_name.get(tool.name, []):
-            if not _tool_mismatches([tool], [candidate.tool_config]) and not await self._tool_used_elsewhere(
-                candidate.id
+            if (
+                not _tool_mismatches([tool], [candidate.tool_config])
+                and not _forces_pre_tool_speech(tool, candidate.tool_config)
+                # `_tool_mismatches` doesn't compare parameter bindings: a tool bound differently (say, to another
+                # tenant's id, kept by a sync that copied it) would hand this agent's calls the wrong values.
+                and _parameter_bindings(candidate.tool_config.parameters) == _parameter_bindings(config['parameters'])
+                and not await self._tool_used_elsewhere(candidate.id)
             ):
                 return candidate.id
         return await self._create_tool(config)
@@ -1630,7 +1600,7 @@ class ElevenLabsAgentsRealtimeModel(RealtimeModel):
         settings = cast('ElevenLabsAgentsRealtimeModelSettings', self._merge_model_settings(model_settings) or {})
         self._check_settings(settings)
         instructions = session_instructions(messages, model_request_parameters)
-        tools = model_request_parameters.function_tools or []
+        tools = model_request_parameters.declared_function_tools
         advertised_tools, tool_choice = resolve_advertised_tools(tools, settings.get('tool_choice'))
         reject_forced_tool_choice(
             tool_choice,
@@ -1678,7 +1648,7 @@ class ElevenLabsAgentsRealtimeModel(RealtimeModel):
         # Dialed through the context manager protocol (not by awaiting `connect(...)` directly) so
         # tests can substitute a plain async context manager for the transport, matching the sibling
         # providers.
-        opening = websockets.connect(url, additional_headers=headers)
+        opening = _websocket.RealtimeConnect(url, additional_headers=headers)
         try:
             with _map_connect_errors(self.agent_id):
                 ws = await opening.__aenter__()

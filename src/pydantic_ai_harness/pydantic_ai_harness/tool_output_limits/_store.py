@@ -10,7 +10,6 @@ under a key, read it back by handle. `LocalFileOverflowStore` implements it on t
 from __future__ import annotations
 
 import os
-import posixpath
 import re
 import tempfile
 import threading
@@ -30,7 +29,14 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
 from pydantic_ai.workspaces.unavailable import NO_WORKSPACE
 from pydantic_ai_harness._private_dir import check_private_dir
-from pydantic_ai_harness._workspace import METADATA_DIR, is_unattached, metadata_dir, secondary_workspace
+from pydantic_ai_harness._workspace import (
+    METADATA_DIR,
+    is_inside_dir,
+    is_unattached,
+    metadata_dir,
+    restrict_metadata_dir,
+    secondary_workspace,
+)
 
 SPILL_DIR = 'tool-output'
 """The directory under `.pydantic-ai-harness` in the working directory that `WorkspaceOverflowStore` writes to."""
@@ -90,6 +96,11 @@ class WorkspaceOverflowStore:
     `read_tool_result`, or, as they are inside the working directory, with `FileSystem`'s
     `read_file`, which replaces `read_tool_result` when it is on the agent.
 
+    With a `LocalWorkspaceBackend`, `.pydantic-ai-harness` is made owner-only (`0700`) and each file created `0600`
+    (a file already at the key keeps its mode); a directory owned by another user is refused, with `PermissionError`
+    or, when `tool-output` or `.gitignore` cannot be created in it, `WorkspaceError`. The store also refuses it when
+    reading.
+
     Files are not pruned: they go away with the sandbox, or when the directory is deleted for a
     local workspace. Set `workspace` to keep them in a workspace other than the run's.
     """
@@ -124,18 +135,23 @@ class WorkspaceOverflowStore:
         `workspace` is the run's; the store's own `workspace`, when set, is used instead.
         """
         workspace = self._target(workspace)
-        path = posixpath.join(await metadata_dir(workspace, SPILL_DIR), *_segments(key))
-        await workspace.write_bytes(await _confine(workspace, path, key), data)
+        path = workspace.paths.join(await metadata_dir(workspace, SPILL_DIR), *_segments(key))
+        target = await _confine(workspace, path, key)
+        await restrict_metadata_dir(workspace, file=(SPILL_DIR, *_segments(key)))
+        await workspace.write_bytes(target, data)
         return path
 
     async def read(self, workspace: Workspace, handle: str) -> bytes:
         """Read a payload back; a handle outside the store directory raises `PermissionError`."""
         workspace = self._target(workspace)
+        paths = workspace.paths
         directory = await metadata_dir(workspace, SPILL_DIR)
-        path = posixpath.normpath(posixpath.join(directory, handle))
-        if not path.startswith(directory.rstrip('/') + '/'):
+        path = paths.normpath(paths.join(directory, handle))
+        if not is_inside_dir(paths, path, directory):
             raise PermissionError(f'Handle {handle!r} is outside the store directory.')
-        return await workspace.read_bytes(await _confine(workspace, path, handle))
+        target = await _confine(workspace, path, handle)
+        await restrict_metadata_dir(workspace)
+        return await workspace.read_bytes(target)
 
 
 @dataclass
@@ -157,9 +173,9 @@ async def _confine(workspace: Workspace, path: str, name: str) -> str:
     directory itself (or of `.pydantic-ai-harness`) is refused too, not only one inside it.
     """
     real_working_dir = await workspace.realpath(await workspace.working_dir())
-    real_directory = posixpath.join(real_working_dir, METADATA_DIR, SPILL_DIR)
+    real_directory = workspace.paths.join(real_working_dir, METADATA_DIR, SPILL_DIR)
     real_path = await workspace.realpath(path)
-    if not real_path.startswith(real_directory + '/'):
+    if not is_inside_dir(workspace.paths, real_path, real_directory):
         raise PermissionError(f'Handle {name!r} is outside the store directory.')
     return real_path
 

@@ -29,7 +29,7 @@ import httpx2
 import pytest
 from pydantic import BaseModel, Field
 
-from pydantic_ai import Agent, RunContext, UseEnumMemberDocstrings
+from pydantic_ai import Agent, RunContext, UseAsRubric, UseEnumMemberDocstrings
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.test import TestModel
@@ -342,7 +342,7 @@ class Refunded(UseEnumMemberDocstrings, Enum):
     """No refund was issued."""
 
 
-class Clarity(UseEnumMemberDocstrings, IntEnum):
+class Clarity(UseAsRubric, IntEnum):
     """How clearly is the problem stated?"""
 
     none = 0

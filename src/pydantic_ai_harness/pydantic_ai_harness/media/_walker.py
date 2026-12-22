@@ -244,6 +244,15 @@ async def externalize_media(node: object, *, media_store: MediaStore, threshold_
     )
 
 
+def may_externalize(data: bytes, *, threshold_bytes: int) -> bool:
+    """Whether `externalize_media` could change the tree `data`, a JSON document, parses to.
+
+    It only externalizes a payload of at least `threshold_bytes`, which takes at least as many bytes as JSON,
+    and only wraps a dict carrying one of its reserved keys.
+    """
+    return len(data) >= threshold_bytes or any(key.encode() in data for key in _LITERAL_TRIGGER_KEYS)
+
+
 async def _externalize_dict(node: dict[str, object], media_store: MediaStore, threshold_bytes: int) -> object:
     replaced: dict[str, object] | None = None
     if (data := _binary_data(node)) is not None:

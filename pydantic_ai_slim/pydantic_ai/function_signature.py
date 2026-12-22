@@ -425,21 +425,25 @@ class FunctionSignature:
         types (e.g. both define a `User` `$def` with different structures) are handled
         by `get_conflicting_type_names` at a later stage.
         """
-        # Process parameter schema with its own $defs
-        param_defs = parameters_schema.get('$defs', {})
-        param_referenced: dict[str, TypeSignature] = {}
-        _process_schema_defs(param_defs, param_referenced, name)
-        params = _build_params_from_schema(parameters_schema, param_defs, param_referenced, name)
+        token = _schema_conversion.set(_SchemaConversion())
+        try:
+            # Process parameter schema with its own $defs
+            param_defs = parameters_schema.get('$defs', {})
+            param_referenced: dict[str, TypeSignature] = {}
+            _process_schema_defs(param_defs, param_referenced, name)
+            params = _build_params_from_schema(parameters_schema, param_defs, param_referenced, name)
 
-        # Process return schema independently (its own $defs)
-        resolved_return_type: TypeExpr = _ANY
-        return_referenced: dict[str, TypeSignature] = {}
-        if return_schema is not None:
-            return_defs = return_schema.get('$defs', {})
-            _process_schema_defs(return_defs, return_referenced, name)
-            resolved_return_type = _schema_to_type_expr(
-                return_schema, return_defs, return_referenced, name, path='Return'
-            )
+            # Process return schema independently (its own $defs)
+            resolved_return_type: TypeExpr = _ANY
+            return_referenced: dict[str, TypeSignature] = {}
+            if return_schema is not None:
+                return_defs = return_schema.get('$defs', {})
+                _process_schema_defs(return_defs, return_referenced, name)
+                resolved_return_type = _schema_to_type_expr(
+                    return_schema, return_defs, return_referenced, name, path='Return'
+                )
+        finally:
+            _schema_conversion.reset(token)
 
         # Merge referenced types, deduplicating structurally identical types within this signature.
         # Cross-signature collisions are handled later by get_conflicting_type_names.
@@ -614,6 +618,24 @@ _JSON_TYPE_TO_PYTHON: dict[str, str] = {
 # recurse forever; `_build_and_register_type` solves the same problem for object defs by
 # registering a placeholder before it walks the fields.
 _resolving_refs: ContextVar[frozenset[str]] = ContextVar('_resolving_refs', default=frozenset())
+
+# The most inline `$ref` resolutions one `from_schema` call takes. A chain of defs that each refer to the next twice
+# takes 2**(n + 1) - 1 of them for n levels, and the work and the rendered text grow with their number, so a `$ref`
+# past the budget resolves to `Any` where it is. Each resolution counts as one whatever the def renders to, so the
+# bound holds the work only for defs of a constant size.
+_MAX_INLINE_RESOLUTIONS = 8_192
+
+
+@dataclass
+class _SchemaConversion:
+    """The state of one `from_schema` call: the inline `$ref` resolutions it has taken and the text it rendered."""
+
+    count: int = 0
+    rendered: dict[int, tuple[TypeExpr, str]] = field(default_factory=dict[int, tuple[TypeExpr, str]])
+    """The text of each union and generic type expression rendered so far and not yet used by its parent, by `id`."""
+
+
+_schema_conversion: ContextVar[_SchemaConversion] = ContextVar('_schema_conversion')
 
 
 def _json_type_to_python(json_type: str) -> SimpleTypeExpr:
@@ -818,6 +840,10 @@ def _ref_to_expr(
                 # A self-referential non-object def has no finite inline expression and no
                 # TypedDict to name, so `Any` keeps the rendered signature self-contained.
                 return _ANY
+            resolutions = _schema_conversion.get()
+            resolutions.count += 1
+            if resolutions.count > _MAX_INLINE_RESOLUTIONS:
+                return _ANY
             token = _resolving_refs.set(resolving | {ref_name})
             try:
                 return _schema_to_type_expr(ref_schema, defs, referenced_types, tool_name, path)
@@ -933,6 +959,30 @@ def _type_list_to_expr(
     return _ANY
 
 
+def _render_expr(expr: TypeExpr) -> str:
+    """Render `expr` as `str` does, reusing the text of each union and generic type expression rendered before.
+
+    A union compares the text of its members, so rendering each one from its leaves would take a time that grows
+    with the depth times the size of the text. A type expression has one parent, so the text of its parts is dropped
+    once the parent has its own, which keeps no more text than the output holds.
+    """
+    rendered = _schema_conversion.get().rendered
+    if (hit := rendered.get(id(expr))) is not None:
+        return hit[1]
+    if isinstance(expr, GenericTypeExpr):
+        parts = expr.args
+        text = f'{expr.base}[{", ".join(_render_expr(part) for part in parts)}]'
+    elif isinstance(expr, UnionTypeExpr):
+        parts = expr.members
+        text = ' | '.join(_render_expr(part) for part in parts)
+    else:
+        return str(expr)
+    for part in parts:
+        rendered.pop(id(part), None)
+    rendered[id(expr)] = (expr, text)
+    return text
+
+
 def _handle_union_schema(
     schemas: list[dict[str, Any] | bool],
     defs: dict[str, dict[str, Any]],
@@ -955,10 +1005,12 @@ def _handle_union_schema(
     seen: set[str] = set()
     unique_exprs: list[TypeExpr] = []
     for expr in type_exprs:
-        rendered = str(expr)
+        rendered = _render_expr(expr)
         if rendered not in seen:
             seen.add(rendered)
             unique_exprs.append(expr)
+        else:
+            _schema_conversion.get().rendered.pop(id(expr), None)
 
     if has_null:
         unique_exprs.append(_NONE)
