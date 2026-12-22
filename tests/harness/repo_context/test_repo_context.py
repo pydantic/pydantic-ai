@@ -17,7 +17,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, PrefixTools
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, CompactionThreshold, PrefixTools
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
@@ -986,6 +986,44 @@ class TestToolset:
         else:
             # Without nested traversal, the load asks only the prepare patch, so that's all the run asks.
             assert seen_asked[0] == asked == [prepare]
+
+    async def test_a_copy_in_a_deferred_group_loads_its_files_but_asks_its_patches_at_the_load(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A group member's own `defer_loading` is `False`, so it can't declare its patches for the run's start.
+
+        Off durable execution it loads its files as a directly deferred copy does. On pgtask, a load after a suspension
+        asks them first in a later attempt and takes the old path: see the `## Upgrading` note in the docs.
+        """
+        asked_before_start: list[str] = []
+        asked: list[str] = []
+
+        async def _patched(self: RunDurability, patch_id: str) -> bool:
+            asked.append(patch_id)
+            return True
+
+        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        _write(tmp_path / 'AGENTS.md', 'Always answer in haiku.')
+        seen: list[str] = []
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            if not seen:
+                asked_before_start.extend(asked)
+            seen.append(' '.join(str(getattr(part, 'content', '')) for message in messages for part in message.parts))
+            if len(seen) == 1:
+                yield {0: DeltaToolCall(name='load_capability', json_args='{"id": "ctx"}', tool_call_id='load')}
+            else:
+                yield 'done'
+
+        group = CombinedCapability[object](
+            [RepoContext[object]()], id='ctx', description='Repository context.', defer_loading=True
+        )
+        agent = Agent(FunctionModel(stream_function=respond), capabilities=[group])
+        await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+
+        prepare = 'pydantic_ai_harness:repo_context_prepare_on_activate'
+        assert prepare not in asked_before_start and prepare in asked
+        assert ['Always answer in haiku.' in text for text in seen] == [False, True]
 
     async def test_a_copy_loaded_mid_run_finds_every_patch_answer_recorded_as_the_run_started(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
