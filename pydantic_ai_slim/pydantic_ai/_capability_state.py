@@ -26,6 +26,7 @@ from pydantic import PydanticSchemaGenerationError, PydanticUndefinedAnnotation,
 from typing_extensions import TypeVar
 
 from ._utils import is_classvar_annotation, is_list, is_str_dict, own_annotations
+from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import ApprovalRequired, CallDeferred, ModelRetry, RunCancelled, ToolFailed, UserError
 
 if TYPE_CHECKING:
@@ -81,7 +82,7 @@ class CapabilityState(Generic[StateT]):
 
     The value lives on the run, not on the capability instance, so concurrent runs of one agent never share it, and
     the capability doesn't need a [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] copy to hold it.
-    `for_run` itself shouldn't read the state, which emits a `UserWarning` and will raise a `UserError` in the next major
+    `for_run` itself shouldn't read the state, which emits a `PydanticAIDeprecationWarning` and will raise a `UserError` in the next major
     version: the run holds a value for each capability instance, and can copy the instance `for_run` returns, so a
     value set there wouldn't follow the copy the hooks run on. Set it up in
     [`before_run`][pydantic_ai.capabilities.AbstractCapability.before_run],
@@ -204,13 +205,14 @@ class CapabilityState(Generic[StateT]):
                 '`with_capability_state()` on a hand-built `RunContext` for testing.'
             )
         if _FOR_RUN_STORE.get() is store:
+            # TODO(v3): raise a UserError instead of warning.
             warnings.warn(
                 f"`{self._label}` shouldn't be used in `for_run`. Capability state lives on the run, held for each "
                 'capability instance, and the run can copy the instance `for_run` returns, such as when it merges '
                 "capabilities with the same `id`, so the copy the hooks run on wouldn't see it. Set up state in "
                 '`before_run`, `on_activate` or another hook, and keep values `for_run` computes as fields on the '
                 'instance it returns. This will raise a `UserError` in the next major version.',
-                UserWarning,
+                PydanticAIDeprecationWarning,
                 stacklevel=2,
             )
         return store.get(capability, self)

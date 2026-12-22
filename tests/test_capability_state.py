@@ -28,6 +28,7 @@ from pydantic_ai.capabilities import (
     ValidatedToolArgs,
     WrapperCapability,
 )
+from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -323,7 +324,7 @@ async def test_for_run_warns_when_it_reads_or_changes_state() -> None:
     """The run can copy what `for_run` returns, and holds a value per instance, so the copy wouldn't see it."""
     agent = Agent(TestModel(), capabilities=[StartsFromState()], deps_type=type(None))
 
-    with pytest.warns(UserWarning) as warned:
+    with pytest.warns(PydanticAIDeprecationWarning) as warned:
         await agent.run('hi')
     assert [str(warning.message) for warning in warned] == snapshot(
         [
