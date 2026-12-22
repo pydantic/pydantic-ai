@@ -18,6 +18,7 @@ fails it declares its support on upgrade, or sets `unlisted = 'pending'`.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -27,6 +28,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapp
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Protocol
+from weakref import WeakKeyDictionary
 
 import anyio.lowlevel
 import anyio.to_thread
@@ -190,7 +192,7 @@ CONCURRENT_UNITS = 'DurableEngineSuite.concurrent_units'
 _CONCURRENT_CALLS = ('first', 'second')
 _second_unit_started = threading.Event()
 """Set when the second call's unit runs, which the first call's first unit waits for when it runs."""
-_first_unit_returned: anyio.lowlevel.RunVar[anyio.Event] = anyio.lowlevel.RunVar('_first_unit_returned')
+_first_unit_returned: WeakKeyDictionary[asyncio.AbstractEventLoop, anyio.Event] = WeakKeyDictionary()
 """Set once the first call's first unit returned, which the second call waits for, for at most half a second.
 
 One per event loop: an engine may run the agent on a new loop each time it replays the run, as Durable Task does on each
@@ -229,10 +231,7 @@ class _EchoAfterToolCall(AbstractCapability[None]):
         args: ValidatedToolArgs,
         result: Any,
     ) -> Any:
-        first_unit_returned = _first_unit_returned.get(None)
-        if first_unit_returned is None:
-            first_unit_returned = anyio.Event()
-            _first_unit_returned.set(first_unit_returned)
+        first_unit_returned = _first_unit_returned.setdefault(asyncio.get_running_loop(), anyio.Event())
         if call.tool_name == _CONCURRENT_CALLS[0]:
             await self._check_echo(f'{call.tool_name}:1')
             first_unit_returned.set()
@@ -427,10 +426,10 @@ class DurableEngineSuite:
             pytest.skip(f'{engine.name} sets `steps_identified_by_start_order`')
         _swapped.clear()
         _second_unit_started.clear()
-        _first_unit_returned.set(anyio.Event())
+        _first_unit_returned.clear()
         run = await engine.run(_concurrent_calls_agent(durability), PROMPT)
         breaks = [] if run.output == ANSWER else [f'the run returned {_describe(run.output)}, not {ANSWER!r}']
-        _first_unit_returned.set(anyio.Event())
+        _first_unit_returned.clear()
         recovered = await engine.recover(run)
         if recovered.output != run.output:
             breaks.append(f'recovery returned {_describe(recovered.output)}, not {_describe(run.output)}')
