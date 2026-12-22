@@ -72,8 +72,9 @@ async def test_recording_scrubs_secrets_and_internal_config(tmp_path: Path, monk
             'xai-key': 'xai-fake_api_key_123456',
             'xi-api-key': 'sk_0123456789abcdef0123456789abcdef',
         },
-        # A WebRTC ephemeral client secret a provider echoes back inside a frame body.
+        # A WebRTC ephemeral client secret or LiveKit join JWT a provider echoes back inside a frame body.
         'client_secret': 'ek_fake_secret_123456',
+        'jwt_token': 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0X3VzZXIifQ.c2lnbmF0dXJlMTIzNDU2',
         # An opaque configured credential (e.g. an Azure key) with no recognizable prefix: caught by
         # exact-value redaction of the configured environment credentials, not by pattern.
         'note': 'the key is 0paque-azure-key-value-42 here',
@@ -105,6 +106,7 @@ async def test_recording_scrubs_secrets_and_internal_config(tmp_path: Path, monk
         'xai-fake_api_key_123456',
         'sk_0123456789abcdef0123456789abcdef',
         'ek_fake_secret_123456',
+        'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0X3VzZXIifQ.c2lnbmF0dXJlMTIzNDU2',
         '0paque-azure-key-value-42',
         'internal.service:443',
         'internal-model',
@@ -123,6 +125,7 @@ async def test_recording_scrubs_secrets_and_internal_config(tmp_path: Path, monk
                     'xi-api-key': '<scrubbed>',
                 },
                 'client_secret': '<scrubbed>',
+                'jwt_token': '<scrubbed>',
                 'note': 'the key is <scrubbed> here',
             },
         ),
