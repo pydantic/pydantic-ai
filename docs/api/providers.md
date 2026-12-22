@@ -40,6 +40,8 @@
 
 ::: pydantic_ai.providers.deepgram
 
+::: pydantic_ai.providers.fishaudio
+
 ::: pydantic_ai.providers.deepseek
 
 ::: pydantic_ai.providers.bedrock

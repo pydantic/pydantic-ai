@@ -1,7 +1,4 @@
-# Pax web UI README content to fold into the README later
-
-<!-- From #10262 -->
-## Web UI
+# Pax web UI
 
 Run `/web` in a session to open it in your browser: a local web app with a sessions sidebar,
 streaming Markdown answers, collapsible tool calls (shell output, diffs, searches), thinking
@@ -29,6 +26,8 @@ turn, a background `/fork`, or a delegated task runs in it. `pax --web --resume 
 session's directory. A session left idle for an hour, with nothing running or queued and no browser
 watching it (a page watches the last five sessions it showed), closes, except the one Pax started
 with; it stays saved, and clicking it resumes it. The launch directory's `.env`, if Pax loaded it, stays loaded.
+
+## Sidebar
 
 The sidebar lists the sessions `/resume` shows. **Projects** groups them by project (the Git
 repository, named after its main checkout's folder, with as much of its path as tells apart projects
@@ -69,6 +68,8 @@ session removes the saved copy. Pasted images stay in memory for the open page o
 untouched for 30 days are dropped, and those saved under an earlier port stay in the browser
 profile until you clear that address's site data.
 
+## Composer
+
 While a turn runs, the composer works as the terminal's prompt does with `input.busy_delivery=after-turn`. Enter queues your message for
 after the turn. Alt+Enter (Option+Enter on a Mac), or the bolt button beside Send, steers the running
 turn instead: its model reads the message at its next request, and the transcript shows it then.
@@ -85,21 +86,25 @@ and everything after it from the conversation, then sends your edited text with 
 sends it again unchanged. Neither undoes changes to files. Prompts the terminal's rewind disables,
 and steering messages, offer neither.
 
+## Access
+
 The browser can make the agent run commands, so the server listens on 127.0.0.1 only and
 every request must carry a token that is new each launch, though kept across `/update`; the printed link contains it. Keep
 the link private. The `web` plugin starts disabled; `/web` works once it is enabled with
 `/plugins enable web`, and `--web` loads it for that launch only. See
 [the plugin guide](PLUGINS.md#web-this-session-in-your-browser) for settings and limits.
 
-<!-- From #10282 -->
-`/monty CODE` runs your own cell in Monty, that sandbox, between turns, with the same
+## Your own Monty cells: `/monty`
+
+`/monty CODE` runs your own cell in Monty, code mode's sandbox, between turns, with the same
 tool functions the model's cells get: `/monty x = 41`, then `/monty print(x)`. It prints
 what the cell printed and returned, keeps the state with the session, and stays out
 of the conversation; your next prompt tells the model what you ran, since the
 variables are in its sandbox now. A cell that fails is reported, not retried. In the
 web UI, the Monty panel's input runs `/monty` too.
 
-<!-- From #11590 -->
+## Reviewing changes
+
 The **Changes** button in the header (Cmd/Ctrl+Shift+E) opens a review panel of what the session
 changed, with the number of files it changed so far on the button. Pick a scope: **Last turn** and
 **This session** come from the session's own `write_file` and `edit_file` calls, so they work
@@ -119,7 +124,23 @@ panel, the button's count, and the git chip ask again as a running turn's tool c
 most once a second, and when it ends; **Refresh** asks at once, during a turn too. It shares one
 column with Monty and the plugin side panels, so opening one closes the others.
 
-<!-- From #10442 -->
+## Commit, push, and open a pull request
+
+A session in a Git repository shows a git chip in its header: the branch, how many files have
+uncommitted changes, and how many commits are not pushed (`3 changed, 1 ahead`). Clicking it opens
+**Git**, which lists the changed files, each checked, with a commit message the session's model
+drafts from them; edit it, untick files to leave out, and **Commit** stages and commits only those,
+showing why Git refused, such as a failing hook. **Push** runs `git push -u origin BRANCH`, and asks you
+to confirm pushing the default branch. **Create pull request** asks the model for a title and
+description you can edit, pushes the branch, opens it with the GitHub CLI (`gh`), and links to it;
+it is disabled, saying why, without a GitHub `origin` or a signed-in `gh`, or on the default branch.
+Everything runs in the session's own directory, never in one that no longer exists. The terminal
+has the same actions: `/commit [MESSAGE]` commits every change (the model drafts the message when
+you give none), `/push [confirm]`, and `/pr`, which shows the drafted pull request until `/pr confirm` (or
+`/pr TITLE`) opens it.
+
+## Settings
+
 The **Settings** window (the gear in the sidebar's footer, or Cmd/Ctrl+,) has a section per area
 on its left, each with its own address (`#settings/general`, `#settings/plugins`) to link or
 reload. **General** holds the settings `/set` changes, grouped as their keys are (Display, Run,
@@ -130,7 +151,6 @@ in the terminal. A command's menu (`/model`, `/effort`, `/keys`, ...) acts on th
 shows, as the command typed there would: picking a model in session B leaves session A's model as it
 was. Settings every session shares, such as `/set display.*`, still change them all.
 
-<!-- From #10456 -->
 **Models** (`#settings/models`, or `/model` typed in the composer) picks the model for
 the next prompt, exactly as `/model NAME` does: the session switches, the terminal's status row and
 the composer show it, and it is saved as the default. Each saved model and fallback chain has a row
@@ -148,7 +168,6 @@ renaming fallback chains stays in the terminal's `/model chains`, and duplicatin
 terminal-only for now. `/effort` typed in the composer opens a dialog with the active model's
 settings, effort among them, and `/fast` still sets the Codex speed.
 
-<!-- From #10457 -->
 **Keys & accounts** (`#settings/keys`, or `/keys`, `/login`, or `/accounts` in the composer) lists
 your saved API keys by name, with what uses each, and your accounts in the order `PROVIDER@*` tries
 them. Each row's button asks what to do as the terminal's menus do: add, replace (masked), rename,
@@ -159,7 +178,6 @@ finishes when the browser comes back to the machine Pax runs on. An API-key acco
 a `/keys` entry. Connections (`openrouter`, `openai-compatible`, `anthropic-compatible`) and plugins' sign-ins ask in the terminal, so
 the page says to run `/login NAME` there.
 
-<!-- From #10459 -->
 **MCP servers** (`#settings/mcp`, or `/mcp` typed in the composer) lists your MCP servers with
 their state: running, ready, off, an error, or needing a sign-in.
 **Add server** opens `/mcp install`'s form as dialogs, its JSON in a multi-line field, and a
@@ -168,21 +186,6 @@ edits, or removes it, as `/mcp`'s subcommands do; the terminal prints each resul
 made there shows here too. A repository's MCP files show as a banner whose **Review** shows their
 contents before you trust them.
 
-<!-- From #11592 -->
-A session in a Git repository shows a git chip in its header: the branch, how many files have
-uncommitted changes, and how many commits are not pushed (`3 changed, 1 ahead`). Clicking it opens
-**Git**, which lists the changed files, each checked, with a commit message the session's model
-drafts from them; edit it, untick files to leave out, and **Commit** stages and commits only those,
-showing why Git refused, such as a failing hook. **Push** runs `git push -u origin BRANCH`, and asks you
-to confirm pushing the default branch. **Create pull request** asks the model for a title and
-description you can edit, pushes the branch, opens it with the GitHub CLI (`gh`), and links to it;
-it is disabled, saying why, without a GitHub `origin` or a signed-in `gh`, or on the default branch.
-Everything runs in the session's own directory, never in one that no longer exists. The terminal
-has the same actions: `/commit [MESSAGE]` commits every change (the model drafts the message when
-you give none), `/push [confirm]`, and `/pr`, which shows the drafted pull request until `/pr confirm` (or
-`/pr TITLE`) opens it.
-
-<!-- From #10461 -->
 **System prompt** in the Settings window (`#settings/system-prompt`, or `/system-prompt` in the
 composer) is the menu `/system-prompt` shows in the terminal: **Edit…** opens your instructions in
 a multi-line dialog (Cmd/Ctrl+Enter saves; an empty text removes them), **Reset** removes them,
@@ -197,110 +200,14 @@ included, with what it does and the arguments it takes. Type to filter; Enter ru
 bare would, and a command that needs arguments (or Tab) goes into the composer to finish. `/tasks`
 in the composer moves to the sidebar's Workers tree, and `/resume` to its session search.
 
-<!-- From #10289 -->
 The Plugins panel, the Settings window's **Plugins** section (the puzzle button in the sidebar's
 footer, or `/plugins` in the composer), turns plugins on and off and edits their settings, saved and
 applied at once, as `/plugins` does in the terminal. A plugin that declares its settings menu shows it there, sign-ins
 and `/keys` entries included, as dialogs in the page; any other plugin's own menu opens in the
 terminal.
 
-<!-- From #10319 -->
+## Plugin side panels
 
-```diff
-@@ -2384 +2384,2 @@
--default, and opens its settings menu (`/plugins configure linear` reopens it). The
-+default, and opens its settings menu (`/plugins configure linear` reopens it, and
-+the web UI's plugins panel shows it too). The
-```
-
-<!-- From #10328 -->
-
-```diff
-@@ -24 +24,2 @@
--`/logfire login`). Reopen it with `/plugins configure logfire_mcp`; see
-+`/logfire login`). Reopen it with `/plugins configure logfire_mcp`, or in the web UI's
-+plugins panel; see
-```
-
-<!-- From #10330 -->
-
-```diff
-@@ -17,2 +17,3 @@
--token kept in `/keys`. `/google-workspace` opens its settings menu: the `/keys`
--entry to use (`GOOGLE_ACCESS_TOKEN` by default), products, and read-only tools; see
-+token kept in `/keys`. `/google-workspace` opens its settings menu (the web UI's
-+plugins panel shows it too): the `/keys` entry to use (`GOOGLE_ACCESS_TOKEN` by
-+default), products, and read-only tools; see
-```
-
-<!-- From #10333 -->
-
-```diff
-@@ -2515,2 +2515,2 @@
--its settings menu. Each option below is a row there; each edit saves at once and
--applies from the next run. The last command replaces the built-in configuration
-+its settings menu; the web UI's plugins panel shows the same menu. Each option below
-+is a row there; each edit saves at once and applies from the next run. The last command replaces the built-in configuration
-```
-
-```diff
-@@ -2551,2 +2551,3 @@
--Choose **Logfire project** in the settings menu (`/plugins configure observability`, or
--`c` on `observability` in `/plugins`):
-+Choose **Logfire project** in the settings menu (`/plugins configure observability`,
-+`c` on `observability` in `/plugins`, or **Change…** on the row in the web UI's plugins
-+panel, where each step below is a dialog in the page):
-```
-
-```diff
-@@ -2559,2 +2560,4 @@
--2. Sign in, or sign up, in the browser. Pax prints the link too, so it works over SSH.
--3. Pick one of the projects you can write to (`/` to search, Enter to use it).
-+2. Sign in, or sign up, in the browser. A waiting screen shows the link too, so it
-+   works over SSH; Esc there cancels the sign-in and changes nothing.
-+3. Pick one of the projects you can write to (typing filters a list of more than
-+   eight; Enter uses it).
-```
-
-<!-- From #10334 -->
-
-```diff
-@@ -1789 +1789,3 @@
--**Agent folders**. The list saves each change immediately; no JSON editing is
-+**Agent folders**, or with its **Change…** button in the
-+[web UI](#web-ui)'s plugins panel, where each step below opens as a dialog in
-+the page. The list saves each change immediately; no JSON editing is
-```
-
-```diff
-@@ -1792 +1794 @@
--- **Add directory path** (`a`) accepts one local directory. An unprefixed
-+- **Add directory path** accepts one local directory. An unprefixed
-```
-
-```diff
-@@ -1800,8 +1802,10 @@
--- **Browse local directories** (`b`) includes hidden folders. Type to filter,
--  Enter to open a folder, Left to go to its parent, and **Use this directory**
--  to select it. The choice is saved as an absolute path, used in every project;
--  type a relative path with **Add directory path** to follow each project
--  instead. Ctrl+L opens the full current path for viewing or navigation.
--- Enter on an entry opens its actions. `e` edits its current value; `d` removes
--  it from the search without deleting files. Esc cancels an edit or returns to
--  the previous menu; **Save & close** returns with changes already saved.
-+- **Browse local directories** includes hidden folders. Pick a folder to open
-+  it, **..** to go to its parent, and **Use this directory** to select it; in
-+  the terminal, type to filter a long list. The choice is saved as an absolute
-+  path, used in every project; type a relative path with **Add directory path**
-+  to follow each project instead. **Go to path** shows the full current path
-+  for viewing or navigation.
-+- Choosing an entry opens its actions: edit its current value, replace it by
-+  browsing, or remove it from the search without deleting files. Esc cancels an
-+  edit or returns to the previous menu, and an empty edit changes nothing;
-+  **Save & close** returns with changes already saved.
-```
-
-<!-- From #10357 -->
 Plugins can add a panel on the right, toggled by its button at the top right or Cmd/Ctrl+Shift+L,
 resizable by its left edge, and remembered by the browser. The `observability` plugin's shows
 Logfire's live view of the current conversation, opened at the latest turn. Logfire does not let
@@ -308,7 +215,8 @@ other sites show its pages inside theirs today, so the panel opens it in a windo
 instead, and points that window at each new turn. Without a Logfire project the panel says how to
 set one up.
 
-<!-- From #10359 -->
+## Workers
+
 When the agent delegates to sub-agents, a **Workers** tree appears under the current session:
 one row per worker, under the worker that started it, with its agent, model, elapsed time, and
 last action. Click one, or the link on the tool call that started it, to watch its transcript
@@ -320,7 +228,8 @@ history, its reply streams into its transcript, and the session and its agent ne
 does. `Explore` and `Plan` workers are one-shot and take no follow-ups. **← Session**, or the session's
 row, goes back.
 
-<!-- From #10372 -->
+## Launch options and updates
+
 `pax --web --port PORT` listens on PORT for that launch (`0` picks a free one). `--token-file PATH`
 takes the launch's token from a file only you can read, instead of making one, for a program that
 starts Pax and keeps the token itself: Pax then listens on 127.0.0.1 only, the printed address
