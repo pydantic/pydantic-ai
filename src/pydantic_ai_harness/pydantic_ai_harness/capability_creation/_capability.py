@@ -91,9 +91,9 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
     escape the sandbox, and a read-only workspace promises the model changes
     nothing. The run is also refused unless `directory` has `'operator'`
     [authority][pydantic_ai.messages.Authority] in that workspace, because the
-    code there runs as the operator's. The checks run when the capability
-    becomes active (`on_activate`), so with `defer_loading` they run when the
-    capability loads, and again before each authoring tool call, in case the
+    code there runs as the operator's. The checks run in `before_run`, or with
+    `defer_loading`, which skips it, in `on_activate` when the capability
+    loads. They run again before each authoring tool call, in case the
     directory was replaced since. A refusal fails the run. `load_active` makes
     them against the workspace it is given before it loads anything.
 
@@ -142,16 +142,21 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
             await self._check_operator_path(ws, module, label='module file', fix=_MODULE_FIX)
         return await anyio.to_thread.run_sync(self.store.load_active, abandon_on_cancel=True)
 
-    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Refuse to become active, before any authoring tool is offered, when the workspace doesn't allow authoring.
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Refuse the run up front, rather than on the first tool call, when the workspace doesn't allow authoring."""
+        await self._check_workspace(ctx.workspace)
 
-        That's as the run starts for a capability that's always on or loaded in the history the run resumes from, and
-        when it loads with `defer_loading`. The `UserError` fails the run either way. A deferred copy in a run a durable
-        engine recorded before this replays without it (see `_CHECK_ON_ACTIVATE_PATCH`), as does one loaded after a
-        wait on pgtask, where a patch first asked after the run suspended answers that way: the check before each
-        authoring tool call still refuses.
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Refuse to load with `defer_loading`, which skips `before_run`, when the workspace doesn't allow authoring.
+
+        That's when the model or code loads it, or as the run starts for one loaded in the history the run resumes
+        from. The `UserError` fails the run. A copy that's always on is checked by `before_run` instead, before the
+        run's toolsets are entered, and in the order a durable engine recorded it. A deferred copy in a run a durable
+        engine recorded before this replays without the check (see `_CHECK_ON_ACTIVATE_PATCH`), as does one loaded
+        after a wait on pgtask, where a patch first asked after the run suspended answers that way: the check before
+        each authoring tool call still refuses.
         """
-        if not self.defer_loading or await replay_patched(ctx, _CHECK_ON_ACTIVATE_PATCH):
+        if self.defer_loading and await replay_patched(ctx, _CHECK_ON_ACTIVATE_PATCH):
             await self._check_workspace(ctx.workspace)
 
     async def before_tool_execute(
