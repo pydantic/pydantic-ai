@@ -48,11 +48,13 @@ from pydantic_ai_pax.config.plugin_requirements import apply_requirements, store
 from pydantic_ai_pax.config.project_settings import PROJECT_FILE, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
 from pydantic_ai_pax.mcp import MCPSettings, StdioServer
+from pydantic_ai_pax.models import model_settings
 from pydantic_ai_pax.models.model_settings import model_settings_from_json
 from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
+from pydantic_ai_pax.ui.menus import model_menu
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
 from pydantic_ai_pax.ui.menus.footer_menu import FOOTER_SETTING
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
@@ -2773,18 +2775,31 @@ def test_database_from_before_one_time_notices_keeps_its_settings(tmp_path: Path
         assert connection.execute('PRAGMA user_version').fetchone() == (1,)
 
 
-def test_older_builds_ignore_a_saved_persistent_reasoning_setting(tmp_path: Path) -> None:
+def test_older_builds_ignore_a_saved_persistent_reasoning_setting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A build without the setting reads the rest of the row, and its edits keep the setting saved."""
+
+    class LegacyForm(BaseModel):
+        model_config = ConfigDict(extra='forbid', strict=True)
+        max_tokens: int | None = None
+
+    monkeypatch.setattr(model_settings, 'ModelSettingsForm', LegacyForm)
+    monkeypatch.setattr(model_menu, 'ModelSettingsForm', LegacyForm)
+
+    def validate_nothing(*, model: str, form: LegacyForm) -> None:
+        pass
+
+    monkeypatch.setattr(model_menu, 'validate_model_options', validate_nothing)
     store = SettingsStore(tmp_path / 'config.db')
     model = 'openai:gpt-6.3-astra'
     store.save_model_settings(model, {'openai_persistent_reasoning': False, 'max_tokens': 100})
-    legacy = {k: v for k, v in store.model_settings(model).items() if k != 'openai_persistent_reasoning'}
-    assert model_settings_from_json(legacy).model_dump(exclude_none=True) == {'max_tokens': 100}
+    assert model_settings_from_json(store.model_settings(model)).model_dump(exclude_none=True) == {'max_tokens': 100}
     source = ModelSettingsSource(store, model)
     row = FieldMenu(source).row_for('max_tokens')
     assert row is not None
-    source.reset(row)
-    assert store.model_settings(model) == {'openai_persistent_reasoning': False}
+    assert source.apply(row, '200').startswith('Saved')
+    assert store.model_settings(model) == {'openai_persistent_reasoning': False, 'max_tokens': 200}
 
 
 def test_input_preferences_roundtrip_and_unknown_settings_survive(
