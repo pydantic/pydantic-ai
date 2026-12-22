@@ -4239,6 +4239,27 @@ class TestPlaywrightBrowserLifecycle:
         assert exited_at_unload == [True]
         assert cm.entries == 2 and len(cm.driver.chromium.launched) == 2
 
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_a_copy_loaded_mid_run_raises_its_close_error_at_run_end(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`on_deactivate` isn't told the run's outcome, so it raises a close error rather than dropping it."""
+        cm = _install_fake_driver(monkeypatch, _FakePage(), close_error=RuntimeError('close failed'))
+        calls = [
+            ToolCallPart('load_capability', {'id': 'playwright_browser'}, tool_call_id='load'),
+            ToolCallPart('screenshot', {}, tool_call_id='screenshot'),
+        ]
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = sum(isinstance(message, ModelResponse) for message in messages)
+            return ModelResponse(parts=[calls[step] if step < len(calls) else TextPart('done')])
+
+        browser = PlaywrightBrowser[None](defer_loading=True, description='A browser.')
+        agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[browser])
+        with pytest.raises(RuntimeError, match='close failed'):
+            await agent.run('go')
+        assert cm.exited is True
+
     async def test_a_browser_active_from_the_start_keeps_the_run_error_over_a_close_error(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
