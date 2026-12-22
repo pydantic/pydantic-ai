@@ -673,9 +673,7 @@ class ModelRequestParameters:
     def with_default_output_mode(self, output_mode: StructuredOutputMode) -> ModelRequestParameters:
         """Set the default output mode if the current mode is 'auto', atomically updating allow_text_output.
 
-        No-op if the current output_mode is not 'auto'. This ensures the two fields stay in sync —
-        output_mode='tool' implies allow_text_output=False, while 'native' and 'prompted' imply
-        allow_text_output=True.
+        No-op if the current output_mode is not 'auto'. Otherwise sets `allow_text_output` from the resolved mode: `True` for 'native' and 'prompted', `False` for 'tool'. Agent requests can pair `output_mode='tool'` with `allow_text_output=True` for output types that accept text, so do not infer one field from the other.
         """
         if self.output_mode != 'auto':
             return self
