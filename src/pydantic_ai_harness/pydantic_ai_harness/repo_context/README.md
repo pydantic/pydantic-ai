@@ -367,6 +367,10 @@ cache-relevant paths separate:
   note is enqueued in the message tail, never in the system prompt, and cannot
   invalidate the cached prefix.
 
+## Two of them
+
+`RepoContext` declares the default `id` `'repo_context'`, since two would read the same files from the run's workspace. Two on one agent, such as one of your own beside the one `Coder` bundles, combine into one: list options such as `filenames` are unioned, and any other option both set takes the later value. A `RepoContext` passed to a run replaces the agent's instead of combining with it. To keep two apart, give one its own `id`.
+
 ## Configuration
 
 ```python {test="skip"}

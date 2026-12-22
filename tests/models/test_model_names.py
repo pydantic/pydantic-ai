@@ -240,7 +240,13 @@ SDK_MODEL_LITERALS = [
     SdkModelLiteral('openai-image', 'openai', ImageModel, LatestOpenAIImageModelNames),
     SdkModelLiteral('openai-embedding', 'openai', EmbeddingModel, LatestOpenAIEmbeddingModelNames),
     SdkModelLiteral('openai-transcription', 'openai', AudioModel, LatestOpenAITranscriptionModelNames),
-    SdkModelLiteral('anthropic', 'anthropic', ModelParam, AnthropicModelName, frozenset({'claude-fable-5-2'})),
+    SdkModelLiteral(
+        'anthropic',
+        'anthropic',
+        ModelParam,
+        AnthropicModelName,
+        frozenset({'claude-fable-5-2', 'claude-opus-5-6', 'claude-sonnet-5-6'}),
+    ),
     SdkModelLiteral('xai', 'xai-sdk', ChatModel, XaiModelName, frozenset({'grok-4.7'})),
     SdkModelLiteral('xai-image', 'xai-sdk', ImageGenerationModel, LatestXaiImageGenerationModelNames),
 ]
