@@ -190,7 +190,7 @@ For the `zoom` and `cursor_position` actions, also implement
 - If the screen changes size, a call that gives positions is refused until the model takes a new screenshot.
 - When one `computer` call in a model response fails, the response's later `computer` calls don't run, and the model
   is told so.
-- A drag must finish within one run, approvals included: when a run ends, held mouse buttons are released.
+- A drag must finish within one run, approvals included: when a run ends, or `ComputerUse` is unloaded, held mouse buttons are released.
 
 ## Telemetry
 

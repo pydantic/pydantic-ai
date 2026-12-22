@@ -1530,7 +1530,7 @@ The `computer` tool shows and controls this computer's screen.
         assert "Could not release the mouse buttons ['left'] when the run ended" in caplog.text
 
     @pytest.mark.moves_cache_prefix(reason='loading the capability adds the native computer tool to `tools`')
-    async def test_a_computer_use_loaded_mid_run_releases_at_the_end_of_each_call(self) -> None:
+    async def test_a_computer_use_loaded_mid_run_keeps_buttons_pressed_until_the_run_ends(self) -> None:
         provider = ScreenProvider()
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1547,8 +1547,13 @@ The `computer` tool shows and controls this computer's screen.
         agent = Agent(FunctionModel(respond), capabilities=[provider.capability(), ComputerUse(defer_loading=True)])
         _, pressed, _ = _returns((await agent.run('Go.')).all_messages())
 
-        assert pressed.content == ['Ran 1 action. Screenshot attached (1280x800).', SCREENSHOT]
-        assert provider.actions == [MouseDown(), MouseUp(), MouseMove(x=5, y=5)]
+        # It's activated when it's loaded, so its deactivation at the run's end releases the button, as for one
+        # that's always on.
+        assert pressed.content == [
+            'Ran 1 action. The left mouse button is still pressed. Screenshot attached (1280x800).',
+            SCREENSHOT,
+        ]
+        assert provider.actions == [MouseDown(), MouseMove(x=5, y=5), MouseUp()]
 
     async def test_a_call_whose_screenshot_fails_releases_the_buttons_it_holds(self) -> None:
         class FirstScreenshotFails(ScreenBackend):
