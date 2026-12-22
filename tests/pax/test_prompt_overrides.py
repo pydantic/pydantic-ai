@@ -1999,7 +1999,7 @@ async def test_no_persistent_reasoning_notice_when_a_supplied_agent_sets_reasoni
         await shell.close('exit')
 
 
-async def test_persistent_reasoning_notice_shows_once_per_user(tmp_path: Path) -> None:
+async def test_persistent_reasoning_notice_shows_once_per_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Shown on the first turn on GPT-6.3 Astra with it on, then never again, even after a restart.
 
     Not a VCR test: the notice prints before any request.
@@ -2011,8 +2011,12 @@ async def test_persistent_reasoning_notice_shows_once_per_user(tmp_path: Path) -
         assert (await shell.run_turn(TurnStart(text='hello'))).outcome == 'completed'
         assert _PERSISTENT_NOTICE not in buf.getvalue()
         assert (await shell.run_turn(TurnStart(text=f'${_ASTRA} hello'))).outcome == 'completed'
+        writes: list[str] = []
+        monkeypatch.setattr(store, 'first_notice', writes.append)
         assert (await shell.run_turn(TurnStart(text=f'${_ASTRA} again'))).outcome == 'completed'
         assert buf.getvalue().count(_PERSISTENT_NOTICE) == 1
+        assert writes == []
+        monkeypatch.undo()
     finally:
         await shell.close('exit')
     shell, buf, _, _ = _recording_shell(tmp_path, session_model=_ASTRA, known={_ASTRA: _ASTRA}, store=store)

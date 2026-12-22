@@ -16,7 +16,7 @@ from contextlib import (
 from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from pathlib import Path
-from typing import Any, Generic, TypeAlias, TypeVar, cast
+from typing import Generic, TypeAlias, TypeVar, cast
 
 from anyio import (
     CancelScope,
@@ -1259,6 +1259,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _question_status: QuestionStatus[DepsT] = field(init=False, repr=False)
     _footer_activity: FooterActivity[DepsT] = field(init=False, repr=False)
     _measured_model: str | None = field(default=None, init=False, repr=False)
+    _persistent_reasoning_noticed: bool = field(default=False, init=False, repr=False)
+    """Whether this session already recorded the one-time persistent reasoning notice, so later turns skip the write."""
     """The model whose completed turn measured the status row's figures; `None` once the model changes."""
     _inbox: PromptInbox = field(default_factory=PromptInbox, init=False, repr=False)
     """Input `send_input` entered while no editor reads keys, as in a shell driven only by a plugin."""
@@ -3175,13 +3177,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Say once per user, on their first turn with it on, that persistent reasoning is on and where to turn it off."""
         from pydantic_ai_pax.models.model_settings import PERSISTENT_REASONING_NOTICE, persistent_reasoning_on
 
+        if self._persistent_reasoning_noticed or override.effort is not None or _agent_sets_reasoning(self.agent):
+            return
         saved = {**self.context.account_settings(model), **self.context.store.model_settings(model)}
-        if (
-            override.effort is None
-            and not _agent_sets_reasoning(self.agent)
-            and persistent_reasoning_on(model=self.context.settings_model(model), saved=saved)
-            and self.context.store.first_notice('persistent-reasoning')
-        ):
+        if not persistent_reasoning_on(model=self.context.settings_model(model), saved=saved):
+            return
+        self._persistent_reasoning_noticed = True
+        if self.context.store.first_notice('persistent-reasoning'):
             _report_muted(PERSISTENT_REASONING_NOTICE, self.console)
 
     def _report_effort_error(self, exc: InlineEffortError, session_model: str) -> None:
@@ -3315,7 +3317,7 @@ def _report_unknown_outcomes(session: Session[DepsT, OutputT], console: Console)
         )
 
 
-def _agent_sets_reasoning(agent: AbstractAgent[Any, Any]) -> bool:
+def _agent_sets_reasoning(agent: AbstractAgent[DepsT, OutputT]) -> bool:
     """Whether a supplied agent's own settings may set the reasoning, which Pax's persistent reasoning default yields to."""
     if isinstance(agent, StockAgent) or not isinstance(agent, Agent):
         return False

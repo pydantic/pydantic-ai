@@ -2759,7 +2759,10 @@ def test_database_from_before_folder_trust_keeps_its_settings_and_trusts_nothing
 
 
 def test_database_from_before_one_time_notices_keeps_its_settings(tmp_path: Path) -> None:
-    """A database an older build wrote has no `shown_notices` table: it gains an empty one and keeps the rest."""
+    """A database an older build wrote has no `shown_notices` table: it gains an empty one and keeps the rest.
+
+    Not a VCR test: opening a SQLite database makes no provider request.
+    """
     path = tmp_path / 'config.db'
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute('PRAGMA user_version = 1')
@@ -2778,7 +2781,10 @@ def test_database_from_before_one_time_notices_keeps_its_settings(tmp_path: Path
 def test_older_builds_ignore_a_saved_persistent_reasoning_setting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A build without the setting reads the rest of the row, and its edits keep the setting saved."""
+    """A build without the setting reads the rest of the row, and its edits keep the setting saved.
+
+    Not a VCR test: reading and saving model settings makes no provider request.
+    """
 
     class LegacyForm(BaseModel):
         model_config = ConfigDict(extra='forbid', strict=True)
