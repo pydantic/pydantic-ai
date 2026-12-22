@@ -545,7 +545,7 @@ class RunInstrumentation:
             content=content,
             links=links,
             parent=self._parent_context(parent),
-            is_control_flow=self._ctx.durability.is_suspension_error,
+            is_control_flow=lambda error: self._ctx.durability.is_suspension_error(error),
         ) as span:
             yield span
 
