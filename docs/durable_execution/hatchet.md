@@ -42,7 +42,7 @@ The extra installs `hatchet-sdk` 2.0, which needs a Hatchet engine of v0.80.0 or
 
 Attach `HatchetDurability` to the agent, call the agent from a durable task, and pass the capability's [`workflows`][pydantic_ai.durable_exec.hatchet.HatchetDurability.workflows] to the worker alongside that task:
 
-```python {title="hatchet_agent.py" test="skip"}
+```python {title="hatchet_agent.py" test="skip - needs a Hatchet server and API token"}
 from hatchet_sdk import DurableContext, Hatchet
 from pydantic import BaseModel
 
@@ -101,11 +101,34 @@ A function tool's arguments reach its durable task as JSON. A `SecretStr`, `Secr
 
 ### Model Selection at Runtime
 
-A [`Model`][pydantic_ai.models.Model] instance can't be serialized into a task. Register the models a run may switch to with `models=` and refer to them by key; model name strings cross as written and are built on the worker.
+A [`Model`][pydantic_ai.models.Model] instance can't be serialized into a task. Register the models a run may switch to with `models=` and refer to them by key; model name strings cross as written and are built on the worker. To use a test model with an agent built at module level, register it in your test setup with `register_model()` on the same `HatchetDurability` instance, which the worker must share, then select it by key with `agent.run(model=...)` or [`agent.override(model=...)`][pydantic_ai.agent.Agent.override].
+
+### Capabilities at Runtime
+
+Hatchet registers its tasks before the worker starts, so a per-run capability (`agent.run(capabilities=[...])`) inside a durable task follows the same rules as on [Temporal](../harness/temporal.md#capabilities-at-runtime): one that only adds hooks, instructions or settings is allowed, and one that needs registering (an executing toolset, `@durable_operation` methods, toolset or model wrapping, model choice or a workspace) raises a `UserError`.
+
+### Dynamic Toolsets
+
+A [`DynamicToolset`][pydantic_ai.toolsets.DynamicToolset]'s factory is re-resolved inside each child task that lists or calls its tools, with the run context of that task. If the tool it returns for a call has a different argument schema or [`kind`][pydantic_ai.tools.ToolDefinition.kind] than the one it listed, such as one that needs approval when the listed one didn't, the call raises a [`UserError`][pydantic_ai.exceptions.UserError] instead of running the tool. What a `prepare_tools` or other wrapper changes in the listed tool doesn't count.
 
 ### Running a Tool in the Durable Task
 
 `durable=False` on an async function tool runs it in the durable task itself instead of a child task; see [Running a tool outside the durable unit](./overview.md#running-a-tool-outside-the-durable-unit). A tool's `'hatchet'` metadata can also be `False` for the same effect.
+
+[`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] raises a [`UserError`][pydantic_ai.exceptions.UserError] in the durable task, including in such a tool or a capability hook (see [#16537](https://github.com/pydantic/pydantic-ai/issues/16537)): Hatchet identifies each recorded child task by the order it starts in, so on a replay work running alongside the run could start its child tasks in a different order and read the recorded result of another one. See [Work that outlives a step](../capabilities/custom.md#in-flight-work).
+
+### Waiting for approvals and answers
+
+A [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md#a-handler-that-takes-a-token) handler that takes a resume token, and Pydantic AI Harness's [`AskUser`](../harness/ask-user.md), get an answer on a deferred tool call without ending the run, through [`wait_for_external_event`][pydantic_ai.external_events.wait_for_external_event]. Under `HatchetDurability`, in the durable task, the answer is a Hatchet event the durable task waits for with `DurableContext.aio_wait_for`, which Hatchet records in the task's event log.
+
+- **The token names the durable task run**: it's `<task run ID>:<key>`, where `key` is random and drawn in a child task the event log records, so a replay hands out the same token, and no token can be worked out from the run's ID or from another wait's token.
+- **`ask` runs in a child task**, as a capability's [durable operation](../capabilities/custom.md#durable-capability-operations) does: the answerer of `AskUser` (with its default `id`) and the handler of a `HandleDeferredToolCalls` given an `id` run inside the capability's own, so the child task's answer is recorded and a replay doesn't call it again. A plain function passed as `ask` to `wait_for_external_event` directly isn't a durable operation and raises a [`UserError`][pydantic_ai.exceptions.UserError]: it would be a closure over the live run, which a child task that can run on another worker can't call.
+- **The answer is a Hatchet event**: [`resolve_external_event(hatchet, token, payload)`][pydantic_ai.durable_exec.hatchet.resolve_external_event] pushes it, scoped to the token, and [`fail_external_event(hatchet, token, reason)`][pydantic_ai.durable_exec.hatchet.fail_external_event] ends the wait without an answer. Both are `async`, and work from any process with a Hatchet client for the tenant, such as the endpoint your approval UI posts to. The durable task only sees events pushed after the time it took just before it called `ask`, so one pushed while `ask` ran still counts, and an event with the wait's key whose payload matches neither helper's format ends the wait with an [`ExternalEventError`][pydantic_ai.external_events.ExternalEventError].
+- **A `timeout` is a Hatchet sleep the wait races the event against**: when it passes first, the wait raises `ExternalEventError`, and `HandleDeferredToolCalls` denies the pending calls.
+
+Hatchet evicts a durable task that has waited past its eviction policy's idle time, 15 minutes by default, freeing its worker slot, and runs it again from its event log once the event arrives. So the wait doesn't keep the run's other work going: tasks the run has in flight don't survive an eviction, which is why [`keeps_tasks_across_waits`][pydantic_ai.tools.RunDurability.keeps_tasks_across_waits] is `False`. Set the durable task's `eviction_policy` for how long it holds its slot.
+
+The token isn't a credential: its key is in the recorded result of the `draw_key` child task. Anyone allowed to push events on the Hatchet tenant can bypass your approval endpoint and resolve the wait by calling [`resolve_external_event`][pydantic_ai.durable_exec.hatchet.resolve_external_event] or by pushing the same event directly. Protect the tenant's API as you would the durable tasks themselves, and authorize the approver in your endpoint.
 
 ### Parallel Tool Calls
 
@@ -121,13 +144,17 @@ A run's `timeout=` counts from the time the durable task first started the run, 
     - the IDs that [`ctx.enqueue()`][pydantic_ai.tools.RunContext.enqueue] gives the content it enqueues, which an `event_stream_handler` task gets with the [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent], and later model requests with the enqueued parts, e.g. from Pydantic AI Harness's `ReportRemainingBudget`
     - the `request_timeout` that [`RetryOnModelErrors`][pydantic_ai.capabilities.RetryOnModelErrors] gives a retry, which is what's left of the first attempt's when a `request_timeout` is set
 
+With [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] and a response handler in `fallback_on`, a streamed response the handlers reject now makes another attempt instead of being accepted, which spawns another model request task. A durable task in flight across the upgrade that streams with such a `ModelFallback` can then fail its replay with `NonDeterminismError`: let it finish on the previous version before upgrading.
+
+A [`ModelResponse`][pydantic_ai.messages.ModelResponse] redacts user info and query values from its [`provider_url`][pydantic_ai.messages.ModelResponse.provider_url] when it's built, including when a recorded one is read back. A durable task started before that change, whose provider URL carried user info or a query string, can fail its replay with `NonDeterminismError`, as the model request task's input now holds the redacted URL while Hatchet compares it with the raw one it recorded: let it finish on the previous version before upgrading.
+
 ### Streaming
 
 `event_stream_handler` sees the run's events: model events are handled live inside the model request task, and every other event in a task of its own that the durable task spawns.
 
 To observe a run from outside the durable task, as it happens or afterwards, pass `event_stream=True` (or a [`HatchetEventStream`][pydantic_ai.durable_exec.hatchet.HatchetEventStream]) to publish its events to a Hatchet [durable stream](https://docs.hatchet.run/home/durable-streams) topic, one per durable task and agent by default. Durable streams must be enabled for the Hatchet tenant: publishing to one without them raises a [`UserError`][pydantic_ai.exceptions.UserError]. [`stream_agent_events()`][pydantic_ai.durable_exec.hatchet.HatchetDurability.stream_agent_events] subscribes to it with the durable task's workflow run ID and yields the events typed and in order, ending with the [`AgentRunResultEvent`][pydantic_ai.run.AgentRunResultEvent] that carries the result:
 
-```python {title="hatchet_event_stream.py" test="skip" lint="skip"}
+```python {title="hatchet_event_stream.py" test="skip - fragment: awaits at the top level; hatchet and answer_question come from the examples above" lint="skip"}
 durability = HatchetDurability(hatchet, event_stream=True)
 agent = Agent('{{ openai:medium }}', name='geography', capabilities=[durability])
 
@@ -145,7 +172,7 @@ Model events are published from the model request task that produces them, so to
 
 `task_config` is the base [`HatchetTaskConfig`][pydantic_ai.durable_exec.hatchet.HatchetTaskConfig] for every task, by default a 60-second `execution_timeout` and no retries. `model_task_config`, `event_stream_handler_task_config` and `toolset_task_config` (keyed by toolset ID) are merged on top of it:
 
-```python {title="hatchet_task_config.py" test="skip" lint="skip"}
+```python {title="hatchet_task_config.py" test="skip - fragment: hatchet is the client from the examples above" lint="skip"}
 from datetime import timedelta
 
 from hatchet_sdk import RateLimit
@@ -160,7 +187,7 @@ durability = HatchetDurability(
 
 Hatchet registers each task once, so registration options like `retries`, `execution_timeout` and `rate_limits` can only vary per toolset. A tool's `'hatchet'` metadata can override the run options, which apply each time its task is spawned: `priority`, `sticky`, `desired_worker_labels` and `additional_metadata`.
 
-```python {title="hatchet_tool_metadata.py" test="skip" lint="skip"}
+```python {title="hatchet_tool_metadata.py" test="skip - fragment: toolset is your own toolset" lint="skip"}
 from hatchet_sdk import DesiredWorkerLabel
 
 

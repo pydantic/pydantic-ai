@@ -9,8 +9,6 @@ Run your agent's commands and file edits in a sandbox on your own [OpenSandbox](
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/opensandbox_sandbox/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: OpenSandbox: your agent's commands run in a sandbox on your OpenSandbox server
@@ -249,7 +247,7 @@ OpenSandbox's [Credential Vault](https://github.com/opensandbox-group/OpenSandbo
 
 Turn it on by passing `credential_proxy` and `network_policy` to `OpenSandboxBackend`. Both take the SDK's own objects and pass them on unchanged. In an image with `git` and `gh`, both then work as the token's owner, while `echo $GH_TOKEN` in the sandbox prints `placeholder`:
 
-```python {test="skip"}
+```python
 import base64
 
 from opensandbox.models.sandboxes import (
@@ -318,7 +316,7 @@ Before you rely on it:
 
 A deleted sandbox takes its files with it. To keep a workspace's files after you delete its sandbox, pass `volumes` to `OpenSandboxBackend`: the SDK's own `Volume` objects, for a host directory, a named volume (a Kubernetes PVC or a Docker named volume) or an OSSFS bucket, passed to `Sandbox.create` unchanged. Mount the volume at the working directory and a later sandbox created with the same volume starts with the files the last one left:
 
-```python {test="skip" names="defined"}
+```python {names="defined"}
 from opensandbox.models.sandboxes import PVC, Volume
 
 from pydantic_ai_harness.opensandbox_sandbox import OpenSandboxBackend
@@ -366,10 +364,10 @@ The sandbox is as isolated as the server's runtime makes it. A Docker container 
 | `working_dir` | Absolute directory commands start in and relative paths resolve against, created on first use if missing. Default: `/workspace`. `None` uses the image's own. |
 | `env` | Environment variables every command gets. Default: `None`. Nothing from your machine's environment reaches the sandbox. The agent's commands can read these, so leave out secrets it shouldn't see. |
 | `desktop` | Give the sandbox a graphical display for [`ComputerUse`](computer-use.md): `True` for 1280x800, or its `(width, height)`. The first use installs the screen's programs with `apt-get` when the image's user is root; passwordless `sudo` works only where the server allows it. The size applies when the display first starts. Default: `False`. |
-| `authority` | Who wrote the sandbox's files: `'none'` for files nobody on your side wrote, such as a cloned third-party repository, or `'user'` for the user's own. Capabilities that put a file into the prompt give it no more [authority](../workspace-custom.md#workspace-authority) than this. Default: `'operator'`, files you wrote. |
-| `path_authority` | An `authority` level for specific directories and files, overriding `authority` under them. The longest matching path wins. Paths are sandbox paths, relative to the working directory or absolute, and `~` isn't expanded. Default: `None`. |
+| `authority` | Who wrote the sandbox's files: `'none'` for files nobody on your side wrote, such as a cloned third-party repository, or `'user'` for the user's own. Capabilities that put a file into the prompt give it no more [authority](../workspace-custom.md#workspace-authority) than this. Default: `'operator'`, files you wrote. A mapping gives directories and files their own levels, such as `{'.': 'none', 'AGENTS.md': 'operator'}`: `'.'` is the working directory (`'operator'` when left out), and the most specific path wins. Paths are sandbox paths, relative to the working directory or absolute, and `~` isn't expanded. |
+| `path_authority` | Deprecated: put these paths in the `authority` mapping instead. Default: `None`. |
 
-`image`, `resource`, `allow_internet_access`, `network_policy` and `secure_access` only shape a new sandbox. `working_dir`, `env`, `sandbox_timeout`, `desktop`, `authority` and `path_authority` also apply when you reattach.
+`image`, `resource`, `allow_internet_access`, `network_policy` and `secure_access` only shape a new sandbox. `working_dir`, `env`, `sandbox_timeout`, `desktop` and `authority` also apply when you reattach.
 
 ## Limits
 
@@ -390,7 +388,7 @@ Add a durability capability next to `OpenSandbox(image=...)`. [Workspaces](../wo
 
 ## Telemetry
 
-`OpenSandbox` emits no spans of its own. Core's [instrumentation](../capabilities/instrumentation.md) records `pydantic_ai.workspace.provider` (`opensandbox`) and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation runs inside its tool call's span.
+`OpenSandbox` records creating its sandbox, or attaching to the one `ref` names, as a `workspace create` or `workspace attach` span, under the call that needed it ([workspace spans](../logfire.md#workspace-spans)), with `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`. A failure sets `error.type` and an error status. Core's [instrumentation](../capabilities/instrumentation.md) records `pydantic_ai.workspace.provider` (`opensandbox`) and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation is a [`workspace {operation}` span](../logfire.md#workspace-spans) under its tool call's span.
 
 The OpenSandbox SDK reports how long each create took to your server's `/metrics/events`. Set `OPENSANDBOX_DISABLE_METRICS=1`, or pass `ConnectionConfig(disable_metrics=True)`, to turn that off.
 

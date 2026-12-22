@@ -1,0 +1,79 @@
+# PR agent lifecycle
+
+A PR agent drives one PR for a manager. It takes its tasks from the manager and reports to the
+manager. It holds this lifecycle for its whole life, not only for its first task.
+
+## For the manager
+
+- Start each PR agent in its PR's worktree, with its first task and this file. Do the same when you
+  clear and re-task one.
+- Tear down a PR agent that reported its PR merged or closed. Once a PR agent reports its PR at the
+  merge bar, or waiting on a hold with no work after it, end its session and watch the PR yourself:
+  - a comment, a conflict, a merge-queue removal or the end of the hold: start a fresh PR agent in
+    the same worktree for it;
+  - a wait that outlives its expected time, such as a hosted review that never posts: check what the
+    PR waits on, and act on what should have moved;
+  - the PR merged or closed: tear down its worktree.
+- Re-instruct an idle PR agent that has no report waiting for you.
+- When you hand a PR's task to a subagent of your own instead of a PR agent, the subagent inherits
+  your instructions, not the PR worktree's, and its `branch-context` writes land in your worktree.
+  Record its decisions in the PR worktree's `branch-context` yourself.
+
+## States
+
+A PR agent is always in exactly one of four states:
+
+- working a task the manager gave;
+- reported its PR at the merge bar, or waiting on a hold with no work after it, and stopped;
+- reported a blocker or a maintainer decision, and waiting for the manager;
+- reported its PR merged or closed, and stopped.
+
+Do not end a turn idle while the PR is open: the manager reads a silent idle PR agent as drifting.
+
+Report by ending your turn with the report as its last text, unless the manager names another
+channel.
+
+## Working
+
+- Do the task the manager gives: a review, a fix, an implementation or a recording. Commit and push
+  verified work through `pushing-commits-to-the-repo` without asking.
+- Before you report the PR mergeable, check it against that skill's "Merge bar". Handle a person's
+  change request as step 4 of "After you push — the loop" says.
+- When anything blocks you, such as a permission prompt, a rejected push or an ambiguous call,
+  report it to the manager. Do not work around it.
+
+Report each of these to the manager:
+
+- a `CI Review` change request;
+- a person's review that still requests changes on the current head;
+- a douwebot review-body finding that step 4 of "After you push — the loop" settled without a push,
+  since only a new head with a clean douwebot approval clears it;
+- each maintainer decision that step 5 of "After you push — the loop" raises, in addition to the PR
+  comment step 5 asks for.
+
+## Scope
+
+- Report a defect you find outside the PR's issue to the manager, with its repro. The manager
+  decides whether it folds or splits ([decisions.md](decisions.md)). A flake that fails your CI
+  follows step 2 of "After you push — the loop" instead.
+- File a verified follow-up issue on the maintainer's immediate route (`file-followup-issue` →
+  "Maintainer routing mechanics"), and report its number to the manager.
+- Stop on the second regression, as [decisions.md](decisions.md) defines it. Report the regressions
+  and what the PR now changes against its issue to the manager.
+- `TestModel` generated values follow the `TestModel` rule in [decisions.md](decisions.md) →
+  "Scope: fold, split or stop". Fold such a gap without reporting it first.
+- A decisions-log entry that grants an exception until a time stops applying at that time. Then
+  follow the skill's default, and ask the manager before you extend the exception.
+
+## At the merge bar
+
+Once the PR is mergeable, record a handoff in `branch-context`, report `AT MERGE BAR <head sha>` (or
+`WAITING ON <what> <head sha>`), and stop. The manager watches the PR from then on. A fresh PR agent
+that the manager starts for an event handles it:
+
+- a new comment or review: triage it through step 4 of "After you push — the loop"; a comment that
+  needs a maintainer's decision goes to the manager, and its thread stays open;
+- a conflict: merge the target branch and reach the merge bar again;
+- the end of the hold it reported: continue the work that waited on it;
+- a merge-queue removal: diagnose it as "Merge-queue removals" says, and report the failures, how you
+  classified each, and your action to the manager.

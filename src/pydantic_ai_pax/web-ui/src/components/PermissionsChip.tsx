@@ -2,13 +2,14 @@ import { useContext } from 'react'
 import { SessionContext } from '../api'
 import type { PermissionMode, StatusInfo } from '../protocol'
 import { ShieldIcon } from './icons'
+import { errorMessage } from '../format'
 
 const ORDER: readonly PermissionMode[] = ['full', 'auto', 'read-only']
 const MODES: Record<PermissionMode, { label: string; title: string }> = {
   full: { label: 'Full access', title: 'Everything runs without asking.' },
   auto: {
     label: 'Auto',
-    title: 'File edits and commands run; commands that delete, push, install, or reach the network ask first.',
+    title: 'File edits run; commands ask first only when a reviewer flags them as destructive or they delete, push, install, or reach the network.',
   },
   'read-only': { label: 'Read only', title: 'Every file write and command asks first.' },
 }
@@ -21,7 +22,7 @@ export function PermissionsChip({ status, onError }: { status: StatusInfo | null
   const choose = (value: string) =>
     void session
       .setField({ kind: 'commands', name: 'permissions' }, 'run.permissions', value)
-      .catch((error: unknown) => onError(error instanceof Error ? error.message : String(error)))
+      .catch((error: unknown) => onError(errorMessage(error)))
   return (
     <label className={`switch permissions ${mode === 'full' ? '' : 'on'}`} title={`Permissions: ${MODES[mode].title}`}>
       <ShieldIcon size={13} />

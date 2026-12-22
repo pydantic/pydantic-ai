@@ -7,17 +7,16 @@ from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import cached_property
-from typing import Literal, assert_never
+from typing import TYPE_CHECKING, Literal, assert_never
 
 import anyio
-import httpx
 import httpx2
 from pydantic import ConfigDict, JsonValue, TypeAdapter
 from typing_extensions import TypedDict
 
 from ... import _model_errors, _utils
-from ..._file_input import files_outside_media_types
-from ..._http import DEFAULT_HTTP_TIMEOUT
+from ..._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, files_outside_media_types
+from ..._http import DEFAULT_HTTP_TIMEOUT, legacy_httpx
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
 from ...exceptions import ModelHTTPError, UnexpectedModelBehavior, UserError
@@ -26,6 +25,7 @@ from ...messages import (
     BinaryContent,
     CachePoint,
     CompactionPart,
+    DocumentMediaType,
     FilePart,
     FileUrl,
     InstructionBaselinePart,
@@ -60,7 +60,14 @@ from ...native_tools import (
     WebSearchTool,
 )
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
-from ...profiles.google import GoogleModelProfile, google_interactions_model_profile
+from ...profiles.google import (
+    _IGNORED_SAMPLING_PARAMS,  # pyright: ignore[reportPrivateUsage]
+    _OFFICE_DOCUMENT_MEDIA_TYPES,  # pyright: ignore[reportPrivateUsage]
+    GoogleModelProfile,
+    _google_cloud_rejects_office_documents,  # pyright: ignore[reportPrivateUsage]
+    _with_google_cloud_sampling_params,  # pyright: ignore[reportPrivateUsage]
+    google_interactions_model_profile,
+)
 from ...providers import Provider, infer_provider
 from ...settings import ModelSettings, ThinkingEffort
 from ...usage import RequestUsage
@@ -79,12 +86,14 @@ from .. import (
     get_user_agent,
 )
 from .._tool_choice import resolve_tool_choice
+from .._transport_errors import redact_echoed_header_value
 
 try:
     from google.genai import Client, __version__ as _genai_version, interactions as gi
 
     # Interactions uses separate compatibility errors that the public google.genai.errors does not export.
     from google.genai._gaos.lib.compat_errors import APIConnectionError, APIError, APIStatusError, APITimeoutError
+    from google.genai._gaos.models import CreateInteractionRequestParam
     from google.genai.errors import ContinuationInterruptedError
     from google.genai.types import MediaResolution
 except ImportError as _import_error:
@@ -96,6 +105,15 @@ from ..google import LatestGoogleModelNames
 from ._replay import replay_step, step_index
 from ._response import JSON_OBJECT, media_kind, process_response, replay_steps
 from ._streaming import GoogleInteractionsStreamedResponse
+
+# A deprecated legacy `httpx.AsyncClient` raises its own status error, which google-genai wraps in an
+# `APIConnectionError`.
+# TODO(v3): drop this, along with legacy `httpx.AsyncClient` support.
+if TYPE_CHECKING:
+    from httpx import HTTPStatusError as _LegacyHTTPStatusError
+else:
+    # google-genai 3 doesn't require legacy `httpx`. Without it no error is its class, so `httpx2`'s stands in.
+    _LegacyHTTPStatusError = legacy_httpx.HTTPStatusError if legacy_httpx is not None else httpx2.HTTPStatusError
 
 __all__ = (
     'GoogleInteractionsModel',
@@ -113,6 +131,7 @@ too, as a `str`.
 
 _MODEL_NAME = TypeAdapter(gi.ModelParam)
 _ERROR_LIST = TypeAdapter(list[JsonValue])
+_GOOGLE_CLOUD_DOCUMENT_MEDIA_TYPES: frozenset[DocumentMediaType] = frozenset({'application/pdf', 'text/csv'})
 _CONTENT_PARAM = TypeAdapter(gi.ContentParam, config=ConfigDict(arbitrary_types_allowed=True))
 _RESPONSE_FORMAT = TypeAdapter(
     gi.CreateModelInteractionResponseFormatParam, config=ConfigDict(arbitrary_types_allowed=True)
@@ -138,18 +157,20 @@ class GoogleInteractionsModelSettings(ModelSettings, total=False):
 
     Sampling settings unsupported by this API (`top_k`, penalties, `logit_bias` and
     `parallel_tool_calls`) are ignored, and so is `max_retries`: the SDK has no per-request retry option.
+    On the models `google_ignores_sampling_params` covers, `temperature` and `top_p` are ignored too.
     Explicit caching and token counting are unavailable.
     Models that use thinking budgets retain their default effort: Interactions exposes only thinking levels.
 
     These native Interactions settings are ignored by `GoogleModel`, except for the shared
     `google_labels` and `google_video_resolution`.
-    Use the shared `thinking` and `service_tier` settings when switching between the two APIs.
+    Use the shared `thinking`, `thinking_summary`, and `service_tier` settings when switching
+    between the two APIs.
     """
 
     google_interactions_thinking_level: gi.ThinkingLevel
     """Native thinking level; overrides the shared `thinking` setting."""
     google_interactions_thinking_summaries: gi.ThinkingSummaries
-    """Whether the API includes thought summaries."""
+    """Whether the API includes thought summaries; overrides the shared `thinking_summary` setting."""
     google_interactions_safety_settings: list[gi.SafetySettingParam]
     """Safety settings in the Interactions API format. Support depends on the model and API."""
     google_interactions_response_format: gi.CreateModelInteractionResponseFormatParam
@@ -236,20 +257,53 @@ class GoogleInteractionsModel(Model[Client]):
         """Add the Interactions API's profile, and `deprecation` from the schedule of the API the client reaches.
 
         `google_supports_computer_use` is turned off on Google Cloud, as `GoogleModel` turns it off there, so a
-        `ComputerTool` error names `GoogleModel` only where it sends the tool.
+        `ComputerTool` error names `GoogleModel` only where it sends the tool. On Google Cloud,
+        `supported_document_media_types` is also narrowed to PDF and CSV, plus Word and Excel for the models Google
+        documents as reading them there.
+        `supports_system_prompts_before_user_turn` is turned off there too: a `system_input` step is verified only on
+        the Gemini API.
+
+        On Google Cloud, Gemini 3.5 Flash and Flash-Lite keep sending `temperature` and `top_p`, as Google Cloud
+        documents the sampling parameters ignored only from Gemini 3.6 Flash on
+        (<https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/content-generation-parameters>).
+        A user who has checked a model on Google Cloud can turn the omission back on with `profile=`.
         """
         profile = merge_profile(profile, google_interactions_model_profile(self.model_name))
         google_cloud = bool(self.client.vertexai)
         if google_cloud:
-            profile = merge_profile(profile, GoogleModelProfile(google_supports_computer_use=False))
+            document_media_types = profile.get('supported_document_media_types', KNOWN_DOCUMENT_MEDIA_TYPES)
+            readable_documents = _GOOGLE_CLOUD_DOCUMENT_MEDIA_TYPES
+            if not _google_cloud_rejects_office_documents(self.model_name):
+                readable_documents = readable_documents | _OFFICE_DOCUMENT_MEDIA_TYPES
+            profile = merge_profile(
+                profile,
+                GoogleModelProfile(
+                    google_supports_computer_use=False,
+                    supports_system_prompts_before_user_turn=False,
+                    # On Google Cloud, a document `content` part takes only PDF, CSV and Office files ("Only
+                    # application/pdf, text/csv, and supported Office/OpenDocument MIME types are supported",
+                    # `tests/models/test_file_format_support.py`). Word and Excel are dropped for the models Google
+                    # documents as not reading them, which `_google_cloud_rejects_office_documents` names.
+                    supported_document_media_types=document_media_types & readable_documents,
+                ),
+            )
+            profile = _with_google_cloud_sampling_params(profile, self.model_name)
         return _google_common.with_deprecation(self.model_name, profile, google_cloud=google_cloud)
+
+    def _unsupported_settings(self) -> frozenset[str]:
+        """Extend the class-level ignores with the sampling params this model ignores (see the profile)."""
+        unsupported = self.unsupported_settings
+        if self.profile.get('google_ignores_sampling_params', False):
+            unsupported = unsupported | _IGNORED_SAMPLING_PARAMS
+        return unsupported
 
     @cached_property
     def profile(self) -> GoogleModelProfile:
         """The model profile.
 
-        On the Gemini API, `gemini-3.1-flash-image` gets the thinking levels that API enforces for it, as on
-        `GoogleModel`, unless the provider or the `profile=` argument sets `google_thinking_levels`.
+        On the Gemini API, `gemini-3.1-flash-image` and `gemini-nano-banana-2.1` get the thinking levels that API
+        enforces for them, as on `GoogleModel`, unless the provider or the `profile=` argument sets
+        `google_thinking_levels`.
         `ImageGenerationTool` is only supported when `supports_image_output` is true.
         """
         profile = GoogleModelProfile(**super().profile)
@@ -337,6 +391,16 @@ class GoogleInteractionsModel(Model[Client]):
                 overrides.append('google_interactions_generation_config')
         return tuple(overrides)
 
+    def _settings_overriding_thinking_summary(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
+        overrides: list[str] = []
+        if 'google_interactions_thinking_summaries' in model_settings:
+            overrides.append('google_interactions_thinking_summaries')
+        if 'google_interactions_generation_config' in model_settings:
+            config = _GENERATION_CONFIG.validate_python(model_settings['google_interactions_generation_config'])
+            if 'thinking_summaries' in config:
+                overrides.append('google_interactions_generation_config')
+        return tuple(overrides)
+
     async def request(
         self,
         messages: list[ModelMessage],
@@ -349,7 +413,7 @@ class GoogleInteractionsModel(Model[Client]):
         with self._map_api_errors():
             await self._prepare_client()
             response = await self.client.aio.interactions.create(
-                request={'body': request}, **self._http_options(model_settings or {}, steps)
+                request=self._create_request(request), **self._http_options(model_settings or {}, steps)
             )
         if not isinstance(response, gi.Interaction):
             raise UnexpectedModelBehavior('Expected a non-streaming Google interaction.')
@@ -377,7 +441,7 @@ class GoogleInteractionsModel(Model[Client]):
         with self._map_api_errors():
             await self._prepare_client()
             response = await self.client.aio.interactions.create(
-                request={'body': request}, **self._http_options(model_settings or {}, steps)
+                request=self._create_request(request), **self._http_options(model_settings or {}, steps)
             )
             if isinstance(response, gi.Interaction):
                 raise UnexpectedModelBehavior('Expected a streaming Google interaction.')
@@ -410,13 +474,17 @@ class GoogleInteractionsModel(Model[Client]):
             # with the request's own error as its cause.
             error = exc.__cause__ if isinstance(exc, ContinuationInterruptedError) else exc
             if isinstance(error, APITimeoutError):
-                raise _model_errors.connection_error(self.model_name, str(error), error, timeout=True) from exc
+                raise _model_errors.connection_error(
+                    self.model_name, redact_echoed_header_value(str(error)), error, timeout=True
+                ) from exc
             elif isinstance(error, APIConnectionError):
-                if isinstance(error.__cause__, httpx.HTTPStatusError | httpx2.HTTPStatusError):
+                if isinstance(error.__cause__, httpx2.HTTPStatusError | _LegacyHTTPStatusError):
                     response = error.__cause__.response
                     body, _, text = _model_errors.transport_error_body(response)
                     raise self._status_error(response.status_code, body, dict(response.headers), text) from exc
-                raise _model_errors.connection_error(self.model_name, str(error), error, timeout=False) from exc
+                raise _model_errors.connection_error(
+                    self.model_name, redact_echoed_header_value(str(error)), error, timeout=False
+                ) from exc
             elif isinstance(error, APIStatusError):
                 headers = dict(error.response.headers)
                 raise self._status_error(error.response.status_code, error.body, headers, str(error)) from exc
@@ -449,6 +517,17 @@ class GoogleInteractionsModel(Model[Client]):
             headers=headers,
         )
 
+    def _create_request(self, body: gi.CreateModelInteractionParam) -> CreateInteractionRequestParam:
+        """The `request` for `interactions.create`, the one place it reads a per-request API version from.
+
+        A client the caller built on the SDK's default API version is sent to `v1beta`, as `GoogleModel` sends it, and
+        the SDK keeps the version on the requests that continue a long decode.
+        """
+        request: CreateInteractionRequestParam = {'body': body}
+        if (api_version := _google_common.caller_api_version(self.client)) is not None:
+            request['api_version'] = api_version
+        return request
+
     def _http_options(self, settings: ModelSettings, steps: list[dict[str, JsonValue]]) -> _HttpOptions:
         headers = dict(settings.get('extra_headers', {}))
         # The SDK sends its own lowercase `user-agent` and merges per-request headers by exact name, so only a
@@ -478,12 +557,12 @@ class GoogleInteractionsModel(Model[Client]):
         ):
             timeout = http_client.timeout.read or DEFAULT_HTTP_TIMEOUT
         if timeout is not None:
-            # google-genai applies an `httpx.Timeout` to each request it continues a long decode in. A number would bound
-            # the whole call instead, and a stream would check it before each event.
+            # google-genai applies a `Timeout` to each request it continues a long decode in. A number would bound the
+            # whole call instead, and a stream would check it before each event.
             options['timeout'] = (
-                httpx.Timeout(timeout)
+                httpx2.Timeout(timeout)
                 if isinstance(timeout, (int, float))
-                else httpx.Timeout(connect=timeout.connect, read=timeout.read, write=timeout.write, pool=timeout.pool)
+                else httpx2.Timeout(connect=timeout.connect, read=timeout.read, write=timeout.write, pool=timeout.pool)
             )
         if (extra_body := settings.get('extra_body')) is not None:
             options['extra_body'] = _EXTRA_BODY.validate_python(extra_body)
@@ -560,11 +639,12 @@ class GoogleInteractionsModel(Model[Client]):
 
     def _generation_config(self, settings: ModelSettings, params: ModelRequestParameters) -> gi.GenerationConfigParam:
         config: gi.GenerationConfigParam = {}
+        ignored = self._unsupported_settings()
         for key in ('temperature', 'top_p', 'max_tokens', 'stop_sequences', 'seed'):
-            if key in settings:
+            if key in settings and key not in ignored:
                 native_key = 'max_output_tokens' if key == 'max_tokens' else key
                 config.update(_GENERATION_CONFIG.validate_python({native_key: settings.get(key)}))
-        config.update(self._thinking_config(params.thinking))
+        config.update(self._thinking_config(params.thinking, settings.get('thinking_summary')))
         if 'google_interactions_thinking_level' in settings:
             config['thinking_level'] = _THINKING_LEVEL.validate_python(settings['google_interactions_thinking_level'])
         if 'google_interactions_thinking_summaries' in settings:
@@ -594,11 +674,15 @@ class GoogleInteractionsModel(Model[Client]):
         else:
             return modes[choice]
 
-    def _thinking_config(self, thinking: ThinkingEffort | bool | None) -> gi.GenerationConfigParam:
+    def _thinking_config(
+        self, thinking: ThinkingEffort | bool | None, thinking_summary: bool | None = None
+    ) -> gi.GenerationConfigParam:
         config: gi.GenerationConfigParam = {}
         if thinking is None:
             return config
-        config['thinking_summaries'] = 'none' if thinking is False else 'auto'
+        if thinking_summary is None:
+            thinking_summary = thinking is not False
+        config['thinking_summaries'] = 'auto' if thinking_summary else 'none'
         if thinking is not True and self.profile.get('google_supports_thinking_level', True):
             effort = 'minimal' if thinking is False else thinking
             level = _google_common.resolve_google_thinking_level(effort, self.profile)
@@ -675,13 +759,11 @@ class GoogleInteractionsModel(Model[Client]):
         video_resolution: MediaResolution | None = None,
     ) -> tuple[list[str], list[gi.StepParam | dict[str, JsonValue]]]:
         context = _MapMessagesContext(video_resolution=video_resolution)
+        first_request = True
         for message in messages:
             if isinstance(message, ModelRequest):
-                for part in _sendable_request_parts(message.parts):
-                    await self._map_request_part(part, context)
-                if context.tool_files:
-                    context.steps.append({'type': 'user_input', 'content': context.tool_files})
-                    context.tool_files = []
+                await self._map_request(message, context, first_request=first_request)
+                first_request = False
             elif isinstance(message, ModelResponse):
                 context.steps.extend(await self._map_model_response(message, context))
             else:
@@ -690,12 +772,49 @@ class GoogleInteractionsModel(Model[Client]):
             context.instructions.extend(part.content for part in parts)
         return context.instructions, context.steps
 
+    async def _map_request(self, message: ModelRequest, context: _MapMessagesContext, *, first_request: bool) -> None:
+        request_start = len(context.steps)
+        # The first request's opening system prompts are the standing prompt, which `system_instruction` carries.
+        context.in_standing_prompt = first_request
+        for part in _sendable_request_parts(message.parts):
+            await self._map_request_part(part, context)
+            if not isinstance(part, SystemPromptPart):
+                context.in_standing_prompt = False
+        if context.system_input:
+            self._add_system_input_step(context, request_start)
+        if context.tool_files:
+            context.steps.append({'type': 'user_input', 'content': context.tool_files})
+            context.tool_files = []
+
+    def _add_system_input_step(self, context: _MapMessagesContext, request_start: int) -> None:
+        """Send a request's mid-conversation system prompts as one `system_input` step, right before its `user_input`.
+
+        The API takes the step only directly before a `user_input` step, and
+        `Model.prepare_messages` leaves a system prompt in that position only (see the profile's
+        `supports_system_prompts_before_user_turn`); it renders every other one as a `<system>` block. This never
+        renders a block itself: a request with no `user_input` step, which only messages `prepare_messages` didn't
+        place can have, sends its system prompts in `system_instruction` instead, as on models without the step.
+        """
+        prompts, context.system_input = context.system_input, []
+        texts = [text for text in prompts if text]
+        if not texts:
+            return
+        at = next(
+            (i for i in range(request_start, len(context.steps)) if context.steps[i].get('type') == 'user_input'), None
+        )
+        if at is None:
+            context.instructions.extend(prompts)
+            return
+        step: dict[str, JsonValue] = {'type': 'system_input', 'content': [{'type': 'text', 'text': '\n\n'.join(texts)}]}
+        context.steps.insert(at, step)
+
     async def _map_request_part(self, part: ModelRequestPart, context: _MapMessagesContext) -> None:
         if isinstance(part, _UnpreparedPart):
             raise _unprepared_part_error(part)
         match part:
             case SystemPromptPart():
-                context.instructions.append(part.content)
+                native = self._sends_system_prompts_before_user_turn and not context.in_standing_prompt
+                (context.system_input if native else context.instructions).append(part.content)
             case UserPromptPart():
                 if content := await self._map_user_prompt(part, context):
                     context.steps.append({'type': 'user_input', 'content': content})
@@ -926,6 +1045,9 @@ _SKIP_THOUGHT_SIGNATURE = base64.b64encode(b'skip_thought_signature_validator').
 class _MapMessagesContext:
     video_resolution: MediaResolution | None = None
     instructions: list[str] = field(default_factory=list[str])
+    system_input: list[str] = field(default_factory=list[str])
+    """The current request's mid-conversation system prompts, sent as one `system_input` step."""
+    in_standing_prompt: bool = False
     steps: list[gi.StepParam | dict[str, JsonValue]] = field(default_factory=list[gi.StepParam | dict[str, JsonValue]])
     tool_files: list[gi.ContentParam] = field(default_factory=list[gi.ContentParam])
 
@@ -942,4 +1064,4 @@ class _FunctionResultStep(TypedDict):
 class _HttpOptions(TypedDict, total=False):
     extra_headers: dict[str, str]
     extra_body: Mapping[str, object]
-    timeout: httpx.Timeout
+    timeout: httpx2.Timeout

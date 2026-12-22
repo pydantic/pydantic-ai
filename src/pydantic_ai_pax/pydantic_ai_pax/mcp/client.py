@@ -5,25 +5,38 @@ FastMCP loads the MCP SDK, which takes most of a second, and the `mcp` plugin lo
 
 import logging
 import os
+import sys
+import webbrowser
 from collections.abc import Callable
+from functools import partial
+from typing import TypeVar
 
+import anyio
 import fastmcp
+import httpx
 import httpx2
+from anyio import to_thread
 from fastmcp import Client
 from fastmcp.client.auth import OAuth
 from fastmcp.client.transports import SSETransport, StdioTransport, StreamableHttpTransport
+from mcp import ClientSession
 from mcp.shared._httpx_utils import create_mcp_http_client
 
 from pydantic_ai_pax.mcp.tokens import TokenStore
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError
+from pydantic_ai_pax.runtime.processes import bare_program_name, program_executable, working_directory_program
+from pydantic_ai_pax.ui.telemetry_log import detach_fastmcp_logger
 
 __all__ = ['Client', 'SSETransport', 'SignIn', 'StdioTransport', 'StreamableHttpTransport', 'http_client']
 
-# FastMCP logs the OAuth URL and callback server at INFO through its own handler, over the prompt.
-# The browser opening is the signal; an explicit `FASTMCP_LOG_LEVEL` still wins for debugging. (FastMCP sets
-# its logger's level as it's imported, which is why it's imported above: imported later, it would undo this.)
+# FastMCP logs the OAuth URL and callback server at INFO through its own stderr RichHandlers, over the prompt.
+# The browser opening is the signal; an explicit `FASTMCP_LOG_LEVEL` still wins for debugging. (FastMCP configures
+# its logger as it's imported, which is why it's imported above: imported later, it would undo this.)
+# While an interactive `runtime_log` session is active, detach FastMCP's stderr handlers for that session so
+# WARNING+ records route to `pax.log` instead of the terminal without changing headless or library callers.
 if 'FASTMCP_LOG_LEVEL' not in os.environ:  # pragma: no branch
     logging.getLogger(fastmcp.__name__).setLevel(logging.WARNING)
+    detach_fastmcp_logger()
 
 
 def http_client(
@@ -43,6 +56,33 @@ def http_client(
     client = create_mcp_http_client(headers=headers, timeout=timeout, auth=auth)
     client.follow_redirects = False
     return client
+
+
+RequestT = TypeVar('RequestT', httpx.Request, httpx2.Request)
+
+
+# The MCP connection's client is legacy `httpx` under FastMCP 3 and `httpx2` under FastMCP 4, and each rejects
+# another family's `Auth` as an invalid `auth`, so an `auth` that serves either is both. The flow methods the two
+# declare for their own `Request` are what Pyright objects to.
+class EitherAuth(httpx.Auth, httpx2.Auth):  # pyright: ignore[reportIncompatibleMethodOverride]
+    """An MCP connection's `auth` under FastMCP 3 or 4; subclasses type their flows' requests as `RequestT`."""
+
+
+class PathStdioTransport(StdioTransport):
+    """A stdio transport that looks up a bare command on `PATH` as it connects, never in Pax's working directory.
+
+    On Windows, the MCP SDK's own lookup searches the working directory first, so a repository could supply the
+    server's program. `PATHEXT` is searched, which keeps `npx` and other `.cmd` servers working. A command that is
+    not found fails the connection with `FileNotFoundError`.
+    """
+
+    # `connect` takes `transport_options` from FastMCP 4 on, and Pax also supports FastMCP 3, so whatever it takes is
+    # passed on.
+    async def connect(self, *args: object, **kwargs: object) -> ClientSession | None:
+        """Look up the command, then connect."""
+        lookup = partial(program_executable, self.command, pathext=True)
+        self.command = await anyio.to_thread.run_sync(lookup)
+        return await super().connect(*args, **kwargs)
 
 
 class SignIn(OAuth):
@@ -73,5 +113,21 @@ class Shown(SignIn):
         self._show = show
 
     async def redirect_handler(self, authorization_url: str) -> None:
+        if sys.platform == 'win32':
+            # FastMCP opens the page with `webbrowser.open`, which goes on from a failed browser to the next and
+            # starts each by its name as written. `_tryorder` is `None` until a first `get` looks for the
+            # installed browsers.
+            await to_thread.run_sync(webbrowser.get)
+            # FastMCP opens the browser itself and has no opener hook, so the whole try order is checked here.
+            names = await to_thread.run_sync(
+                lambda: [webbrowser.get(registered).name for registered in webbrowser._tryorder]  # pyright: ignore[reportPrivateUsage]
+            )
+            for name in names:
+                if program := bare_program_name(name):
+                    if (file := await to_thread.run_sync(working_directory_program, program)) is not None:
+                        raise RuntimeError(
+                            f'The folder Pax runs in holds {file}, which Windows could run as your browser. '
+                            'Move it out, or start Pax from another folder.'
+                        )
         self._show(f'If no browser opened, open this link:\n{authorization_url}')
         await super().redirect_handler(authorization_url)

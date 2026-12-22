@@ -72,7 +72,7 @@ tools that work in whatever workspace the run has.
 `LocalWorkspace` runs the model's commands on your machine, as you. To run them somewhere isolated, swap
 it for a sandbox. Your tools, such as the `execute` tool above or `Coder` here, now run there:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - needs an E2B API key" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.e2b_sandbox import E2BSandbox
@@ -89,6 +89,28 @@ The sandbox is created the first time the run uses it:
 
 The sandbox keeps running after the run until you delete it or its provider stops it. [Cleaning
 up](#cleaning-up) shows how to handle that.
+
+## Why the workspace is a separate capability {#why-the-workspace-is-a-separate-capability}
+
+Capabilities either provide `ctx.workspace` or use it. A workspace capability, such as `LocalWorkspace` or a
+sandbox, provides it. [`FileSystem`](harness/filesystem.md), [`Shell`](harness/shell.md),
+[`RepoContext`](harness/repo-context.md), [`Skills`](harness/skills.md) and your own tools use it, and none
+of them chooses a machine of its own. So where the agent works, its working directory and limits such as
+`read_only` are set in one place, and every capability that uses the workspace follows them. Moving the agent
+from your machine to a sandbox changes that one capability.
+
+Nothing falls back to your machine. A run without a workspace capability has no workspace: `FileSystem` and
+`Shell` fail at the run's start, and your own tools get `WorkspaceUnavailableError`. Many apps serve many
+users from one server, where the server's own filesystem is off limits. There, adding a capability must not
+start reading the server's files or give the model a way to run code on it, so a run reaches your machine
+only when you say so.
+
+To say so, add `LocalWorkspace`, or pass `working_dir=` to `FileSystem`, `Shell` or
+[`Coder`](harness/coder.md): `FileSystem(working_dir='./workspace')` is shorthand for adding
+`LocalWorkspace('./workspace')` (`WindowsWorkspace` on Windows) next to `FileSystem()`. It is still the
+run's one workspace, and every capability reaches it through `ctx.workspace`, so a run that has another
+workspace as well fails at its start. A capability you write follows the
+[same rule](capabilities/custom.md#files-and-commands-go-through-the-workspace).
 
 ## Supported workspaces {#supported-workspaces}
 
@@ -107,9 +129,11 @@ up](#cleaning-up) shows how to handle that.
 | [Modal Sandbox](harness/modal-sandbox.md) | A Modal cloud sandbox | Yes | A Modal account |
 | [E2B Sandbox](harness/e2b-sandbox.md) | An E2B cloud sandbox | Yes | An E2B account |
 | [Daytona Sandbox](harness/daytona-sandbox.md) | A Daytona cloud sandbox | Yes | A Daytona account |
-| [Render Sandbox](harness/render-sandbox.md) | A Render sandbox | Yes | A Render workspace with Sandboxes access |
+| [Render Sandboxes](harness/render-sandboxes.md) | A Render sandbox | Yes | A Render workspace |
+| [Agent37 Sandbox](harness/agent37-sandbox.md) | An Agent37 instance | Yes | An Agent37 workspace |
 | [Sprites Sandbox](harness/sprites-sandbox.md) | A persistent Fly.io Sprite | Yes | A Sprites API token |
 | [boxd Sandbox](harness/boxd-sandbox.md) | A boxd cloud machine | Yes | A boxd account |
+| [Bedrock AgentCore Sandbox](harness/bedrock-agentcore-sandbox.md) | An Amazon Bedrock AgentCore Code Interpreter session | Yes | An AWS account with AgentCore access |
 | [SSH Workspace](harness/ssh-workspace.md) | Another machine, over your `ssh` client | Yes, on another host, but not sandboxed there: commands run as your SSH user | SSH access |
 | [Bubblewrapped Workspace](harness/bubblewrap-sandbox.md) | Wraps another workspace and runs its commands in Linux `bwrap` | Best effort, not a security boundary | Linux with `bwrap` on that host |
 
@@ -164,10 +188,15 @@ agent = Agent(
   [`write_text`][pydantic_ai.workspaces.Workspace.write_text] read and write text.
 - [`read_bytes`][pydantic_ai.workspaces.Workspace.read_bytes] and
   [`write_bytes`][pydantic_ai.workspaces.Workspace.write_bytes] read and write exact bytes.
+- [`read_file`][pydantic_ai.workspaces.Workspace.read_file] reads a file as
+  [`BinaryContent`][pydantic_ai.messages.BinaryContent], with its media type, to hand on to a user or a model.
+  See [Get files out of the workspace](#get-files-out).
 - Writing creates missing parent directories.
 - [`list_dir`][pydantic_ai.workspaces.Workspace.list_dir], [`stat`][pydantic_ai.workspaces.Workspace.stat],
   [`exists`][pydantic_ai.workspaces.Workspace.exists], [`make_dir`][pydantic_ai.workspaces.Workspace.make_dir]
   and [`remove`][pydantic_ai.workspaces.Workspace.remove] work with directories and entries.
+- [`move`][pydantic_ai.workspaces.Workspace.move] and [`copy`][pydantic_ai.workspaces.Workspace.copy] move
+  and copy files and directories, as [Moving and copying](#moving-and-copying) explains.
 
 ```python {title="file_tools.py" requires="workspace_agent.py"}
 from pydantic_ai import ModelRetry, RunContext
@@ -203,6 +232,32 @@ async def save_notes(ctx: RunContext, notes: str) -> str:
 - An environment that is gone, such as a sandbox deleted during a command, raises
   `WorkspaceUnavailableError` and ends the run. A command killed by a signal while its environment stays
   live returns its exit code instead.
+
+### Moving and copying
+
+`move(src, dst)` moves or renames a file or directory, and `copy(src, dst)` copies one, with everything in a
+directory. `dst` is the new path, not a directory to put `src` in:
+
+- A file at `dst` is replaced, and missing parent directories are created.
+- A directory at `dst` raises `IsADirectoryError`, and a file at `dst` when `src` is a directory raises
+  `NotADirectoryError`, so neither one deletes a directory.
+- A missing `src` raises `FileNotFoundError`. Moving or copying the working directory or one of its parents, or a
+  directory into itself, raises `ValueError`.
+
+How atomic they are depends on the backend:
+
+- `LocalWorkspace` renames with `os.replace`, so a move within one filesystem is atomic. It copies next to
+  `dst` and then renames the copy into place, so `dst` changes all at once. A symlink is moved or copied as
+  a symlink.
+- A backend that can copy but not move moves by copying with its own copy and then removing `src`, so the move
+  isn't atomic.
+- Any other backend, including a sandbox, copies by reading and writing each file through its file operations,
+  never by running a command. A move then copies and removes `src`, so it isn't atomic. File operations can't
+  make a symlink, so a symlink is replaced by a copy of what it leads to, and a symlink to a directory inside a
+  tree raises `OSError` before anything is written.
+- A [wrapper](workspace-custom.md#wrapping-a-workspace) that overrides file operations moves and copies
+  through them. It can't remove a symlink at `dst` and write the new file as one checked step, so a symlink there
+  raises `FileExistsError` before anything changes: remove it first.
 
 ## Pick up where you left off {#continuing-in-the-same-workspace}
 
@@ -261,6 +316,56 @@ async def main() -> None:
 - [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] and the [UI adapters](ui/overview.md)
   strip references from history a client sends you, so a client can't choose where your agent works.
   Save the reference on your server and pass it as `workspace=`.
+
+## Get files out of the workspace {#get-files-out}
+
+A file the agent made, such as a chart or a spreadsheet, stays in the workspace until you read it.
+[`read_file`][pydantic_ai.workspaces.Workspace.read_file] returns it as
+[`BinaryContent`][pydantic_ai.messages.BinaryContent], ready to save, send to a user, or pass to a model.
+Right after the run, read it from the result:
+
+```python {title="get_chart.py" requires="workspace_agent.py" names="defined"}
+from pydantic_ai import BinaryContent
+
+from workspace_agent import agent
+
+
+async def plot_sales() -> BinaryContent:
+    result = await agent.run('Plot the monthly sales in sales.csv to chart.png.')
+    return await result.workspace.read_file('chart.png')
+```
+
+Later, for example when a user clicks a download link, you may have only the reference you stored.
+`backend(ref)` on the capability that created the sandbox, such as `DockerContainer` or `E2BSandbox`,
+attaches to it without starting a run:
+
+```python {title="download.py" names="defined"}
+from pydantic_ai_harness.docker_container import DockerContainer
+
+from pydantic_ai import BinaryContent
+from pydantic_ai.workspaces import Workspace, WorkspaceRef
+
+
+async def download(ref: WorkspaceRef, path: str) -> BinaryContent:
+    workspace = Workspace(DockerContainer().backend(ref))
+    return await workspace.read_file(path)
+```
+
+- The media type comes from the file name's extension, as in
+  [`BinaryContent.from_path`][pydantic_ai.messages.BinaryContent.from_path]. An unknown extension
+  gives `application/octet-stream`, and an image comes back as a
+  [`BinaryImage`][pydantic_ai.messages.BinaryImage].
+- The whole file is read into memory, whatever its size. To refuse large files, check
+  [`stat`][pydantic_ai.workspaces.Workspace.stat]`(path).size` first.
+- Use the capability that created the sandbox, or one configured the same way: `backend(ref)` takes its
+  settings, such as `working_dir` and `env`, from that instance, and relative paths resolve against its
+  `working_dir`. If the sandbox is gone, reading raises
+  [`WorkspaceUnavailableError`][pydantic_ai.workspaces.WorkspaceUnavailableError].
+- Serve only paths your app chose, such as the file name you asked the agent to write. `read_file` doesn't
+  keep a path inside the working directory: an absolute path or `..` can name any file the environment can
+  read, and with [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace] that is the host. A path from the
+  client or from a model response (which the prompt or fetched content can steer) needs a check that
+  `await workspace.realpath(path)` is under `await workspace.working_dir()` before you read it.
 
 ## Cleaning up
 
@@ -346,6 +451,11 @@ A run uses the first of these that applies:
 - A live workspace, such as `result.workspace` or `ctx.workspace`, or a
   [backend](workspace-custom.md#writing-a-backend), used as is.
 
+The run chooses its workspace before its first model request. Inside
+[`agent.iter()`][pydantic_ai.agent.Agent.iter], [`agent_run.workspace`][pydantic_ai.agent.AgentRun.workspace]
+is that workspace from the start, the one tools use through `ctx.workspace`, so you can show it in a UI or
+work in it while the run goes on. Choosing it creates nothing: the environment is created on its first use.
+
 To move to a new directory or provider without breaking old conversations, list both capabilities. They are
 asked in order, and only the one that recognizes a reference attaches to it. New conversations use the
 first. Conversations that started in the second continue there.
@@ -375,7 +485,7 @@ When no capability supplies the workspace:
 - `workspace=` with a `WorkspaceRef` or `'new'` raises `UserError`.
 - Without a reference, the run has no workspace, and tools that use it raise `WorkspaceUnavailableError`.
 
-In tests, `with agent.override(workspace=LocalWorkspaceBackend(tmp_path)):` puts every run in that directory,
+In tests, `with agent.override(workspace=LocalWorkspaceBackend(tmp_path)):` puts every non-realtime run in that directory,
 whatever the agent's capability, the history or `workspace=` say. `LocalWorkspaceBackend` is the class that
 does `LocalWorkspace`'s work, without the capability around it.
 
@@ -383,8 +493,8 @@ does `LocalWorkspace`'s work, without the capability around it.
 
 <span id="harness-workspace-capabilities"></span>
 
-Under [Temporal](durable_execution/temporal.md), [DBOS](durable_execution/dbos.md) or
-[Prefect](durable_execution/prefect.md), attach the workspace capability next to the durability capability:
+Under [Temporal](harness/temporal.md), [DBOS](harness/dbos.md) or
+[Prefect](harness/prefect.md), attach the workspace capability next to the durability capability:
 
 ```python {title="durable_workspace.py"}
 from pydantic_ai import Agent
@@ -405,7 +515,7 @@ Tools use `ctx.workspace` as in a plain run:
 
 - Harness tools such as `Coder`, `Shell` and `FileSystem` work on all three engines, including background
   jobs, sticky `cd` and [`FileChangeRequestedEvent`](harness/filesystem.md#events) approval.
-- On Temporal, live events and delegation have [limits](durable_execution/temporal.md#harness-workspace-capabilities).
+- On Temporal, live events and delegation have [limits](harness/temporal.md#harness-workspace-capabilities).
 - `FileSystem` and the `shell` tool also work under [Azure Durable Task](harness/azure-durable-task.md) and
   [Render Workflows](harness/render-workflows.md).
 
@@ -418,8 +528,11 @@ workspace calls it makes are still recorded as activities, steps or tasks.
 
 - A durable run creates or attaches its environment when it starts, even if no tool uses it. Retries,
   replays and recovery reattach to it.
-- If a worker dies after creating a sandbox but before that is recorded, the retry can create a second one.
-  Delete the first with the provider's tools.
+- If a worker dies after creating a sandbox but before that is recorded, the retry on Temporal, DBOS or
+  Prefect finds that sandbox when its backend names what it creates, as `ModalSandbox` and `DaytonaSandbox`
+  do. On the other engines, and for a Temporal or DBOS run that started on an earlier release, the retry can
+  create a second one ([#16980](https://github.com/pydantic/pydantic-ai/issues/16980)). Delete the first with
+  the provider's tools.
 - Without an explicit `run_id`, a durable run takes its ID from the Temporal run ID, DBOS workflow ID or
   Prefect flow run ID, so workspace state such as a sticky `cd` or a background job survives a worker
   restart.
@@ -428,11 +541,15 @@ workspace calls it makes are still recorded as activities, steps or tasks.
 
 ### Retries and timeouts
 
-- A workspace call can run again if a worker dies during it.
+- A workspace call can run again if a worker dies during it. A `move` that finished before its result was
+  recorded then finds `src` gone, and the retry raises `FileNotFoundError` for a move that worked: check
+  whether `dst` exists before treating it as a failure. A directory `copy` or `move` on a backend without
+  its own removes the part of `dst` it wrote when it fails, but not when the worker dies first: the retry
+  then raises `IsADirectoryError` for the partial `dst`.
 - Timeouts, output-limit failures, read-only refusals and a lost environment are not retried.
 - Other errors, such as `FileNotFoundError`, follow the engine's retry policy. On Temporal that retries
   without limit by default. Raise `ModelRetry` from them, or set `maximum_attempts` on the
-  [retry policy](durable_execution/temporal.md#activity-configuration).
+  [retry policy](harness/temporal.md#activity-configuration).
 - On Temporal, a command must finish within its activity's `start_to_close_timeout`, 60 seconds by
   default, whatever its own `timeout`. Raise it for a tool with
   `metadata={'temporal': ActivityConfig(start_to_close_timeout=...)}`.
@@ -492,7 +609,7 @@ nothing either.
 - Commands get only the variables Windows tools need to start, plus `env`.
 - A timeout or cancellation ends the processes a command started.
 
-```python {test="skip"}
+```python {test="skip - runs only on Windows"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import WindowsWorkspace
 
@@ -513,6 +630,8 @@ A tool that builds paths or shell commands itself can read
 - Commands get stdin at EOF, so use non-interactive flags such as `-y`.
 - `LocalWorkspace` background processes outlive the run. Redirect their output to a file so the command
   doesn't wait for them, and stop them before your program exits.
-- Run spans record the workspace id, a `LocalWorkspace`'s directory path included, even with
-  `include_content=False`.
+- Run spans and [workspace spans](logfire.md#workspace-spans) record the workspace id, a `LocalWorkspace`'s
+  directory path included, even with `include_content=False`. With content on, workspace spans also record
+  file paths and the commands tools run, but not a command's `env`. An error's message is recorded as
+  the backend wrote it, so keep secrets out of backend errors.
 - Realtime sessions don't select a workspace yet.

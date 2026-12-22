@@ -546,9 +546,20 @@ class _JsonSchemaTestData:
         self.defs = schema.get('$defs', {})
         self.seed = seed
         self._active_refs: set[str] = set()
+        self._refs_as_written = False
 
     def generate(self) -> dict[str, Any]:
         """Generate data for the JSON schema."""
+        seed = self.seed
+        try:
+            return self._gen_any(self.schema)
+        except Exception:
+            # A `$ref` that resolves only with its `%XX` escapes decoded can lead into a cycle, to a `$ref` that
+            # points at nothing, or to a definition that cannot generate, none of which the schema read as written
+            # reaches. The ways a definition can fail to generate are open-ended, so any failure falls back to that
+            # reading, whose result or error is final. The seed moves while generating, so restore it first.
+            self.seed = seed
+            self._refs_as_written = True
         return self._gen_any(self.schema)
 
     def _gen_any(self, schema: dict[str, Any] | bool) -> Any:  # noqa: C901
@@ -599,8 +610,10 @@ class _JsonSchemaTestData:
     def _resolve_ref(self, ref: str) -> dict[str, Any]:
         """Look up a JSON Schema `$ref` in the schema's `$defs`, or as a local JSON pointer like `#/properties/from`."""
         name = ref.removeprefix('#/$defs/')
-        if name not in self.defs and (target := resolve_json_pointer(self.schema, ref)) is not None:
-            return target
+        if name not in self.defs:
+            target = resolve_json_pointer(self.schema, ref, as_written=self._refs_as_written)
+            if target is not None:
+                return target
         return self.defs[name]
 
     def _ref_gen(self, ref: str) -> Any:

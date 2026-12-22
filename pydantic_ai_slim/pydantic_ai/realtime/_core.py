@@ -486,6 +486,7 @@ class SessionCore:
         run_id: str | None,
         responses_are_requests: bool = True,
         answers_tool_calls_per_response: bool = False,
+        tools_answered_alone: frozenset[str] = frozenset(),
         tracks_tool_rounds: bool = False,
         speech_spans_tool_calls: bool = False,
         input_transcription_enabled: bool = True,
@@ -509,6 +510,8 @@ class SessionCore:
         self._responses_are_requests = responses_are_requests
         self._answers_per_response = answers_tool_calls_per_response
         """Whether one reply answers all the tool results of a response, rather than one per result."""
+        self._tools_answered_alone = tools_answered_alone
+        """Tools whose results each get a reply of their own even so: a response calling only these is answered per result."""
         self._tracks_tool_rounds = tracks_tool_rounds
         """Whether to say when tool rounds are over (`ToolRoundsOver`), for a connection that prunes them."""
         self._speech_spans_calls = speech_spans_tool_calls
@@ -560,6 +563,8 @@ class SessionCore:
         """The response each response the provider said the exchange continues past was carried on by."""
         self._call_response: dict[str, _Response] = {}
         """The response each tool call came from."""
+        self._calls_answered_alone: set[str] = set()
+        """The calls to `_tools_answered_alone`."""
         self._recorded_items: OrderedDict[str, tuple[_Response, int]] = OrderedDict()
         """The recorded response and part index of each recent output item that spoke, for a barge-in to cut off."""
         self._pending_cuts: dict[str, _Cut] = {}
@@ -1031,6 +1036,8 @@ class SessionCore:
         self._effects.extend([PartStartEvent(index=index, part=call), PartEndEvent(index=index, part=call)])
         response.tool_calls.append(event.tool_call_id)
         self._call_response[event.tool_call_id] = response
+        if event.tool_name in self._tools_answered_alone:
+            self._calls_answered_alone.add(event.tool_call_id)
         self._undispatched.add(event.tool_call_id)
 
     def _refuse_call(self, call_id: str) -> None:
@@ -1085,13 +1092,19 @@ class SessionCore:
         response's calls then: not for the results already out, nor for those still to go (see `_input_sent`).
         """
         if (
-            not self._answers_per_response
-            or (response := self._call_response.get(call_id)) is None
+            (response := self._call_response.get(call_id)) is None
+            or not self._answered_together(response)
             or response.id in self._unanswered_responses
         ):
             return
         self._unanswered_responses.add(response.id)
         self._settle([self._result_input[call] for call in response.tool_calls if call in self._result_input], 'void')
+
+    def _answered_together(self, response: _Response) -> bool:
+        """Whether one reply answers all of this response's tool results, rather than one per result."""
+        return self._answers_per_response and any(
+            call_id not in self._calls_answered_alone for call_id in response.tool_calls
+        )
 
     def _result_unanswered(self, call_id: str) -> bool:
         return call_id in self._abandoned_calls or (
@@ -1903,7 +1916,7 @@ class SessionCore:
         """Whether sending this call's result asks for a reply `requests_ahead()` doesn't count yet."""
         if self._result_unanswered(call_id):
             return False
-        if not self._answers_per_response or (response := self._call_response.get(call_id)) is None:
+        if (response := self._call_response.get(call_id)) is None or not self._answered_together(response):
             return True
         return not any(
             outcome == 'pending' and self._reply_for(input_id) == response.id
@@ -1913,9 +1926,9 @@ class SessionCore:
     def _reply_for(self, input_id: InputId) -> InputId | str:
         """What answers an input that asked for a reply: its own reply, or the one for its calling response's results."""
         if (
-            not self._answers_per_response
-            or (call_id := self._result_call.get(input_id)) is None
+            (call_id := self._result_call.get(input_id)) is None
             or (response := self._call_response.get(call_id)) is None
+            or not self._answered_together(response)
         ):
             return input_id
         return response.id

@@ -7,7 +7,7 @@ handles by the harness, which writes them.
 import io
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Literal
@@ -18,14 +18,57 @@ from rich.console import Console, Group
 from rich.text import Text
 
 from pydantic_ai import AgentStreamEvent, FunctionToolCallEvent, FunctionToolResultEvent, ToolCallPart
+from pydantic_ai.messages import TextContent, UserContent
+from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileEditedEvent, FileWrittenEvent
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from pydantic_ai_harness.shell._persistent import command_output
 from pydantic_ai_pax.config import ToolCallDisplay
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
-from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock
+from pydantic_ai_pax.ui.prompt.prompt_transcript import JOINERS_AND_MARKS, MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.command_syntax import highlight_command
+from pydantic_ai_pax.ui.rendering.duration import format_duration
+from pydantic_ai_pax.ui.rendering.native_tool_calls import NativeToolResultEvent
+
+BACKGROUND_HANDOFF_TEXT = 'moved to background · /tasks to inspect'
+"""Transcript result row shown when Ctrl+B moves a running tool call to the background."""
+
+BackgroundOutcome = Literal['ok', 'failed', 'cancelled', 'error']
+
+_BACKGROUND_OUTCOME_LABELS: dict[BackgroundOutcome, tuple[str, str]] = {
+    'ok': ('finished in background', theme.SUCCESS),
+    'cancelled': ('cancelled in background', theme.WARNING),
+    'failed': ('failed in background', theme.ERROR),
+    'error': ('error in background', theme.ERROR),
+}
+
+
+@dataclass(frozen=True, kw_only=True)
+class BackgroundCompletionInfo:
+    """Display metadata for one finished backgrounded tool call."""
+
+    tool_name: str
+    preview: str = ''
+    outcome: BackgroundOutcome = 'ok'
+    elapsed: float | None = None
+
+
+BackgroundCompletionLookup = Callable[[str], BackgroundCompletionInfo | None]
+"""Consumes display metadata for a delivered `BackgroundToolResultPart` by `EnqueuedMessagesEvent.enqueue_id`."""
+
+
+def _background_output_text(content: str | Sequence[UserContent]) -> str:
+    if isinstance(content, str):
+        return content
+    parts: list[str] = []
+    for item in content:
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, TextContent):
+            parts.append(item.content)
+    return '\n'.join(parts)
+
 
 ColorSystemName = Literal['standard', '256', 'truecolor', 'windows']
 
@@ -36,9 +79,35 @@ def color_system(console: Console) -> ColorSystemName | None:
     return name if name in ('standard', '256', 'truecolor', 'windows') else None
 
 
+def render_to_ansi(
+    draw: Callable[[Console], object], *, width: int, colors: ColorSystemName | None, height: int | None = None
+) -> str:
+    """What `draw` prints to an off-screen terminal console at `width`, in `colors`."""
+    output = io.StringIO()
+    draw(Console(file=output, force_terminal=True, color_system=colors, width=width, height=height))
+    return output.getvalue()
+
+
 def terminal_text(text: str, *, keep: str = '\n\t') -> str:
     """Make untrusted control characters inert before terminal rendering, except those in `keep`."""
     return ''.join(char if char.isprintable() or char in keep else f'\\x{ord(char):02x}' for char in text)
+
+
+PROSE = '\n\t' + JOINERS_AND_MARKS
+"""What `terminal_text` keeps in prose: answers and prompts show emoji sequences and joined or mixed-direction text."""
+
+PREVIEW_CHARS = 200
+
+
+def one_line(text: str) -> str:
+    """`text` made terminal-safe on one line, cut to `PREVIEW_CHARS`."""
+    line = ' '.join(terminal_text(text[: PREVIEW_CHARS * 4]).split())
+    return line if len(line) <= PREVIEW_CHARS else f'{line[: PREVIEW_CHARS - 3]}...'
+
+
+def terminal_plain_text(text: str) -> str:
+    """Escape terminal controls without changing Unicode spacing or emoji in plain text."""
+    return re.sub(r'[\x00-\x1f\x7f-\x9f]+', lambda match: terminal_text(match[0]), text)
 
 
 def tool_header(*, name: str, argument: str | Text = '') -> Group:
@@ -95,9 +164,7 @@ def _shell_header_ansi(*, source: str, width: int, colors: ColorSystemName | Non
 
     `colors` must be the stream console's colour system; see `render_markdown`.
     """
-    output = io.StringIO()
-    _print_shell_header(Console(file=output, force_terminal=True, color_system=colors, width=width), source)
-    return output.getvalue()
+    return render_to_ansi(lambda console: _print_shell_header(console, source), width=width, colors=colors)
 
 
 def _print_shell_header(console: Console, command: str) -> None:
@@ -143,6 +210,11 @@ def tool_arguments_text(arguments: Mapping[str, object], *, max_chars: int) -> T
 _SGR = re.compile(r'(\x1b\[[0-9;]*m)')
 
 
+def strip_sgr(text: str) -> str:
+    """Remove ANSI SGR colour and style sequences from `text`."""
+    return _SGR.sub('', text)
+
+
 def shell_text(text: str, decoder: AnsiDecoder) -> Text:
     """Decode SGR styles only; keep other terminal controls inert."""
     parts = _SGR.split(text)
@@ -150,11 +222,31 @@ def shell_text(text: str, decoder: AnsiDecoder) -> Text:
     return decoder.decode_line(safe)
 
 
+def print_expanded_shell(console: Console, output: str, *, limit: int | None = None) -> None:
+    """Print shell `output` indented under its row, then how many lines past `limit` were left out."""
+    lines = output.removesuffix('\n').split('\n')
+    decoder = AnsiDecoder()
+    muted = theme.color(theme.MUTED)
+    for line in lines[:limit]:
+        # Printed whole: the transcript wraps it, so a wrapped URL still opens in full.
+        console.print(
+            Text('    ') + shell_text(line.removesuffix('\r'), decoder),
+            style=muted,
+            no_wrap=True,
+            overflow='ignore',
+            crop=False,
+        )
+    if limit is not None and len(lines) > limit:
+        console.print(Text(f'    … +{len(lines) - limit} more lines', style=muted), no_wrap=True)
+
+
 EXPAND_HINT = 'ctrl+o to expand'
 """Ends a live result row whose output Ctrl+O can show."""
 
 
-def _draw_row(console: Console, *, text: str, role: str, label: str, log: str | None, hint: bool) -> None:
+def draw_result_row(
+    console: Console, *, text: str, role: str, label: str = '', log: str | None = None, hint: bool = False
+) -> None:
     """Print a result row at `console`'s width, naming the call `label` last when it is not under its header.
 
     `role` is resolved when the row is drawn, so a row drawn again after a theme change takes its colours.
@@ -174,6 +266,36 @@ def _draw_row(console: Console, *, text: str, role: str, label: str, log: str | 
         console.print(row + Text(f' · log {terminal_text(log, keep="")}', style=muted))
 
 
+def tool_failure_reason(event: FunctionToolResultEvent, *, change: FileChangeRequestedEvent | None = None) -> str:
+    """One-line reason a tool call failed, was retried, or had its file change refused; empty on success."""
+    if event.part.outcome != 'success':
+        if event.part.retry is not None and event.part.retry.cause == 'validation_error':
+            # Its reason is a dump of validation errors, not a sentence.
+            return 'invalid arguments'
+        lines = event.part.model_response_str(wrap_if_error=False).strip().splitlines()
+        return lines[0] if lines else event.part.outcome
+    # A refused file change still succeeds, telling the model why nothing changed.
+    if not (change and change.cancelled):
+        return ''
+    refusal = (change.cancel_reason or '').strip().split('\n', 1)[0]
+    return f'refused: {refusal or "not approved"}'
+
+
+def print_diff(console: Console, diff: str, *, truncated: bool) -> None:
+    """Print a file diff with syntax highlighting on terminals, plus a truncation note if clipped."""
+    safe_diff = terminal_text(diff).rstrip('\n')
+    if safe_diff:
+        if console.is_terminal:
+            # Termflow drops file and hunk headers, so a diff of headers only renders no rows.
+            if rendered := theme.diff_renderer(width=console.width).render(safe_diff):
+                console.file.write(rendered + '\n')
+                console.file.flush()
+        else:
+            console.print(safe_diff, markup=False, highlight=False)
+    if truncated:
+        console.print('Diff truncated.', style=theme.color(theme.MUTED))
+
+
 def _row_ansi(
     *, source: str, width: int, draw: Callable[..., None], colors: ColorSystemName | None, expanded: bool
 ) -> str:
@@ -181,21 +303,13 @@ def _row_ansi(
 
     `colors` must be the stream console's colour system; see `render_markdown`.
     """
-    output = io.StringIO()
-    console = Console(file=output, force_terminal=True, color_system=colors, width=width)
-    draw(console, hint=not expanded and bool(source))
-    if expanded and source:
-        decoder = AnsiDecoder()
-        for line in source.removesuffix('\n').split('\n'):
-            # Printed whole: the transcript wraps it, so a wrapped URL still opens in full.
-            console.print(
-                Text('    ') + shell_text(line.removesuffix('\r'), decoder),
-                style=theme.color(theme.MUTED),
-                no_wrap=True,
-                overflow='ignore',
-                crop=False,
-            )
-    return output.getvalue()
+
+    def draw_row(console: Console) -> None:
+        draw(console, hint=not expanded and bool(source))
+        if expanded and source:
+            print_expanded_shell(console, source)
+
+    return render_to_ansi(draw_row, width=width, colors=colors)
 
 
 class DisplayArgs(BaseModel):
@@ -235,21 +349,99 @@ def inspection_argument(part: ToolCallPart) -> str | None:
     return ' '.join(part for part in parts if part)
 
 
+_HEADED_TOOLS = ('shell', 'write_file', 'edit_file')
+"""Tools whose header `render_call` prints before their events arrive."""
+_MAX_PREVIEW_LINE = 4_096
+"""Most of an unfinished preview line kept; its row shows only a terminal's width of it."""
+
+
 @dataclass
-class ShellPreview:
+class ShellLineBuffer:
+    """Incremental newline and carriage-return splitter shared by live shell previews and activity tails."""
+
+    pending: str = ''
+    carriage_return: bool = False
+    cut: bool = False
+    """Whether a line exceeded the line length cap and lost its end."""
+
+    def _append_char(self, char: str, *, max_line: int, on_overwrite: Callable[[str], object] | None) -> None:
+        if self.carriage_return:
+            if on_overwrite is not None:
+                on_overwrite(self.pending)
+            self.pending = ''
+            self.carriage_return = False
+        if len(self.pending) < max_line:
+            self.pending += char
+        else:
+            self.cut = True
+
+    def feed(
+        self,
+        text: str,
+        *,
+        max_line: int,
+        on_line: Callable[[str], bool | None],
+        on_overwrite: Callable[[str], object] | None = None,
+    ) -> None:
+        """Split `text` on newlines and carriage returns, invoking `on_line(line)` until it returns `False`."""
+        for char in text:
+            if char == '\r':
+                self.carriage_return = True
+                continue
+            if char != '\n':
+                self._append_char(char, max_line=max_line, on_overwrite=on_overwrite)
+                continue
+            line = self.pending
+            self.pending = ''
+            self.carriage_return = False
+            if on_line(line) is False:
+                break
+
+
+@dataclass
+class ShellPreview(ShellLineBuffer):
     """Count displayed logical lines across output chunks."""
 
     completed_lines: int = 0
-    cut: bool = False
-    """Whether a preview line was wider than the terminal and lost its end."""
-    pending: str = ''
-    carriage_return: bool = False
     decoder: AnsiDecoder = field(default_factory=AnsiDecoder)
 
     @property
     def shown(self) -> int:
         """Include a displayed unterminated line."""
         return self.completed_lines
+
+
+class FileChangeTracker:
+    """Correlate `FileChangeRequestedEvent` proposals with `FileWrittenEvent` and tool results."""
+
+    def __init__(self) -> None:
+        self._changes: dict[str | None, FileChangeRequestedEvent] = {}
+        self._writes: dict[tuple[str | None, str, str], FileChangeRequestedEvent] = {}
+
+    def record(self, event: FileChangeRequestedEvent) -> None:
+        """Remember a proposed file edit or write until its result or write event arrives."""
+        self._changes[event.tool_call_id] = event
+        if event.operation == 'write':
+            self._writes[event.tool_call_id, event.root_dir, event.path] = event
+
+    def take_write(self, event: FileWrittenEvent) -> FileChangeRequestedEvent | None:
+        """Return and remove the uncancelled write proposal for `event`, if one was recorded."""
+        request = self._writes.pop((event.tool_call_id, event.root_dir, event.path), None)
+        return request if request is not None and not request.cancelled else None
+
+    def change(self, tool_call_id: str | None) -> FileChangeRequestedEvent | None:
+        """Return the latest recorded change proposal for `tool_call_id`, if any."""
+        return self._changes.get(tool_call_id)
+
+    def discard(self, tool_call_id: str | None) -> FileChangeRequestedEvent | None:
+        """Remove and return any pending proposals for `tool_call_id` after its tool result."""
+        self._writes = {key: value for key, value in self._writes.items() if key[0] != tool_call_id}
+        return self._changes.pop(tool_call_id, None)
+
+    def clear(self) -> None:
+        """Release all pending proposals when a turn finishes or aborts."""
+        self._writes.clear()
+        self._changes.clear()
 
 
 class ToolOutput:
@@ -278,9 +470,7 @@ class ToolOutput:
         self.tool_calls = tool_calls
         self._shells: dict[str | None, ShellPreview] = {}
         self._headers: set[tuple[str | None, str]] = set()
-        self._writes: dict[tuple[str | None, str, str], FileChangeRequestedEvent] = {}
-        self._changes: dict[str | None, FileChangeRequestedEvent] = {}
-        """Each call's latest file change request, which a listener may cancel before the result."""
+        self._file_changes = FileChangeTracker()
         self._labels: dict[str | None, str] = {}
         """What each shown call's header said, for a row that does not land under it."""
         self._owed: str | None = None
@@ -328,7 +518,7 @@ class ToolOutput:
         if not under_header:
             self.separate()
         label = '' if under_header else self._labels.get(tool_call_id, name)
-        draw = partial(_draw_row, text=text, role=role, label=label, log=log)
+        draw = partial(draw_result_row, text=text, role=role, label=label, log=log)
         self._blank_owed = False
         self._owed = None
         surface = self.console.file
@@ -358,7 +548,7 @@ class ToolOutput:
                 return False
             self.header(event.part.tool_call_id, name=name, argument=inspected)
             return True
-        if name not in ('shell', 'write_file', 'edit_file'):
+        if name not in _HEADED_TOOLS:
             return False
         try:
             args = DisplayArgs.model_validate_json(event.part.args_as_json_str())
@@ -375,19 +565,16 @@ class ToolOutput:
         """Name a call whose header was not printed, for a result row that lands under other output."""
         self._labels[tool_call_id] = label
 
+    def render_background_handoff(self, tool_call_id: str, *, name: str) -> None:
+        """Print the background-handoff result row for a call moved to the background with Ctrl+B."""
+        self._outputs.pop(tool_call_id, None)
+        self._shells.pop(tool_call_id, None)
+        self._row(tool_call_id, BACKGROUND_HANDOFF_TEXT, role=theme.MUTED, name=name)
+        self.console.print()
+
     def render_result(self, event: FunctionToolResultEvent) -> None:
-        """Mark a call that failed, was refused, was interrupted, or has to be retried; a success shows nothing more."""
-        if event.part.outcome != 'success':
-            lines = event.part.model_response_str(wrap_if_error=False).strip().splitlines()
-            reason = lines[0] if lines else event.part.outcome
-            if event.part.retry is not None and event.part.retry.cause == 'validation_error':
-                # Its reason is a dump of validation errors, not a sentence.
-                reason = 'invalid arguments'
-        else:
-            # A refused file change still succeeds, telling the model why nothing changed.
-            request = self._changes.get(event.part.tool_call_id)
-            refusal = (request.cancel_reason or '').strip().split('\n', 1)[0] if request else ''
-            reason = f'refused: {refusal or "not approved"}' if request and request.cancelled else ''
+        """Mark a call that failed, was refused, was interrupted, or has to be retried."""
+        reason = tool_failure_reason(event, change=self._file_changes.change(event.part.tool_call_id))
         pending = self._outputs.pop(event.part.tool_call_id, None)
         if pending is not None and isinstance(event.part.content, str):
             block, pid = pending
@@ -396,29 +583,56 @@ class ToolOutput:
         if reason:
             self._row(event.part.tool_call_id, reason, role=theme.ERROR, name=event.part.tool_name)
             self.console.print()
+        elif isinstance(event, NativeToolResultEvent):
+            summary = event.part.model_response_str().strip().split('\n', 1)[0]
+            self._row(event.part.tool_call_id, summary, role=theme.MUTED, name=event.part.tool_name)
+            self.console.print()
+
+    def render_background_completion(
+        self, part: BackgroundToolResultPart, info: BackgroundCompletionInfo | None = None
+    ) -> None:
+        """Print a transcript row for a settled background tool call, with expandable Ctrl+O output."""
+        tool_name = info.tool_name if info is not None else part.tool_name
+        preview = info.preview if info is not None else ''
+        outcome: BackgroundOutcome = (
+            'failed'
+            if part.outcome == 'denied'
+            else (info.outcome if info is not None else ('failed' if part.outcome == 'failed' else 'ok'))
+        )
+        label, role = _BACKGROUND_OUTCOME_LABELS[outcome]
+        parts = [label]
+        if info is not None and info.elapsed is not None:
+            parts.append(format_duration(info.elapsed))
+        output = _background_output_text(part.content)
+        call_key = f'bg:{part.tool_call_id}'
+        self.header(call_key, name=tool_name, argument=preview)
+        block = self._row(call_key, ' · '.join(parts), role=role, expandable=bool(output.strip()))
+        if block is not None and output.strip():
+            block.extend(output)
+        self._labels.pop(call_key, None)
+        self.console.print()
 
     def _shell_chunk(self, event: CommandOutputEvent) -> None:
         preview = self._shells.setdefault(event.tool_call_id, ShellPreview())
-        for char in event.text:
-            if preview.completed_lines >= self.shell_lines:
-                break
-            if char == '\n':
-                self._shell_line(event.tool_call_id, preview)
-                preview.carriage_return = False
-            elif char == '\r':
-                preview.carriage_return = True
-            else:
-                if preview.carriage_return:
-                    shell_text(preview.pending, preview.decoder)
-                    preview.pending = ''
-                    preview.carriage_return = False
-                preview.pending += char
+        if preview.completed_lines >= self.shell_lines:
+            return
 
-    def _shell_line(self, tool_call_id: str | None, preview: ShellPreview) -> None:
+        def emit(line: str) -> bool:
+            self._shell_line(event.tool_call_id, preview, line)
+            return preview.completed_lines < self.shell_lines
+
+        preview.feed(
+            event.text,
+            max_line=_MAX_PREVIEW_LINE,
+            on_line=emit,
+            on_overwrite=lambda previous: shell_text(previous, preview.decoder),
+        )
+
+    def _shell_line(self, tool_call_id: str | None, preview: ShellPreview, raw_line: str | None = None) -> None:
         if not (self._blank_owed and self._owed == tool_call_id):
             # Output under another call's header starts its own block.
             self.separate()
-        line = shell_text(preview.pending, preview.decoder)
+        line = shell_text(preview.pending if raw_line is None else raw_line, preview.decoder)
         preview.cut = preview.cut or line.cell_len > self.console.width
         self.console.print(
             line,
@@ -434,7 +648,7 @@ class ToolOutput:
     def _shell_finished(self, event: CommandFinishedEvent) -> None:
         """One row: the exit status and line count, and the log when output was cut or keeps coming.
 
-        Without `show_output` no output is shown: the events carry the raw output, before the harness masks secrets.
+        Without `show_output` no output is shown.
         """
         preview = self._shells.pop(event.tool_call_id, ShellPreview())
         if preview.pending and preview.completed_lines < self.shell_lines:
@@ -459,33 +673,22 @@ class ToolOutput:
     def _diff(self, diff: str, *, truncated: bool) -> None:
         self.separate()
         # Neither form ends in a newline, so the blank line printed below is a row of its own.
-        safe_diff = terminal_text(diff).rstrip('\n')
-        if safe_diff:
-            if self.console.is_terminal:
-                # Termflow drops file and hunk headers, so a diff of headers only renders no rows.
-                if rendered := theme.diff_renderer().render(safe_diff):
-                    self.console.file.write(rendered + '\n')
-                    self.console.file.flush()
-            else:
-                self.console.print(safe_diff, markup=False, highlight=False)
-        if truncated:
-            self.console.print('Diff truncated.', style=theme.color(theme.MUTED))
+        print_diff(self.console, diff, truncated=truncated)
         self.console.print()
 
     def abort(self) -> None:
         """Release pending events when a run ends without tool results."""
-        self._writes.clear()
-        self._changes.clear()
+        self._file_changes.clear()
         self._headers.clear()
         self._shells.clear()
         self._labels.clear()
         self._outputs.clear()
 
     def discard_call(self, tool_call_id: str) -> None:
-        """Release proposed diffs and the header label after a tool result, including refusals and retries."""
-        self._writes = {key: value for key, value in self._writes.items() if key[0] != tool_call_id}
-        self._changes.pop(tool_call_id, None)
+        """Release proposed diffs and the header state after a tool result, including refusals and retries."""
+        self._file_changes.discard(tool_call_id)
         self._labels.pop(tool_call_id, None)
+        self._headers -= {(tool_call_id, name) for name in _HEADED_TOOLS}
 
     def render(self, event: AgentStreamEvent) -> bool:
         """Return whether this event belongs to the specialized tool display."""
@@ -501,9 +704,7 @@ class ToolOutput:
                 else:
                     self._shells.pop(event.tool_call_id, None)
             case FileChangeRequestedEvent():
-                self._changes[event.tool_call_id] = event
-                if event.operation == 'write':
-                    self._writes[event.tool_call_id, event.root_dir, event.path] = event
+                self._file_changes.record(event)
             case FileEditedEvent():
                 self._file_edited(event)
             case FileWrittenEvent():
@@ -532,8 +733,7 @@ class ToolOutput:
         if key not in self._headers:
             self.header(event.tool_call_id, name='write_file', argument=event.path)
         self._headers.discard(key)
-        request = self._writes.pop((event.tool_call_id, event.root_dir, event.path), None)
-        if request is not None and not request.cancelled:
+        if (request := self._file_changes.take_write(event)) is not None:
             self._diff(request.diff, truncated=request.truncated)
         else:
             self.separate()

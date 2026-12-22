@@ -5,14 +5,14 @@ from __future__ import annotations
 import hashlib
 import html
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from pydantic_ai._framing import neutralize_tags
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.framing import neutralize_tags
 from pydantic_ai.messages import Authority
 from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness._workspace import stat_or_none, workspace_path
@@ -62,6 +62,9 @@ class ContextFile:
 
     content: str
     """The file's text content."""
+
+    real_path: Path | None = None
+    """Where `content` was read from, after links: the file whose authority counts, not the path a link names."""
 
 
 @dataclass(frozen=True)
@@ -352,6 +355,7 @@ async def discover_autoload_files(
     resolved_extras: Sequence[ResolvedExtraSource] = (),
     autoload_symlink_roots: Sequence[Path] = (),
     authority_of: Callable[[Path], Awaitable[Authority]] | None = None,
+    exclude_files: Collection[Path] = (),
 ) -> tuple[list[LoadedContextFile], set[str]]:
     """Collect autoloaded instruction files in precedence order: `'before'` extras, walk-up, then `'after'` extras.
 
@@ -374,7 +378,7 @@ async def discover_autoload_files(
         loaded_extra_dirs=loaded_extra_dirs,
     )
     for directory in directories_up_to(working_dir, home_dir):
-        candidate = await _dir_context_file(workspace, directory, filenames, autoload_symlink_roots)
+        candidate = await _dir_context_file(workspace, directory, filenames, autoload_symlink_roots, exclude_files)
         if candidate is None:
             continue
         target, label = candidate
@@ -406,31 +410,46 @@ async def discover_autoload_files(
 
 
 async def _dir_context_file(
-    workspace: Workspace, directory: Path, filenames: Sequence[str], autoload_symlink_roots: Sequence[Path] = ()
+    workspace: Workspace,
+    directory: Path,
+    filenames: Sequence[str],
+    autoload_symlink_roots: Sequence[Path] = (),
+    exclude: Collection[Path] = (),
 ) -> tuple[Path, Path] | None:
-    """The resolved target and label of the first of `filenames` in `directory` that `_real_file` accepts."""
+    """The resolved target and label of the first of `filenames` in `directory` that `_real_file` accepts.
+
+    A file whose resolved target is in `exclude` counts as absent.
+    """
     for filename in filenames:
         candidate = await _real_file(
             workspace, directory, filename, filenames, autoload_symlink_roots=autoload_symlink_roots
         )
-        if candidate is not None:
+        if candidate is not None and candidate[0] not in exclude:
             return candidate
     return None
 
 
-async def dir_context_file_path(workspace: Workspace, directory: Path, filenames: Sequence[str]) -> Path | None:
-    """Return the path of the first existing instruction file in `directory`, without reading it."""
-    candidate = await _dir_context_file(workspace, directory, filenames)
+async def dir_context_file_path(
+    workspace: Workspace, directory: Path, filenames: Sequence[str], exclude: Collection[Path] = ()
+) -> Path | None:
+    """Return the path of the first existing instruction file in `directory` not in `exclude`, without reading it."""
+    candidate = await _dir_context_file(workspace, directory, filenames, exclude=exclude)
     return None if candidate is None else candidate[1]
 
 
-async def find_dir_context_file(workspace: Workspace, directory: Path, filenames: Sequence[str]) -> ContextFile | None:
-    """Return the first existing instruction file in `directory`, or `None`."""
-    path = await dir_context_file_path(workspace, directory, filenames)
-    if path is None:
+async def find_dir_context_file(
+    workspace: Workspace, directory: Path, filenames: Sequence[str], exclude: Collection[Path] = ()
+) -> ContextFile | None:
+    """Return the first existing instruction file in `directory` not in `exclude`, or `None`."""
+    candidate = await _dir_context_file(workspace, directory, filenames, exclude=exclude)
+    if candidate is None:
         return None
-    content = (await workspace.read_bytes(str(path))).decode('utf-8', errors='replace')
-    return ContextFile(directory=directory, path=path, content=content)
+    target, path = candidate
+    # Resolved once, and read from there, so the bytes and the authority checked for them are of the same file even when
+    # a link on the way is retargeted afterwards.
+    real = Path(await workspace.realpath(str(target)))
+    content = (await workspace.read_bytes(str(real))).decode('utf-8', errors='replace')
+    return ContextFile(directory=directory, path=path, content=content, real_path=real)
 
 
 def render_context_file(file: ContextFile, *, label: str) -> str:
@@ -452,7 +471,7 @@ def render_context_file(file: ContextFile, *, label: str) -> str:
 def context_file_part_content(file: ContextFile) -> str:
     """A nested file's text as a `ContextFilePart` holds it: as written, without trailing line terminators.
 
-    Pydantic AI sends a data part's content byte for byte: text in it that opens or closes the `<context_file>` frame, or
+    Pydantic AI sends a data part's content byte for byte: text in it that opens or closes its `<pyai:data>` frame, or
     looks like one of the application's frames, gets a note saying the file's author wrote it.
     """
     return file.content.rstrip('\r\n')
@@ -466,6 +485,5 @@ def context_file_label(path: Path, relative_to: Path) -> str:
     """
     if path.is_relative_to(relative_to):
         return path.relative_to(relative_to).as_posix()
-    if relative_to.is_relative_to(path.parent):
-        return '../' * len(relative_to.relative_to(path.parent).parts) + path.name
-    return path.as_posix()
+    assert relative_to.is_relative_to(path.parent), f'{path} is neither under nor an ancestor file of {relative_to}'
+    return '../' * len(relative_to.relative_to(path.parent).parts) + path.name
