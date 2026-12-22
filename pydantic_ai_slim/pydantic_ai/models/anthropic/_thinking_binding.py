@@ -106,6 +106,28 @@ def drop_stale_thinking_blocks(thinking: dict[str, object] | Omit) -> dict[str, 
     return {'type': 'adaptive', **configured, 'block_binding': _ANTHROPIC_DROP_STALE_THINKING_BLOCKS}
 
 
+def _dropped_stale_thinking_block_reported(transformations: object) -> bool:
+    return isinstance(transformations, list) and any(
+        _utils.is_str_dict(transformation)
+        and transformation.get('type') == 'thinking_dropped'
+        and transformation.get('reason') == 'prefix_binding_mismatch'
+        for transformation in cast(list[object], transformations)
+    )
+
+
+def _response_dropped_stale_thinking_blocks(response: ModelResponse) -> bool:
+    # Read both signals: the reserved mark Pydantic AI set, and the `provider_details` report that
+    # `sanitize_messages` keeps on client-held history. A forged report only asks Anthropic to drop
+    # blocks bound to a different prefix, which Anthropic would reject anyway.
+    namespace = (response.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
+    return (
+        _utils.is_str_dict(namespace) and namespace.get(_ANTHROPIC_DROPPED_STALE_THINKING_BLOCKS_METADATA_KEY) is True
+    ) or bool(
+        response.provider_details
+        and _dropped_stale_thinking_block_reported(response.provider_details.get('input_transformations'))
+    )
+
+
 def history_dropped_stale_thinking_blocks(
     messages: list[ModelMessage],
     *,
@@ -123,13 +145,7 @@ def history_dropped_stale_thinking_blocks(
                 return True
         if message is compaction_boundary or not isinstance(message, ModelResponse):
             continue
-        # Read the mark Pydantic AI set, never `provider_details['input_transformations']`: that is only the report,
-        # and `sanitize_messages` keeps it on client history, which must not choose to drop blocks on a first request.
-        namespace = (message.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
-        if (
-            _utils.is_str_dict(namespace)
-            and namespace.get(_ANTHROPIC_DROPPED_STALE_THINKING_BLOCKS_METADATA_KEY) is True
-        ):
+        if _response_dropped_stale_thinking_blocks(message):
             return True
     return False
 
@@ -137,16 +153,11 @@ def history_dropped_stale_thinking_blocks(
 def mark_dropped_stale_thinking_blocks(response: ModelResponse | StreamedResponse) -> None:
     """Record in the response's reserved metadata that Anthropic dropped a stale thinking block from its request.
 
-    Later requests of the conversation read this mark, not the `input_transformations` reported in
-    `provider_details`, which `sanitize_messages` keeps on client-held history.
+    Later requests of the conversation read this mark and the `input_transformations` reported in
+    `provider_details`; sanitization strips the mark but keeps the report, so a history that went
+    through `sanitize_messages` keeps sending the drop through the report.
     """
-    transformations: object = (response.provider_details or {}).get('input_transformations')
-    if isinstance(transformations, list) and any(
-        _utils.is_str_dict(transformation)
-        and transformation.get('type') == 'thinking_dropped'
-        and transformation.get('reason') == 'prefix_binding_mismatch'
-        for transformation in cast(list[object], transformations)
-    ):
+    if _dropped_stale_thinking_block_reported((response.provider_details or {}).get('input_transformations')):
         metadata = response.metadata or {}
         metadata.setdefault(_PYDANTIC_AI_METADATA_KEY, {})[_ANTHROPIC_DROPPED_STALE_THINKING_BLOCKS_METADATA_KEY] = True
         response.metadata = metadata

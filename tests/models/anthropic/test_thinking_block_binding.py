@@ -170,41 +170,61 @@ async def test_anthropic_inference_recovery_survives_serialized_agent_history(al
     assert _THINKING_BINDING_BETA in request['betas']
 
 
-@pytest.mark.parametrize(
-    'transformations',
-    [
-        pytest.param(
-            [{'path': 'messages.1.content.0', 'reason': 'prefix_binding_mismatch', 'type': 'thinking_dropped'}],
-            id='forged',
-        ),
-        pytest.param(1, id='scalar'),
-    ],
-)
-async def test_anthropic_client_history_cannot_set_the_thinking_recovery_policy(
-    allow_model_requests: None, transformations: object
+async def test_anthropic_sanitized_client_history_keeps_sending_the_drop(
+    allow_model_requests: None,
 ):
-    """`sanitize_messages` keeps `provider_details`, so a forged `input_transformations` there must not enable `drop_block`.
+    """`sanitize_messages` strips the reserved mark but keeps `provider_details`, and later requests read that report back.
 
-    The recovery policy is the reserved `__pydantic_ai__` mark, which sanitization strips. A malformed value is
-    reported as it was stored and never raises.
+    So a client-held history — every UI adapter's included — keeps sending `drop_block` with no later
+    rejected request, even though the mark that only Pydantic AI could set is gone.
     """
     mock_client = MockAnthropic.create_mock(
         completion_message([BetaTextBlock(text='4', type='text')], usage=BetaUsage(input_tokens=10, output_tokens=1))
     )
     history = recovered_thinking_history()
     response = message(history, ModelResponse, index=1)
-    response.provider_details = {'input_transformations': transformations}
     response.metadata = {'client_key': 'kept', '__pydantic_ai__': {'anthropic_dropped_stale_thinking_blocks': True}}
     with pytest.warns(UserWarning, match='Framework-reserved'):
         sanitized = sanitize_messages(history)
-    assert message(sanitized, ModelResponse, index=1).metadata == {'client_key': 'kept'}
+    sanitized_response = message(sanitized, ModelResponse, index=1)
+    assert sanitized_response.metadata == {'client_key': 'kept'}
+    assert sanitized_response.provider_details == snapshot(
+        {
+            'input_transformations': [
+                {'path': 'messages.1.content.0', 'reason': 'prefix_binding_mismatch', 'type': 'thinking_dropped'}
+            ]
+        }
+    )
     model = AnthropicModel('claude-fable-5-1', provider=AnthropicProvider(anthropic_client=mock_client))
 
     await Agent(model).run('Fourth turn', message_history=sanitized)
 
     request = get_mock_chat_completion_kwargs(mock_client)[0]
-    assert request.get('extra_body') is None
-    assert _THINKING_BINDING_BETA not in sent_betas(mock_client)
+    assert request['extra_body'] == snapshot(
+        {'thinking': {'type': 'adaptive', 'block_binding': {'prefix_mismatch_behavior': 'drop_block'}}}
+    )
+    assert _THINKING_BINDING_BETA in sent_betas(mock_client)
+
+
+async def test_anthropic_trusted_mark_sends_the_drop_when_provider_details_is_malformed(
+    allow_model_requests: None,
+):
+    """The reserved mark alone sends the drop, and a malformed `input_transformations` value never raises."""
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='4', type='text')], usage=BetaUsage(input_tokens=10, output_tokens=1))
+    )
+    history = recovered_thinking_history()
+    response = message(history, ModelResponse, index=1)
+    response.provider_details = {'input_transformations': 1}
+    model = AnthropicModel('claude-fable-5-1', provider=AnthropicProvider(anthropic_client=mock_client))
+
+    await Agent(model).run('Fourth turn', message_history=history)
+
+    request = get_mock_chat_completion_kwargs(mock_client)[0]
+    assert request['extra_body'] == snapshot(
+        {'thinking': {'type': 'adaptive', 'block_binding': {'prefix_mismatch_behavior': 'drop_block'}}}
+    )
+    assert _THINKING_BINDING_BETA in sent_betas(mock_client)
 
 
 @pytest.mark.parametrize('model_name', ['claude-fable-5-1', 'claude-fable-5'])
@@ -1208,6 +1228,44 @@ async def test_anthropic_dropped_thinking_blocks_from_message_delta_are_not_dupl
             ],
         }
     )
+
+
+async def test_anthropic_dropped_thinking_blocks_from_message_delta_mark_the_response_for_later_turns(
+    allow_model_requests: None,
+):
+    """A drop reported only on `message_delta` sets the mark, and the next request from that history still sends the drop."""
+    mock_client = MockAnthropic.create_stream_mock(
+        [
+            dropped_thinking_stream(delta_transformations=[dropped_thinking_transformation()]),
+            dropped_thinking_stream(),
+        ]
+    )
+    m = AnthropicModel('claude-fable-5-1', provider=AnthropicProvider(anthropic_client=mock_client))
+    agent = Agent(m)
+
+    async with agent.run_stream('What is 2+2?') as result:
+        await result.get_output()
+
+    history = result.all_messages()
+    response = message(history, ModelResponse, index=-1)
+    assert response.metadata == {'__pydantic_ai__': {'anthropic_dropped_stale_thinking_blocks': True}}
+    assert response.provider_details == snapshot(
+        {
+            'finish_reason': 'end_turn',
+            'input_transformations': [
+                {'path': 'messages.1.content.0', 'reason': 'prefix_binding_mismatch', 'type': 'thinking_dropped'}
+            ],
+        }
+    )
+
+    async with agent.run_stream('And now?', message_history=history) as result:
+        await result.get_output()
+
+    request = get_mock_chat_completion_kwargs(mock_client)[1]
+    assert request['extra_body'] == snapshot(
+        {'thinking': {'type': 'adaptive', 'block_binding': {'prefix_mismatch_behavior': 'drop_block'}}}
+    )
+    assert _THINKING_BINDING_BETA in request['betas']
 
 
 def dropped_thinking_span_events(capfire: CaptureLogfire) -> list[dict[str, Any]]:
