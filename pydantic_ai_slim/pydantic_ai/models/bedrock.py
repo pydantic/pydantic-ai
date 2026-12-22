@@ -239,8 +239,7 @@ def _map_api_errors(
     """Map Bedrock errors to Pydantic AI exceptions.
 
     `strict_schema_limits` says whether the model compiles strict schemas with Anthropic's limits, so that a 400 for
-    schemas too complex to compile gets a hint. `tool_defs` is the request's tool definitions, so that a 400 for a
-    tool name outside the allowed characters gets a hint naming the tool.
+    schemas too complex to compile gets a hint.
     """
     try:
         yield
@@ -309,11 +308,10 @@ def _map_client_error(
             # Bedrock sends an unknown model ID as a 400 `ValidationException`, identifiable only by its message.
             category = ModelNotFoundError
             suggested_model_id = _suggest_known_model_id_from_provider_error(model_id_namespace, model_name)
+        hint = _DATA_RETENTION_HINT if isinstance(message, str) and 'data retention mode' in message.lower() else None
         if strict_schema_limits and status_code == 400 and is_schema_too_complex_error(message):
             category, hint = ModelSchemaTooComplexError, SCHEMA_TOO_COMPLEX_HINT
-        elif isinstance(message, str) and 'data retention mode' in message.lower():
-            hint = _DATA_RETENTION_HINT
-        else:
+        elif hint is None:
             hint = _model_errors.invalid_tool_name_hint(status_code, message, tool_defs or {}, url_derived_toolset_ids)
         return ModelHTTPError.for_category(
             category or _model_errors.http_status_category(status_code, message),
@@ -1766,21 +1764,11 @@ class BedrockConverseModel(Model[BaseClient]):
 
         # One client object for both registration and the call, in case the property is reassigned mid-request.
         client = self.client
-        # The definitions `_map_tool_config` actually sent, after any `tool_choice` filter, so a tool-name
-        # rejection hints only at tools in this request.
-        declared = self._tool_choice_declarations(settings, model_request_parameters)
-        effective_tool_defs = (
-            declared[0]
-            if declared is not None
-            else model_request_parameters.declared_tool_defs
-            if _has_tool_blocks(bedrock_messages)
-            else {}
-        )
         with _map_api_errors(
             self.model_name,
             self._provider.model_id_namespace,
             strict_schema_limits=self._classifies_schema_too_complex(),
-            tool_defs=effective_tool_defs,
+            tool_defs=model_request_parameters.tool_defs,
             url_derived_toolset_ids=model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
         ):
             if stream:

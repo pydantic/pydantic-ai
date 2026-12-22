@@ -584,7 +584,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
     ) -> chat.ChatCompletion | AsyncStream[ChatCompletionChunk] | ModelResponse:
         tool_choice: ChatCompletionToolChoiceOptionParam | None
 
-        tools, tool_choice, sent_tool_defs = self._get_tool_choice(model_settings, model_request_parameters)
+        tools, tool_choice = self._get_tool_choice(model_settings, model_request_parameters)
         web_search_options = self._get_web_search_options(model_request_parameters)
         profile = self.profile
 
@@ -637,7 +637,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 self.model_name,
                 self._provider.model_id_namespace,
                 forced_tool_choice=forced_tool_choice,
-                tool_defs=sent_tool_defs,
+                tool_defs=model_request_parameters.tool_defs,
                 url_derived_toolset_ids=model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
             ),
             map_decode_errors(self.model_name),
@@ -1007,13 +1007,16 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             add_reasoning_tokens_omitted_from_completion_tokens(request_usage, response.usage)
         return request_usage
 
-    def _tool_choice_declarations(
-        self, model_settings: OpenAIChatModelSettings, model_request_parameters: ModelRequestParameters
-    ) -> tuple[dict[str, ToolDefinition], ChatCompletionToolChoiceOptionParam]:
-        """The tool definitions to declare, after any `tool_choice` restriction, and the API `tool_choice` value.
+    def _get_tool_choice(
+        self,
+        model_settings: OpenAIChatModelSettings,
+        model_request_parameters: ModelRequestParameters,
+    ) -> tuple[list[chat.ChatCompletionToolParam], ChatCompletionToolChoiceOptionParam | None]:
+        """Determine which tools to send and the API tool_choice value.
 
-        The tools are filtered down to the allowed subset only when `allowed_tools` is unavailable; otherwise
-        they are the full list and `tool_choice` restricts the call.
+        Returns:
+            A tuple of (tools, tool_choice). The tools are filtered down to the allowed subset only when
+            `allowed_tools` is unavailable; otherwise they are the full list and `tool_choice` restricts the call.
         """
         resolved_tool_choice = resolve_tool_choice(model_settings, model_request_parameters)
         tool_defs = model_request_parameters.declared_tool_defs
@@ -1031,30 +1034,14 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             )
         else:
             assert_never(resolved_tool_choice)
-        return tool_defs, tool_choice
-
-    def _get_tool_choice(
-        self,
-        model_settings: OpenAIChatModelSettings,
-        model_request_parameters: ModelRequestParameters,
-    ) -> tuple[
-        list[chat.ChatCompletionToolParam], ChatCompletionToolChoiceOptionParam | None, dict[str, ToolDefinition]
-    ]:
-        """Determine which tools to send and the API tool_choice value.
-
-        Returns:
-            A tuple of (tools, tool_choice, tool_defs), built from `_tool_choice_declarations`. The definitions
-            are the ones the tools were built from, so error hints name only what this request sent.
-        """
-        tool_defs, tool_choice = self._tool_choice_declarations(model_settings, model_request_parameters)
 
         tools: list[chat.ChatCompletionToolParam] = [
             self._map_tool_definition(t, model_settings) for t in tool_defs.values()
         ]
         if not tools:
-            return tools, None, tool_defs
+            return tools, None
 
-        return tools, tool_choice, tool_defs
+        return tools, tool_choice
 
     def _map_tool_choice_restriction(
         self,

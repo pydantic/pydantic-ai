@@ -1145,7 +1145,7 @@ async def test_openai_chat_fallback_single_tool_uses_allowed_tools(allow_model_r
     m = OpenAIChatModel('gpt-4o-mini', provider=provider, profile=profile)
     params = ModelRequestParameters(function_tools=[make_tool('tool_a'), make_tool('tool_b')], allow_text_output=True)
 
-    tools, tool_choice, _ = m._get_tool_choice(  # pyright: ignore[reportPrivateUsage]
+    tools, tool_choice = m._get_tool_choice(  # pyright: ignore[reportPrivateUsage]
         {'tool_choice': ToolOrOutput(function_tools=['tool_a'])}, params
     )
     assert tool_choice == {
@@ -1163,7 +1163,7 @@ async def test_openai_chat_fallback_single_tool_filters_tool_defs_without_allowe
     m = OpenAIChatModel('gpt-4o-mini', provider=provider, profile=profile)
     params = ModelRequestParameters(function_tools=[make_tool('tool_a'), make_tool('tool_b')], allow_text_output=True)
 
-    tools, tool_choice, _ = m._get_tool_choice(  # pyright: ignore[reportPrivateUsage]
+    tools, tool_choice = m._get_tool_choice(  # pyright: ignore[reportPrivateUsage]
         {'tool_choice': ToolOrOutput(function_tools=['tool_a'])}, params
     )
     assert tool_choice == 'auto'
@@ -1179,7 +1179,7 @@ async def test_openai_chat_custom_base_url_keeps_allowed_tools(allow_model_reque
         function_tools=[make_tool('tool_a'), make_tool('tool_b'), make_tool('tool_c')], allow_text_output=False
     )
 
-    tools, tool_choice, _ = m._get_tool_choice({'tool_choice': ['tool_a', 'tool_b']}, params)  # pyright: ignore[reportPrivateUsage]
+    tools, tool_choice = m._get_tool_choice({'tool_choice': ['tool_a', 'tool_b']}, params)  # pyright: ignore[reportPrivateUsage]
     assert tool_choice == (
         {
             'type': 'allowed_tools',
@@ -1250,7 +1250,7 @@ async def test_openai_chat_forcing_follows_thinking_state(
     )
     params = ModelRequestParameters(function_tools=[make_tool('tool_a')], allow_text_output=False, thinking=thinking)
 
-    _, tool_choice, _ = m._get_tool_choice(settings, params)  # pyright: ignore[reportPrivateUsage]
+    _, tool_choice = m._get_tool_choice(settings, params)  # pyright: ignore[reportPrivateUsage]
     assert tool_choice == expected_tool_choice
 
 
@@ -1296,7 +1296,7 @@ async def test_openai_tool_or_output_forcing_with_thinking_falls_back(allow_mode
     params = ModelRequestParameters(function_tools=[make_tool('tool_a')], allow_text_output=False)
     settings: OpenAIChatModelSettings = {'tool_choice': ToolOrOutput(function_tools=['tool_a'])}
 
-    _, tool_choice, _ = m._get_tool_choice(settings, params)  # pyright: ignore[reportPrivateUsage]
+    _, tool_choice = m._get_tool_choice(settings, params)  # pyright: ignore[reportPrivateUsage]
     assert tool_choice == 'auto'
 
 
@@ -1327,7 +1327,7 @@ async def test_openai_tool_or_output_forcing_without_required_support_falls_back
     params = ModelRequestParameters(function_tools=[make_tool('tool_a')], allow_text_output=False)
     settings: OpenAIChatModelSettings = {'tool_choice': ToolOrOutput(function_tools=['tool_a'])}
 
-    _, tool_choice, _ = m._get_tool_choice(settings, params)  # pyright: ignore[reportPrivateUsage]
+    _, tool_choice = m._get_tool_choice(settings, params)  # pyright: ignore[reportPrivateUsage]
     assert tool_choice == 'auto'
 
 
@@ -1357,7 +1357,7 @@ async def test_openai_explicit_forcing_without_thinking_allowed(allow_model_requ
     params = ModelRequestParameters(function_tools=[make_tool('tool_a')], allow_text_output=True, thinking=False)
     settings: OpenAIChatModelSettings = {'tool_choice': 'required'}
 
-    _, tool_choice, _ = m._get_tool_choice(settings, params)  # pyright: ignore[reportPrivateUsage]
+    _, tool_choice = m._get_tool_choice(settings, params)  # pyright: ignore[reportPrivateUsage]
     assert tool_choice == 'required'
 
 

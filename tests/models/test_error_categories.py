@@ -80,7 +80,6 @@ with try_import() as imports_successful:
     from pydantic_ai.models.openrouter import OpenRouterModel
     from pydantic_ai.models.xai import XaiModel
     from pydantic_ai.models.zai import ZaiModel
-    from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.cohere import CohereProvider
@@ -3828,36 +3827,8 @@ async def test_tool_name_rejection_no_hint_without_offending_tool(allow_model_re
     assert exc_info.value.hint is None
 
 
-async def test_openai_chat_tool_name_hint_only_names_sent_tools(allow_model_requests: None):
-    """A withheld tool is not sent, so the hint names only the dotted tool the request actually carried."""
-    body: dict[str, Any] = {
-        'error': {
-            'message': "Invalid 'tools[0].function.name': string does not match pattern. "
-            "Expected a string that matches the pattern '^[a-zA-Z0-9_-]+$'.",
-            'type': 'invalid_request_error',
-            'code': 'invalid_value',
-            'param': 'tools[0].function.name',
-        }
-    }
-    params = ModelRequestParameters(
-        output_mode='text',
-        function_tools=[
-            ToolDefinition(name='sent.dotted.tool'),
-            ToolDefinition(name='withheld.dotted.tool', defer_loading=True),
-        ],
-    )
-    with pytest.raises(ModelHTTPError) as exc_info:
-        await _openai(_json(400, body)).request(
-            [ModelRequest(parts=[UserPromptPart('hello')])], model_request_parameters=params, model_settings=None
-        )
-
-    assert exc_info.value.hint is not None
-    assert "'sent.dotted.tool'" in exc_info.value.hint
-    assert 'withheld.dotted.tool' not in exc_info.value.hint
-
-
-async def test_anthropic_tool_name_hint_only_names_sent_tools(allow_model_requests: None):
-    """A `tool_choice` subset is what the API is sent, so the hint names only those tools, not every tool."""
+async def test_anthropic_tool_name_hint_may_name_tool_choice_filtered_tool(allow_model_requests: None):
+    """The hint set is every definition in the request, so it may name a tool `tool_choice` left out."""
     body: dict[str, Any] = {
         'type': 'error',
         'error': {
@@ -3882,77 +3853,7 @@ async def test_anthropic_tool_name_hint_only_names_sent_tools(allow_model_reques
 
     assert exc_info.value.hint is not None
     assert "'sent.dotted.tool'" in exc_info.value.hint
-    assert 'other.dotted.tool' not in exc_info.value.hint
-
-
-async def test_openai_responses_tool_name_hint_only_names_sent_tools(allow_model_requests: None):
-    """A withheld tool is never sent by Responses, so the hint names only the dotted tool in the request."""
-    body: dict[str, Any] = {
-        'error': {
-            'message': "Invalid 'tools[0].name': string does not match pattern. "
-            "Expected a string that matches the pattern '^[a-zA-Z0-9_-]+$'.",
-            'type': 'invalid_request_error',
-            'code': 'invalid_value',
-            'param': 'tools[0].name',
-        }
-    }
-    params = ModelRequestParameters(
-        output_mode='text',
-        function_tools=[
-            ToolDefinition(name='sent.dotted.tool'),
-            ToolDefinition(name='withheld.dotted.tool', defer_loading=True),
-        ],
-    )
-    with pytest.raises(ModelHTTPError) as exc_info:
-        await _openai_responses(_json(400, body)).request(
-            [ModelRequest(parts=[UserPromptPart('hello')])], model_request_parameters=params, model_settings=None
-        )
-
-    assert exc_info.value.hint is not None
-    assert "'sent.dotted.tool'" in exc_info.value.hint
-    assert 'withheld.dotted.tool' not in exc_info.value.hint
-
-
-async def test_openai_chat_tool_name_hint_tool_choice_filter(allow_model_requests: None):
-    """Without `allowed_tools` support the tools list itself is filtered, and the hint follows that subset."""
-    body: dict[str, Any] = {
-        'error': {
-            'message': "Invalid 'tools[0].function.name': string does not match pattern. "
-            "Expected a string that matches the pattern '^[a-zA-Z0-9_-]+$'.",
-            'type': 'invalid_request_error',
-            'code': 'invalid_value',
-            'param': 'tools[0].function.name',
-        }
-    }
-    client = AsyncOpenAI(
-        api_key='test',
-        base_url='http://localhost/v1',
-        max_retries=0,
-        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(_json(400, body))),
-    )
-    model = OpenAIChatModel(
-        'gpt-5.2',
-        provider=OpenAIProvider(openai_client=client),
-        profile=OpenAIModelProfile(openai_chat_supports_allowed_tools=False),
-    )
-    params = ModelRequestParameters(
-        output_mode='text',
-        function_tools=[
-            ToolDefinition(name='sent.dotted.tool'),
-            ToolDefinition(name='other.dotted.tool'),
-            ToolDefinition(name='ok_tool'),
-        ],
-    )
-    with pytest.raises(ModelHTTPError) as exc_info:
-        await model.request(
-            [ModelRequest(parts=[UserPromptPart('hello')])],
-            model_request_parameters=params,
-            model_settings={'tool_choice': ['sent.dotted.tool', 'ok_tool']},
-        )
-
-    assert exc_info.value.hint is not None
-    assert "'sent.dotted.tool'" in exc_info.value.hint
-    assert 'other.dotted.tool' not in exc_info.value.hint
+    assert 'other.dotted.tool' in exc_info.value.hint
 
 
 async def test_openai_chat_partial_invalid_tool_choice_warns_once(allow_model_requests: None):
@@ -3982,3 +3883,57 @@ async def test_openai_chat_partial_invalid_tool_choice_warns_once(allow_model_re
 
     unavailable = [w for w in caught if 'not currently available' in str(w.message)]
     assert len(unavailable) == 1
+
+
+async def test_openai_responses_partial_invalid_tool_choice_warns_once(allow_model_requests: None):
+    """A partly invalid `tool_choice` list warns once per request, as on main; resolving it twice warns twice."""
+    import warnings
+
+    body: dict[str, Any] = {
+        'error': {
+            'message': "Invalid 'tools[0].name': string does not match pattern.",
+            'type': 'invalid_request_error',
+            'code': 'invalid_value',
+            'param': 'tools[0].name',
+        }
+    }
+    params = ModelRequestParameters(output_mode='text', function_tools=[ToolDefinition(name='ok_tool')])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        with pytest.raises(ModelHTTPError):
+            await _openai_responses(_json(400, body)).request(
+                [ModelRequest(parts=[UserPromptPart('hello')])],
+                model_request_parameters=params,
+                model_settings={'tool_choice': ['ok_tool', 'typo_tool']},
+            )
+
+    unavailable = [w for w in caught if 'not currently available' in str(w.message)]
+    assert len(unavailable) == 1
+
+
+async def test_anthropic_partial_invalid_tool_choice_warns_once(allow_model_requests: None):
+    """A partly invalid `tool_choice` list warns once per request, as on main; resolving it twice warns twice."""
+    import warnings
+
+    body: dict[str, Any] = {
+        'type': 'error',
+        'error': {
+            'type': 'invalid_request_error',
+            'message': "tools.0.custom.name: String should match pattern '^[a-zA-Z0-9_-]{1,128}$'",
+        },
+    }
+    params = ModelRequestParameters(output_mode='text', function_tools=[ToolDefinition(name='ok_tool')])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        with pytest.raises(ModelHTTPError):
+            await _anthropic(_json(400, body)).request(
+                [ModelRequest(parts=[UserPromptPart('hello')])],
+                model_request_parameters=params,
+                model_settings={'tool_choice': ['ok_tool', 'typo_tool']},
+            )
+
+    unavailable = [w for w in caught if 'not currently available' in str(w.message)]
+    # Anthropic resolves the choice several times per request on main too, always from the one declarations
+    # site, so default filters show the warning once; a second resolution site would add a location.
+    assert unavailable
+    assert {(w.filename, w.lineno) for w in unavailable} == {(unavailable[0].filename, unavailable[0].lineno)}

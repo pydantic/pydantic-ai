@@ -2077,12 +2077,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             map_api_errors(
                 self.model_name,
                 self._provider.model_id_namespace,
-                # Every definition Responses sends: withheld tools are never sent, `via_history` ones are.
-                tool_defs={
-                    name: tool_def
-                    for name, tool_def in model_request_parameters.tool_defs.items()
-                    if model_request_parameters.visibility_of(name) != 'withheld'
-                },
+                tool_defs=model_request_parameters.tool_defs,
                 url_derived_toolset_ids=model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
             ),
             map_decode_errors(self.model_name),

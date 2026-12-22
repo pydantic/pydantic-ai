@@ -358,6 +358,50 @@ async def test_bedrock_tool_name_outside_charset_hint(
     )
 
 
+async def test_bedrock_partial_invalid_tool_choice_warns_once(allow_model_requests: None):
+    """A partly invalid `tool_choice` list warns once per request, as on main; resolving it twice warns twice.
+
+    A stub is required because a partly invalid list that the live API accepts cannot be recorded as a
+    rejection; the rejection wording itself is pinned by `test_bedrock_tool_name_outside_charset_hint`.
+    """
+    import warnings
+
+    error = ClientError(
+        {
+            'Error': {
+                'Code': 'ValidationException',
+                'Message': "1 validation error detected: Value 'admin.tools.list' at 'toolConfig.tools.0.member.toolSpec.name' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_-]+",
+            },
+            'ResponseMetadata': {
+                'RequestId': 'test-request-id',
+                'HostId': '',
+                'HTTPStatusCode': 400,
+                'HTTPHeaders': {},
+                'RetryAttempts': 0,
+            },
+        },
+        'converse',
+    )
+    model = BedrockConverseModel(
+        'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+        provider=_StubBedrockProvider(_StubBedrockClient(error)),
+        profile=BedrockModelProfile(bedrock_supports_tool_choice=True),
+    )
+    params = ModelRequestParameters(output_mode='text', function_tools=[ToolDefinition(name='ok_tool')])
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        with pytest.raises(ModelHTTPError):
+            await model.request(
+                [ModelRequest(parts=[UserPromptPart('hello')])],
+                model_request_parameters=params,
+                model_settings=BedrockModelSettings(tool_choice=['ok_tool', 'typo_tool']),
+            )
+
+    unavailable = [w for w in caught if 'not currently available' in str(w.message)]
+    assert len(unavailable) == 1
+
+
 @pytest.mark.vcr()
 async def test_bedrock_model_usage_limit_exceeded(
     allow_model_requests: None,
@@ -788,103 +832,6 @@ async def test_bedrock_data_retention_error_hint(allow_model_requests: None, str
         "status_code: 400, model_name: us.amazon.nova-micro-v1:0, body: {'Error': {'Code': 'ValidationException', 'Message': \"data retention mode 'default' is not available for this model\"}, 'ResponseMetadata': {'RequestId': 'test-request-id', 'HostId': '', 'HTTPStatusCode': 400, 'HTTPHeaders': {}, 'RetryAttempts': 0}}. Bedrock rejected this model under the account's data retention mode for this Region. Models that require human review, such as Claude Fable 5 and 5.1, need the account's data retention mode set to `aws_review` (or the legacy `provider_data_share`) with the Bedrock control plane's `PutAccountDataRetention` API, as it can't be set per request. See https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html"
     )
     assert exc.hint is not None and str(exc).endswith(f'. {exc.hint}')
-
-
-async def test_bedrock_tool_name_hint_only_names_tools_sent_after_tool_choice_filter(allow_model_requests: None):
-    """A `tool_choice` subset is what Converse is sent, so the hint names only those tools, not every tool.
-
-    A stub is required because the live API never rejects a tool it was not sent, so the subset hint set cannot
-    be recorded; the rejection wording itself is pinned by `test_bedrock_tool_name_outside_charset_hint`.
-    """
-    error = ClientError(
-        {
-            'Error': {
-                'Code': 'ValidationException',
-                'Message': "1 validation error detected: Value 'admin.tools.list' at 'toolConfig.tools.0.member.toolSpec.name' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_-]+",
-            },
-            'ResponseMetadata': {
-                'RequestId': 'test-request-id',
-                'HostId': '',
-                'HTTPStatusCode': 400,
-                'HTTPHeaders': {},
-                'RetryAttempts': 0,
-            },
-        },
-        'converse',
-    )
-    model = BedrockConverseModel(
-        'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
-        provider=_StubBedrockProvider(_StubBedrockClient(error)),
-        profile=BedrockModelProfile(bedrock_supports_tool_choice=True),
-    )
-    params = ModelRequestParameters(
-        output_mode='text',
-        function_tools=[
-            ToolDefinition(name='admin.tools.list'),
-            ToolDefinition(name='other.dotted.tool'),
-            ToolDefinition(name='ok_tool'),
-        ],
-    )
-
-    with pytest.raises(ModelHTTPError) as exc_info:
-        await model.request(
-            [ModelRequest(parts=[UserPromptPart('hello')])],
-            model_request_parameters=params,
-            model_settings=BedrockModelSettings(tool_choice=['admin.tools.list', 'ok_tool']),
-        )
-
-    assert exc_info.value.hint is not None
-    assert "'admin.tools.list'" in exc_info.value.hint
-    assert 'other.dotted.tool' not in exc_info.value.hint
-
-
-@pytest.mark.parametrize('has_tool_blocks', [False, True], ids=['no-tool-blocks', 'tool-blocks'])
-async def test_bedrock_tool_name_hint_with_tool_choice_none(allow_model_requests: None, has_tool_blocks: bool):
-    """`tool_choice='none'` sends no tools unless history has tool blocks, and the hint follows what was sent.
-
-    A stub is required because with no tools sent there is no live rejection to record; the rejection wording
-    itself is pinned by `test_bedrock_tool_name_outside_charset_hint`.
-    """
-    error = ClientError(
-        {
-            'Error': {
-                'Code': 'ValidationException',
-                'Message': "1 validation error detected: Value 'admin.tools.list' at 'toolConfig.tools.0.member.toolSpec.name' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_-]+",
-            },
-            'ResponseMetadata': {
-                'RequestId': 'test-request-id',
-                'HostId': '',
-                'HTTPStatusCode': 400,
-                'HTTPHeaders': {},
-                'RetryAttempts': 0,
-            },
-        },
-        'converse',
-    )
-    model = _bedrock_model_with_error(error)
-    params = ModelRequestParameters(
-        output_mode='text',
-        function_tools=[ToolDefinition(name='admin.tools.list'), ToolDefinition(name='ok_tool')],
-    )
-    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('hello')])]
-    if has_tool_blocks:
-        messages += [
-            ModelResponse(parts=[ToolCallPart(tool_name='ok_tool', args={}, tool_call_id='call_1')]),
-            ModelRequest(parts=[ToolReturnPart(tool_name='ok_tool', tool_call_id='call_1', content='result')]),
-        ]
-
-    with pytest.raises(ModelHTTPError) as exc_info:
-        await model.request(
-            messages,
-            model_request_parameters=params,
-            model_settings=BedrockModelSettings(tool_choice='none'),
-        )
-
-    if has_tool_blocks:
-        assert exc_info.value.hint is not None
-        assert "'admin.tools.list'" in exc_info.value.hint
-    else:
-        assert exc_info.value.hint is None
 
 
 async def test_bedrock_request_non_http_error(allow_model_requests: None):
