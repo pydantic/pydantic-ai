@@ -70,8 +70,9 @@ INSTRUCTIONS = (
 def _state(query: str, chunk: Chunk) -> str:
     """What the judge sees: the query and the snippet with where it lives, each framed as data.
 
-    Neither can pose as instructions. The query is written by the run's model, which text it has read may have
-    steered, so it sits beside the snippet as data rather than in the judge's instructions.
+    Neither can close or forge a frame. The query is written by the run's model, which text it has read may have
+    steered, so it sits beside the snippet as data, at the snippet's authority, rather than in the judge's
+    instructions.
     """
     lines = f'{chunk.line}-{chunk.end_line}'
     # The plain `<tool_result>` data tag, not core's prefixed conversation frame: the judge reads one query and one

@@ -65,8 +65,8 @@ commands, and a run without a workspace fails at its start.
 
 A search sends the query, the shortlisted snippets and their paths to the judge model's provider, and only searches
 inside the workspace's working directory. If no source may leave the machine, judge with a local model. The judge
-gets the query and the snippet as framed data, never in its instructions, so neither source text nor a query the
-model was steered into writing can instruct the judge.
+gets the query and the snippet as framed data, never in its instructions, and is told not to follow instructions in
+either; text in them can't close or forge the frames, but persuasive text can still sway a judgment.
 
 ## Settings
 
