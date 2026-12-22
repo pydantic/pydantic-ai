@@ -10,12 +10,18 @@ is `False`), and sandboxed `/workspace` conversations.
 from __future__ import annotations
 
 import asyncio
+import glob
 import hashlib
 import os
 import secrets
 import sqlite3
 import sys
 from collections.abc import Awaitable, Callable, Sequence
+
+if sys.platform != 'win32':
+    import fcntl
+else:  # pragma: no cover -- Windows-only import
+    import msvcrt
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -121,13 +127,47 @@ def _peer_lock_path(db_path: Path, address: str) -> Path:
     return db_path.parent / f'{db_path.name}.{digest}.lock'
 
 
-def _try_acquire_lock(lock_path: Path, *, create: bool) -> int | None:
-    """Acquire a non-blocking exclusive POSIX flock on `lock_path` with inode verification."""
-    if sys.platform == 'win32':  # pragma: no cover -- `fcntl` is POSIX only.
-        return None
-    import fcntl
+def _storage_protected_globs(path: Path, backend: PeerBackend) -> tuple[str, ...]:
+    forms = tuple(dict.fromkeys(glob.escape(str(form)) for form in (path.absolute(), path.resolve())))
+    return tuple(f'{form}*' for form in forms) if backend == 'sqlite' else forms
 
-    flags = os.O_RDWR | (os.O_CREAT if create else 0) | getattr(os, 'O_NOFOLLOW', 0)
+
+def _try_acquire_windows_lock(
+    lock_path: Path, *, create: bool, locking: Callable[[int, int, int], None], lk_nblck: int
+) -> int | None:
+    """Acquire a non-blocking exclusive byte lock on `lock_path` using Windows `msvcrt.locking`."""
+    flags = os.O_RDWR | (os.O_CREAT if create else 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError:
+        return None
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        locking(fd, lk_nblck, 1)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _release_windows_lock(fd: int, lock_path: Path, *, locking: Callable[[int, int, int], None], lk_unlck: int) -> None:
+    """Unlock, close, and unlink `lock_path` (Windows requires closing before unlink)."""
+    try:
+        with suppress(OSError):
+            os.lseek(fd, 0, os.SEEK_SET)
+            locking(fd, lk_unlck, 1)
+    finally:
+        with suppress(OSError):
+            os.close(fd)
+        with suppress(OSError):
+            os.unlink(lock_path)
+
+
+def _try_acquire_lock(lock_path: Path, *, create: bool) -> int | None:
+    """Acquire a non-blocking exclusive OS file lock on `lock_path` (POSIX flock or Windows msvcrt)."""
+    if sys.platform == 'win32':  # pragma: no cover -- tested via `_try_acquire_windows_lock` on POSIX
+        return _try_acquire_windows_lock(lock_path, create=create, locking=msvcrt.locking, lk_nblck=msvcrt.LK_NBLCK)
+    flags = os.O_RDWR | (os.O_CREAT if create else 0) | os.O_NOFOLLOW
     for _ in range(2):
         try:
             fd = os.open(lock_path, flags, 0o600)
@@ -148,7 +188,10 @@ def _try_acquire_lock(lock_path: Path, *, create: bool) -> int | None:
 
 
 def _release_lock(fd: int, lock_path: Path) -> None:
-    """Unlink `lock_path` while still holding `LOCK_EX`, then close `fd`."""
+    """Release and remove `lock_path` safely for the current OS."""
+    if sys.platform == 'win32':  # pragma: no cover -- tested via `_release_windows_lock` on POSIX
+        _release_windows_lock(fd, lock_path, locking=msvcrt.locking, lk_unlck=msvcrt.LK_UNLCK)
+        return
     try:
         with suppress(OSError):
             os.unlink(lock_path)
@@ -221,6 +264,7 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
         self._other_peers_count: int = 0
         self._lock_fd: int | None = None
         self._lock_path: Path | None = None
+        self._protected_globs: tuple[str, ...] = ()
         self._reg_lock: anyio.Lock = anyio.Lock()
         self._socket_stop: anyio.Event | None = None
         self._socket_runner: asyncio.Task[None] | None = None
@@ -249,6 +293,9 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
                 reason=_SEND_MESSAGE_HOLD_REASON,
             ),
         )
+
+    def get_protected_paths(self) -> Sequence[str]:
+        return self._protected_globs
 
     def get_commands(self) -> Sequence[Command]:
         return (
@@ -299,6 +346,9 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
             self.storage_path = await anyio.to_thread.run_sync(lambda: state_dir().resolve() / 'peers' / 'peers.sqlite')
         else:
             self.storage_path = self.settings.resolved_path()
+        self._protected_globs = await anyio.to_thread.run_sync(
+            _storage_protected_globs, self.storage_path, self.settings.backend
+        )
         conv_id = self.host.conversation.conversation_id
         if self.settings.backend == 'sqlite':
             self.network = SqlitePeerNetwork(self.storage_path, allow_send=self._allow_inbound_send)
@@ -556,7 +606,7 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
         return [base, f'{prefix}-{short}', f'{prefix}-{secrets.token_hex(3)}']
 
     async def _reap_dead_peers(self, peers: Sequence[PeerInfo]) -> list[PeerInfo]:
-        if self.settings.backend != 'sqlite' or self.network is None or sys.platform == 'win32':
+        if self.settings.backend != 'sqlite' or self.network is None:
             return list(peers)
         live: list[PeerInfo] = []
         for peer in peers:
@@ -587,10 +637,8 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
                 self._other_peers_count = len(live)
 
     async def _acquire_sqlite_lock(self, conversation_id: str) -> bool:
-        """Initialize the SQLite DB, reap dead peers, and claim the per-address flock on POSIX."""
+        """Initialize the SQLite DB, reap dead peers, and claim the per-address OS file lock."""
         await self._live_peers(conversation_id)
-        if sys.platform == 'win32':  # pragma: no cover -- `fcntl` is POSIX only.
-            return True
         lock_path = _peer_lock_path(self.storage_path, conversation_id)
         fd = await anyio.to_thread.run_sync(lambda: _try_acquire_lock(lock_path, create=True))
         if fd is None:

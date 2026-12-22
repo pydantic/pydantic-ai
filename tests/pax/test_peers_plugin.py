@@ -65,7 +65,7 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
     load_plugin,
 )
-from pydantic_ai_pax.runtime.permissions import protected_paths, session_permissions
+from pydantic_ai_pax.runtime.permissions import protected_paths
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -192,6 +192,7 @@ def _wakeable_host(
 
 
 def test_default_plugins_and_protected_paths_include_peers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify static plugin registration and built-in protected paths (no provider exchange, not a VCR test)."""
     declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'peers')
     assert declaration.factory == 'pydantic_ai_pax.builtin_plugins.peers'
     assert declaration.enabled is False
@@ -200,74 +201,66 @@ def test_default_plugins_and_protected_paths_include_peers(tmp_path: Path, monke
     assert any(path.endswith('/peers') or path.endswith('\\peers') for path in paths)
     assert any(path.endswith('/pax-peers') or path.endswith('\\pax-peers') for path in paths)
 
-    # Configured custom SQLite and socket `peers.path` values in SettingsStore are protected too.
-    custom_db = tmp_path / 'custom' / 'my-peers.sqlite'
-    store = SettingsStore(tmp_path / 'store-sqlite.db')
-    store.save_plugin(
-        PluginSettings(id='peers', factory='pydantic_ai_pax.builtin_plugins.peers', settings={'path': str(custom_db)})
-    )
-    assert any(str(custom_db) in path and path.endswith('*') for path in protected_paths(store))
-
-    custom_sock = tmp_path / 'custom-sock'
-    store_sock = SettingsStore(tmp_path / 'store-sock.db')
-    store_sock.save_plugin(
-        PluginSettings(
-            id='peers',
-            factory='pydantic_ai_pax.builtin_plugins.peers',
-            settings={'backend': 'socket', 'path': str(custom_sock)},
-        )
-    )
-    assert any(str(custom_sock) in path and not path.endswith('*') for path in protected_paths(store_sock))
-
-    # Empty or relative `peers.path` values in the store are safely ignored by `_configured_peer_paths`.
-    store_ign = SettingsStore(tmp_path / 'store-ign.db')
-    store_ign.save_plugin(
-        PluginSettings(id='peers', factory='pydantic_ai_pax.builtin_plugins.peers', settings={'path': ''})
-    )
-    assert protected_paths(store_ign) == protected_paths() or store_ign.path is not None
-    store_rel = SettingsStore(tmp_path / 'store-rel.db')
-    store_rel.save_plugin(
-        PluginSettings(
-            id='peers', factory='pydantic_ai_pax.builtin_plugins.peers', settings={'path': 'relative.sqlite'}
-        )
-    )
-    assert not any(path.endswith('relative.sqlite*') for path in protected_paths(store_rel))
-
 
 async def test_live_protected_paths_updates_mid_session_when_peers_path_changes(tmp_path: Path) -> None:
-    """A `peers.path` saved mid-session via `/plugins configure peers` is protected without restarting Pax."""
-    store = SettingsStore(tmp_path / 'live-store.db')
-    perms = session_permissions(lambda: 'auto', store=store)
-    custom_db = tmp_path / 'late-peers.sqlite'
+    """A `peers.path` configured and reloaded mid-session is protected without restarting Pax."""
+    work = tmp_path / 'work'
+    work.mkdir()
+    initial_db = tmp_path / 'initial-peers.sqlite'
+    late_db = tmp_path / 'late-peers.sqlite'
+    store_path = tmp_path / 'live-store.db'
 
-    # Save custom peers.path AFTER session_permissions was already constructed.
-    store.save_plugin(
-        PluginSettings(
-            id='peers',
-            factory='pydantic_ai_pax.builtin_plugins.peers',
-            enabled=True,
-            settings={'backend': 'sqlite', 'path': str(custom_db)},
-        )
-    )
-
-    async def write_peer_db(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    async def write_late_db(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(
-            parts=[ToolCallPart('write_file', {'path': str(custom_db), 'content': 'corrupt'}, tool_call_id='tc-w')]
+            parts=[ToolCallPart('write_file', {'path': str(late_db), 'content': 'corrupt'}, tool_call_id='tc-w')]
         )
 
-    agent = Agent(
-        _streaming_model(write_peer_db),
-        deps_type=type(None),
-        output_type=[str, DeferredToolRequests],
-        capabilities=[LocalWorkspace(tmp_path), FileSystem[None](), perms[0]],
+    shell = _make_shell(
+        work,
+        store_path,
+        _streaming_model(write_late_db),
+        peer_settings={'backend': 'sqlite', 'path': str(initial_db), 'auto_wake': False},
+        settings=Settings(permissions='auto'),
     )
-    result = await agent.run('overwrite peer db')
-    assert isinstance(result.output, DeferredToolRequests)
-    assert [call.tool_name for call in result.output.approvals] == ['write_file']
-    assert not custom_db.exists()
+    await shell.loader.load_all()
+    try:
+        perms = shell.permissions[0]
+        assert isinstance(perms, Permissions)
+        # Initial custom path is protected once the plugin loads.
+        assert any(str(initial_db) in path and path.endswith('*') for path in perms.protected_paths)
+        assert not any(str(late_db) in path for path in perms.protected_paths)
+
+        # Save a new custom `peers.path` mid-session and reload `peers` (as `/plugins configure peers` does).
+        shell.context.store.save_plugin(
+            PluginSettings(
+                id='peers',
+                factory='pydantic_ai_pax.builtin_plugins.peers',
+                enabled=True,
+                settings={'backend': 'sqlite', 'path': str(late_db), 'auto_wake': False},
+            )
+        )
+        await shell.loader.reload('peers')
+        assert any(str(late_db) in path and path.endswith('*') for path in perms.protected_paths)
+        # Previous custom path stays protected too (monotonic union never shrinks).
+        assert any(str(initial_db) in path and path.endswith('*') for path in perms.protected_paths)
+
+        # Writing to the newly configured peer DB mid-session holds for person approval under `auto`.
+        agent = Agent(
+            _streaming_model(write_late_db),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[LocalWorkspace(tmp_path), FileSystem[None](), shell.permissions[0]],
+        )
+        result = await agent.run('overwrite late peer db')
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [call.tool_name for call in result.output.approvals] == ['write_file']
+        assert late_db.read_bytes() != b'corrupt'
+    finally:
+        await shell.close('exit')
 
 
 def test_peers_settings_validation_and_menu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify local `PeersSettings` validation and menu rows (no provider exchange, not a VCR test)."""
     default = PeersSettings()
     assert default.backend == 'sqlite'
     assert default.auto_wake is True
@@ -895,8 +888,6 @@ async def test_mid_turn_reload_recovers_after_turn_ends(
 
 async def test_sqlite_crash_recovery_and_dead_peer_reaping(tmp_path: Path) -> None:
     """An unclean SQLite exit is reaped both by other peers listing the network and by a resumed shell."""
-    if sys.platform == 'win32':  # pragma: no cover
-        pytest.skip('POSIX flock crash cleanup only')
     db_path = tmp_path / 'crash.sqlite'
     work_a = tmp_path / 'alpha'
     work_b = tmp_path / 'beta'
@@ -1208,11 +1199,22 @@ async def test_consecutive_wake_cap_run_depth_and_late_socket_messages(tmp_path:
         assert sender.network is not None and receiver.network is not None
         ep_sender = sender.network.endpoint('sender')
 
-        # Nested foreground runs stay active until outer `_on_run_end`; failed runs do NOT mark messages seen!
-        await receiver._on_run_start('receiver')  # pyright: ignore[reportPrivateUsage]
-        await receiver._on_run_start('receiver')  # pyright: ignore[reportPrivateUsage]
-        assert (await ep_sender.send('receiver', 'during-turn', idempotency_key='k1')).status == 'queued'
+        # Nested foreground runs stay active until outer `_on_run_end`; a failing `Agent.run` does NOT mark
+        # pending messages seen and propagates the exception cleanly.
+        async def failing_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            assert (await ep_sender.send('receiver', 'during-turn', idempotency_key='k1')).status == 'delivered'
+            assert wakes == []
+            raise RuntimeError('model blew up')
+
+        failing_agent = Agent(
+            _streaming_model(failing_model), deps_type=type(None), capabilities=list(receiver.get_capabilities())
+        )
+        with pytest.raises(RuntimeError, match='model blew up'):
+            await failing_agent.run('trigger failure', conversation_id='receiver')
         assert wakes == []
+        # Also verify nested foreground run depth keeps `_active_runs > 0` until the outer run exits.
+        await receiver._on_run_start('receiver')  # pyright: ignore[reportPrivateUsage]
+        await receiver._on_run_start('receiver')  # pyright: ignore[reportPrivateUsage]
         await receiver._on_run_end('receiver', succeeded=False)  # pyright: ignore[reportPrivateUsage]
         assert wakes == []
         await receiver._on_run_end('receiver', succeeded=False)  # pyright: ignore[reportPrivateUsage]
@@ -1526,7 +1528,33 @@ async def test_socket_startup_error_and_anyio_cancel_scope_cleanup(
 
 
 async def test_peers_helper_and_callback_edge_cases(tmp_path: Path) -> None:
+    """Verify pure formatting, Windows lock helpers, and callback edge cases (no provider exchange, not a VCR test)."""
     assert commands_module.truncate_utf8('abc', 0) == ''
+    # Exercise Windows `msvcrt.locking` lock acquisition, contention, missing file, and unlock+close+unlink order.
+    win_lock = tmp_path / 'win.lock'
+    held_win: set[Path] = set()
+
+    def fake_win_locking(fd: int, mode: int, nbytes: int) -> None:
+        if mode == 2:
+            if win_lock in held_win:
+                raise OSError('locked')
+            held_win.add(win_lock)
+        else:
+            held_win.discard(win_lock)
+
+    def exercise_windows_lock() -> None:
+        assert (
+            peers_module._try_acquire_windows_lock(win_lock, create=False, locking=fake_win_locking, lk_nblck=2) is None  # pyright: ignore[reportPrivateUsage]
+        )
+        wfd = peers_module._try_acquire_windows_lock(win_lock, create=True, locking=fake_win_locking, lk_nblck=2)  # pyright: ignore[reportPrivateUsage]
+        assert wfd is not None and win_lock.exists()
+        assert (
+            peers_module._try_acquire_windows_lock(win_lock, create=True, locking=fake_win_locking, lk_nblck=2) is None  # pyright: ignore[reportPrivateUsage]
+        )
+        peers_module._release_windows_lock(wfd, win_lock, locking=fake_win_locking, lk_unlck=0)  # pyright: ignore[reportPrivateUsage]
+        assert not win_lock.exists() and not held_win
+
+    await anyio.to_thread.run_sync(exercise_windows_lock)
     sample_msg = PeerMessage(
         id='msg-1',
         sender=PeerSender(id='s1', handle='s1'),

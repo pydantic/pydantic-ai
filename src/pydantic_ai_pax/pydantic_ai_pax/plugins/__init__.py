@@ -1899,6 +1899,10 @@ class Plugin(Generic[SettingsT, DepsT]):
         """Tools, instructions, hooks, or a capability chosen per run, bound on every run."""
         return ()
 
+    def get_protected_paths(self) -> Sequence[str]:
+        """Globs for local state this plugin owns that the agent may not change without asking outside `full`."""
+        return ()
+
     def get_commands(self) -> Sequence[Command]:
         """Slash commands, registered while the plugin is loaded."""
         return ()

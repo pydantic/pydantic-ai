@@ -53,6 +53,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
+from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.plan_mode import plan_approval_ask
 from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
@@ -1245,6 +1246,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Per-session plan-mode toggle (`/plan` and `Shift+Tab`), off by default."""
     permissions: tuple[AgentCapability[DepsT], ...] = field(init=False)
     """`Permissions` for `run.permissions`, read on each tool call, and its denial of last resort; kept across runs."""
+    _permissions: Permissions[DepsT] = field(init=False, repr=False)
     _plan_approvals: HandleDeferredToolCalls[DepsT] | None = field(default=None, init=False, repr=False)
     _mid_turn_commands: MemoryObjectSendStream['_MidTurnAction'] | None = field(default=None, init=False, repr=False)
     _picker_pending: bool = field(default=False, init=False, repr=False)
@@ -1608,7 +1610,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             managed_externally=self._has_external_plan_mode,
         )
         self.status.plan_mode = lambda: self.plan_mode.active
-        self.permissions = session_permissions(
+        perms = session_permissions(
             lambda: 'read-only' if self.plan_mode.pending_on else self.context.settings.permissions,
             conversation_id=lambda: self.session.summary.id,
             typed_prompt=lambda: self.session.typed_prompt,
@@ -1619,6 +1621,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             store=self.context.store,
             managed=self.context.managed,
         )
+        self.permissions = perms
+        self._permissions = perms[0]
+        self.loader.on_protected_paths = self._add_protected_paths
+
+    def _add_protected_paths(self, paths: Sequence[str]) -> None:
+        """Extend the session's protected globs with state paths contributed by a loaded plugin."""
+        self._permissions.protected_paths = tuple(dict.fromkeys((*self._permissions.protected_paths, *paths)))
 
     def _existing_capabilities(self) -> tuple[AgentCapability[DepsT], ...]:
         """Supplied capabilities, plugin capabilities, and the agent's own capabilities (excluding session plan mode)."""

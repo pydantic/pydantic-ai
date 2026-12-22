@@ -410,6 +410,7 @@ class SessionPlugins(Generic[DepsT]):
         self._supplied = supplied if supplied is not None else ()
         self.kept = kept
         """Plugins still listed with `enabled=False`, and never taken from an unapproved project declaration."""
+        self.on_protected_paths: Callable[[Sequence[str]], None] | None = None
         self._base = PluginHost[None](
             name='',
             console=console,
@@ -906,6 +907,7 @@ class SessionPlugins(Generic[DepsT]):
                     self._process.register_shared(name, loaded=loaded)
                 await loaded.dispatch(replace(self._session_start(), reason=reason))
                 self._note_mode(name)
+                self._notify_protected_paths(loaded.plugin)
         except asyncio.CancelledError:
             await self._failed_load(entry, plugin, loaded, module, displaced)
             raise
@@ -920,6 +922,10 @@ class SessionPlugins(Generic[DepsT]):
         await self._unload_included(entry, loaded)
         if process:
             await self._process.share(name, loaded, origin=self)
+
+    def _notify_protected_paths(self, plugin: Plugin[BaseModel, DepsT]) -> None:
+        if self.on_protected_paths is not None and (extra := plugin.get_protected_paths()):
+            self.on_protected_paths(extra)
 
     def _host(self, entry: PluginEntry[DepsT], declaration: PluginSettings, *, process: bool) -> PluginHost[DepsT]:
         """The plugin's host. A process-scoped plugin's follows the session being handled, else this one."""

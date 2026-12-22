@@ -14,11 +14,10 @@ import difflib
 import glob
 import inspect
 import json
-import sqlite3
 import sys
 import unicodedata
 from collections.abc import Awaitable, Callable, Collection, Generator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Self, TypeGuard
@@ -267,8 +266,6 @@ def _reasons_by_glob(store: SettingsStore | None = None, managed: LoadedManaged 
         reasons.update(dict.fromkeys(_spellings(named / 'peers'), LIVE_PROTECTED))
     # Default peer Unix socket directory may live under `$XDG_RUNTIME_DIR` or `$TMPDIR` outside `state_dir()/peers`.
     reasons.update(dict.fromkeys(_spellings(peer_socket_dir()), LIVE_PROTECTED))
-    if store is not None:
-        reasons.update(dict.fromkeys(_configured_peer_paths(store), LIVE_PROTECTED))
     # So an agent can't hide its own process from `pax sessions` with a plain `rm`.
     for directory in discovery_directories() or ():
         reasons.update(dict.fromkeys(_spellings(directory), LIVE_PROTECTED))
@@ -291,26 +288,6 @@ def _reasons_by_glob(store: SettingsStore | None = None, managed: LoadedManaged 
     ]
     reasons.update(dict.fromkeys(patterns, GIT_PROTECTED))
     return reasons
-
-
-def _configured_peer_paths(store: SettingsStore) -> list[str]:
-    """Configured custom `peers` plugin storage paths (SQLite DB plus sidecars, or Unix socket dir)."""
-    patterns: list[str] = []
-    with suppress(OSError, sqlite3.Error):
-        for declaration in store.plugins():
-            if declaration.id != 'peers':
-                continue
-            raw_path = declaration.settings.get('path')
-            if not isinstance(raw_path, str) or not raw_path:
-                continue
-            resolved = Path(raw_path).expanduser()
-            if not resolved.is_absolute():
-                continue
-            if declaration.settings.get('backend', 'sqlite') == 'sqlite':
-                patterns.extend(f'{form}*' for form in _spellings(resolved))
-            else:
-                patterns.extend(_spellings(resolved))
-    return patterns
 
 
 def _store_patterns(store: SettingsStore) -> list[str]:
@@ -406,36 +383,6 @@ class _SessionPermissions(Permissions[AgentDepsT]):
     """The session's permissions share their denials with the approval handler bound to each run."""
 
     denials: _Denials = field(repr=False, compare=False)
-    _base_protected_paths: tuple[str, ...] = field(default=(), repr=False, compare=False)
-    _store: SettingsStore | None = field(default=None, repr=False, compare=False)
-
-    async def _refresh_protected_paths(self) -> None:
-        if self._store is None:
-            return
-        extra = await anyio.to_thread.run_sync(_configured_peer_paths, self._store)
-        self.protected_paths = tuple(dict.fromkeys((*self._base_protected_paths, *extra)))
-
-    async def after_tool_validate(
-        self,
-        ctx: RunContext[AgentDepsT],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: ValidatedToolArgs,
-    ) -> ValidatedToolArgs:
-        await self._refresh_protected_paths()
-        return await super().after_tool_validate(ctx, call=call, tool_def=tool_def, args=args)
-
-    async def before_tool_execute(
-        self,
-        ctx: RunContext[AgentDepsT],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: dict[str, Any],
-    ) -> dict[str, Any]:
-        await self._refresh_protected_paths()
-        return await super().before_tool_execute(ctx, call=call, tool_def=tool_def, args=args)
 
 
 def session_permissions(
@@ -485,16 +432,13 @@ def session_permissions(
         # A steer during the review may withdraw what the user asked for in this conversation.
         return cleared and (not mine or typed_prompt() is typed) and plan_mode() == planning
 
-    base_protected = protected_paths(store, managed)
     permissions = _SessionPermissions[AgentDepsT](
         lambda ctx: mode(),
         denials=denials,
         ask_commands=ASK_COMMANDS,
-        protected_paths=base_protected,
+        protected_paths=protected_paths(store, managed),
         protected_commands=PROTECTED_COMMANDS,
         review=review,
-        _base_protected_paths=base_protected,
-        _store=store,
         **managed_layer(managed),
     )
     return (
