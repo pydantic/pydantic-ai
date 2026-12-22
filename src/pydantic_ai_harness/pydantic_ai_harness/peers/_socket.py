@@ -65,7 +65,7 @@ from pydantic_ai_harness.peers._types import (
 
 try:
     import fcntl
-except ImportError:  # pragma: no cover
+except ImportError:
     fcntl = None
 
 logger = logging.getLogger(__name__)
@@ -500,7 +500,7 @@ def _replace_claim_link(directory_fd: int, source: str, claim: str, socket_id: s
     os.link(source, tmp, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
     try:
         os.replace(tmp, claim, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
-    except BaseException:  # pragma: no cover
+    except BaseException:
         with suppress(FileNotFoundError):
             os.unlink(tmp, dir_fd=directory_fd)
         raise
