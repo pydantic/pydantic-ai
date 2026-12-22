@@ -1034,7 +1034,13 @@ async def test_sqlite_crash_recovery_and_dead_peer_reaping(tmp_path: Path) -> No
 
     host_a = _wakeable_host(
         work_a,
-        {'backend': 'sqlite', 'path': str(db_path), 'handle': 'alpha', 'auto_wake': False},
+        {
+            'backend': 'sqlite',
+            'path': str(db_path),
+            'handle': 'alpha',
+            'auto_wake': False,
+            'poll_interval_seconds': 60.0,
+        },
         wakes=[],
         conversation_id='conv-crash',
     )
@@ -1045,7 +1051,13 @@ async def test_sqlite_crash_recovery_and_dead_peer_reaping(tmp_path: Path) -> No
 
     host_b = _wakeable_host(
         work_b,
-        {'backend': 'sqlite', 'path': str(db_path), 'handle': 'beta', 'auto_wake': False},
+        {
+            'backend': 'sqlite',
+            'path': str(db_path),
+            'handle': 'beta',
+            'auto_wake': False,
+            'poll_interval_seconds': 60.0,
+        },
         wakes=[],
         conversation_id='conv-live',
     )
@@ -1060,7 +1072,7 @@ async def test_sqlite_crash_recovery_and_dead_peer_reaping(tmp_path: Path) -> No
         PeersPlugin,
         _wakeable_host(
             work_a,
-            {'backend': 'sqlite', 'path': str(db_path), 'auto_wake': False},
+            {'backend': 'sqlite', 'path': str(db_path), 'auto_wake': False, 'poll_interval_seconds': 60.0},
             wakes=[],
             conversation_id='conv-crash',
         ),
@@ -1077,21 +1089,27 @@ async def test_sqlite_crash_recovery_and_dead_peer_reaping(tmp_path: Path) -> No
     assert contender.address is None
     await contender.on_session_end(SessionEnd(reason='exit'))
 
+    # Sync plugin_b's cached DB stamp before simulating the crash so the next idle tick is genuinely unchanged.
+    await plugin_b._watcher_tick()  # pyright: ignore[reportPrivateUsage]
+
     # Simulate an unclean crash of plugin_a: stop its watcher and close its OS lock FD without unregistering!
     await plugin_a._stop_watcher()  # pyright: ignore[reportPrivateUsage]
     assert plugin_a._lock_fd is not None  # pyright: ignore[reportPrivateUsage]
     os.close(plugin_a._lock_fd)  # pyright: ignore[reportPrivateUsage]
     plugin_a._lock_fd = None  # pyright: ignore[reportPrivateUsage]
 
-    # 1. Another live peer stops listing the crashed peer (via `/peers` and the LLM `list_peers` tool),
-    # while an unchanged-stamp idle tick stays a cheap stat-only no-op.
+    # 1. An unchanged-stamp idle tick stays a stat-only no-op (alpha is still in SQLite),
+    # then `/peers list` reaps the dead peer itself.
+    raw_net = SqlitePeerNetwork(db_path)
     await plugin_b._watcher_tick()  # pyright: ignore[reportPrivateUsage]
+    assert [p.handle for p in await raw_net.endpoint('conv-live').list_peers()] == ['alpha']
+    assert plugin_b.get_status_segments()[0]() == 'peer:beta'
     listing = await plugin_b.get_commands()[0].handler(['list'])  # type: ignore[misc]
     assert 'alpha' not in listing and 'No other peer sessions online.' in listing
     assert plugin_b.get_status_segments()[0]() == ''
+    assert await raw_net.endpoint('conv-live').list_peers() == []
 
     # 2. A stale row left registered in SQLite (with or without a lock file) is recovered when a new shell resumes it.
-    raw_net = SqlitePeerNetwork(db_path)
     await raw_net.register('conv-crash', handle='alpha')
     resumed = load_plugin(
         PeersPlugin,

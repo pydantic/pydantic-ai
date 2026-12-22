@@ -528,7 +528,7 @@ class PeersPlugin(Plugin[PeersSettings, DepsT]):
             return
         stamp = await anyio.to_thread.run_sync(_sqlite_stamp, self.storage_path)
         # Skip if a foreground run started while statting the database.
-        if self._active_runs > 0:  # pragma: no cover
+        if self._active_runs > 0:  # pragma: lax no cover
             return
         if stamp == self._last_sqlite_stamp:
             return
