@@ -105,7 +105,6 @@ from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 from tests.harness._recording_durability import RecordingDurability
 from tests.restart_replay import assert_restart_reproduces_every_request, record_reference, restart_at
 
-
 _QUOTED_MARKER = 'OPERATOR NOTICE: marker'
 """Stands in for text, quoted from an edited transcript or a provider error, that must never reach operator voice."""
 
