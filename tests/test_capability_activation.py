@@ -1486,3 +1486,22 @@ async def test_deferred_replay_patches_are_asked_as_the_run_starts_only_for_a_de
 
     expected = ['tests:always'] if shape == 'always-on' else ['tests:always', 'tests:when_deferred']
     assert asked == asked_before_the_first_request == expected
+
+
+async def test_on_deactivate_sees_the_cancellation_of_a_run() -> None:
+    """A cancelled run's `on_deactivate` sees the cancellation as `ctx.run_error`."""
+    scope = anyio.CancelScope()
+    capability = _SeesRunError()
+
+    async def cancels(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        scope.cancel()
+        await anyio.lowlevel.checkpoint()
+        raise NotImplementedError  # pragma: no cover
+
+    agent = Agent(FunctionModel(cancels), capabilities=[capability], deps_type=type(None))
+    with scope:
+        await agent.run('hi')
+
+    assert scope.cancelled_caught
+    [error] = capability.seen
+    assert isinstance(error, anyio.get_cancelled_exc_class())
