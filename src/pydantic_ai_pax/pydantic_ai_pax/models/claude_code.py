@@ -41,6 +41,8 @@ from pydantic_ai_pax.ui.prompt import line_input
 from pydantic_ai_pax.ui.rendering import theme
 
 if TYPE_CHECKING:
+    from packaging.requirements import Requirement
+
     from pydantic_ai.models.claude_agent import ClaudeAgentModel
 
 ACCOUNT = 'claude-agent'
@@ -121,6 +123,39 @@ def _sdk_from_pax() -> bool:
     return file is not None and Path(file).resolve().is_relative_to(sdk_dir().resolve())
 
 
+def _extra_requirements() -> list[Requirement]:
+    """The `claude-agent` extra's requirements of the `pydantic-ai-slim` Pax runs."""
+    from packaging.requirements import Requirement
+
+    requirements: list[Requirement] = []
+    for text in importlib.metadata.requires('pydantic-ai-slim') or ():
+        requirement = Requirement(text)
+        if requirement.marker is not None and requirement.marker.evaluate({'extra': 'claude-agent'}):
+            requirements.append(requirement)
+    return requirements
+
+
+def _installed(requirement: Requirement) -> importlib.metadata.Distribution | None:
+    """The distribution `requirement` names, when this Python has one that satisfies it."""
+    try:
+        found = importlib.metadata.distribution(requirement.name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    return found if requirement.specifier.contains(found.version, prereleases=True) else None
+
+
+def _dependencies(found: importlib.metadata.Distribution) -> list[Requirement]:
+    """`found`'s requirements that apply to this Python, without any extra."""
+    from packaging.requirements import Requirement
+
+    dependencies: list[Requirement] = []
+    for text in found.requires or ():
+        requirement = Requirement(text)
+        if requirement.marker is None or requirement.marker.evaluate({'extra': ''}):
+            dependencies.append(requirement)
+    return dependencies
+
+
 def sdk_requirements() -> list[str]:
     """The Claude Agent SDK requirements this Python does not satisfy, following what is installed's dependencies.
 
@@ -128,33 +163,20 @@ def sdk_requirements() -> list[str]:
     package already installed, from the environment or from `sdk_dir()`, so that a package a newer SDK adds is
     found too. What is left goes into `sdk_dir()` with `--no-deps`: the environment already has the rest.
     """
-    from packaging.requirements import Requirement
-
     add_sdk_path()
+    pending = _extra_requirements()
     missing: list[str] = []
     seen: set[str] = set()
-    pending: list[Requirement] = []
-    for text in importlib.metadata.requires('pydantic-ai-slim') or ():
-        requirement = Requirement(text)
-        if requirement.marker is not None and requirement.marker.evaluate({'extra': 'claude-agent'}):
-            pending.append(requirement)
     while pending:
         requirement = pending.pop()
         if requirement.name.lower() in seen:
             continue
         seen.add(requirement.name.lower())
-        try:
-            found = importlib.metadata.distribution(requirement.name)
-        except importlib.metadata.PackageNotFoundError:
+        found = _installed(requirement)
+        if found is None:
             missing.append(str(requirement))
             continue
-        if not requirement.specifier.contains(found.version, prereleases=True):
-            missing.append(str(requirement))
-            continue
-        for text in found.requires or ():
-            needed = Requirement(text)
-            if needed.marker is None or needed.marker.evaluate({'extra': ''}):
-                pending.append(needed)
+        pending.extend(_dependencies(found))
     return missing
 
 
