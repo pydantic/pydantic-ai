@@ -1230,8 +1230,7 @@ async def _read_gitmodules(workspace: Workspace, working_dir: Path) -> frozenset
 
 
 def _config_value(raw: str) -> str:
-    """A Git config value, with its double quotes removed, its escapes decoded and a `#` or `;` comment outside the
-    quotes cut off.
+    """A Git config value, with its quotes removed, its escapes decoded and an unquoted `#` or `;` comment cut off.
 
     Whitespace outside the quotes is trimmed; inside them, or escaped, it is kept, as Git keeps it.
     """
