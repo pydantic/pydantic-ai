@@ -59,7 +59,6 @@ from pydantic_ai_harness.system_reminders import (
     RestateChangedInstructions,
     SystemReminders,
 )
-from pydantic_ai_harness.system_reminders._capability import _Fires  # pyright: ignore[reportPrivateUsage]
 from tests.conftest import IsDatetime, IsStr, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY, REQUEST_SCOPED_PROMPT_DROPPED
 from tests.harness._recording_durability import (
@@ -122,7 +121,7 @@ def _ctx(
     return ctx
 
 
-def _fires(cap: SystemReminders[None], run: RunContext[None]) -> _Fires:
+def _fires(cap: SystemReminders[None], run: RunContext[None]):
     """`cap`'s request and fire counts in `run`."""
     return cap._fires(run)  # pyright: ignore[reportPrivateUsage]
 
@@ -731,10 +730,12 @@ class TestPerRunState:
         cap = SystemReminders[None](reminders=[Reminder('r', max_fires=5, tag=None)])
         run = _run()
         await _run_before(cap, _fresh_request(), run=run)
-        assert _fires(cap, run) == _Fires(requests=1, counts={id(cap.reminders[0]): 1})
+        fires = _fires(cap, run)
+        assert (fires.requests, fires.counts) == (1, {id(cap.reminders[0]): 1})
 
         # Another run of the same instance starts from fresh counts.
-        assert _fires(cap, _run()) == _Fires()
+        fresh = _fires(cap, _run())
+        assert (fresh.requests, fresh.counts) == (0, {})
 
     async def test_for_run_preserves_config(self) -> None:
         cap = SystemReminders[None](reminders=[Reminder('r', tag=None)], dynamic_reminders=[lambda ctx: None])
