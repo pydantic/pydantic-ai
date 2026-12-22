@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from uuid import uuid4
 
 import pytest
 
@@ -35,10 +36,6 @@ from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability
 
 from .azure_durable_task.sdk import pb
 from .azure_durable_task.worker import InMemoryWorker, agent_orchestrator, registered_agent
-
-_RAN_AGAIN = ' (ran again)'
-"""What a recovered run's unit is suffixed with when its activity ran instead of returning its recorded result."""
-
 
 @dataclass
 class _Run:
@@ -99,9 +96,10 @@ class AzureDurableTaskEngine:
     """Azure Durable Task on the in-memory worker: a run is an orchestration, and recovery replays its history."""
 
     name: str = 'azure_durable_task'
-    runs: dict[str, _Run] = field(default_factory=dict[str, _Run])
+    latest: _Run | None = None
+    """The latest run, the only one the suite recovers: a new run closes the registration the previous one replays with."""
     registrations: ExitStack = field(default_factory=ExitStack)
-    """The latest run's agent registration, which its recovery replays with; a new run closes the previous one."""
+    """The latest run's agent registration, which its recovery replays with."""
 
     def durability(self) -> AzureDurableTaskDurability[None]:
         return AzureDurableTaskDurability[None]()
@@ -113,12 +111,12 @@ class AzureDurableTaskEngine:
         results: list[AgentRunResult[str]] = []
         orchestrator = agent_orchestrator(agent, prompt, deps=None, results=results)
         worker.add_orchestrator(orchestrator)
-        instance_id = worker.schedule(orchestrator)
-        run = self.runs[instance_id] = _Run(worker, instance_id, agent, results)
+        instance_id = worker.schedule(orchestrator, instance_id=uuid4().hex)
+        run = self.latest = _Run(worker, instance_id, agent, results)
         # The orchestrator drives the agent on a loop of its own, so the worker runs on a thread of its own.
         await anyio.to_thread.run_sync(worker.run_until_idle)
         run.history = list(worker.instances[instance_id].history)
-        return self._engine_run(run, retained=set())
+        return self._engine_run(run)
 
     async def recover(self, run: EngineRun, *, after: int | None = None) -> EngineRun:
         """Replay the orchestration from its recorded history, as the worker does after a crash.
@@ -126,9 +124,9 @@ class AzureDurableTaskEngine:
         With `after=k`, the history keeps only the first `k` completed activities, as if the worker had crashed there,
         so the later activities run live.
         """
-        started = self.runs[run.id]
+        started = self.latest
+        assert started is not None and started.instance_id == run.id, 'Only the latest run can be recovered.'
         history = list(started.history) if after is None else _cut(started.history, after)
-        retained = set(_activities(history)[0])
         worker = started.worker
         record = worker.instances[started.instance_id]
         record.history = list(history)
@@ -136,25 +134,24 @@ class AzureDurableTaskEngine:
         record.status = client.OrchestrationStatus.RUNNING
         record.output = None
         record.failure = None
-        calls = len(worker.activity_calls)
 
         def replay() -> None:
             worker.orchestration_turn(started.instance_id)
             worker.run_until_idle()
 
         await anyio.to_thread.run_sync(replay)
-        ran = set(worker.activity_calls[calls:])
-        return self._engine_run(started, retained=retained & ran)
+        return self._engine_run(started)
 
-    def _engine_run(self, run: _Run, *, retained: set[str]) -> EngineRun:
+    def _engine_run(self, run: _Run) -> EngineRun:
         """The activities the orchestration's history records, and the ones that failed, after its latest run.
 
-        An activity the replayed history already recorded, and that ran anyway, ran again: it is suffixed `(ran again)`.
+        A replay serves each activity its history records and never runs it again, so a recovery that repeats one
+        records it as an activity of its own, an extra unit, rather than as the recorded one running again.
         """
         prefix = f'{run.agent.name}__'
         record = run.worker.instances[run.instance_id]
         completed, failed = _activities(record.history)
-        units = [name.removeprefix(prefix) + (_RAN_AGAIN if name in retained else '') for name in completed]
+        units = [name.removeprefix(prefix) for name in completed]
         return EngineRun(
             run.instance_id,
             _output(run),
