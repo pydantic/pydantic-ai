@@ -269,6 +269,8 @@ embedder = Embedder('vllm:intfloat/e5-mistral-7b-instruct')
 
 The `vllm:` shorthand uses `VLLM_BASE_URL` and, for authenticated servers, `VLLM_API_KEY`. The server must be running an [embedding model supported by vLLM](https://docs.vllm.ai/en/stable/serving/online_serving/openai_compatible_server/#embeddings-api).
 
+When an OpenAI-compatible API omits token usage, [`result.usage.unmeasured_requests`][pydantic_ai.usage.UsageBase.unmeasured_requests] is `1`, so instrumentation omits an automatic `operation.cost` estimate. Explicit [`result.cost()`][pydantic_ai.embeddings.EmbeddingResult.cost] uses the zero token counts and can return a zero estimate when pricing data is available.
+
 See the [provider directory](models/overview.md#provider-directory) for setup guides, and check that your provider serves the embedding model you want to use.
 
 ### Google

@@ -239,8 +239,9 @@ def test_bedrock_ergo_resolve_cache_retention_uses_30_minute_default(
     assert model.resolve_cache_retention({'cache': True}) == timedelta(minutes=30)
     assert model.resolve_cache_retention({'cache': '1h'}) == timedelta(minutes=30)
     assert model.resolve_cache_retention(BedrockModelSettings(bedrock_cache_instructions=True)) == timedelta(minutes=30)
-    assert model.resolve_cache_retention(BedrockModelSettings(bedrock_cache_instructions='1h')) == timedelta(hours=1)
-    assert model.resolve_cache_retention(BedrockModelSettings(bedrock_cache_instructions='5m')) == timedelta(minutes=5)
+    # An explicit value sends no `ttl` on Ergo either, so it resolves to the same 30-minute provider default.
+    assert model.resolve_cache_retention(BedrockModelSettings(bedrock_cache_instructions='1h')) == timedelta(minutes=30)
+    assert model.resolve_cache_retention(BedrockModelSettings(bedrock_cache_instructions='5m')) == timedelta(minutes=30)
 
 
 def test_bedrock_openai_30_minute_default_resolves_no_cache(bedrock_provider: BedrockProvider) -> None:

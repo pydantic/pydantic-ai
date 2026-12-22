@@ -553,6 +553,26 @@ def bedrock_credential_error(model_name: str, error: Exception) -> ModelConnecti
     return connection_error(model_name, message, error, timeout=False)
 
 
+def google_credential_error(model_name: str, error: Exception, *, permanent: bool) -> ModelAPIError:
+    """The `ModelAPIError` for a google-auth `error` refreshing Google credentials, with a fixed message.
+
+    google-auth refreshes credentials while `google.genai` builds a request. Its message can hold the token
+    endpoint's response data or a credential executable's output, so it's only on `__cause__`.
+
+    The caller classifies with `isinstance` against google-auth's types, which this module needn't import:
+    a transport failure, a `RefreshError` google-auth marks `retryable` (its token-endpoint client sets
+    that from the status and body), or a `RefreshError` caused by a transport failure (Compute Engine
+    credentials wrap a metadata-server outage that way, without marking it retryable), is a
+    `ModelConnectionError`, which waiting may fix. Any other `RefreshError` — a revoked refresh token, a
+    missing token file, an unflagged IAM impersonation failure — is a `ModelAuthenticationError`, which
+    `FallbackModel` still falls back on but transient-error retries do not retry.
+    """
+    message = f'Failed to retrieve Google credentials (`{type(error).__name__}`)'
+    if permanent:
+        return ModelAuthenticationError(model_name=model_name, message=message)
+    return connection_error(model_name, message, error, timeout=False)
+
+
 def aws_credential_retrieval_errors() -> tuple[type[Exception], ...]:
     """The botocore errors that `bedrock_credential_error` maps, or none while botocore isn't imported.
 

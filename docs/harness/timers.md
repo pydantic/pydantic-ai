@@ -9,8 +9,6 @@ Let an agent schedule deferred wake-up timers for itself instead of polling or r
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/timers/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ## Single-run usage
 
 With no `registry` argument, [Timers][pydantic_ai_harness.timers.Timers] manages timers inside a single `agent.run()`. Each timer runs as the run's [in-flight work](../capabilities/custom.md#in-flight-work), so if the model finishes its response while timers are pending, the run waits for the next one to fire and enqueue a [TimerFiredPart][pydantic_ai_harness.timers.TimerFiredPart], then continues automatically. A run that pauses for deferred tool calls or a pending model response cancels its timers instead of waiting.
