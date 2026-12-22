@@ -1237,6 +1237,25 @@ class TestPeers:
         assert await _mailbox_is_free(network)
 
     @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_a_copy_loaded_mid_run_resolves_its_address_as_it_loads(self) -> None:
+        """`on_activate` resolves a per-run address in the step that loads the copy, as `wrap_run` does at the start."""
+        resolved_at: list[int] = []
+
+        def address(ctx: RunContext[None]) -> str:
+            resolved_at.append(ctx.run_step)
+            return 'receiver'
+
+        peers = Peers[None](
+            InMemoryPeerNetwork(), address=address, defer_loading=True, description='Message other sessions.'
+        )
+        agent = Agent(
+            tool_model('load_capability', {'id': 'peers'}), name='receiver', deps_type=type(None), capabilities=[peers]
+        )
+        assert (await agent.run('work')).output == 'done'
+        # Resolved once, in the step whose tool call loaded the copy, not at the next request's mailbox read.
+        assert resolved_at == [1]
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
     async def test_unloading_a_copy_loaded_mid_run_releases_its_mailbox_then(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
