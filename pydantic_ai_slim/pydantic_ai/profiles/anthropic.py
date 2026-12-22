@@ -328,8 +328,8 @@ class AnthropicModelProfile(ModelProfile, total=False):
     On Claude Opus 5.6 and Sonnet 5.6 the Claude API applies no union-parameter limit; `AnthropicProvider`
     sets `None` for the 5.6 models, and `AnthropicModel` resets it to the standard value on the unverified
     clients named under `anthropic_max_strict_tools`. Recursive schemas are refused before sending at any of these
-    limits: the API accepts a recursive strict schema but ends the response with `schema_enforcement_failed`
-    (recorded), so Pydantic AI still refuses it up front.
+    limits: the API rejects recursion through `$defs` or `definitions` with a 400, and accepts a reference to the
+    root schema (`{'$ref': '#'}`) but ends the response with `schema_enforcement_failed`.
     """
 
     anthropic_supports_strict_tool_definition: bool

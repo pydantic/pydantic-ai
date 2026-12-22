@@ -64,8 +64,10 @@ def exceeded_limit(
 ) -> str | None:
     """Describe the first limit that these strict schemas, sent in one request, exceed, or `None` if they fit.
 
-    A `None` parameter limit means no limit. Recursive schemas are refused at any limits: the API accepts a
-    recursive strict schema but ends the response with `schema_enforcement_failed` (recorded).
+    A `None` parameter limit means no limit. Recursive schemas are refused at any limits: the API
+    rejects recursion through `$defs` or `definitions` with a 400, and on Claude 5.6 it accepts a reference to the
+    root schema (`{'$ref': '#'}`) but ends the response with `schema_enforcement_failed`.
+    https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules#unsupported-features
     """
     if (tools := len(strict_tool_schemas)) > max_strict_tools:
         return f'{tools} strict tools, over the limit of {max_strict_tools}'

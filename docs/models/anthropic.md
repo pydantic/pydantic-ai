@@ -83,7 +83,9 @@ from pydantic_ai import Agent
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
 
-model = AnthropicModel('{{ anthropic:medium.name }}', provider=AnthropicProvider(api_key='your-api-key'))
+model = AnthropicModel(
+    '{{ anthropic:medium.name }}', provider=AnthropicProvider(api_key='your-api-key')
+)
 agent = Agent(model)
 ...
 ```
@@ -395,12 +397,11 @@ agent = Agent(
     '{{ anthropic:medium }}',
     instructions='Detailed instructions...',
     model_settings=AnthropicModelSettings(
-        anthropic_cache=True,  # Server auto-caches last block
-        anthropic_cache_instructions=True,  # Explicitly cache system instructions
+        anthropic_cache=True,                   # Server auto-caches last block
+        anthropic_cache_instructions=True,      # Explicitly cache system instructions
         anthropic_cache_tool_definitions='1h',  # Explicitly cache tool definitions with 1h TTL
     ),
 )
-
 
 @agent.tool
 def search_docs(ctx: RunContext, query: str) -> str:
@@ -460,13 +461,11 @@ agent = Agent(
 )
 
 # Manually control cache points for specific content blocks
-result = agent.run_sync(
-    [
-        'Long context from documentation...',
-        CachePoint(),  # Cache everything up to this point
-        'First question',
-    ]
-)
+result = agent.run_sync([
+    'Long context from documentation...',
+    CachePoint(),  # Cache everything up to this point
+    'First question'
+])
 print(result.output)
 #> The documentation answers it in its first section.
 ```
@@ -513,7 +512,7 @@ result1 = agent.run_sync('Your question')
 result2 = agent.run_sync('Follow-up question', message_history=result1.all_messages())
 diagnostics = (result2.response.provider_details or {}).get('cache_diagnostics')
 if diagnostics and (reason := diagnostics['cache_miss_reason']):
-    print(f'Cache miss: {reason["type"]}, {reason.get("cache_missed_input_tokens")} tokens')
+    print(f"Cache miss: {reason['type']}, {reason.get('cache_missed_input_tokens')} tokens")
 ```
 
 The `type` is one of `model_changed`, `system_changed`, `tools_changed`, `messages_changed`, `previous_message_not_found` or `unavailable`. The key is absent when Anthropic found no divergence, and holds `{'cache_miss_reason': None}` when the comparison hadn't finished yet.
@@ -556,12 +555,11 @@ agent = Agent(
     '{{ anthropic:medium }}',
     instructions='Detailed instructions...',
     model_settings=AnthropicModelSettings(
-        anthropic_cache=True,  # 1 cache point (server-applied)
-        anthropic_cache_instructions=True,  # 1 cache point
+        anthropic_cache=True,                   # 1 cache point (server-applied)
+        anthropic_cache_instructions=True,      # 1 cache point
         anthropic_cache_tool_definitions=True,  # 1 cache point
     ),
 )
-
 
 @agent.tool_plain
 def my_tool() -> str:
@@ -570,13 +568,10 @@ def my_tool() -> str:
 
 # 3 of 4 slots used (1 automatic + 1 instructions + 1 tools)
 # Room for 1 more explicit CachePoint marker
-result = agent.run_sync(
-    [
-        'Context',
-        CachePoint(),  # 4th cache point - OK
-        'Question',
-    ]
-)
+result = agent.run_sync([
+    'Context', CachePoint(),  # 4th cache point - OK
+    'Question'
+])
 print(result.output)
 usage = result.usage
 print(f'Cache write tokens: {usage.cache_write_tokens}')
@@ -597,30 +592,23 @@ agent = Agent(
     '{{ anthropic:medium }}',
     instructions='Instructions...',
     model_settings=AnthropicModelSettings(
-        anthropic_cache_instructions=True,  # 1 cache point
+        anthropic_cache_instructions=True,      # 1 cache point
         anthropic_cache_tool_definitions=True,  # 1 cache point
     ),
 )
-
 
 @agent.tool_plain
 def search() -> str:
     return 'data'
 
-
 # Already using 2 cache points (instructions + tools)
 # Can add 2 more CachePoint markers (4 total limit)
-result = agent.run_sync(
-    [
-        'Context 1',
-        CachePoint(),  # Oldest - will be removed
-        'Context 2',
-        CachePoint(),  # Will be kept (3rd point)
-        'Context 3',
-        CachePoint(),  # Will be kept (4th point)
-        'Question',
-    ]
-)
+result = agent.run_sync([
+    'Context 1', CachePoint(),  # Oldest - will be removed
+    'Context 2', CachePoint(),  # Will be kept (3rd point)
+    'Context 3', CachePoint(),  # Will be kept (4th point)
+    'Question'
+])
 # Final cache points: instructions + tools + Context 2 + Context 3 = 4
 print(result.output)
 usage = result.usage
@@ -834,7 +822,7 @@ Anthropic compiles every strict schema in a request into a grammar that constrai
 
 [Prompted Output](../output.md#prompted-output) sends no schema for Anthropic to compile, so it is never affected.
 
-Anthropic counts its explicit limits on the number of strict tools, optional parameters, and parameters with union types across all strict schemas in the request combined, so strict function tools and a Native Output schema add up. In a Pydantic model, a field with a default is optional, and a field typed `X | None` or another union has a union type. Anthropic also rejects a recursive schema in strict mode, along with the other [unsupported features](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#json-schema-limitations). Claude Opus 5.6 and Sonnet 5.6 raise the limits on the Claude API: up to 256 strict tools, and no optional-parameter or union-parameter limits, while Pydantic AI still refuses recursive schemas before sending, since the API accepts a recursive strict schema but ends the response with `schema_enforcement_failed` (recorded; verified live: 25 strict tools and 30 optional parameters are accepted on both 5.6 models, where the 5.5 models reject them). Pydantic AI checks the raised limits on the plain `AsyncAnthropic` client, the transport they were verified on; the Google Cloud, Bedrock, Bedrock Mantle, and Claude Platform on AWS clients keep the standard limits, theirs being unverified, as does `BedrockConverseModel`.
+Anthropic counts its explicit limits on the number of strict tools, optional parameters, and parameters with union types across all strict schemas in the request combined, so strict function tools and a Native Output schema add up. In a Pydantic model, a field with a default is optional, and a field typed `X | None` or another union has a union type. Anthropic also rejects a recursive schema in strict mode, along with the other [unsupported features](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#json-schema-limitations). Claude Opus 5.6 and Sonnet 5.6 raise the limits on the Claude API: up to 256 strict tools, and no optional-parameter or union-parameter limits, as [Anthropic's schema rules](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules#explicit-limits) document. Recursive schemas still don't work on them: the API rejects recursion through `$defs` or `definitions` with a 400, and accepts a reference to the root schema (`{'$ref': '#'}`) but ends the response with `schema_enforcement_failed`, so Pydantic AI refuses both before sending. Pydantic AI checks the raised limits on the plain `AsyncAnthropic` client, the transport they were verified on; the Google Cloud, Bedrock, Bedrock Mantle, and Claude Platform on AWS clients keep the standard limits, theirs being unverified, as does `BedrockConverseModel`.
 
 Pydantic AI checks the explicit limits and recursion before it sends a request:
 
@@ -863,8 +851,6 @@ from pydantic_ai.models.anthropic import AnthropicLossyStrictSchemaWarning
 warnings.simplefilter('ignore', AnthropicLossyStrictSchemaWarning)
 ```
 
-On Claude Opus 5.6 and Sonnet 5.6, a structured-output or strict-tool response can also end with the `schema_enforcement_failed` stop reason and output that doesn't match your schema, instead of a 200 that validates. Anthropic's [guidance](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches) is to discard that response: don't run its tool calls, and leave it out of the conversation history. Pydantic AI keeps the response in the conversation history with all of its parts dropped — text, tool calls, and thinking alike — and it surfaces as `finish_reason='error'` (with the raw reason in `provider_details`), so a non-streaming run retries it through the usual empty-error-response path, as any other invalid output. Streaming is different: streamed events may already have yielded the broken output as partials before the stop reason arrives, and `get_output()` then raises [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior] naming the finish reason instead of retrying, since `run_stream()` cannot retry a discarded response. Anthropic's [migration guide](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#schema-checks) recommends the same discard-and-retry, a limited number of times.
-
 ## Thinking block binding
 
 **Claude Fable 5.1** and **5.2**, **Claude Mythos 5.2**, **Claude Opus 5.5** and **5.6**, **Claude Sonnet 5.5** and **5.6**, and **Claude Haiku 5.5** bind each thinking block to the conversation prefix that produced it. Anthropic [documents a 400](https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting) (`The block is bound to a different conversation`) when replaying history after `system`, `tools`, or earlier `messages` change. Two ordinary Pydantic AI features change the prefix:
@@ -877,6 +863,8 @@ Both are the same instability that [costs you a provider's prompt cache](../capa
 Claude Fable 5.2, Claude Mythos 5.2, Claude Opus 5.6, and Claude Sonnet 5.6 enforce the check on every account. On the other models, Anthropic enforces it for accounts created on or after 31 August 2026; for an older account it records the mismatch but returns the error only if the request sets `thinking.block_binding.prefix_mismatch_behavior`.
 
 **Pydantic AI sets nothing by default**, so an older account keeps replaying its reasoning untouched on those models. Where the check is enforced, the rejected request is retried once with `prefix_mismatch_behavior='drop_block'`: the stale block is dropped, the run continues, and a [`AnthropicStaleThinkingBlockWarning`][pydantic_ai.models.anthropic.AnthropicStaleThinkingBlockWarning] explains what happened. **The model no longer sees that turn's reasoning** — the trade is one turn's thinking against a failed run. Models marked [`anthropic_binds_thinking_blocks=True`][pydantic_ai.profiles.anthropic.AnthropicModelProfile.anthropic_binds_thinking_blocks] are the only ones that retry. A request whose thinking type isn't `adaptive`, such as `anthropic_thinking={'type': 'between_tools'}`, is not retried, because Anthropic accepts `block_binding` only alongside adaptive thinking: keep that conversation's prefix stable instead.
+On Claude Opus 5.6 and Sonnet 5.6, a structured-output or strict-tool response can also end with the `schema_enforcement_failed` stop reason and output that doesn't match your schema, instead of a 200 that validates. Anthropic's [guidance](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches) is to discard that response: don't run its tool calls, and leave it out of the conversation history. Pydantic AI keeps the response in the conversation history with all of its parts dropped — text, tool calls, and thinking alike — and it surfaces as `finish_reason='error'` (with the raw reason in `provider_details`), so a non-streaming run retries it through the usual empty-error-response path, as any other invalid output. Streaming is different: streamed events may already have yielded the broken output as partials before the stop reason arrives, and `get_output()` then raises [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior] naming the finish reason instead of retrying, since `run_stream()` cannot retry a discarded response. Anthropic's [migration guide](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#schema-checks) recommends the same discard-and-retry, a limited number of times.
+
 
 Anthropic applies the drop to one request only. Its response records the transformation, so Pydantic AI uses that response history to keep sending `drop_block` for the rest of the affected conversation. This avoids another rejected request on every later turn without storing mutable state on the model or changing an unrelated conversation. The same behavior applies to [`count_tokens()`][pydantic_ai.models.Model.count_tokens]: token counting retries the first matching rejection once, and later counts carrying the recovery history send the drop immediately. A recovery seen only while counting applies only to later counts, because counting omits MCP servers and code execution files, and on Bedrock, Vertex AI and Foundry server-side tools too (see [Token counting](#token-counting)), and can therefore have a different prefix from inference. An explicit `block_binding` still wins for both counting and inference.
 
@@ -1116,7 +1104,11 @@ agent = Agent(
     capabilities=[
         NativeTool(
             WebSearchTool(
-                provider_settings={'anthropic': AnthropicWebSearchToolSettings(response_inclusion='excluded')}
+                provider_settings={
+                    'anthropic': AnthropicWebSearchToolSettings(
+                        response_inclusion='excluded'
+                    )
+                }
             )
         ),
         NativeTool(

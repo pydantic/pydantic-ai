@@ -234,7 +234,7 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
             # flag stays `False` and `Model.prepare_messages` keeps applying the `<system>`-tagged
             # rendering, as it did before this was supported anywhere.
             # Claude 5.6's raised strict-schema limits are a fact about Anthropic's hosted Messages API
-            # (verified live: 25 strict tools and 30 optional parameters accepted where Opus 5.5 is rejected),
+            # (https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules#explicit-limits),
             # so they are set here rather than in the shared profile. `AnthropicModel` resets the limits to
             # the standard values per client, keeping the raised ones only on the plain `AsyncAnthropic`
             # client the recording verified; the Google Cloud, Bedrock, Bedrock Mantle, and Claude Platform
