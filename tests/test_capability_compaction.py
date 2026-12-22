@@ -4280,6 +4280,7 @@ def _run_scoped_history(run_id: str | None) -> list[ModelMessage]:
     ]
 
 
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_a_run_scoped_part_survives_a_compaction_in_its_own_run():
     """Added again like any surviving part, carrying its run, so a compaction in a later run still drops it.
 
@@ -4290,15 +4291,15 @@ async def test_a_run_scoped_part_survives_a_compaction_in_its_own_run():
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[next(calls, TextPart('done'))])
 
-    agent = Agent(FunctionModel(model), capabilities=[Summarize()])
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[Summarize()])
 
     @agent.tool
-    def load_files(ctx: RunContext[Any]) -> str:
+    def load_files(ctx: RunContext[None]) -> str:
         ctx.enqueue(_board('a', 'a v1'), _LoadedFilesPart(content='files v1', source=OperatorSource()))
         return 'loaded'
 
     @agent.tool
-    def compact_now(ctx: RunContext[Any]) -> str:
+    def compact_now(ctx: RunContext[None]) -> str:
         ctx.request_compaction()
         return 'compacting'
 
