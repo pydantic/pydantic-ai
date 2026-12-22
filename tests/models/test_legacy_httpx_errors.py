@@ -197,13 +197,18 @@ async def test_openai_legacy_client_gave_up_status_is_mapped(
     assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
 
 
-@pytest.mark.parametrize('provider', ['google', 'openai'])
+@pytest.mark.parametrize(
+    'provider',
+    [
+        pytest.param(
+            'google',
+            marks=pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed'),
+        ),
+        pytest.param('openai', marks=pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')),
+    ],
+)
 async def test_legacy_client_batch_status_error_is_mapped(allow_model_requests: None, provider: str) -> None:
     """A batch call maps a legacy client's status error like a request does."""
-    if provider == 'google' and not google_imports_successful():  # pragma: no cover
-        pytest.skip('google-genai not installed')
-    if provider == 'openai' and not openai_imports_successful():  # pragma: no cover
-        pytest.skip('openai not installed')
     body = _GOOGLE_RATE_LIMIT if provider == 'google' else _OPENAI_RATE_LIMIT
     async with httpx.AsyncClient(transport=httpx.MockTransport(_gave_up(body))) as http_client:
         model = (
