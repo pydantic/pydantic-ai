@@ -632,9 +632,7 @@ class TestFreehandEditableTranscript:
         validate_json = ModelMessagesTypeAdapter.validate_json
 
         def recording_validate_json(data: str | bytes | bytearray, /) -> list[ModelMessage]:
-            # Only the edited transcript's decode, not the other histories the run validates.
-            if b'SHORTENED' in (data.encode() if isinstance(data, str) else bytes(data)):
-                parsed_on.append(threading.current_thread())
+            parsed_on.append(threading.current_thread())
             return validate_json(data)
 
         monkeypatch.setattr(ModelMessagesTypeAdapter, 'validate_json', recording_validate_json)
