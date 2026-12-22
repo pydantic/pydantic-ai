@@ -7,6 +7,7 @@ state for the pending message queue, not part of the wire-serializable message h
 from __future__ import annotations
 
 import math
+import re
 import threading
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
@@ -501,6 +502,9 @@ class PendingMessageQueue(list[PendingMessage]):
         # The `(run step, call position)` of content a durable run queued for a tool call, by `enqueue_id`.
         self._call_order: dict[str, tuple[int, int]] = {}
         self._delivered_requests: list[ModelRequest] = []
+        # The parts of the unanswered requests the run's history ended in when it started, which no copy of an
+        # enqueued message has matched yet (`skip_already_held`). `None` until the first drain reads them.
+        self._held_at_start: list[ModelRequestPart] | None = None
 
     def __reduce_ex__(
         self, protocol: SupportsIndex
@@ -1109,7 +1113,7 @@ def deliver_asap_messages(
     back in that order, so the client's history renders like the server's.
     """
     queue = run_queue(ctx)
-    drained = queue.pop_priority('asap', enqueue_ids)
+    drained = skip_already_held(ctx, queue.pop_priority('asap', enqueue_ids))
     if not drained:
         return request_context
 
@@ -1135,6 +1139,110 @@ def deliver_asap_messages(
     for event in events:
         ctx._emit_event(event)  # pyright: ignore[reportPrivateUsage]
     return request_context
+
+
+_VOLATILE_PART_FIELDS = frozenset({'timestamp', 'record_id'})
+"""Fields a part gets afresh each time it's built, which an owner enqueueing an item again doesn't reproduce."""
+
+
+def skip_already_held(ctx: RunContext[Any], drained: list[PendingMessage]) -> list[PendingMessage]:
+    """The drained messages to deliver: those the history the run started from doesn't already hold.
+
+    A run that fails after taking queued content into its request, but before its
+    [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] reached listeners, leaves the content in
+    the request a host may save, while the content's owner still holds it undelivered and enqueues it again for the
+    next run. That run starts from history ending in the failed request, which no model response follows. So a
+    message whose parts all match parts of the requests after the last response in that history is already
+    delivered: it isn't delivered again, and its event is emitted with `already_in_history=True`, so its owner
+    settles it like a delivered one. Parts match when everything but their `timestamp` and `record_id` is equal.
+
+    Only the history the run started from counts, and each held part matches one message only, so the same content
+    enqueued twice in one run is delivered twice. A host that retries from history without the failed request has
+    no copy, so the content is delivered then.
+    """
+    if not drained:
+        return drained
+    queue = run_queue(ctx)
+    if queue._held_at_start is None:  # pyright: ignore[reportPrivateUsage]
+        queue._held_at_start = _unanswered_parts(_starting_history(ctx))  # pyright: ignore[reportPrivateUsage]
+    held = queue._held_at_start  # pyright: ignore[reportPrivateUsage]
+    if not held:
+        return drained
+    kept: list[PendingMessage] = []
+    for pending in drained:
+        if _take_held(pending, held):
+            ctx._emit_event(  # pyright: ignore[reportPrivateUsage]
+                EnqueuedMessagesEvent(enqueue_id=pending.enqueue_id, messages=(), already_in_history=True)
+            )
+        else:
+            kept.append(pending)
+    return kept
+
+
+def _starting_history(ctx: RunContext[Any]) -> Sequence[ModelMessage]:
+    """The history the run was given, including a request it resumes by sending again."""
+    appended = ctx._appended_messages  # pyright: ignore[reportPrivateUsage]
+    if appended.messages is None:
+        return ctx.messages
+    return appended.messages[: appended.new_message_index]
+
+
+def _unanswered_parts(history: Sequence[ModelMessage]) -> list[ModelRequestPart]:
+    """The parts of the requests `history` ends in after its last model response, in order."""
+    parts: list[ModelRequestPart] = []
+    for message in reversed(history):
+        if isinstance(message, ModelResponse):
+            break
+        parts[:0] = message.parts
+    return parts
+
+
+def _take_held(pending: PendingMessage, held: list[ModelRequestPart]) -> bool:
+    """Whether every part of `pending` matches a distinct part in `held`, removing the matched ones from it if so."""
+    if not pending.messages or not all(isinstance(message, ModelRequest) for message in pending.messages):
+        return False
+    available = list(range(len(held)))
+    matched: list[int] = []
+    for message in pending.messages:
+        for part in message.parts:
+            index = next((i for i in available if _same_part(part, held[i])), None)
+            if index is None:
+                return False
+            available.remove(index)
+            matched.append(index)
+    if not matched:
+        return False
+    for index in sorted(matched, reverse=True):
+        del held[index]
+    return True
+
+
+def _same_part(part: ModelRequestPart, held: ModelRequestPart) -> bool:
+    """Whether `part` is `held` built again: of the same type, and equal in every field but the volatile ones.
+
+    A capability without an `id` of its own is told apart per instance, by an id with a random suffix, so the same
+    capability enqueueing again from a new agent has another one: it counts as the same capability.
+    """
+    if type(part) is not type(held):
+        return False
+    return all(
+        _stable_value(getattr(part, f.name)) == _stable_value(getattr(held, f.name))
+        for f in fields(part)
+        if f.name not in _VOLATILE_PART_FIELDS
+    )
+
+
+_INSTANCE_CAPABILITY_ID = re.compile(r'<(.+):[0-9a-f]+>')
+"""The id the run gives a capability without an `id` of its own: its base id and a per-instance suffix."""
+
+
+def _stable_value(value: Any) -> Any:
+    """`value` with the per-instance suffix of a capability id, as a value or in a `CapabilitySource`, left off."""
+    if isinstance(value, str) and (match := _INSTANCE_CAPABILITY_ID.fullmatch(value)):
+        return f'<{match[1]}>'
+    if isinstance(value, CapabilitySource):
+        return replace(value, capability_id=_stable_value(value.capability_id))
+    return value
 
 
 def _split_drained(

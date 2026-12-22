@@ -10318,6 +10318,13 @@ class EnqueuedMessagesEvent:
     """The parts added to an existing request (the one carrying a tool call's return, or the one holding the
     user prompt), as they sit in history, or `()` when the content was added as its own `messages`."""
 
+    already_in_history: bool = False
+    """Whether the content wasn't delivered because the history the run started from already holds it.
+
+    That's content a run took into its request before failing, which the request a host saved holds, and which its
+    owner enqueued again for the next run, as it hadn't seen it delivered. `messages` and `parts` are then empty: the
+    copy in history is the delivered one. An owner that settles content on this event settles it the same way."""
+
     event_kind: Literal['enqueued_messages'] = 'enqueued_messages'
     """Event type identifier, used as a discriminator."""
 

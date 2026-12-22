@@ -818,15 +818,18 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         result: _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]],
         events_handler: EventStreamHandler[AgentDepsT] | None,
     ) -> None:
-        """When a deferred-tool pause recorded queued content, deliver the events emitted after the last node stream.
+        """When the run ends with queued content settled, deliver the events emitted after the last node stream.
 
-        The `EnqueuedMessagesEvent` for the recorded content is one. A run that ends any other way, or pauses with
-        nothing queued, leaves the buffer as it always has.
+        That's the `EnqueuedMessagesEvent` for content a deferred-tool pause recorded, and the one for content the
+        final drain skipped as already in history (`already_in_history`), whose owner settles it on that event. A run
+        that ends any other way leaves the buffer as it always has.
         """
-        if (
-            isinstance(result, End)
-            and isinstance(result.data.output, DeferredToolRequests)
-            and any(isinstance(event, _messages.EnqueuedMessagesEvent) for event in self.ctx.state.event_stream_buffer)
+        if not isinstance(result, End):
+            return
+        pause = isinstance(result.data.output, DeferredToolRequests)
+        if any(
+            isinstance(event, _messages.EnqueuedMessagesEvent) and (pause or event.already_in_history)
+            for event in self.ctx.state.event_stream_buffer
         ):
             await self._deliver_buffered_events(events_handler)
 

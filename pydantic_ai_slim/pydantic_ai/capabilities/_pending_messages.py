@@ -16,6 +16,7 @@ from pydantic_ai._enqueue import (
     deliver_asap_messages,
     resumes_suspended_response,
     run_queue,
+    skip_already_held,
     stamped_messages,
 )
 from pydantic_ai._history_mirroring import keep_mirroring
@@ -194,7 +195,7 @@ def drain_pending_messages_at_end(
         return result
     if isinstance(result.data.output, DeferredToolRequests):
         queue = run_queue(ctx)
-        recorded = queue.drain_at_pause() or []
+        recorded = skip_already_held(ctx, queue.drain_at_pause() or [])
         _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=True)
         _record_at_pause(ctx, recorded)
         return result
@@ -205,7 +206,10 @@ def drain_pending_messages_at_end(
     # agent gets another turn rather than terminating with the message lost.
     queue = run_queue(ctx)
     leftover_asap, when_idle = queue.drain_at_end()
+    leftover_asap, when_idle = skip_already_held(ctx, leftover_asap), skip_already_held(ctx, when_idle)
     if not leftover_asap and not when_idle:
+        # What the history already held doesn't continue the run, which ends with nothing more to send.
+        queue.close()
         # Such as from a tool the model called next to its output tool: the run ends, so it's recorded now.
         _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=False)
         return result
