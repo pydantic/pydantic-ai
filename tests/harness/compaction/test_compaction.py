@@ -6287,6 +6287,37 @@ class TestSurvivingPartsArePinned:
             part.content for message in result for part in message.parts if isinstance(part, _ModePart | UserPromptPart)
         ] == ['MODE=NEW', 'start', 'go']
 
+    async def test_a_reset_leaves_an_older_part_out_of_the_first_user_message_it_keeps(self) -> None:
+        """The first user message a reset keeps loses an older part of a key, as a sliding window's does."""
+        older = _ModePart(slot='s', content='MODE=OLD', source=OperatorSource())
+        newer = _ModePart(slot='s', content='MODE=NEW', source=OperatorSource())
+        newer = dataclasses.replace(newer, timestamp=older.timestamp + timedelta(seconds=5))
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('start'), older]),
+            _assistant('x'),
+            ModelRequest(parts=[UserPromptPart('more'), newer]),
+            _assistant('y'),
+            _user('go'),
+        ]
+        work_log = WorkLog[None](InMemoryWorkLogStore())
+        agent = Agent(
+            TestModel(), deps_type=type(None), capabilities=[work_log, ResetCompaction(work_log, keep_messages=1)]
+        )
+
+        result = (await agent.compact_history(history)).all_messages()
+
+        # The notice, the latest part in a request of its own, then the kept user messages.
+        assert [[type(part).__name__ for part in message.parts] for message in result] == [
+            ['CompactionPart', 'ResetNoticePart'],
+            ['_ModePart'],
+            ['UserPromptPart'],
+            ['UserPromptPart'],
+            ['UserPromptPart'],
+        ]
+        assert [
+            part.content for message in result for part in message.parts if isinstance(part, _ModePart | UserPromptPart)
+        ] == ['MODE=NEW', 'start', 'more', 'go']
+
     async def test_a_memory_snapshot_stored_without_a_policy_is_still_kept(self) -> None:
         """A snapshot an earlier release stored has no `compaction_survival`, so core doesn't keep it, but the strategies do.
 
