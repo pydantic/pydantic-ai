@@ -164,7 +164,7 @@ from ._deferred_capabilities import (
 from ._durable_replay import in_replay_scope, replaying
 from ._enqueue import held_part
 from ._genai_prices import best_effort_price, fill_response_cost
-from ._history_mirroring import HistoryMirroringMessages, MirroredHistory
+from ._history_mirroring import HistoryMirroringMessages, MirroredHistory, validate_model_response
 from ._instructions import (
     LoadedInstructionValues,
     instruction_window,
@@ -3942,7 +3942,7 @@ def _validate_model_request_response_unless_discarded(
     """Validate `response` unless a compaction-only run discards it without acting on it."""
     if compaction_only:
         return response
-    return exceptions.validate_model_response(response)
+    return validate_model_response(response)
 
 
 def _output_submitted(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]]) -> bool:
@@ -4593,7 +4593,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 # The consumer didn't iterate the stream far enough to see the failure.
                 raise error
             self._did_stream = True
-            model_response = exceptions.validate_model_response(model_response)
+            model_response = validate_model_response(model_response)
             model_response = _stamp_ui_visibility(model_response, wrap_request_context.model_request_parameters)
             replay_sr = CompletedStreamedResponse(
                 model_response,
@@ -4684,7 +4684,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                                     self._record_response_usage(ctx, model_response)
                                 self._append_response(ctx, model_response, record_usage=False)
                             raise
-                        model_response = exceptions.validate_model_response(model_response)
+                        model_response = validate_model_response(model_response)
                     except exceptions.ModelRetry as e:
                         await _settle_pending(_pending, None)
                         self._enforce_usage_limits(ctx, accounted_responses)
@@ -4953,7 +4953,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             verdict.attempt.awaited and verdict.reattempts and response.state != 'interrupted'
         )
         try:
-            return exceptions.validate_model_response(
+            return validate_model_response(
                 await _after_streamed_model_request(ctx.deps.root_capability, run_context, request_context, response)
             )
         except exceptions.RetryModelRequest as retry:
