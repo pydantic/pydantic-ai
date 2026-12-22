@@ -1439,7 +1439,12 @@ def _fingerprint_scalar(item: object) -> object:
 
 
 def hold_added_messages(
-    messages: Sequence[ModelMessage], snapshot: MessagesSnapshot, capability_id: str, ceiling: Authority
+    messages: Sequence[ModelMessage],
+    snapshot: MessagesSnapshot,
+    capability_id: str,
+    ceiling: Authority,
+    *,
+    allowed: ModelRequestPart | None = None,
 ) -> None:
     """Hold what a capability below operator authority added to `messages` in a hook to its ceiling, in place.
 
@@ -1448,7 +1453,8 @@ def hold_added_messages(
     is held as `ctx.enqueue` holds it, and an added or changed `ModelResponse`, or `instructions` no request it
     received had, raises `UserError`. A typed tool return it received that only has new `content` or `metadata` its kind
     declares no shape for isn't held: that's tool output whoever writes it, as a plain `ToolReturnPart`'s is. Held in
-    place, so the history the deprecated mirroring already appended them to is held too.
+    place, so the history the deprecated mirroring already appended them to is held too. `allowed` is a part the
+    hook may add whatever its kind, by identity: a compaction's own `CompactionPart`.
     """
     added = _Added(snapshot)
     for message in messages:
@@ -1460,7 +1466,7 @@ def hold_added_messages(
             elif message.instructions not in snapshot.instructions:
                 _request_within_ceiling(replace(message, parts=[]), capability_id, ceiling)
         if isinstance(message, ModelRequest):
-            _hold_added_parts(message, added, capability_id, ceiling)
+            _hold_added_parts(message, added, capability_id, ceiling, allowed)
 
 
 def _is_legacy_discovery(part: object) -> TypeGuard[ToolReturnPart[Any, Any]]:
@@ -1563,14 +1569,20 @@ def _is_request_scoped(part: object) -> bool:
     return isinstance(part, SystemPromptPart) and part.scope == 'request'
 
 
-def _hold_added_parts(request: ModelRequest, added: _Added, capability_id: str, ceiling: Authority) -> None:
-    """Hold the parts a hook added to `request`, giving it new `parts` only when one was held.
+def _hold_added_parts(
+    request: ModelRequest,
+    added: _Added,
+    capability_id: str,
+    ceiling: Authority,
+    allowed: ModelRequestPart | None,
+) -> None:
+    """Hold the parts a hook added to `request`, except `allowed`, giving it new `parts` only when one was held.
 
     The requests are usually the run's own history objects, so one the hook added nothing to keeps its list.
     """
     parts = [
         held_part(part, capability_id, ceiling)
-        if added(part, request) and not added.only_changed_plain_fields(part)
+        if part is not allowed and added(part, request) and not added.only_changed_plain_fields(part)
         else part
         for part in request.parts
     ]

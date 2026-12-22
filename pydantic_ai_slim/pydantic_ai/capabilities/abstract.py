@@ -357,6 +357,8 @@ _ModelRequestHook: TypeAlias = Literal[
     'wrap_model_request',
     'after_model_request',
     'on_model_request_error',
+    # Runs for each attempt at a request, and replaces the history it's sent with.
+    'compact_history',
     # Not a model request hook, but it shapes the request's tool definitions.
     'prepare_tools',
 ]
@@ -403,6 +405,27 @@ async def _process_history_held(
     processed = await capability.process_history(ctx, messages)
     hold_added_messages(processed, snapshot, *held)
     return processed
+
+
+async def _compact_history_held(
+    compact: Callable[[RunContext[AgentDepsT], CompactionRequest], Awaitable[CompactionResult | None]],
+    ctx: RunContext[AgentDepsT],
+    request: CompactionRequest,
+) -> CompactionResult | None:
+    """A capability's `compact_history`, run as `compact`, with what it adds held to its authority below `'operator'`.
+
+    The history it returns replaces the run's, so it's held as what `process_history` returns is. Its own
+    `CompactionResult.part`, the summary standing in for the history it replaced, is the one `CompactionPart` it can
+    add: core checks that part as a compaction's, and a request-side one is sent as data with no authority.
+    """
+    held = _held_to_ceiling(ctx, 'compact_history')
+    if held is None:
+        return await compact(ctx, request)
+    snapshot = snapshot_messages(request.messages)
+    result = await compact(ctx, request)
+    if result is not None:
+        hold_added_messages(result.messages, snapshot, *held, allowed=result.part)
+    return result
 
 
 _warned_replaced_instructions: set[str] = set()

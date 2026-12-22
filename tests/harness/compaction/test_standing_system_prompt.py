@@ -63,19 +63,18 @@ def _stepping_model(seen: list[bool]) -> FunctionModel:
     return FunctionModel(respond)
 
 
-def _agent(model: FunctionModel, strategy: str, preserve_first_user_message: bool) -> Agent[None, str]:
+def _agent(
+    model: FunctionModel, strategy: str, preserve_first_user_message: bool, *, lowered: bool = False
+) -> Agent[None, str]:
+    """An agent compacting with `strategy`, which `lowered` puts below operator authority."""
     if strategy == 'reset':
         work_log = WorkLog(InMemoryWorkLogStore())
-        capabilities = [
-            work_log,
-            CompactPastMessages(5),
-            ResetCompaction(work_log, keep_messages=2),
-        ]
+        compaction: AbstractCapability[None] = ResetCompaction(work_log, keep_messages=2)
+        capabilities: list[AbstractCapability[None]] = [work_log, CompactPastMessages(5)]
     else:
-        capabilities = [
-            CompactPastMessages(5),
-            SlidingWindowCompaction(keep_messages=2, preserve_first_user_message=preserve_first_user_message),
-        ]
+        compaction = SlidingWindowCompaction(keep_messages=2, preserve_first_user_message=preserve_first_user_message)
+        capabilities = [CompactPastMessages(5)]
+    capabilities.append(compaction.with_authority('none') if lowered else compaction)
     agent = Agent(model, system_prompt=SYSTEM_PROMPT, capabilities=capabilities)
 
     @agent.tool_plain
@@ -100,6 +99,19 @@ async def test_every_request_keeps_the_system_prompt(strategy: str, prompt: str 
     first = result.all_messages()[0]
     assert isinstance(first, ModelRequest)
     assert isinstance(first.parts[0], SystemPromptPart)
+
+
+@pytest.mark.parametrize('strategy', ['reset', 'sliding_window'])
+async def test_a_strategy_below_operator_authority_still_compacts(strategy: str):
+    """A lowered strategy's compacted history is held to its ceiling, which lets it add its own `CompactionPart`."""
+    seen: list[bool] = []
+    agent = _agent(_stepping_model(seen), strategy, preserve_first_user_message=True, lowered=True)
+
+    result = await agent.run('do the task')
+
+    assert result.output == 'done'
+    assert result.compactions
+    assert all(seen), seen
 
 
 @pytest.mark.parametrize('strategy', ['reset', 'sliding_window'])
