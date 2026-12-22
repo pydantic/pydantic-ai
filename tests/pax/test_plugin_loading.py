@@ -1321,7 +1321,7 @@ async def test_a_durable_agent_refuses_plugin_loading(tmp_path: Path) -> None:
     with pytest.raises(UserError, match=f'^{re.escape(message)}$'):
         Agent(TestModel(), name='plugin_loading', capabilities=[LoadAuthoredPlugin(loader), RecordingDurability()])
     # Pax adds it to each run, so a durable agent refuses it there too.
-    agent = Agent(TestModel(), name='plugin_loading', capabilities=[RecordingDurability()])
+    agent = Agent(TestModel(), name='plugin_loading', capabilities=[RecordingDurability()], deps_type=type(None))
     with pytest.raises(UserError, match=f'^{re.escape(message)}$'):
         await agent.run('Load my plugin.', capabilities=[LoadAuthoredPlugin(loader)])
 
