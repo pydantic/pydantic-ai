@@ -1729,6 +1729,56 @@ async def test_tool_return_non_list_content_plain_matches_durable(content: Any, 
     )
 
 
+_FALSY_ACCEPTED_CONTENT = [
+    pytest.param(0, id='int-0'),
+    pytest.param(False, id='false'),
+    pytest.param(0.0, id='float-0.0'),
+    pytest.param({}, id='empty-dict'),
+    pytest.param(b'', id='empty-bytes'),
+    pytest.param(bytearray(), id='empty-bytearray'),
+    pytest.param(cast(Any, set()), id='empty-set'),
+    pytest.param(cast(Any, frozenset()), id='empty-frozenset'),
+    pytest.param([], id='empty-list'),
+    pytest.param((), id='empty-tuple'),
+    pytest.param('', id='empty-str'),
+    pytest.param(None, id='none'),
+]
+
+
+@pytest.mark.parametrize('content', _FALSY_ACCEPTED_CONTENT)
+async def test_tool_return_falsy_content_plain_matches_durable(content: Any) -> None:
+    """Falsy `ToolReturn.content` is dropped by a plain run, so a durable run also accepts it and matches it.
+
+    Not a VCR test: `TestModel` and an in-process journal pin journal and validation behavior no provider
+    request carries.
+    """
+
+    def tool() -> ToolReturn:
+        return ToolReturn('ok', content=content)
+
+    async def run(*capabilities: AbstractCapability[Any]) -> tuple[str, list[Any]]:
+        agent = Agent(
+            TestModel(),
+            name='compat',
+            toolsets=[FunctionToolset([tool], id='functions')],
+            capabilities=list(capabilities),
+        )
+        result = await agent.run('go')
+        tool_return_contents = [
+            part.content
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        return result.output, tool_return_contents
+
+    plain = await run()
+    durable = await run(JournalDurability())
+
+    assert durable == plain
+
+
 async def test_valid_tool_return_content_payload_is_unchanged() -> None:
     """A `ToolReturn` whose `content` is all `UserContent` records the payload it did before raw items were kept.
 
@@ -2072,8 +2122,35 @@ async def test_tool_return_with_non_user_content_payload_golden() -> None:
     with pytest.raises(ValidationError):
         JSON_CODEC.load(earlier_call_tool_result, payload)
 
-    # Falsy whole content keeps the legacy shape: a plain run drops it (`content or None`) and accepts the run.
-    for falsy_content, expected_result_content in ((0, 0), (b'', '')):
+    # Falsy whole content that the legacy shape never decoded (`0`, `False`, `0.0`, `{}`) takes the raw shape, so
+    # it restores as returned and a plain run's drop of it (`content or None`) applies the same way. `bool` is an
+    # `int`, so `False` is pinned by type as well as value: `0`, `False` and `0.0` compare equal.
+    falsy_raw_contents: list[Any] = [0, False, 0.0, {}]
+    for falsy_content in falsy_raw_contents:
+        falsy_payload = JSON_CODEC.dump(
+            CallToolResult,
+            await wrap_tool_call_result(_async_value(ToolReturn('ok', content=falsy_content))),
+        )
+        assert falsy_payload == {
+            'result': {
+                'return_value': 'ok',
+                'content': {
+                    'value': {'value': falsy_content, 'kind': 'raw_content_item'},
+                    'bytes_kind': None,
+                    'kind': 'raw_content',
+                },
+                'metadata': None,
+                'tools': None,
+            },
+            'kind': 'tool_return_with_raw_content',
+            'content_file_digests': [],
+        }
+        restored_content = unwrap_tool_call_result(JSON_CODEC.load(CallToolResult, falsy_payload)).content
+        assert type(restored_content) is type(falsy_content)
+        assert restored_content == falsy_content
+
+    # Falsy whole content the legacy shape does decode keeps it: a plain run drops it (`content or None`).
+    for falsy_content, expected_result_content in ((b'', ''),):
         falsy_payload = JSON_CODEC.dump(
             CallToolResult,
             await wrap_tool_call_result(_async_value(ToolReturn('ok', content=cast(Any, falsy_content)))),

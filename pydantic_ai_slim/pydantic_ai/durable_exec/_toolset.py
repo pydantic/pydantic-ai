@@ -649,8 +649,8 @@ def _record_tool_return(result: ToolReturn[Any]) -> _ToolReturn | _ToolReturnWit
     if (
         isinstance(content, str)
         or content is None
-        # A plain run drops falsy content (`content or None`), so it keeps the legacy shape here too.
-        or not content
+        # A plain run drops falsy content (`content or None`); keep the legacy shape where it round-trips.
+        or (not content and not isinstance(content, Mapping | int | float))
         or (
             isinstance(content, Sequence)
             and not isinstance(content, bytes | bytearray)
