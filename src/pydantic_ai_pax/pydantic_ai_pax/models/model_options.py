@@ -40,6 +40,8 @@ def model_options(*, model: str) -> dict[str, tuple[str, ...]]:
             options = _openai_options(provider='openai-chat', name=name, family_defaults=family_defaults)
     options['cache'] = ()
     options['context_window'] = ()
+    for key in _UNSUPPORTED.get(provider, ()):
+        options.pop(key, None)
     if takes_endpoint(provider):
         options['base_url'] = ()
     if takes_key(provider):
@@ -48,7 +50,20 @@ def model_options(*, model: str) -> dict[str, tuple[str, ...]]:
     return options
 
 
-_ANTHROPIC_PROVIDERS = ('anthropic', 'anthropic-compatible', 'gateway/anthropic', 'claude-code')
+_UNSUPPORTED = {
+    'claude-agent': (
+        'anthropic_cache',
+        'anthropic_cache_instructions',
+        'anthropic_cache_tool_definitions',
+        'cache',
+        'custom_params',
+        'temperature',
+        'top_p',
+    ),
+}
+"""Settings a provider's model ignores: Claude Code builds its requests itself."""
+
+_ANTHROPIC_PROVIDERS = ('anthropic', 'anthropic-compatible', 'gateway/anthropic', 'claude-agent', 'claude-code')
 
 
 def _provider_and_name(model: str) -> tuple[str, str]:

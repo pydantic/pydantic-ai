@@ -47,7 +47,7 @@ EXCLUDED: dict[str, str] = {
     'hatchet': 'Durable execution, which Pax does not use.',
     'spec': 'YAML agent specs, which Pax does not load.',
     'jsonschema': '`StructuredDict(validate=True)`, which Pax does not use.',
-    'claude-agent': 'A model for your own code that runs on your own Claude subscription; Pax does not offer it.',
+    'claude-agent': '170 MB, so `/login claude-agent` installs it on demand; for your own use only, as its docs page says.',
 }
 """The `pydantic-ai-slim` extras Pax does not mirror, each with the reason."""
 
