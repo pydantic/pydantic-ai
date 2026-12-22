@@ -1852,9 +1852,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         lowest = self._lowest_owner_authority
         self._lowest_owner_authority = authority if lowest is None else _lower_authority(lowest, authority)
 
-    def _sampling_owner(
-        self, run_context: RunContext[object]
-    ) -> tuple[bool, tuple[str, messages.Authority] | None]:
+    def _sampling_owner(self, run_context: RunContext[object]) -> tuple[bool, tuple[str, messages.Authority] | None]:
         """Whether `run_context`'s run connects this toolset, and the capability below `'operator'` that does, if any.
 
         A sampling request's system prompt is the server's text, so it reaches the sampling model with no more authority
