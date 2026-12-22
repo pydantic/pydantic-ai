@@ -1382,7 +1382,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                     _run_user.bind_user_id(run_ctx.user_id),
                     run_step_scope(run_ctx, graph_ctx.deps.step_context_values),
                 ):
-                    node = await cap.before_node_run(run_ctx, node=node)
+                    node = _utils.validate_before_node_run_node(await cap.before_node_run(run_ctx, node=node))
 
                 if self.is_model_request_node(node):
                     async with node.stream(graph_ctx) as stream:

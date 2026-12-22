@@ -3092,6 +3092,100 @@ class TestNodeRunHooks:
             'An `after_node_run` hook returned `None` instead of a node or `End`. Return the next node or `End`.'
         )
 
+    @pytest.mark.parametrize('streaming', [False, True])
+    async def test_wrap_node_run_hook_returns_none_raises_user_error_naming_hook(self, streaming: bool):
+        from pydantic_ai._agent_graph import ModelRequestNode
+
+        hooks = Hooks()
+
+        @hooks.on.node_run
+        async def return_none(ctx: RunContext[Any], *, node: AgentNode[Any], handler: Any) -> NodeResult[Any]:
+            if isinstance(node, ModelRequestNode):
+                return None  # pyright: ignore[reportReturnType]
+            return await handler(node)
+
+        model = (
+            FunctionModel(tool_calling_model, stream_function=tool_calling_stream_function)
+            if streaming
+            else TestModel()
+        )
+        agent = Agent(model, capabilities=[hooks])
+        if streaming:
+
+            @agent.tool_plain
+            def my_tool() -> str:  # pragma: no cover
+                return 'tool result'
+
+        with pytest.raises(UserError) as exc_info:
+            if streaming:
+                async with agent.run_stream('hello') as stream:
+                    await stream.get_output()
+            else:
+                await agent.run('hello')
+
+        assert str(exc_info.value) == (
+            'A `wrap_node_run` hook returned `None` instead of a node or `End`. Return the next node or `End`.'
+        )
+
+    @pytest.mark.parametrize('streaming', [False, True])
+    async def test_before_node_run_hook_returns_none_raises_user_error_naming_hook(self, streaming: bool):
+        hooks = Hooks()
+
+        @hooks.on.before_node_run
+        async def return_none(ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
+            return None  # pyright: ignore[reportReturnType]
+
+        agent = Agent(TestModel(), capabilities=[hooks])
+
+        with pytest.raises(UserError) as exc_info:
+            if streaming:
+                async with agent.run_stream('hello') as stream:
+                    await stream.get_output()
+            else:
+                await agent.run('hello')
+
+        assert str(exc_info.value) == (
+            'A `before_node_run` hook returned `None` instead of a node. '
+            'Return the node to run it, or a replacement node.'
+        )
+
+    async def test_outer_wrap_node_run_replacing_inner_none_still_completes(self):
+        @dataclass
+        class ReturnNoneWrapCap(AbstractCapability[Any]):
+            async def wrap_node_run(self, ctx: RunContext[Any], *, node: Any, handler: Any) -> Any:
+                await handler(node)
+                return None
+
+        @dataclass
+        class ReplaceNoneWrapCap(AbstractCapability[Any]):
+            async def wrap_node_run(self, ctx: RunContext[Any], *, node: Any, handler: Any) -> Any:
+                result = await handler(node)
+                return End(FinalResult(output='replaced')) if result is None else result
+
+        agent = Agent(TestModel(), capabilities=[ReplaceNoneWrapCap(), ReturnNoneWrapCap()])
+        result = await agent.run('hello')
+
+        assert result.output == 'replaced'
+
+    async def test_later_before_node_run_hook_replacing_none_still_completes(self):
+        hooks = Hooks()
+        seen: list[AgentNode[Any]] = []
+
+        @hooks.on.before_node_run
+        async def return_none(ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
+            seen.append(node)
+            return None  # pyright: ignore[reportReturnType]
+
+        @hooks.on.before_node_run
+        async def replace_none(ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
+            assert node is None
+            return seen[-1]
+
+        agent = Agent(TestModel(), capabilities=[hooks])
+        result = await agent.run('hello')
+
+        assert result.output == 'success (no tool calls)'
+
     async def test_node_hook_order(self):
         cap = LoggingCapability()
         agent = Agent(FunctionModel(simple_model_function), capabilities=[cap])

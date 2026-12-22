@@ -595,13 +595,14 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         except Exception as e:
             if not cap._has_on_node_run_error:  # pyright: ignore[reportPrivateUsage]
                 raise
-            result = _utils.validate_on_node_run_error_result(
-                await cap.on_node_run_error(run_context, node=node, error=e)
+            result = _utils.validate_node_result(
+                await cap.on_node_run_error(run_context, node=node, error=e), hook='on_node_run_error'
             )
             # on_node_run_error recovered by returning a result.
             # The graph runner is in ErrorMarker state; update it to match.
             self._sync_graph_state(result)
         else:
+            result = _utils.validate_node_result(result, hook='wrap_node_run')
             # `wrap_node_run` owns the outcome, but the graph runner only knows what the handler
             # did: nothing at all if the hook short-circuited past it, an error the hook went on to
             # swallow, or a step whose result the hook then replaced. Sync whenever they disagree,
@@ -612,7 +613,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         # before `after_node_run` fires; the step's messages are already recorded.
         _utils.raise_if_cancelling()
         pre_hook_result = result
-        result = _utils.validate_after_node_run_result(await cap.after_node_run(run_context, node=node, result=result))
+        result = _utils.validate_node_result(
+            await cap.after_node_run(run_context, node=node, result=result), hook='after_node_run'
+        )
         result = await self.ctx.deps.in_flight._after_step(run_context, result)  # pyright: ignore[reportPrivateUsage]
         if isinstance(result, End):
             # An ending run records the unloads still queued at the end of its history.
@@ -686,7 +689,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
                 # Ruff needs explicit shared cells when the outer finally deletes them.
                 nonlocal self, step_fn
-                lifecycle_node = await cap.before_node_run(run_context, node=lifecycle_node)
+                lifecycle_node = _utils.validate_before_node_run_node(
+                    await cap.before_node_run(run_context, node=lifecycle_node)
+                )
                 # A `before_node_run` hook that absorbed an external cancellation must not
                 # let the node itself start.
                 _utils.raise_if_cancelling()
@@ -695,8 +700,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
                 except Exception as e:
                     if not cap._has_on_node_run_error:  # pyright: ignore[reportPrivateUsage]
                         raise
-                    result = _utils.validate_on_node_run_error_result(
-                        await cap.on_node_run_error(run_context, node=lifecycle_node, error=e)
+                    result = _utils.validate_node_result(
+                        await cap.on_node_run_error(run_context, node=lifecycle_node, error=e),
+                        hook='on_node_run_error',
                     )
                     # The graph runner is in `ErrorMarker` state; update it to match the recovery.
                     self._sync_graph_state(result)
@@ -704,8 +710,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
                 # `after_node_run` fires; the step's messages are already recorded.
                 _utils.raise_if_cancelling()
                 pre_hook_result = result
-                result = _utils.validate_after_node_run_result(
-                    await cap.after_node_run(run_context, node=lifecycle_node, result=result)
+                result = _utils.validate_node_result(
+                    await cap.after_node_run(run_context, node=lifecycle_node, result=result),
+                    hook='after_node_run',
                 )
                 if result is not pre_hook_result:
                     self._sync_graph_state(result)
@@ -714,7 +721,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
 
             async with self._deliver_rejection_on_failure(events_handler):
                 if cap._has_wrap_node_run:  # pyright: ignore[reportPrivateUsage]
-                    result = await cap.wrap_node_run(run_context, node=node, handler=lifecycle)
+                    result = _utils.validate_node_result(
+                        await cap.wrap_node_run(run_context, node=node, handler=lifecycle), hook='wrap_node_run'
+                    )
                 else:
                     result = await lifecycle(node)
             # After every capability hook, `wrap_node_run` included, so a message a hook enqueued while

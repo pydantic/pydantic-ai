@@ -95,23 +95,29 @@ def validate_agent_run_result(result: AgentRunResult[Any] | None) -> AgentRunRes
     return result
 
 
-def validate_after_node_run_result(result: _NodeResult | None) -> _NodeResult:
-    """Return `result`, raising `UserError` when an `after_node_run` hook returned `None` instead of one."""
+def validate_node_result(
+    result: _NodeResult | None, *, hook: Literal['after_node_run', 'on_node_run_error', 'wrap_node_run']
+) -> _NodeResult:
+    """Return `result`, raising `UserError` when a node-run lifecycle hook returned `None` instead of one."""
     if result is None:
-        raise UserError(
-            'An `after_node_run` hook returned `None` instead of a node or `End`. Return the next node or `End`.'
-        )
-    return result
-
-
-def validate_on_node_run_error_result(result: _NodeResult | None) -> _NodeResult:
-    """Return `result`, raising `UserError` when an `on_node_run_error` hook returned `None` instead of one."""
-    if result is None:
-        raise UserError(
-            'An `on_node_run_error` hook returned `None` instead of a node or `End`. '
+        article = 'A' if hook == 'wrap_node_run' else 'An'
+        guidance = (
             'Return the next node or `End` to recover from the error, or raise to let it propagate.'
+            if hook == 'on_node_run_error'
+            else 'Return the next node or `End`.'
         )
+        raise UserError(f'{article} `{hook}` hook returned `None` instead of a node or `End`. {guidance}')
     return result
+
+
+def validate_before_node_run_node(node: AgentNode[Any, Any] | None) -> AgentNode[Any, Any]:
+    """Return `node`, raising `UserError` when a `before_node_run` hook returned `None` instead of one."""
+    if node is None:
+        raise UserError(
+            'A `before_node_run` hook returned `None` instead of a node. '
+            'Return the node to run it, or a replacement node.'
+        )
+    return node
 
 
 def validate_validated_tool_args(args: dict[str, Any] | None) -> dict[str, Any]:
