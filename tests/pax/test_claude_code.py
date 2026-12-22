@@ -1,6 +1,6 @@
 """`/login claude-agent`: Claude Code's own sign-in, through the bundled `claude` executable.
 
-Not VCR tests: these drive a fake `claude` CLI and pure local helpers, and make no model request.
+Not VCR tests: these drive a fake `claude` and pure local helpers, and make no model request.
 """
 
 import asyncio
@@ -10,11 +10,12 @@ import os
 import queue
 import subprocess
 import sys
-from collections.abc import Awaitable, Callable
+import threading
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from functools import partial
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import cast
+from typing import Literal, cast
 
 import pytest
 from anyio import to_thread
@@ -32,80 +33,134 @@ from pydantic_ai_pax.ui.menus.accounts_menu import AccountsMenu, account_key, ac
 from tests.conftest import try_import
 from tests.pax.dialog_script import Back, Confirm, Finish, Pick, ScriptedDialogs
 
-pytestmark = pytest.mark.subprocess(reason='drives a fake `claude` CLI as a real child process')
-
 ADDED = f'Added {len(CLAUDE_AGENT_MODELS)} Claude Code models.'
-FAKE_CLAUDE = """
-import json, os, sys
+LINK = 'https://claude.com/cai/oauth/authorize?code=true&state=x'
+STATE = '{"email": "user@example.com", "subscriptionType": "max"}'
+REAL_CLAUDE = f"""
+import sys
 from pathlib import Path
 
-CONFIG = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path(__file__).parent)
-STATE = CONFIG / 'state.json'
-ARGS = sys.argv[1:]
-
-
-def status():
-    if os.environ.get('FAKE_BAD_STATUS'):
-        print('not json')
-        sys.exit(1)
-    if not STATE.exists():
-        print(json.dumps({'loggedIn': False, 'authMethod': 'none'}))
-        sys.exit(1)
-    data = json.loads(STATE.read_text())
-    print(json.dumps({'loggedIn': True, 'authMethod': 'claude.ai', **data}))
-    sys.exit(0)
-
-
-if ARGS[:2] == ['auth', 'status']:
-    status()
-if ARGS[:2] == ['auth', 'logout']:
-    if os.environ.get('FAKE_LOGOUT_FAIL'):
-        print('cannot log out')
-        sys.exit(1)
-    STATE.unlink(missing_ok=True)
-    print('Logged out.')
-    sys.exit(0)
-if ARGS[:2] == ['auth', 'login']:
-    if os.environ.get('FAKE_NO_URL'):
-        print('no link here')
-        sys.exit(1)
-    print('Opening browser to sign in...')
-    print('If the browser didn\\'t open, visit: https://claude.com/cai/oauth/authorize?code=true&state=x')
-    if os.environ.get('FAKE_AUTO'):
-        CONFIG.mkdir(parents=True, exist_ok=True)
-        STATE.write_text(json.dumps({'email': 'user@example.com', 'subscriptionType': 'max'}))
-        print('Login successful.')
-        sys.exit(0)
-    print('Paste code here if prompted > ', end='', flush=True)
-    code = sys.stdin.readline().strip()
-    if code == 'good-code':
-        CONFIG.mkdir(parents=True, exist_ok=True)
-        STATE.write_text(json.dumps({'email': 'user@example.com', 'subscriptionType': 'max'}))
-        print('Login successful.')
-        sys.exit(0)
+state = Path(__file__).with_name('state.json')
+if sys.argv[1:3] == ['auth', 'status']:
+    print(state.read_text() if state.exists() else '{{}}')
+    sys.exit(0 if state.exists() else 1)
+print("If the browser didn't open, visit: {LINK}")
+print('Paste code here if prompted > ', end='', flush=True)
+if sys.stdin.readline().strip() != 'good-code':
     print('Invalid code')
     sys.exit(1)
-raise SystemExit(2)
+state.write_text('{STATE[:-1]}, "loggedIn": true}}')
 """
 
 
-def fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, calls: list[str] | None = None) -> Path:
+def real_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, calls: list[str] | None = None) -> None:
+    """A `claude` child process, for what only real pipes and exit codes show. Its test needs the `subprocess` mark."""
+    calls = [] if calls is None else calls
     script = tmp_path / 'claude.py'
-    script.write_text(FAKE_CLAUDE)
+    script.write_text(REAL_CLAUDE)
+    for name in [name for name in os.environ if name.startswith('COVERAGE_')]:
+        monkeypatch.delenv(name)  # pragma: lax no cover
 
     def command() -> list[str]:
-        if calls is not None:
-            calls.append('claude_command')
+        calls.append('claude_command')
         return [sys.executable, str(script)]
 
-    monkeypatch.setattr(claude_code, 'claude_command', command)
-
     async def ensure_sdk(console: Console) -> None:
-        if calls is not None:
-            calls.append('ensure_sdk')
+        calls.append('ensure_sdk')
 
+    monkeypatch.setattr(claude_code, 'claude_command', command)
     monkeypatch.setattr(claude_code, 'ensure_sdk', ensure_sdk)
-    return script
+
+
+Login = Literal['code', 'browser', 'no-link']
+"""How `FakeLogin` ends: once `good-code` is pasted, by itself as the browser finishes, or with no link."""
+
+
+class FakeLogin:
+    """`claude auth login` in this process, as the `Popen` and both pipes Pax holds."""
+
+    def __init__(self, state: Path, *, login: Login) -> None:
+        self.stdin = self.stdout = self
+        self.returncode: int | None = None
+        self._state = state
+        self._lines: queue.Queue[str | None] = queue.Queue()
+        self._exited = threading.Event()
+        if login == 'no-link':
+            self._exit(1, 'no link here')
+            return
+        self._lines.put(f"If the browser didn't open, visit: {LINK}\n")
+        if login == 'browser':
+            self.write('good-code')
+
+    def _exit(self, code: int, line: str) -> None:
+        self.returncode = code
+        self._lines.put(f'{line}\n')
+        self._lines.put(None)
+        self._exited.set()
+
+    def write(self, text: str) -> None:
+        if text.strip() != 'good-code':
+            self._exit(1, 'Invalid code')
+            return
+        self._state.parent.mkdir(parents=True, exist_ok=True)
+        self._state.write_text(STATE)
+        self._exit(0, 'Login successful.')
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def __enter__(self) -> 'FakeLogin':
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        pass
+
+    def __iter__(self) -> Iterator[str]:
+        while (line := self._lines.get()) is not None:
+            yield line
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def terminate(self) -> None:
+        self._exit(-15, 'Terminated')
+
+    def wait(self, timeout: float | None = None) -> int | None:
+        self._exited.wait()
+        return self.returncode
+
+
+def fake_claude(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, login: Login = 'code', logout_fails: bool = False
+) -> None:
+    """`claude` in this process, keeping its login in `state.json` in its configuration directory."""
+
+    def state(env: Mapping[str, str]) -> Path:
+        return Path(env.get('CLAUDE_CONFIG_DIR') or tmp_path) / 'state.json'
+
+    def run(command: list[str], *, env: Mapping[str, str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        file = state(env)
+        if command[1:3] == ['auth', 'logout']:
+            if logout_fails:
+                return subprocess.CompletedProcess(command, 1, 'cannot log out\n', '')
+            file.unlink()
+            return subprocess.CompletedProcess(command, 0, 'Logged out.\n', '')
+        assert command[1:] == ['auth', 'status', '--json']
+        if not file.exists():
+            return subprocess.CompletedProcess(command, 1, '{"loggedIn": false, "authMethod": "none"}', '')
+        answer = {'loggedIn': True, 'authMethod': 'claude.ai', **json.loads(file.read_text())}
+        return subprocess.CompletedProcess(command, 0, json.dumps(answer), '')
+
+    def popen(command: list[str], *, env: Mapping[str, str], **kwargs: object) -> FakeLogin:
+        assert command[1:] == ['auth', 'login']
+        return FakeLogin(state(env), login=login)
+
+    monkeypatch.setattr(claude_code, 'subprocess', SimpleNamespace(**{**vars(subprocess), 'run': run, 'Popen': popen}))
+    monkeypatch.setattr(claude_code, 'claude_command', lambda: ['claude'])
+    monkeypatch.setattr(claude_code, 'sdk_installed', lambda: True)
 
 
 def no_program(name: str) -> str | None:
@@ -154,15 +209,16 @@ def pasted(values: list[str | None]) -> Callable[..., Awaitable[str | None]]:
     return read_line
 
 
+@pytest.mark.subprocess(reason='`claude auth login` reads a pasted code from a real pipe and exits')
 async def test_login_shows_the_link_and_takes_a_pasted_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[str] = []
-    fake_claude(tmp_path, monkeypatch, calls=calls)
+    real_claude(tmp_path, monkeypatch, calls=calls)
     monkeypatch.setattr(claude_code.line_input, 'read_line', pasted(['', 'good-code']))
     output = io.StringIO()
     message = await claude_code.login(console=Console(file=output))
     assert calls[:2] == ['ensure_sdk', 'claude_command'], 'the SDK is installed before Claude Code starts'
     assert message == 'Claude Code connected (user@example.com max). Use claude-agent:MODEL.'
-    assert 'https://claude.com/cai/oauth/authorize?code=true&state=x' in output.getvalue()
+    assert LINK in output.getvalue()
     assert 'over SSH' in output.getvalue()
     assert 'good-code' not in output.getvalue()
     assert (await to_thread.run_sync(claude_code.status)).loggedIn
@@ -190,8 +246,9 @@ async def test_a_cancelled_paste_signs_nothing_in(tmp_path: Path, monkeypatch: p
     assert not (await to_thread.run_sync(claude_code.status)).loggedIn
 
 
+@pytest.mark.subprocess(reason='`claude auth login` reads a pasted code from a real pipe and exits')
 async def test_a_rejected_code_fails_the_login(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_claude(tmp_path, monkeypatch)
+    real_claude(tmp_path, monkeypatch)
     monkeypatch.setattr(claude_code.line_input, 'read_line', pasted(['wrong-code']))
     with pytest.raises(UserError, match='Invalid code'):
         await claude_code.login(console=Console(file=io.StringIO()))
@@ -522,14 +579,13 @@ def test_the_model_needs_the_claude_agent_extra(monkeypatch: pytest.MonkeyPatch)
 async def test_login_through_dialogs_shows_the_link_and_finishes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fake_claude(tmp_path, monkeypatch)
-    monkeypatch.setenv('FAKE_AUTO', '1')
+    fake_claude(tmp_path, monkeypatch, login='browser')
     dialogs = ScriptedDialogs([Finish()])
     message = await claude_code.login(console=Console(file=io.StringIO()), dialogs=dialogs)
     assert message == 'Claude Code connected (user@example.com max). Use claude-agent:MODEL.'
     [asked] = dialogs.asked
     assert asked.title == 'Signing in to Claude Code'
-    assert any('https://claude.com/cai/oauth/authorize' in shown for shown in asked.shown)
+    assert any(LINK in shown for shown in asked.shown)
 
 
 async def test_dialogs_cancelling_the_waiting_screen_cancels_the_sign_in(
@@ -542,15 +598,13 @@ async def test_dialogs_cancelling_the_waiting_screen_cancels_the_sign_in(
 
 
 async def test_dialogs_sign_in_without_a_link_reports_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_claude(tmp_path, monkeypatch)
-    monkeypatch.setenv('FAKE_NO_URL', '1')
+    fake_claude(tmp_path, monkeypatch, login='no-link')
     with pytest.raises(UserError, match=r'(no link here|showed no sign-in link within 30 seconds)'):
         await claude_code.login(console=Console(file=io.StringIO()), dialogs=ScriptedDialogs([Finish()]))
 
 
 async def test_a_terminal_sign_in_without_a_link_reports_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_claude(tmp_path, monkeypatch)
-    monkeypatch.setenv('FAKE_NO_URL', '1')
+    fake_claude(tmp_path, monkeypatch, login='no-link')
     with pytest.raises(UserError, match=r'(no link here|showed no sign-in link within 30 seconds)'):
         await claude_code.login(console=Console(file=io.StringIO()))
 
@@ -707,8 +761,7 @@ async def test_the_paste_prompt_keeps_going_while_claude_code_works(
 
 
 async def test_finished_reports_a_status_pax_cannot_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_claude(tmp_path, monkeypatch)
-    monkeypatch.setenv('FAKE_AUTO', '1')
+    fake_claude(tmp_path, monkeypatch, login='browser')
     monkeypatch.setattr(claude_code.line_input, 'read_line', pasted([]))
 
     def status(profile: str | None = None) -> claude_code.AuthStatus:
@@ -726,8 +779,7 @@ def logged_out(profile: str | None = None) -> claude_code.AuthStatus:
 async def test_finished_fails_when_claude_code_is_not_logged_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fake_claude(tmp_path, monkeypatch)
-    monkeypatch.setenv('FAKE_AUTO', '1')
+    fake_claude(tmp_path, monkeypatch, login='browser')
     monkeypatch.setattr(claude_code.line_input, 'read_line', pasted([]))
     monkeypatch.setattr(claude_code, 'status', logged_out)
     with pytest.raises(UserError, match='claude auth login failed'):
@@ -910,8 +962,7 @@ async def test_accounts_leaves_the_users_own_claude_code_signed_in(
 def test_sign_out_of_a_claude_agent_profile_reports_a_logout_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fake_claude(tmp_path, monkeypatch)
-    monkeypatch.setenv('FAKE_LOGOUT_FAIL', '1')
+    fake_claude(tmp_path, monkeypatch, logout_fails=True)
     store = SettingsStore(tmp_path / 'config.db')
     store.add_account(StoredAccount(provider='claude-agent', profile='work', plugin_login='claude-agent'))
     (item,) = accounts(store)
