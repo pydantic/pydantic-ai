@@ -35,6 +35,7 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     ModelResponsePart,
     ModelSettingsDeltaPart,
+    ToolsetInstructionSource,
     _delta_source_for_authority,  # pyright: ignore[reportPrivateUsage]
     _lowered_capability_id,  # pyright: ignore[reportPrivateUsage]
     _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
@@ -971,25 +972,38 @@ def lowered_capability_ids(block_ids: Iterable[str]) -> set[str]:
     }
 
 
-def _carried_at_operator(values: Mapping[InstructionId, str | None], capability_ids: Collection[str]) -> set[str]:
-    """The capabilities in `capability_ids` whose text one of the prefix's append-mode blocks, `values`, carries.
+LoweredCapabilities = Mapping[str, Collection[ToolsetInstructionSource]]
+"""The capabilities below `'operator'` authority, by id, each with the sources of the toolsets it owns.
 
-    One of the capability's own blocks, or its entry in the deferred capability catalog. These blocks are the
-    operator's: a block below it never enters the prefix.
+A toolset's instructions are keyed by the toolset's own `id`, `toolset:<id>`, which needn't be its capability's.
+"""
+
+
+def _carried_at_operator(values: Mapping[InstructionId, str | None], capabilities: LoweredCapabilities) -> set[str]:
+    """The capabilities in `capabilities` whose text one of the prefix's append-mode blocks, `values`, carries.
+
+    One of the capability's own blocks, one of its toolsets', or its entry in the deferred capability catalog. These
+    blocks are the operator's: a block below it never enters the prefix.
     """
+    owners = {source: capability_id for capability_id, sources in capabilities.items() for source in sources}
     carried: set[str] = set()
     for instruction_id, text in values.items():
         if text is None:
             continue
+        source = instruction_id.source
         if instruction_id == _CATALOG_INSTRUCTION_ID:
-            carried.update(capability_id for capability_id in capability_ids if catalog_lists(text, capability_id))
-        elif isinstance(source := instruction_id.source, CapabilityInstructionSource) and source.id in capability_ids:
+            carried.update(capability_id for capability_id in capabilities if catalog_lists(text, capability_id))
+        elif isinstance(source, CapabilityInstructionSource) and source.id in capabilities:
             carried.add(source.id)
+        elif isinstance(source, ToolsetInstructionSource) and source in owners:
+            carried.add(owners[source])
     return carried
 
 
 def lowered_from_operator(
-    recorded: Mapping[InstructionId, str | None], current: Mapping[InstructionId, str | None], lowered: Collection[str]
+    recorded: Mapping[InstructionId, str | None],
+    current: Mapping[InstructionId, str | None],
+    lowered: LoweredCapabilities,
 ) -> set[str]:
     """The capabilities in `lowered`, now below `'operator'`, whose text the window's blocks carried and no longer do.
 
@@ -1008,6 +1022,9 @@ def superseded_at(messages: Sequence[ModelMessage], index: int) -> set[str]:
     it, so every later request, and a restart, renders it the same. The window is the request's first baseline's: a
     request resumed in a window with no blocks records another empty baseline after the statements. A compaction in
     the request supersedes nothing: it already took the earlier text out.
+
+    History doesn't say which capability owns a toolset's block, `toolset:<id>`: the block is the capability's when
+    its statement holds the text the window before sent for it, as a lowered capability's block holds its toolsets'.
     """
     message = messages[index]
     boundary = next((position for position, part in enumerate(message.parts) if is_window_boundary(part)), -1)
@@ -1015,20 +1032,35 @@ def superseded_at(messages: Sequence[ModelMessage], index: int) -> set[str]:
         return set()
     baseline = message.parts[boundary]
     assert isinstance(baseline, InstructionBaselinePart)
-    stated = {
-        capability_id
-        for part in message.parts[boundary + 1 :]
-        if is_lowered_statement(part)
-        and part.content is not None
-        and (capability_id := named_capability_id(part.id)) is not None
-    }
+    stated: dict[str, list[str]] = {}
+    for part in message.parts[boundary + 1 :]:
+        if (
+            is_lowered_statement(part)
+            and part.content is not None
+            and (capability_id := named_capability_id(part.id)) is not None
+        ):
+            stated.setdefault(capability_id, []).append(part.content)
     if not stated:
         return set()
     earlier = [*messages[:index], replace(message, parts=message.parts[:boundary])]
     if (window := instruction_window(earlier)) is None:
         return set()
     recorded = _recorded_instruction_values(earlier, window) or {}
-    return lowered_from_operator(recorded, InstructionValues.at(baseline).values, stated)
+    lowered = {capability_id: _toolsets_stated(recorded, contents) for capability_id, contents in stated.items()}
+    return lowered_from_operator(recorded, InstructionValues.at(baseline).values, lowered)
+
+
+def _toolsets_stated(
+    recorded: Mapping[InstructionId, str | None], contents: Sequence[str]
+) -> set[ToolsetInstructionSource]:
+    """The toolsets whose block, as `recorded` has it, a lowered capability's statements, `contents`, hold."""
+    return {
+        instruction_id.source
+        for instruction_id, text in recorded.items()
+        if isinstance(instruction_id.source, ToolsetInstructionSource)
+        and text
+        and any(text in content for content in contents)
+    }
 
 
 def update_lowered_instruction_history(
@@ -1149,7 +1181,7 @@ def update_instruction_history(
     *,
     removed: Collection[InstructionId] = (),
     rewrites_outside_prefix: bool = False,
-    lowered: Collection[str] = (),
+    lowered: LoweredCapabilities | None = None,
 ) -> list[InstructionPart] | None:
     """Preserve the instruction prefix and append changed instruction blocks to the outgoing request.
 
@@ -1168,8 +1200,9 @@ def update_instruction_history(
     than the block's earlier text and a withdrawal. `ModelInstructions` removes its block for a model it has no text
     for. A block that's left out without being removed is withdrawn instead.
 
-    `lowered` are the capabilities below `'operator'` authority, by id. One whose text the window's blocks carry in
-    the operator's voice, its own block or its catalog entry, had its authority lowered: the request opens a new window
+    `lowered` are the capabilities below `'operator'` authority, by id, with the toolsets they own. One whose text the
+    window's blocks carry in the operator's voice, its own block, a toolset's or its catalog entry, had its authority
+    lowered: the request opens a new window
     without that text, so it's never sent again, and its statement as data replaces it (see `superseded_at`). A raised
     authority needs nothing of the kind: its text is appended as any change is.
     """
@@ -1221,7 +1254,7 @@ def _stays_in_window(
     removed: Collection[InstructionId],
     recorded: Mapping[InstructionId, str | None],
     rewrites_outside_prefix: bool,
-    lowered: Collection[str],
+    lowered: LoweredCapabilities | None,
 ) -> bool:
     """Whether the request can be sent with `baseline`'s prefix, as `continues_window` decides.
 

@@ -168,6 +168,7 @@ from ._genai_prices import best_effort_price, fill_response_cost
 from ._history_mirroring import HistoryMirroringMessages, MirroredHistory
 from ._instructions import (
     LoadedInstructionValues,
+    LoweredCapabilities,
     instruction_window,
     loaded_instruction_withdrawal,
     loaded_part_capability_id,
@@ -257,6 +258,7 @@ from .toolsets._capability_owned import stored_tool_members
 from .toolsets._deferred_capability_loader import (
     capability_load_window,
     capability_tool_names,
+    owned_instruction_sources,
     resolve_capability_block_instructions,
     resolve_loaded_capability_instructions,
 )
@@ -886,8 +888,8 @@ class _StepRecording:
     """The thinking effort currently recorded, as `_record_model_settings_changes` resolves it."""
     rewrites_outside_prefix: bool
     """Whether the instructions were recorded for a model that reads dynamic rewrite-mode blocks outside the prefix."""
-    lowered: Collection[str]
-    """The capabilities below operator authority, by id (see `update_instruction_history`)."""
+    lowered: LoweredCapabilities
+    """The capabilities below operator authority, by id, with their toolsets (see `update_instruction_history`)."""
     compacted: list[_messages.ModelMessage] | None = None
     """The compacted messages the current attempt sends, which the instruction window is found in instead of `messages`.
 
@@ -6169,8 +6171,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         )
         block_authorities = self._loaded_block_authorities(ctx)
         # A lowered capability whose text the prefix carries in the operator's voice opens a new window without it.
-        lowered = lowered_capability_ids(
-            block_id for block_id, authority in block_authorities.items() if authority != 'operator'
+        lowered = owned_instruction_sources(
+            ctx.deps.tool_manager.toolset,
+            lowered_capability_ids(
+                block_id for block_id, authority in block_authorities.items() if authority != 'operator'
+            ),
         )
         request_context.model_request_parameters = withhold_unowned_toolset_ids(
             replace(

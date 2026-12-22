@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Generator, Mapping
+from collections.abc import Collection, Generator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -32,6 +32,7 @@ from pydantic_ai.messages import (
     InstructionPart,
     ModelResponse,
     ToolReturn,
+    ToolsetInstructionSource,
 )
 from pydantic_ai.tools import ToolAnnotations, ToolDefinition
 from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
@@ -329,6 +330,30 @@ def owned_toolsets(
 
     toolset.apply(collect)
     return owned
+
+
+def owned_instruction_sources(
+    toolset: AbstractToolset[AgentDepsT], capability_ids: Collection[str]
+) -> dict[str, set[ToolsetInstructionSource]]:
+    """The sources that key the instructions of the toolsets each capability in `capability_ids` owns in `toolset`.
+
+    Every toolset with an `id` an owned toolset passes instructions along from, whatever that `id` is: an `MCPToolset`
+    keys its server's instructions `toolset:<id>` by an `id` it may derive from its server's URL.
+    """
+    sources: dict[str, set[ToolsetInstructionSource]] = {capability_id: set() for capability_id in capability_ids}
+
+    def collect(ts: AbstractToolset[AgentDepsT]) -> None:
+        if not isinstance(ts, CapabilityOwnedToolset) or (owner := sources.get(ts.capability.id or '')) is None:
+            return
+        pending: list[AbstractToolset[AgentDepsT]] = [ts.live]
+        while pending:
+            node = pending.pop()
+            if node.id is not None:
+                owner.add(ToolsetInstructionSource(node.id))
+            pending.extend(node._instruction_children())  # pyright: ignore[reportPrivateUsage]
+
+    toolset.apply(collect)
+    return sources
 
 
 def _describe_error(error: BaseException) -> str:
