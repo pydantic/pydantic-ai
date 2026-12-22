@@ -606,6 +606,35 @@ class TestSummaryUsage:
             )
         assert sent == ['first']
 
+    async def test_a_summarizer_that_cant_count_tokens_still_summarizes(self) -> None:
+        """Under `count_tokens_before_request`, a summarizer model that can't count tokens summarizes uncounted.
+
+        The run's model counts its requests ahead of them. The summarizer's `count_tokens` raises
+        `NotImplementedError`, so its request goes without the count, as other nested runs' do, rather than failing the
+        run.
+        """
+        sent: list[str] = []
+
+        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('summary')
+            return ModelResponse(parts=[TextPart('The summary.')])
+
+        agent = Agent(
+            _Counted(lambda messages, info: _reply('done')),
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                SummarizingCompaction(FunctionModel(summarize), keep_messages=1),
+            ],
+        )
+
+        result = await agent.run(
+            'next', message_history=_tool_turns(4), usage_limits=UsageLimits(count_tokens_before_request=True)
+        )
+
+        assert result.output == 'done'
+        assert sent == ['summary']
+        assert len(result.compactions) == 1
+
 
 class _Counted(FunctionModel):
     """A function model that counts 10 input tokens for every request ahead of it."""

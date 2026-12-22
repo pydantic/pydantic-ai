@@ -40,6 +40,7 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
 )
 from pydantic_ai_harness import DynamicOutput, GuardrailResult, ToolGuardrail
+from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
 from pydantic_ai_harness.dynamic_output import OutputModelError, OutputModelStore
 from tests.conftest import try_import
 from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
@@ -1450,6 +1451,21 @@ class TestDynamicOutput:
         agent = Agent(TestModel(), capabilities=[DynamicOutput(directory=tmp_path / 'models')])
         with pytest.raises(UserError, match='imports generated and hand-edited Python modules'):
             await agent.run('go', workspace=backends[workspace_kind])
+
+    @pytest.mark.parametrize('via', ['run', 'capability'])
+    async def test_refuses_a_bubblewrapped_local_workspace(self, tmp_path: Path, via: str) -> None:
+        # It reports the local backend's ref, but the authored modules would be imported outside `bwrap`.
+        workspace: Workspace | None = None
+        if via == 'run':
+            agent = Agent(TestModel(), capabilities=[DynamicOutput(tmp_path / 'models')])
+            workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+        else:
+            agent = Agent(
+                TestModel(),
+                capabilities=[BubblewrappedWorkspace(LocalWorkspace(tmp_path)), DynamicOutput(tmp_path / 'models')],
+            )
+        with pytest.raises(UserError, match='imports generated and hand-edited Python modules'):
+            await agent.run('go', workspace=workspace)
 
     @pytest.mark.parametrize('authority', ['user', 'none'])
     async def test_refuses_directory_below_operator_authority(self, tmp_path: Path, authority: Authority) -> None:

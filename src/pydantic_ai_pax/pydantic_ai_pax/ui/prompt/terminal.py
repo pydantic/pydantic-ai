@@ -186,12 +186,16 @@ class Terminal(Generic[DepsT, OutputT]):
             transcript=self.transcript,
             chords={
                 'ctrl-x ctrl-s': lambda: self._shown().speculation.toggle(),
-                'ctrl-b': lambda: self._shown().tasks.promote(),
+                'ctrl-b': lambda: self._shown().promote_background(),
             },
             toggle_plan_mode=lambda: self._shown().plan_mode.toggle(),
             pinned=lambda: self._shown().speculation.row(),
             spinner=lambda: self._shown().spinners.active(),
-            panel=lambda glyph: (*self._shown().tasks.rows(glyph), *self._shown().forks.rows(glyph)),
+            panel=lambda glyph: (
+                *self._shown().bang_lines.rows(glyph),
+                *self._shown().tasks.rows(glyph),
+                *self._shown().forks.rows(glyph),
+            ),
             queue_changed=lambda: self._shown().live_session.changed(),
             bindings=lambda: self._shown().context.settings.input_bindings,
             keyboard_labels=lambda: self._shown().context.settings.keyboard_labels,
@@ -206,6 +210,7 @@ class Terminal(Generic[DepsT, OutputT]):
             ),
             queue_in_toolbar=lambda: 'queued' in self._shown().context.settings.footer_fields,
             full_screen=self._shown().context.settings.full_screen,
+            shell_workspace=lambda: self._shown().shell_workspace_label(),
         )
         try:
             async with editor.opened():

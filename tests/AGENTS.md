@@ -14,6 +14,8 @@ VCR + public-API tests are the default. We test through the public API the way a
 
 Unit tests still earn their place — for internal behavior that is definitory and worth pinning against drift. That includes behavior you can't reach or reliably trigger through the public API (pre-request guards, defensive branches no real model produces), but also behavior a VCR test wouldn't actually protect: our cassette matchers aren't always sensitive to the request body, so a changed internal payload can still match an existing recording and pass green — a unit test asserting the internal shape directly is what catches that regression. Each unit test should still say why it isn't (or can't be) a VCR test.
 
+When a fix targets behavior of an SDK version other than the version pinned in `uv.lock`, test through the production call site instead of only testing a private helper. Simulate the target SDK behavior at the SDK boundary when CI runs on the locked version, so removing or disconnecting the production call site fails the test.
+
 Recording cassettes needs provider API keys and isn't trivial, so contributors routinely under-test the real behavior — writing the VCR test a contributor couldn't is core maintainer work.
 
 Recorded cassettes also double as a suite-wide prompt-cache prefix regression net. The cache-prefix invariant checks that consecutive requests extend the same serialized provider-cache prefix; tests that deliberately move it through compaction, dynamic tool disclosure, or history rewriting must use `@pytest.mark.moves_cache_prefix(reason=...)` on the test.
@@ -147,12 +149,16 @@ For detailed workflows see `.claude/skills/testing-skill/SKILL.md`.
 
 Every cassette must be recorded by its own test. A cassette at `tests/<dir>/cassettes/<file_stem>/<test>.yaml` comes from a `--record-mode=rewrite` run of `<test>` in `tests/<dir>/<file_stem>.py`. Never copy a cassette from another test, and never edit its requests or responses by hand: replay would then test the code against an exchange no provider produced. To replay one recording in several tests, name it with `@pytest.mark.vcr('<name>.yaml')` and say why in the docstring.
 
-### Realtime WebSocket cassettes
+### Realtime WebSocket and LiveKit cassettes
 
 Realtime cassettes live in `tests/realtime/cassettes/<module>/<test>.yaml`. Record them with
 `uv run --env-file .env pytest --record-mode=rewrite <test>`; normal test runs replay them offline.
-Unlike HTTP cassettes, they contain raw WebSocket frames, with secrets scrubbed and audio payloads
-truncated. The testing skill's `parse_cassette.py` is HTTP-only and does not apply to these cassettes.
+Unlike HTTP cassettes, WebSocket cassettes (`tests/realtime/ws_cassettes.py`) contain raw WebSocket
+frames, and Fish Audio LiveKit transport cassettes (`tests/realtime/livekit_cassettes.py`, stored in
+`<module>_and_http` alongside the test's HTTP cassette and identified by a top-level `local_identity:`
+key) contain recorded `_LiveKitTransport` events and outbound sends, both with secrets scrubbed and
+audio payloads truncated. The testing skill's `parse_cassette.py` is HTTP-only and does not apply to
+these cassettes.
 
 ### Asserting what goes out on the wire
 

@@ -483,6 +483,14 @@ ALLOWED: dict[str, Allowed] = {
         records=('request-scoped system prompt',),
         providers=('openai-responses', 'openai-chat'),
     ),
+    'Freehand': Allowed(
+        'Request-scoped per-turn status meter (`FreehandMeterPart`): sent for one request, then left out. Anthropic '
+        'clears it natively with `clear_at`; elsewhere it is a request-only tail',
+        (('messages', 'system-prompt'),),
+        tail=True,
+        records=('request-scoped system prompt',),
+        providers=('openai-responses', 'openai-chat'),
+    ),
     'ReportStaleFiles': Allowed(
         'Request-scoped stale-file notice: sent for one request, then left out. Anthropic clears it natively with '
         '`clear_at`; elsewhere it is a request-only tail',

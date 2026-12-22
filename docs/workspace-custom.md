@@ -203,7 +203,8 @@ agent = Agent(
 - With several wrappers, each entry is a ceiling: a file gets the lowest level any wrapper gives it, and a path an
   outer wrapper brings in gets no more than an inner wrapper's `'.'`.
 - A symlinked file gets the lower of the levels where its path is written and where it leads.
-- Paths also match ignoring case, keeping the lower level, so `Vendor/` can't escape a lower `vendor/`.
+- Paths also match ignoring case and Unicode normalization, keeping the lower level, so `Vendor/` can't escape a
+  lower `vendor/`, nor a decomposed `données/` (as macOS may write it) a lower composed one.
 
 [`lowest_authority_under(workspace, directory)`][pydantic_ai.workspaces.lowest_authority_under] gives the lowest
 level of any path at or under a directory, for a capability that reads a whole directory at one level, such as a

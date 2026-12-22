@@ -4134,6 +4134,16 @@ class ToolAvailabilityDeltaPart:
     empty, so histories recorded before it existed are unchanged.
     """
 
+    _private_tools: Annotated[list[str], pydantic.Field(exclude_if=lambda private: not private)] = field(
+        default_factory=lambda: []
+    )
+    """The names in `tools_added` whose tools are `'private'`, which a client is never sent.
+
+    A reveal can name a tool before any call to it is stamped with its `ui_visibility`, so this keeps what the
+    tool's definition said where the history alone has to answer, as in a UI adapter's `dump_messages`. Left out of
+    the serialized part while empty.
+    """
+
     tool_call_id: str | None = None
     """The tool call associated with the change, if any."""
 
@@ -6046,16 +6056,15 @@ class CapabilityPart:
         if self.rendering.voice == 'instruction':
             if not isinstance(content, str):
                 raise UserError(f"{owner} speaks in the application's voice, so its `content` must be a string.")
-            self._lower_to_text_origin(content)
+            self._lower_to_text_origin(_held_text_origin(content))
         elif self.scope == 'request':
             raise UserError(f"{owner} is data; only an `InstructionCapabilityPart` can have `scope='request'`.")
 
-    def _lower_to_text_origin(self, content: object) -> None:
-        """Lower the source to the workspace `content` was read from, if it's an `OperatorText` with less authority.
+    def _lower_to_text_origin(self, origin: WorkspaceSource | None) -> None:
+        """Lower the source to `origin`, the workspace the part's text was read from, if it has less authority.
 
         Text read from a workspace never has more authority than that workspace, whatever source the part names.
         """
-        origin = content._source if isinstance(content, OperatorText) else None  # pyright: ignore[reportPrivateUsage]
         if origin is not None and _lower_authority(origin.authority, self.source.authority) != self.source.authority:
             self.source = origin
 
@@ -6596,6 +6605,45 @@ def _is_unsourced(part: StatePart) -> bool:
     return part.source == _UNSOURCED
 
 
+def _held_text_origin(value: object) -> WorkspaceSource | None:
+    """The workspace with the least authority that an `OperatorText` in `value` was read from, or `None`.
+
+    `value` is the text itself, or holds it at any depth of a `StructuredContent`, dict, list, tuple, set, model or
+    dataclass: serializing a container keeps the text and drops where it was read from, so this is asked first.
+    """
+    return _lowest_text_origin(value, set())
+
+
+def _lowest_text_origin(value: object, seen: set[int]) -> WorkspaceSource | None:
+    if isinstance(value, OperatorText):
+        return value._source  # pyright: ignore[reportPrivateUsage]
+    items = _held_items(value)
+    if items is None or id(value) in seen:
+        return None
+    seen.add(id(value))
+    origins = [origin for item in items if (origin := _lowest_text_origin(item, seen)) is not None]
+    return min(origins, key=lambda origin: _AUTHORITY_RANK[origin.authority], default=None)
+
+
+def _held_items(value: object) -> Iterable[object] | None:
+    """The values `value` holds, for `_held_text_origin` to look through, or `None` for a value that holds none."""
+    match value:
+        case StructuredContent():
+            return (value.value,)
+        case dict():
+            mapping = cast('dict[object, object]', value)
+            return (*mapping.keys(), *mapping.values())
+        case list() | tuple() | set() | frozenset():
+            return cast('Collection[object]', value)
+        case pydantic.BaseModel():
+            # A model's extra fields aren't in `__dict__`, and they're serialized too.
+            return (*value.__dict__.values(), *(value.__pydantic_extra__ or {}).values())
+        case _ if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            return [getattr(value, f.name) for f in dataclasses.fields(value)]
+        case _:
+            return None
+
+
 _STATE_KEY: Final = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,127}')
 """What a [`StatePart.key`][pydantic_ai.messages.StatePart.key] may be: it's written into the frame as an attribute."""
 
@@ -6628,8 +6676,8 @@ class _StateContentPart(CapabilityPart, _register=False):
     def _check_voice(self, owner: str) -> None:
         super()._check_voice(owner)
         # State reaches the model at up to `'operator'` authority, as an instruction does, so text read from a
-        # workspace caps it the same way.
-        self._lower_to_text_origin(self.content)
+        # workspace caps it the same way, also when it's held in structured content.
+        self._lower_to_text_origin(_held_text_origin(self.content))
 
 
 PendingMessagePlacement: TypeAlias = Literal['append', 'before_prompt']
@@ -8198,6 +8246,16 @@ claim a pause.
 """
 
 
+_AFTER_MODEL_REQUEST_SKIPPED_KEY = 'after_model_request_skipped'
+"""Marks a response recorded without `after_model_request` seeing it, in the reserved metadata namespace.
+
+`_interrupted_stream_response` in `_agent_graph.py` sets it on a streamed response the consumer stopped, and
+`ModelRequestNode._keep_over_limit_response` on a continued response a usage limit stopped mid-request, which the run
+keeps for its history and billing. A run resumed from that history doesn't act on it (see
+`UserPromptNode._continue_from_response`), since the hooks never passed a verdict on it.
+"""
+
+
 def _is_deferred_pause_record(request: ModelRequest) -> bool:
     """Whether `request` was written at a pause for deferred tool calls. See `_DEFERRED_PAUSE_KEY`."""
     namespace = (request.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
@@ -8892,10 +8950,16 @@ def _without_reserved_metadata(message: ModelMessage, stripped: list[ModelMessag
     if metadata is None or _PYDANTIC_AI_METADATA_KEY not in metadata:
         return metadata
     # Dropping the framework's own marks loses nothing a client should keep: `sanitize_messages` sets its mark again
-    # where it applies, and a client's history can't hold a run's pause.
+    # where it applies, and a client's history can't hold a run's pause or a response the hooks skipped.
     if not _holds_only_framework_marks(metadata[_PYDANTIC_AI_METADATA_KEY]):
         stripped.append(message)
     return {key: value for key, value in metadata.items() if key != _PYDANTIC_AI_METADATA_KEY} or None
+
+
+_FRAMEWORK_MARK_KEYS = frozenset(
+    {_UNSTATED_LOADS_KEY, _CLIENT_TOOL_EVIDENCE_KEY, _DEFERRED_PAUSE_KEY, _AFTER_MODEL_REQUEST_SKIPPED_KEY}
+)
+"""The reserved-namespace marks the framework sets itself, which a client sending its history back may echo."""
 
 
 def _holds_only_framework_marks(namespace: object) -> bool:
@@ -8903,10 +8967,7 @@ def _holds_only_framework_marks(namespace: object) -> bool:
     return (
         _utils.is_str_dict(namespace)
         and bool(namespace)
-        and all(
-            key in (_UNSTATED_LOADS_KEY, _CLIENT_TOOL_EVIDENCE_KEY, _DEFERRED_PAUSE_KEY) and value is True
-            for key, value in namespace.items()
-        )
+        and all(key in _FRAMEWORK_MARK_KEYS and value is True for key, value in namespace.items())
     )
 
 

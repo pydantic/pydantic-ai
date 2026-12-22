@@ -153,13 +153,14 @@ def test_cli_recovers_unsupported_theme_without_losing_unknown_settings(
         ['--request-limit', '3', 'sessions'],
         ['--database', 'unused.db', 'sessions'],
         ['sessions', '--', 'foo'],
+        ['sessions', '--json', 'foo'],
     ],
 )
 def test_sessions_rejects_ignored_arguments(run_cli: CliRunner, args: list[str]) -> None:
     result = run_cli(*args)
     assert result.returncode == 2
     assert (
-        '`sessions` takes only `send`, or `prune` or `compact` with `--database`, and no chat or settings options'
+        '`sessions` takes only `--json`, `send`, or `prune` or `compact` with `--database`, and no chat or settings options'
         in result.stderr
     )
 

@@ -101,6 +101,7 @@ from ..conftest import (
 )
 from ..models.conftest import serve_images
 from .test_session import FakeRealtimeModel, make_tool_manager
+from .ws_helpers import parameters_with_hidden_tools
 
 with try_import() as imports_successful:
     from google.genai import Client, errors as genai_errors, types as genai_types
@@ -2281,6 +2282,17 @@ def _model(session: _RecordingSession, captured: dict[str, Any] | None = None, *
         provider=GoogleProvider(client=_fake_client(session, captured)),
         **kwargs,
     )
+
+
+async def test_connect_advertises_only_declared_tools() -> None:
+    """A direct `connect()` leaves out the tools its request parameters hide from the model."""
+    captured: dict[str, Any] = {}
+    ping = ToolDefinition(name='ping', parameters_json_schema={'type': 'object'})
+    async with _model(_RecordingSession(), captured).connect(
+        messages=[], model_settings=None, model_request_parameters=parameters_with_hidden_tools(ping)
+    ):
+        pass
+    assert [tool.name for tool in captured['config'].tools[0].function_declarations] == ['ping']
 
 
 async def test_connect_streams_events() -> None:
@@ -5644,6 +5656,17 @@ async def test_long_running_tools_reach_the_connection(
         assert conn._non_blocking_tools == non_blocking  # pyright: ignore[reportPrivateUsage]
         assert conn._tools_answered_alone == non_blocking  # pyright: ignore[reportPrivateUsage]
         assert conn._answers_tool_calls_per_response is not (settings == {'async_tool_calls': True})  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_hidden_long_running_tool_is_not_declared_non_blocking() -> None:
+    """A `long_running` tool the request parameters hide from the model isn't declared, so it isn't `NON_BLOCKING`."""
+    model = GoogleRealtimeModel(_OPTIONAL_MODEL, provider=GoogleProvider(client=_fake_client(_RecordingSession())))
+    parameters = ModelRequestParameters(
+        function_tools=[_INSTANT_TOOL, _SLOW_TOOL], tool_visibility={_SLOW_TOOL.name: 'withheld'}
+    )
+    async with model.connect(messages=[], model_settings=None, model_request_parameters=parameters) as conn:
+        assert conn._non_blocking_tools == frozenset()  # pyright: ignore[reportPrivateUsage]
+        assert conn._tools_answered_alone == frozenset()  # pyright: ignore[reportPrivateUsage]
 
 
 def _long_running_connection(session: _RecordingSession | None = None) -> GoogleRealtimeConnection:

@@ -18,6 +18,7 @@ import anyio
 import anyio.lowlevel
 import pytest
 from inline_snapshot import snapshot
+from pydantic import TypeAdapter
 from pydantic_core import to_json
 
 from pydantic_ai import Agent, FunctionToolset
@@ -2204,3 +2205,28 @@ class TestAgentIntegration:
         assert tool_runs == []
         assert await store.read(handles[0]) == b'first payload\n' * 100
         assert await store.read(handles[1]) == b'second payload\n' * 100
+
+
+class TestActionTypeAdapter:
+    """Exported band and action dataclasses resolve under standalone `TypeAdapter` validation.
+
+    Not a VCR test: standalone `TypeAdapter` construction makes no provider request to record.
+    """
+
+    def test_validate_actions_and_band(self) -> None:
+        assert TypeAdapter(Passthrough).validate_python({}) == Passthrough()
+        assert TypeAdapter(Truncate).validate_python({'max_chars': 100}) == Truncate(max_chars=100)
+        assert TypeAdapter(Spill).validate_python({'preview_chars': 50, 'then': {'max_chars': 100}}) == Spill(
+            preview_chars=50, then=Truncate(max_chars=100)
+        )
+        assert TypeAdapter(Summarize).validate_python({}) == Summarize()
+        model = TestModel()
+        assert TypeAdapter(Summarize).validate_python({'model': model}) == Summarize(model=model)
+        assert TypeAdapter(Band).validate_python({'over': 1000, 'action': {'max_chars': 100}}) == Band(
+            over=1000, action=Truncate(max_chars=100)
+        )
+
+    def test_rebuild_truncate_adapter(self) -> None:
+        adapter = TypeAdapter(Truncate)
+        assert adapter.rebuild(force=True) is True
+        assert adapter.validate_python({'max_chars': 100}) == Truncate(max_chars=100)

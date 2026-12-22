@@ -685,6 +685,10 @@ _COMPACTION_REQUEST = (
 _PENDING = "PENDING: rewrites history the model later sees, and isn't a `Transform` yet (#17374)"
 
 TRANSFORM_EXEMPT: dict[str, str] = {
+    'pydantic_ai.mcp._held_system_prompts': (
+        "holds the system prompt of an MCP server's sampling request to its capability's authority: the request goes "
+        'to the sampling model and never into history'
+    ),
     'pydantic_ai._capability_loads.keep_surviving_parts': (
         'PENDING: restores the latest dropped part per key after local or provider compaction. A run-level case '
         'must compare the original and compacted histories and account for pending tool enqueues (#17374).'
@@ -845,6 +849,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
     **dict.fromkeys(
         [
             'pydantic_ai.conversation_store.ConversationStore._sent_as_cleaned.<locals>.cleaned_from',
+            'pydantic_ai_harness.conversation_search._fts._StoredRecords._decode',
             'pydantic_ai_harness.conversation_search._source._without_held_parts',
             'pydantic_ai_harness.conversation_search._source.without_compaction_artifacts',
         ],
@@ -927,6 +932,17 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.capabilities.wrapper.WrapperCapability.process_history',
         ],
         'PENDING: `history_processor` never reaches it: the run calls its `ProcessHistory` directly',
+    ),
+    **dict.fromkeys(
+        [
+            'pydantic_ai_harness.freehand._transcript._EditableTranscript._adopt_edit',
+            'pydantic_ai_harness.freehand._transcript._EditableTranscript._reject_edit',
+            'pydantic_ai_harness.freehand._transcript._EditableTranscript._try_adopt_pending_edit_on_resume',
+            'pydantic_ai_harness.freehand._transcript._EditableTranscript.process_history',
+            'pydantic_ai_harness.freehand._transcript._strip_request_scoped_parts',
+            'pydantic_ai_harness.freehand._transcript._with_revert_note',
+        ],
+        _PENDING,
     ),
 }
 """Each function that returns a history without being a registered transformation, with why.

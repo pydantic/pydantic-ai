@@ -10,8 +10,6 @@ description: "Make Pydantic AI agents durable with Temporal, running model reque
 
 Import [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability] and its supporting types from `pydantic_ai_harness.temporal`, and install the `pydantic-ai-harness[temporal]` extra. The code lives in `pydantic_ai.durable_exec.temporal` until Pydantic AI v3, when it moves to the harness. Both paths give the same objects, so imports from `pydantic_ai.durable_exec.temporal` keep working until v3, and switching between them doesn't change any recorded activity name. The deprecated `TemporalAgent` is not re-exported here; it stays importable from the core path until v3.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ## Durable Execution
 
 In Temporal's durable execution implementation, a program that crashes or encounters an exception while interacting with a model or API will retry until it can successfully complete.
@@ -306,7 +304,8 @@ Temporal workflow, as they do on DBOS and Prefect. Three things are specific to 
 `FileChangeRequestedEvent`, `FileWrittenEvent`, `FileEditedEvent` and `DirectoryCreatedEvent` reach your
 listeners as they happen. Other tools run in activities, and their events arrive when the activity completes,
 before the tool's result: `FileReadEvent`, `DirectoryListedEvent` and `FilesSearchedEvent` from the file
-tools, and `CommandStartedEvent`, `CommandOutputEvent` and `CommandFinishedEvent` from `shell`. A replay
+tools, and `CommandStartedEvent`, `CommandOutputEvent`, `CommandProgressEvent` and `CommandFinishedEvent` from
+`shell`, so a `CommandProgressEvent` says the log grew, not that the command is still running. A replay
 delivers the same events again from the activity's recorded result. When Temporal replays a workflow,
 approval listeners run again, so make their external effects idempotent. Keep the write tools in the workflow: one moved into an activity, for example with
 `SetToolMetadata(temporal=...)`, raises `UserError` rather than writing without asking listeners.

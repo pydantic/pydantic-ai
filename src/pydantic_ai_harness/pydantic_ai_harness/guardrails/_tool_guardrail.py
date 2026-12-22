@@ -31,6 +31,7 @@ from dataclasses import KW_ONLY, dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, TypeGuard, assert_never, cast
 
+from pydantic_ai import ToolDenied
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
@@ -416,7 +417,7 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
                     message=message,
                     tool_name=call.tool_name,
                 )
-                raise SkipToolExecution(message)
+                raise SkipToolExecution(ToolDenied(message))
             case 'retry':
                 raise _verdict_retry(verdict.message or _DEFAULT_RETRY_MESSAGE)
             case 'approve':

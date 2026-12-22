@@ -474,9 +474,10 @@ def _reserve_inner_call(ctx: RunContext[Any], call: ToolCallPart) -> ToolCallRes
     """Check `tool_calls_limit` for the gated call `call` before it runs, and reserve it until it's counted.
 
     The gated call and the gate call each count once they succeed, as `run_code` and the calls its code makes do.
-    The gate call is already reserved with the rest of its batch, so the check adds the gated call to every call
-    that's counted or reserved against the run's usage. The reservation keeps gate calls started together, and runs
-    sharing the usage, from all passing it, without changing the usage the run reports.
+    The batch's check counted both, so a batch that can't run them is refused before any of its calls runs, but only
+    the gate call is reserved with the rest of its batch. So the check adds the gated call to every call that's
+    counted or reserved against the run's usage, which runs sharing it can have added to since. The reservation keeps
+    those runs from all passing it, without changing the usage the run reports.
 
     Raises:
         UsageLimitExceeded: the gated call would exceed `tool_calls_limit`.
