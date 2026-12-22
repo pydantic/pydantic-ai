@@ -201,8 +201,12 @@ _separate_usage: dict[int, list[RunUsage]] = {}
 
 
 def _live_usage(usage: RunUsage) -> RunUsage:
-    """`usage` with what the delegations still running under it have counted separately so far, at any depth."""
-    total = usage
+    """`usage` with what's in flight against it, at any depth.
+
+    That's the requests runs sharing it have reserved but not yet counted, and what the delegations still running
+    under it have counted separately so far, with the requests reserved against those.
+    """
+    total = usage + RunUsage(requests=reserved_requests(usage))
     for separate in _separate_usage.get(id(usage), ()):
         total = total + _live_usage(separate)
     return total
@@ -216,7 +220,9 @@ class _ParentLimits(AbstractCapability[Any]):
     """Stops a delegate that counts its usage separately once a run above it is out of budget.
 
     Before each of the delegate's requests, each limit is checked against the usage of the run it belongs to with
-    what every delegation still running under that run has spent so far, concurrent siblings included.
+    what every delegation still running under that run has spent so far, concurrent siblings included, and the
+    requests they have in flight. A run reserves its request before this hook runs, so siblings checking at once
+    each see the others' requests, and none of them gets past a limit the others have reached.
     """
 
     _telemetry_internal = True
@@ -231,9 +237,12 @@ class _ParentLimits(AbstractCapability[Any]):
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
+        # This delegate's own request is reserved already, when its limits have a `request_limit`: it's the one
+        # being checked, so it doesn't count as in flight.
+        own = RunUsage(requests=1 if ctx.usage_limits is not None and ctx.usage_limits.request_limit else 0)
         for usage, limits in self.limits:
             try:
-                limits.check_before_request(_live_usage(usage))
+                limits.check_before_request(_live_usage(usage) - own)
             except UsageLimitExceeded as exc:
                 raise _ParentUsageLimitExceeded(str(exc)) from None
         return request_context

@@ -199,13 +199,23 @@ async def test_temporal_delegate_with_its_own_model_does_not_read_the_parent_mod
     assert result == 'worker'
 
 
-def _endless_worker(name: str) -> Agent[None, str]:
-    """An agent whose model calls a tool on every request, so only a usage limit stops it."""
+def _endless_worker(name: str, *, sent: list[str] | None = None) -> Agent[None, str]:
+    """An agent whose model calls a tool on every request, so only a usage limit stops it.
+
+    With `sent`, its model awaits before it answers, so parallel runs have requests in flight at once, and records
+    each request it's sent there.
+    """
 
     def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[ToolCallPart('noop', {})])
 
-    worker = Agent(FunctionModel(worker_fn), name=name)
+    async def awaiting_worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert sent is not None
+        sent.append(name)
+        await asyncio.sleep(0)
+        return worker_fn(messages, info)
+
+    worker = Agent(FunctionModel(worker_fn if sent is None else awaiting_worker_fn), name=name)
 
     @worker.tool_plain
     def noop() -> str:
@@ -963,6 +973,28 @@ class TestRunControls:
         # Reaching the parent's limit stops the whole tree, unlike a child reaching its own budget.
         with pytest.raises(UsageLimitExceeded, match='request_limit of 6'):
             await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=6))
+        assert usage.requests == 6
+
+    async def test_parallel_children_count_each_others_requests_in_flight(self) -> None:
+        # With a model that awaits, both children have a request in flight when the other checks the parent's limit,
+        # so each counts the other's: together they send the five requests the parent's limit leaves, not six.
+        sent: list[str] = []
+        worker_a, worker_b = _endless_worker('a', sent=sent), _endless_worker('b', sent=sent)
+        parent: Agent[object, str] = Agent(
+            _delegate_in_parallel('a', 'b'),
+            capabilities=[
+                SubAgents(
+                    agents=[
+                        SubAgent(worker_a, usage_limits=UsageLimits(request_limit=50)),
+                        SubAgent(worker_b, usage_limits=UsageLimits(request_limit=50)),
+                    ]
+                )
+            ],
+        )
+        usage = RunUsage()
+        with pytest.raises(UsageLimitExceeded, match='request_limit of 6'):
+            await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=6))
+        assert len(sent) == 5
         assert usage.requests == 6
 
     async def test_nested_child_with_own_budget_stops_at_the_top_level_limit(self) -> None:
