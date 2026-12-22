@@ -399,7 +399,11 @@ class RunContext(Generic[RunContextAgentDepsT]):
     with, for the whole session (realtime settings are fixed at connect time).
     """
     network: Network = field(default_factory=Network)
-    """The run's [`Network`][pydantic_ai.network.Network]: where its requests go, as configured by its capabilities."""
+    """The run's [`Network`][pydantic_ai.network.Network]: where its requests go, as configured by its capabilities.
+
+    Set once the run's capabilities are resolved: a capability's `for_run` still sees the default `Network()`,
+    while toolsets' `for_run` and run hooks see the configured route.
+    """
     model_request_parameters: ModelRequestParameters | None = field(default=None, repr=False)
     """The parameters of the model request in progress, read-only. Set only while
     [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] runs for a request step, and

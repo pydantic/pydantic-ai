@@ -526,6 +526,19 @@ def _restore_network(
     carried = ctx.__dict__.pop('_egress_fingerprint', None)
     network = Network() if agent is None else agent.root_capability._configure_network(ctx, Network())  # pyright: ignore[reportPrivateUsage]
     if (egress_fingerprint(network.proxy) if network.proxy is not None else None) != carried:
+        if agent is None:
+            raise UserError(
+                f'Under {engine_spec.engine_name}, a durable {engine_spec.durable_unit_noun} that ran under `Egress` '
+                "cannot rebuild its egress proxy without an `agent`: attach the worker's agent when restoring the "
+                'run context.'
+            )
+        if carried is None:
+            raise UserError(
+                f"This worker's agent configures `Egress`, but the {engine_spec.engine_name} "
+                f'{engine_spec.durable_unit_noun} carried no egress fingerprint: either the run started without '
+                '`Egress`, or a custom `DurableRunContext.serialize_run_context` omitted the base fields (call '
+                '`super().serialize_run_context(ctx)`).'
+            )
         raise UserError(
             f'Under {engine_spec.engine_name}, `Egress` comes from the capabilities the agent is built with, because '
             f'each durable {engine_spec.durable_unit_noun} rebuilds it from them. This run used a different egress '

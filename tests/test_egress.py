@@ -855,10 +855,12 @@ class TestDurableEgress:
         for worker in (
             Agent(TestModel()),
             Agent(TestModel(), capabilities=[Egress('http://proxy-b.internal:3128')]),
-            None,
         ):
             with pytest.raises(UserError, match='Under Temporal, `Egress` comes from the capabilities'):
                 DurableRunContext.restore(dict(serialized), deps=None, agent=worker, engine_spec=self.spec)
+
+        with pytest.raises(UserError, match='cannot rebuild its egress proxy without an `agent`'):
+            DurableRunContext.restore(dict(serialized), deps=None, agent=None, engine_spec=self.spec)
 
     async def test_a_worker_with_the_same_proxy_runs_every_unit_and_the_payload_holds_no_credentials(self) -> None:
         """The unit carries a digest, not the proxy: the login, password and header value stay out of its payload."""
@@ -934,7 +936,7 @@ class TestDurableEgress:
     async def test_a_worker_with_egress_refuses_a_run_that_had_none(self) -> None:
         serialized = await self.serialized(Agent(TestModel()))
         worker = Agent(TestModel(), capabilities=[Egress('http://proxy-a.internal:3128')])
-        with pytest.raises(UserError, match='Under Temporal, `Egress` comes from the capabilities'):
+        with pytest.raises(UserError, match='carried no egress fingerprint'):
             DurableRunContext.restore(serialized, deps=None, agent=worker, engine_spec=self.spec)
 
     async def test_an_egress_a_capability_function_returns_refuses_the_unit(self) -> None:
