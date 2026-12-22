@@ -1640,10 +1640,11 @@ class TestDeferredLoading:
             asked_before_first_request.extend(asked)
             return ModelResponse(parts=[TextPart('done')])
 
-        creation = CapabilityCreation[Any](
+        creation = CapabilityCreation[None](
             directory=tmp_path / 'store', defer_loading=defer_loading, description='Author capabilities.'
         )
-        await Agent(FunctionModel(respond), capabilities=[LocalWorkspace(tmp_path), creation]).run('go')
+        agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[LocalWorkspace(tmp_path), creation])
+        await agent.run('go')
 
         patch = 'pydantic_ai_harness:capability_creation_check_on_activate'
         assert asked_before_first_request.count(patch) == asked.count(patch) == (1 if defer_loading else 0)
