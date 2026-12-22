@@ -16,7 +16,7 @@ import pytest
 
 from pydantic_ai import Agent, CallToolsNode, ModelRequestNode, RunContext
 from pydantic_ai.agent import AgentRun
-from pydantic_ai.capabilities import AbstractCapability, Capability
+from pydantic_ai.capabilities import AbstractCapability, Capability, SelectModel
 from pydantic_ai.exceptions import CallDeferred, UserError
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
@@ -30,7 +30,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
     sanitize_messages,
 )
-from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models import ModelRequestContext, ModelSelectionContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
 from pydantic_graph import End
@@ -481,6 +481,44 @@ async def test_an_unload_and_load_before_a_boundary_cancel_out() -> None:
 
     assert _records(run.all_messages()) == [CapabilityLoadDeltaPart(loaded=['guard'])]
     assert guard.seen == ['c1']
+
+
+@pytest.mark.parametrize('unload', [True, False], ids=['unload-while-load-recorded', 'load-while-unload-recorded'])
+async def test_a_change_while_the_step_records_the_opposite_one_is_queued(unload: bool) -> None:
+    """A change the application makes after the step took its opposite change, but before recording it, is queued.
+
+    The model selector runs in between, and makes the change from another thread, as an application thread would.
+    """
+    guard = _guard()
+    holder: dict[str, AgentRun[None, str]] = {}
+    queued: list[bool] = []
+    model = Model([[_call('work', 'c1')]])
+    function_model = FunctionModel(model)
+
+    def select(ctx: ModelSelectionContext[None]) -> FunctionModel:
+        if ctx.run_step == 2:
+            change = holder['run'].unload_capability if unload else holder['run'].load_capability
+            queued.append(_in_thread(lambda: change('guard')))
+        return function_model
+
+    async with _agent(model, guard, SelectModel(select)).iter('Hello') as run:
+        holder['run'] = run
+        if not unload:
+            assert run.load_capability('guard') is True
+        node = run.next_node
+        while not isinstance(node, CallToolsNode):
+            assert not isinstance(node, End)
+            node = await run.next(node)
+        node = await run.next(node)
+        assert isinstance(node, ModelRequestNode)
+        # Taken as the second request is prepared, before the model selector runs.
+        assert (run.load_capability('guard') if unload else run.unload_capability('guard')) is True
+        async for _ in run:
+            pass
+
+    assert queued == [True]
+    loaded = [record.loaded == ['guard'] for record in _records(run.all_messages())]
+    assert loaded == ([True, False] if unload else [True, False, True])
 
 
 async def test_a_host_only_capability_is_loaded_and_unloaded_by_the_application_but_not_by_the_model() -> None:
