@@ -1181,13 +1181,13 @@ class TestAdvisor:
         assert isinstance(merged, Advisor)
         per_run = await merged.for_run(RunContext(deps=None, model=TestModel(), usage=RunUsage()))
 
-        for advisor in (merged, per_run):
-            assert (advisor.id, advisor.description, advisor.defer_loading, advisor.max_uses) == (
-                'advisor',
-                'Ask the senior engineer.',
-                True,
-                2,
-            )
+        assert per_run is merged
+        assert (merged.id, merged.description, merged.defer_loading, merged.max_uses) == (
+            'advisor',
+            'Ask the senior engineer.',
+            True,
+            2,
+        )
 
     def test_rejects_invalid_options(self) -> None:
         model = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('done')]))
