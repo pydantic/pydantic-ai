@@ -190,8 +190,28 @@ CONCURRENT_UNITS = 'DurableEngineSuite.concurrent_units'
 _CONCURRENT_CALLS = ('first', 'second')
 _second_unit_started = threading.Event()
 """Set when the second call's unit runs, which the first call's first unit waits for when it runs."""
-_first_unit_returned: list[anyio.Event] = []
-"""Set once the first call's first unit returned, which the second call waits for, for at most half a second."""
+_first_unit_returned: anyio.lowlevel.RunVar[tuple[object, anyio.Event]] = anyio.lowlevel.RunVar('_first_unit_returned')
+"""Set once the first call's first unit returned, which the second call waits for, for at most half a second.
+
+One per event loop, on any backend: an engine may run the agent on a new loop each time it replays the run, as Durable
+Task does on each orchestration turn, and an event can't be awaited on a loop other than the one it was first awaited
+on. Each is held with the `_first_unit_reset` it was made after, so a loop that outlives a reset, such as an engine's
+worker loop, makes a new one rather than reuse an event a run before the reset already set.
+"""
+_first_unit_reset: list[object] = [object()]
+"""A new object at each of the cell's resets, before its run and before its recovery."""
+
+
+def _first_unit_event() -> anyio.Event:
+    """The current loop's `_first_unit_returned` event since the latest reset."""
+    reset = _first_unit_reset[0]
+    held = _first_unit_returned.get(None)
+    if held is None or held[0] is not reset:
+        held = (reset, anyio.Event())
+        _first_unit_returned.set(held)
+    return held[1]
+
+
 _swapped: list[str] = []
 """Each unit that returned another unit's recorded result."""
 
@@ -225,15 +245,14 @@ class _EchoAfterToolCall(AbstractCapability[None]):
         args: ValidatedToolArgs,
         result: Any,
     ) -> Any:
-        if not _first_unit_returned:
-            _first_unit_returned.append(anyio.Event())
+        first_unit_returned = _first_unit_event()
         if call.tool_name == _CONCURRENT_CALLS[0]:
             await self._check_echo(f'{call.tool_name}:1')
-            _first_unit_returned[0].set()
+            first_unit_returned.set()
             await self._check_echo(f'{call.tool_name}:2')
         else:
             with anyio.move_on_after(0.5):
-                await _first_unit_returned[0].wait()
+                await first_unit_returned.wait()
             # Lets the first call start its second unit first, once its first returned.
             for _ in range(20):
                 await anyio.lowlevel.checkpoint()
@@ -301,8 +320,9 @@ class DurableEngineSuite:
       leaves that one unit failed, with no result recorded for it. The units recorded before it are unaffected, so
       recovering the record records the same units, fails the same unit and refuses again, without a counted
       request.
-    - `broken`: some check above fails with a message, or the run raises an error, that matches `match`. Once the
-      bug is fixed it no longer does, and the cell fails, saying to update it.
+    - `broken`: some check above fails with a message, or the run raises an error, that matches `match`, and every
+      other check passes: a failure `match` doesn't explain fails the cell, naming it. Once the bug is fixed nothing
+      matches, and the cell fails, saying to update it.
 
     A `restart` [`Recovery`][pydantic_ai.durable_exec.conformance.Recovery] makes the cells that check recovery
     equality limited: a recovery makes each counted request exactly once more, returns the same output, and observes
@@ -420,10 +440,10 @@ class DurableEngineSuite:
             pytest.skip(f'{engine.name} sets `steps_identified_by_start_order`')
         _swapped.clear()
         _second_unit_started.clear()
-        _first_unit_returned.clear()
+        _first_unit_reset[0] = object()
         run = await engine.run(_concurrent_calls_agent(durability), PROMPT)
         breaks = [] if run.output == ANSWER else [f'the run returned {_describe(run.output)}, not {ANSWER!r}']
-        _first_unit_returned.clear()
+        _first_unit_reset[0] = object()
         recovered = await engine.recover(run)
         if recovered.output != run.output:
             breaks.append(f'recovery returned {_describe(recovered.output)}, not {_describe(run.output)}')
@@ -596,9 +616,11 @@ class DurableEngineSuite:
             assert breaks[1:] == [], f'{where} is refused, but not before it records anything: ' + '; '.join(breaks[1:])
         else:
             assert cell.match is not None
-            assert any(re.search(cell.match, line) for line in breaks), (
+            unexplained = [line for line in breaks if re.search(cell.match, line) is None]
+            assert len(unexplained) < len(breaks), (
                 f'{where} no longer shows {cell.match!r}: update its cell ({"; ".join(breaks) or "it now passes"})'
             )
+            assert not unexplained, f'{where} breaks beyond {cell.match!r}: ' + '; '.join(unexplained)
 
 
 _REQUIRE_EXTRAS_VARIABLE = 'PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS'

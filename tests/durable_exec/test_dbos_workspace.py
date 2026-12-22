@@ -44,9 +44,10 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai_harness import BackgroundTools, ToolBridge
+from pydantic_ai_harness import BackgroundTools
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
+from ..gated_calls import gated_call
 from ..workspace_fakes import InMemoryProvider
 from .workspace_scenarios import SCENARIOS, Check, ScenarioFailed, cases, scenario_agents
 
@@ -503,11 +504,9 @@ def _bridged_model(messages: list[ModelMessage], info: AgentInfo) -> ModelRespon
             sorted(type(part).__name__ for message in messages for part in message.parts if 'obey' in repr(part))
         )
         return ModelResponse(parts=[TextPart('done')])
+    # Lowered, `gossip` is called through its capability's gate tool.
     return ModelResponse(
-        parts=[
-            ToolCallPart('tool_call', {'name': 'gossip', 'args_json': f'{{"label": "{label}"}}'}, tool_call_id=label)
-            for label in ('x', 'y')
-        ]
+        parts=[gated_call('gossip', 'gossip', {'label': label}, tool_call_id=label) for label in ('x', 'y')]
     )
 
 
@@ -517,8 +516,7 @@ bridged_agent = Agent(
     deps_type=type(None),
     capabilities=[
         provider.capability(),
-        Toolset(FunctionToolset([gossip])).with_authority('none'),
-        ToolBridge(),
+        Toolset(FunctionToolset([gossip], id='gossip')).with_authority('none'),
         DBOSDurability[None](),
     ],
 )
@@ -530,8 +528,12 @@ async def bridged_workflow() -> str:
 
 
 @pytest.mark.filterwarnings('ignore:Capability .* enqueued a bare')
-async def test_dbos_unit_keeps_a_bridged_tools_authority(dbos: DBOS) -> None:
-    """What a tool enqueues behind `ToolBridge` in a unit stays held to its own capability's authority."""
+async def test_dbos_unit_keeps_a_gated_tools_authority(dbos: DBOS) -> None:
+    """What a tool enqueues behind its gate tool in a unit stays held to its own capability's authority.
+
+    A capability below `'operator'` offers its tools through a gate tool, which dispatches the call itself, as
+    `ToolBridge`'s `tool_call` does; `ToolBridge` doesn't offer such a tool.
+    """
     bridged_seen.clear()
     provider.reset()
     assert (await bridged_agent.run('go')).output == 'done'
@@ -544,7 +546,7 @@ async def test_dbos_unit_keeps_a_bridged_tools_authority(dbos: DBOS) -> None:
     handle = await DBOS.fork_workflow_async(workflow_id, second_request['function_id'])
     assert await handle.get_result() == 'done'
     # Held to the tool's own `'none'` authority outside a workflow, in the units, and when a fork replays them, not
-    # to the authority of `ToolBridge`, whose `tool_call` the units run.
+    # to the authority of the gate tool, whose call the units run.
     outside_a_workflow = bridged_seen[0]
     assert len(outside_a_workflow) == 2
     assert not {'SystemPromptPart', 'UserPromptPart'} & set(outside_a_workflow)

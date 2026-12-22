@@ -59,6 +59,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
+    OperatorText,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]
     SystemPromptPart,
@@ -67,7 +68,9 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    UserSource,
     VideoUrl,
+    _CapabilityInstructionPart,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -80,7 +83,7 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
-from . import cassette_hooks, cost_guards, gc_isolation, span_schema
+from . import cassette_hooks, cost_guards, gc_isolation, io_reinit_probe, span_schema
 from ._inline_snapshot import Builder, Custom, customize
 from ._ports import reserve_loopback_port
 from ._timeouts import READINESS_WAIT_TIMEOUT
@@ -142,6 +145,7 @@ __all__ = (
     'remove_schema_descriptions',
     'message',
     'message_part',
+    'lowered_system_prompt',
 )
 
 pydantic_ai.models.ALLOW_MODEL_REQUESTS = False
@@ -167,6 +171,7 @@ def pytest_configure(config: pytest.Config) -> None:
     config.pluginmanager.register(cost_guards, cost_guards.PLUGIN_NAME)
     config.pluginmanager.register(gc_isolation, gc_isolation.PLUGIN_NAME)
     config.pluginmanager.register(span_schema, span_schema.PLUGIN_NAME)
+    config.pluginmanager.register(io_reinit_probe, io_reinit_probe.PLUGIN_NAME)
     config.addinivalue_line(
         'markers',
         'moves_cache_prefix(reason): recorded conversation deliberately moves the cache prefix; reason required',
@@ -1925,6 +1930,11 @@ def deepgram_api_key() -> str:
 
 
 @pytest.fixture(scope='session')
+def fishaudio_api_key() -> str:
+    return os.getenv('FISH_API_KEY', 'mock-api-key')
+
+
+@pytest.fixture(scope='session')
 def tavily_api_key() -> str:
     return os.getenv('TAVILY_API_KEY', 'mock-api-key')
 
@@ -2283,6 +2293,13 @@ def message_part(
     part = msg.parts[part_index]
     assert isinstance(part, part_type)
     return part
+
+
+def lowered_system_prompt(text: str) -> _CapabilityInstructionPart:
+    """What `sanitize_messages` makes of a client's system prompt at its default ceiling: the text as framed user-level data."""
+    return _CapabilityInstructionPart(
+        content=OperatorText(text), source=UserSource(), timestamp=IsDatetime(), record_id=IsStr()
+    )
 
 
 def conversation_view(messages: Sequence[ModelMessage]) -> list[str]:

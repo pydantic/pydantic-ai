@@ -13,8 +13,6 @@ and read-only glob patterns.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/file_system/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: FileSystem: file tools bounded by one directory
@@ -91,7 +89,7 @@ where it can't run commands, they walk its files instead, as `find_files` and
 |---|---|
 | `read_file` | Read a text file with line numbers and a content hash. `offset` (the 1-indexed line to start from) and `limit` page through it, up to `max_read_lines` lines and `max_read_chars` characters per call, and the continuation hint names the next line to read. Images, PDFs, and videos up to `max_media_bytes` (5 MB by default) are returned as files (see [Security model](#security-model)); other binary files are described. A file over 64 MiB is described by its size, not read. A line longer than `max_line_chars` is cut ([Long lines and match counts](#long-lines-and-match-counts)). |
 | `write_file` | Create or overwrite a file. Optional `expected_hash` rejects stale writes (optimistic concurrency). |
-| `edit_file` | Exact-string replacement: one `old_text`/`new_text` pair, or a `replacements` batch applied in order. Each `old_text` must match exactly once; a batch is checked in memory and written only if every replacement matches. Optional `expected_hash`. |
+| `edit_file` | Exact-string replacement: one `old_text`/`new_text` pair, or a `replacements` batch applied in order. Each `old_text` must match exactly once; a batch is checked in memory and written only if every replacement matches. Optional `expected_hash`. Refuses a file over 64 MiB. |
 | `list_directory` | List a directory's entries with type indicators and sizes. |
 | `search_files` | Regex search over file contents, optionally narrowed by an `include_glob`; skips files over 10 MiB or unreadable files and reports skipped paths. Starts with a count of matching lines and files. |
 | `find_files` | Glob search over file names (e.g. `*.py`, `**/*.json`). The pattern is relative to `path`; absolute patterns are rejected. |
@@ -320,6 +318,8 @@ lands, without parsing tool arguments:
   what it is without a listener for readable targets. For a target the
   workspace cannot read, an approved write has no content guard; passing
   `expected_hash` instead refuses the write before announcement.
+  A `write_file` target over 64 MiB is treated the same way: it is announced
+  without its content and written with no content guard.
 - **Cancel or raise**: a listener that calls `cancel(reason)` stops the change
   before it touches the disk, and the model gets the reason as the tool result.
   A listener that raises instead aborts the run, as any raising event listener
@@ -439,7 +439,8 @@ applies the same rule to absolute symlink targets.
   described by size, media type, and their first 64 bytes in hex.
 - **Optimistic concurrency.** `write_file`/`edit_file` accept an
   `expected_hash` so an agent operating on a stale read is told to re-read
-  rather than overwriting newer content.
+  rather than overwriting newer content. No tool reports a hash for a file over
+  64 MiB, so an `expected_hash` for one is refused.
 - **Ordered changes.** `write_file`, `edit_file` and `create_directory` are
   [sequential tools](../tools-advanced.md#parallel-tool-calls-concurrency): when a
   model sends several tool calls in one response, each change runs after the calls
@@ -452,8 +453,9 @@ applies the same rule to absolute symlink targets.
 - **Write targets.** `write_file` won't overwrite a directory. A FIFO, socket,
   or device is refused as not a regular file.
 - **Bounded reads.** `read_file` and `file_info` read a file whole, for its line
-  count and hash, so a file over 64 MiB is described by its size instead. A workspace that
-  doesn't report sizes still reads such a file before describing it.
+  count and hash, so a file over 64 MiB is described by its size instead.
+  `edit_file` refuses such a file, and `write_file` replaces it without reading
+  it. A workspace that doesn't report sizes still reads such a file.
 
 ### Custom storage
 

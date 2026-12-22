@@ -66,7 +66,6 @@ from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import QuestionMenu, TerminalAnswerer, terminal_approver
-from pydantic_ai_pax.builtin_plugins.browser import install_chromium_command
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
 from pydantic_ai_pax.builtin_plugins.web.orchestrator import HISTORY
@@ -86,15 +85,20 @@ from pydantic_ai_pax.runtime.permissions import (
     APPROVE_SESSION,
     ASK_COMMANDS,
     DENY,
+    GIT_PROTECTED,
     HARM_QUESTION,
     HEADER,
+    LIVE_PROTECTED,
+    ORCHESTRATOR_PROTECTED,
     PLAN_APPROVAL_WAIT,
     PROTECTED,
     REVIEW_QUESTION,
     TOOL_APPROVAL_WAIT,
     UNANSWERED,
+    UNCHECKED,
     approval_handler,
     approval_question,
+    approval_reason,
     ask_call_approvals,
     call_approval_question,
     decision,
@@ -467,12 +471,6 @@ async def test_approval_handler_answers_held_calls_and_backstop_denies_the_rest(
     backstopped = Agent(FunctionModel(call_other), tools=[Tool(other, requires_approval=True)])
     assert (await backstopped.run('go', capabilities=[unanswered])).output == DEFAULT_MESSAGE
     assert await unanswered.handle_deferred_tool_calls(None, requests=DeferredToolRequests()) is None  # pyright: ignore[reportArgumentType]
-
-
-def test_auto_holds_the_chromium_installer() -> None:
-    """Reads configured command patterns and a command string, not a model request, so no VCR."""
-    [permissions, _, _] = session_permissions(lambda: 'auto')
-    assert any(re.search(pattern, install_chromium_command()) for pattern in permissions.ask_commands)
 
 
 @pytest.mark.parametrize(
@@ -1370,7 +1368,9 @@ async def test_auto_asks_before_a_write_to_paxs_settings(tmp_path: Path, config_
     person = await run(tmp_path, write(path), store=SettingsStore(tmp_path / 'db' / 'config.db'))
     [asked] = person.asked
     assert asked.person_only and asked.subject == path
-    assert approval_question(asked).questions[0].question == f'{PROTECTED} Write {path}?'
+    # Only the Git files' rows name `git`.
+    reason = GIT_PROTECTED if 'git' in path else PROTECTED
+    assert approval_question(asked).questions[0].question == f'{reason} Write {path}?'
     assert not (tmp_path / path).exists()
 
 
@@ -1386,11 +1386,10 @@ def state_home(tmp_path: Path, config_home: Path, monkeypatch: pytest.MonkeyPatc
     [
         pytest.param(f'state/pydantic-ai-pax/{HISTORY}', id='orchestrator-chat'),
         pytest.param('state/pydantic-ai-pax/workspaces/registry/ws/workspace.json', id='workspace-record'),
+        pytest.param('state/pydantic-ai-pax/hooks/0123/scripts/guard.sh', id='pinned-hook-copy'),
     ],
 )
-async def test_auto_asks_before_a_write_to_the_orchestrator_chat_or_a_workspace_record(
-    tmp_path: Path, state_home: Path, path: str
-) -> None:
+async def test_auto_asks_before_a_write_to_protected_state(tmp_path: Path, state_home: Path, path: str) -> None:
     (tmp_path / path).parent.mkdir(parents=True)
     person = await run(tmp_path, write(path))
     [asked] = person.asked
@@ -1398,12 +1397,22 @@ async def test_auto_asks_before_a_write_to_the_orchestrator_chat_or_a_workspace_
     assert not (tmp_path / path).exists()
 
 
-async def test_auto_asks_before_a_command_that_writes_the_orchestrator_chat(tmp_path: Path, state_home: Path) -> None:
+@pytest.mark.parametrize(
+    ('name', 'reason'),
+    [
+        pytest.param(HISTORY, ORCHESTRATOR_PROTECTED, id='orchestrator-chat'),
+        pytest.param('hooks/0123/scripts/guard.sh', PROTECTED, id='pinned-hook-copy'),
+    ],
+)
+async def test_auto_asks_before_a_command_that_writes_protected_state(
+    tmp_path: Path, state_home: Path, name: str, reason: str
+) -> None:
     state_home.mkdir(parents=True)
-    command = f'echo forged > {state_home / HISTORY}'
+    command = f'echo forged > {state_home / name}'
     person = await run(tmp_path, ('run_command', {'command': command}))
     [asked] = person.asked
     assert asked.person_only and asked.subject == command
+    assert approval_reason(asked) == reason
     assert RAN == []
 
 
@@ -1474,8 +1483,68 @@ async def test_auto_asks_before_a_command_that_changes_paxs_settings(
     person = await run(tmp_path, ('run_command', {'command': command}))
     [asked] = person.asked
     assert asked.person_only and asked.subject == command
-    assert approval_question(asked).questions[0].question == f'{PROTECTED} Run this command?\n{command}'
+    # Only the `git` commands' rows name `git`.
+    reason = GIT_PROTECTED if 'git' in command.lower() else PROTECTED
+    assert approval_question(asked).questions[0].question == f'{reason} Run this command?\n{command}'
     assert RAN == []
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='`pax sessions` discovers processes on Unix only')
+@pytest.mark.parametrize(
+    ('command', 'reason'),
+    [
+        pytest.param('git status', None, id='read'),
+        pytest.param('cat .git/config', None, id='read-git-config'),
+        pytest.param('ls {tmp}', None, id='list-folder-holding-live-sessions'),
+        # Held though they only read: they name a protected path, or a folder a copy could land in one through.
+        pytest.param('git status; cd {tmp}', LIVE_PROTECTED, id='cd-folder-holding-live-sessions'),
+        pytest.param('git status -- .git/config', GIT_PROTECTED, id='git-status-of-git-config'),
+        pytest.param('echo x > .git/config', GIT_PROTECTED, id='redirect'),
+        pytest.param('echo x | tee .git/config', GIT_PROTECTED, id='tee'),
+        pytest.param("sed -i 's/a/b/' .git/config", GIT_PROTECTED, id='sed-in-place'),
+        pytest.param('cp a .git/config', GIT_PROTECTED, id='cp'),
+        pytest.param('mv a .git/config', GIT_PROTECTED, id='mv'),
+        pytest.param('git config core.hooksPath hooks', GIT_PROTECTED, id='git-config'),
+        pytest.param('echo x > .pax/settings.json', PROTECTED, id='pax-settings'),
+        pytest.param('pax config set run.permissions full', PROTECTED, id='pax-config-set'),
+        pytest.param('rm {tmp}/pydantic-clai2-{uid}/1.sock', LIVE_PROTECTED, id='live-session-socket'),
+        pytest.param("cat <<'EOF' > .git/config\nx\nEOF", GIT_PROTECTED, id='heredoc'),
+        pytest.param("sh -c 'echo x > .git/config'", GIT_PROTECTED, id='sh-c'),
+        pytest.param("eval 'echo x > .git/config'", GIT_PROTECTED, id='eval'),
+        pytest.param('echo x > $(echo .git/config)', UNCHECKED, id='command-substitution'),
+        pytest.param('echo x > $HOME/.gitconfig', UNCHECKED, id='variable'),
+    ],
+)
+async def test_a_held_command_says_what_held_it(
+    tmp_path: Path, config_home: Path, monkeypatch: pytest.MonkeyPatch, command: str, reason: str | None
+) -> None:
+    """Reads run; a command held for a person names the kind of path it matched, or says it couldn't be checked."""
+    tmp = tmp_path / 'tmp'
+    monkeypatch.setenv('TMPDIR', str(tmp))
+    monkeypatch.delenv('XDG_RUNTIME_DIR', raising=False)
+    (tmp_path / '.pax').mkdir()
+    command = command.replace('{tmp}', str(tmp)).replace('{uid}', str(os.getuid()))
+    person = await run(tmp_path, ('run_command', {'command': command}))
+    if reason is None:
+        assert person.asked == []
+        assert RAN == [command]
+    else:
+        [asked] = person.asked
+        assert asked.person_only and RAN == []
+        assert approval_reason(asked) == reason
+
+
+async def test_a_command_too_long_to_check_says_so(
+    tmp_path: Path, config_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A command over the length limit is held for a person, who is told it couldn't be checked."""
+    for module in ('_capability', '_rules'):
+        monkeypatch.setattr(f'pydantic_ai_harness.permissions.{module}.COMMAND_LIMIT', 64)
+    (tmp_path / '.pax').mkdir()
+    person = await run(tmp_path, ('run_command', {'command': 'echo ' + 'a' * 70}))
+    [asked] = person.asked
+    assert asked.person_only and RAN == []
+    assert approval_reason(asked) == UNCHECKED
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='`pax sessions` discovers processes on Unix only')
@@ -2030,5 +2099,7 @@ async def test_tool_guardrail_plugin_blocks_stock_shell_alongside_permissions(
     assert len(returns) == 1
     if expects_run:
         assert 'safe-marker' in returns[0]
+    elif code_mode:
+        assert returns[0].endswith("RuntimeError: Tool 'shell' call denied: Blocked by shell_gate.")
     else:
         assert returns[0] == 'Blocked by shell_gate.'

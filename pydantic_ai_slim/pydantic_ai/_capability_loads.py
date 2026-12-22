@@ -40,10 +40,11 @@ from pydantic_ai.messages import (
     ModelResponse,
     ModelResponsePart,
     ToolAvailabilityDeltaPart,
+    _names_client_tools,  # pyright: ignore[reportPrivateUsage]
     post_compaction_window,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai.toolsets._tool_search import discovered_tool_names_in_order, parse_discovered_tools
+from pydantic_ai.toolsets._tool_search import discovered_tool_names_in_order, parse_discovered_tools, removed_tool_names
 
 
 @dataclass(frozen=True)
@@ -199,25 +200,61 @@ def _load_reveals(messages: Sequence[ModelMessage]) -> set[str]:
     return {name for load in _loads(messages).values() for name in load.tools or ()}
 
 
+def _revealed_in_window(messages: Sequence[ModelMessage]) -> set[str]:
+    """The tools a reveal in *messages*' post-compaction window names, which ends an earlier removal of them.
+
+    A reveal in a message `sanitize_messages` marked as the client's doesn't count, as in `removed_tool_names`.
+    """
+    return {
+        name
+        for message in post_compaction_window(messages)
+        if not _names_client_tools(message)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+        for name in part.tools_added
+    }
+
+
+def _reveal_again(original: Sequence[ModelMessage], lost: list[str]) -> ToolAvailabilityDeltaPart:
+    """A reveal of the *lost* tools, keeping which of them *original*'s reveals recorded as `'private'`."""
+    private = {
+        name
+        for message in post_compaction_window(original)
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+        for name in part._private_tools  # pyright: ignore[reportPrivateUsage]
+    }
+    return ToolAvailabilityDeltaPart(tools_added=lost, _private_tools=[name for name in lost if name in private])
+
+
 def keep_tool_discoveries(
     original: Sequence[ModelMessage], compacted: list[ModelMessage], *, index: int
 ) -> list[ModelMessage]:
-    """Record again at *index* each tool discovery *compacted* lost from *original*, as a `ToolAvailabilityDeltaPart`.
+    """Record again at *index* each tool discovery and removal *compacted* lost from *original*.
 
     A discovery is lost when *original*'s post-compaction window records it and *compacted*'s doesn't, whether
     it was a local `search_tools` exchange, a provider's native search result or a tool's `ToolReturn(tools=...)`.
     The reveal names the lost tools in the order they were discovered. A tool a capability load revealed is left
-    to that load: it is recorded with it, or unloaded with it. A no-op when nothing was lost, including on its
-    own result.
+    to that load: it is recorded with it, or unloaded with it. A lost tool an earlier reveal recorded as `'private'`
+    is recorded so again, so no client is sent its name. A removal is lost the same way, as when an unload from code
+    keeps its capability's reveal counted as discovered: it is recorded again in a part after the reveal, so the tool
+    stays withdrawn, unless a reveal *compacted* kept has ended it since. A no-op when nothing was lost, including on
+    its own result.
     """
     # Every reveal counts, a plain tool's cache-safe addition included: each records what the model was shown.
     # Tools the run no longer registers aren't filtered out, as adapters drop names a request doesn't declare.
     after = parse_discovered_tools(compacted)
     by_loads = _load_reveals(original)
     lost = [name for name in discovered_tool_names_in_order(original) if name not in after and name not in by_loads]
-    if not lost:
+    removals = sorted(removed_tool_names(original) - removed_tool_names(compacted) - _revealed_in_window(compacted))
+    parts: list[ModelRequestPart] = [_reveal_again(original, lost)] if lost else []
+    if removals:
+        # A part of its own: a removal and a reveal of the same tool in one part leave it revealed.
+        parts.append(ToolAvailabilityDeltaPart(tools_removed=removals))
+    if not parts:
         return compacted
-    return [*compacted[:index], ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=lost)]), *compacted[index:]]
+    return [*compacted[:index], ModelRequest(parts=parts), *compacted[index:]]
 
 
 def keep_loaded_state(
@@ -428,7 +465,7 @@ def _created_order(part: CapabilityPart) -> tuple[datetime, str]:
     return timestamp, part.record_id
 
 
-def _surviving_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
+def surviving_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
     """The latest part per key of each capability part kind with `compaction_survival`, in the order they were found.
 
     Only the parts in the post-compaction window of *messages* count: one before it is no longer seen by the model.
@@ -467,10 +504,10 @@ def keep_surviving_parts(
     """
     window = post_compaction_window(compacted)
     kept = {part.record_id for message in window for part in message.parts if isinstance(part, CapabilityPart)}
-    newest = {part._compaction_survival_key(): part for part in _surviving_parts([*window, *upcoming])}  # pyright: ignore[reportPrivateUsage]
+    newest = {part._compaction_survival_key(): part for part in surviving_parts([*window, *upcoming])}  # pyright: ignore[reportPrivateUsage]
     dropped = [
         part
-        for part in _surviving_parts(original)
+        for part in surviving_parts(original)
         if part.record_id not in kept
         and not (
             (superseding := newest.get(part._compaction_survival_key())) is not None  # pyright: ignore[reportPrivateUsage]

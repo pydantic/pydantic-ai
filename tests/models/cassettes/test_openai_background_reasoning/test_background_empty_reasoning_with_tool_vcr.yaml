@@ -1,0 +1,942 @@
+version: 1
+interactions:
+- request:
+    method: GET
+    uri: >-
+      https://api.openai.com/v1/responses/resp_06a67cee4c061703006b2972eaf51887d2af7512b1e905caa9?stream=false
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "76"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_06a67cee4c061703006b2972eaf51887d2af7512b1e905caa9
+        object: response
+        created_at: 1797878506
+        status: in_progress
+        access_programs: null
+        background: true
+        completed_at: null
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.2-sol
+        moderation: null
+        output: []
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: auto
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: function
+          description: null
+          name: get_weather
+          output_schema: null
+          parameters:
+            required:
+            - city
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            type: object
+          strict: true
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage: null
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T18:41:49.640447+00:00
+- request:
+    method: GET
+    uri: >-
+      https://api.openai.com/v1/responses/resp_06a67cee4c061703006b2972eaf51887d2af7512b1e905caa9?stream=false
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "45"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_06a67cee4c061703006b2972eaf51887d2af7512b1e905caa9
+        object: response
+        created_at: 1797878506
+        status: in_progress
+        access_programs: null
+        background: true
+        completed_at: null
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.2-sol
+        moderation: null
+        output: []
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: auto
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: function
+          description: null
+          name: get_weather
+          output_schema: null
+          parameters:
+            required:
+            - city
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            type: object
+          strict: true
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage: null
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T18:41:51.864112+00:00
+- request:
+    method: GET
+    uri: >-
+      https://api.openai.com/v1/responses/resp_06a67cee4c061703006b2972eaf51887d2af7512b1e905caa9?stream=false
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "81"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_06a67cee4c061703006b2972eaf51887d2af7512b1e905caa9
+        object: response
+        created_at: 1797878506
+        status: completed
+        access_programs: null
+        background: true
+        billing:
+          payer: developer
+        completed_at: 1797878513
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.2-sol
+        moderation: null
+        output:
+        - id: rs_06a67cee4c061703006b2972ed010487d2a739bf3c71a04267
+          type: reasoning
+          content: []
+          summary: []
+        - id: fc_06a67cee4c061703006b2972ef19e887d28b165d1900a5b9bf
+          type: function_call
+          status: completed
+          arguments: "{\"city\":\"Quito, Ecuador\"}"
+          call_id: call_V5MNQ7oKrQZFHyxNSJ0KdqRd
+          name: get_weather
+        - id: fc_06a67cee4c061703006b2972ef19fc87d29fac44038bbaa342
+          type: function_call
+          status: completed
+          arguments: "{\"city\":\"Bogotá, Colombia\"}"
+          call_id: call_QEFNNRRlt5Nx5ljTXR0gxoEt
+          name: get_weather
+        - id: fc_06a67cee4c061703006b2972ef1a0c87d2881d5d998afdaad4
+          type: function_call
+          status: completed
+          arguments: "{\"city\":\"Paramaribo, Suriname\"}"
+          call_id: call_aR7FwOymeqKG9n8tHfsBM6JN
+          name: get_weather
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: function
+          description: null
+          name: get_weather
+          output_schema: null
+          parameters:
+            required:
+            - city
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            type: object
+          strict: true
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage:
+          input_tokens: 78
+          input_tokens_details:
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 154
+          output_tokens_details:
+            reasoning_tokens: 79
+          total_tokens: 232
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T18:41:54.145471+00:00
+- request:
+    method: GET
+    uri: >-
+      https://api.openai.com/v1/responses/resp_06a67cee4c061703006b2972f2486c87d28c8d647e42d405ea?stream=false
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "42"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_06a67cee4c061703006b2972f2486c87d28c8d647e42d405ea
+        object: response
+        created_at: 1797878514
+        status: in_progress
+        access_programs: null
+        background: true
+        completed_at: null
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.2-sol
+        moderation: null
+        output: []
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_06a67cee4c061703006b2972eaf51887d2af7512b1e905caa9
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: auto
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: function
+          description: null
+          name: get_weather
+          output_schema: null
+          parameters:
+            required:
+            - city
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            type: object
+          strict: true
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage: null
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T18:41:56.973528+00:00
+- request:
+    method: GET
+    uri: >-
+      https://api.openai.com/v1/responses/resp_06a67cee4c061703006b2972f2486c87d28c8d647e42d405ea?stream=false
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "78"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_06a67cee4c061703006b2972f2486c87d28c8d647e42d405ea
+        object: response
+        created_at: 1797878514
+        status: completed
+        access_programs: null
+        background: true
+        billing:
+          payer: developer
+        completed_at: 1797878517
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.2-sol
+        moderation: null
+        output:
+        - id: msg_06a67cee4c061703006b2972f407dc87d2a8c33df41ec2ffd9
+          type: message
+          status: completed
+          content:
+          - type: output_text
+            annotations: []
+            logprobs: []
+            text: |-
+              The three South American national capitals closest to the equator, ranked by absolute latitude, are:
+
+              | Rank | Capital | Latitude | Current weather |
+              |---|---|---:|---|
+              | 1 | Quito, Ecuador | 0.18° S | Sunny |
+              | 2 | Bogotá, Colombia | 4.71° N | Sunny |
+              | 3 | Paramaribo, Suriname | 5.85° N | Sunny |
+
+              I checked all three in parallel.
+          phase: final_answer
+          role: assistant
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_diagnostics:
+          type: cache_hit
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_06a67cee4c061703006b2972eaf51887d2af7512b1e905caa9
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: function
+          description: null
+          name: get_weather
+          output_schema: null
+          parameters:
+            required:
+            - city
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            type: object
+          strict: true
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage:
+          input_tokens: 282
+          input_tokens_details:
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 104
+          output_tokens_details:
+            reasoning_tokens: 0
+          total_tokens: 386
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T18:41:59.247712+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "588"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6.2-sol
+        stream: false
+        background: true
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: system
+          content: Be brief.
+        - role: user
+          content: >-
+            Work out carefully which three South American capitals lie closest to the
+            equator, then call get_weather for each of them in parallel.
+        reasoning:
+          effort: high
+          context: all_turns
+        tool_choice: auto
+        tools:
+        - name: get_weather
+          parameters:
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            required:
+            - city
+            type: object
+          type: function
+          description: null
+          strict: true
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "362"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_06a67cee4c061703006b2972eaf51887d2af7512b1e905caa9
+        object: response
+        created_at: 1797878506
+        status: queued
+        access_programs: null
+        background: true
+        completed_at: null
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.2-sol
+        moderation: null
+        output: []
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: auto
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: function
+          description: null
+          name: get_weather
+          output_schema: null
+          parameters:
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            required:
+            - city
+            type: object
+          strict: true
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage: null
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T18:41:47.361869+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "1740"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6.2-sol
+        stream: false
+        background: true
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: system
+          content: Be brief.
+        - role: user
+          content: >-
+            Work out carefully which three South American capitals lie closest to the
+            equator, then call get_weather for each of them in parallel.
+        - summary: []
+          encrypted_content: null
+          type: reasoning
+          id: rs_06a67cee4c061703006b2972ed010487d2a739bf3c71a04267
+        - name: get_weather
+          arguments: "{\"city\":\"Quito, Ecuador\"}"
+          call_id: call_V5MNQ7oKrQZFHyxNSJ0KdqRd
+          type: function_call
+          id: fc_06a67cee4c061703006b2972ef19e887d28b165d1900a5b9bf
+        - name: get_weather
+          arguments: "{\"city\":\"Bogotá, Colombia\"}"
+          call_id: call_QEFNNRRlt5Nx5ljTXR0gxoEt
+          type: function_call
+          id: fc_06a67cee4c061703006b2972ef19fc87d29fac44038bbaa342
+        - name: get_weather
+          arguments: "{\"city\":\"Paramaribo, Suriname\"}"
+          call_id: call_aR7FwOymeqKG9n8tHfsBM6JN
+          type: function_call
+          id: fc_06a67cee4c061703006b2972ef1a0c87d2881d5d998afdaad4
+        - type: function_call_output
+          call_id: call_V5MNQ7oKrQZFHyxNSJ0KdqRd
+          output: sunny in Quito, Ecuador
+        - type: function_call_output
+          call_id: call_QEFNNRRlt5Nx5ljTXR0gxoEt
+          output: sunny in Bogotá, Colombia
+        - type: function_call_output
+          call_id: call_aR7FwOymeqKG9n8tHfsBM6JN
+          output: sunny in Paramaribo, Suriname
+        prompt_cache_options:
+          comparison_response_id: resp_06a67cee4c061703006b2972eaf51887d2af7512b1e905caa9
+        reasoning:
+          effort: high
+          context: all_turns
+        tool_choice: auto
+        tools:
+        - name: get_weather
+          parameters:
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            required:
+            - city
+            type: object
+          type: function
+          description: null
+          strict: true
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "427"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_06a67cee4c061703006b2972f2486c87d28c8d647e42d405ea
+        object: response
+        created_at: 1797878514
+        status: queued
+        access_programs: null
+        background: true
+        completed_at: null
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.2-sol
+        moderation: null
+        output: []
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_06a67cee4c061703006b2972eaf51887d2af7512b1e905caa9
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: auto
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: function
+          description: null
+          name: get_weather
+          output_schema: null
+          parameters:
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            required:
+            - city
+            type: object
+          strict: true
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage: null
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T18:41:54.747689+00:00

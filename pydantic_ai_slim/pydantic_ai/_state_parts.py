@@ -54,6 +54,7 @@ from .messages import (
     TextContent,
     UnknownCapabilityPart,
     UserPromptPart,
+    _held_text_origin,  # pyright: ignore[reportPrivateUsage]
     _is_unsourced,  # pyright: ignore[reportPrivateUsage]
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
     _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
@@ -183,7 +184,9 @@ def capability_statements(
 
     A value may be a `StatePart`, which gives its key its own source and class: its authority is the lower of its
     source's and the capability's, so a key can be stated with less authority than the capability, never more. It may
-    leave out its `key`, which is the one it's returned under, and its `source`, to take the capability's.
+    leave out its `key`, which is the one it's returned under, and its `source`, to take the capability's. A value
+    holding text read from a workspace (an `OperatorText`) has no more authority than that workspace, as a part holding
+    it doesn't: serializing the value drops where the text came from, so it's asked first.
     """
     statements: list[StateStatement] = []
     for key, value in state.items():
@@ -195,10 +198,20 @@ def capability_statements(
                 f'The state {key!r} holds a `BinaryContent`, which state would send as base64 text. Send the file '
                 'to the model as user content, and state its name or URL instead.'
             )
+        content = statement_content(value)
+        if (
+            template is None
+            and content is not None
+            and (origin := _held_text_origin(value)) is not None
+            and _lower_authority(origin.authority, authority) != authority
+        ):
+            # Stated from the workspace when that lowers it, as a part holding the text is, so the note names the file's
+            # author. A workspace with the capability's authority leaves the statement as it was.
+            template = StatePart(key=key, content=content, source=origin, on_change=on_change)
         statements.append(
             StateStatement(
                 key=key,
-                content=statement_content(value),
+                content=content,
                 authority=authority
                 if template is None or _is_unsourced(template)
                 else _lower_authority(template.source.authority, authority),
@@ -275,8 +288,10 @@ milliseconds. Each change is computed once per process: `_stored_change_holds` r
 def default_change(previous: StatePart, content: str | StructuredContent) -> str | None:
     """The change from `previous`'s text to `content`'s, a JSON Patch for two JSON values and a unified diff otherwise.
 
-    `None` when either text has more than `_DIFF_MAX_LINES` lines, or a JSON Patch would be longer than the new value's
-    text, for the full value to be stated instead.
+    `None` when either text has more than `_DIFF_MAX_LINES` lines, a JSON Patch would be longer than the new value's
+    text, or it would be empty, for the full value to be stated instead. An empty patch means the two values are equal
+    while their texts differ, as for `0.0` and `-0.0` or reordered keys: the model would be told the value changed and
+    have nothing to apply.
 
     Its output is a compatibility surface: it's stored on each statement as its `change`, and every request recomputes
     it to check the stored one still holds (`_stored_change_holds`), sending the full value when it doesn't. Changing the
@@ -286,7 +301,8 @@ def default_change(previous: StatePart, content: str | StructuredContent) -> str
     old, new = _jsonable(previous.content), _jsonable(content)
     if old is not _NOT_JSON and new is not _NOT_JSON:
         text = content if isinstance(content, str) else content.content
-        return _state.json_patch(old, new, limit=len(text) + _PATCH_ALLOWANCE)
+        patch = _state.json_patch(old, new, limit=len(text) + _PATCH_ALLOWANCE)
+        return None if patch == '[]' else patch
     before, after = previous.text, content if isinstance(content, str) else content.content
     assert before is not None
     before_lines, after_lines = before.split('\n'), after.split('\n')
@@ -423,9 +439,10 @@ def record_state(
     """Record on `targets` what the model needs to be told about its state keys, for the request being sent.
 
     `statements` are the keys the capabilities state this request and `producers` every capability that states state,
-    by id, and `owners` the ids of every capability the agent has, loaded or not, or `None` to take every capability a
-    statement names as still there. Besides those, a `StatePart` enqueued during the step and already in `targets` is a
-    statement too, unless its capability states the key itself: the capability's value is current.
+    or that defers loading and isn't loaded, by id, and `owners` the ids of every capability the agent has, loaded or
+    not, or `None` to take every capability a statement names as still there. Besides those, a `StatePart` enqueued
+    during the step and already in `targets` is a statement too, unless its capability states the key itself: the
+    capability's value is current.
 
     Per key, a statement whose text and authority are what the model last received, in `messages`' post-compaction
     window, records nothing. Otherwise a statement is recorded with the change from the earlier one when that's
@@ -671,6 +688,29 @@ def restate_state_hooks_dropped(
             target.parts = placed(target.parts, changes)
 
 
+def withdraw_state_of(
+    persisted: Sequence[ModelMessage], targets: Sequence[ModelRequest], capability_ids: Collection[str]
+) -> None:
+    """Withdraw on `targets` each live key whose latest statement in `persisted` one of `capability_ids` made.
+
+    For the capabilities a hook unloaded after `record_state` recorded the request's state, while they were still
+    loaded: their keys are withdrawn on the request the unload is recorded on, as their instructions are, rather than on
+    the next one. A key no capability stated, or that another capability stated last, isn't touched.
+    """
+    if not may_hold_state(persisted):
+        return
+    history = StateFold.of(persisted, window=False)
+    live = history.values.live()
+    changes: list[ModelRequestPart] = [
+        _fresh(last, content=None)
+        for key, last in history.parts.items()
+        if key in live and last.capability_id in capability_ids
+    ]
+    if changes:
+        for target in targets:
+            target.parts = placed(target.parts, changes)
+
+
 def record_state_after_compaction(
     history: Sequence[ModelMessage],
     shown: Sequence[ModelMessage],
@@ -908,24 +948,27 @@ def _is_statement(part: ModelRequestPart, record_ids: Collection[str]) -> bool:
     return isinstance(part, StatePart | UnknownCapabilityPart) and part.record_id in record_ids
 
 
-def drop_rewritten_state(messages: list[ModelMessage]) -> list[ModelMessage]:
+def drop_rewritten_state(
+    messages: list[ModelMessage], *, history: Sequence[ModelMessage] | None = None
+) -> list[ModelMessage]:
     """`messages` without the statements of `on_change='rewrite'` keys that `project_state` leaves out.
 
-    For a realtime session's seeded history, which sends every other statement in full: a rewrite key's earlier values
-    are never sent, and neither is its withdrawal.
+    For a realtime session's seeded history, which sends every other statement in full, and for a history rendered as
+    data for another model to read (`render_history_as_data`): a rewrite key's earlier values are never sent, and
+    neither is its withdrawal. One message for each of `messages`, so an index into them names the same message.
+
+    `history` is the whole history when `messages` is a part of it, such as the older messages a compaction
+    summarizes: which statements are replaced is decided against it, so a value a later statement outside `messages`
+    replaces is left out too. Statements are matched by `record_id`.
     """
     messages = _revive_unknown_state(messages)
     if not has_state_parts(messages):
         return messages
-    last, ended = _latest(
-        part
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, StatePart)
-    )
+    statements = _statement_parts(messages if history is None else history)
+    last, ended = _latest(statements)
+    rewritten = {part.record_id for part in statements if _rewritten(part, last, ended)}
     return [
-        replace(message, parts=[part for part in message.parts if not _rewritten(part, last, ended)])
+        replace(message, parts=[part for part in message.parts if not _is_statement(part, rewritten)])
         if isinstance(message, ModelRequest)
         else message
         for message in messages
@@ -1012,10 +1055,8 @@ def _latest(parts: Iterable[StatePart]) -> tuple[dict[StateKey, StatePart], set[
     return last, ended
 
 
-def _rewritten(part: ModelRequestPart, last: dict[StateKey, StatePart], ended: set[int]) -> bool:
+def _rewritten(part: StatePart, last: dict[StateKey, StatePart], ended: set[int]) -> bool:
     """Whether `part` is a statement of a rewrite key that isn't sent: one a later statement replaces, or a withdrawal."""
-    if not isinstance(part, StatePart):
-        return False
     if id(part) in ended:
         return True
     latest = last[state_key(part)]

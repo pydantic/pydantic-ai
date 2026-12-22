@@ -174,6 +174,7 @@ try:
         BetaContentBlockParam,
         BetaContextManagementConfigParam,
         BetaDiagnosticsParam,
+        BetaFallbackBlock,
         BetaFileDocumentSourceParam,
         BetaFileImageSourceParam,
         BetaImageBlockParam,
@@ -2776,6 +2777,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                         f'Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: {item.type!r}',
                         UserWarning,
                     )
+                case BetaFallbackBlock():
+                    warnings.warn(
+                        f'Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: {item.type!r}',
+                        UserWarning,
+                    )
                 case BetaTextBlock():
                     items.append(self._map_text_block(item, fetched_pages))
                 case BetaServerToolUseBlock():
@@ -3286,9 +3292,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         results in `messages` name the toolset.
         """
         messages = self._trim_before_compaction(messages)
-        # `Model.prepare_messages` fits the IDs first, and this pass then changes nothing. A request it didn't
-        # prepare, like the continuation of a suspended response or a direct `Model.request`, is fitted here.
-        messages = _fit_tool_call_ids(messages, self.profile)
+        # `Model.prepare_messages` fits the IDs and drops the reasoning first, and these passes then change nothing.
+        # A request it didn't prepare, like the continuation of a suspended response or a direct `Model.request`, is
+        # fitted here.
+        messages = self._without_carried_thinking(_fit_tool_call_ids(messages, self.profile))
         declared_tools = self._tool_choice_declarations(model_settings, model_request_parameters)[0]
         sent_native_computer = self._sent_native_computer(model_settings, model_request_parameters)
         map_context = _MapMessagesContext(
@@ -3689,7 +3696,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         assistant_content_params: list[_AssistantContentBlockParam] = []
         carried_thinking_params: list[BetaTextBlockParam] = []
         late_return_ids = self._late_native_tool_return_ids(message)
-        # The blocks that open the content and are all results for native calls made in an earlier response.
+        # How much of the content runs up to and including the last result of a native call made in an
+        # earlier response, when there is one.
         late_results = 0
         # Whether an advisor block was left out since the last block that was sent.
         advisor_gap = False
@@ -3722,9 +3730,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 response_part, assistant_content_params, emitted, advisor_gap, map_context
             )
             if (
-                late_results == emitted
-                and isinstance(response_part, NativeToolReturnPart)
+                isinstance(response_part, NativeToolReturnPart)
                 and response_part.tool_call_id in late_return_ids
+                and len(assistant_content_params) > emitted
             ):
                 late_results = len(assistant_content_params)
         self._append_model_response_turns(
@@ -3781,13 +3789,14 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             while insert_at > 0 and anthropic_messages[insert_at - 1]['role'] == 'system':
                 insert_at -= 1
             if late_results:
-                # A response that opens with results for native calls made in an earlier
-                # response (e.g. a late `tool_search_tool_result`) can't have the carried
-                # thinking turn between that call and its result: Anthropic rejects the
-                # request (https://github.com/pydantic/pydantic-ai/issues/13239). Send the
-                # leading result blocks as their own assistant turn ahead of the
-                # carried-thinking user turn, so the call and its result stay adjacent and the
-                # thinking is still sent. The rest of the content follows as today.
+                # A response with a result for a native call made in an earlier response
+                # (e.g. a late `tool_search_tool_result`, leading or after other content) can't
+                # have the carried thinking turn between that call and its result: Anthropic
+                # rejects the request (https://github.com/pydantic/pydantic-ai/issues/13239,
+                # https://github.com/pydantic/pydantic-ai/issues/16040). Send everything up to
+                # and including the last such result as its own assistant turn ahead of the
+                # carried-thinking user turn, so no user turn with text sits between the call
+                # and its result and the thinking is still sent. The rest follows as today.
                 anthropic_messages.insert(
                     insert_at, {'role': 'assistant', 'content': assistant_content_params[:late_results]}
                 )

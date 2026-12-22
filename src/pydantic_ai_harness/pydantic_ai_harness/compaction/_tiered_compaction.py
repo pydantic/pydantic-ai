@@ -119,6 +119,11 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
     def __post_init__(self) -> None:
         if not self.tiers:
             raise ValueError('tiers must not be empty.')
+        if any(not isinstance(tier, AbstractCapability) for tier in self.tiers):
+            raise TypeError(
+                '`TieredCompaction.tiers` must contain `AbstractCapability` instances. '
+                'Construct `TieredCompaction` in Python and pass it via `capabilities=` to `Agent.from_spec`.'
+            )
         if self.target_tokens is None and self.target_fraction is None:
             raise ValueError('One of target_tokens or target_fraction must be set.')
         validate_token_trigger(
