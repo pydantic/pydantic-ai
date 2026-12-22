@@ -81,7 +81,7 @@ from pydantic_ai.capabilities import (
     WrapRunHandler,
     WrapToolExecuteHandler,
 )
-from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, ToolRetriesExceeded
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
 from pydantic_ai.mcp import load_mcp_toolsets
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -367,16 +367,18 @@ def as_request_limit(error: BaseException, usage: RunUsage, request_limit: int |
     the run inside its reserve as surely as reaching the limit would, so it is reported, and once the safe output is
     written succeeds, the same way.
     """
+    # Read as attributes of `ToolRetriesExceeded`, not by importing it: the workflow installs a released
+    # pydantic-ai, which can predate it, and an older release never raises one.
     if (
-        not isinstance(error, ToolRetriesExceeded)
-        or error.last_cause != 'unavailable_tool'
+        getattr(error, 'last_cause', None) != 'unavailable_tool'
         or request_limit is None
         # The reserve was in force for the request that made the call, as `request_budget_notice` decided before it.
         or request_limit - (usage.requests - 1) > request_limit // 10
     ):
         return error
+    tool_name = getattr(error, 'tool_name', None)
     limit_error = UsageLimitExceeded(
-        f'The model kept calling {error.tool_name!r} in the last tenth of the request_limit of {request_limit}, '
+        f'The model kept calling {tool_name!r} in the last tenth of the request_limit of {request_limit}, '
         'where only the safe-output tools are offered'
     )
     limit_error.__cause__ = error

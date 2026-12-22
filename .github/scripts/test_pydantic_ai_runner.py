@@ -1687,7 +1687,9 @@ def test_withdrawn_calls_in_the_last_tenth_end_the_run_at_its_request_limit(
         nonlocal requests
         requests += 1
         if safe_output_emitted and requests == 36:
-            return ModelResponse(parts=[ToolCallPart('mcp__safeoutputs__submit_pull_request_review', {'body': 'posted'})])
+            return ModelResponse(
+                parts=[ToolCallPart('mcp__safeoutputs__submit_pull_request_review', {'body': 'posted'})]
+            )
         # Keeps calling `Glob` into the last tenth, where it is refused without running.
         return ModelResponse(parts=[ToolCallPart('Glob', {'pattern': '*'})])
 
