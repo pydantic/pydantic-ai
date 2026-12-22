@@ -480,6 +480,13 @@ Changed:
             ]
         )
         assert [part.source.path for part in parts if isinstance(part.source, WorkspaceSource)] == ['config.py']
+        # The advice to read a changed file again is the kind's description, sent with each full statement.
+        assert [part.description for part in parts] == snapshot(
+            [
+                'Files you read or wrote that changed or were deleted in the workspace since, so what you saw of them '
+                'is out of date. Read a changed file again before relying on it or editing it.'
+            ]
+        )
 
     async def test_file_the_workspace_fails_to_resolve_after_a_read_is_not_tracked(self, tmp_path: Path) -> None:
         """The read still succeeds; the file just isn't checked until it's read again."""
@@ -740,6 +747,7 @@ Changed:
         assert notice in _text(latest)
 
     def test_histories_with_the_old_notice_still_load(self) -> None:
+        """Not a recorded test: loading a stored history and importing the deprecated name make no provider request."""
         with pytest.warns(
             HarnessDeprecationWarning,
             match=r"`StaleFilesPart` is no longer sent.*`StaleFilesState\.current\(messages, 'stale_files'\)`",
