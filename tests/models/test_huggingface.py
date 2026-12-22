@@ -1629,7 +1629,7 @@ async def test_cache_read_tokens_from_prompt_tokens_details(
         usage['prompt_tokens_details'] = prompt_tokens_details
 
     if stream:
-        chunk = ChatCompletionStreamOutput.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
+        stream_chunk = ChatCompletionStreamOutput.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
             {
                 'id': '123',
                 'model': 'hf-model',
@@ -1639,7 +1639,7 @@ async def test_cache_read_tokens_from_prompt_tokens_details(
                 'usage': usage,
             }
         )
-        mock_client = MockHuggingFace.create_stream_mock([chunk])
+        mock_client = MockHuggingFace.create_stream_mock([stream_chunk])
         model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
         async with Agent(model).run_stream('hello') as result:
             assert await result.get_output() == 'hello'
