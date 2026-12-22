@@ -717,6 +717,7 @@ def test_docs_examples(
     env.set('XAI_API_KEY', 'testing')
     env.set('ELEVENLABS_API_KEY', 'testing')
     env.set('DEEPGRAM_API_KEY', 'testing')
+    env.set('FISH_API_KEY', 'testing')
     env.set('TAVILY_API_KEY', 'testing')
     env.set('EXA_API_KEY', 'testing')
     env.set('ZAI_API_KEY', 'testing')

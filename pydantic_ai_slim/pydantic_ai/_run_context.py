@@ -1650,7 +1650,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
     def _enqueue_attribution(self) -> tuple[str | None, _messages.Authority]:
         """The capability id what this context enqueues is stamped with, and the authority it's held to.
 
-        The id is `None` for the application's own content, which is held to `'operator'`. A capability that decides
+        The id is `None` for the application's own content, which is held to `'operator'`. A tool stamped with a
+        capability the run can't find is held to `'none'` under that capability's id. A capability that decides
         what to say by the authority it will be heard with reads it here, so it agrees with what `enqueue` applies:
         a wrapper such as `prefix_tools(...).with_authority(...)` is the owner of what the capability it wraps enqueues.
         """
@@ -1664,7 +1665,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
         if owner is not None and owner._emits_app_events:  # pyright: ignore[reportPrivateUsage]
             return None, 'operator'
         if owner is None:
-            return capability_id, 'operator'
+            # A tool stamped with a capability the run can't find is still that capability's, not the application's.
+            capability_id = self._dispatched_tool_capability_id()
+            # Without its capability there's no ceiling to read, so it fails closed at the lowest.
+            return capability_id, 'operator' if capability_id is None else 'none'
         # A capability with no `id` of its own before the run has registered it, such as in its `for_run`: still held
         # to its authority, and named by its class.
         return capability_id or type(owner).__name__, owner._effective_authority  # pyright: ignore[reportPrivateUsage]

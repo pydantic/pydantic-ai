@@ -17,6 +17,11 @@ from .. import UnexpectedModelBehavior, _model_errors, _utils, usage
 from .._context_size import mark_context_input_tokens
 from .._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, files_outside_media_types
 from .._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
+from .._http import (
+    LegacyHTTPStatusError as _LegacyHTTPStatusError,
+    LegacyTimeoutException as _LegacyTimeoutException,
+    LegacyTransportError as _LegacyTransportError,
+)
 from .._run_context import RunContext
 from ..computer_use import COMPUTER_KIND, ComputerCallPart
 from ..exceptions import (
@@ -75,10 +80,12 @@ from ..native_tools import (
 from ..output import OutputObjectDefinition
 from ..profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ..profiles.google import (
+    _IGNORED_SAMPLING_PARAMS,  # pyright: ignore[reportPrivateUsage]
     _OFFICE_DOCUMENT_MEDIA_TYPES,  # pyright: ignore[reportPrivateUsage]
     GoogleModelProfile,
     _google_cloud_rejects_office_documents,  # pyright: ignore[reportPrivateUsage]
     _with_google_cloud_media_types,  # pyright: ignore[reportPrivateUsage]
+    _with_google_cloud_sampling_params,  # pyright: ignore[reportPrivateUsage]
 )
 from ..providers import Provider, infer_provider
 from ..settings import ModelSettings, ServiceTier, ThinkingEffort, ToolChoiceScalar
@@ -171,7 +178,6 @@ from . import _google_computer
 
 if TYPE_CHECKING:
     from .batch import Batch, BatchRequest, BatchResult, BatchResultStatus, EncodedBatchRequest
-
 
 _FILE_SEARCH_QUERY_PATTERN = re.compile(r'file_search\.query\(query=(["\'])((?:\\.|(?!\1)[^\\])*)\1\)')
 
@@ -447,10 +453,14 @@ def _resolve_google_cloud_service_tier(model_settings: GoogleModelSettings) -> G
     return 'pt_then_on_demand'
 
 
+# A deprecated legacy `httpx.AsyncClient` raises its own errors, which `google.genai` lets through unwrapped too.
+# TODO(v3): drop the legacy errors, along with legacy `httpx.AsyncClient` support.
 _MAPPED_API_ERRORS = (
     errors.APIError,
     httpx2.TransportError,
     httpx2.HTTPStatusError,
+    _LegacyTransportError,
+    _LegacyHTTPStatusError,
     GoogleAuthTransportError,
     GoogleAuthRefreshError,
 )
@@ -477,13 +487,15 @@ def _map_api_error(
     e: errors.APIError
     | httpx2.TransportError
     | httpx2.HTTPStatusError
+    | _LegacyTransportError
+    | _LegacyHTTPStatusError
     | GoogleAuthTransportError
     | GoogleAuthRefreshError,
     model_name: str,
     model_id_namespace: str = 'google',
 ) -> ModelAPIError:
     """Map a `google.genai` API error or a transport failure to the pydantic-ai exception to raise in its place."""
-    if isinstance(e, httpx2.HTTPStatusError):
+    if isinstance(e, httpx2.HTTPStatusError | _LegacyHTTPStatusError):
         # A retrying transport raises this for a status it gave up on, and `google.genai` lets it through unwrapped.
         body, status, message = _model_errors.google_transport_error_fields(e.response)
         return _http_error(
@@ -495,9 +507,9 @@ def _map_api_error(
             body=body,
             headers=dict(e.response.headers),
         )
-    if isinstance(e, httpx2.TransportError):
+    if isinstance(e, httpx2.TransportError | _LegacyTransportError):
         # `google.genai` doesn't wrap connection errors and timeouts in its own exceptions.
-        timeout = isinstance(e, httpx2.TimeoutException)
+        timeout = isinstance(e, httpx2.TimeoutException | _LegacyTimeoutException)
         return _model_errors.connection_error(model_name, transport_error_message(e), e, timeout=timeout)
     if isinstance(e, (GoogleAuthTransportError, GoogleAuthRefreshError)):
         return _map_google_credential_error(model_name, e)
@@ -800,6 +812,13 @@ class GoogleModel(Model[Client]):
         while Google Cloud accepts them for the models `google_model_profile` says do. Google Cloud also reads TIFF
         images, which the Gemini API rejected for Gemini 2.5. For Gemini 3 and `gemini-4-argon` it rejects the Word and
         Excel documents the Gemini API reads, so those are left out there.
+
+        On Google Cloud, Gemini 3.5 Flash and Flash-Lite keep sending `temperature`, `top_p` and `top_k`:
+        Google Cloud documents them ignored only from Gemini 3.6 Flash on
+        (<https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/content-generation-parameters>),
+        unlike the Gemini API, which documents the 3.5 models as ignoring them too. A user who has checked a
+        model on Google Cloud can turn the omission back on with `profile=`.
+
         On the Gemini API, `gemini-2.5-flash-lite` also gets `google_minimal_thinking_budget=512`, and `gemini-2.5-flash`
         gets `thinking_always_enabled`, so `thinking=False` sends the minimum `thinking_budget` that its reroute target
         accepts instead of 0.
@@ -813,6 +832,7 @@ class GoogleModel(Model[Client]):
                 profile, GoogleModelProfile(google_supports_batch_api=False, google_supports_computer_use=False)
             )
             profile = _with_google_cloud_media_types(profile)
+            profile = _with_google_cloud_sampling_params(profile, self._model_name)
             # A Gemini model is one `google_model_profile` judged, which sets its image types. The 400 was recorded
             # for Gemini, so a model it didn't judge keeps its documents.
             if profile.get('supported_image_media_types') is None or not _google_cloud_rejects_office_documents(
@@ -845,9 +865,12 @@ class GoogleModel(Model[Client]):
         return profile
 
     def _unsupported_settings(self) -> frozenset[str]:
-        if self.profile.get('google_supports_penalties', True):
-            return self.unsupported_settings
-        return self.unsupported_settings | {'frequency_penalty', 'presence_penalty'}
+        unsupported = self.unsupported_settings
+        if not self.profile.get('google_supports_penalties', True):
+            unsupported = unsupported | {'frequency_penalty', 'presence_penalty'}
+        if not self.profile.get('google_ignores_sampling_params', False):
+            return unsupported
+        return unsupported | _IGNORED_SAMPLING_PARAMS
 
     @cached_property
     def profile(self) -> GoogleModelProfile:
@@ -1391,6 +1414,7 @@ class GoogleModel(Model[Client]):
 
         http_options = _request_http_options(self.client, model_settings, headers)
         supports_penalties = 'presence_penalty' not in self._unsupported_settings()
+        sampling_params_supported = 'temperature' not in self._unsupported_settings()
 
         # See `GoogleModelSettings.google_cached_content` for why these three fields are stripped.
         _warn_on_cached_content_strips(cached_content, system_instruction, tools)
@@ -1398,9 +1422,9 @@ class GoogleModel(Model[Client]):
         config = GenerateContentConfigDict(
             http_options=http_options,
             system_instruction=None if cached_content else system_instruction,
-            temperature=model_settings.get('temperature'),
-            top_p=model_settings.get('top_p'),
-            top_k=model_settings.get('top_k'),
+            temperature=model_settings.get('temperature') if sampling_params_supported else None,
+            top_p=model_settings.get('top_p') if sampling_params_supported else None,
+            top_k=model_settings.get('top_k') if sampling_params_supported else None,
             max_output_tokens=model_settings.get('max_tokens'),
             stop_sequences=model_settings.get('stop_sequences'),
             presence_penalty=model_settings.get('presence_penalty') if supports_penalties else None,
