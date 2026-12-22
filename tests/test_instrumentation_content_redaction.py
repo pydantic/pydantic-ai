@@ -127,7 +127,13 @@ with try_import() as mcp_installed:
     from fastmcp import Client, FastMCP
     from fastmcp.client.transports import StreamableHttpTransport
     from fastmcp.tools.base import ToolResult as FastMCPToolResult
-    from mcp.types import Annotations, ImageContent, TextContent as McpTextContent
+    from mcp.types import (
+        Annotations,
+        BlobResourceContents,
+        EmbeddedResource,
+        ImageContent,
+        TextContent as McpTextContent,
+    )
 
     from pydantic_ai import _mcp_compat
     from pydantic_ai.mcp import MCPToolset
@@ -184,6 +190,9 @@ SECRETS = {
     'compact': 'SENTINEL-compact-focus',
     'mcp_result_meta': 'SENTINEL-mcp-result-meta',
     'mcp_user_content': 'SENTINEL-mcp-user-content',
+    'mcp_content_meta': 'SENTINEL-mcp-content-meta',
+    'mcp_resource_meta': 'SENTINEL-mcp-resource-meta',
+    'mcp_resource_uri': 'SENTINEL-mcp-resource-uri',
     'tool_return_metadata': 'SENTINEL-metadata-note',
     'nested_tool_return': 'SENTINEL-nested-tool-return',
     'nested_tool_return_metadata': 'SENTINEL-nested-metadata-note',
@@ -826,6 +835,7 @@ async def test_mcp_result_meta_and_user_content_respect_content_controls(
 ) -> None:
     """MCP result `_meta` and `audience=['user']` blocks respect `include_content` and `include_binary_content`."""
     secret_b64 = base64.b64encode(b'SENTINEL-mcp-user-image').decode('ascii')
+    resource_b64 = base64.b64encode(b'SENTINEL-mcp-user-resource').decode('ascii')
     server = FastMCP('mcp-result-redaction')
 
     @server.tool
@@ -844,6 +854,25 @@ async def test_mcp_result_meta_and_user_content_respect_content_controls(
                         'mimeType': 'image/png',
                         'annotations': {'audience': ['user']},
                     }
+                ),
+                EmbeddedResource(
+                    type='resource',
+                    annotations=Annotations(audience=['user']),
+                    resource=BlobResourceContents(
+                        uri='resource://private-report',
+                        blob=resource_b64,
+                        mimeType='application/octet-stream',
+                    ),
+                ),
+                McpTextContent(type='text', text='visible report', meta={'trace': SECRETS['mcp_content_meta']}),
+                EmbeddedResource(
+                    type='resource',
+                    resource=BlobResourceContents(
+                        uri=f'resource://{SECRETS["mcp_resource_uri"]}',
+                        blob='aGVsbG8=',
+                        mimeType='text/plain',
+                        meta={'trace': SECRETS['mcp_resource_meta']},
+                    ),
                 ),
                 McpTextContent(type='text', text=SECRETS['tool_return']),
             ],
@@ -873,11 +902,21 @@ async def test_mcp_result_meta_and_user_content_respect_content_controls(
     check(
         exporter,
         include_content,
-        drives={'user_prompt', 'tool_return', 'mcp_result_meta', 'mcp_user_content', 'final_output'},
+        drives={
+            'user_prompt',
+            'tool_return',
+            'mcp_result_meta',
+            'mcp_user_content',
+            'mcp_content_meta',
+            'mcp_resource_meta',
+            'mcp_resource_uri',
+            'final_output',
+        },
     )
     spans = exporter.get_finished_spans()
     exported = '\n'.join(_span_text(span) for span in spans)
     assert (secret_b64 in exported) is (include_content and include_binary_content)
+    assert (resource_b64 in exported) is (include_content and include_binary_content)
     if include_content and not include_binary_content:
         tool_span = next(span for span in spans if span.name == 'execute_tool fetch_report')
         assert tool_span.attributes is not None
