@@ -354,6 +354,20 @@ async def test_unload_from_a_tool_call_keeps_the_gate_tool_of_a_lowered_capabili
         for part in message.parts
         if isinstance(part, ToolReturnPart) and part.tool_name == _REFUNDS_GATE
     ] == ['A1: refunded', _REFUSED]
+    # The block that states the catalog is withdrawn on the request carrying the unload, and never stated again.
+    unload = next(
+        index
+        for index, message in enumerate(messages)
+        if any(isinstance(part, CapabilityLoadDeltaPart) and part.unloaded == ['refunds'] for part in message.parts)
+    )
+    *stated, withdrawn = [
+        (index, part.content)
+        for index, message in enumerate(messages)
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart) and part.id.source == _REFUNDS_BLOCK.source
+    ]
+    assert withdrawn == (unload, None)
+    assert [index < unload and _REFUNDS_GATE in str(content) for index, content in stated] == [True]
 
 
 async def test_unloaded_capability_stays_unloaded_when_the_conversation_resumes() -> None:
