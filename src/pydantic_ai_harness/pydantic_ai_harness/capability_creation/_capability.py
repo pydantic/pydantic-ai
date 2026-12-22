@@ -163,6 +163,9 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
         run's toolsets are entered, and in the order a durable engine recorded it. A deferred copy in a run a durable
         engine recorded before this replays without the check (see `_CHECK_ON_ACTIVATE_PATCH`, which a deferred copy
         declares, so the run asks it as it starts): the check before each authoring tool call still refuses.
+
+        Only a copy with its own `defer_loading` (or a wrapper's) is checked here. A copy inside a deferred group has
+        `defer_loading=False` itself, so it's checked at its first authoring call instead.
         """
         if self.defer_loading and await replay_patched(ctx, _CHECK_ON_ACTIVATE_PATCH):
             await self._check_workspace(ctx.workspace)
