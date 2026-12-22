@@ -4185,13 +4185,19 @@ class TestPlaywrightBrowserLifecycle:
             step = sum(isinstance(message, ModelResponse) for message in messages)
             return ModelResponse(parts=[calls[step] if step < len(calls) else TextPart('done')])
 
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        model = InstrumentedModel(FunctionModel(respond), InstrumentationSettings(tracer_provider=provider))
         browser = PlaywrightBrowser[str](cdp_url=endpoint, defer_loading=True, description='A browser.')
-        result = await Agent(FunctionModel(respond), deps_type=str, capabilities=[browser]).run('go', deps='tenant')
+        result = await Agent(model, deps_type=str, capabilities=[browser]).run('go', deps='tenant')
 
         assert result.output == 'done'
         assert seen == ['tenant']
         assert cm.driver.chromium.connected == ['http://localhost:9222']
         assert cm.entries == 1 and cm.exited
+        # The run's tracer, adopted at the load, so browser spans follow the agent's instrumentation.
+        assert 'browser screenshot' in [span.name for span in exporter.get_finished_spans()]
 
     @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
     async def test_unloading_a_copy_loaded_mid_run_closes_its_browser(self, monkeypatch: pytest.MonkeyPatch) -> None:
