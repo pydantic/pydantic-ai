@@ -1378,8 +1378,9 @@ steer: decide\
 
         The second run replays the first run's journal, so the parent's model responses come from it, not the model.
         `inline` runs function tools in the journal's own code, as DBOS does: the replay runs `delegate_task` again,
-        and the worker with it, against the replayed run's own count. `unit` runs each tool call in a durable unit of
-        its own, as Temporal does, whose recorded result the replay reuses instead of running the call.
+        against the replayed run's own count, while the plain delegation's own durable step replays the worker's
+        result. `unit` runs each tool call in a durable unit of its own, as Temporal does, whose recorded result the
+        replay reuses instead of running the call.
 
         Not a VCR test: the parent and worker models are scripted, and what's under test is the journal replay.
         """
@@ -1427,8 +1428,8 @@ steer: decide\
         replayed = await build().run('go')
         assert sorted(_delegate_returns(replayed)) == expected
         assert replayed.output == first.output == 'all done'
-        # The replay takes the parent's steps from the journal; only an inline tool call runs the worker again.
-        assert (parent_steps, worker_runs) == ([1, 3], ['W', 'W'] if engine == 'inline' else ['W'])
+        # The replay takes the parent's steps and the worker's result from the journal.
+        assert (parent_steps, worker_runs) == ([1, 3], ['W'])
 
     async def test_max_calls_is_charged_under_a_tool_prefix(self) -> None:
         worker = Agent(TestModel(custom_output_text='W'), name='worker')
