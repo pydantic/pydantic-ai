@@ -1168,9 +1168,10 @@ jobs:
   # optional dependency -- so it gets its own job, split into shards, instead of sharing the
   # `test` job's timeout budget with the three much lighter install shapes.
   # 3.11's legacy coverage tracer makes it the slowest version, and in merge groups its shards were
-  # the last jobs to finish, so it gets four shards to the other versions' two.
-  # 3.14 gets three: it collects coverage and type-checks the docs examples, and as two shards its
-  # first shard ran the runner out of memory once `tests/test_examples.py` started (#18659).
+  # the last jobs to finish, so it gets four shards.
+  # 3.14 gets three, and the other versions two: 3.14 collects coverage and type-checks the docs
+  # examples, and as two shards its first shard kept losing its runner once `tests/test_examples.py`
+  # started, probably out of memory (#18659). The `run tests` step logs memory and disk to show it.
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, keeping
   # three shards on 3.11 and two on every other version: as one shard, the 3.14 leg took a median
   # 20 and up to 23 minutes, the slowest of such a pull request. Shard 1 also runs the tests in the
@@ -1374,8 +1375,8 @@ jobs:
       # whole test modules to shards by the `test-durations-baseline` durations and `--ignore`s the
       # other shards' modules, so a shard's workers never collect them (`pytest-split` would have
       # every worker collect the whole suite, then deselect most of it). The 3.11 cells use four
-      # shards (three on a harness-only change); every test module runs in exactly one shard per
-      # version.
+      # shards (three on a harness-only change) and the 3.14 cells three (two on a harness-only
+      # change); every test module runs in exactly one shard per version.
       # Everything under `tests/durable_exec` and every test marked `temporal` runs in
       # `test-durable-exec` instead: those tests pin xdist groups around real local servers, so
       # the chains they form would otherwise be this job's critical-path floor.
@@ -1395,6 +1396,9 @@ jobs:
             --shards "$SPLITS" --shard "$SHARD" --exclude tests/durable_exec > "$RUNNER_TEMP/shard-args.txt"
           mapfile -t shard_args < "$RUNNER_TEMP/shard-args.txt"
           read -ra test_paths <<< "$TEST_PATHS"
+          (while sleep 30; do echo; echo "::group::resources $(date -u +%T)"; free -m; df -h / "$RUNNER_TEMP"; echo "::endgroup::"; done) &
+          logger=$!
+          trap 'kill "$logger" 2>/dev/null || true' EXIT
           # `--store-durations` (from `pytest-split`) records this shard's durations for the next run.
           uv run --all-packages --all-extras "${runner[@]}" --durations=100 -n logical --dist=loadgroup \
             --ignore=tests/durable_exec -m "not temporal" "${shard_args[@]}" "${test_paths[@]}" \
