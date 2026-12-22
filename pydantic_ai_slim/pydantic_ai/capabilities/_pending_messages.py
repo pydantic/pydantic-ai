@@ -205,16 +205,18 @@ def drain_pending_messages_at_end(
     # its final response) gets delivered before `'when_idle'` messages, and the
     # agent gets another turn rather than terminating with the message lost.
     queue = run_queue(ctx)
-    leftover_asap, when_idle = queue.drain_at_end()
-    leftover_asap, when_idle = skip_already_held(ctx, leftover_asap), skip_already_held(ctx, when_idle)
-    if not leftover_asap and not when_idle:
-        # What the history already held doesn't continue the run, which ends with nothing more to send.
-        queue.close()
-        # Such as from a tool the model called next to its output tool: the run ends, so it's recorded now.
-        _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=False)
-        return result
-
-    return _redirect_with(ctx, [*leftover_asap, *when_idle])
+    while True:
+        leftover_asap, when_idle = queue.drain_at_end()
+        if not leftover_asap and not when_idle:
+            # `drain_at_end` closed the queue under its lock, so nothing enqueued from another thread is stranded.
+            # Such as from a tool the model called next to its output tool: the run ends, so it's recorded now.
+            _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=False)
+            return result
+        # What the history already held doesn't continue the run: drain again, until something does or the queue is
+        # closed empty.
+        leftover_asap, when_idle = skip_already_held(ctx, leftover_asap), skip_already_held(ctx, when_idle)
+        if leftover_asap or when_idle:
+            return _redirect_with(ctx, [*leftover_asap, *when_idle])
 
 
 def _redirect_with(ctx: RunContext[Any], drained: list[PendingMessage]) -> ModelRequestNode[Any, Any]:

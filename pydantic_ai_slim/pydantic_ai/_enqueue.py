@@ -7,7 +7,6 @@ state for the pending message queue, not part of the wire-serializable message h
 from __future__ import annotations
 
 import math
-import re
 import threading
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
@@ -22,7 +21,7 @@ from ._appended_messages import append_to_history
 from ._capability_parts import demote_operator_lookalike_state, operator_voice_lookalike
 from ._capability_state import CapabilityStateWrite, StateCopies
 from ._framing import resembles_frame
-from ._utils import fill_run_metadata, is_str_dict
+from ._utils import fill_run_metadata, is_str_dict, stable_capability_id
 from ._uuid import uuid7
 from .exceptions import ModelRetry, UserError
 from .messages import (
@@ -1243,26 +1242,16 @@ def _same_part(part: ModelRequestPart, held: ModelRequestPart) -> bool:
     )
 
 
-_INSTANCE_CAPABILITY_ID = re.compile(r'<(.+):[0-9a-f]+>')
-"""The id the run gives a capability without an `id` of its own: its base id and a per-instance suffix."""
-
-
 def _stable_value(name: str, value: Any) -> Any:
     """The value of a part's field `name`, with the per-instance suffix of the capability id it names left off.
 
     Only the part's `capability_id` and a `CapabilitySource`'s: other text, such as a prompt's, is compared as is.
     """
     if isinstance(value, CapabilitySource):
-        return replace(value, capability_id=_stable_capability_id(value.capability_id))
+        return replace(value, capability_id=stable_capability_id(value.capability_id))
     if name == 'capability_id' and isinstance(value, str):
-        return _stable_capability_id(value)
+        return stable_capability_id(value)
     return value
-
-
-def _stable_capability_id(capability_id: str) -> str:
-    """`capability_id` without the suffix the run gives a capability that has no `id` of its own."""
-    match = _INSTANCE_CAPABILITY_ID.fullmatch(capability_id)
-    return capability_id if match is None else f'<{match[1]}>'
 
 
 def _split_drained(
