@@ -19,7 +19,7 @@ from pydantic_ai.capabilities import (
     NativeOrLocalTool,
     durable_operation,
 )
-from pydantic_ai.capabilities._internal_agent import parent_instrumentation
+from pydantic_ai.capabilities._internal_agent import parent_egress, parent_instrumentation
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import AbstractModel, KnownModelName, Model, ModelRequestContext, parse_model_id
@@ -516,7 +516,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
                     conversation_id=ctx.conversation_id,
                     usage=ctx.usage,
                     usage_limits=limits,
-                    capabilities=parent_instrumentation(ctx),
+                    capabilities=[*parent_instrumentation(ctx), *parent_egress(ctx)],
                 ),
                 ctx.usage_limits,
                 ctx.usage,

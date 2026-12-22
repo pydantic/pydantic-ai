@@ -313,7 +313,7 @@ orchestrator = Agent(
   `veto()` the ones sent to a task, and answer a `TaskQuestionAskedEvent` by setting `answer`.
 - Remote agents: `TaskControl(remote_agents=[RemoteSubAgent(name=...)], transport=...)` (`SubAgentTransport`;
   `InMemoryTransport` in process), served by `SubAgentWorker(agents={name: agent}, transport=..., deps=...)`
-  in the other process. `accept_timeout=30.0` fails a task no worker picks up. A task goes only to a worker that
+  in the other process. `accept_timeout=30.0` fails a task no worker picks up. While the parent run has `Egress`, a delegation to a remote agent raises `UserError`. A task goes only to a worker that
   applies task authority unless its `task_authority` and `steering_authority` are both `'user'`, so upgrade workers
   before the delegating side: an older worker leaves every other task unaccepted.
 - `dynamic_agents=DynamicAgents(models=['fast'])` adds `create_agent`, with a vetoable

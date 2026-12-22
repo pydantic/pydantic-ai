@@ -43,6 +43,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
 )
+from pydantic_ai.network import Network
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -714,6 +715,12 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             capability._has_get_workspace for capability in self._dispatch
         )
 
+    @property
+    def _has_configure_network(self) -> bool:
+        return type(self)._configure_network is not CombinedCapability._configure_network or any(
+            capability._has_configure_network for capability in self._dispatch
+        )
+
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         for capability in self._dispatch:
             if (workspace := capability.get_workspace(ctx, ref=ref)) is not None:
@@ -726,6 +733,11 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         for capability in reversed(self._dispatch):
             workspace = capability._prepare_workspace(ctx, workspace, explicit=explicit)
         return workspace
+
+    def _configure_network(self, ctx: RunContext[AgentDepsT], network: Network) -> Network:
+        for capability in self._dispatch:
+            network = capability._configure_network(ctx, network)
+        return network
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         wrapped = toolset

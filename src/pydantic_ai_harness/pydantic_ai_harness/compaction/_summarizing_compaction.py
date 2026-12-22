@@ -21,6 +21,7 @@ from pydantic_ai._state_parts import drop_rewritten_state
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
+from pydantic_ai.capabilities._internal_agent import parent_egress
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
@@ -1173,6 +1174,7 @@ async def write_summary(
                         usage=usage.usage,
                         usage_limits=limits,
                         event_stream_handler=summarizer.event_stream_handler,
+                        capabilities=parent_egress(ctx),
                     ),
                     request_step_usage_limits(ctx),
                     usage.usage,

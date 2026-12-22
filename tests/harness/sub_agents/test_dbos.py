@@ -12,6 +12,8 @@ from pydantic_ai import Agent, RunContext, Tool
 from pydantic_ai.capabilities import (
     AbstractCapability,
     DynamicCapability,
+    Egress,
+    EgressProxy,
     LocalWorkspace,
     PrefixTools,
     SetToolMetadata,
@@ -38,6 +40,7 @@ from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
 from pydantic_ai_harness.permissions import PermissionMode, PermissionRule, Permissions
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, SubAgentToolset, TaskControl
+from tests._egress_proxy import current_run_proxy
 from tests.conftest import try_import
 from tests.harness._deferred_tools import QUESTION, call_then_echo
 from tests.harness.sub_agents._background import EventKinds, background_parent
@@ -48,8 +51,9 @@ from tests.harness.sub_agents._delegation import (
     delegate_in_parallel,
     worker,
 )
-from tests.harness.sub_agents._dynamic import POET_CALLS, POET_RESULT, creator
+from tests.harness.sub_agents._dynamic import POET_CALLS, POET_INSTRUCTIONS, POET_RESULT, creator
 from tests.harness.sub_agents._lockstep import TaskEvents, delegating_parent, run_in_lockstep
+from tests.harness.sub_agents._sent import sent_texts
 
 with try_import() as imports_successful:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
@@ -856,3 +860,52 @@ async def test_a_durable_delegate_to_self_runs_under_its_own_managed_layer(
         return (await agent.run('Delegate it')).output
 
     assert await workflow() == 'A managed permission rule denied this command, so it did not run. Do not retry it.'
+
+
+@pytest.mark.parametrize('child_workflow', [False, True], ids=['delegate_step', 'child_workflow'])
+async def test_a_created_sub_agent_takes_the_route_in_its_step_and_is_refused_as_a_child_workflow(
+    dbos: DBOS, child_workflow: bool
+) -> None:
+    """A created sub-agent runs in the `delegate` step on the parent's route; a child workflow refuses it first.
+
+    Nothing connects to the proxy: the created agent's model records the route its own run holds.
+
+    In the `delegate` step the parent's live run context passes its proxy on to the created agent. With
+    `child_workflow` metadata on the delegate tool, the existing check that refuses `dynamic_agents` in a child
+    workflow raises before any created agent runs, so `Egress` adds no failure of its own there.
+    """
+    proxy = EgressProxy('http://127.0.0.1:4750')
+    proxies: list[EgressProxy | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if sent_texts(messages[:1])[-1].startswith(POET_INSTRUCTIONS):
+            proxies.append(current_run_proxy())
+        return creator(messages, info)
+
+    shape = 'child_workflow' if child_workflow else 'delegate_step'
+    child_workflow_metadata: list[AbstractCapability[None]] = (
+        [SetToolMetadata(tools=['delegate_task'], dbos={'child_workflow': {}})] if child_workflow else []
+    )
+    agent = Agent(
+        FunctionModel(respond),
+        name=f'dbos_egress_{shape}',
+        deps_type=type(None),
+        capabilities=[
+            Egress(proxy),
+            SubAgents[None](dynamic_agents=DynamicAgents()),
+            *child_workflow_metadata,
+            DBOSDurability[None](),
+        ],
+    )
+
+    @DBOS.workflow(name=f'subagents_egress_{shape}')
+    async def workflow() -> str:
+        return (await agent.run('Write a poem')).output
+
+    with SetWorkflowID(str(uuid.uuid4())):
+        if child_workflow:
+            with pytest.raises(UserError, match='running as a child workflow does not support'):
+                await workflow()
+        else:
+            assert await workflow() == POET_RESULT
+    assert proxies == ([] if child_workflow else [proxy])

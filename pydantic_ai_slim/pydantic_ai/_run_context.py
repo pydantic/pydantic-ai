@@ -56,6 +56,7 @@ from ._telemetry import RunInstrumentation, SpanReference
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import UserError
 from .messages import PendingMessagePlacement
+from .network import Network
 
 _DurableOperationDispatch = Callable[
     ['RunContext[Any]', tuple[Any, ...], dict[str, Any]],
@@ -396,6 +397,12 @@ class RunContext(Generic[RunContextAgentDepsT]):
     During a realtime session this holds the merged
     [`RealtimeModelSettings`][pydantic_ai.realtime.RealtimeModelSettings] the session was opened
     with, for the whole session (realtime settings are fixed at connect time).
+    """
+    network: Network = field(default_factory=Network)
+    """The run's [`Network`][pydantic_ai.network.Network]: where its requests go, as configured by its capabilities.
+
+    Set once the run's capabilities are resolved: a capability's `for_run` still sees the default `Network()`,
+    while toolsets' `for_run` and run hooks see the configured route.
     """
     model_request_parameters: ModelRequestParameters | None = field(default=None, repr=False)
     """The parameters of the model request in progress, read-only. Set only while

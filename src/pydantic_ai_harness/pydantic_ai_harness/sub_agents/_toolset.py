@@ -27,6 +27,7 @@ from pydantic_ai._usage_reservations import reserved_requests, reserved_tool_cal
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HookTimeoutError
+from pydantic_ai.capabilities._internal_agent import parent_egress
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import (
@@ -1934,7 +1935,9 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
 
         toolsets = self._inherited_toolsets(ctx) if inherit_tools else None
         serving_model = ServingModelRecorder()
-        capabilities = self._child_capabilities(ctx, sub_agent, owner, record, serving_model, extra_capabilities)
+        capabilities = self._child_capabilities(
+            ctx, sub_agent, owner, record, serving_model, extra_capabilities, is_self=is_self
+        )
         own_budget, child_usage, usage_limits = self._child_budget(ctx, sub_agent, managed=managed or owner is not None)
 
         run_model, settings = self._run_model(ctx, sub_agent, key=key, is_self=is_self)
@@ -2023,11 +2026,15 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         record: DelegationTask | None,
         serving_model: ServingModelRecorder,
         extra_capabilities: Sequence[AbstractCapability[Any]],
+        *,
+        is_self: bool,
     ) -> list[AgentCapability[AgentDepsT]]:
         """The capabilities a child run gets.
 
         The shared ones, the parent run's `DenyUnanswered`, `SpendLimits` and the managed layer of its `Permissions`,
-        task control's, then `serving_model` and the extras.
+        task control's, then `serving_model` and the extras. A child the framework builds from the parent, an agent
+        the model created or the running agent itself, also gets the parent's egress route; an agent the application
+        supplied doesn't.
         """
         # Interim: a general hook for capabilities to pass themselves on to child runs (#13135) replaces this.
         deny = find_deny_unanswered(ctx)
@@ -2036,6 +2043,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             *([deny] if deny is not None else []),
             *delegated_spend_limits(ctx, sub_agent.agent),
             *inherited_managed_permissions(ctx),
+            *(parent_egress(ctx) if is_self or isinstance(sub_agent, _CreatedSubAgent) else []),
         ]
         if owner is not None and record is not None:
             capabilities.append(DelegationReports(owner, conversation_id=record.conversation_id, task_id=record.id))
@@ -2513,6 +2521,11 @@ def _check_remote(ctx: RunContext[Any], agent_name: str, model: str | None) -> N
         raise UserError(
             f'Remote sub-agent {agent_name!r} would run without the `max_mode` and `managed_rules` of this '
             "run's `Permissions`: its worker runs its own agent, which they can't reach."
+        )
+    if ctx.network.proxy is not None:
+        raise UserError(
+            f"Remote sub-agent {agent_name!r} would run outside this run's `Egress` proxy: "
+            'its worker runs its own agent.'
         )
     if model is not None:
         raise ModelRetry(f"Sub-agent {agent_name!r} runs on its worker's model; omit `model`.")

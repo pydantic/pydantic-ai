@@ -21,12 +21,13 @@ from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import BinaryContent, ToolReturn
 from pydantic_ai.tools import AgentDepsT
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets import FunctionToolset, ToolsetTool
 from pydantic_ai_harness._browser_egress import (
     DEFAULT_ALLOWLIST_REACH,
     EgressPolicy,
     EgressRequest,
     refusal_reason,
+    refuse_under_egress,
     request_kind,
 )
 from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
@@ -345,6 +346,15 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
     in that Chrome instead. Every request any of its targets makes is paused until `policy` allows or refuses it.
     """
 
+    async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        """List the tools, refusing a run under `Egress`, which this browser does not go through.
+
+        The capability refuses in `before_run`, which neither a deferred capability nor a toolset handed to the agent
+        directly reaches, so the toolset refuses as well.
+        """
+        refuse_under_egress(ctx, 'CDPBrowser')
+        return await super().get_tools(ctx)
+
     def __init__(
         self,
         *,
@@ -405,6 +415,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> CDPBrowserToolset[AgentDepsT]:
         """Give each run a fresh toolset, so concurrent runs never share a browser, except in `'agent'` scope."""
+        # Before a Chrome starts: in `'run'` scope the run's toolset launches it as the run enters it.
+        refuse_under_egress(ctx, 'CDPBrowser')
         if self._closed:
             raise RuntimeError('`CDPBrowserToolset` is closed: `aclose()` was called, so it starts no other Chrome')
         if self.session_scope == 'agent':

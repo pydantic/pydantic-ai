@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic_ai.tools import RunContext
 
 from .abstract import AbstractCapability
+from .egress import Egress
 from .instrumentation import Instrumentation
 
 if TYPE_CHECKING:
@@ -42,6 +43,19 @@ def parent_instrumentation(ctx: RunContext[Any]) -> list[AbstractCapability[Any]
     if (settings := run_instrumentation(ctx)) is not None:
         return [Instrumentation(settings=_narrowed(settings, settings.include_content and not _names_mcp_servers(ctx)))]
     return [Instrumentation(settings=_uninstrumented())]
+
+
+def parent_egress(ctx: RunContext[Any]) -> list[AbstractCapability[Any]]:
+    """The `capabilities` that carry the egress route of the run `ctx` belongs to into an agent the framework built for it.
+
+    A generated sub-agent, an advisor, a judge or another internal agent is a run of its own, whose `ctx.network` its
+    own capabilities configure. Passing these at that boundary carries the parent's proxy across it explicitly, rather
+    than inferring it from whichever run is active on the call stack. The child's own `Egress` may name the same proxy;
+    a different one raises [`UserError`][pydantic_ai.exceptions.UserError]. An agent the application supplies is its
+    own, and doesn't get these.
+    """
+    proxy = ctx.network.proxy
+    return [] if proxy is None else [Egress(proxy, id=None)]
 
 
 def run_instrumentation(ctx: RunContext[Any]) -> InstrumentationSettings | None:

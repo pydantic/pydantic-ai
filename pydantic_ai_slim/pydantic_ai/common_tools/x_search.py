@@ -7,6 +7,7 @@ from typing import Any, TypeAlias
 from pydantic_ai._utils import await_maybe
 from pydantic_ai.agent import Agent
 from pydantic_ai.capabilities import NativeTool
+from pydantic_ai.capabilities._internal_agent import parent_egress
 from pydantic_ai.capabilities._native_resolution import resolve_native_tool
 from pydantic_ai.exceptions import ModelRetry, UnexpectedModelBehavior
 from pydantic_ai.models import KnownModelName, Model
@@ -91,7 +92,7 @@ class XSearchSubagentTool:
         # `count_tokens`, so the token limits are checked against each response rather than up front.
         usage_limits = replace(ctx.usage_limits or UsageLimits(), count_tokens_before_request=False)
         try:
-            result = await agent.run(query, usage=ctx.usage, usage_limits=usage_limits)
+            result = await agent.run(query, usage=ctx.usage, usage_limits=usage_limits, capabilities=parent_egress(ctx))
         except UnexpectedModelBehavior as e:
             raise ModelRetry(str(e)) from e
         return result.output

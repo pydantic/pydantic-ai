@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
+from pydantic_ai.capabilities._internal_agent import parent_egress
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
 from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.messages import ToolCallPart, ToolReturn
@@ -335,6 +336,7 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
                     prompt,
                     usage=ctx.usage,
                     usage_limits=claim_offset_limits(ctx.usage_limits),
+                    capabilities=parent_egress(ctx),
                 ),
             )
 
