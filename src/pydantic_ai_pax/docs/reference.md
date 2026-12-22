@@ -2248,6 +2248,7 @@ system shell instead of starting an agent turn:
 > !git status
 $ git status
 Shell command and output saved for the next prompt
+Exit status included; stdout and stderr cut at 100,000 characters each
 ...
 Done (0.1s)
 ```
@@ -2279,8 +2280,9 @@ after the shell exits. On Windows the console
 delivers the Ctrl+C, and `taskkill` then ends the command's process tree. As at other times, a second Ctrl+C within two seconds exits
 Pax. The command, stdout, stderr, and completion status are saved in the
 conversation for the model's next turn, including partial output from interrupted
-commands. Each stream retains up to 100,000 characters, with a truncation notice
-when it exceeds that limit; all output continues streaming to the terminal.
+commands. Each stream is cut at 100,000 characters for the model. The transcript
+marks the cut, with `[stdout past 100,000 characters is shown, not sent to the model]`
+or the same for `stderr`, and keeps showing the output after it.
 Running a command does not request a model reply. This context survives
 `/resume` without re-running the command; `/new` starts without it. Do not use `!`
 for output you do not want saved or shared with the model.
@@ -2294,6 +2296,7 @@ or the editor `!git commit` opens, gets the terminal to itself:
 > !nano .env
 $ nano .env
 Shell command and output saved for the next prompt
+Exit status included; stdout and stderr cut at 100,000 characters each
 Full-screen command: only its exit status is saved
 Done (12.4s)
 ```
@@ -2337,6 +2340,7 @@ agent's commands run, not on this machine:
 > !git status
 $ git status
 Runs in the Daytona sandbox; command and output saved for the next prompt
+Exit status included; stdout and stderr cut at 100,000 characters each
 ...
 Done (0.8s)
 ```
