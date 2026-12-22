@@ -209,9 +209,15 @@ class AzureProvider(_OpenAISDKProvider):
             )
 
         # Azure Chat Completions API doesn't support document input, and Responses WebSockets aren't verified on Azure.
+        # Hosted tool search is likewise replayed under `queries` here, so the documented
+        # `OpenAIProvider(base_url=<Azure endpoint>)` route with this profile keeps that key.
         base = merge_profile(
             base,
-            OpenAIModelProfile(openai_chat_supports_document_input=False, openai_responses_supports_websocket=False),
+            OpenAIModelProfile(
+                openai_chat_supports_document_input=False,
+                openai_responses_supports_websocket=False,
+                openai_hosted_tool_search_replay_key='queries',
+            ),
             route_profile,
         )
 

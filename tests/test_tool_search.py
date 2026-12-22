@@ -4529,6 +4529,16 @@ async def test_openai_hosted_tool_search_replay_key_follows_provider_profile() -
         ),
         (
             OpenAIResponsesModel(
+                'gpt-5.4',
+                provider=OpenAIProvider(
+                    base_url='https://your-resource.services.ai.azure.com/openai/v1/', api_key='unused'
+                ),
+                profile=AzureProvider.model_profile('gpt-5.4'),
+            ),
+            'queries',
+        ),
+        (
+            OpenAIResponsesModel(
                 'gpt-5.4', provider=gateway_provider('openai', api_key='unused', base_url=_GATEWAY_BASE_URL)
             ),
             'paths',
