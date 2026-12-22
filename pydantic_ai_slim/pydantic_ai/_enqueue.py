@@ -618,7 +618,8 @@ class PendingMessageQueue(list[PendingMessage]):
                 raise UserError('`ctx.unload_capability()` is not available because the agent run has ended.')
             if (index := self._queued_record(capability_id, unload=True)) is not None:
                 queued = self._capability_loads[index]
-                if not reloadable and isinstance(queued, CapabilityLoadDeltaPart):
+                assert isinstance(queued, CapabilityLoadDeltaPart)
+                if not reloadable:
                     queued.reloadable = False
                 return False
             if (index := self._queued_record(capability_id, unload=False)) is not None:
