@@ -13,16 +13,7 @@ from datetime import datetime, timedelta
 from functools import cached_property
 from random import random
 from types import TracebackType
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Literal,
-    NotRequired,
-    Self,
-    assert_never,
-    cast,
-    overload,
-)
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, Self, assert_never, cast, overload
 
 import anyio
 from httpx2 import URL as HTTPX2URL, HTTPStatusError, Timeout as HTTPX2Timeout
