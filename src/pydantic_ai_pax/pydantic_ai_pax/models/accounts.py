@@ -11,14 +11,11 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
 
-from pydantic import JsonValue, ValidationError
+from pydantic import JsonValue
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config import AccountSettings
-from pydantic_ai_pax.config.api_keys import (
-    _SavedKeyRef,  # pyright: ignore[reportPrivateUsage] -- same package
-    forget_connection,
-)
+from pydantic_ai_pax.config.api_keys import forget_connection, referenced_key_name
 from pydantic_ai_pax.config.credential_store import has_credentials, load_credentials, profile_accounts
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
 from pydantic_ai_pax.models import CONNECTIONS, DEPRECATED_CONNECTIONS, LOGINS, hosted
@@ -89,6 +86,17 @@ def accounts(store: SettingsStore, listed: Sequence[AccountSettings] = ()) -> li
             )
         )
     return found
+
+
+def signed_in_profiles(store: SettingsStore) -> list[Account]:
+    """Saved named-profile accounts that are signed in, without the lookup for new logins that `accounts` saves."""
+    return [
+        Account(
+            provider=row.provider, profile=row.profile, label=row.label, plugin_login=row.plugin_login, signed_in=True
+        )
+        for row in store.accounts()
+        if row.profile and _signed_in(row)
+    ]
 
 
 def _signed_in(row: StoredAccount) -> bool:
@@ -197,8 +205,8 @@ def _referenced_key(account: str) -> str | None:
     """The `/keys` entry a saved connection references, if any."""
     try:
         raw = load_credentials(account=account)
-        return _SavedKeyRef.model_validate_json(raw).token.name if raw else None
-    except (UserError, ValidationError):
+        return referenced_key_name(raw) if raw else None
+    except (UserError, ValueError):
         return None  # An inline key, or an unreadable connection: nothing in `/keys` to mention.
 
 

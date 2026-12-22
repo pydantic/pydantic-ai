@@ -727,7 +727,9 @@ class ModelSettings(TypedDict, total=False):
     * Anthropic (as `thinking.display`)
     * Bedrock (Claude models as `thinking.display`; GPT-5.6 and GPT-6 only take `True`, as
       `reasoning.summary='auto'`; `gpt-oss` models only take `False`, as `include_reasoning`)
-    * Google (as `thinking_config.include_thoughts`)
+    * Google GenerateContent (as `thinking_config.include_thoughts`)
+    * Google Interactions (as `generation_config.thinking_summaries`, sent only when thinking is set;
+      `google_interactions_thinking_summaries` takes precedence)
     * Groq (as `reasoning_format`)
     * OpenAI (the Responses API only takes `True`, as `reasoning.summary='auto'` when the request reasons;
       Chat Completions only takes `False`, and only from the vLLM provider, as `include_reasoning`)
@@ -793,8 +795,9 @@ class ModelSettings(TypedDict, total=False):
     * Anthropic (as `anthropic_cache_instructions`, `anthropic_cache_tool_definitions` and
       `anthropic_cache`, with `anthropic_cache_messages` instead of `anthropic_cache` on the Bedrock
       and Vertex SDK clients)
-    * Bedrock (Anthropic and Amazon Nova models only; as `bedrock_cache_instructions`,
-      `bedrock_cache_tool_definitions` and `bedrock_cache_messages`)
+    * Bedrock (Anthropic and Amazon Nova models; as `bedrock_cache_instructions`,
+      `bedrock_cache_tool_definitions` and `bedrock_cache_messages`; Amazon Ergo models instructions only,
+      as `bedrock_cache_instructions` without an explicit `ttl`)
     * OpenRouter (Anthropic and Gemini models only; as `openrouter_cache_instructions`,
       `openrouter_cache_tool_definitions` and `openrouter_cache_messages`)
     * OpenAI (GPT-5.6 and later on the OpenAI API and the Azure OpenAI v1 API; as `openai_prompt_cache_options` and

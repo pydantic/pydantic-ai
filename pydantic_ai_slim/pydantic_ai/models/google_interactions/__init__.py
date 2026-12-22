@@ -15,7 +15,7 @@ from pydantic import ConfigDict, JsonValue, TypeAdapter
 from typing_extensions import TypedDict
 
 from ... import _model_errors, _utils
-from ..._file_input import files_outside_media_types
+from ..._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, files_outside_media_types
 from ..._http import DEFAULT_HTTP_TIMEOUT, legacy_httpx
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
@@ -25,6 +25,7 @@ from ...messages import (
     BinaryContent,
     CachePoint,
     CompactionPart,
+    DocumentMediaType,
     FilePart,
     FileUrl,
     InstructionBaselinePart,
@@ -61,7 +62,9 @@ from ...native_tools import (
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ...profiles.google import (
     _IGNORED_SAMPLING_PARAMS,  # pyright: ignore[reportPrivateUsage]
+    _OFFICE_DOCUMENT_MEDIA_TYPES,  # pyright: ignore[reportPrivateUsage]
     GoogleModelProfile,
+    _google_cloud_rejects_office_documents,  # pyright: ignore[reportPrivateUsage]
     _with_google_cloud_sampling_params,  # pyright: ignore[reportPrivateUsage]
     google_interactions_model_profile,
 )
@@ -128,6 +131,7 @@ too, as a `str`.
 
 _MODEL_NAME = TypeAdapter(gi.ModelParam)
 _ERROR_LIST = TypeAdapter(list[JsonValue])
+_GOOGLE_CLOUD_DOCUMENT_MEDIA_TYPES: frozenset[DocumentMediaType] = frozenset({'application/pdf', 'text/csv'})
 _CONTENT_PARAM = TypeAdapter(gi.ContentParam, config=ConfigDict(arbitrary_types_allowed=True))
 _RESPONSE_FORMAT = TypeAdapter(
     gi.CreateModelInteractionResponseFormatParam, config=ConfigDict(arbitrary_types_allowed=True)
@@ -159,13 +163,14 @@ class GoogleInteractionsModelSettings(ModelSettings, total=False):
 
     These native Interactions settings are ignored by `GoogleModel`, except for the shared
     `google_labels` and `google_video_resolution`.
-    Use the shared `thinking` and `service_tier` settings when switching between the two APIs.
+    Use the shared `thinking`, `thinking_summary`, and `service_tier` settings when switching
+    between the two APIs.
     """
 
     google_interactions_thinking_level: gi.ThinkingLevel
     """Native thinking level; overrides the shared `thinking` setting."""
     google_interactions_thinking_summaries: gi.ThinkingSummaries
-    """Whether the API includes thought summaries."""
+    """Whether the API includes thought summaries; overrides the shared `thinking_summary` setting."""
     google_interactions_safety_settings: list[gi.SafetySettingParam]
     """Safety settings in the Interactions API format. Support depends on the model and API."""
     google_interactions_response_format: gi.CreateModelInteractionResponseFormatParam
@@ -252,7 +257,9 @@ class GoogleInteractionsModel(Model[Client]):
         """Add the Interactions API's profile, and `deprecation` from the schedule of the API the client reaches.
 
         `google_supports_computer_use` is turned off on Google Cloud, as `GoogleModel` turns it off there, so a
-        `ComputerTool` error names `GoogleModel` only where it sends the tool.
+        `ComputerTool` error names `GoogleModel` only where it sends the tool. On Google Cloud,
+        `supported_document_media_types` is also narrowed to PDF and CSV, plus Word and Excel for the models Google
+        documents as reading them there.
         `supports_system_prompts_before_user_turn` is turned off there too: a `system_input` step is verified only on
         the Gemini API.
 
@@ -264,9 +271,21 @@ class GoogleInteractionsModel(Model[Client]):
         profile = merge_profile(profile, google_interactions_model_profile(self.model_name))
         google_cloud = bool(self.client.vertexai)
         if google_cloud:
+            document_media_types = profile.get('supported_document_media_types', KNOWN_DOCUMENT_MEDIA_TYPES)
+            readable_documents = _GOOGLE_CLOUD_DOCUMENT_MEDIA_TYPES
+            if not _google_cloud_rejects_office_documents(self.model_name):
+                readable_documents = readable_documents | _OFFICE_DOCUMENT_MEDIA_TYPES
             profile = merge_profile(
                 profile,
-                GoogleModelProfile(google_supports_computer_use=False, supports_system_prompts_before_user_turn=False),
+                GoogleModelProfile(
+                    google_supports_computer_use=False,
+                    supports_system_prompts_before_user_turn=False,
+                    # On Google Cloud, a document `content` part takes only PDF, CSV and Office files ("Only
+                    # application/pdf, text/csv, and supported Office/OpenDocument MIME types are supported",
+                    # `tests/models/test_file_format_support.py`). Word and Excel are dropped for the models Google
+                    # documents as not reading them, which `_google_cloud_rejects_office_documents` names.
+                    supported_document_media_types=document_media_types & readable_documents,
+                ),
             )
             profile = _with_google_cloud_sampling_params(profile, self.model_name)
         return _google_common.with_deprecation(self.model_name, profile, google_cloud=google_cloud)
@@ -369,6 +388,16 @@ class GoogleInteractionsModel(Model[Client]):
         if 'google_interactions_generation_config' in model_settings:
             config = _GENERATION_CONFIG.validate_python(model_settings['google_interactions_generation_config'])
             if 'thinking_level' in config:
+                overrides.append('google_interactions_generation_config')
+        return tuple(overrides)
+
+    def _settings_overriding_thinking_summary(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
+        overrides: list[str] = []
+        if 'google_interactions_thinking_summaries' in model_settings:
+            overrides.append('google_interactions_thinking_summaries')
+        if 'google_interactions_generation_config' in model_settings:
+            config = _GENERATION_CONFIG.validate_python(model_settings['google_interactions_generation_config'])
+            if 'thinking_summaries' in config:
                 overrides.append('google_interactions_generation_config')
         return tuple(overrides)
 
@@ -615,7 +644,7 @@ class GoogleInteractionsModel(Model[Client]):
             if key in settings and key not in ignored:
                 native_key = 'max_output_tokens' if key == 'max_tokens' else key
                 config.update(_GENERATION_CONFIG.validate_python({native_key: settings.get(key)}))
-        config.update(self._thinking_config(params.thinking))
+        config.update(self._thinking_config(params.thinking, settings.get('thinking_summary')))
         if 'google_interactions_thinking_level' in settings:
             config['thinking_level'] = _THINKING_LEVEL.validate_python(settings['google_interactions_thinking_level'])
         if 'google_interactions_thinking_summaries' in settings:
@@ -645,11 +674,15 @@ class GoogleInteractionsModel(Model[Client]):
         else:
             return modes[choice]
 
-    def _thinking_config(self, thinking: ThinkingEffort | bool | None) -> gi.GenerationConfigParam:
+    def _thinking_config(
+        self, thinking: ThinkingEffort | bool | None, thinking_summary: bool | None = None
+    ) -> gi.GenerationConfigParam:
         config: gi.GenerationConfigParam = {}
         if thinking is None:
             return config
-        config['thinking_summaries'] = 'none' if thinking is False else 'auto'
+        if thinking_summary is None:
+            thinking_summary = thinking is not False
+        config['thinking_summaries'] = 'auto' if thinking_summary else 'none'
         if thinking is not True and self.profile.get('google_supports_thinking_level', True):
             effort = 'minimal' if thinking is False else thinking
             level = _google_common.resolve_google_thinking_level(effort, self.profile)

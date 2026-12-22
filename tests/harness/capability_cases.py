@@ -60,6 +60,7 @@ from pydantic_ai_harness import (
     FallbackCompaction,
     FileSystem,
     FirecrawlSearch,
+    Freehand,
     Goal,
     Grain,
     InContextCompaction,
@@ -1199,9 +1200,11 @@ CASES: dict[str, CapabilityCase] = {
             'than merging'
         )
     ),
-    '_DefaultCaching': CapabilityCase(Anonymous('Coder-local caching default; it yields to any `cache` already set')),
+    '_DefaultCaching': CapabilityCase(
+        Anonymous('Coding-harness caching default; it yields to any `cache` already set')
+    ),
     '_SetToolStrict': CapabilityCase(
-        Anonymous('Coder-local strict default; it only fills a `strict` still unset, so the first wins')
+        Anonymous('Coding-harness strict default; it only fills a `strict` still unset, so the first wins')
     ),
     '_ReportExhaustedRetries': CapabilityCase(
         Anonymous(
@@ -1284,6 +1287,96 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 4,
                 'function_toolset__shell.call_tool:shell',
+            ),
+        ),
+    ),
+    '_FreehandToolOutputs': CapabilityCase(
+        Anonymous('Freehand-local spill policy composes with standalone output policies')
+    ),
+    '_FreehandGuidance': CapabilityCase(
+        Rejected(
+            'Freehand-local guidance; its `freehand_instructions` id is set per instance, so a second copy raises '
+            'rather than merging'
+        )
+    ),
+    '_EditableTranscript': CapabilityCase(
+        Anonymous('Freehand-local workspace transcript sync; each Freehand instance manages its own path')
+    ),
+    '_TurnMeter': CapabilityCase(Anonymous('Freehand-local per-turn status meter; a hook that composes')),
+    'Freehand': CapabilityCase(
+        Anonymous('a packaged harness; composing two is composing their members'),
+        build=_workspace(Freehand),
+        calls=CALLS['Freehand'],
+        moves_cache_prefix=REQUEST_SCOPED_PROMPT_DROPPED,
+        streams=(
+            Stream('instructions', 'operator', 'operator', None),
+            Stream('tool_definitions', 'operator', 'operator', None),
+            Stream('tool_returns', 'tool-result', 'none', None),
+            # Per-turn `FreehandMeterPart` and `FreehandTranscriptNotePart` status notices.
+            Stream('capability_parts', 'operator', 'operator', None),
+            # New or modified user-turn entries adopted from a workspace-edited `transcript.json`.
+            Stream(
+                'capability_parts',
+                'model',
+                'none',
+                None,
+                unsent='the public calls run a shell command without editing `transcript.json`',
+            ),
+        ),
+        durable_steps=DurableSteps(
+            dbos=(
+                'capability__workspace.call',
+                'capability__freehand_transcript.write_transcript',
+                *_workspace_steps(16),
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+            ),
+            temporal=(
+                'capability__workspace__call',
+                'capability__freehand_transcript__write_transcript',
+                'toolset__shell__call_tool',
+                'capability__freehand_transcript__read_transcript',
+                'capability__freehand_transcript__write_transcript',
+                'capability__freehand_transcript__read_transcript',
+                'capability__freehand_transcript__write_transcript',
+            ),
+            prefect=(
+                'Capability: workspace.call',
+                'Capability: freehand_transcript.write_transcript',
+                'Call Tool: shell',
+                'Capability: freehand_transcript.read_transcript',
+                'Capability: freehand_transcript.write_transcript',
+                'Capability: freehand_transcript.read_transcript',
+                'Capability: freehand_transcript.write_transcript',
+            ),
+            aws_lambda=(
+                'capability__workspace.call',
+                'capability__freehand_transcript.write_transcript',
+                'function_toolset__shell.call_tool:shell',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+            ),
+            absurd=(
+                'capability__workspace.call',
+                'capability__freehand_transcript.write_transcript',
+                'function_toolset__shell.call_tool:shell',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+            ),
+            pgtask=(
+                'capability__workspace.call',
+                'capability__freehand_transcript.write_transcript',
+                'function_toolset__shell.call_tool:shell',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
             ),
         ),
     ),
@@ -2187,7 +2280,25 @@ CASES: dict[str, CapabilityCase] = {
         ),
         calls=CALLS['CodeMode'],
         # Runs non-eager, as every durable engine turns eager execution off, so #14498 isn't measured here.
-        durable_steps=ECHO_STEPS,
+        # CodeMode asks its `tool_as_value` patch at the first catalog render, so engines that record a
+        # patch answer as a step list that marker first.
+        durable_steps=DurableSteps(
+            dbos=('DBOS.patch-pydantic_ai_harness.code_mode.tool_as_value',),
+            temporal=('toolset__echo__call_tool',),
+            prefect=('Call Tool: echo',),
+            aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai_harness.code_mode.tool_as_value',
+                'function_toolset__echo.call_tool:echo',
+            ),
+            absurd=(
+                'pydantic_ai:patch:pydantic_ai_harness.code_mode.tool_as_value',
+                'function_toolset__echo.call_tool:echo',
+            ),
+            pgtask=(
+                'pydantic_ai:patch:pydantic_ai_harness.code_mode.tool_as_value',
+                'function_toolset__echo.call_tool:echo',
+            ),
+        ),
     ),
     'IPythonCodeMode': CapabilityCase(
         Collides('`run_code` is reserved, so a second one is rejected by name'),

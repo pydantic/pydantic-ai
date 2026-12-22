@@ -11,6 +11,7 @@ from typing import Literal
 
 import pytest
 from rich.console import Console
+from rich.text import Text
 
 from pydantic_ai_harness.background_tools import RunningCalls
 from pydantic_ai_harness.sub_agents import DelegationTaskEvent
@@ -192,14 +193,15 @@ async def test_panel_rows_and_hint_for_foreground_and_backgrounded_tools() -> No
             assert 'Ctrl+B' in rows[0] and 'run_command' in rows[0]
             assert '/tasks' not in rows[0]
 
-            # Two foreground tools, no tasks: shows generic Ctrl+B hint once both pass the delay.
+            # Two foreground tools, no tasks: one live progress row per tool plus a generic Ctrl+B hint row.
             async with live_tools(('call5678efgh', 'run_code'), calls=calls):
                 ui.rows('*')
                 now[0] += TOOL_HINT_DELAY
                 rows2 = ui.rows('*')
-                assert len(rows2) == 1
-                assert 'Ctrl+B' in rows2[0] and 'background' in rows2[0]
-                assert 'run_command' not in rows2[0]
+                assert len(rows2) == 3
+                assert 'run_command' in rows2[0] and 'run_code' in rows2[1]
+                assert 'Ctrl+B' in rows2[-1] and 'background' in rows2[-1]
+                assert 'run_command' not in rows2[-1]
 
             # Backgrounded tool shows a status row; when no foreground work remains, Ctrl+B hint disappears.
             assert ui.promote() == 'Moved `run_command` to background.'
@@ -253,3 +255,77 @@ async def test_panel_hint_waits_for_delay_threshold_without_blocking_ctrl_b() ->
             # Pressing Ctrl+B itself works immediately even before `TOOL_HINT_DELAY` elapses.
             assert ui.promote() == 'Moved `run_command` to background.'
             assert [c.call_id for c in calls.live() if c.backgrounded] == ['call_fast_1']
+
+
+async def test_background_tool_panel_row_counts_total_elapsed_without_mutating_state() -> None:
+    """Backgrounded tool rows count total run time (foreground + background) and never mutate tracking during paint."""
+    now = [100.0]
+    calls = RunningCalls()
+    ui, _ = tasks_with(calls, clock=lambda: now[0])
+    async with live_tools(('call1234abcd', 'shell'), calls=calls):
+        # First seen in the foreground at t=100, backgrounded after 2m (t=220), painted 1m later (t=280) -> 3m total.
+        ui.rows('*')
+        now[0] = 220.0
+        assert ui.promote() == 'Moved `shell` to background.'
+        now[0] = 280.0
+        rows = ui.rows('*')
+        assert [Text.from_ansi(row).plain for row in rows] == ['* shell [call1234] 3m · background']
+
+    # Painting a call that was backgrounded directly on `RunningCalls` omits elapsed time and creates no record.
+    calls2 = RunningCalls()
+    ui2, _ = tasks_with(calls2, clock=lambda: now[0])
+    async with live_tools(('call9999zzzz', 'grep'), calls=calls2):
+        [call] = calls2.live()
+        assert calls2.background(call)
+        rows2 = ui2.rows('*')
+        assert [Text.from_ansi(row).plain for row in rows2] == ['* grep [call9999] · background']
+        assert not ui2.is_tool('call9999zzzz')
+
+
+def test_panel_surfaces_stuck_undelivered_reports_without_flashing_normal_ones() -> None:
+    """Only root reports left undelivered past the recent-finish window warn, until delivered.
+
+    Not a VCR test: renders the live panel from local task records without model calls.
+    """
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=None)
+
+    # A just-finished root background report is still on the normal delivery path, so it must not flash a warning.
+    fresh = task(task_id='1' * 32)
+    fresh.background, fresh.status, fresh.outcome = True, 'finished', 'ok'
+    fresh.finished_at = time.time()
+    ui.owner.records[fresh.id] = fresh
+    assert not any('undelivered' in row for row in ui.rows('*'))
+    # Switching to the conversation wakes it to deliver the waiting report.
+    wakes: list[None] = []
+    ui.wake = lambda: wakes.append(None)
+    ui.wake_if_waiting()
+    assert wakes == [None]
+
+    # A finished grandchild whose parent is still running is waiting on its parent, not stuck or undelivered.
+    running_parent = task(task_id='2' * 32)
+    running_parent.background, running_parent.status = True, 'running'
+    child_of_running = task(task_id='3' * 32, parent_id=running_parent.id)
+    child_of_running.background, child_of_running.status, child_of_running.outcome = True, 'finished', 'ok'
+    child_of_running.finished_at = time.time() - 120
+    ui.owner.records[running_parent.id] = running_parent
+    ui.owner.records[child_of_running.id] = child_of_running
+    assert not any('undelivered' in row for row in ui.rows('*'))
+
+    # Once a root report stays undelivered past the 30s window, the panel warns until it is delivered.
+    fresh.finished_at = time.time() - 120
+    rows = ui.rows('*')
+    assert any('1 undelivered task report' in row for row in rows)
+    assert '/tasks' in rows[-1]
+
+    # An orphan waits for its parent's resume, so it is marked in `/tasks` without adding a lasting panel warning.
+    running_parent.status, running_parent.outcome, running_parent.delivered = 'finished', 'ok', True
+    running_parent.finished_at = time.time() - 120
+    assert any('1 undelivered task report' in row for row in ui.rows('*'))
+    stuck = task(task_id='4' * 32)
+    stuck.background, stuck.status, stuck.outcome = True, 'finished', 'ok'
+    stuck.finished_at = time.time() - 120
+    ui.owner.records[stuck.id] = stuck
+    assert any('2 undelivered task reports' in row for row in ui.rows('*'))
+
+    fresh.delivered = stuck.delivered = True
+    assert ui.rows('*') == ()

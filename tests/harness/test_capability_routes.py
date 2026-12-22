@@ -142,6 +142,10 @@ _CODE_MODE_PAIRS: tuple[tuple[str, Route], ...] = (
 KNOWN: dict[tuple[str, Route], tuple[str, type[Exception]]] = {
     **{pair: (_CODE_MODE_TWICE, UserError) for pair in _CODE_MODE_PAIRS},
     ('Coder', 'sub_agent'): (_DELEGATES_TO_SELF, UserError),
+    ('ComputerUse', 'ipython_code_mode'): (
+        'refused: an attached workspace with no ref, so `IPythonCodeMode` will not run it on the host',
+        UserError,
+    ),
     ('probe:tool_return_content', 'background_tools'): (_BACKGROUND_NAME, AssertionError),
 }
 """A route on which a case's calls reach the model differently than natively, with what fixes it and the error the
@@ -172,6 +176,10 @@ INAPPLICABLE: dict[tuple[str, Route], str] = {
     ),
     ('SummarizingCompaction', 'vercel_ai'): _UI_COMPACTS,
     ('SummarizingCompaction', 'ag_ui'): _UI_COMPACTS,
+    ('Freehand', 'background_tools'): (
+        "`Freehand`'s per-turn status meter enqueues one request-scoped `FreehandMeterPart` per model request, so "
+        "`background_tools`'s extra waiting request records one more meter part than native"
+    ),
     # Lowered, its call goes through a gate tool whose catalog is in the first request, which the summary replaces
     # with less, so the compaction it requests is kept.
     ('CompactOnRequest', 'vercel_ai'): _UI_COMPACTS,
