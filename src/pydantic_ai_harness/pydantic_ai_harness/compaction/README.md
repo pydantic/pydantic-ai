@@ -593,7 +593,9 @@ and applied on a `'manual'` compaction. A `'context_overflow'` is always left to
 that holds a provider's compaction. The record request counts in `usage.requests` and against
 `request_limit`, like a summary's, and on an automatic compaction (any reason but `'manual'` or `'context_overflow'`) it isn't
 made when it would leave no request after the one it precedes (`'request_limit'`). While it is in flight it is
-reserved against the run's `RunUsage`, so runs sharing that usage can't send more requests than `request_limit` allows. With
+reserved against the run's `RunUsage`, so runs sharing that usage can't send more requests than `request_limit` allows. It
+gets the settings the run's capabilities add with `resolve_model_settings`, such as a gateway credential, like the run's
+own requests. With
 `count_tokens_before_request`, its input tokens are counted ahead of it and checked against the run's
 token limits and, priced as core prices them, its `cost_limit`; over one, or when counting fails, an automatic compaction leaves
 the request to the next handler (`'usage_limit'`, or `'summary_failed'`) and a `'manual'` one raises. A record a
@@ -649,8 +651,10 @@ The judge sees the current task (the first and latest user prompts, plus the com
 [`focus`](#compacting-outside-a-run-compact_now), if any), the recent conversation, and the step with its tool results. A step longer than
 `judge_step_tokens` (default 2,000) has each tool result cut, after escaping, to the length at which
 it fits; the task and recent conversation are each clamped to `judge_context_tokens` (default 500),
-the conversation by leaving out its oldest elements (and cutting the newest one from its start if it
-alone doesn't fit); a step that still doesn't fit with its tool results cut loses elements from its
+the conversation by keeping its newest elements that fit whole and leaving out the older ones. What
+is left of the budget goes to the next older element, cut from its start, when it has room for at
+least 100 characters of its text. If even the newest element doesn't fit, it alone is kept, cut from
+its start. A step that still doesn't fit with its tool results cut loses elements from its
 middle. These defaults fit the 8,192-token input
 of small local decision models, since code and JSON take about twice the tokens the
 ~4-characters-per-token estimate suggests. The step and the conversation are rendered by
@@ -1084,7 +1088,8 @@ being compacted, scoped to the originating model so a summary fallback capabilit
 Explicit tools-off `tool_choice` (`'none'`, `[]`, or `ToolOrOutput(function_tools=[])`) is also
 preserved as `'none'`. Output-shaping, timeout, retry, reasoning, enabled tool, `extra_body`, and
 server-side conversation settings are not inherited, and a summarizer with its own `model` inherits
-nothing.
+nothing. Of the `claude_agent_*` settings, only `claude_agent_config_dir` is inherited:
+`claude_agent_inherit_mcp_servers` and `claude_agent_keep_transcripts` are not.
 
 `model_settings` merges over the inherited settings and the summary model's defaults without
 mutating the model or the dictionary. `summarization_capabilities` attaches capabilities to the
