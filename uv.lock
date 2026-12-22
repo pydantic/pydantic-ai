@@ -17,31 +17,22 @@ exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for 
 exclude-newer-span = "P7D"
 
 [options.exclude-newer-package]
-openai = "2026-12-16T04:00:00Z"
 pydantic-monty-runtime = false
-k8s-agent-sandbox = "2026-11-12T19:37:00Z"
 pydantic-handlebars = false
-hatchet-sdk = "2026-12-02T00:00:00Z"
-pytest-xdist = "2026-12-12T00:00:00Z"
 pydantic-extra-types = false
 pydantic = false
 pydantic-core = false
 pydantic-ai-harness = false
 logfire-api = false
 cassetter = false
-fastmcp = "2026-12-16T00:00:00Z"
 listentome = false
-fastmcp-slim = "2026-12-16T00:00:00Z"
 logfire = false
 pydantic-settings = false
 pydantic-monty-client = false
 genai-prices = false
-fastmcp-tasks = "2026-12-16T00:00:00Z"
 pydantic-monty = false
-boxd = "2026-11-23T10:00:00Z"
-semver = "2026-11-26T10:00:00Z"
-google-genai = "2026-12-03T00:00:00Z"
 termflow-md = "2026-12-16T00:00:00Z"
+openai = "2026-12-16T04:00:00Z"
 logfire-sdk = false
 
 [manifest]

@@ -32,7 +32,8 @@ def map_from_mcp_params(params: mcp_types.CreateMessageRequestParams) -> list[me
         # The server's text. It speaks for the application only when the capability connecting the server is at
         # operator authority: `mcp._held_system_prompts` holds it to that capability's authority otherwise, when
         # there's a run and a toolset owner to hold it to.
-        # TODO(#18914, #18896): outside a run, or in a durable unit with no `tool_manager`, nothing holds it yet.
+        # Outside a run, or in a durable unit with no `tool_manager`, `_sampling_request` refuses the request instead
+        # when a capability below operator authority connects the server (#18914, #18896).
         request_parts.append(system_voice(messages.OperatorText(system_prompt)))
     response_parts: list[messages.ModelResponsePart] = []
     tool_names: dict[str, str] = {}
