@@ -29,11 +29,6 @@ with try_import() as google_available:
     from pydantic_ai.models.google_interactions import GoogleInteractionsModel
     from pydantic_ai.providers.google import GoogleProvider
 
-with try_import() as ui_adapters_available:
-    from pydantic_ai.ui.ag_ui import AGUIAdapter
-    from pydantic_ai.ui.ag_ui._utils import ENCRYPTED_VALUE_VERSION, detect_ag_ui_version, parse_ag_ui_version
-    from pydantic_ai.ui.vercel_ai import VercelAIAdapter
-
 
 @dataclass
 class Recorder:
@@ -690,35 +685,3 @@ def test_name_cannot_contain_a_colon():
         @agent.system_prompt(dynamic=True, on_change='append', name='user:name')
         def user_name() -> str:
             return 'Name.'  # pragma: no cover
-
-
-@pytest.mark.skipif(not ui_adapters_available(), reason='UI adapter dependencies not installed')
-@pytest.mark.parametrize('adapter', ['vercel_ai', 'ag_ui'])
-def test_statements_keep_their_function_through_a_ui_round_trip(adapter: str):
-    """A UI adapter's dump keeps what links each statement to its function.
-
-    So a client-held history loads back with the prompt still withdrawn, and the next change is appended as its
-    replacement, as it is from the server's copy.
-    """
-    if adapter == 'ag_ui' and parse_ag_ui_version(detect_ag_ui_version()) < ENCRYPTED_VALUE_VERSION:
-        pytest.skip('`ag-ui-protocol` before 0.1.11 has no carrier for the identity')  # pragma: lax no cover
-    agent = _user_name_agent(Recorder())
-    history = _converse(agent, 'Frank', None)
-
-    if adapter == 'vercel_ai':
-        loaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(history))
-    else:
-        loaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history))
-
-    def statements(messages: list[ModelMessage]) -> list[tuple[str, str | None, str | None]]:
-        return [
-            (part.content, part.context_id, part.dynamic_ref) for parts in _system_prompts(messages) for part in parts
-        ]
-
-    assert statements(loaded) == statements(history)
-    assert [(content, context_id) for content, context_id, _ in statements(loaded)] == [
-        ("The user's name is Frank.", 'system_prompt:user_name'),
-        ('', 'system_prompt:user_name'),
-    ]
-    after = agent.run_sync('Hi!', deps='Bob', message_history=loaded).all_messages()
-    assert statements(after)[-1][:2] == ("The user's name is Bob.", 'system_prompt:user_name')

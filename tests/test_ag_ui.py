@@ -15800,11 +15800,12 @@ async def test_appending_system_prompt_keeps_its_identity_through_client_held_hi
 ) -> None:
     """An `on_change='append'` system prompt keeps its link to its function when the client holds the history (#19349).
 
-    The client sends back request 1's messages as `dump_messages` wrote them, with the prompt's `context_id` and
-    `dynamic_ref` in its own `SystemMessage`'s `encrypted_value`. With `manage_system_prompt='client'` (and
-    `ReinjectSystemPrompt`, so the agent's prompt is sent at all), the reloaded statement is still the prompt's, so
-    its changed value is appended as its replacement. With `'server'`, the reloaded copy is recognized as a stale
-    rendering of the agent's own prompt and replaced by the current one, rather than sent to the model as user text.
+    Over three requests the prompt is set, withdrawn and changed, and each time the client sends back the history as
+    `dump_messages` wrote it, with the prompt's `context_id` and `dynamic_ref` in its own `SystemMessage`'s
+    `encrypted_value`. With `manage_system_prompt='client'` (and `ReinjectSystemPrompt`, so the agent's prompt is sent
+    at all), the reloaded statements are still the prompt's, so the withdrawal and the change are each appended as the
+    replacement of the one before. With `'server'`, a reloaded copy is recognized as a stale rendering of the agent's
+    own prompt and replaced by the current one, rather than sent to the model as user text.
     """
     sent: list[list[ModelMessage]] = []
 
@@ -15814,15 +15815,15 @@ async def test_appending_system_prompt_keeps_its_identity_through_client_held_hi
 
     agent = Agent(
         FunctionModel(stream_function=stream_function, profile=ModelProfile(supports_inline_system_prompts=True)),
-        deps_type=str,
+        deps_type=str | None,
         capabilities=[ReinjectSystemPrompt()] if manage_system_prompt == 'client' else [],
     )
 
     @agent.system_prompt(on_change='append')
-    def user_name(ctx: RunContext[str]) -> str:
-        return f"The user's name is {ctx.deps}."
+    def user_name(ctx: RunContext[str | None]) -> str | None:
+        return f"The user's name is {ctx.deps}." if ctx.deps else None
 
-    async def turn(messages: list[Message], deps: str) -> list[ModelMessage]:
+    async def turn(messages: list[Message], deps: str | None) -> list[ModelMessage]:
         adapter = AGUIAdapter(
             agent=agent,
             run_input=create_input(*messages),
@@ -15834,6 +15835,21 @@ async def test_appending_system_prompt_keeps_its_identity_through_client_held_hi
             pass
         [result] = results
         return result.all_messages()
+
+    async def turn_with_history(history: list[ModelMessage], prompt: str, deps: str | None) -> list[ModelMessage]:
+        messages = [*AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11'), UserMessage(id=prompt, content=prompt)]
+        if manage_system_prompt == 'client':
+            return await turn(messages, deps)
+        # The client's copies are still client-sent system messages, so they're lowered with the usual warning.
+        with pytest.warns(UserWarning, match='System prompts in the client-submitted messages were lowered'):
+            return await turn(messages, deps)
+
+    def dumped_prompts(history: list[ModelMessage]) -> list[tuple[str, object]]:
+        return [
+            (message.content, json.loads(message.encrypted_value or 'null'))
+            for message in AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11')
+            if isinstance(message, SystemMessage)
+        ]
 
     def model_view(messages: list[ModelMessage]) -> list[tuple[str, str]]:
         return [
@@ -15853,51 +15869,98 @@ async def test_appending_system_prompt_keeps_its_identity_through_client_held_hi
             if isinstance(part, SystemPromptPart)
         ]
 
-    first = await turn([UserMessage(id='u1', content='Hi!')], 'Frank')
-    dumped = AGUIAdapter.dump_messages(first, ag_ui_version='0.1.11')
-    identity = {'context_id': 'system_prompt:user_name', 'dynamic_ref': user_name.__qualname__}
-    assert [
-        (message.content, json.loads(message.encrypted_value or 'null'))
-        for message in dumped
-        if isinstance(message, SystemMessage)
-    ] == [("The user's name is Frank.", {'pydantic_ai': {'system_prompt': identity}})]
-
-    second_input = [*dumped, UserMessage(id='u2', content='Hi again!')]
+    identity = ('system_prompt:user_name', user_name.__qualname__)
+    claim = {'pydantic_ai': {'system_prompt': {'context_id': identity[0], 'dynamic_ref': identity[1]}}}
     rule = (
         'A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced '
         'again.'
     )
+    frank = f'<pyai:context id="system_prompt:user_name">\nThe user\'s name is Frank.\n</pyai:context>\n{rule}'
+    withdrawn = '<pyai:context id="system_prompt:user_name">\nThis context has been withdrawn.\n</pyai:context>'
+    bob = '<pyai:context id="system_prompt:user_name">\nThe user\'s name is Bob.\n</pyai:context>'
+
+    first = await turn([UserMessage(id='Hi!', content='Hi!')], 'Frank')
+    assert dumped_prompts(first) == [("The user's name is Frank.", claim)]
+
+    second = await turn_with_history(first, 'Hi again!', None)
     if manage_system_prompt == 'client':
-        second = await turn(second_input, 'Bob')
-        # The statement the client sent back keeps its identity, and the change is appended after it.
-        assert statements(second) == [
-            ("The user's name is Frank.", 'system_prompt:user_name', user_name.__qualname__),
-            ("The user's name is Bob.", 'system_prompt:user_name', user_name.__qualname__),
-        ]
+        # The statement the client sent back keeps its identity, so the withdrawal is appended as its replacement.
+        assert dumped_prompts(second) == [("The user's name is Frank.", claim), ('', claim)]
         assert model_view(sent[-1]) == [
-            (
-                'system-prompt',
-                f'<pyai:context id="system_prompt:user_name">\nThe user\'s name is Frank.\n</pyai:context>\n{rule}',
-            ),
+            ('system-prompt', frank),
             ('user-prompt', 'Hi!'),
-            ('system-prompt', '<pyai:context id="system_prompt:user_name">\nThe user\'s name is Bob.\n</pyai:context>'),
+            ('system-prompt', withdrawn),
             ('user-prompt', 'Hi again!'),
         ]
     else:
-        # The client's copy is still a client-sent system message, so it's lowered with the usual warning.
-        with pytest.warns(UserWarning, match='System prompts in the client-submitted messages were lowered'):
-            second = await turn(second_input, 'Bob')
-        # Its `dynamic_ref` marks it as a rendering of the agent's own prompt, so the current rendering replaces it.
-        assert statements(second) == [
-            ("The user's name is Bob.", 'system_prompt:user_name', user_name.__qualname__),
+        # The withdrawal replaces the stale copy, so the model gets no statement of the prompt at all.
+        assert dumped_prompts(second) == [('', claim)]
+        assert model_view(sent[-1]) == [('user-prompt', 'Hi!'), ('user-prompt', 'Hi again!')]
+        assert 'Frank' not in repr(sent[-1])
+
+    third = await turn_with_history(second, 'Bye!', 'Bob')
+    if manage_system_prompt == 'client':
+        # The withdrawal loaded back as one, so the change is appended after it rather than Frank coming back.
+        assert statements(third) == [
+            ("The user's name is Frank.", *identity),
+            ('', *identity),
+            ("The user's name is Bob.", *identity),
         ]
         assert model_view(sent[-1]) == [
-            (
-                'system-prompt',
-                f'<pyai:context id="system_prompt:user_name">\nThe user\'s name is Bob.\n</pyai:context>\n{rule}',
-            ),
+            ('system-prompt', frank),
+            ('user-prompt', 'Hi!'),
+            ('system-prompt', withdrawn),
+            ('user-prompt', 'Hi again!'),
+            ('system-prompt', bob),
+            ('user-prompt', 'Bye!'),
+        ]
+    else:
+        # The withdrawal's `dynamic_ref` marks it as a rendering of the agent's prompt, so the current one replaces it.
+        assert statements(third) == [("The user's name is Bob.", *identity)]
+        assert model_view(sent[-1]) == [
+            ('system-prompt', f'{bob}\n{rule}'),
             ('user-prompt', 'Hi!'),
             ('user-prompt', 'Hi again!'),
+            ('user-prompt', 'Bye!'),
         ]
-        # The stale copy doesn't reach the model in any form, framed user text included.
         assert 'Frank' not in repr(sent[-1])
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.parametrize(
+    ('claim', 'expected'),
+    [
+        pytest.param({'pydantic_ai': {'system_prompt': 'system_prompt:user_name'}}, (None, None), id='not-an-object'),
+        pytest.param(
+            {'pydantic_ai': {'system_prompt': {'context_id': 1, 'dynamic_ref': []}}}, (None, None), id='wrong-types'
+        ),
+        pytest.param(
+            {'pydantic_ai': {'system_prompt': {'context_id': 'app:page', 'dynamic_ref': 1}}},
+            ('app:page', None),
+            id='only-context-id-valid',
+        ),
+        pytest.param(
+            {'pydantic_ai': {'system_prompt': {'context_id': ['app:page'], 'dynamic_ref': 'user_name'}}},
+            (None, 'user_name'),
+            id='only-dynamic-ref-valid',
+        ),
+    ],
+)
+def test_load_malformed_system_prompt_identity(claim: dict[str, Any], expected: tuple[str | None, str | None]) -> None:
+    """A system prompt identity the client mangled loads without the fields it got wrong, and the prompt still loads.
+
+    It is a unit test on hand-built messages: the claim is client-echoed, so no run produces a mangled one.
+    """
+    loaded = AGUIAdapter.load_messages(
+        [
+            SystemMessage(id='system-1', content='Be brief.', encrypted_value=json.dumps(claim)),
+            UserMessage(id='user-1', content='Hi!'),
+        ]
+    )
+    assert [
+        (part.content, part.context_id, part.dynamic_ref)
+        for message in loaded
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, SystemPromptPart)
+    ] == [('Be brief.', *expected)]
