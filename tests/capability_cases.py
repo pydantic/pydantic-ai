@@ -703,6 +703,7 @@ CASES: dict[str, CapabilityCase] = {
             match='name different proxies',
         ),
         build=lambda _: Egress('http://127.0.0.1:4750'),
+        streams=(),
     ),
     'LocalWorkspace': CapabilityCase(
         Combines(
