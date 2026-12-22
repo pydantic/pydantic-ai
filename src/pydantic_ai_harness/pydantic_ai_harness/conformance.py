@@ -26,6 +26,7 @@ import pytest
 from pydantic_ai import Agent, BinaryContent, RunContext, Tool, UserError
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    CombinedCapability,
     CompactionThreshold,
     HandleDeferredToolCalls,
     LocalWorkspace,
@@ -73,6 +74,7 @@ from .memory import InMemoryMemoryStore, Memory
 from .peers import PeerDelivery, PeerEndpoint, PeerInfo, PeerMessageBatch, Peers, PeerSender, SqlitePeerNetwork
 from .permissions import PermissionRule, Permissions
 from .plan_mode import PlanApprovalDecision, PlanApprovalRequest, PlanMode, PlanModeGuard, ask_plan_approval
+from .plan_mode._capability import _PlanModeStart  # pyright: ignore[reportPrivateUsage]
 from .planning import Planning, SqlitePlanStore
 from .pydantic_ai_docs import PydanticAIDocs
 from .repo_context import RepoContext
@@ -220,6 +222,12 @@ def _approving(build: Callable[[], AbstractCapability[None]]) -> CapabilityBuild
         build(),
         HandleDeferredToolCalls[None](lambda ctx, requests: ask_plan_approval(requests, _approve_plan)),
     ]
+
+
+def _started_guard() -> AbstractCapability[None]:
+    """`PlanModeGuard`, with what loads it as a run starts, as in `PlanMode`: nothing else loads the deferred guard."""
+    guard = PlanModeGuard[None]()
+    return CombinedCapability[None]([guard, _PlanModeStart[None](guard)])
 
 
 _AUTHORED = """
@@ -586,7 +594,7 @@ CALLS: Mapping[str, Calls] = {
     'PlanMode': Calls(
         (('exit_plan_mode', {'summary': 'Step 1'}),), build=_approving(lambda: PlanMode[None](planning=False))
     ),
-    'PlanModeGuard': Calls((('exit_plan_mode', {'summary': 'Step 1'}),), build=_approving(PlanModeGuard[None])),
+    'PlanModeGuard': Calls((('exit_plan_mode', {'summary': 'Step 1'}),), build=_approving(_started_guard)),
     'Planning': Calls(
         (
             ('write_plan', {'items': [{'id': 'first', 'content': 'Write the migration'}]}),

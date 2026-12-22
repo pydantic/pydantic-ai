@@ -760,7 +760,7 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
         read-only after plan mode is switched on mid-turn) applies here too.
         """
         bound = list(ctx.capabilities.values())
-        if any(guard.is_active(ctx) for guard in plan_mode_guards(bound)):
+        if any(guard.id in ctx.active_capability_ids for guard in plan_mode_guards(bound)):
             return True
         modes = [capability.mode_for(ctx) for capability in capabilities_of_type(bound, Permissions)]
         return any(mode != 'full' for mode in modes or [self.permission_mode()])

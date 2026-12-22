@@ -330,7 +330,7 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
             return
         bound = [] if ctx.root_capability is None else list(parts(ctx.root_capability))
         modes = [part.mode_for(ctx) for part in bound if isinstance(part, Permissions)]
-        planning = any(isinstance(part, PlanModeGuard) and part.is_active(ctx) for part in bound)
+        planning = any(isinstance(part, PlanModeGuard) and part.id in ctx.active_capability_ids for part in bound)
         if modes and all(mode == 'full' for mode in modes) and not planning:
             return
         held[call_id] = path
