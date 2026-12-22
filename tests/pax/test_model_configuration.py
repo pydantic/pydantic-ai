@@ -404,6 +404,13 @@ def test_claude_agent_offers_no_connection_settings(sdk: str, monkeypatch: pytes
     assert not {'api_key', 'base_url'} & set(model_options(model='claude-agent:claude-opus-5-5'))
 
 
+def test_claude_agent_offers_no_setting_core_ignores() -> None:
+    """Not a VCR test: listing a model's settings makes no provider request."""
+    offered = set(model_options(model='claude-agent:claude-haiku-4-5'))
+    assert {'max_tokens', 'anthropic_thinking_mode', 'context_window'} <= offered
+    assert not {'temperature', 'top_p', 'cache', 'anthropic_cache', 'custom_params'} & offered
+
+
 @pytest.mark.parametrize(
     ('model', 'effort', 'defaults'),
     [

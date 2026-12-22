@@ -1537,7 +1537,7 @@ models get that provider's controls instead, such as Claude's thinking mode and
 effort, and the status row shows that provider's known context window for them
 before a turn measures one. Any other value raises `ValueError`.
 
-When Pax resolves a `claude-agent` or `claude-code` model, directly, through a profile or in a chain,
+When Pax resolves a `claude-code` model, directly, through a profile or in a chain,
 and it is an `AnthropicModel` using `AsyncAnthropic`, Pax adds a response hook to
 its HTTP client. Existing hooks remain in place. Pax keeps the same client and
 authentication, and leaves the SDK's normal retry budget unchanged.
@@ -1663,7 +1663,7 @@ keep the default account under that name. Pax checks it before calling you. With
 message saying the plugin has one account.
 
 Each successful `/login NAME` or `/login NAME@PROFILE` puts the account in
-`/accounts`, under your first model's prefix (`my-service`, not `my_service`), so
+`/accounts`, under your first model's prefix, whatever NAME is, so
 users can add, order, and pick your accounts without typing a profile, and
 `PREFIX@*:MODEL` tries them in that order. So does `PREFIX:MODEL` once two or more
 are listed, if the user turns `accounts.pool` on; `PREFIX@default:MODEL`

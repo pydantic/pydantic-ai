@@ -171,8 +171,8 @@ async def test_login_runs_a_plugin_sign_in_and_lists_it_in_usage() -> None:
 
 
 async def test_bare_login_asks_which_sign_in() -> None:
-    async def claude() -> str:
-        return 'Signed in to Claude Code.'
+    async def acme() -> str:
+        return 'Signed in to Acme.'
 
     offered: list[object] = []
 
@@ -185,9 +185,9 @@ async def test_bare_login_asks_which_sign_in() -> None:
         return Runners(run_list=run_list)
 
     auth = CodexAuth(Console(file=io.StringIO()), read_line=never_pasted)
-    plugins = {'acme': PluginLogin(name='acme', handler=claude)}
+    plugins = {'acme': PluginLogin(name='acme', handler=acme)}
     picked = await login_command([], codex=auth, plugins=plugins, runners=pick('acme'))
-    assert picked == 'Signed in to Claude Code.'
+    assert picked == 'Signed in to Acme.'
     assert offered == ['openai-codex']
     assert await login_command([], codex=auth, plugins=plugins, runners=pick(None)) == ''
     assert await login_command([], codex=auth, plugins=plugins, runners=pick(42)) == ''

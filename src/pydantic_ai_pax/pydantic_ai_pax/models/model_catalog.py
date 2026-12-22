@@ -16,7 +16,7 @@ from genai_prices.data_snapshot import get_snapshot
 from pydantic_ai.models import known_model_names
 from pydantic_ai.providers import infer_provider_class
 from pydantic_ai_pax.cli.install import install_hint
-from pydantic_ai_pax.models import claude_code, github_copilot, hosted
+from pydantic_ai_pax.models import LOGINS, claude_code, github_copilot, hosted
 from pydantic_ai_pax.models.profiles import provider_of
 
 CODEX_MODELS = tuple(
@@ -33,12 +33,15 @@ CODEX_MODELS = tuple(
         'gpt-5.6-sol',
     )
 )
+"""Subscription models offered in the catalog and setting completions."""
 CLAUDE_AGENT_MODELS = tuple(
-    f'claude-agent:{name.removeprefix("anthropic:")}' for name in known_model_names() if name.startswith('anthropic:')
+    f'{claude_code.ACCOUNT}:{name.removeprefix("anthropic:")}'
+    for name in known_model_names()
+    if name.startswith('anthropic:')
 )
 """Claude models Claude Code can run, offered in the catalog and setting completions."""
 
-EXTRA_PROVIDERS = frozenset({'claude-agent', 'github-copilot', 'openai-codex', *hosted.ENDPOINTS})
+EXTRA_PROVIDERS = frozenset({*LOGINS, *hosted.ENDPOINTS})
 """Provider prefixes Pax or core can run that core does not list in `known_model_names()`."""
 
 _SLIM_EXTRA = re.compile(r'pydantic-ai-slim\[([\w-]+)\]')
@@ -67,12 +70,12 @@ def check_installed(name: str) -> None:
     Core imports provider SDKs lazily, so without this a missing extra only surfaces on the next turn.
     """
     provider = provider_of(name)
-    if provider == 'claude-agent':
+    if provider == claude_code.ACCOUNT:
         if not claude_code.sdk_installed():
             where = f'the Python Pax runs on ({sys.executable})'
             raise ValueError(
                 f'Cannot use {name}: {where} has no Claude Agent SDK that fits its pydantic-ai-slim. '
-                'Run /login claude-agent to install it there, '
+                'Run /login claude-agent to install one, '
                 'or `pip install "pydantic-ai-slim[claude-agent]"`.'
             )
         return

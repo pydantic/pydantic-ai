@@ -178,7 +178,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `GITHUB_COPILOT_API_KEY`, `GITHUB_COPILOT_API_TOKEN`, `COPILOT_GITHUB_TOKEN` | A Copilot token when you have not run `/login github-copilot` |
 | `GITHUB_COPILOT_CLIENT_ID` | Your own OAuth app for Copilot sign-in |
 | `GITHUB_COPILOT_INTEGRATION_ID` | The `Copilot-Integration-Id` Copilot requests carry, `vscode-chat` by default; see [Integration id](../../../docs/models/github-copilot.md#integration-id) |
-| `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | Where Claude Code and Codex sessions are read from for `/resume` |
+| `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | Where Claude Code and Codex sessions are read from for `/resume`. `/login claude-agent` without a profile uses `CLAUDE_CONFIG_DIR` too |
 | `PYTHONWARNINGS` | `default` enables library warnings, which Pax hides by default (written to `pax.log` during interactive sessions, or stderr in `-p`) |
 
 ### Files
@@ -1356,7 +1356,7 @@ The plain model's `api_key` also applies to its `@default` account, which uses t
 environment's key or default connection; a profile such as `openai@work` keeps its own sign-in unless its
 own model sets `api_key`. When `accounts.pool` runs a plain model on every signed-in
 account, each keeps its own key, so its `api_key` reaches only the `@default` account,
-if that is one of them. GitHub Copilot, Codex, chains, `@*` pools,
+if that is one of them. GitHub Copilot, Codex, Claude Code, chains, `@*` pools,
 and plugin models take their keys elsewhere and have no API Key row. Pax versions
 before this setting ignore it and use the environment's key, sending it to any saved
 `base_url`, so don't downgrade while a model relies on both.
@@ -1539,7 +1539,8 @@ under Pax's `claude-agent/PROFILE` folder, passed to Claude Code as
 `CLAUDE_CONFIG_DIR`. `/login claude-agent` installs the Claude Agent SDK, with its
 bundled Claude Code (about 170 MB), into a folder of Pax's own under its state
 directory when it is missing, which `/update` keeps: Pax does not ship it.
-`claude-agent:` models need that SDK too.
+`claude-agent:` models need that SDK too. If no model is chosen yet, login selects the
+newest Fable or Opus one.
 
 #### Several accounts and fallback chains
 
@@ -1603,7 +1604,7 @@ Under the menus, an account other than the default is a profile, written
 ```
 
 The default account is the one without `@PROFILE`. For Codex, Copilot,
-OpenRouter, and compatible servers that is the existing login. Providers such as
+Claude Code, OpenRouter, and compatible servers that is the existing login. Providers such as
 `openai` and `anthropic` still read their usual environment variables by default;
 a profile uses the key saved at `/login`. Anything else a provider needs, such as an
 Azure endpoint or an Ollama URL, still comes from the environment, and `/login`
@@ -1675,10 +1676,10 @@ machine, set `accounts.list` and `models.chains`, with `/set` or in [project set
 
 ### Long subscription retry waits
 
-With a `claude-agent:` model, when Claude asks Pax to wait more than a minute before
-retrying (usually because your subscription limit was reached), Pax shows the error
-at once instead of waiting silently. The error says about how long Claude asked you
-to wait. Try again later, or pick another model or a chain with `/model`.
+With a `claude-agent:` model, when your subscription limit is reached, Pax shows Claude
+Code's error at once instead of waiting silently for the limit to reset. With a plugin's
+`claude-code:` model, it does so when Claude asks it to wait more than a minute, and says
+about how long. Try again later, or pick another model or a chain with `/model`.
 
 For response-header details, see the [plugin contract](writing-plugins.md#run-models-under-your-own-prefix-get_model_providers).
 
@@ -3647,7 +3648,7 @@ arriving during a turn use that run's queue; completed reports are not replayed.
 Nested children join their descendants and receive their reports before settling.
 
 `delegate_task` offers your saved models, their variants on signed-in named profiles
-(`claude-code@work:...`), and the active model. A model in quota cooldown is listed as
+(`claude-agent@work:...`), and the active model. A model in quota cooldown is listed as
 unavailable until its reset and refused if the model picks it. A failed task's row,
 `/tasks` and `check_task` give the classified reason, such as
 `Usage limit reached on MODEL (resets in 3 days)`, with what to do next.

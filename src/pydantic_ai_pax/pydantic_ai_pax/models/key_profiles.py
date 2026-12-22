@@ -22,7 +22,15 @@ from pydantic_ai.models import Model
 from pydantic_ai.providers import Provider, infer_provider_class
 from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, resolve_key
 from pydantic_ai_pax.config.credential_store import storage_summary
-from pydantic_ai_pax.models import COMPATIBLE, CONNECTIONS, DEPRECATED_CONNECTIONS, SignInCancelled, hosted
+from pydantic_ai_pax.models import (
+    COMPATIBLE,
+    CONNECTIONS,
+    DEPRECATED_CONNECTIONS,
+    LOGINS,
+    SignInCancelled,
+    claude_code,
+    hosted,
+)
 from pydantic_ai_pax.models.connections import TokenConnection, load_connection, save_token_connection
 from pydantic_ai_pax.models.profiles import account, key_name, parse_model
 from pydantic_ai_pax.models.resolver import no_endpoint
@@ -71,7 +79,7 @@ KEY_VARIABLES = {
 }
 """Providers whose API key variables are not just `PROVIDER_API_KEY`."""
 
-KEYED_ELSEWHERE = ('claude-agent', 'github-copilot', 'openai-codex')
+KEYED_ELSEWHERE = LOGINS
 """Providers Pax builds from a Claude Code, GitHub Copilot or Codex sign-in, never a model's `api_key`."""
 
 
@@ -210,7 +218,7 @@ def build_provider(provider: str, *, key: str | None = None, base_url: str | Non
 
 def takes_endpoint(provider: str) -> bool:
     """Whether `build_provider` can send `provider:` models to a `base_url`, as plugin providers' cannot."""
-    if provider == 'claude-agent':
+    if provider == claude_code.ACCOUNT:
         return False
     if provider.startswith('gateway/') or provider in (*COMPATIBLE, *DEPRECATED_CONNECTIONS):
         return True

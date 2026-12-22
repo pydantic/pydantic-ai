@@ -25,7 +25,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NoReturn
 
-from anyio import to_thread
+from anyio import CancelScope, to_thread
 from pydantic import BaseModel, ConfigDict, ValidationError
 from pydantic.alias_generators import to_camel
 from rich.console import Console
@@ -59,8 +59,9 @@ STOP_TIMEOUT = 5.0
 _PASTE_PROMPT = 'Paste the code Claude Code shows (Esc cancels): '
 _URL = re.compile(r'https://[^\s\x07\x1b]+')
 _CSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
-_NUMBER = re.compile(r'\d+')
 """One terminal control sequence, as Claude Code colors its output with."""
+_NUMBER = re.compile(r'\d+')
+"""The numbers in a model name, which `_version` sorts by."""
 _OTHER_LOGIN = frozenset(
     {
         # Core's `_ENV` in `pydantic_ai/providers/_claude_agent_sessions.py` blanks these before it starts Claude Code,
@@ -92,7 +93,7 @@ _RESTART = (
     'The Claude Agent SDK was installed, but this Pax process cannot import it yet. '
     'Restart Pax and run /login claude-agent again.'
 )
-"""Raised when an install replaced the SDK this process already imported, which it keeps using until it restarts."""
+"""Raised when this process can't use what was installed, such as after it imported the SDK that was replaced."""
 _LATEST_FAMILIES = ('claude-fable-', 'claude-opus-')
 """The model families a sign-in prefers: it selects the newest of these, else the newest model."""
 
@@ -312,7 +313,7 @@ def claude_command() -> list[str]:
             return [str(location)]
     raise UserError(
         'Claude Code is not installed. Run /login claude-agent to install the Claude Agent SDK, with its '
-        'bundled Claude Code, in the Python Pax runs on, or install Claude Code itself.'
+        'bundled Claude Code, or install Claude Code itself.'
     )
 
 
@@ -329,11 +330,11 @@ def claude_environment(profile: str | None = None) -> dict[str, str]:
     return env
 
 
-def status(profile: str | None = None) -> AuthStatus:
-    """Whether Claude Code is signed in, and to which account, for the default or a profile's login."""
+def _auth(*args: str, profile: str | None) -> subprocess.CompletedProcess[str]:
+    """Run a `claude auth` command that takes no input."""
     try:
-        result = subprocess.run(
-            [*claude_command(), 'auth', 'status', '--json'],
+        return subprocess.run(
+            [*claude_command(), 'auth', *args],
             capture_output=True,
             text=True,
             encoding='utf-8',
@@ -344,40 +345,25 @@ def status(profile: str | None = None) -> AuthStatus:
             timeout=STATUS_TIMEOUT,
         )
     except subprocess.TimeoutExpired:
-        raise UserError(f'claude auth status did not answer within {STATUS_TIMEOUT:g} seconds.') from None
+        raise UserError(f'claude auth {args[0]} did not answer within {STATUS_TIMEOUT:g} seconds.') from None
+    except OSError as exc:
+        raise UserError(f'claude auth {args[0]} could not start: {exc}') from None
+
+
+def status(profile: str | None = None) -> AuthStatus:
+    """Whether Claude Code is signed in, and to which account, for the default or a profile's login."""
+    result = _auth('status', '--json', profile=profile)
     try:
         return AuthStatus.model_validate_json(result.stdout)
     except ValidationError:
         raise UserError('Claude Code returned a sign-in status Pax cannot read.') from None
 
 
-def signed_in(profile: str | None = None) -> bool:
-    """Whether Claude Code has a login for the default or a profile's account."""
-    try:
-        return status(profile).logged_in
-    except UserError:
-        return False
-
-
 def logout(profile: str | None = None) -> str:
     """Sign Claude Code out of its login: `claude auth logout`."""
-    try:
-        result = subprocess.run(
-            [*claude_command(), 'auth', 'logout'],
-            capture_output=True,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
-            env=claude_environment(profile),
-            stdin=subprocess.DEVNULL,
-            check=False,
-            timeout=STATUS_TIMEOUT,
-        )
-    except subprocess.TimeoutExpired:
-        raise UserError(f'claude auth logout did not answer within {STATUS_TIMEOUT:g} seconds.') from None
+    result = _auth('logout', profile=profile)
     if result.returncode != 0:
-        lines = [*(result.stdout or '').splitlines(), *(result.stderr or '').splitlines()]
-        raise UserError(_failure(lines, command='logout'))
+        raise UserError(_failure([result.stdout, result.stderr], command='logout'))
     return f'Signed out of {_account_label(profile)}.'
 
 
@@ -402,16 +388,19 @@ class RunningLogin:
 
 def start_login(profile: str | None = None) -> RunningLogin:
     """Start `claude auth login` for the default or a profile's login, reading its output in a thread."""
-    process = subprocess.Popen(
-        [*claude_command(), 'auth', 'login'],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding='utf-8',
-        errors='replace',
-        env=claude_environment(profile),
-    )
+    try:
+        process = subprocess.Popen(
+            [*claude_command(), 'auth', 'login'],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            env=claude_environment(profile),
+        )
+    except OSError as exc:
+        raise UserError(f'claude auth login could not start: {exc}') from None
     running = RunningLogin(process=process)
     threading.Thread(target=_read, args=(running,), daemon=True).start()
     return running
@@ -450,7 +439,7 @@ async def login(
     """Sign in through Claude Code's own `claude auth login`, for the default account or `account`'s profile.
 
     `console` shows the link and takes a pasted code when the browser cannot reach this machine. With
-    `dialogs`, the link shows on their waiting screen, which cancels the sign-in, instead.
+    `dialogs`, the link shows on their waiting screen instead, and dismissing it cancels the sign-in.
     `reuse` keeps a login Claude Code already has.
     """
     _, profile = split_profile(account)
@@ -464,7 +453,8 @@ async def login(
             return await _login_with_dialogs(running, dialogs=dialogs, who=who, profile=profile)
         return await _login_in_terminal(running, console=console, who=who, profile=profile)
     finally:
-        await to_thread.run_sync(_stop, running.process)
+        with CancelScope(shield=True):
+            await to_thread.run_sync(_stop, running.process)
 
 
 async def _login_in_terminal(running: RunningLogin, *, console: Console, who: str, profile: str | None) -> str:
@@ -493,10 +483,9 @@ async def _login_with_dialogs(running: RunningLogin, *, dialogs: Dialogs, who: s
         if url is None:
             _failed(running)
         show(f'Open this link to sign in:\n\n{url}')
-        waited = await _wait(running, timeout=LOGIN_TIMEOUT)
-        if waited == 'timeout':
+        if await _wait(running, timeout=LOGIN_TIMEOUT) == 'timeout':
             raise UserError(_timed_out(profile))
-        result[0] = CANCELLED if waited == 'cancelled' else await _finished(running, profile)
+        result[0] = await _finished(running, profile)
 
     description = (
         f'Sign in to {who} in your browser. This closes by itself once Claude Code has the sign-in; '
@@ -555,7 +544,7 @@ async def _finished(running: RunningLogin, profile: str | None) -> str:
         raise UserError(_failure(lines))
     info = await to_thread.run_sync(partial(status, profile))
     if not info.logged_in:
-        raise UserError(_failure(lines))
+        raise UserError('claude auth login finished, but claude auth status shows no login.')
     return _connected(info, profile)
 
 
@@ -609,9 +598,8 @@ def _strip(line: str) -> str:
     return ''.join(out).strip()
 
 
-def _failure(lines: list[str], *, command: str = 'login') -> str:
-    shown = [_URL.sub('<link>', _strip(line)) for line in lines if _strip(line)]
-    return f'claude auth {command} failed: {shown[-1] if shown else "no output"}'
+def _failure(output: Sequence[str], *, command: str = 'login') -> str:
+    return f'claude auth {command} failed: {_last_line("".join(output)) or "no output"}'
 
 
 def _stop(process: subprocess.Popen[str]) -> None:
@@ -634,7 +622,7 @@ def default_model(models: Sequence[str]) -> str:
 
     `models` are names as `/model` saves them, such as `claude-agent:claude-opus-5-5`.
     """
-    latest = [model for model in models if (_bare(model)).startswith(_LATEST_FAMILIES)]
+    latest = [model for model in models if _bare(model).startswith(_LATEST_FAMILIES)]
     return max(latest or list(models), key=_version)
 
 
@@ -649,7 +637,7 @@ def _bare(model: str) -> str:
 
 
 def model(name: str) -> ClaudeAgentModel:
-    """`claude-agent[:PROFILE]:NAME` as core's `ClaudeAgentModel`, on the profile's Claude Code login."""
+    """`claude-agent[@PROFILE]:NAME` as core's `ClaudeAgentModel`, on the profile's Claude Code login."""
     ref = parse_model(name)
     add_sdk_path()
     try:
@@ -657,8 +645,8 @@ def model(name: str) -> ClaudeAgentModel:
         from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
     except ImportError as exc:
         raise UserError(
-            'Claude Code models need the Claude Agent SDK. Run /login claude-agent to install it in the '
-            'Python Pax runs on, or `pip install "pydantic-ai-slim[claude-agent]"`.'
+            'Claude Code models need the Claude Agent SDK. Run /login claude-agent to install it, '
+            'or `pip install "pydantic-ai-slim[claude-agent]"`.'
         ) from exc
     settings = (
         ClaudeAgentModelSettings(claude_agent_config_dir=profile_config_dir(ref.profile)) if ref.profile else None

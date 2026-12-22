@@ -328,15 +328,15 @@ async def test_login_selects_the_latest_model_when_none_is_chosen(
 
 def test_logout_signs_claude_code_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_claude(tmp_path, monkeypatch)
-    assert not claude_code.signed_in()
+    assert not claude_code.status().logged_in
     script = tmp_path / 'state.json'
     script.write_text(json.dumps({'email': 'user@example.com'}))
-    assert claude_code.signed_in()
+    assert claude_code.status().logged_in
     assert claude_code.logout() == 'Signed out of Claude Code.'
-    assert not claude_code.signed_in()
+    assert not claude_code.status().logged_in
 
 
-def test_claude_code_is_not_installed_says_how(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_claude_code_is_not_installed_says_how(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, 'claude_agent_sdk', None)
     monkeypatch.setattr(claude_code, 'windows_program', no_program)
     monkeypatch.setattr(claude_code.shutil, 'which', no_which)
@@ -599,13 +599,13 @@ async def test_dialogs_cancelling_the_waiting_screen_cancels_the_sign_in(
 
 async def test_dialogs_sign_in_without_a_link_reports_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_claude(tmp_path, monkeypatch, login='no-link')
-    with pytest.raises(UserError, match=r'(no link here|showed no sign-in link within 30 seconds)'):
+    with pytest.raises(UserError, match='claude auth login failed: no link here'):
         await claude_code.login(console=Console(file=io.StringIO()), dialogs=ScriptedDialogs([Finish()]))
 
 
 async def test_a_terminal_sign_in_without_a_link_reports_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_claude(tmp_path, monkeypatch, login='no-link')
-    with pytest.raises(UserError, match=r'(no link here|showed no sign-in link within 30 seconds)'):
+    with pytest.raises(UserError, match='claude auth login failed: no link here'):
         await claude_code.login(console=Console(file=io.StringIO()))
 
 
@@ -652,8 +652,11 @@ def test_claude_command_looks_where_the_sdk_does(
     monkeypatch.setitem(sys.modules, 'claude_agent_sdk', None)
     monkeypatch.setattr(claude_code.shutil, 'which', no_which)
     monkeypatch.setattr(Path, 'home', lambda: tmp_path)
-    (tmp_path / location).parent.mkdir(parents=True)
-    (tmp_path / location).touch()
+
+    def is_file(self: Path) -> bool:
+        return self == tmp_path / location
+
+    monkeypatch.setattr(Path, 'is_file', is_file)
     assert claude_code.claude_command() == [str(tmp_path / location)]
 
 
@@ -689,12 +692,14 @@ def test_status_rejects_unreadable_output(monkeypatch: pytest.MonkeyPatch) -> No
         claude_code.status()
 
 
-def test_signed_in_is_false_when_claude_code_cannot_answer(monkeypatch: pytest.MonkeyPatch) -> None:
-    def failing(profile: str | None = None) -> claude_code.AuthStatus:
-        raise UserError('no claude')
-
-    monkeypatch.setattr(claude_code, 'status', failing)
-    assert claude_code.signed_in() is False
+def test_a_claude_that_cannot_start_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(claude_code, 'claude_command', lambda: ['claude'])
+    monkeypatch.setattr(claude_code.subprocess, 'run', failing_run(PermissionError('denied')))
+    monkeypatch.setattr(claude_code.subprocess, 'Popen', failing_run(PermissionError('denied')))
+    with pytest.raises(UserError, match='claude auth status could not start: denied'):
+        claude_code.status()
+    with pytest.raises(UserError, match='claude auth login could not start: denied'):
+        claude_code.start_login()
 
 
 def test_logout_failure_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -776,7 +781,7 @@ async def test_finished_fails_when_claude_code_is_not_logged_in(
     fake_claude(tmp_path, monkeypatch, login='browser')
     monkeypatch.setattr(claude_code.line_input, 'read_line', pasted([]))
     monkeypatch.setattr(claude_code, 'status', logged_out)
-    with pytest.raises(UserError, match='claude auth login failed'):
+    with pytest.raises(UserError, match='finished, but claude auth status shows no login'):
         await claude_code.login(console=Console(file=io.StringIO()))
 
 
@@ -934,7 +939,7 @@ async def test_accounts_leaves_the_users_own_claude_code_signed_in(
     (item,) = accounts(store)
     details = AccountsMenu(store).details(MenuItem('', value=item))
     assert ('Claude Code keeps the sign-in.' in details) == (profile is None)
-    assert 'plugin' not in details
+    assert not any('plugin' in line.lower() for line in details)
 
     async def unused(*args: object) -> str:
         raise AssertionError('not asked for')  # pragma: no cover
@@ -950,7 +955,7 @@ async def test_accounts_leaves_the_users_own_claude_code_signed_in(
     assert confirm.yes == yes
     assert store.accounts() == []
     assert calls == signed_out
-    assert await to_thread.run_sync(claude_code.signed_in), "the user's own `claude` stays signed in"
+    assert (await to_thread.run_sync(claude_code.status)).logged_in, "the user's own `claude` stays signed in"
 
 
 def test_sign_out_of_a_claude_agent_profile_reports_a_logout_failure(
@@ -961,7 +966,7 @@ def test_sign_out_of_a_claude_agent_profile_reports_a_logout_failure(
     store.add_account(StoredAccount(provider='claude-agent', profile='work', plugin_login='claude-agent'))
     (item,) = accounts(store)
     assert sign_out(store, item) == (
-        'claude-agent@work is still signed in and stays in the list. claude auth logout failed: cannot log out'
+        'claude-agent@work stays in the list, as signing out failed. claude auth logout failed: cannot log out'
     )
     assert accounts(store) == [item]
 

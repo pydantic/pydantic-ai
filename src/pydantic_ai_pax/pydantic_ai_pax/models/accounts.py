@@ -2,7 +2,7 @@
 
 The settings database keeps only the order, a label, and which plugin sign-in owns an account. Logins
 Pax keeps in its credential store are found from their files, so ones made before accounts existed
-appear too; a plugin keeps its own tokens, so its accounts are the ones signed in through `/login`.
+appear too; a plugin or Claude Code keeps its own tokens, so its accounts are the ones signed in through `/login`.
 The `accounts` setting lists accounts first, in its order, with their labels and model settings.
 """
 
@@ -18,7 +18,7 @@ from pydantic_ai_pax.config import AccountSettings
 from pydantic_ai_pax.config.api_keys import forget_connection, referenced_key_name
 from pydantic_ai_pax.config.credential_store import has_credentials, load_credentials, profile_accounts
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
-from pydantic_ai_pax.models import CONNECTIONS, DEPRECATED_CONNECTIONS, LOGINS, hosted
+from pydantic_ai_pax.models import CONNECTIONS, DEPRECATED_CONNECTIONS, LOGINS, claude_code, hosted
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, account, parse_model, provider_of, with_profile
 from pydantic_ai_pax.plugins import PluginLogin
 
@@ -51,7 +51,7 @@ class Account:
 
         The default Claude Code login is the one the user's own `claude` runs on, so Pax leaves it signed in.
         """
-        if self.plugin_login == 'claude-agent':
+        if self.plugin_login == claude_code.ACCOUNT:
             return None if self.profile else 'Claude Code'
         return None if self.plugin_login is None else 'Its plugin'
 
@@ -206,14 +206,12 @@ def sign_out(store: SettingsStore, item: Account) -> str:
     """
     if not any((row.provider, row.profile) == (item.provider, item.profile) for row in store.accounts()):
         return f'{item.login} is only listed in accounts.list; there is nothing to sign out of.'
-    from pydantic_ai_pax.models import claude_code
-
     message = ''
     if item.plugin_login == claude_code.ACCOUNT and item.keeper is None:
         try:
             message = claude_code.logout(item.profile)
         except UserError as exc:
-            return f'{item.login} is still signed in and stays in the list. {exc}'
+            return f'{item.login} stays in the list, as signing out failed. {exc}'
     store.remove_account(provider=item.provider, profile=item.profile)
     if item.keeper is not None:
         return f'Removed {item.login} from the list. {item.keeper} keeps the sign-in; use its own logout to end it.'
