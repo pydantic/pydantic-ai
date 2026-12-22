@@ -204,7 +204,8 @@ class _FinishedDelegations(AbstractCapability[object]):
 
     @on_event(DelegationFinishedEvent)
     async def _record(self, ctx: RunContext[object], event: DelegationFinishedEvent) -> None:
-        self.outcomes.append(event.outcome)
+        # The test that uses it pins that no delegation finishes in its run.
+        self.outcomes.append(event.outcome)  # pragma: no cover
 
 
 def _endless_worker(name: str, *, sent: list[str] | None = None, tokens: int | None = None) -> Agent[None, str]:
