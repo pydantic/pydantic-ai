@@ -1384,14 +1384,31 @@ async def test_a_long_unread_steering_report_names_the_first_ones_and_counts_the
 
 @pytest.mark.parametrize('switch', ['clear', 'fork', 'resume', 'turn'])
 async def test_a_new_conversation_drops_the_steering_held_for_the_last(tmp_path: Path, switch: str) -> None:
-    """Clearing, forking or resuming drops the held steering with a notice; nothing lists it again at close."""
+    """Clearing, forking or resuming drops the held steering with a notice, so it never reaches the model and nothing
+    lists it again at close; the next turn in the same conversation sends it instead."""
+    hold, reached = False, anyio.Event()
+    requests: list[list[ModelMessage]] = []
+
+    async def hold_once(messages: list[ModelMessage]) -> list[ModelMessage]:
+        if hold and not reached.is_set():
+            reached.set()
+            await anyio.sleep_forever()
+        requests.append(list(messages))
+        return messages
+
     transcript = StringIO()
-    shell = _headless_shell(Agent(TestModel()), tmp_path, transcript)
+    shell = _headless_shell(Agent(TestModel(), capabilities=[ProcessHistory(hold_once)]), tmp_path, transcript)
     await shell.session.prompt('hi')
     saved = shell.session.conversation_id
     if switch == 'resume':
         await shell.session.clear()
-    shell.session.unread_steering = ['stale']
+    hold = True
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(shell.session.prompt, 'start')
+        await reached.wait()
+        assert shell.steer('stale')
+        tasks.cancel_scope.cancel()
+    assert shell.session.unread_steering == ['stale']
     shell.session.peer_input.put(peer_message('stale peer', sender='bob', recipient='x'), steer=False)
     if switch == 'clear':
         await shell.session.clear()
@@ -1401,13 +1418,17 @@ async def test_a_new_conversation_drops_the_steering_held_for_the_last(tmp_path:
         await shell.session.prompt('again')
     else:
         await shell.session.resume(saved)
-    assert shell.session.unread_steering == []
+    if switch != 'turn':
+        await shell.session.prompt('again')
+    assert shell.session.unread_steering == [] and shell.session.steering_status() == ''
     assert not shell.session.peer_input.pending
+    sent = [part.content for message in requests[-1] for part in message.parts if isinstance(part, UserPromptPart)]
+    assert ('stale' in sent) is (switch == 'turn')
     if switch == 'turn':
         assert any(isinstance(part, PeerMessagePart) for message in shell.session.messages for part in message.parts)
     await shell.close('exit')
     if switch == 'turn':
-        assert 'stale' not in transcript.getvalue()
+        assert 'Steering not delivered' not in transcript.getvalue()
     else:
         assert transcript.getvalue().count('Steering not delivered: stale') == 1
         assert 'stale (steering)' not in transcript.getvalue() and 'stale peer' not in transcript.getvalue()
