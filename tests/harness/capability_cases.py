@@ -478,7 +478,10 @@ def _check_repo_context(merged: RepoContext[None]) -> None:
 
 
 def _check_report_stale_files(merged: ReportStaleFiles[None]) -> None:
-    assert (merged.id, merged.max_reported_files) == ('report_stale_files', 5)
+    # Every option is an `int` with a default, so the later instance states `max_tracked_files=100` too and wins it;
+    # the earlier instance's lower authority ceiling is what only it states, and it survives.
+    assert (merged.id, merged.max_tracked_files, merged.max_reported_files) == ('report_stale_files', 100, 5)
+    assert merged._authority_ceiling == 'none'  # pyright: ignore[reportPrivateUsage]
 
 
 def _check_repair_tool_arguments(merged: RepairToolArguments[None]) -> None:
@@ -1251,7 +1254,10 @@ CASES: dict[str, CapabilityCase] = {
     'ReportStaleFiles': CapabilityCase(
         Combines(
             'one stale-files notice per request; two would each send their own',
-            lambda: (ReportStaleFiles[None](max_tracked_files=50), ReportStaleFiles[None](max_reported_files=5)),
+            lambda: (
+                ReportStaleFiles[None](max_tracked_files=50).with_authority('none'),
+                ReportStaleFiles[None](max_reported_files=5),
+            ),
             _check_report_stale_files,
         )
     ),
