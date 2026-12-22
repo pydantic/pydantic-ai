@@ -134,8 +134,8 @@ class Planning(AbstractCapability[AgentDepsT]):
     """Add the subtask/dependency tools and the `blocked` status when true."""
 
     inject: bool = True
-    """Show the model the plan: the plan tools end their results with it, the instructions carry the note on its tag,
-    and the plan is recorded when the latest one isn't visible.
+    """Show the model the plan: the plan tools end their results with it, the instructions carry a fixed note saying
+    which plan is current, and the plan is recorded when the latest one isn't visible.
 
     With `inject=False`, the plan tools don't return the plan: `write_plan` replies with the bare checklist, and the
     others with just their message."""
@@ -238,9 +238,9 @@ class Planning(AbstractCapability[AgentDepsT]):
         `tools` excludes them all, and the subtask/dependency workflow is added
         under `enable_subtasks` -- so the model is not told about tools it lacks.
 
-        While `inject` is set, a fixed note follows the guidance, saying what the
-        `<plan_reminder>` tag the plan tools return holds. It's framework text, so it
-        sits in the instructions, while the plan the model wrote stays in the tool results.
+        While `inject` is set, a fixed note follows the guidance, saying which plan in the
+        conversation is current. It's framework text, so it sits in the instructions, while
+        the plan the model wrote stays in the tool results.
         """
         parts: list[str] = []
         if self.guidance is not None:
