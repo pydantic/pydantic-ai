@@ -35,6 +35,7 @@ import anyio.from_thread
 import anyio.to_thread
 from typing_extensions import TypeVarTuple, Unpack
 
+from pydantic_ai._state_parts import drop_rewritten_state
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
@@ -89,6 +90,7 @@ from pydantic_ai_harness.compaction._reset_compaction import CurrentStatePart, R
 from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search._source import (
     HistoryMatch,
+    SnapshotHistorySource,
     delta_keys,
     inherited_count,
     is_bookkeeping,
@@ -98,7 +100,12 @@ from pydantic_ai_harness.conversation_search._source import (
     part_hashes,
     without_compaction_artifacts,
 )
-from pydantic_ai_harness.conversation_search._toolset import DEFAULT_BM25_B, DEFAULT_BM25_K1, format_message
+from pydantic_ai_harness.conversation_search._toolset import (
+    DEFAULT_BM25_B,
+    DEFAULT_BM25_K1,
+    format_message,
+    may_hold_state,
+)
 from pydantic_ai_harness.media import MediaStore, restore_media
 from pydantic_ai_harness.step_persistence import RunRecord, SqliteStepStore
 from pydantic_ai_harness.step_persistence._messages import keyed_messages, restore_instructions
@@ -1303,6 +1310,8 @@ class _Window:
     start: int
     keys: list[tuple[str, str]]
     """The `_row_keys` of each message in the window."""
+    position: int
+    """Where the matched message is in the run's record."""
 
 
 def _matches(
@@ -1338,7 +1347,13 @@ def _matches(
         # A later match inside this window would repeat the same lines.
         shown.update((run_id, shown_position) for shown_position in range(start, end))
         windows.append(
-            _Window(run=by_run[run_id], registration=registrations[run_id], start=start, keys=keys[run_id][start:end])
+            _Window(
+                run=by_run[run_id],
+                registration=registrations[run_id],
+                start=start,
+                keys=keys[run_id][start:end],
+                position=position,
+            )
         )
     return windows
 
@@ -1404,9 +1419,42 @@ class SqliteIndexedHistorySource:
         every_run = conversation_id is None and run_id is None and conversation_ids is None
         await self._index.refresh([run.run_id for run in runs], every_run=every_run)
         windows = await self._index.read(lambda reader: _matches(reader, runs, terms, limit, context_lines))
-        return await self._reload(windows)
+        return await self._without_rewritten_state(await self._reload(windows), terms)
 
-    async def _reload(self, windows: list[_Window]) -> list[HistoryMatch]:
+    async def _without_rewritten_state(
+        self, found: list[tuple[_Window, HistoryMatch]], terms: list[str]
+    ) -> list[HistoryMatch]:
+        """`found` without the statements of `on_change='rewrite'` keys that a later statement replaced.
+
+        The agent's requests leave those values off (`StatePart.on_change`), so a search must not put them back in front
+        of the model. The index holds each message's words as it was stored, so a value a later run replaced was
+        indexed before it was: which statements are replaced is decided here, against the whole history of the match's
+        conversation, and a match whose matched message no longer holds a term of the query is left out. Runs with no
+        conversation id count as one conversation, as `ConversationSearch` counts them.
+        """
+        if not any(may_hold_state(match.messages) for _, match in found):
+            return [match for _, match in found]
+        histories: dict[str | None, list[ModelMessage]] = {}
+        kept: list[HistoryMatch] = []
+        for window, match in found:
+            if not may_hold_state(match.messages):
+                kept.append(match)
+                continue
+            conversation = window.run.conversation_id
+            if conversation not in histories:
+                histories[conversation] = await self._conversation_history(conversation)
+            messages = drop_rewritten_state(match.messages, history=histories[conversation])
+            if not set(terms).isdisjoint(_words(messages[window.position - window.start])):
+                kept.append(replace(match, messages=messages))
+        return kept
+
+    async def _conversation_history(self, conversation_id: str | None) -> list[ModelMessage]:
+        """The durable records of every run of `conversation_id`, oldest run first, one after another."""
+        source = SnapshotHistorySource(self._store)
+        runs = [run for run in await self._store.list_runs() if run.conversation_id == conversation_id]
+        return [message for run in runs for message in await source.run_history(run_id=run.run_id)]
+
+    async def _reload(self, windows: list[_Window]) -> list[tuple[_Window, HistoryMatch]]:
         """Load each window's messages from the store, dropping a window whose run changed since it was ranked."""
         by_run: dict[str, list[_Window]] = {}
         for window in windows:
@@ -1423,19 +1471,18 @@ class SqliteIndexedHistorySource:
                 loaded[id(window)] = found
         # Read after the histories, so a run id reused before or during the reload is caught.
         registrations = await self._index.read(lambda reader: reader.registrations(list(by_run)))
-        matches: list[HistoryMatch] = []
+        matches: list[tuple[_Window, HistoryMatch]] = []
         for window in windows:
             if (found := loaded.get(id(window))) is None:
                 continue
             keys, messages = found
             if keys != window.keys or registrations.get(window.run.run_id) != window.registration:
                 continue
-            matches.append(
-                HistoryMatch(
-                    messages=messages,
-                    conversation_id=window.run.conversation_id,
-                    run_id=window.run.run_id,
-                    first_index=window.start,
-                )
+            match = HistoryMatch(
+                messages=messages,
+                conversation_id=window.run.conversation_id,
+                run_id=window.run.run_id,
+                first_index=window.start,
             )
+            matches.append((window, match))
         return matches

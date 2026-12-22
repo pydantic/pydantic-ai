@@ -36,6 +36,7 @@ from pydantic_ai_harness.conversation_search._toolset import (
     SEARCH_DEADLINE_SECONDS,
     newest_sections,
     rank_windows,
+    without_rewritten_state,
 )
 from pydantic_ai_harness.step_persistence import RunRecord
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
@@ -421,23 +422,25 @@ async def _scan(
     older messages were not searched, rather than the search running for as long as a large store takes to read.
     """
     fetched: list[tuple[RunRecord, list[ModelMessage]]] = []
+    scoped: list[RunRecord] = []
     complete = False
     with anyio.move_on_after(_SCAN_SECONDS):
-        runs = [
-            run
-            for run in await source.list_runs()
-            if (conversation_id is None or run.conversation_id == conversation_id)
-            and (run_id is None or run.run_id == run_id)
+        scoped = [
+            run for run in await source.list_runs() if conversation_id is None or run.conversation_id == conversation_id
         ]
+        runs = [run for run in scoped if run_id is None or run.run_id == run_id]
         # `list_runs` returns runs oldest first.
         for run in reversed(runs):
             fetched.append((run, await source.run_history(run_id=run.run_id)))
         complete = True
+    # Outside the time limit: a value a later statement replaced is never searched, however long that takes.
+    histories = await without_rewritten_state(source, scoped, {run.run_id: messages for run, messages in fetched})
     loaded: list[tuple[str, list[ModelMessage], int]] = []
     owners: dict[str, RunRecord] = {}
     seen: set[str] = set()
     # Oldest first, so history a later run inherits counts as the earlier run's.
-    for run, messages in reversed(fetched):
+    for run, _ in reversed(fetched):
+        messages = histories[run.run_id]
         inherited = inherited_count([[*part_hashes(message), *delta_keys(message)] for message in messages], seen)
         if messages := messages[inherited:]:
             loaded.append((run.run_id, messages, inherited))

@@ -17,7 +17,15 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    StatePart,
+    TextPart,
+    UserPromptPart,
+    UserSource,
+)
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.conversation_search import HistoryMatches, SnapshotHistorySource
 from pydantic_ai_harness.step_persistence import InMemoryStepStore, RunRecord
@@ -470,3 +478,42 @@ async def test_a_scan_out_of_time_ranks_the_newest_runs_it_loaded(
     assert [match.run_id for match in matches] == ['new']
     assert isinstance(matches, HistoryMatches)
     assert (matches.searched_messages, matches.total_messages) == (2, None)
+
+
+async def test_a_scan_leaves_out_a_value_a_later_run_replaced(tmp_path: Path) -> None:
+    """Until the index is built, a scan doesn't recall a `rewrite` statement a later run replaced (#19490).
+
+    The agent's requests leave that value off, so it holds even for a search narrowed to the run that stated it.
+    """
+
+    def secret(value: str) -> StatePart:
+        return StatePart(key='secret', content=value, on_change='rewrite', source=UserSource())
+
+    first: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('start'), secret('OLDSECRET token')]),
+        ModelResponse(parts=[TextPart('x')]),
+    ]
+    later: list[ModelMessage] = [
+        *first,
+        ModelRequest(parts=[secret('NEWSECRET token'), UserPromptPart('go')]),
+        ModelResponse(parts=[TextPart('y')]),
+    ]
+    started = datetime.now(UTC)
+
+    class TwoRuns:
+        async def list_runs(self) -> list[RunRecord]:
+            return [
+                RunRecord(run_id='r1', conversation_id='chat', started_at=started),
+                RunRecord(run_id='r2', conversation_id='chat', started_at=started + timedelta(minutes=1)),
+            ]
+
+        async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+            return first if run_id == 'r1' else later
+
+    index = open_search_index(SqliteSessionStore(database=tmp_path / 'sessions.db').database)
+    assert index is not None and not index.ready
+    source = IndexedHistorySource(index, TwoRuns())
+    for run_id in (None, 'r1'):
+        assert not await source.search('OLDSECRET', conversation_id=None, run_id=run_id, limit=10, context_lines=0)
+    [found] = await source.search('NEWSECRET', conversation_id=None, run_id=None, limit=10, context_lines=0)
+    assert found.run_id == 'r2'

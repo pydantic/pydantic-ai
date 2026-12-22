@@ -448,7 +448,7 @@ def _reject_scan_options(*, max_scanned_messages: int, bm25_k1: float, bm25_b: f
         raise UserError(f'{ignored} cannot be set with a `SearchableHistorySource`, which ranks its own matches.')
 
 
-def _holds_state(messages: Sequence[ModelMessage]) -> bool:
+def may_hold_state(messages: Sequence[ModelMessage]) -> bool:
     """Whether `messages` may hold a statement: a `StatePart`, or a capability part of a kind this process lacks."""
     return any(
         isinstance(part, StatePart | UnknownCapabilityPart)
@@ -458,7 +458,7 @@ def _holds_state(messages: Sequence[ModelMessage]) -> bool:
     )
 
 
-async def _without_rewritten_state(
+async def without_rewritten_state(
     source: HistorySource, runs: Sequence[RunRecord], histories: dict[str, list[ModelMessage]]
 ) -> dict[str, list[ModelMessage]]:
     """`histories` without the statements of `on_change='rewrite'` keys that a later statement replaced.
@@ -471,7 +471,7 @@ async def _without_rewritten_state(
     where keeping one a continuing run replaced would leak it. The other runs are only loaded when a searched one may
     hold a statement.
     """
-    if not any(_holds_state(messages) for messages in histories.values()):
+    if not any(may_hold_state(messages) for messages in histories.values()):
         return histories
 
     searched = {run.conversation_id for run in runs if run.run_id in histories}
@@ -743,7 +743,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             runs = [run for run in runs if run.conversation_id == conversation_id]
         searched = runs if run_id is None else [run for run in runs if run.run_id == run_id]
         histories = {run.run_id: await source.run_history(run_id=run.run_id) for run in searched}
-        histories = await _without_rewritten_state(source, runs, histories)
+        histories = await without_rewritten_state(source, runs, histories)
         loaded: list[tuple[str, list[ModelMessage], int]] = []
         # Without this, each inherited message would be indexed once per later run, crowding `max_matches` with
         # copies. An inherited request that core gave a new instruction change in this run counts as new, and is

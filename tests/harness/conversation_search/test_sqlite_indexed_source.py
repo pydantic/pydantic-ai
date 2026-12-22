@@ -35,10 +35,12 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
+    StatePart,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    UserSource,
 )
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
@@ -279,6 +281,36 @@ class TestSqliteIndexedHistorySource:
 
         indexed_runs = _rows(tmp_path / 'sessions.db', 'SELECT run_id FROM conversation_search_runs ORDER BY run_id')
         assert indexed_runs == [('decomposed',), ('empty',), ('merged',), ('other',), ('r1',), ('r2',), ('r3',)]
+
+    async def test_a_value_a_later_run_replaced_is_not_found(self, tmp_path: Path) -> None:
+        """A statement `on_change='rewrite'` replaced in a later run was indexed before that, but isn't shown."""
+
+        def secret(value: str) -> StatePart:
+            return StatePart(key='secret', content=value, on_change='rewrite', source=UserSource())
+
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        first = [ModelRequest(parts=[UserPromptPart('the OLD start'), secret('OLDSECRET token')]), _reply('x')]
+        await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
+        toolset = _toolset(store, context_lines=0)
+        # Indexed while it was the current value.
+        assert 'OLDSECRET token' in await _search(toolset, 'OLDSECRET')
+        later = [
+            *first,
+            ModelRequest(parts=[secret('NEWSECRET token'), UserPromptPart('go')]),
+            _reply('y'),
+            _user('the token jar'),
+        ]
+        await _seed_run(store, 'r2', later, conversation_id='c1', minute=2)
+
+        assert (await _search(toolset, 'OLDSECRET')).startswith('No matches')
+        # Another term of the matched message still finds it, shown without the value.
+        start = await _search(toolset, 'start')
+        assert 'the OLD start' in start
+        assert 'OLDSECRET' not in start
+        token = await _search(toolset, 'token')
+        assert 'NEWSECRET token' in token
+        assert 'the token jar' in token
+        assert 'OLDSECRET' not in token
 
     async def test_a_match_holds_the_original_messages(self, tmp_path: Path) -> None:
         store = SqliteStepStore(database=tmp_path / 'sessions.db')
