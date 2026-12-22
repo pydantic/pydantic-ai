@@ -1781,6 +1781,17 @@ def test_generation_step_budget_does_not_cap_finite_schemas():
     assert len(generated) == 10001
 
 
+def test_generation_step_budget_does_not_cap_finite_unions():
+    schema: JsonSchema = {
+        'type': 'array',
+        'minItems': 10001,
+        'items': {'anyOf': [{'type': 'integer'}, {'type': 'string'}]},
+    }
+    generated = _JsonSchemaTestData(schema).generate()
+
+    assert len(generated) == 10001
+
+
 @pytest.mark.parametrize(
     ('name', 'schema', 'adapter'), [pytest.param(*case, id=case[0]) for case in _test_model_schemas()]
 )

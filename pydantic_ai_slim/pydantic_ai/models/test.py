@@ -501,7 +501,7 @@ def _seed_date(seed: int) -> str:
 _BoundT = TypeVar('_BoundT', int, float)
 _RECURSIVE_REF = object()
 _MAX_GENERATION_STEPS = 10_000
-"""Cap on `anyOf`/`oneOf` alternative attempts per generation attempt, so a pathological recursive schema fails promptly instead of searching exponentially. Linear generation is not counted."""
+"""Cap on `anyOf`/`oneOf` retry attempts per generation attempt, so a pathological recursive schema fails promptly instead of searching exponentially. First-choice evaluations and linear generation are not counted, so finite schemas with many unions are not capped."""
 
 
 class _StepBudgetExceeded(Exception):
@@ -595,7 +595,7 @@ class _JsonSchemaTestData:
         return attempt()
 
     def _spend_step(self) -> None:
-        """Count one `anyOf`/`oneOf` alternative attempt against the generation budget."""
+        """Count one `anyOf`/`oneOf` retry (a member tried after the seeded first choice) against the budget."""
         self._steps += 1
         if self._steps > _MAX_GENERATION_STEPS:
             raise _StepBudgetExceeded
@@ -668,7 +668,8 @@ class _JsonSchemaTestData:
         """Generate the seeded `anyOf` member, trying other members if it is recursive."""
         selected = self.seed % len(any_of)
         for offset in range(len(any_of)):
-            self._spend_step()
+            if offset > 0:
+                self._spend_step()
             generated = self._gen_any(any_of[(selected + offset) % len(any_of)])
             if generated is not _RECURSIVE_REF:
                 return generated
@@ -748,7 +749,8 @@ class _JsonSchemaTestData:
             required = [*required, tag]
         selected = self.seed % len(one_of)
         for offset in range(len(one_of)):
-            self._spend_step()
+            if offset > 0:
+                self._spend_step()
             member = one_of[(selected + offset) % len(one_of)]
             if not _utils.is_str_dict(member):
                 # a boolean subschema has no structure to generate from
@@ -822,7 +824,7 @@ class _JsonSchemaTestData:
 
         An optional property holding a `$ref` is left out: through a recursive definition, adding it can recurse forever.
         Returns `False` only when a recursive filler blocks reaching `minProperties`; stopping because
-        `additionalProperties` is `False` keeps the short object, as before.
+        `additionalProperties` is `False` leaves the object short.
         """
         optional = iter(
             [key for key, value in properties.items() if key not in data and not _utils.contains_ref(value)]
@@ -844,7 +846,7 @@ class _JsonSchemaTestData:
         properties: dict[str, Any],
         addition_props: dict[str, Any] | bool | None,
         numbers: Iterator[int],
-    ) -> Any:
+    ) -> bool | object:
         """Add one additional property: `True` when added, `False` when none are allowed, the sentinel when recursive."""
         if addition_props is False:
             return False
@@ -985,7 +987,7 @@ class _JsonSchemaTestData:
         """Generate a boolean from a JSON Schema boolean."""
         return bool(self.seed % 2)
 
-    def _array_gen(self, schema: dict[str, Any]) -> Any:
+    def _array_gen(self, schema: dict[str, Any]) -> list[Any] | object:
         """Generate an array, or the recursive sentinel when `minItems` cannot be reached productively."""
         data: list[Any] = []
         unique_items = schema.get('uniqueItems')
