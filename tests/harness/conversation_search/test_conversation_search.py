@@ -2355,7 +2355,7 @@ class TestRewrittenStateIsNotRecalled:
         later = [*first, ModelRequest(parts=[_secret('NEWSECRET token'), UserPromptPart('go')]), _reply('y')]
         await _seed_run(store, 'r1', first)
         await _seed_run(store, 'r2', later)
-        other = [_user('other'), ModelRequest(parts=[_secret('LATEST token')])]
+        other: list[ModelMessage] = [_user('other'), ModelRequest(parts=[_secret('LATEST token')])]
         await _seed_run(store, 'r3', other, conversation_id='c2')
         source = SnapshotHistorySource(store)
 
