@@ -29,8 +29,7 @@ methods, each defaulting to nothing; Pax calls them once when the plugin loads.
   the task's sub_agents events, such as TaskQuestionAskedEvent when a task asks its parent.
 - Drive the prompt from somewhere other than the keyboard, such as a remote UI:
   host.send_input(text) enters a prompt or /command as if typed, host.interrupt()
-  cancels the running turn or command (with hold=False, peer messages still start turns after it),
-  await host.complete(text) returns what Tab offers, and
+  cancels the running turn or command, await host.complete(text) returns what Tab offers, and
   host.sessions lists, reads, renames, forks, archives, and deletes the saved sessions /resume shows.
   host.setting(KEY) reads a setting such as run.code_mode. host.plugins lists what /plugins
   shows, turns plugins on and off, reloads them, and saves a loaded plugin's settings.

@@ -493,7 +493,8 @@ async def test_an_interrupt_holds_peer_messages_unless_told_not_to(
                 home.send_input('next')
             await until(fleet.live, lambda: peer_parts(runtime.session.messages) != [] and runtime.idle)
     assert peer_parts(runtime.session.messages) == [('bob', 'after')]
-    assert peer_parts(seen[-1]) == [('bob', 'after')] and len(seen) == 2, 'one turn after the interrupt read it'
+    # The model gets the message as prepared for it, not as the stored `PeerMessagePart`.
+    assert len(seen) == 2 and 'after' in str(seen[-1][-1]), 'one turn after the interrupt read it'
 
 
 async def test_the_transcript_shows_each_delivered_message_with_its_sender() -> None:
