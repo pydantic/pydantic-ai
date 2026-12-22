@@ -202,9 +202,11 @@ async def test_google_edge_cases_and_errors():
         await err_model.generate('Say: Hi.', settings=opts_settings)
     assert len(captured_requests) == 1
     assert json.loads(captured_requests[0].content)['contents'][0]['parts'][0]['text'] == 'calm\n\nSay: Hi.'
-    with pytest.warns(UnsupportedSettingWarning, match='extra_body'):
-        with pytest.raises(ModelHTTPError):
-            await err_model.generate('Say: Hi.', settings={'voice': 'Kore', 'extra_body': ['bad']})
+    with pytest.raises(UserError, match='string keys') as body_err:
+        await err_model.generate('Say: Hi.', settings={'voice': 'Kore', 'extra_body': {1: 'SECRET_VAL'}})
+    assert 'SECRET_VAL' not in str(body_err.value)
+    with pytest.raises(UserError, match='string keys'):
+        await err_model.generate('Say: Hi.', settings={'voice': 'Kore', 'extra_body': ['bad']})
     with pytest.raises(ModelHTTPError):
         async with err_model.generate_stream('Say: Hi.', settings={'voice': 'Kore'}) as stream:
             _ = [event async for event in stream.stream_events()]

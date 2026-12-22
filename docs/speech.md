@@ -111,8 +111,8 @@ Enable tracing and metrics with `SpeechGenerator(..., instrument=True)` or `Spee
 
 - Operation: `gen_ai.operation.name='speech_generation'`, `gen_ai.output.type='speech'`.
 - Operational settings (`timeout`, `voice`, `output_format`, `sample_rate`, `speed`, `language`, `timestamps`) are always recorded on spans.
-- `pydantic_ai.speech.input_text` is recorded only when `include_content=True`; `pydantic_ai.speech.settings` is recorded only when both `include_content=True` and `include_model_request_parameters=True`; `extra_headers`, `extra_body`, and `extra_query` are never recorded.
+- `pydantic_ai.speech.input_text` is recorded only when `include_content=True`; `pydantic_ai.speech.settings` is recorded only when both `include_content=True` and `include_model_request_parameters=True`.
 - Speech response metadata is recorded under `pydantic_ai.speech.*` (`output_format`, `media_type`, `audio_bytes`, `timestamp_count`, `sample_rate`, `duration_seconds`).
-- Synthesized audio bytes are never recorded as span attributes or echoed into decode-error messages.
+- Synthesized audio bytes, `extra_headers`, `extra_body`, and `extra_query` are excluded from speech span attributes even when `include_content=True`; uncaught error messages and tracebacks are recorded on spans only when `include_content=True`.
 - Cost prefers gateway-reported `result.usage.cost`, falling back to `genai-prices`.
 - Streaming calls record `time_to_first_chunk_histogram` (`gen_ai.client.operation.time_to_first_chunk`).

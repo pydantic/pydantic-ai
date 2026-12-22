@@ -16,10 +16,11 @@ from pydantic_ai._http import (
     LegacyTimeoutException,
     LegacyTransportError,
 )
-from pydantic_ai.exceptions import ModelAPIError, UserError
+from pydantic_ai.exceptions import ModelAPIError
 from pydantic_ai.models._transport_errors import transport_error_message
 from pydantic_ai.usage import RequestUsage
 
+from ._helpers import reject_header_control_chars
 from .result import SpeechAudioChunk, SpeechFinishEvent, SpeechStreamEvent
 
 
@@ -63,9 +64,7 @@ def request_kwargs(
     timeout: float | None = None,
 ) -> dict[str, Any]:
     """Build `httpx`/`httpx2` keyword arguments without redirects and with optional params/timeout."""
-    for key, value in headers.items():
-        if any(c in '\r\n\x00' for c in key) or any(c in '\r\n\x00' for c in value):
-            raise UserError('HTTP header names and values must not contain control characters.')
+    reject_header_control_chars(headers)
     kwargs: dict[str, Any] = {'headers': headers, 'json': body, 'follow_redirects': False}
     if params is not None:
         kwargs['params'] = params

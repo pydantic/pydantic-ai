@@ -10,7 +10,14 @@ from pydantic_ai.exceptions import UserError
 
 from .settings import SpeechSettings
 
-__all__ = ('validate_speech_extra_body', 'validate_speech_settings')
+__all__ = ('reject_header_control_chars', 'validate_speech_extra_body', 'validate_speech_settings')
+
+
+def reject_header_control_chars(headers: Mapping[str, str]) -> None:
+    """Reject HTTP header names or values containing CR, LF, or NUL without echoing them."""
+    for key, value in headers.items():
+        if any(c in '\r\n\x00' for c in key) or any(c in '\r\n\x00' for c in value):
+            raise UserError('HTTP header names and values must not contain control characters.')
 
 
 def validate_speech_extra_body(
@@ -52,10 +59,9 @@ def validate_speech_settings(settings: SpeechSettings) -> None:
         raise UserError('`timeout` must be a positive finite number.')
 
     extra_headers = settings.get('extra_headers')
-    if extra_headers is not None and (
-        not isinstance(extra_headers, Mapping)
-        or not all(
+    if extra_headers is not None:
+        if not isinstance(extra_headers, Mapping) or not all(
             isinstance(k, str) and isinstance(v, str) for k, v in cast(Mapping[object, object], extra_headers).items()
-        )
-    ):
-        raise UserError('`extra_headers` must be a dict with string keys and string values.')
+        ):
+            raise UserError('`extra_headers` must be a dict with string keys and string values.')
+        reject_header_control_chars(extra_headers)

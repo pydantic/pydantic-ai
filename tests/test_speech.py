@@ -820,6 +820,9 @@ async def test_instrumented_speech_model_edge_cases():
     with pytest.raises(UserError, match='string keys and string values') as hdr_err:
         await redaction_model.generate('Hi.', settings={'extra_headers': {'Authorization': 987654}})  # type: ignore[dict-item]
     assert '987654' not in str(hdr_err.value)
+    with pytest.raises(UserError, match='control characters') as hdr_ctrl_err:
+        await redaction_model.generate('Hi.', settings={'extra_headers': {'Authorization': 'Bearer sk-HDR\n'}})
+    assert 'sk-HDR' not in str(hdr_ctrl_err.value)
     assert redaction_exporter.get_finished_spans() == ()
     with pytest.raises(UserError, match='string keys') as body_err:
         validate_speech_extra_body('{"api_secret": "SECRET_VAL"}', forbidden=(), forbidden_error='err')
